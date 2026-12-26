@@ -87,7 +87,8 @@ fn request_id() -> String {
 impl Provider for CodeAssist {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
         let model = req.model.clone();
-        let failed = |e: Error, model, cancel| crate::http::start::<super::Chunks>(&self.client, Err(e), model, cancel);
+        let failed =
+            |e: Error, model, cancel| crate::http::start::<super::Chunks>(&self.client, Err(e), model, None, cancel);
         let (token, project) = match credentials(&self.auth.parts().0) {
             Ok(c) => c,
             Err(e) => return failed(e, model, cancel),
@@ -124,6 +125,7 @@ impl Provider for CodeAssist {
             body: &body,
             unwrap: response,
             fallback_url,
+            longest_wait: req.longest_wait,
         };
         reword_unauthorized(stream_gemini(&self.client, &call, req.model.clone(), cancel), PROVIDER)
     }

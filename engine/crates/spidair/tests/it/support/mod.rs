@@ -332,9 +332,18 @@ impl Env {
 /// `agent_settled` event of an rpc run.
 fn collect_protocol_lines(out: impl Read, seen: &AtomicBool) -> String {
     let mut lines = String::new();
+    // A settle with a job still open (a `subagent` call returns at once) is not the end: its result starts another run.
+    let mut open_jobs = 0_u32;
     for line in BufReader::new(out).lines().map_while(Result::ok) {
-        if line.contains("\"agent_settled\"") {
-            seen.store(true, Ordering::SeqCst);
+        match serde_json::from_str::<Value>(&line)
+            .ok()
+            .as_ref()
+            .and_then(|v| v["type"].as_str())
+        {
+            Some("job_started") => open_jobs += 1,
+            Some("job_finished") => open_jobs = open_jobs.saturating_sub(1),
+            Some("agent_settled") if open_jobs == 0 => seen.store(true, Ordering::SeqCst),
+            _ => {}
         }
         lines.push_str(&line);
         lines.push('\n');
@@ -346,6 +355,20 @@ fn read_all(r: &mut impl Read) -> String {
     let mut s = String::new();
     let _ = r.read_to_string(&mut s);
     s
+}
+
+/// Sets a browser for `gemini_answer` in `agent_dir`. A gemini build offers that tool only when the browser it drives is there, so a
+/// test declares one and does not depend on Chrome being on the machine (a box without it, node00win, failed the web bundle
+/// test on 2026-12-08).
+#[expect(clippy::unwrap_used, reason = "test setup: a failure should fail the test loudly")]
+pub(crate) fn declare_browser(agent_dir: &Path) {
+    let browser = agent_dir.join("chromium-for-tests");
+    std::fs::write(&browser, "").unwrap();
+    std::fs::write(
+        agent_dir.join("spidair-local.json"),
+        json!({"browser": browser}).to_string(),
+    )
+    .unwrap();
 }
 
 /// The canonical absolute form of `path`, as Node reads a script path. On Windows `canonicalize` returns a verbatim
@@ -462,17 +485,24 @@ fn collect_named(dir: &Path, name: &str, found: &mut Vec<PathBuf>) {
 /// the top-level process printed, children included (each node is the JSON `RunNode`).
 fn tree_nodes(json_stream: &str) -> BTreeMap<String, Value> {
     let mut nodes = BTreeMap::new();
+    collect_nodes(&last_tree(json_stream), &mut nodes);
+    nodes
+}
+
+/// The run tree of the last subagent result in a `--mode json` stream: a spawn's receipt has none, its job's result
+/// carries it (`job_finished`), and an action (stop, budget) carries it in its tool result.
+fn last_tree(json_stream: &str) -> Value {
     let mut last = Value::Null;
     for line in json_stream.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if event["type"] == "tool_execution_end" && event["toolName"] == "subagent" {
+        let call_ended = event["type"] == "tool_execution_end" && event["toolName"] == "subagent";
+        if (call_ended || event["type"] == "job_finished") && !event["result"]["details"]["runs"].is_null() {
             last = event["result"]["details"]["runs"].clone();
         }
     }
-    collect_nodes(&last, &mut nodes);
-    nodes
+    last
 }
 
 fn collect_nodes(runs: &Value, nodes: &mut BTreeMap<String, Value>) {
@@ -503,15 +533,7 @@ pub(crate) fn statuses(json_stream: &str) -> BTreeMap<String, String> {
 /// The run tree of a `--mode json` stream as `RunNode`s: the `details.runs` of the last `subagent` tool result.
 #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 pub(crate) fn run_tree(json_stream: &str) -> Vec<RunNode> {
-    let mut last = Value::Null;
-    for line in json_stream.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if event["type"] == "tool_execution_end" && event["toolName"] == "subagent" {
-            last = event["result"]["details"]["runs"].clone();
-        }
-    }
+    let last = last_tree(json_stream);
     serde_json::from_value(if last.is_null() { json!([]) } else { last }).unwrap()
 }
 

@@ -426,7 +426,7 @@ fn dragging_draws_the_divider_lit_in_both_columns() {
     p.set_dragging(true);
     let buf = rendered(&mut p);
     let accent = Theme::default().color(Token::Accent);
-    for (x, glyph) in [(DIVIDER, "║"), (DIVIDER + 1, " ")] {
+    for (x, glyph) in [(DIVIDER, "┃"), (DIVIDER + 1, " ")] {
         assert_eq!(buf[(x, 4)].symbol(), glyph, "column {x} is the double line or blank");
         assert_eq!(buf[(x, 4)].fg, accent, "column {x} is the accent blue");
         assert!(buf[(x, 4)].modifier.contains(Modifier::BOLD), "column {x} is bold");
@@ -435,7 +435,7 @@ fn dragging_draws_the_divider_lit_in_both_columns() {
     let buf = rendered(&mut p);
     assert_eq!(
         buf[(DIVIDER, 4)].symbol(),
-        "║",
+        "┃",
         "the divider is a plain line once the drag is over"
     );
     assert_ne!(buf[(DIVIDER, 4)].fg, accent);
@@ -568,7 +568,7 @@ fn render_draws_the_divider_and_the_current_body() {
     let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), true);
     p.select_index(1);
     let buf = rendered(&mut p);
-    assert_eq!(buf[(DIVIDER, 5)].symbol(), "║");
+    assert_eq!(buf[(DIVIDER, 5)].symbol(), "┃");
     assert_eq!(buf[(DIVIDER + 1, 5)].symbol(), " ", "the divider takes two columns");
     assert_eq!(
         buf[(DIVIDER + 2, 2)].symbol(),
@@ -604,12 +604,12 @@ fn chrome_puts_the_header_rule_on_row_1_and_the_hint_on_the_last_row_at_60_and_3
         let rule = "─".repeat(usize::from(width - DIVIDER_COLS));
         assert!(rows[0].contains('a'), "header row at {width}");
         assert!(
-            rows[1].ends_with(&rule) && rows[1].starts_with('║'),
+            rows[1].ends_with(&rule) && rows[1].starts_with('┃'),
             "header rule is row 1 at {width}: {:?}",
             rows[1]
         );
         assert!(rows[2].contains('a'), "body starts under the rule at {width}");
-        assert_eq!(rows[8], format!("║ {rule}"), "foot rule above the hint at {width}");
+        assert_eq!(rows[8], format!("┃ {rule}"), "foot rule above the hint at {width}");
         let hint: String = rows[9].chars().skip(usize::from(DIVIDER_COLS)).collect();
         assert!(
             hint.starts_with("alt+0 settings"),
@@ -898,7 +898,7 @@ fn a_takeover_has_the_whole_width_and_no_divider() {
         Some(0),
         "the header starts at the screen's edge"
     );
-    assert_ne!(buf[(0, 3)].symbol(), "║", "no divider on the left");
+    assert_ne!(buf[(0, 3)].symbol(), "┃", "no divider on the left");
     let outcome = p.handle_mouse(click(0, 3));
     assert!(
         !matches!(outcome, MouseOutcome::Resize(_)),
@@ -973,7 +973,7 @@ fn select_and_mark_unseen_while_collapsed_keep_it_collapsed_and_the_rail_shows_t
 fn rail_renders_the_icons_and_the_expand_button() {
     let mut p = collapsed_five();
     let buf = rail_rendered(&mut p);
-    assert_eq!(buf[(57, 4)].symbol(), "║");
+    assert_eq!(buf[(57, 4)].symbol(), "┃");
     // The expand button is the rail's first row; the icons stack under it.
     assert_eq!(buf[(58, 0)].symbol(), "«");
     assert_eq!(buf[(58, 1)].symbol(), "A");
@@ -1424,4 +1424,58 @@ fn a_key_to_a_hidden_tab_puts_it_on_the_strip() {
         "alt+9's tab is drawn: {:?}",
         p.hits
     );
+}
+
+/// A view whose body is a picture under the text (see [`SideView::is_picture`]).
+#[derive(Default)]
+struct Picture {
+    shown: bool,
+}
+
+impl SideView for Picture {
+    fn id(&self) -> &'static str {
+        "picture"
+    }
+    fn title(&self) -> &'static str {
+        "Picture"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Browser
+    }
+    fn is_picture(&self) -> bool {
+        true
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {
+        self.shown = true;
+    }
+    fn hide_images(&mut self) {
+        self.shown = false;
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[test]
+fn no_other_text_is_written_over_a_picture() {
+    let mut panel = SidePanel::new(vec![Box::new(Fake::new("text")), Box::new(Picture::default())], false);
+    let area = Rect::new(0, 0, 60, 20);
+    let draw = |panel: &mut SidePanel| {
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf, &Theme::default(), Instant::now());
+        panel.view::<Picture>().unwrap().shown
+    };
+    assert!(panel.select("picture"));
+    assert!(panel.slide.is_none(), "no text slides out over it");
+    assert!(draw(&mut panel));
+    panel.set_focused(true);
+    panel.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(!draw(&mut panel), "the key list has the body for itself");
+    panel.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(draw(&mut panel), "and the picture comes back");
+    assert!(panel.select("text"));
+    assert!(panel.slide.is_none(), "no text slides in over it");
 }

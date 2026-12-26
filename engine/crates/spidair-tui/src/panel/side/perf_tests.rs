@@ -31,26 +31,22 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use spidair_session::{InboxItem, Speaker, Thread, ThreadLine};
 use spidair_subagents::{RunNode, RunStatus};
 use spidair_todo::{TodoItem, TodoState, TodoStatus};
 use spidair_types::ThinkingLevel;
 use stats_alloc::{Region, StatsAlloc};
 
 use crate::app::App;
-use crate::panel::browser::BrowserView;
 use crate::panel::changes::Baseline;
 use crate::panel::git::repos::Sources;
-use crate::panel::image::Caps;
-use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::bench_guard_tests::BENCH_TABS;
-use crate::panel::side::browser::BrowserSide;
+use crate::panel::side::board::{BoardView, Row};
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
-use crate::panel::side::inbox::{InboxView, List};
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
@@ -78,16 +74,13 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
     let view: Box<dyn SideView> = match id {
         "agents" => Box::new(agents_fixture(now)),
         "diagrams" => Box::new(diagrams_fixture()),
-        "browser" => Box::new(BrowserSide::new(BrowserView::with_caps(
-            PanelSettings::default().images,
-            Caps::default(),
-        ))),
+        "browser" => Box::new(LiveBrowser::default()),
         "files" => Box::new(files_fixture(now)),
         "git" => Box::new(git_fixture(now)),
         "notes" => Box::new(notes_fixture(now)),
         "todo" => Box::new(todo_fixture()),
         "jobs" => Box::new(jobs_fixture(now)),
-        "inbox" => Box::new(inbox_fixture()),
+        "board" => Box::new(board_fixture(now)),
         "settings" => Box::new(settings_fixture()),
         other => panic!("no bench fixture for the side tab `{other}`: add one to perf_tests.rs"),
     };
@@ -145,7 +138,7 @@ fn files_fixture(now: Instant) -> FilesView {
     let mut view = FilesView::new(PathBuf::new(), Baseline::default());
     assert!(view.go(&root), "the folder opens");
     settle(|| {
-        view.tick(now);
+        view.tick(now, true);
         !view.loading() && !view.is_empty()
     });
     view
@@ -194,7 +187,7 @@ fn notes_fixture(now: Instant) -> NotesView {
     view.set_icon_mode(IconMode::Unicode);
     view.set_dir(dir);
     settle(|| {
-        view.tick(now);
+        view.tick(now, true);
         view.count() == 500
     });
     view
@@ -278,31 +271,23 @@ fn settings_fixture() -> SettingsSide {
     view
 }
 
-/// 200 answer threads, half of them done, each with four lines of 300 characters.
-fn inbox_fixture() -> InboxView {
-    let day = 1_799_971_200_000u64;
-    let body = "a long reply that wraps over several rows of the column, with some words to break on ".repeat(4);
-    let items = (0..200u64)
-        .map(|i| {
-            let items = (0..4u64)
-                .map(|j| ThreadLine {
-                    from: if j % 2 == 0 { Speaker::You } else { Speaker::Me },
-                    at: day + i * 60_000 + j * 1000,
-                    source: None,
-                    text: body.clone(),
-                    explicit: false,
-                })
-                .collect();
-            InboxItem::Thread(Thread {
-                id: format!("thread-{i:03}"),
-                items,
-                done: i % 2 == 0,
-            })
-        })
-        .collect();
-    let mut view = InboxView::new();
-    view.set_items(items, day + 21 * 3_600_000, 0);
-    view.select_list(List::Answers);
+/// A repository with 120 change records, spread over the Board's seven rows, and a Board that has scanned them: what a
+/// shown Board draws.
+fn board_fixture(now: Instant) -> BoardView {
+    let root = leak_dir("board-bench");
+    git(&root, &["init", "-q"]);
+    let dir = root.join(crate::panel::side::board::CHANGES_DIR);
+    fs::create_dir_all(&dir).expect("changes dir");
+    for i in 0..120usize {
+        let status = Row::ALL[i % Row::ALL.len()].status();
+        let card =
+            format!("# Card {i}\n\nstatus: {status}\nsummary: a card of the bench\n\n## History\n- bench line\n");
+        fs::write(dir.join(format!("2026-12-{:02}-card-{i:03}.md", 1 + i % 28)), card).expect("write");
+    }
+    let mut view = BoardView::new();
+    view.set_cwd(root);
+    view.tick_shown(now, true);
+    view.settle();
     view
 }
 

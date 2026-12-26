@@ -288,9 +288,4 @@ mod tests {
         assert!(!valid_name("a/b"));
         assert!(!valid_name(&"x".repeat(65)));
     }
-
-    #[test]
-    fn builtin_provider_names_are_known() {
-        assert!(registry::builtin_providers().iter().any(|p| p == "anthropic"));
-    }
 }

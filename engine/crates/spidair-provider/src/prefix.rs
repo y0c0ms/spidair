@@ -75,15 +75,6 @@ impl Fingerprint {
     pub(crate) fn estimate(&self) -> u64 {
         self.components.iter().map(Component::tokens).sum()
     }
-
-    /// The estimated tokens of the tools and the system prompt: the part a change of the thinking setting keeps cached.
-    pub(crate) fn tools_and_system_tokens(&self) -> u64 {
-        self.components
-            .iter()
-            .filter(|c| matches!(c.kind, Kind::Tools | Kind::System))
-            .map(Component::tokens)
-            .sum()
-    }
 }
 
 /// The prefix of one request, as the provider reads it.
@@ -583,6 +574,13 @@ mod tests {
         let a = fingerprint(&json!({"model": "m", "system": SYSTEM}));
         assert_eq!(a.components[2].kind, Kind::System);
         assert_eq!(a.components[2].text, "\"s\"");
+        let b = fingerprint(&json!({"model": "m", "system": [{"type": "text", "text": SYSTEM}]}));
+        assert_eq!(b.components[2].kind, Kind::System);
+        assert_ne!(b.components[2].text, a.components[2].text);
+        assert_eq!(
+            b.settings, a.settings,
+            "the system prompt is not a setting in either form"
+        );
     }
 
     #[test]

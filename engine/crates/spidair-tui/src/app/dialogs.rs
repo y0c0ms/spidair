@@ -4,7 +4,7 @@
 //! requester waits for (an `Option`, a `bool`, a plan's whole outcome, a pick's command), and
 //! [`App::handle_ui`] is where a host's or an extension's [`UiRequest`] becomes one — the select, input, confirm and
 //! ask dialogs, the tool call's approval, and the widget, status and footer requests. [`App::approve_expired`] takes an
-//! approval's dialog down when its deadline passed, and [`App::drop_abandoned_inputs`] drops the inputs whose requester
+//! approval's dialog down when its deadline passed, and [`App::drop_abandoned`] drops the inputs and lists whose requester
 //! stopped waiting. The dialogs the app itself asks (the edit pane's discard confirms, `/plan`'s approval, the pastes)
 //! queue through the parent's own paths and only take their `Reply` variant from here.
 
@@ -57,18 +57,30 @@ pub(super) enum Reply {
     OpenNote {
         path: PathBuf,
         title: String,
+        /// The file the question named: the one a yes discards.
+        discard: PathBuf,
     },
     /// A file asked for while the pane's buffer had unsaved edits ([`App::open_edit_view`](App)): a yes opens it as the
     /// clean path would, anything else keeps the buffer.
-    OpenEditView(EditOpen),
+    OpenEditView {
+        open: EditOpen,
+        /// The file the question named.
+        discard: PathBuf,
+    },
     /// The edit pane's own `[`/`]`, asked about because the buffer had unsaved edits
     /// ([`App::switch_edit_view`](App)): a yes opens the file in the pane, anything else keeps the buffer.
     SwitchEdit {
         path: PathBuf,
+        /// The file the question named.
+        discard: PathBuf,
     },
     /// A file's tab closed with unsaved edits (its `×`, or a middle click): a yes drops the buffer with the tab,
     /// anything else keeps both ([`App::close_file_tab`](App)).
     CloseTab(PathBuf),
+    /// Quitting with unsaved file buffers: a yes quits ([`App::quit_request`](App)).
+    Quit,
+    /// A save held back because the file changed on disk ([`App::ask_save_conflict`](App)).
+    SaveConflict(PathBuf),
     /// The Jobs tab's `x` on background job `id`: a yes cancels it (see [`App::finish_dialog`]).
     StopJob(String),
     /// The Jobs tab's `x` on subagent run `id`: a yes stops it for good (see [`App::finish_dialog`]).
@@ -110,9 +122,11 @@ impl Reply {
                 | Self::Attach(_)
                 | Self::AttachPaste(..)
                 | Self::OpenNote { .. }
-                | Self::OpenEditView(..)
+                | Self::OpenEditView { .. }
                 | Self::SwitchEdit { .. }
                 | Self::CloseTab(_)
+                | Self::Quit
+                | Self::SaveConflict(_)
                 | Self::StopJob(_)
                 | Self::StopRun(_)
                 | Self::RunMessage(_),
@@ -130,10 +144,14 @@ impl App {
             .push_back((Dialog::Confirm(confirm), Reply::Confirm(reply)));
     }
 
-    /// An input whose requester stopped waiting (a login the browser finished) is not asked any more.
-    fn drop_abandoned_inputs(&mut self) {
-        self.dialogs
-            .retain(|(_, reply)| !matches!(reply, Reply::Input(tx) if tx.is_closed()));
+    /// An input or a list whose requester stopped waiting (a login the browser finished, a question the host answered by
+    /// itself because nobody was there) is not asked any more.
+    fn drop_abandoned(&mut self) {
+        self.dialogs.retain(|(_, reply)| match reply {
+            Reply::Input(tx) => !tx.is_closed(),
+            Reply::Select(tx) => !tx.is_closed(),
+            _ => true,
+        });
     }
 
     /// Queues `input` with its placeholder, masked for a secret.
@@ -172,7 +190,7 @@ impl App {
         match req {
             UiRequest::SetWidget { key, lines, placement } => self.widgets.set_widget(&key, lines, placement),
             UiRequest::SetRuns(runs) => self.set_runs(&runs, now),
-            UiRequest::SetInbox(items) => self.set_inbox(items, now),
+            UiRequest::SetInbox(items) => self.set_inbox(&items),
             UiRequest::SetStatus { key, text: Some(text) } => {
                 self.footer.data.statuses.insert(key, text);
             }
@@ -195,6 +213,11 @@ impl App {
     /// call itself was already denied by the bridge. Another approval queued behind it keeps its own dialog: the
     /// operator may be reading it, and its own deadline decides its fate.
     fn approve_expired(&mut self, id: ApprovalId, now: Instant) {
+        let front = |dialogs: &std::collections::VecDeque<(Dialog, Reply)>| matches!(dialogs.front(), Some((_, Reply::Approve(asked, ..))) if *asked == id);
+        // A key pressed for the question that just closed must not answer the one behind it.
+        if front(&self.dialogs) {
+            self.last_answer = Some((None, now));
+        }
         let mut expired = false;
         self.dialogs.retain(|(dialog, reply)| {
             let mine =
@@ -244,11 +267,22 @@ impl App {
         }
     }
 
+    /// The newer release the Settings tab offers (`None`: its button checks for one).
+    fn set_update(&mut self, version: Option<String>) {
+        if let Some(settings) = self.side.view_mut::<SettingsSide>() {
+            settings.set_update(version);
+        }
+    }
+
     /// Applies an extension UI request that arrived at `now`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per UI request, each one call; the open_view arm (VM-67) is the newest"
+    )]
     pub fn handle_ui(&mut self, req: UiRequest, now: Instant) {
         // Every request changes what is shown (a notice, a dialog): paint it now, not at the next key.
         self.dirty = true;
-        self.drop_abandoned_inputs();
+        self.drop_abandoned();
         match req {
             UiRequest::Notify { text, level } => self.widgets.notify(text, level, now),
             UiRequest::CacheBust { text } | UiRequest::Notice { text } => self.warning_notice(&text, now),
@@ -288,6 +322,10 @@ impl App {
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
             UiRequest::RestartCheck { text } => self.set_restart_check(text),
+            UiRequest::OpenView { name, reply } => {
+                let answer = self.open_view_named(&name);
+                let _ = reply.send(answer);
+            }
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.
             widget @ (UiRequest::SetWidget { .. }
             | UiRequest::SetRuns(_)
@@ -301,32 +339,41 @@ impl App {
             UiRequest::SetModelState(state) => self.prompt.set_model_state(state),
             UiRequest::SetThinkingLabel(label) => self.transcript.set_thinking_label(label),
             UiRequest::SetBudget(line) => self.footer.set_budget_line(line),
+            UiRequest::Voice(event) => self.voice_event(event, now),
+            UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),
+            UiRequest::SetUpdate(version) => self.set_update(version),
             UiRequest::ModelsRefreshed(refresh) => self.models_refreshed(*refresh),
             UiRequest::SetTodo(state) => self.show_todo(*state), // one arm; the state is computed by the host
             UiRequest::ReplaceTranscript(events) => self.replace_transcript(&events, now),
             UiRequest::SetFolder { cwd, attachments } => self.set_folder(cwd, attachments),
+            UiRequest::SetJobsShell(program) => self.set_jobs_shell(program),
             UiRequest::AppendHistory(events) => self.load_history(events, now),
+            UiRequest::OlderHistory(source) => self.transcript.set_older(source),
             UiRequest::PrefillEditor(text) => {
-                if self.editor.is_empty() {
-                    self.editor.set_text(&text);
-                }
+                // Ahead of what was typed meanwhile: neither is lost.
+                let typed = self.editor.text();
+                let draft = if typed.trim().is_empty() {
+                    text
+                } else {
+                    format!("{text}\n\n{typed}")
+                };
+                self.editor.set_text(&draft);
             }
+            UiRequest::ReturnPrompt(text) => self.put_back(&[text]),
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),
             UiRequest::SetResume(data) => self.set_resume(*data),
+            UiRequest::SetSkills(data) => self.set_skills(*data),
             UiRequest::ResumeDeleted { path, result } => self.resume_deleted(&path, result),
             UiRequest::SessionSwitched => self.stop_shell(),
             UiRequest::ResumeRenamed { path, name, result } => self.resume_renamed(&path, &name, result),
             UiRequest::SetResumePreview { path, result } => self.resume_preview(&path, result),
             UiRequest::Browser { request, reply } => _ = reply.send(self.browser_request(request)),
-            UiRequest::ImportProviders(update) => {
-                if let Some(crate::overlay::Overlay::Import(panel)) = self.overlay.as_mut() {
-                    panel.update(update);
-                }
-            }
+            UiRequest::ImportProviders(update) => self.set_import(update),
             UiRequest::Handover(handover) => self.handover = Some(handover),
+            UiRequest::SetMcp(data) => self.set_mcp(*data),
         }
         self.dirty = true;
     }

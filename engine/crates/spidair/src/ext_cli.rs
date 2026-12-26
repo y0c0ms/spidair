@@ -6,9 +6,9 @@
 //! `$SPIDAIR_EXTENSIONS_DIR`, else `~/.config/spidair/extensions`. Settings values are not secret, but file contents
 //! are never printed: errors name the file only.
 
-use std::path::{Path, PathBuf};
+use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::{env, fs, io};
 
 use semver::Version;
 use serde_json::{Map, Value};
@@ -17,6 +17,7 @@ use spidair_extmgr::{
     Entry, ExtConfig, ExtState, Finding, Level, Loaded, Manifest, Origin, Scanned, builtin_manifests, diagnose,
     discover_user, resolve, validate_settings,
 };
+use spidair_types::settings_file::{self, FileKind};
 
 use crate::args::ExtCommand;
 use crate::{ext_build, ext_install, ext_port};
@@ -114,18 +115,30 @@ impl Setup {
         resolve(&self.builtin, &self.user, config, &host_version(), &compiled)
     }
 
-    /// The settings root object and the `nativeExtensions` config read from it.
-    pub(crate) fn config(&self) -> Result<(Map<String, Value>, ExtConfig), String> {
-        let root = read_root(&self.settings_path)?;
-        let config = ExtConfig::from_settings_value(&Value::Object(root.clone()))
-            .map_err(|e| format!("{}: nativeExtensions: {e}", self.settings_path.display()))?;
-        Ok((root, config))
+    /// The `nativeExtensions` config of the settings.
+    pub(crate) fn config(&self) -> Result<ExtConfig, String> {
+        self.config_in(settings_file::read_object(&self.settings_path)?)
     }
 
-    /// Writes `config` into the `nativeExtensions` key of `root`, keeping the other keys (atomic: temp file, then rename).
-    pub(crate) fn save(&self, root: Map<String, Value>, config: &ExtConfig) -> Result<(), String> {
-        let value = config.into_settings_value(Value::Object(root));
-        write_atomic(&self.settings_path, &value)
+    fn config_in(&self, root: Map<String, Value>) -> Result<ExtConfig, String> {
+        ExtConfig::from_settings_value(&Value::Object(root))
+            .map_err(|e| format!("{}: nativeExtensions: {e}", self.settings_path.display()))
+    }
+
+    /// Lets `change` change the `nativeExtensions` config the settings have now, and saves it when it is another one after
+    /// that. The other keys stay. Returns the config and the result of `change`.
+    fn change<R>(&self, change: impl FnOnce(&mut ExtConfig) -> Result<R, String>) -> Result<(ExtConfig, R), String> {
+        settings_file::change_object(&self.settings_path, FileKind::Settings, |root| {
+            let before = self.config_in(root.clone())?;
+            let mut config = before.clone();
+            let result = change(&mut config)?;
+            if config != before
+                && let Value::Object(new) = config.into_settings_value(Value::Object(root.clone()))
+            {
+                *root = new;
+            }
+            Ok((config, result))
+        })
     }
 }
 
@@ -171,38 +184,9 @@ pub(crate) fn extensions_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".config").join("spidair").join("extensions"))
 }
 
-/// The root object of `settings.json`; a missing file is an empty object. A file that is not an object is an error.
-pub(crate) fn read_root(path: &Path) -> Result<Map<String, Value>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-        Ok(Value::Object(map)) => Ok(map),
-        Ok(_) => Err(format!("{} is not a JSON object", path.display())),
-        Err(e) => Err(format!("{} is not valid JSON: {e}", path.display())),
-    }
-}
-
-/// Writes `value` to `path` through a temp file in the same directory, then renames it over `path`.
-pub(crate) fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let mut text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    text.push('\n');
-    let written = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path));
-    written.map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot write {}: {e}", path.display())
-    })
-}
-
 fn list(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
-    let (_, config) = setup.config()?;
+    let config = setup.config()?;
     let mut rows = vec![["ID", "VERSION", "STATE", "SOURCE", "DEFAULT-ON"].map(str::to_string)];
     for entry in setup.entries(&config) {
         let manifest = setup
@@ -250,16 +234,14 @@ fn switch(id: &str, on: bool, user_manifests: &[&'static str]) -> Result<ExitCod
     }
     let setup = Setup::load(user_manifests)?;
     setup.known(id)?;
-    let (root, mut config) = setup.config()?;
-    let before = config.clone();
-    if on {
-        config.disabled.retain(|d| d != id);
-    } else if !config.disabled.iter().any(|d| d == id) {
-        config.disabled.push(id.to_string());
-    }
-    if config != before {
-        setup.save(root, &config)?;
-    }
+    let (config, ()) = setup.change(|config| {
+        if on {
+            config.disabled.retain(|d| d != id);
+        } else if !config.disabled.iter().any(|d| d == id) {
+            config.disabled.push(id.to_string());
+        }
+        Ok(())
+    })?;
     let state = setup
         .entries(&config)
         .into_iter()
@@ -273,7 +255,7 @@ fn switch(id: &str, on: bool, user_manifests: &[&'static str]) -> Result<ExitCod
 fn show_settings(id: &str, user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
     let scanned = setup.known(id)?;
-    let (_, config) = setup.config()?;
+    let config = setup.config()?;
     let settings = config.settings.get(id).cloned().unwrap_or_default();
     let object = Value::Object(settings.clone());
     println!("{}", serde_json::to_string_pretty(&object).map_err(|e| e.to_string())?);
@@ -286,13 +268,14 @@ fn show_settings(id: &str, user_manifests: &[&'static str]) -> Result<ExitCode, 
 fn set_setting(id: &str, key: &str, raw: &str, user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
     let scanned = setup.known(id)?;
-    let (root, mut config) = setup.config()?;
     let value: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
-    let mut settings = config.settings.get(id).cloned().unwrap_or_default();
-    settings.insert(key.to_string(), value);
-    check(scanned, &settings)?;
-    config.settings.insert(id.to_string(), settings.clone());
-    setup.save(root, &config)?;
+    let (_, settings) = setup.change(|config| {
+        let mut settings = config.settings.get(id).cloned().unwrap_or_default();
+        settings.insert(key.to_string(), value);
+        check(scanned, &settings)?;
+        config.settings.insert(id.to_string(), settings.clone());
+        Ok(settings)
+    })?;
     println!(
         "{}",
         serde_json::to_string_pretty(&Value::Object(settings)).map_err(|e| e.to_string())?
@@ -313,7 +296,7 @@ fn check(scanned: &Scanned, settings: &Map<String, Value>) -> Result<(), String>
 /// `browser (gemini_answer)` row (see [`browser_row`]). A missing browser is a warning, not a failure.
 fn doctor(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
-    let (_, config) = setup.config()?;
+    let config = setup.config()?;
     let findings = diagnose(&setup.builtin, &setup.user, &config, &host_version());
     let failed = findings.iter().any(|f| f.level == Level::Error);
     if findings.is_empty() {
@@ -340,7 +323,10 @@ fn browser_row() -> Result<String, String> {
     Ok(
         match spidair_search::gemini::GeminiPool::browser_path(cfg.browser.as_deref()) {
             Some(path) => format!("ok: browser (gemini_answer): {}", path.display()),
-            None => "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER".to_owned(),
+            None => cfg.browser.as_deref().map_or_else(
+                || "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER".to_owned(),
+                |browser| format!("warning: browser (gemini_answer): {} is not there", browser.display()),
+            ),
         },
     )
 }
@@ -362,4 +348,49 @@ fn finding_line(finding: &Finding) -> String {
     };
     let extension = finding.extension.as_deref().unwrap_or("-");
     format!("{level}: {extension}: {}", finding.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Sessions and commands change the extensions, a pack and another setting at once: nothing of any of them is lost.
+    #[test]
+    fn changes_of_the_settings_at_the_same_time_all_stay() {
+        const ROUNDS: usize = 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let setup = &Setup {
+            settings_path: dir.path().join("settings"),
+            builtin: Vec::new(),
+            user: Vec::new(),
+            compiled: Vec::new(),
+        };
+        let path = &setup.settings_path;
+        let switch_off = |id: String| {
+            let off = setup.change(|config| {
+                config.disabled.push(id);
+                Ok(())
+            });
+            off.expect("an extension is switched off");
+        };
+        let add_pack = |round: usize| {
+            crate::packs::set_in(path, &format!("pack-{round}"), true).expect("a pack");
+        };
+        let set_other = |round: usize| {
+            let key = ["other".to_owned(), round.to_string()];
+            crate::cmd_io::save_setting_in(path, &key, json!(true)).expect("a setting");
+        };
+        std::thread::scope(|scope| {
+            for writer in 0..3 {
+                scope.spawn(move || (0..ROUNDS).for_each(|round| switch_off(format!("{writer}-{round}"))));
+            }
+            scope.spawn(move || (0..ROUNDS).for_each(add_pack));
+            scope.spawn(move || (0..ROUNDS).for_each(set_other));
+        });
+        let root = settings_file::read_object(path).expect("reads back");
+        assert_eq!(setup.config().expect("the config").disabled.len(), 3 * ROUNDS);
+        assert_eq!(root["packs"].as_array().map(Vec::len), Some(ROUNDS));
+        assert_eq!(root["other"].as_object().map(Map::len), Some(ROUNDS));
+    }
 }

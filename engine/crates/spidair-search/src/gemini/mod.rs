@@ -137,6 +137,12 @@ impl GeminiPool {
         platform::find_browser(self.inner.opts.browser.as_deref()).is_none()
     }
 
+    /// Why the tool cannot run: `None` when its browser is there.
+    pub(crate) fn browser_unavailable(&self) -> Option<String> {
+        self.browser_missing()
+            .then(|| platform::missing_reason(self.inner.opts.browser.as_deref()))
+    }
+
     pub(crate) fn with_opts(opts: Opts) -> Self {
         let state = State {
             cache: Cache::new(cache::TTL, cache::CAP),
@@ -354,6 +360,12 @@ impl Inner {
             () = cancel.cancelled() => return Err(SearchError::Cancelled),
             p = Arc::clone(&self.slots).acquire_owned() => p.map_err(|_| SearchError::Unavailable("pool closed".into()))?,
         };
+        if let Some(left) = self.lock().cooldown.remaining(Instant::now()) {
+            return Err(SearchError::Blocked(format!(
+                "Gemini paused for {} s after a limit message",
+                left.as_secs()
+            )));
+        }
         let mut lease = Lease::new(self, permit);
         self.ask_on_tab(&mut lease, key, question, cancel, start).await
     }
@@ -485,9 +497,9 @@ impl Inner {
     }
 
     async fn launch(self: &Arc<Self>) -> Result<Running, SearchError> {
-        let exe = platform::find_browser(self.opts.browser.as_deref()).ok_or_else(|| {
-            SearchError::Unavailable("no Chrome or Chromium found (set `browser` or SPIDAIR_BROWSER)".into())
-        })?;
+        let configured = self.opts.browser.as_deref();
+        let exe = platform::find_browser(configured)
+            .ok_or_else(|| SearchError::Unavailable(platform::missing_reason(configured)))?;
         let session = browser::launch(&exe, &self.opts.profile, self.opts.launch_timeout).await?;
         let url = self.app_url();
         let open = (0..self.opts.tabs).map(|_| tokio::time::timeout(TAB_OPEN, session.open_tab(&url)));

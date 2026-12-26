@@ -67,6 +67,12 @@ impl State {
         Duration::from_millis(delay)
     }
 
+    /// How many search starts are booked in the pacing history (tests).
+    #[cfg(test)]
+    pub(crate) fn starts_count(&self) -> usize {
+        self.starts_ms.len()
+    }
+
     /// A search succeeded: the cooldown step starts over. The pacing history stays.
     pub(crate) fn succeed(&mut self) {
         self.strikes = 0;
@@ -124,19 +130,31 @@ pub(crate) fn load(path: &Path) -> State {
     })
 }
 
-/// Writes the state atomically (a temp file in the same directory, then rename). Failure is logged only.
-pub(crate) fn save(path: &Path, state: &State) {
-    if let Err(e) = write_atomic(path, state) {
+/// Takes the write lock of `path`, making its directory first when needed.
+fn write_lock(path: &Path) -> Option<spidair_types::WriteLock> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _ = std::fs::create_dir_all(dir);
+    spidair_types::lock_for_write(path).ok()
+}
+
+fn note_save_error(path: &Path, result: std::io::Result<()>) {
+    if let Err(e) = result {
         log_line(&format!("cannot save DuckDuckGo state to {}: {e}", path.display()));
     }
 }
 
+/// Writes the state atomically (a temp file in the same directory, then rename). Failure is logged only.
+#[cfg(test)]
+pub(crate) fn save(path: &Path, state: &State) {
+    let _lock = write_lock(path);
+    note_save_error(path, write_atomic(path, state));
+}
+
+/// Atomic write; the caller holds the write lock.
 fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-    // The write lock keeps two processes from renaming onto the state file at once.
-    let _lock = spidair_types::lock_for_write(path)?;
     let tmp = spidair_types::temp_beside(path);
     let result = std::fs::write(&tmp, bytes).and_then(|()| spidair_types::replace_file(&tmp, path));
     if result.is_err() {
@@ -145,16 +163,19 @@ fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
     result
 }
 
-/// Loads the state, applies `op` to it and saves it. Returns what `op` returns.
+/// Loads the state, applies `op` to it and saves it, the lock held from the read to the rename. Returns what `op`
+/// returns.
 fn update<T>(path: &Path, op: impl FnOnce(&mut State) -> T) -> T {
+    let _lock = write_lock(path);
     let mut state = load(path);
     let out = op(&mut state);
-    save(path, &state);
+    note_save_error(path, write_atomic(path, &state));
     out
 }
 
 /// Before a `DuckDuckGo` search starts at `now`: refuses while cooling down, else books the start and saves it.
 pub(crate) fn gate(path: &Path, now: u64) -> Gate {
+    let _lock = write_lock(path);
     let mut state = load(path);
     if let Some((left, reason)) = state.cooling(now) {
         return Gate::Cooling {
@@ -165,8 +186,13 @@ pub(crate) fn gate(path: &Path, now: u64) -> Gate {
     let Some(wait) = state.admit(now) else {
         return Gate::RateLimited;
     };
-    save(path, &state);
+    note_save_error(path, write_atomic(path, &state));
     Gate::Wait(wait)
+}
+
+/// The cooldown left at `now`, without booking anything.
+pub(crate) fn cooling(path: &Path, now: u64) -> Option<(Duration, String)> {
+    load(path).cooling(now).map(|(left, reason)| (left, reason.to_owned()))
 }
 
 /// `DuckDuckGo` blocked us at `now`: starts the next cooldown and saves it. Returns the cooldown.
@@ -321,12 +347,53 @@ mod tests {
     }
 
     #[test]
+    fn a_state_that_cannot_be_saved_is_logged() {
+        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        record_block(&blocker.join("x.json"), T0, "captcha");
+        let lines = LINES.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.starts_with("cannot save DuckDuckGo state to ")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn a_wait_of_exactly_the_maximum_is_still_admitted() {
         let mut st = State::default();
         assert_eq!(st.admit(T0), Some(Duration::ZERO));
         assert_eq!(st.admit(T0), Some(Duration::from_secs(10)));
         // The next slot is 20 s after T0: 15 s from 5 s after T0, which is exactly the longest wait.
         assert_eq!(st.admit(T0 + 5 * SEC), Some(Duration::from_secs(15)));
+    }
+
+    fn gate_at(path: &Path, barrier: &std::sync::Barrier) -> Gate {
+        barrier.wait();
+        gate(path, T0)
+    }
+
+    #[test]
+    fn eight_threads_gating_at_once_book_at_most_one_immediate_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        let barrier = std::sync::Barrier::new(8);
+        let got: Vec<Gate> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8).map(|_| s.spawn(|| gate_at(&path, &barrier))).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let immediate = got.iter().filter(|g| **g == Gate::Wait(Duration::ZERO)).count();
+        assert_eq!(immediate, 1, "{got:?}");
+        assert!(
+            got.iter().all(|g| match g {
+                Gate::Wait(d) => *d <= Duration::from_secs(15),
+                Gate::RateLimited => true,
+                Gate::Cooling { .. } => false,
+            }),
+            "{got:?}"
+        );
     }
 
     #[test]

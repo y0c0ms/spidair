@@ -64,6 +64,8 @@ pub enum Action {
     /// Alt+M: the next main view — the Agent's transcript, the files open in the edit pane, a run's transcript — wrapping
     /// (not a Pi binding; alt+0 is the side panel's focus key).
     CycleMainView,
+    /// Alt+Shift+B: shows the Board at full width; on the Board, toggles its full width.
+    OpenBoard,
 }
 
 impl Action {
@@ -102,7 +104,7 @@ pub const TABLE: &[Row] = &[
         action: Action::Interrupt,
         name: "app.interrupt",
         keys: &["escape"],
-        description: "Abort the running turn; twice on an empty editor, open /tree",
+        description: "Interrupt the running tool; twice stops the run; idle, twice opens /tree",
     },
     Row {
         action: Action::Clear,
@@ -204,7 +206,7 @@ pub const TABLE: &[Row] = &[
         action: Action::ScrollEnd,
         name: "app.transcript.end",
         keys: &["ctrl+end"],
-        description: "Jump to the newest output",
+        description: "Jump to the newest output (so does End, once the cursor is at the end of the line)",
     },
     Row {
         action: Action::ToggleSidePanel,
@@ -223,6 +225,12 @@ pub const TABLE: &[Row] = &[
         name: "app.mainView.cycle",
         keys: &["alt+m"],
         description: "Next main view: the Agent, an open file, a run's transcript (wraps)",
+    },
+    Row {
+        action: Action::OpenBoard,
+        name: "app.board.open",
+        keys: &["shift+alt+b"],
+        description: "Show the Board tab at full width (on the Board: back to the panel's width)",
     },
 ];
 
@@ -282,8 +290,7 @@ pub enum PanelAction {
     PageDown,
     /// Ctrl+X: stop the agent while it drives the browser, resume it while it is paused.
     StopBrowser,
-    /// F6 or Ctrl+L: focus the browser's URL line (Enter navigates, Esc cancels). Ctrl+L only while the page view or the
-    /// URL line has the keys; otherwise it stays the model selector.
+    /// F6: show the Browser tab and go to the browser's address bar.
     FocusUrl,
     /// j, k, ↑ or ↓ (a panel tab): move the cursor by one row. The view takes it.
     Move,
@@ -367,7 +374,7 @@ pub const PANEL: &[PanelRow] = &[
         keys: &[
             "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
         ],
-        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Inbox: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
+        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Board: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
     },
     PanelRow {
         action: PanelAction::Narrow,
@@ -445,13 +452,7 @@ pub const PANEL: &[PanelRow] = &[
         action: PanelAction::FocusUrl,
         context: PanelContext::Browser,
         keys: &["f6"],
-        description: "Edit the browser's URL (Enter goes, Esc cancels). In the view: Alt+Left/Right, Ctrl+R",
-    },
-    PanelRow {
-        action: PanelAction::FocusUrl,
-        context: PanelContext::Browser,
-        keys: &["ctrl+l"],
-        description: "Edit the browser's URL while the page or URL line has the keys (else the model selector)",
+        description: "Go to the browser's address bar (the browser then has every key until ctrl+\\)",
     },
     PanelRow {
         action: PanelAction::OpenRun,
@@ -820,7 +821,7 @@ mod tests {
         );
         assert_eq!(panel_action(stop, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(stop), None);
-        browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context();
+        browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector();
     }
 
     /// Shift+←/→ and h/l scroll a diagram sideways; the plain arrows keep stepping, and the keys are not panel keys
@@ -858,15 +859,15 @@ mod tests {
         );
     }
 
-    /// F6 is the browser's URL line; Ctrl+L is the URL line too in the browser context (the app takes it only while the
-    /// page or the URL line has the keys), and the model selector everywhere else.
-    fn browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context() {
+    /// F6 goes to the browser's address bar; Ctrl+L is the model selector (the browser gets it as its own key while it has
+    /// the keys, before this table).
+    fn browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector() {
         let url = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
         assert_eq!(panel_action(url, PanelContext::Browser), Some(PanelAction::FocusUrl));
         assert_eq!(panel_action(url, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(url), None);
         let model = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
-        assert_eq!(panel_action(model, PanelContext::Browser), Some(PanelAction::FocusUrl));
+        assert_eq!(panel_action(model, PanelContext::Browser), None);
         assert_eq!(panel_action(model, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(model), Some(Action::SelectModel));
     }
@@ -884,8 +885,7 @@ mod tests {
             })
             .collect();
         shadowed.sort_unstable();
-        // Ctrl+L is the URL line while the page or the URL line has the keys (the app checks); else /model.
-        assert_eq!(shadowed, ["ctrl+l"]);
+        assert_eq!(shadowed, Vec::<&str>::new());
     }
 
     #[test]

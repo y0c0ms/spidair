@@ -9,6 +9,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use spidair_image::Fit;
+
 use super::{App, AppCommand, Reply};
 use crate::clipboard_image::{self, ClipboardImage};
 use crate::clipboard_paste::{Contents, FileAction, file_actions};
@@ -70,12 +72,30 @@ impl App {
         self.dirty = true;
     }
 
-    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice.
+    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice. An image over
+    /// the attach limits is scaled first (the marker says so); one that cannot be scaled is not attached.
     pub(super) fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
-        match clipboard_image::save(image) {
-            Ok(path) => {
-                self.editor.insert_image(&path.display().to_string());
+        let (image, note) = match spidair_image::fit(&image.bytes, spidair_image::ATTACH) {
+            Fit::Unchanged => (image.clone(), None),
+            Fit::Scaled(scaled) => {
+                let note = scaled.label();
+                let image = ClipboardImage {
+                    bytes: scaled.bytes,
+                    mime: scaled.kind.mime().into(),
+                };
+                (image, Some(note))
             }
+            Fit::Unscalable => {
+                self.widgets.notify(
+                    "Image not attached: it is over the size limit and only PNG and JPEG are scaled to it",
+                    Level::Error,
+                    now,
+                );
+                return;
+            }
+        };
+        match clipboard_image::save(&image) {
+            Ok(path) => self.editor.insert_image(&path.display().to_string(), note.as_deref()),
             Err(e) => self
                 .widgets
                 .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
@@ -107,7 +127,8 @@ impl App {
     /// A paste into the prompt (the editor, not a dialog). A big one is not inserted yet: it is offered as a file, and
     /// the answer inserts it (see [`Self::answer_paste`]). Any other paste is inserted at once.
     pub(super) fn paste_into_prompt(&mut self, text: &str, now: Instant) {
-        if !self.offers_paste(text) {
+        // A plan's feedback box takes a paste as it is: a question about a file would wait unseen behind the plan's dialog.
+        if self.plan_feedback() || !self.offers_paste(text) {
             self.editor.handle_paste(text);
         } else if !self.paste_file.ask {
             self.attach_paste(text, now);
@@ -184,14 +205,6 @@ impl App {
         follow_up: bool,
         now: Instant,
     ) -> Option<AppCommand> {
-        // The reply chip's thread takes the message: the host links it and sends the text with the question.
-        if let Some(chip) = self.reply.take() {
-            self.sync_reply_chip();
-            return Some(AppCommand::ReplyThread {
-                thread: chip.thread,
-                text,
-            });
-        }
         let cfg = &self.paste_file;
         let skip = !cfg.enabled || commands::is_command_line(&text);
         let blocks = if skip {
@@ -200,11 +213,11 @@ impl App {
             paste_file::find_blocks(&text, pastes, cfg.min_lines)
         };
         if blocks.is_empty() {
-            return Some(prompt_command(text, self.running, follow_up));
+            return Some(self.typed_prompt(text, follow_up));
         }
         if !self.paste_file.ask {
             let text = self.attached_text(&text, &blocks, now);
-            return Some(prompt_command(text, self.running, follow_up));
+            return Some(self.typed_prompt(text, follow_up));
         }
         let items = [ATTACH_OPTION, INLINE_OPTION].map(|label| SelectItem {
             label: label.to_owned(),
@@ -224,13 +237,19 @@ impl App {
     /// The attach dialog's answer: Attach (item 0) saves the blocks; anything else (Send inline, Esc) sends the prompt
     /// as it is.
     pub(super) fn answer_attach(&mut self, offer: Offer, outcome: &DialogOutcome, now: Instant) -> AppCommand {
-        self.transcript.scroll_to_bottom();
         let text = if *outcome == DialogOutcome::Selected(0) {
             self.attached_text(&offer.text, &offer.blocks, now)
         } else {
             offer.text
         };
-        prompt_command(text, self.running, offer.follow_up)
+        self.typed_prompt(text, offer.follow_up)
+    }
+
+    /// The command that sends a message the operator typed. It is the one thing that takes a scrolled-up chat to its end:
+    /// a program's line, a slash command and whatever the agent or the host adds leave the view where it is.
+    fn typed_prompt(&mut self, text: String, follow_up: bool) -> AppCommand {
+        self.transcript.scroll_to_bottom();
+        prompt_command(text, self.running, follow_up)
     }
 
     /// The prompt with the blocks saved and replaced by their reference lines. A save that fails notes the error and

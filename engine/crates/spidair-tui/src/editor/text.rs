@@ -175,6 +175,9 @@ mod tests {
         assert_eq!(rows("中文字符", 5), ["中文", "字符"]);
         assert_eq!(rows("", 5), [""]);
         assert_eq!(rows("中", 1), ["中"]);
+        // A last space that fits, or one wider than the room, opens no empty row after it.
+        assert_eq!(rows("hello ", 6), ["hello "]);
+        assert_eq!(rows("\u{3000}", 1), ["\u{3000}"]);
     }
 
     #[test]

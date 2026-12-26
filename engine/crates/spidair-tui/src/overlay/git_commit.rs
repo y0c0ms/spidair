@@ -62,7 +62,7 @@ impl Verb {
     fn hint(self) -> &'static str {
         match self {
             Self::Commit => "enter commit · ctrl+enter commit & push · esc cancel",
-            Self::Push => "enter push · p pulls · esc cancel",
+            Self::Push => "enter push · esc cancel",
             Self::Pull => "enter pull · esc cancel",
         }
     }
@@ -218,6 +218,19 @@ impl GitBox {
                 None => BoxKey::Ignored,
             },
         }
+    }
+
+    /// The commit of `message` landed: the toggles go off and the box empties, unless something else was typed while it
+    /// ran; that text stays as the next message. True when the box emptied.
+    pub(crate) fn committed(&mut self, message: &str) -> bool {
+        if self.message().trim() == message {
+            *self = Self::commit();
+            return true;
+        }
+        self.amend = false;
+        self.signoff = false;
+        self.error = None;
+        false
     }
 
     /// The amend and sign-off toggles of the commit box, as `(amend, signoff)`.
@@ -426,9 +439,7 @@ impl GitBox {
         let x = rect
             .right()
             .saturating_sub(u16::try_from(width + 1).unwrap_or(u16::MAX));
-        let back = theme
-            .bg(Token::Accent)
-            .patch(theme.fg(Token::Text).add_modifier(Modifier::BOLD));
+        let back = theme.filled(Token::Accent);
         buf.set_stringn(x, rect.y, verb, width, back);
     }
 }

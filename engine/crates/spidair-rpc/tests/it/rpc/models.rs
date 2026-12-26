@@ -1,11 +1,19 @@
 //! Models and thinking levels: `set_model`, `get_available_models`, `set_thinking_level`,
 //! `get_available_thinking_levels`, `cycle_thinking_level`.
 
+use std::sync::Arc;
+
 use serde_json::json;
 
-use spidair_testkit::mock_anthropic::Reply;
+use spidair_agent::{Agent, AgentConfig};
+use spidair_rpc::Host;
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
+use spidair_types::{BoxFuture, Model, Provider, ThinkingLevel, UserMessage};
 
-use super::harness::{MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig};
+use super::harness::{
+    MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig, real_provider, start_model,
+    start_with_host,
+};
 
 #[tokio::test]
 async fn set_model_switches_to_a_model_of_the_same_provider() {
@@ -119,6 +127,86 @@ async fn set_thinking_level_is_refused_once_a_request_has_fixed_the_effort() {
         state["data"]["thinkingLevel"], "medium",
         "a refused change changes nothing"
     );
+}
+
+/// A host whose session takes its time to record a level: with `prompts`, a whole prompt runs meanwhile. `fails`: then it
+/// cannot record it.
+struct SlowRecord {
+    agent: Agent,
+    prompts: bool,
+    fails: bool,
+}
+
+impl Host for SlowRecord {
+    fn available_models(&self) -> Vec<Model> {
+        Vec::new()
+    }
+
+    fn provider_for(&self, _model: &Model) -> Result<Arc<dyn Provider>, String> {
+        Err("not asked here".into())
+    }
+
+    fn record_thinking(&self, _level: ThinkingLevel) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            if self.prompts {
+                self.agent.prompt(UserMessage::new("sent just before")).await;
+            }
+            if self.fails {
+                Err("the disk is full".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// The answer to `set_thinking_level high` with a [`SlowRecord`] host, the level in force and the effort of the session's
+/// requests afterwards.
+async fn high_on_a_slow_record(
+    prompts: bool,
+    fails: bool,
+) -> (serde_json::Value, ThinkingLevel, Option<ThinkingLevel>) {
+    let mock = MockAnthropic::start(vec![Reply::Text("hello".into())]).await;
+    let model = start_model(&mock.base_url());
+    let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
+    agent.set_thinking(ThinkingLevel::Medium);
+    let host = SlowRecord {
+        agent: agent.clone(),
+        prompts,
+        fails,
+    };
+    let mut rig = start_with_host(agent.clone(), Arc::new(host), None);
+    rig.client
+        .send(r#"{"id":"t","type":"set_thinking_level","level":"high"}"#)
+        .await;
+    let lines = rig.client.read_until(|v| v["command"] == "set_thinking_level").await;
+    let reply = lines.last().cloned().unwrap_or_default();
+    (reply, agent.config().thinking, agent.request_thinking())
+}
+
+#[tokio::test]
+async fn a_level_set_while_a_prompt_starts_is_the_level_its_request_sends() {
+    let (reply, level, sent) = high_on_a_slow_record(true, false).await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!((level, sent), (ThinkingLevel::High, Some(ThinkingLevel::High)));
+}
+
+#[tokio::test]
+async fn a_level_that_was_not_recorded_but_sent_stays_the_level_in_force() {
+    let (reply, level, sent) = high_on_a_slow_record(true, true).await;
+    assert_eq!(reply["success"], false, "{reply}");
+    // The effort of the session is fixed at the new level: the one shown is the one its requests send.
+    assert_eq!((level, sent), (ThinkingLevel::High, Some(ThinkingLevel::High)));
+}
+
+#[tokio::test]
+async fn a_level_that_cannot_be_recorded_is_taken_back() {
+    let (reply, level, sent) = high_on_a_slow_record(false, true).await;
+    assert_eq!(
+        (&reply["success"], &reply["error"]),
+        (&json!(false), &json!("the disk is full"))
+    );
+    assert_eq!((level, sent), (ThinkingLevel::Medium, None));
 }
 
 #[tokio::test]

@@ -65,13 +65,16 @@ impl App {
                 return true;
             }
         }
-        let Some(held) = self.slash.take() else {
-            return false;
-        };
-        for held_key in held.keys {
+        self.replay_slash(now);
+        self.side_key(key, now)
+    }
+
+    /// Gives the column the keys held after a `/`: they were not a command's name. A paste does this too, so it lands in
+    /// the filter the `/` opens.
+    pub(super) fn replay_slash(&mut self, now: Instant) {
+        for held_key in self.slash.take().into_iter().flat_map(|held| held.keys) {
             self.side_key_now(held_key, now);
         }
-        self.side_key(key, now)
     }
 
     /// The held `/` when the column loses the keys (a click elsewhere): its keys go to the prompt, as typed.

@@ -6,6 +6,7 @@ mod kill;
 mod learned;
 mod redteam;
 mod referenced;
+mod rescue;
 mod sent;
 mod settings;
 mod spec_b13;

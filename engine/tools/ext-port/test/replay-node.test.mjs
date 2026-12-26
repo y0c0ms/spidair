@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -413,5 +413,56 @@ test("the clock: Date.now is the original after replayNode returns, and after a 
     assert.equal(Date.now, original);
   } finally {
     t.cleanup();
+  }
+});
+
+test("an extension may import when a handler runs, load asynchronously, and lie beside a dangling link", async () => {
+  const t = tempExt(
+    `export default async function (pi: any) {
+  await Promise.resolve();
+  pi.on("x", async () => (await import("./later.ts")).v);
+}`,
+    '{"event":"x","payload":{}}\n',
+  );
+  try {
+    writeFileSync(join(t.dir, "later.ts"), "export const v: number = 7;");
+    symlinkSync(join(t.dir, "gone"), join(t.dir, "dangling"));
+    const [line] = await replayNode(t.dir, t.eventsText);
+    assert.deepEqual(line, { event: "x", returns: [7], effects: [] });
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("the CLI ends when the extension left a timer running, with all of its output written", () => {
+  const t = tempExt(
+    `export default function (pi: any) {
+  setInterval(() => {}, 1000);
+  pi.on("x", () => "y".repeat(300000));
+}`,
+    "",
+  );
+  try {
+    const events = join(t.dir, "events.jsonl");
+    writeFileSync(events, '{"event":"x","payload":{}}\n');
+    const out = execFileSync(process.execPath, [join(here, "..", "replay-node.mjs"), t.dir, events], { timeout: 20_000, maxBuffer: 1 << 24 });
+    assert.equal(JSON.parse(out)[0].returns[0].length, 300000);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a replay leaves no copy of the repository behind", async () => {
+  // A temp folder of its own: the shared one also holds the copies of replays that run at the same time (two gates).
+  const own = mkdtempSync(join(tmpdir(), "replay-own-"));
+  const shared = process.env.TMPDIR;
+  process.env.TMPDIR = own;
+  try {
+    await replayNode(fake, events);
+    assert.deepEqual(readdirSync(own), []);
+  } finally {
+    if (shared === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = shared;
+    rmSync(own, { recursive: true, force: true });
   }
 });

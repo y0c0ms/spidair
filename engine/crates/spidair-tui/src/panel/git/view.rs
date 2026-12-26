@@ -125,7 +125,7 @@ impl GitView {
         let mut rows = Vec::new();
         for (remote, group) in branches.remotes.iter().enumerate() {
             rows.push(Row::Origin { remote });
-            if !self.remote_open {
+            if !self.remote_open.contains(&remote) {
                 continue;
             }
             rows.extend(
@@ -179,9 +179,7 @@ impl GitView {
             self.hits.clear();
             self.message_area = Rect::default();
             self.draw_graph(body, &mut canvas);
-            if let Some(menu) = &self.menu {
-                menu.draw(body, &mut *canvas.buf, canvas.theme);
-            }
+            self.draw_menu(body, &mut canvas);
         } else {
             self.hide_graph_image();
             self.draw_changes(body, &mut canvas);
@@ -202,11 +200,17 @@ impl GitView {
         let list = Rect::new(body.x, body.y + label.height, body.width, rest - boxed);
         self.list = list;
         self.draw_rows(list, canvas);
-        if let Some(menu) = &self.menu {
-            menu.draw(list, &mut *canvas.buf, canvas.theme);
-        }
+        self.draw_menu(list, canvas);
         let message = Rect::new(body.x, list.bottom(), body.width, boxed);
         self.draw_message(message, canvas);
+    }
+
+    /// Draws the open menu inside `area` and keeps the rectangle for its clicks.
+    fn draw_menu(&mut self, area: Rect, canvas: &mut Canvas<'_>) {
+        self.menu_area = area;
+        if let Some(menu) = &self.menu {
+            menu.draw(area, &mut *canvas.buf, canvas.theme);
+        }
     }
 
     /// The commit box's height in `total` rows below the label, from `box_rows` (0: the default); 0 when there is no room
@@ -268,6 +272,7 @@ impl GitView {
     /// picker's click target.
     fn draw_chip(&self, rect: Rect, canvas: &mut Canvas<'_>) {
         let Some(status) = &self.status else {
+            self.draw_pending(rect, canvas);
             return;
         };
         let theme = canvas.theme;
@@ -291,6 +296,18 @@ impl GitView {
                 theme.fg(Token::Dim),
             );
         }
+    }
+
+    /// The branch line before a status has landed: `reading…` while the read runs, or the failure of the read in red. A
+    /// tab with no status never draws an empty line.
+    fn draw_pending(&self, rect: Rect, canvas: &mut Canvas<'_>) {
+        let (text, token) = match &self.error {
+            Some(error) => (format!("git failed: {}", one_line(error)), Token::Error),
+            None => ("reading…".to_owned(), Token::Dim),
+        };
+        canvas
+            .buf
+            .set_stringn(rect.x, rect.y, &text, usize::from(rect.width), canvas.theme.fg(token));
     }
 
     /// The filter row: what was typed, with a cursor cell at the end.
@@ -348,13 +365,20 @@ impl GitView {
         rows
     }
 
+    /// The red rows of a failure: two at most, so git's words are not cut off in a narrow column.
+    fn error_lines(&self, width: u16) -> Vec<String> {
+        self.error.as_ref().map_or_else(Vec::new, |error| {
+            wrap_words(&one_line(error), usize::from(width), NOTE_LINES)
+        })
+    }
+
     /// How many rows the foot takes: the red row of a failure, the warning rows, then the name prompt or the confirm box
     /// (two rows). A body shorter than four rows has no foot.
-    fn foot_rows(&self, area: Rect) -> u16 {
+    pub(super) fn foot_rows(&self, area: Rect) -> u16 {
         if area.height < 4 {
             return 0;
         }
-        let error = u16::from(self.error.is_some());
+        let error = u16::try_from(self.error_lines(area.width).len()).unwrap_or(u16::MAX);
         let warning = u16::try_from(self.warning_lines(area.width).len()).unwrap_or(u16::MAX);
         // The name prompt or the confirm box takes two rows; otherwise a body without the panel's keys keeps one key line.
         let question = if self.confirm.is_some() || self.prompt.is_some() {
@@ -367,12 +391,11 @@ impl GitView {
 
     /// Draws the foot: the red row of a failed write, the dim notes of a successful one, then the name prompt or the
     /// confirm box.
-    fn draw_foot(&self, area: Rect, canvas: &mut Canvas<'_>) {
+    pub(super) fn draw_foot(&self, area: Rect, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme;
         let buf = &mut *canvas.buf;
         let mut y = area.y;
-        if let Some(error) = &self.error {
-            let line = one_line(error);
+        for line in self.error_lines(area.width) {
             crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Error);
             y = y.saturating_add(1);
         }
@@ -607,7 +630,7 @@ impl GitView {
         let Some(group) = self.branches.as_ref().and_then(|all| all.remotes.get(remote)) else {
             return;
         };
-        let caret = if self.remote_open {
+        let caret = if self.remote_open.contains(&remote) {
             glyphs(self.icons).open
         } else {
             glyphs(self.icons).closed

@@ -130,12 +130,17 @@ async fn a_chosen_option_reaches_the_model_as_the_answer() {
 
 #[tokio::test]
 async fn a_bare_number_or_a_label_picks_an_option() {
-    let (mut rig, mock) = asking_rig(one_question()).await;
-    let line = start_run(&mut rig).await;
-    let id = line["id"].as_str().unwrap().to_owned();
-    rig.client.send(&answer(&id, json!({"value": "3"}))).await;
-    rig.client.until_settled().await;
-    assert!(mentions(&model_read(&mock), "\"Which?\"=\"Gamma\""));
+    for (reply, picked) in [("3", "Gamma"), ("Beta", "Beta")] {
+        let (mut rig, mock) = asking_rig(one_question()).await;
+        let line = start_run(&mut rig).await;
+        let id = line["id"].as_str().unwrap().to_owned();
+        rig.client.send(&answer(&id, json!({"value": reply}))).await;
+        rig.client.until_settled().await;
+        assert!(
+            mentions(&model_read(&mock), &format!("\"Which?\"=\"{picked}\"")),
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -196,14 +201,21 @@ async fn cancelling_the_typed_input_goes_back_to_the_options() {
 
 #[tokio::test]
 async fn cancelling_the_question_declines_the_whole_questionnaire() {
-    let (mut rig, mock) = asking_rig(one_question()).await;
+    let args = json!({"questions": [
+        {"question": "First?", "header": "One", "options": [option("A", "a"), option("B", "b")]},
+        {"question": "Second?", "header": "Two", "options": [option("C", "c"), option("D", "d")]},
+    ]});
+    let (mut rig, mock) = asking_rig(args).await;
     let line = start_run(&mut rig).await;
     let id = line["id"].as_str().unwrap().to_owned();
     rig.client.send(&answer(&id, json!({"cancelled": true}))).await;
-    let lines = rig.client.until_settled().await;
+    let lines = rig
+        .client
+        .read_until(|v| v["type"] == "agent_settled" || v["type"] == "extension_ui_request")
+        .await;
     assert!(
         lines.iter().all(|v| v["type"] != "extension_ui_request"),
-        "no further dialog after a cancel"
+        "the second question is not asked after a cancel"
     );
     assert!(mentions(&model_read(&mock), DECLINED));
 }

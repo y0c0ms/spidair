@@ -7,7 +7,6 @@ use spidair_ext::registry::NOTE_RESTART_FAILED;
 use spidair_tui::widgets::Level;
 
 use super::Controls;
-use crate::compact_host::lock;
 
 /// `/restart [path]`: the checks and the preflight run off the async workers; an idle engine hands over at once, a
 /// busy one waits for the relay's end of turn.
@@ -26,24 +25,22 @@ pub(super) async fn restart_command(controls: &Controls, path: String) {
             &controls.ext.host,
         );
     } else {
-        controls.notify("The engine restarts when this turn ends.".to_owned(), Level::Info);
+        // One line, cut on the right: what to press comes first. The prompt frame shows until when the turn waits.
+        let text = if controls.agent.request_wait().is_some() {
+            "Esc ends the wait and restarts now; else the engine restarts when this turn ends."
+        } else {
+            "The engine restarts when this turn ends."
+        };
+        controls.notify(text.to_owned(), Level::Info);
     }
 }
 
-/// A hand-over that could not start the new build (the UI thread's `exec` failed): the terminal is back, this engine
-/// keeps running with the same session, and away mode is untouched, so away stays on. The failure goes into away's
-/// report, and away wakes the agent with it, so an unattended run does not stop on a restart it cannot complete.
+/// A hand-over that could not start the new build (the UI thread's launch failed) after this engine stopped for it: the
+/// engine ends with its session kept (the UI quits). The failure goes into away's report.
 pub(super) fn restart_failed(controls: &Controls, error: &str) {
-    let text = format!("restart failed: {error}; the engine keeps running");
+    let text = format!("restart failed: {error}; the engine had stopped for the restart, so it ends here");
+    crate::restart::log_hand_over(&text);
+    controls.restart.set_failed(text.clone());
     controls.notify(text.clone(), Level::Error);
     controls.ext.note(&controls.agent, NOTE_RESTART_FAILED, &text);
-    // The hand-over gave up the session's hold before the new build was started (see `restart::hand_over`): take it again.
-    if let Some(session) = controls.session.as_ref()
-        && let Err(e) = lock(session).take_hold()
-    {
-        controls.notify(
-            format!("the session is not locked again after the failed restart: {e}"),
-            Level::Error,
-        );
-    }
 }

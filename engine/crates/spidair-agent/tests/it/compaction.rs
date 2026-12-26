@@ -323,6 +323,38 @@ fn context_tokens_sums_the_last_assistant_usage() {
     assert_eq!(context_tokens(&[usage(0, 0, 0, 0), user("x").into()]), 0);
 }
 
+#[test]
+fn context_tokens_passes_over_a_failed_response_without_usage() {
+    let response = |stop_reason: StopReason, input: u64| {
+        let mut message = AssistantMessage {
+            stop_reason,
+            ..AssistantMessage::default()
+        };
+        message.usage.input = input;
+        Message::Assistant(message)
+    };
+    for failed in [StopReason::Error, StopReason::Aborted] {
+        let conversation = [response(StopReason::Stop, 500), response(failed, 0)];
+        assert_eq!(
+            context_tokens(&conversation),
+            500,
+            "a compaction reports the size, not 0"
+        );
+        let conversation = [response(StopReason::Stop, 500), response(failed, 700)];
+        assert_eq!(
+            context_tokens(&conversation),
+            700,
+            "an aborted response that reported its usage counts"
+        );
+    }
+    let unmetered = [response(StopReason::Stop, 500), response(StopReason::Stop, 0)];
+    assert_eq!(
+        context_tokens(&unmetered),
+        0,
+        "an answer without usage is the size as it was reported"
+    );
+}
+
 #[tokio::test]
 async fn auto_compaction_over_threshold_runs_once_and_next_request_carries_the_replacement() {
     let provider = Fake::new(500);
@@ -661,11 +693,21 @@ async fn manual_compact_waits_for_a_polling_subscriber_which_saw_every_earlier_e
     let compaction = Recording::new(None);
     let agent = agent_with(provider.clone(), Some(compaction.clone()));
     let message_ends = Arc::new(AtomicUsize::new(0));
-    let collector = tokio::spawn(count_message_ends(agent.subscribe(), message_ends.clone()));
+    let events = agent.subscribe();
     agent.prompt(user("hi")).await;
-    let outcome = tokio::time::timeout(Duration::from_secs(5), agent.compact())
+    let run = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.compact().await }
+    });
+    // The subscriber has not polled anything: the compaction is held at the barrier.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(compaction.calls(), 0, "compaction waits for the subscriber");
+    assert!(!run.is_finished(), "compact() is held at the barrier");
+    let collector = tokio::spawn(count_message_ends(events, message_ends.clone()));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .expect("compaction completes with a polling subscriber")
+        .unwrap()
         .unwrap();
     assert_eq!(outcome.summary, "sum");
     assert_eq!(

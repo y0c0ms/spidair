@@ -11,6 +11,9 @@
 //! Each request is retried up to [`MAX_RETRIES`] times while no content has arrived (429, 408, 409, 5xx,
 //! overload, network errors), honouring `retry-after`; failures after that end the stream with an `Error` event
 //! whose `retryable` flag tells the agent whether a new turn may succeed. Cancellation ends it with `aborted`.
+//!
+//! A request with a `longest_wait` also waits for a usage window to reset and for a refusal (403) to pass, and says so with
+//! [`AssistantEvent::Waiting`] (see `wait`).
 
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
@@ -21,6 +24,7 @@ mod expiry;
 pub mod external;
 mod google;
 mod http;
+mod images;
 mod native_tools;
 mod openai;
 mod overflow;
@@ -34,12 +38,16 @@ mod stats;
 mod strict;
 mod strict_limit;
 mod tools_wire;
+mod wait;
 
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use spidair_types::{BoxFuture, Error, Model, Provider, Result, Secret};
+use spidair_types::{
+    AssistantEvent, BoxFuture, CancelToken, Error, Model, Provider, Result, Secret, StreamRequest, ToolDef,
+};
+use tokio::sync::mpsc;
 
 pub use cache::{
     BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, format_usd, model_switch_warning, rewrite_cost,
@@ -51,6 +59,7 @@ pub use http::MAX_RETRIES;
 pub use overflow::is_context_overflow;
 pub use refusal::set_refusal_log_hook;
 pub use stats::{CacheStat, CacheStats, CacheTotals, CacheUsage, RECENT};
+pub use wait::sleep_until;
 
 /// Credentials for a provider.
 ///
@@ -172,10 +181,7 @@ pub(crate) fn is_opencode(model: &Model) -> bool {
 /// The headers of a request to `OpenCode` ([`is_opencode`]): `x-opencode-client: spidair`, the product's own name
 /// (pi-ai's attribution header names Pi the same way; never another client's name), and `x-opencode-session` when
 /// the request has a session id. Empty for every other provider.
-pub(crate) fn opencode_headers<'a>(
-    model: &Model,
-    req: &'a spidair_types::StreamRequest,
-) -> Vec<(&'static str, &'a str)> {
+pub(crate) fn opencode_headers<'a>(model: &Model, req: &'a StreamRequest) -> Vec<(&'static str, &'a str)> {
     if !is_opencode(model) {
         return Vec::new();
     }
@@ -203,18 +209,15 @@ pub fn off_changes_the_request(model: &Model) -> bool {
     model.reasoning && model.api != external::EXTERNAL_API
 }
 
-/// Whether `model` takes mid-conversation effort (`supportsMidConvoEffort`, Pi's effort messages): its requests carry the
-/// effort of each reply in a directive-only system turn, so a level change reaches the next request without changing the
-/// request before it. Only the Anthropic Messages wire does this (see the change record `2026-12-17-mid-convo-effort`).
+/// Whether `model` takes mid-conversation effort (`supportsMidConvoEffort`): the effort of each reply travels in the
+/// conversation, so a level change reaches the next request without changing the request before it, and needs no question.
+/// Two wires do this: Anthropic Messages (Pi's effort messages, a directive-only system turn, see the change record
+/// `2026-12-17-mid-convo-effort`) and the `OpenAI` Responses API (`configuration_update` items, see
+/// `2026-12-17-openai-responses`). On any other wire the switch has no effect.
 #[must_use]
 pub fn takes_mid_convo_effort(model: &Model) -> bool {
-    model.api == "anthropic-messages"
-        && model
-            .compat
-            .as_ref()
-            .and_then(|c| c.get("supportsMidConvoEffort"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+    matches!(model.api.as_str(), "anthropic-messages" | "openai-responses")
+        && convert::compat_bool(model, "supportsMidConvoEffort") == Some(true)
 }
 
 /// Whether a level change on `model` keeps its prompt cache as a plain request-level change: the effort is not part of the
@@ -225,25 +228,43 @@ pub fn keeps_cache_on_level_change(model: &Model) -> bool {
     convert::compat_bool(model, "levelChangeKeepsCache") == Some(true)
 }
 
-/// The version of the fixed request settings of a model that takes mid-conversation effort: a constant top-level
+/// The version of the fixed request settings of an Anthropic model that takes mid-conversation effort: a constant top-level
 /// `output_config.effort`, `thinking` with `block_binding`, and the mid-conversation betas. A session written with another
 /// version (or none, before the settings were recorded) sends a different first request on this build.
 pub const MID_CONVO_REQUEST_SETTINGS: &str = "mid-convo-effort-1";
 
 /// The fixed request settings a request of `model` with `system_prompt` is sent with, for the session's record (see
-/// [`MID_CONVO_REQUEST_SETTINGS`]): the version, and a digest of the system prompt, which is part of the cached prefix. A
-/// request with another system prompt re-writes that prefix, as one with other settings does. `None` for a model whose
-/// request settings do not change with the level.
+/// [`MID_CONVO_REQUEST_SETTINGS`]): the version, a digest of the system prompt and one of the declared tools. Both are part of
+/// the cached prefix (the tools come first in it): a request with others re-writes it, as one with other settings does.
+/// `None` for a model without such a version: the Responses API's fixed `reasoning.effort` has never changed.
 #[must_use]
-pub fn request_settings(model: &Model, system_prompt: &str) -> Option<String> {
-    takes_mid_convo_effort(model).then(|| {
-        let digest = Sha256::digest(system_prompt.as_bytes());
-        let prefix = digest
-            .iter()
-            .take(8)
-            .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
-        format!("{MID_CONVO_REQUEST_SETTINGS}/{prefix:016x}")
+pub fn request_settings(model: &Model, system_prompt: &str, tools: &[ToolDef]) -> Option<String> {
+    (model.api == "anthropic-messages" && takes_mid_convo_effort(model)).then(|| {
+        let digest = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .take(8)
+                .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte))
+        };
+        let prompt = digest(system_prompt.as_bytes());
+        let tools = digest(&serde_json::to_vec(tools).unwrap_or_default());
+        format!("{MID_CONVO_REQUEST_SETTINGS}/{prompt:016x}/{tools:016x}")
     })
+}
+
+/// Whether a request with the settings `current` keeps the cached prefix of one recorded with `recorded` (both from
+/// [`request_settings`]). A record from before the tools were part of it says nothing about them, and one is not a change.
+/// `with_tools`: false leaves the tools out of the comparison.
+#[must_use]
+pub fn same_request_settings(recorded: &str, current: &str, with_tools: bool) -> bool {
+    let parts = |settings: &str| -> Vec<String> { settings.split('/').map(str::to_owned).collect() };
+    let (recorded, current) = (parts(recorded), parts(current));
+    let compared = if with_tools {
+        recorded.len()
+    } else {
+        recorded.len().min(2)
+    };
+    compared >= 2 && recorded.get(..compared) == current.get(..compared)
 }
 
 /// [`provider_for`] with prompt-cache settings: the breakpoint cap, and the [`CacheStats`] that record each request,
@@ -251,6 +272,20 @@ pub fn request_settings(model: &Model, system_prompt: &str) -> Option<String> {
 /// conversation; a `tracing` warning is emitted too). The stats also hold the previous request of the session to
 /// compare with, so a provider built for another model with the same stats compares with it.
 pub fn provider_with_cache(model: &Model, auth: Auth, cache: CacheOptions) -> Result<Arc<dyn Provider>> {
+    provider_unfitted(model, auth, cache).map(|provider| Arc::new(ImageFitted(provider)) as Arc<dyn Provider>)
+}
+
+/// A provider whose requests carry their images within the limits of their API (see [`images`]).
+struct ImageFitted(Arc<dyn Provider>);
+
+impl Provider for ImageFitted {
+    fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        self.0.stream(images::fit_request(req), cancel)
+    }
+}
+
+/// [`provider_with_cache`] without the image limits.
+fn provider_unfitted(model: &Model, auth: Auth, cache: CacheOptions) -> Result<Arc<dyn Provider>> {
     if model.api == external::EXTERNAL_API {
         return external::get(&model.provider)
             .map(|p| Arc::new(p) as Arc<dyn Provider>)
@@ -343,6 +378,98 @@ mod tests {
     fn a_token_is_shown_without_its_secret() {
         let token = BearerToken::new(Secret("tok".into()));
         assert_eq!(format!("{token:?}"), "BearerToken(..)");
+    }
+
+    /// A reasoning model of `api` with the `compat` switches of its catalogue entry.
+    fn model_of(api: &str, compat: serde_json::Value) -> Model {
+        Model {
+            id: "m".into(),
+            api: api.into(),
+            provider: "p".into(),
+            reasoning: true,
+            compat: Some(compat),
+            ..Model::default()
+        }
+    }
+
+    #[test]
+    fn thinking_off_changes_the_request_of_a_reasoning_model_unless_an_external_program_serves_it() {
+        let none = serde_json::json!({});
+        assert!(off_changes_the_request(&model_of("anthropic-messages", none.clone())));
+        assert!(!off_changes_the_request(&model_of(
+            external::EXTERNAL_API,
+            none.clone()
+        )));
+        let plain = Model {
+            reasoning: false,
+            ..model_of("anthropic-messages", none)
+        };
+        assert!(
+            !off_changes_the_request(&plain),
+            "a model without reasoning has no such parameter"
+        );
+    }
+
+    #[test]
+    fn a_level_change_keeps_the_cache_only_where_the_catalogue_says_so() {
+        let keeps = |compat| keeps_cache_on_level_change(&model_of("openai-completions", compat));
+        assert!(keeps(serde_json::json!({"levelChangeKeepsCache": true})));
+        assert!(!keeps(serde_json::json!({"levelChangeKeepsCache": false})));
+        assert!(!keeps(serde_json::json!({})), "an unmeasured model asks first");
+    }
+
+    #[test]
+    fn the_recorded_request_settings_read_the_same_in_every_build() {
+        // The string is in session files: another one for the same request asks the user about a cache bust at resume.
+        let compat = serde_json::json!({"supportsMidConvoEffort": true});
+        let native = model_of("anthropic-messages", compat);
+        assert_eq!(
+            request_settings(&native, "", &[]).as_deref(),
+            Some("mid-convo-effort-1/e3b0c44298fc1c14/4f53cda18c2baa0c"),
+            "the version, then the start of the SHA-256 of the prompt and of the tools"
+        );
+        let plain = model_of("anthropic-messages", serde_json::json!({}));
+        assert_eq!(request_settings(&plain, "", &[]), None);
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_cache_only_with_the_same_version_prompt_and_tools() {
+        let sent = "mid-convo-effort-1/00000000000000aa/00000000000000bb";
+        assert!(same_request_settings(sent, sent, true));
+        for (other, what) in [
+            ("mid-convo-effort-2/00000000000000aa/00000000000000bb", "version"),
+            ("mid-convo-effort-1/00000000000000ab/00000000000000bb", "prompt"),
+        ] {
+            assert!(!same_request_settings(sent, other, true), "another {what}");
+            assert!(
+                !same_request_settings(sent, other, false),
+                "another {what}, whatever the tools"
+            );
+        }
+        let other_tools = "mid-convo-effort-1/00000000000000aa/00000000000000bc";
+        assert!(!same_request_settings(sent, other_tools, true));
+        assert!(
+            same_request_settings(sent, other_tools, false),
+            "in one process a tool change is not an update"
+        );
+    }
+
+    #[test]
+    fn a_record_without_the_tools_is_no_change_and_one_without_the_prompt_is() {
+        let current = "mid-convo-effort-1/00000000000000aa/00000000000000bb";
+        for with_tools in [true, false] {
+            assert!(same_request_settings(
+                "mid-convo-effort-1/00000000000000aa",
+                current,
+                with_tools
+            ));
+            assert!(!same_request_settings(
+                "mid-convo-effort-1/00000000000000ab",
+                current,
+                with_tools
+            ));
+            assert!(!same_request_settings("mid-convo-effort-1", current, with_tools));
+        }
     }
 
     #[test]

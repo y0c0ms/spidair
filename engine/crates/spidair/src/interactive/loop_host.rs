@@ -48,7 +48,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::condition::evaluate;
@@ -60,7 +60,7 @@ use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
 use spidair_types::{Message, StopReason, UserMessage};
 
-use super::Controls;
+use super::{Controls, cache_idle};
 
 /// The footer key of the `/loop` segment (`UiRequest::SetStatus`).
 const LOOP_STATUS: &str = "loop";
@@ -94,6 +94,9 @@ const RESUMED: &str = "Loop resumed.";
 
 /// esc paused the loop: how to get it back, and how to end it.
 const PAUSED: &str = "Loop paused: esc suspends the ongoing loop. /loop resume continues it, /loop turns it off.";
+
+/// Another conversation takes the place of the one the loop works on. Short enough for one line of a 60-column screen.
+const SESSION_LEFT: &str = "Loop paused: chat changed. /loop resume continues it.";
 
 /// away paused the loop: away's instructions outrank the loop's.
 const AWAY_PAUSED: &str =
@@ -136,6 +139,11 @@ struct State {
 pub(super) struct Loop(State);
 
 impl Loop {
+    /// The loop will send another round: it is on and not paused. A paused one waits for the operator.
+    pub(super) fn going(&self) -> bool {
+        self.0.active && !self.0.paused
+    }
+
     /// A loop that is off, over the `loop` block of settings.json (`{"mode": "compact", "conditionTimeoutMs": 5000}`,
     /// read by [`spidair_loop::Settings::from_json`]; a missing or malformed field keeps the engine's default).
     pub(super) fn new(settings: &serde_json::Value) -> Self {
@@ -295,13 +303,13 @@ impl Loop {
 
     /// esc (any abort) suspends a running loop; the notice comes back once, and nothing comes back when there was no
     /// loop to pause.
-    fn pause(&mut self) -> Option<String> {
+    fn pause(&mut self, why: &str) -> Option<String> {
         if !self.0.active || self.0.paused {
             return None;
         }
         self.0.paused = true;
         self.0.generation += 1;
-        Some(PAUSED.to_owned())
+        Some(why.to_owned())
     }
 
     /// A prompt the operator typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`), silently.
@@ -342,6 +350,15 @@ pub(super) async fn command(controls: &Controls, args: &str) {
         (notice, action, looping.0.generation)
     };
     show(controls, notice, now);
+    // The loop's first message can be the session's first request, or come after a long idle time: the cost is asked as for a
+    // typed prompt. Its later rounds follow a request of its own.
+    if let Action::Submit(text) = &action
+        && controls.agent.is_idle()
+        && !cache_idle::before_prompt(controls, None).await
+    {
+        controls.ui.send(UiRequest::ReturnPrompt(text.clone())).ok();
+        return pause(controls);
+    }
     act(controls, action, generation).await;
 }
 
@@ -397,7 +414,15 @@ pub(super) async fn after_run(controls: &Controls, messages: &[Message], todo: O
 /// esc (any abort) while a loop runs pauses it.
 pub(super) fn pause(controls: &Controls) {
     let now = now_ms();
-    let notice = lock_loop(controls).pause();
+    let notice = lock_loop(controls).pause(PAUSED);
+    show(controls, notice, now);
+}
+
+/// The conversation is about to be replaced by another one (`/new`, `/resume`, `/fork`, `/clone`, `/tree`, `/revert`): the
+/// loop is paused before that, or its next round would be sent there.
+pub(super) fn leave_session(controls: &Controls) {
+    let now = now_ms();
+    let notice = lock_loop(controls).pause(SESSION_LEFT);
     show(controls, notice, now);
 }
 
@@ -431,26 +456,49 @@ fn round(controls: &Controls) -> Option<Round> {
 }
 
 /// Submits what a decision asked for. `generation` is the state the decision was made for: a compaction takes time, and
-/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`).
+/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`). A prompt typed during the
+/// compaction has its own run then (see `Agent::compact`).
 async fn act(controls: &Controls, action: Action, generation: u64) {
     match action {
         Action::Nothing => {}
-        Action::Submit(text) => submit(controls, &text),
+        Action::Submit(text) => submit(controls, &text, generation),
         Action::CompactThenSubmit(text) => {
-            controls.compact().await;
-            if lock_loop(controls).0.generation != generation {
+            // A run that started while the condition ran (a job's result) goes on: the compaction would abort it, and its own
+            // end makes the next round.
+            if !controls.agent.is_idle() {
                 return;
             }
-            submit(controls, &text);
+            controls.compact().await;
+            submit(controls, &text, generation);
         }
     }
 }
 
 /// Starts a run with `text`, the way a typed prompt does: the prompt preparation first (skills, brief, checkpoint),
-/// then `Agent::start`, which queues the message behind a run that is still active instead of waiting for it.
-fn submit(controls: &Controls, text: &str) {
+/// then the agent's start, which queues the message behind a run that is still active instead of waiting for it. Nothing
+/// is prepared or started for a loop that is no longer at `generation`.
+fn submit(controls: &Controls, text: &str, generation: u64) {
+    if lock(&controls.looping).0.generation != generation {
+        return;
+    }
     let text = controls.prepare(text);
-    controls.agent.start(UserMessage::new(text));
+    // The hooks may take a while, so they are asked before the loop's lock is held.
+    if controls.agent.check_prompt(&text).is_err() {
+        return;
+    }
+    start_if_current(&controls.looping, generation, || {
+        controls.agent.start_checked(UserMessage::new(text), |_| {});
+    });
+}
+
+/// Calls `start` when the loop is still at `generation`. The check and the start share the loop's lock: whoever pauses the
+/// loop before it ends the run in progress and opens another session ([`leave_session`]) finds the round either started,
+/// and ends it, or never sees it.
+fn start_if_current(looping: &Mutex<Loop>, generation: u64, start: impl FnOnce()) {
+    let looping = lock(looping);
+    if looping.0.generation == generation {
+        start();
+    }
 }
 
 /// Shows what a change did: its notice (when it has one) and the footer segment as the loop now reads.
@@ -471,7 +519,13 @@ fn show(controls: &Controls, notice: Option<String>, now_ms: f64) {
 /// The loop's state under its lock; a task that panicked holding it leaves a consistent state behind, so poison is not
 /// fatal.
 fn lock_loop(controls: &Controls) -> MutexGuard<'_, Loop> {
-    controls.looping.lock().unwrap_or_else(PoisonError::into_inner)
+    lock(&controls.looping)
+}
+
+fn lock(looping: &Mutex<Loop>) -> MutexGuard<'_, Loop> {
+    #[cfg(test)]
+    spidair_testkit::race::before_lock(looping);
+    looping.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The stop reason of the run's last assistant message: `Aborted` and `Error` are what the loop reads, everything else
@@ -628,6 +682,9 @@ fn now_ms() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64() * 1000.0)
 }
+
+#[cfg(test)]
+mod race;
 
 #[cfg(test)]
 mod tests {
@@ -970,6 +1027,32 @@ mod tests {
         );
     }
 
+    /// `/new` while the condition command of a round runs: the round was decided for the conversation before, and its prompt
+    /// went into the new one.
+    #[tokio::test]
+    async fn a_round_is_not_sent_into_a_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new(&Value::Null).in_dir(dir.path());
+        let again = in_the_condition_shell("sleep 1; exit 1", "ping -n 2 127.0.0.1 >nul & exit 1");
+        let start = AppCommand::Loop(format!("--until '{again}' keep going"));
+        assert!(apply(&h.controls, start).await);
+        assert_eq!(next_request(&mut h.requests).await, ["keep going"]);
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        let controls = h.controls.clone();
+        let round = tokio::spawn(async move {
+            after_run(&controls, &[ended("not yet", StopReason::Stop)], None).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(apply(&h.controls, AppCommand::NewSession).await);
+        round.await.unwrap();
+        quiet(&mut h.requests).await;
+        assert!(h.controls.agent.messages().is_empty(), "the new session is empty");
+        let said = h.said();
+        said.notice(SESSION_LEFT);
+        assert_eq!(said.footer, Footer::Set(Some(HELD.to_owned())));
+    }
+
     #[tokio::test]
     async fn away_wins_while_it_is_on() {
         let mut h = Harness::new(&Value::Null);
@@ -1025,6 +1108,26 @@ mod tests {
         assert_eq!(said.notices, ["The run was aborted. Loop mode disabled."]);
         assert_eq!(said.footer, Footer::Set(None));
         quiet(&mut h.requests).await;
+    }
+
+    /// `loop.mode = compact`: the compaction of a round aborted the run that a job's result had started meanwhile, and the loop
+    /// took that abort for the operator's and ended.
+    #[tokio::test]
+    async fn a_round_that_compacts_leaves_a_run_that_started_meanwhile_alone() {
+        let mut h = Harness::new(&json!({"mode": "compact"}));
+        assert!(apply(&h.controls, AppCommand::Loop(String::new())).await);
+        next_request(&mut h.requests).await;
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        h.controls.agent.start(UserMessage::new("a job's result"));
+        next_request(&mut h.requests).await;
+        after_run(&h.controls, &[ended("ok", StopReason::Stop)], None).await;
+        assert!(!h.controls.agent.is_idle(), "its run goes on");
+        assert!(running(&h.controls), "and the loop with it");
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        let last = h.controls.agent.messages().pop().expect("an answer");
+        assert!(matches!(last, Message::Assistant(a) if a.stop_reason == StopReason::Stop));
     }
 
     #[tokio::test]
@@ -1149,7 +1252,7 @@ mod tests {
             Some("↻ loop 1/10 · until cargo test")
         );
         let mut held = started("");
-        assert!(held.pause().is_some());
+        assert!(held.pause(PAUSED).is_some());
         assert_eq!(held.status(0.0).as_deref(), Some("↻ loop paused"));
     }
 
@@ -1182,8 +1285,8 @@ mod tests {
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_ON_RESUME));
         let _ = looping.command("", 0.0);
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_PAUSED));
-        assert!(looping.pause().is_some());
-        assert_eq!(looping.pause(), None, "pausing a paused loop says nothing");
+        assert!(looping.pause(PAUSED).is_some());
+        assert_eq!(looping.pause(PAUSED), None, "pausing a paused loop says nothing");
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(RESUMED));
         assert_eq!(looping.command("off", 0.0).0.as_deref(), Some(DISABLED));
         assert_eq!(looping.status(0.0), None);
@@ -1201,7 +1304,7 @@ mod tests {
         );
         looping.typed_prompt("carry on");
         assert_eq!(looping.prompt(), "carry on");
-        assert!(looping.pause().is_some());
+        assert!(looping.pause(PAUSED).is_some());
         looping.typed_prompt("typed while paused");
         assert_eq!(looping.prompt(), "carry on", "a paused loop keeps its prompt");
     }

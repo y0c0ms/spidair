@@ -1,5 +1,5 @@
 // Generates the strict JSON-schema golden fixtures from Pi itself.
-//   PI_ROOT=/path/to/node_modules node generate.mjs     (default: the operator checkout's node_modules)
+//   PI_ROOT=/path/to/node_modules node generate.mjs     (default: engine/tools/pi-ref after `npm ci` there)
 // Writes <tool>.input.json (Pi tool `parameters`), <tool>.strict.json (Pi makeStrictJsonSchema with the Anthropic
 // predicate) for read, bash, edit, write, and cases.json (hand-written edge schemas, with Pi's output or error text).
 // Re-run only when Pi is upgraded; the Rust tests in src/strict.rs compare against these files.
@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const piRoot = process.env.PI_ROOT ?? `${process.env.HOME}/projects/spidair-dev/node_modules`;
+const piRoot = process.env.PI_ROOT ?? fileURLToPath(new URL("../../../../../tools/pi-ref/node_modules", import.meta.url));
 const pi = (rel) => import(pathToFileURL(join(piRoot, "@earendil-works", rel)).href);
 
 const { makeStrictJsonSchema } = await pi("pi-ai/dist/api/constrained-sampling.js");

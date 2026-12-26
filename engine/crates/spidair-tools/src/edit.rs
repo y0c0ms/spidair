@@ -125,7 +125,17 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
     };
     check_cancel(ctx)?;
     let raw = match bytes {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        // Read with replacement characters and written back, every byte that is not UTF-8 would be lost, in lines nobody asked
+        // to change too.
+        Ok(b) => match String::from_utf8(b) {
+            Ok(text) => text,
+            Err(e) => {
+                let at = e.utf8_error().valid_up_to();
+                return Ok(Err(format!(
+                    "Could not edit file: {path}. It is not UTF-8 text (first invalid byte at offset {at}). Nothing was changed. Edit it with bash, in its own encoding."
+                )));
+            }
+        },
         Err(e) => {
             return Ok(Err(format!(
                 "Could not edit file: {path}. Error code: {}.",
@@ -138,14 +148,22 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
         .strip_prefix('\u{feff}')
         .map_or(("", raw.as_str()), |t| ("\u{feff}", t));
     let normalized = normalize_to_lf(content);
-    if let Err(text) = resolve_edits(&mut args.edits, &normalized) {
-        return Ok(Err(text));
-    }
-    let (new, replacements) = match apply_edits(&normalized, &args.edits, path) {
+    // Matching and diffing a large file is work: off the runtime's thread, and not waited for after a cancel.
+    let (label, mut edits) = (path.clone(), std::mem::take(&mut args.edits));
+    let count = edits.len();
+    let work = tokio::task::spawn_blocking(move || {
+        resolve_edits(&mut edits, &normalized)?;
+        let (new, replacements) = apply_edits(&normalized, &edits, &label)?;
+        let details = edit_diff(&label, &normalized, &new);
+        Ok::<_, String>((normalized, new, replacements, details))
+    });
+    let Some(done) = ctx.cancel.run_until_cancelled(work).await else {
+        return Err(spidair_types::Error::Aborted);
+    };
+    let (normalized, new, replacements, details) = match done.map_err(|e| spidair_types::Error::Tool(e.to_string()))? {
         Ok(done) => done,
         Err(text) => return Ok(Err(text)),
     };
-    let details = edit_diff(path, &normalized, &new);
     check_cancel(ctx)?;
     // Splice into the original so untouched lines keep their line endings; without CRs the result is final.
     let body = if content == normalized {
@@ -157,8 +175,23 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
         return Ok(Err(crate::io_text(&e, "open", &abs)));
     }
     check_cancel(ctx)?;
-    let text = format!("Successfully replaced {} block(s) in {path}.", args.edits.len());
+    let path = path::named(path, &abs);
+    let text = format!("Successfully replaced {count} block(s) in {path}.");
     Ok(Ok(ToolOutput::text(text).with_details(details)))
+}
+
+/// What the `edit` tool would make of `raw`, the file as read, for the call `args`: the text before and after, both with
+/// LF line ends and no BOM, or the tool's own refusal. For the approval question, which shows the change before it runs.
+pub fn preview_edit(raw: &str, args: Value) -> std::result::Result<(String, String), String> {
+    let mut args: EditArgs = serde_json::from_value(prepare_args(args)).map_err(|e| e.to_string())?;
+    if args.edits.is_empty() {
+        return Err("edits must contain at least one replacement.".into());
+    }
+    check_no_op_edits(&args.edits, &args.path)?;
+    let before = normalize_to_lf(raw.strip_prefix('\u{feff}').unwrap_or(raw));
+    resolve_edits(&mut args.edits, &before)?;
+    let (after, _) = apply_edits(&before, &args.edits, &args.path)?;
+    Ok((before, after))
 }
 
 /// Reads the escaped control characters of each `oldText` the file does not match as written (see `escape`). A
@@ -201,6 +234,63 @@ mod tests {
 
     fn edit1(old: &str, new: &str) -> Value {
         json!({"path": "f.txt", "edits": [{"oldText": old, "newText": new}]})
+    }
+
+    /// The approval question shows this before the edit runs.
+    #[test]
+    fn the_preview_gives_the_text_before_and_after_or_the_refusal() {
+        let raw = "\u{feff}a\r\nb\r\n";
+        let done = preview_edit(raw, edit1("b", "c"));
+        assert_eq!(done, Ok(("a\nb\n".to_owned(), "a\nc\n".to_owned())));
+        let missing = preview_edit(raw, edit1("z", "c")).unwrap_err();
+        assert!(
+            missing.starts_with("Could not find the exact text in f.txt."),
+            "{missing}"
+        );
+        let empty = preview_edit(raw, json!({"path": "f.txt", "edits": []}));
+        assert_eq!(empty, Err("edits must contain at least one replacement.".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_utf8_is_not_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        let latin1 = b"set\xe9 = 1\nother = 2\n";
+        std::fs::write(&file, latin1).unwrap();
+        let out = run(dir.path(), edit1("other = 2", "other = 3")).await;
+        assert!(out.is_error);
+        assert!(
+            text(&out).contains("not UTF-8 text (first invalid byte at offset 3)"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), latin1);
+    }
+
+    /// 2,400 lines and a 40-line `oldText` that is out of date took 27 s, and nothing could stop it.
+    #[tokio::test]
+    async fn an_old_text_that_is_not_found_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |n: usize| {
+            format!(
+                "    let value_{n} = compute(input_{n}, \"some text {}\");",
+                n * 7919 % 1000
+            )
+        };
+        let lines: Vec<String> = (0..2400).map(line).collect();
+        std::fs::write(dir.path().join("f.txt"), lines.join("\n")).unwrap();
+        let mut old = lines[1500..1540].to_vec();
+        old[20] = "    let renamed = compute(other);".into();
+        let started = std::time::Instant::now();
+        let out = run(dir.path(), edit1(&old.join("\n"), "x")).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let said = text(&out);
+        assert!(said.contains("Closest match at line 1501 ("), "{said}");
+        assert!(said.contains("first difference at line 1521."), "{said}");
     }
 
     #[tokio::test]
@@ -349,7 +439,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fuzzy_match_rewrites_only_touched_lines() {
+    async fn fuzzy_match_rewrites_only_what_matched() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("f.txt");
         std::fs::write(
@@ -361,7 +451,7 @@ mod tests {
         assert!(!out.is_error, "{}", text(&out));
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
-            "keep \u{201c}q\u{201d}  \nsay 'bye'\nend\n"
+            "keep \u{201c}q\u{201d}  \nsay 'bye'   \nend\n"
         );
     }
 

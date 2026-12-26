@@ -20,6 +20,7 @@
 //! edits the buffer.
 
 mod area;
+mod draft;
 mod frame;
 mod history;
 mod keys;
@@ -34,6 +35,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 
 pub use area::{Area, AreaStyle, KeyOutcome};
+pub use draft::EditorDraft;
 pub use frame::{
     Chrome, Edge, EditorFrame, FrameItem, FrameSegment, FrameUpdate, MAX_CHARS, MAX_ITEMS, MAX_SEGMENTS, MIN_WIDTH,
     Run, border_line, fit_items, parse_editor_frame,
@@ -68,20 +70,18 @@ impl Line {
 }
 
 /// A collapsed paste: the marker in the text and the text it stands for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Paste {
     marker: String,
     text: String,
 }
 
-/// Editor state for undo and the history draft.
+/// Editor state for undo and the history draft. The pastes are not in it: a marker's number is used once per prompt, so
+/// the text alone says which paste it means (and a step does not copy a big paste).
 #[derive(Debug, Clone)]
 struct Snapshot {
     lines: Vec<String>,
     cursor: Pos,
-    pastes: Vec<Paste>,
-    paste_count: usize,
-    image_count: usize,
 }
 
 /// What the previous key did, for undo coalescing and kill accumulation.
@@ -109,6 +109,8 @@ pub struct Editor {
     last: Last,
     undo: Vec<Snapshot>,
     killed: String,
+    /// The collapsed pastes and images since the last submit. One stays when its marker leaves the text: an undo or a yank
+    /// can bring the marker back.
     pastes: Vec<Paste>,
     paste_count: usize,
     image_count: usize,
@@ -116,6 +118,9 @@ pub struct Editor {
     live_pastes: Vec<String>,
     /// The pastes of the prompt submitted with Enter, until taken.
     submitted_pastes: Vec<String>,
+    /// The pastes kept inline by choice (see [`Editor::forget_paste`]), and those of the submitted prompt.
+    kept_inline: Vec<String>,
+    submitted_inline: Vec<String>,
     /// Pastes of at least this many lines collapse into a marker.
     collapse_lines: usize,
     history: History,
@@ -157,6 +162,8 @@ impl Editor {
             image_count: 0,
             live_pastes: Vec::new(),
             submitted_pastes: Vec::new(),
+            kept_inline: Vec::new(),
+            submitted_inline: Vec::new(),
             collapse_lines: PASTE_MIN_LINES,
             history: History::default(),
             browsing: None,
@@ -277,6 +284,11 @@ impl Editor {
         self.load_text(text, false);
     }
 
+    /// True while the text is a history entry Up or Down brought back, not edited since.
+    pub fn is_browsing(&self) -> bool {
+        self.browsing.is_some()
+    }
+
     /// The prompt submitted with Enter since the last call: paste markers expanded, trimmed, never empty.
     pub fn take_submit(&mut self) -> Option<String> {
         self.submitted.take()
@@ -295,17 +307,23 @@ impl Editor {
 
     /// Forgets `text` as a paste for paste-file: it stays in the prompt and is not offered again on submit.
     pub fn forget_paste(&mut self, text: &str) {
-        if let Some(at) = self.live_pastes.iter().position(|p| p == text) {
-            self.live_pastes.remove(at);
+        // The record holds the paste as it was inserted: line ends and tabs rewritten.
+        let text = keys::clean_paste(text);
+        if let Some(at) = self.live_pastes.iter().position(|p| *p == text) {
+            let kept = self.live_pastes.remove(at);
+            self.kept_inline.push(kept);
         }
     }
 
     /// Inserts a clipboard image's file as an `[image #N]` marker at the cursor (Node's clipboard image): the marker shows
     /// in the prompt, and on submit it expands to `path`, which the message sends as an image. Deleting the marker drops
-    /// the image.
-    pub fn insert_image(&mut self, path: &str) {
+    /// the image. `note` (a scaled image's label) follows the number: `[image #N: note]`.
+    pub fn insert_image(&mut self, path: &str, note: Option<&str>) {
         self.image_count += 1;
-        let marker = format!("[image #{}]", self.image_count);
+        let marker = match note {
+            Some(note) => format!("[image #{}: {note}]", self.image_count),
+            None => format!("[image #{}]", self.image_count),
+        };
         self.push_undo();
         self.pastes.push(Paste {
             marker: marker.clone(),
@@ -344,18 +362,12 @@ impl Editor {
         Snapshot {
             lines: self.lines.iter().map(|l| l.text.clone()).collect(),
             cursor: self.cursor,
-            pastes: self.pastes.clone(),
-            paste_count: self.paste_count,
-            image_count: self.image_count,
         }
     }
 
-    fn restore(&mut self, s: Snapshot) {
+    fn restore(&mut self, s: &Snapshot) {
         self.lines = s.lines.iter().map(|l| Line::new(l)).collect();
         self.cursor = s.cursor;
-        self.pastes = s.pastes;
-        self.paste_count = s.paste_count;
-        self.image_count = s.image_count;
         self.rows = None;
     }
 
@@ -414,7 +426,7 @@ impl Editor {
         &self.lines[self.cursor.line].text
     }
 
-    /// The position one grapheme before `p`, across line ends.
+    /// The position one grapheme before `p`, across line ends; a marker is one grapheme.
     fn before(&self, p: Pos) -> Pos {
         match p {
             Pos { line: 0, col: 0 } => p,
@@ -422,21 +434,26 @@ impl Editor {
                 line: line - 1,
                 col: self.lines[line - 1].text.len(),
             },
-            Pos { line, col } => Pos {
-                line,
-                col: text::prev_grapheme(&self.lines[line].text, col),
-            },
+            Pos { line, col } => {
+                let s = &self.lines[line].text;
+                let col = match self.marker_ending(slice_or_empty(s, ..col)) {
+                    Some(marker) => col - marker.len(),
+                    None => text::prev_grapheme(s, col),
+                };
+                Pos { line, col }
+            }
         }
     }
 
-    /// The position one grapheme after `p`, across line ends.
+    /// The position one grapheme after `p`, across line ends; a marker is one grapheme.
     fn after(&self, p: Pos) -> Pos {
         let s = &self.lines[p.line].text;
         if p.col < s.len() {
-            Pos {
-                line: p.line,
-                col: text::next_grapheme(s, p.col),
-            }
+            let col = match self.marker_starting(slice_or_empty(s, p.col..)) {
+                Some(marker) => p.col + marker.len(),
+                None => text::next_grapheme(s, p.col),
+            };
+            Pos { line: p.line, col }
         } else if p.line + 1 < self.lines.len() {
             Pos {
                 line: p.line + 1,
@@ -447,25 +464,48 @@ impl Editor {
         }
     }
 
+    /// The start of the word before `p`; a marker is one word.
     fn word_before(&self, p: Pos) -> Pos {
         if p.col == 0 {
             return self.before(p);
         }
-        Pos {
-            line: p.line,
-            col: text::word_left(&self.lines[p.line].text, p.col),
-        }
+        let s = &self.lines[p.line].text;
+        let word_end = slice_or_empty(s, ..p.col).trim_end();
+        let col = match self.marker_ending(word_end) {
+            Some(marker) => word_end.len() - marker.len(),
+            None => text::word_left(s, p.col),
+        };
+        Pos { line: p.line, col }
     }
 
+    /// The marker of a paste or an image that `text` ends with.
+    fn marker_ending(&self, text: &str) -> Option<&str> {
+        self.pastes
+            .iter()
+            .map(|p| p.marker.as_str())
+            .find(|m| text.ends_with(m))
+    }
+
+    /// The marker of a paste or an image that `text` starts with.
+    fn marker_starting(&self, text: &str) -> Option<&str> {
+        self.pastes
+            .iter()
+            .map(|p| p.marker.as_str())
+            .find(|m| text.starts_with(m))
+    }
+
+    /// The end of the word after `p`; a marker is one word.
     fn word_after(&self, p: Pos) -> Pos {
         let s = &self.lines[p.line].text;
         if p.col == s.len() {
             return self.after(p);
         }
-        Pos {
-            line: p.line,
-            col: text::word_right(s, p.col),
-        }
+        let word = slice_or_empty(s, p.col..).trim_start();
+        let col = match self.marker_starting(word) {
+            Some(marker) => s.len() - word.len() + marker.len(),
+            None => text::word_right(s, p.col),
+        };
+        Pos { line: p.line, col }
     }
 
     /// Sets the wrap width for a render width; drops the wrap caches when it changes.
@@ -506,23 +546,51 @@ impl Editor {
             .saturating_sub(1)
     }
 
-    /// The text submitted: markers expanded, trimmed. An image's path is a word of its own (the message names the image by
-    /// its word), so the text typed against an image marker is kept apart from the path.
-    fn expanded(&self) -> String {
-        let mut text = self.text();
-        for p in &self.pastes {
-            text = if p.marker.starts_with("[image") {
-                replace_image_marker(&text, &p.marker, &p.text)
-            } else {
-                text.replace(&p.marker, &p.text)
+    /// `text` with its markers expanded, in one pass: a pasted text that holds the words of a marker stays as it was pasted.
+    /// An image's path is a word of its own (the message names the image by its word), so the text typed against an image
+    /// marker is kept apart from the path.
+    fn expand(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        let mut after_image = false;
+        while !rest.is_empty() {
+            let next = self
+                .pastes
+                .iter()
+                .filter_map(|p| rest.find(&p.marker).map(|at| (at, p)))
+                .min_by_key(|(at, _)| *at);
+            let typed = slice_or_empty(rest, ..next.map_or(rest.len(), |(at, _)| at));
+            if after_image && typed.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(typed);
+            let Some((at, paste)) = next else {
+                break;
             };
+            let image = paste.marker.starts_with("[image");
+            let apart = image || (after_image && typed.is_empty());
+            if apart && out.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(&paste.text);
+            after_image = image;
+            rest = slice_or_empty(rest, at + paste.marker.len()..);
         }
-        text.trim().to_owned()
+        out
     }
 
     fn submit(&mut self) {
-        self.submitted_pastes = std::mem::take(&mut self.live_pastes);
-        let text = self.expanded();
+        let expanded = self.expand(&self.text());
+        // A paste that was deleted again is no part of this prompt.
+        let still_there = |mut pastes: Vec<String>| {
+            pastes.retain(|paste| expanded.contains(paste.as_str()));
+            pastes
+        };
+        self.submitted_pastes = still_there(std::mem::take(&mut self.live_pastes));
+        self.submitted_inline = still_there(std::mem::take(&mut self.kept_inline));
+        let text = expanded.trim().to_owned();
+        // The markers' numbers start again with the next prompt, so a cut marker is kept as the text it stands for.
+        self.killed = self.expand(&self.killed);
         self.load_text("", true);
         self.pastes.clear();
         self.paste_count = 0;
@@ -692,25 +760,6 @@ fn draw_border(buf: &mut Buffer, row: Rect, frame: &EditorFrame, edge: Edge, the
         buf.set_string(x, row.y, &text, style);
         x += u16::try_from(text::width(&text)).unwrap_or(0);
     }
-}
-
-/// `text` with each `marker` replaced by `path`, and a space put between the path and a neighbour that is not a space.
-fn replace_image_marker(text: &str, marker: &str, path: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once(marker) {
-        out.push_str(before);
-        if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
-            out.push(' ');
-        }
-        out.push_str(path);
-        rest = after;
-        if rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
-            out.push(' ');
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]

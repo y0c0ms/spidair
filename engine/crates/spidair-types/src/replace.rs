@@ -97,15 +97,20 @@ pub struct WriteLock {
 /// writer holds it from before its temp file is written until after the rename; readers do not take it. The lock file is
 /// never renamed, so it can be held across the rename.
 pub fn lock_for_write(path: &Path) -> io::Result<WriteLock> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".wlock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(PathBuf::from(name))?;
+        .open(write_lock_path(path))?;
     file.lock()?;
     Ok(WriteLock { _file: file })
+}
+
+/// The lock file of `path` (see [`lock_for_write`]).
+pub(crate) fn write_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".wlock");
+    PathBuf::from(name)
 }
 
 /// A temp file name beside `path` that no other write uses: the process id and a counter. Two writers of one file (two

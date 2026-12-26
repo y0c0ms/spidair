@@ -4,9 +4,11 @@
 use crate::secret::looks_like_secret;
 use crate::tree::{shallow_tree, small_tree};
 use crate::walk::{FileEntry, MAX_SCAN_ENTRIES, list_files};
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Written only when file contents follow it (see `build_block`).
 const INTRO: &str = "Files below are already read. Do not read them again unless you change them.";
@@ -30,12 +32,13 @@ const RANK_SOURCE: u8 = 5;
 const RANK_TEST: u8 = 6;
 
 /// Appends the block to the prompt, after one blank line. A prompt that already holds a block comes back unchanged,
-/// and so does a prompt for a workspace with no usable files or a broad workspace (home or root).
-pub fn add_brief(prompt: &str, cwd: &Path) -> String {
+/// and so does a prompt for a workspace with no usable files or a broad workspace (home or root). `system` is the system
+/// prompt of the conversation (see [`build_block`]).
+pub fn add_brief(prompt: &str, cwd: &Path, system: &str) -> String {
     if prompt.contains(MARKER) {
         return prompt.to_string();
     }
-    let block = build_block(prompt, cwd);
+    let block = build_block(prompt, cwd, system);
     if block.is_empty() {
         prompt.to_string()
     } else {
@@ -45,8 +48,8 @@ pub fn add_brief(prompt: &str, cwd: &Path) -> String {
 
 /// The block without the prompt. Empty when the workspace has no usable files, or is a home directory or drive root.
 /// The INTRO line is in it only when the `Files:` section is, so a block that carries no contents claims nothing was
-/// read.
-pub fn build_block(prompt: &str, cwd: &Path) -> String {
+/// read. A rules file (`AGENTS.md`) whose text the system prompt `system` holds is only in the tree: the model has it.
+pub fn build_block(prompt: &str, cwd: &Path, system: &str) -> String {
     if is_broad_workspace(cwd) || is_build_output(cwd) {
         return String::new();
     }
@@ -81,6 +84,7 @@ pub fn build_block(prompt: &str, cwd: &Path) -> String {
             .filter(|(rank, _)| small || *rank <= RANK_INSTRUCTIONS)
             .map(|(_, f)| *f),
     );
+    candidates.retain(|f| !in_system_prompt(f, system));
     let mut sel = select(&candidates);
     if !small {
         // The shallow tree already shows what is left out; the list would only cost tokens.
@@ -113,9 +117,27 @@ pub fn build_block(prompt: &str, cwd: &Path) -> String {
     parts.join("\n")
 }
 
-/// Path-like tokens of the prompt that name a known file under the root. No globs, no paths outside the root.
+/// Whether the system prompt holds the whole text of the rules file `f` already (`AGENTS.md` and its kind, which the engine
+/// puts there). One that changed since is not in it.
+fn in_system_prompt(f: &FileEntry, system: &str) -> bool {
+    let name = f.rel.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(name.as_str(), "agents.md" | "agents.override.md" | "claude.md") {
+        return false;
+    }
+    fs::read_to_string(&f.abs).is_ok_and(|text| system.contains(text.trim_start_matches('\u{feff}').trim()))
+}
+
+/// Tokens of the prompt that name a known file under the root: by its path, or by its name when only one file has it
+/// (`prompts.rs` for `src/ui/prompts.rs`, in any case). A name without an extension (`Makefile`) counts as it is written
+/// only, and one in lower case (`test`) not at all: it is a plain word. No globs, no paths outside the root.
 fn named_files<'a>(prompt: &str, cwd: &Path, files: &'a [FileEntry]) -> Vec<&'a FileEntry> {
     let by_rel: HashMap<&str, &FileEntry> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+    // Every file by its lower-case name; None for a name that two files have.
+    let mut by_name: HashMap<String, Option<&FileEntry>> = HashMap::new();
+    for f in files {
+        let name = f.rel.rsplit('/').next().unwrap_or_default().to_lowercase();
+        by_name.entry(name).and_modify(|one| *one = None).or_insert(Some(f));
+    }
     let root = absolute_normal(cwd);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -136,14 +158,18 @@ fn named_files<'a>(prompt: &str, cwd: &Path, files: &'a [FileEntry]) -> Vec<&'a 
         tokens.extend(
             word.split(|c: char| !is_token_char(c))
                 .filter(|t| !t.is_empty())
-                .map(|t| t.trim_end_matches('.'))
-                .filter(|t| t.contains('/') || has_extension(t)),
+                .map(|t| t.trim_end_matches('.')),
         );
     }
-    for token in tokens {
-        let Some(rel) = rel_under(&root, token) else { continue };
-        if let Some(entry) = by_rel.get(rel.as_str()).filter(|_| seen.insert(rel.clone())) {
-            out.push(*entry);
+    let plain = |t: &str| !t.contains('/') && !has_extension(t) && !t.chars().any(char::is_uppercase);
+    for token in tokens.into_iter().filter(|t| !plain(t)) {
+        let by_path = rel_under(&root, token).and_then(|rel| by_rel.get(rel.as_str()).copied());
+        let named = by_path.or_else(|| {
+            let one = by_name.get(&token.to_lowercase()).copied().flatten()?;
+            (has_extension(token) || one.rel.ends_with(token)).then_some(one)
+        });
+        if let Some(entry) = named.filter(|f| seen.insert(f.rel.as_str())) {
+            out.push(entry);
         }
     }
     out
@@ -261,7 +287,7 @@ fn select(candidates: &[&FileEntry]) -> Selection {
         match fs::read(&f.abs) {
             Ok(bytes) => {
                 total += f.size;
-                let body = String::from_utf8_lossy(&bytes);
+                let body = inert_tags(&String::from_utf8_lossy(&bytes));
                 let nl = if body.ends_with('\n') { "" } else { "\n" };
                 sel.included.push(format!("--- {}\n{body}{nl}", f.rel));
             }
@@ -269,6 +295,16 @@ fn select(candidates: &[&FileEntry]) -> Selection {
         }
     }
     sel
+}
+
+/// `body` with a backslash in its workspace tags: text of a file must not end the block, because what follows it reads as the
+/// user's own words.
+fn inert_tags(body: &str) -> String {
+    static TAG: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)<(\s*/?\s*workspace\b)").ok());
+    match &*TAG {
+        Some(tag) => tag.replace_all(body, r"<\$1").into_owned(),
+        None => body.replace('<', r"<\"),
+    }
 }
 
 /// At most `NAME_LIST_MAX` names, then a count of the rest.

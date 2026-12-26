@@ -15,10 +15,11 @@ use spidair_types::{ContentBlock, ToolOutput};
 use super::ask;
 use super::block::{Ctx, content_text};
 use super::card::{CARD_MIN_WIDTH, card};
+use super::ending;
 use super::subagent::{SubagentInfo, exchange_lines, subagent_call_rows, subagent_info};
 use super::view::{
     CallState, HeaderInfo, Live, Outcome, PULSE_MS, RESULT_INDENT, ResultInput, Row, Seg, card_running_label, glyph,
-    header_row, live_tail_rows, outcome_of, quiet_row, result_rows, running_row, seg, text_rows,
+    header_row, live_tail_rows, quiet_row, result_rows, running_row, seg, text_rows,
 };
 use crate::markdown::pad;
 use crate::prompt_frame::icons::IconMode;
@@ -32,6 +33,13 @@ const QUIET_AFTER_MS: u64 = 1500;
 /// Subagent tasks shown collapsed; the rest are one line.
 const TASKS_COLLAPSED: usize = 3;
 const EXPAND_HINT: &str = "ctrl+o to expand";
+/// The row of a check that ended green because its output went through a pipe.
+const HIDDEN_FAILURE: &str = "! failed: green is only the pipe's exit code";
+
+/// Whether `output` is the receipt of a call that went to the background (it names its job).
+fn is_receipt(output: &ToolOutput) -> bool {
+    output.details.as_ref().is_some_and(|d| d.get("jobId").is_some())
+}
 
 /// A tool call (or a background job result, or a `!command`) and what it produced so far.
 pub(super) struct Tool {
@@ -46,6 +54,9 @@ pub(super) struct Tool {
     pub(super) started: Option<Instant>,
     /// How long the call ran, once done.
     pub(super) duration: Option<Duration>,
+    /// The call's result was a job's receipt: its work goes on in the background. Kept here because a job's updates
+    /// (a subagent's run tree) replace the receipt.
+    in_job: bool,
 }
 
 impl Tool {
@@ -58,6 +69,7 @@ impl Tool {
             done: false,
             started: None,
             duration: None,
+            in_job: false,
         }
     }
 
@@ -86,6 +98,7 @@ impl Tool {
             self.duration = duration_ms
                 .map(Duration::from_millis)
                 .or_else(|| self.started.map(|s| now.saturating_duration_since(s)));
+            self.in_job = is_receipt(&output);
             self.output = Some(output);
             self.done = true;
         }
@@ -154,7 +167,7 @@ impl Tool {
         let state = self.state();
         let text = self.text();
         let outcome = if self.done {
-            outcome_of(self.is_error(), &text)
+            ending::outcome(&self.name, &self.args, self.is_error(), &text)
         } else {
             None
         };
@@ -192,13 +205,14 @@ impl Tool {
             let inner = usize::from(ctx.width.saturating_sub(2).max(1));
             let mut lines = plain_lines(&head, theme, width, ctx.tools_expanded);
             lines.extend(pad(
-                diff_view::lines(diff, inner, ctx.tools_expanded, theme),
+                diff_view::lines(diff, inner, ctx.tools_expanded, icons, theme),
                 Style::new(),
             ));
             return lines;
         }
         let mut body = if self.done {
-            self.result_body(&text, ctx.tools_expanded, icons)
+            let refused = outcome == Some(Outcome::NotRun);
+            self.result_body(&text, ctx.tools_expanded, refused, icons)
         } else {
             let tail = live_tail_rows(&text);
             if tail.is_empty() && elapsed.is_some_and(|e| e > QUIET_AFTER_MS) {
@@ -209,6 +223,10 @@ impl Tool {
         };
         if ctx.tools_expanded {
             body.splice(0..0, self.expanded_command_rows());
+        }
+        // In sight whatever is folded below it.
+        if outcome == Some(Outcome::HiddenFailure) {
+            body.insert(0, vec![seg(format!("{RESULT_INDENT}{HIDDEN_FAILURE}"), Token::Warning)]);
         }
         if card {
             return self.card_lines(head, &body, outcome, card_live, ctx);
@@ -238,7 +256,7 @@ impl Tool {
         let rest: Vec<Row> = head.split_off(1);
         let header = row_line(&head[0], theme);
         // The border takes the state: warning when interrupted, accent while running, red on failure, else green.
-        let token = if outcome == Some(Outcome::Interrupted) {
+        let token = if outcome.is_some_and(Outcome::warns) {
             Token::Warning
         } else if !self.done {
             Token::Accent
@@ -265,7 +283,9 @@ impl Tool {
     fn subagent_rows(&self, state: CallState, expanded: bool, text: &str, icons: IconMode) -> Vec<Row> {
         let info: Option<SubagentInfo> = self.done.then(|| {
             let details = self.output.as_ref().and_then(|o| o.details.as_ref());
-            subagent_info(details, &self.args)
+            let mut info = subagent_info(details, &self.args);
+            info.job = self.in_job;
+            info
         });
         let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded, icons);
         if !expanded {
@@ -292,13 +312,13 @@ impl Tool {
                 .map(|(line, tone)| vec![seg(format!("{RESULT_INDENT}{line}"), tone)]),
         );
         if self.done {
-            rows.extend(self.result_body(text, expanded, icons));
+            rows.extend(self.result_body(text, expanded, false, icons));
         }
         rows
     }
 
     /// The body of a finished call: an edit's diff, else the result as the work view shows it.
-    fn result_body(&self, text: &str, expanded: bool, icons: IconMode) -> Vec<Row> {
+    fn result_body(&self, text: &str, expanded: bool, refused: bool, icons: IconMode) -> Vec<Row> {
         let image = self
             .output
             .as_ref()
@@ -306,6 +326,7 @@ impl Tool {
         let input = ResultInput {
             text,
             is_error: self.is_error(),
+            refused,
             image,
         };
         result_rows(&self.name, &input, expanded, EXPAND_HINT, icons)

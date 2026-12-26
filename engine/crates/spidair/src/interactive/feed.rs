@@ -76,20 +76,41 @@ impl Relay {
     /// nothing): the tab goes to the empty list then, unless the newest result is the one already shown.
     pub(super) fn push_todo(&mut self) {
         let newest = self.controls.agent.last_tool_details(spidair_todo::TOOL_NAME);
-        let Some(state) = todo_to_show(newest, &mut self.last_todo) else {
+        let first = self.last_todo.is_none();
+        let Some(mut state) = todo_to_show(newest, &mut self.last_todo) else {
             return;
         };
+        if first {
+            // The first look is at a conversation that may be a resumed one, whose list was emptied with `/todo clear` after its
+            // last result: the store was read from the session and knows.
+            state = self.controls.todo.snapshot();
+        }
         self.controls.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
     }
 
-    /// Sets the footer's wait note and swarm count, and shows the footer when one of them changed.
+    /// Sets the footer's wait note, its swarm count and whether the session is saved, and shows the footer when one of them
+    /// changed.
     pub(super) fn feed(&mut self) {
-        let wait_note = self.controls.agent.usage_wait_note();
+        let resume = self.controls.agent.usage_wait_status();
+        let resume_pending = resume.is_some();
+        let wait_note = resume
+            .map(|status| format!("{status} · esc cancels"))
+            .or_else(|| self.controls.agent.usage_wait_note());
         let swarm = self.runs.active().len();
+        let not_saved = self
+            .controls
+            .session
+            .as_ref()
+            .is_some_and(|s| !lock(s).takes_messages());
         self.update_footer(|f| {
-            let changed = wait_note != f.wait_note || swarm != f.swarm;
+            let changed = wait_note != f.wait_note
+                || swarm != f.swarm
+                || resume_pending != f.resume_pending
+                || not_saved != f.not_saved;
+            f.resume_pending = resume_pending;
             f.wait_note = wait_note;
             f.swarm = swarm;
+            f.not_saved = not_saved;
             changed
         });
     }

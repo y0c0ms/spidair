@@ -8,6 +8,9 @@
 //! - `slow {ms}`: sleeps `ms` milliseconds, stops when the client cancels, then answers `slept <ms>`.
 //! - `image {}`: one 1x1 PNG image block.
 //!
+//! With `FAKE_MCP_SILENT_LIST` set, `tools/list` is never answered.
+//! With `FAKE_MCP_SLOW_FILE` set, `slow` writes `started` there, then `cancelled` when the client cancels.
+//!
 //! Any other tool name is a JSON-RPC error (invalid params).
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -98,10 +101,21 @@ fn ms_arg(args: &JsonObject) -> Result<u64, ErrorData> {
         .ok_or_else(|| ErrorData::invalid_params("argument `ms` must be a non-negative integer", None))
 }
 
+/// Writes where `slow` is to the file named by `FAKE_MCP_SLOW_FILE`, when set: a test cannot see it otherwise.
+fn note_slow(state: &str) {
+    if let Some(path) = std::env::var_os("FAKE_MCP_SLOW_FILE") {
+        let _ = std::fs::write(path, state);
+    }
+}
+
 /// Sleep for `ms`, unless the client cancels first. A cancelled call sends no result (rmcp drops it).
 async fn slow(ms: u64, cancelled: impl Future<Output = ()>) -> Result<CallToolResponse, ErrorData> {
+    note_slow("started");
     tokio::select! {
-        () = cancelled => Err(ErrorData::internal_error("cancelled", None)),
+        () = cancelled => {
+            note_slow("cancelled");
+            Err(ErrorData::internal_error("cancelled", None))
+        }
         () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(text_result(format!("slept {ms}"))),
     }
 }
@@ -114,15 +128,18 @@ impl ServerHandler for FakeServer {
         ))
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult {
+    ) -> Result<ListToolsResult, ErrorData> {
+        if std::env::var_os("FAKE_MCP_SILENT_LIST").is_some() {
+            std::future::pending::<()>().await;
+        }
+        Ok(ListToolsResult {
             tools: tools(),
             ..Default::default()
-        }))
+        })
     }
 
     async fn call_tool(
@@ -144,6 +161,8 @@ impl ServerHandler for FakeServer {
                 Ok(text_result(sum.to_string()))
             }
             "fail" => Ok(CallToolResult::error(vec![ContentBlock::text("deliberate failure")]).into()),
+            // Not listed: the server dies under the call.
+            "die" => std::process::exit(3),
             "slow" => {
                 let ms = ms_arg(&args)?;
                 slow(ms, context.ct.cancelled()).await

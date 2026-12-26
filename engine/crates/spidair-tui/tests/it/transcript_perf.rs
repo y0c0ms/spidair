@@ -220,3 +220,45 @@ fn open_mermaid_block_frame_cost() {
         );
     }
 }
+
+/// A view scrolled up over a long conversation, with news below it, stays inside the budget of a whole frame
+/// (`perf.app_p99_us_120x50.hidden` in tools/budgets.toml).
+#[test]
+#[ignore = "timing; run in release"]
+fn a_scrolled_up_frame_with_news_below_is_inside_the_budget() {
+    let theme = Theme::default();
+    let area = Rect::new(0, 0, 120, 50);
+    let mut buf = Buffer::empty(area);
+    let now = Instant::now();
+    let answer = |text: String| AgentEvent::MessageEnd {
+        message: Box::new(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::text(text)],
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        })),
+    };
+    let mut t = Transcript::new();
+    for i in 0..5000 {
+        t.push(&answer(format!("{i}: {MD}")), now);
+    }
+    let mut p99 = |t: &mut Transcript| {
+        let mut frames: Vec<Duration> = (0..1000)
+            .map(|i| {
+                if i % 10 == 0 {
+                    t.push(&answer(format!("late {i}")), now);
+                }
+                let start = Instant::now();
+                t.render(area, &mut buf, &theme);
+                start.elapsed()
+            })
+            .collect();
+        frames.sort();
+        frames[989]
+    };
+    let tail = p99(&mut t);
+    t.scroll_by(-3000);
+    let up = p99(&mut t);
+    assert!(t.has_news());
+    println!("p99 of a frame at 120x50: at the end {tail:?}, scrolled up with news below {up:?}");
+    assert!(up < Duration::from_micros(300), "{up:?}");
+}

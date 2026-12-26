@@ -49,12 +49,29 @@ impl Env {
         std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
         let settings = json!({"defaultProvider": "anthropic", "defaultModel": model});
         std::fs::write(root.path().join("agent/settings.json"), settings.to_string()).unwrap();
-        std::fs::write(
-            root.path().join("agent/spidair-local.json"),
-            r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
-        )
-        .unwrap();
+        crate::support::declare_browser(&root.path().join("agent"));
         Self { root, mock }
+    }
+
+    /// An environment whose default provider is `anthropic` on the primary mock, plus a second provider
+    /// (`anthropic-alt`) of the same API on its own mock, for a provider switch mid-session.
+    pub(crate) async fn with_alt_provider(
+        script: Vec<Reply>,
+        alt_script: Vec<Reply>,
+        alt_model: &str,
+    ) -> (Self, MockAnthropic) {
+        let env = Self::with_model(script, MODEL).await;
+        let alt = MockAnthropic::start(alt_script).await;
+        let path = env.path("agent/models.json");
+        let mut models: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        models["providers"]["anthropic-alt"] = json!({
+            "baseUrl": alt.base_url(),
+            "api": "anthropic-messages",
+            "apiKey": "test-key",
+            "models": [{"id": alt_model, "name": "Alt mock model"}]
+        });
+        std::fs::write(&path, models.to_string()).unwrap();
+        (env, alt)
     }
 
     pub(crate) fn path(&self, rel: &str) -> PathBuf {
@@ -108,6 +125,9 @@ impl Env {
             match step {
                 RpcStep::Prompt(text) => send_prompt(&mut stdin, &mut lines, &text).await,
                 RpcStep::Compact => send_compact(&mut stdin, &mut lines).await,
+                RpcStep::SetModel { provider, model } => {
+                    send_set_model(&mut stdin, &mut lines, &format!("m{index}"), &provider, &model).await;
+                }
             }
             between(index);
         }
@@ -121,6 +141,7 @@ impl Env {
 pub(crate) enum RpcStep {
     Prompt(String),
     Compact,
+    SetModel { provider: String, model: String },
 }
 
 /// Reads protocol lines until `agent_settled`. A failed response on the way fails the test.
@@ -156,6 +177,23 @@ async fn send_compact<R: AsyncBufRead + Unpin>(stdin: &mut tokio::process::Child
     stdin.write_all(line.as_bytes()).await.unwrap();
     let response = tokio::time::timeout(TIMEOUT, wait_response(lines, "c1")).await.unwrap();
     assert_eq!(response["success"], true, "compact: {response}");
+}
+
+/// Sends `set_model` and checks its response: the host records the switch before answering.
+async fn send_set_model<R: AsyncBufRead + Unpin>(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut Lines<R>,
+    id: &str,
+    provider: &str,
+    model: &str,
+) {
+    let line = format!(
+        "{}\n",
+        json!({"id": id, "type": "set_model", "provider": provider, "modelId": model})
+    );
+    stdin.write_all(line.as_bytes()).await.unwrap();
+    let response = tokio::time::timeout(TIMEOUT, wait_response(lines, id)).await.unwrap();
+    assert_eq!(response["success"], true, "set_model: {response}");
 }
 
 /// Reads protocol lines until the response to `id`.

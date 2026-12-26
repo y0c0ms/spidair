@@ -15,7 +15,7 @@ use ratatui::{Frame, Terminal};
 use spidair_anim::FRAME_CAP;
 use spidair_tui::app::{App, UiRequest};
 use spidair_tui::boot::glyph::GlyphTier;
-use spidair_tui::boot::player::{Boot, Outcome, SPIDAIR, Surface, enabled, play};
+use spidair_tui::boot::player::{Boot, Outcome, SPIDAIR, Show, Surface, enabled, play};
 use spidair_tui::boot::pose::{self, Pose};
 use spidair_tui::boot::scene;
 use spidair_tui::footer::FooterData;
@@ -57,9 +57,24 @@ fn stub_rows(sheet: Option<f64>, height: u16) -> u16 {
     if sheet.is_none() { height } else { 2 }
 }
 
+/// The stub's timeline runs at its own pace, whenever the app is ready.
+fn stub_while(t_ms: f64, _ready: Option<f64>, rows: u16) -> Option<(Pose, bool)> {
+    (t_ms < stub_duration(rows)).then(|| (stub_pose(t_ms, rows), t_ms < pose::LAUNCH_MS))
+}
+
+/// The real timeline at its own pace (Node's), so that a test sees each of its parts at the times of [`pose`].
+fn whole_timeline(t_ms: f64, _ready: Option<f64>, rows: u16) -> Option<(Pose, bool)> {
+    (t_ms < pose::duration_ms(rows)).then(|| (pose::pose_at(t_ms, rows), t_ms < pose::LAUNCH_MS))
+}
+
+/// The real animation on [`whole_timeline`].
+const WHOLE: Boot = Boot {
+    pose_while: whole_timeline,
+    ..SPIDAIR
+};
+
 const STUB: Boot = Boot {
-    duration_ms: stub_duration,
-    pose_at: stub_pose,
+    pose_while: stub_while,
     paint: stub_paint,
     rows: stub_rows,
     art: GlyphTier::Nerd,
@@ -218,6 +233,64 @@ fn skip_ends_at_the_key_and_returns_it() {
     assert_eq!(text(&last.buffer, 0), "UI");
 }
 
+/// Plays a start whose app is ready once `ready` has passed; returns what was typed.
+#[expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
+fn start(fake: &mut Fake, ready: Duration) -> Vec<Event> {
+    let mut show = Show::new(SPIDAIR, Theme::default(), None, fake.now());
+    while fake.now < ready {
+        let label = format!("Loading file\u{2026} {:.1} s", fake.now.as_secs_f64());
+        show.load_frame(fake, &label).unwrap();
+    }
+    show.end(fake, &mut base).unwrap()
+}
+
+/// The animation covers the loading and adds only its ending, whether the app is ready before the spider is down or long
+/// after it holds the sheet; and it moves in every frame of the wait.
+#[test]
+fn a_start_ends_shortly_after_the_app_is_ready() {
+    for ready in [0, 150, 1000, 2500, 12_000] {
+        let mut fake = Fake::new(Vec::new(), no_cost);
+        assert_eq!(start(&mut fake, Duration::from_millis(ready)), []);
+        let last = fake.drawn.last().unwrap();
+        assert_eq!(text(&last.buffer, 0), "UI");
+        let over = ms(last.at) - f64::from(u32::try_from(ready).unwrap());
+        assert!(
+            (over - pose::ENDING_MS).abs() < 35.0,
+            "ready at {ready} ms: {over} ms more"
+        );
+        // The label counts tenths: 16 frames without a change would be a still moment of over a quarter of a second.
+        let boot = fake.boot_frames();
+        let still = boot.windows(16).find(|w| w.iter().all(|d| d.buffer == w[0].buffer));
+        assert!(
+            still.is_none(),
+            "ready at {ready} ms: still from {:?}",
+            still.map(|w| w[0].at)
+        );
+    }
+}
+
+#[test]
+fn what_is_typed_while_the_app_loads_is_kept_and_skips_the_ending() {
+    let paste = Event::Paste("pasted".into());
+    let events = vec![
+        (Duration::from_millis(100), press('h')),
+        (Duration::from_millis(400), press('i')),
+        (Duration::from_millis(900), paste.clone()),
+    ];
+    let mut fake = Fake::new(events, no_cost);
+    let typed = start(&mut fake, Duration::from_millis(3000));
+    assert_eq!(typed, [press('h'), press('i'), paste]);
+    let last = fake.drawn.last().unwrap();
+    assert_eq!(text(&last.buffer, 0), "UI");
+    assert!(ms(last.at) < 3020.0, "the app shows once it is ready: {:?}", last.at);
+    let loading = fake.boot_frames();
+    assert!(
+        loading.len() > 170,
+        "a key does not stop the picture of a start that loads"
+    );
+    assert!(text(&loading[60].buffer, 0).starts_with("Loading file\u{2026} 1."));
+}
+
 #[test]
 fn release_and_mouse_do_not_skip() {
     let release = Event::Key(KeyEvent {
@@ -374,7 +447,7 @@ fn last_boot_frame_is_the_first_ui_frame() {
             assert_eq!(last.buffer[(x, y)], ui.backend().buffer()[(x, y)], "cell ({x}, {y})");
         }
     }
-    assert!(fake.boot_frames().len() > 100, "the whole timeline played");
+    assert!(fake.boot_frames().len() > 30, "the ending played");
 }
 
 #[test]
@@ -393,7 +466,7 @@ fn base_rows_follow_the_edge_row() {
     fake.size = (W, H);
     fake.term = Terminal::new(TestBackend::new(W, H)).unwrap();
     let mut draw = |frame: &mut Frame<'_>| app.draw(frame);
-    play(&mut fake, &SPIDAIR, &mut draw, &theme, None).unwrap();
+    play(&mut fake, &WHOLE, &mut draw, &theme, None).unwrap();
     let blank = Buffer::empty(Rect::new(0, 0, W, H));
     let mut climbed = 0;
     for d in fake.boot_frames() {
@@ -436,7 +509,7 @@ fn base_rows_follow_the_edge_row() {
 /// The real timeline and painter with the terminal fixed (truecolour, quadrants), so the snapshot is the same anywhere.
 const CLIMB_FIXED_ENV: Boot = Boot {
     paint: fixed_env_paint,
-    ..SPIDAIR
+    ..WHOLE
 };
 
 fn fixed_env_paint(buf: &mut Buffer, pose: &Pose, theme: &Theme, _art: GlyphTier) -> u16 {
@@ -489,7 +562,7 @@ fn label_is_dim_on_row_zero_of_the_launcher_and_gone_in_the_climb() {
     fake.size = (W, H);
     fake.term = Terminal::new(TestBackend::new(W, H)).unwrap();
     let mut base = |frame: &mut Frame<'_>| frame.buffer_mut().set_string(W - 2, 0, "UI", Style::default());
-    play(&mut fake, &SPIDAIR, &mut base, &theme, None).unwrap();
+    play(&mut fake, &WHOLE, &mut base, &theme, None).unwrap();
     let frames = fake.boot_frames();
     let first = &frames.first().expect("a boot frame").buffer;
     assert!(
@@ -541,7 +614,7 @@ fn nothing_under_the_sheet_edge_before_the_climb() {
     let mut fake = Fake::new(Vec::new(), no_cost);
     fake.size = (W, H);
     fake.term = Terminal::new(TestBackend::new(W, H)).unwrap();
-    play(&mut fake, &SPIDAIR, &mut filled, &Theme::default(), None).unwrap();
+    play(&mut fake, &WHOLE, &mut filled, &Theme::default(), None).unwrap();
     let mut checked = 0;
     for d in fake.boot_frames() {
         let t = ms(d.at);

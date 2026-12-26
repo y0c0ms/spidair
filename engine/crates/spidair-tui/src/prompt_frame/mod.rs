@@ -135,7 +135,7 @@ pub struct FrameInput {
     pub swarm: Option<Swarm>,
     /// Running background jobs. Shown as a bottom item only when above zero.
     pub jobs: usize,
-    /// The transcript is scrolled up: the top border ends with [`SCROLL_HINT`].
+    /// The transcript is scrolled up with nothing new below: the top border ends with [`SCROLL_HINT`].
     pub scrolled_up: bool,
     /// Ctrl+c was pressed once: the top border ends with [`QUIT_HINT`], which wins over the other hints.
     pub quit_armed: bool,
@@ -145,6 +145,8 @@ pub struct FrameInput {
     /// Who holds the keys when it is not the prompt (`editor`, `side panel · Git`): the top border starts with it, in
     /// the accent colour, and ends with [`ESC_HINT`] (the prompt is dimmed by the app). `None` while the prompt has them.
     pub keys_owner: Option<String>,
+    /// The browser is the owner and keeps Esc: the hint names the key that gives the keys back ([`BROWSER_HINT`]).
+    pub in_browser: bool,
     /// The prompt is the feedback box of a plan's comment: the top border ends with [`FEEDBACK_HINT`], and the prompt
     /// has the keys (no owner).
     pub feedback: bool,
@@ -153,6 +155,8 @@ pub struct FrameInput {
     /// Note while the agent waits for a usage reset, a top border item after the state. Not in Node's frame: shown
     /// only when set.
     pub wait_note: Option<String>,
+    /// The session is not being saved: the top border says `NOT SAVED`, at any width.
+    pub not_saved: bool,
 }
 
 /// A hint at the right end of the top border.
@@ -166,9 +170,10 @@ pub struct Hint {
     pub dim: bool,
 }
 
-/// Shown while the transcript is scrolled up.
+/// Shown while the transcript is scrolled up and nothing new is below (then the chat has a button of its own, see
+/// `Transcript::has_news`).
 pub const SCROLL_HINT: Hint = Hint {
-    text: " ↓ new below · ctrl+end ",
+    text: " scrolled up · ctrl+end ",
     warning: false,
     dim: false,
 };
@@ -194,6 +199,13 @@ pub const FEEDBACK_HINT: Hint = Hint {
 /// the keys back (the owner is on the left of the same border).
 pub const ESC_HINT: Hint = Hint {
     text: " esc to prompt ",
+    warning: false,
+    dim: true,
+};
+
+/// In place of [`ESC_HINT`] while the browser has the keys: Esc is the page's then.
+pub const BROWSER_HINT: Hint = Hint {
+    text: " ctrl+\\ to prompt ",
     warning: false,
     dim: true,
 };
@@ -242,6 +254,8 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         Some(FEEDBACK_HINT)
     } else if input.stop_armed {
         Some(STOP_HINT)
+    } else if input.keys_owner.is_some() && input.in_browser {
+        Some(BROWSER_HINT)
     } else if input.keys_owner.is_some() {
         Some(ESC_HINT)
     } else if input.scrolled_up {
@@ -253,6 +267,21 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
     let budget = cols - FRAME_COLS - hint.map_or(0, |h| cells(h.text));
 
     let mut top = fit_items(items::top_items(input, glyphs, None), budget);
+    // A wait note that does not fit whole keeps only its second part, the time (`resumes 14:05 (in 2h 13m)`), and where that does
+    // not fit either (a reset on another day is `Thu 24 Dec 01:02`) only the countdown (`resumes in 2h 13m`).
+    let mut shortened: Option<FrameInput> = None;
+    for note in input.wait_note.as_deref().map(shorter_wait_notes).unwrap_or_default() {
+        if items::shows_wait_note(&top, shortened.as_ref().unwrap_or(input)) {
+            break;
+        }
+        let next = FrameInput {
+            wait_note: Some(note),
+            ..input.clone()
+        };
+        top = fit_items(items::top_items(&next, glyphs, None), budget);
+        shortened = Some(next);
+    }
+    let input = shortened.as_ref().unwrap_or(input);
     let over = content_width(&top) - budget;
     if over > 0 {
         let name = if input.model.is_empty() {
@@ -266,4 +295,16 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
 
     let bottom = fit_items(items::bottom_items(input, glyphs), cols - FRAME_COLS);
     Borders { top, bottom, hint }
+}
+
+/// The shorter forms of a wait note (`5-hour usage limit · resumes Thu 24 Dec 01:02 (in 2h 13m)`), the longest first: its time, then its countdown.
+fn shorter_wait_notes(note: &str) -> Vec<String> {
+    let Some(time) = note.split(" · ").nth(1) else {
+        return Vec::new();
+    };
+    let countdown = time.split_once(" (in ").and_then(|(at, left)| {
+        let verb = at.strip_prefix("next try").map_or("resumes", |_| "next try");
+        Some(format!("{verb} in {}", left.strip_suffix(')')?))
+    });
+    std::iter::once(time.to_owned()).chain(countdown).collect()
 }

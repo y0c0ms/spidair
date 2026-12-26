@@ -1,5 +1,6 @@
-//! Highlights of the PDF tab: a run of text lines of one page, picked with the keyboard (`V` anchors, `j`/`k` extend), with the
-//! references the agent gets (`p2.t14–t16`), the text they quote, and an optional note. The quoted text is the anchor: when
+//! Highlights of the PDF tab: text lines of one page, picked with the keyboard (`V` anchors, `j`/`k` extend) or with the mouse
+//! (a drag over the lines' boxes), with the references the agent gets (`p2.t14–t16`), the text they quote, and an optional
+//! note. The quoted text is the anchor: when
 //! the file changes, a highlight is found again by its quote ([`reanchor`]).
 //!
 //! Pages and lines are numbered from 1 in the references, as `TermPDF`'s layout pack numbers them: `p2` is the second page,
@@ -9,20 +10,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use spidair_pdf::wire::InkStroke;
+use spidair_pdf::annot::{Annot, Shape};
+use spidair_types::settings_file::{self, FileKind};
 
 /// The most of a quote the agent gets, in characters; a longer one is cut with an ellipsis.
 pub const QUOTE_CHARS: usize = 300;
+/// The longest run of lines an old notes file is read with: more than a page has, and little enough for memory.
+const MAX_RUN_LINES: usize = 10_000;
 
-/// One highlight: the lines `first..=last` (0-based) of page `page` (0-based), the text they quote and an optional note.
+/// One highlight: the lines of page `page` (0-based) that `lines` names (0-based, ascending), the text they quote and an
+/// optional note. The lines are a run when the keyboard picked them, or any set the mouse's drag covered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "HighlightFile")]
 pub struct Highlight {
     /// The page, from 0.
     pub page: usize,
-    /// The first line on the page, from 0.
-    pub first: usize,
-    /// The last line on the page, from 0 (equal to `first` for one line).
-    pub last: usize,
+    /// The lines on the page, from 0, ascending.
+    pub lines: Vec<usize>,
     /// The quoted text, lines joined by spaces.
     pub quote: String,
     /// The note, when one was made (empty until the note text is typed).
@@ -30,14 +34,64 @@ pub struct Highlight {
     pub note: Option<String>,
 }
 
-/// The reference of a line range: `p2.t14` for one line, `p2.t14–t16` for more (page first, then the lines).
-#[must_use]
-pub fn range_ref(page: usize, first: usize, last: usize) -> String {
-    if first == last {
-        format!("p{}.t{}", page + 1, first + 1)
-    } else {
-        format!("p{}.t{}–t{}", page + 1, first + 1, last + 1)
+/// A highlight as the sidecar wrote it: the keyboard's run as `first` and `last` (before mouse selections), or the `lines`.
+#[derive(Deserialize)]
+struct HighlightFile {
+    page: usize,
+    #[serde(default)]
+    first: Option<usize>,
+    #[serde(default)]
+    last: Option<usize>,
+    #[serde(default)]
+    lines: Option<Vec<usize>>,
+    quote: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+impl From<HighlightFile> for Highlight {
+    fn from(file: HighlightFile) -> Self {
+        let lines = match (file.lines, file.first, file.last) {
+            (Some(lines), _, _) => lines,
+            (None, Some(first), Some(last)) => {
+                (first..=last.clamp(first, first.saturating_add(MAX_RUN_LINES - 1))).collect()
+            }
+            (None, _, _) => Vec::new(),
+        };
+        Self {
+            page: file.page,
+            lines,
+            quote: file.quote,
+            note: file.note,
+        }
     }
+}
+
+/// The reference of a set of lines: `p2.t14` for one line, `p2.t14–t16` for a run, `p2.t2–t3, t5` for runs with gaps
+/// (page first, then the lines). Empty for no lines.
+#[must_use]
+pub fn lines_ref(page: usize, lines: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &line in lines {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == line => *last = line,
+            _ => runs.push((line, line)),
+        }
+    }
+    if runs.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = runs
+        .iter()
+        .map(|&(first, last)| {
+            if first == last {
+                format!("t{}", first + 1)
+            } else {
+                format!("t{}–t{}", first + 1, last + 1)
+            }
+        })
+        .collect();
+    format!("p{}.{}", page + 1, parts.join(", "))
 }
 
 /// The normalized form a quote and a line are compared in: words separated by one space, lower case.
@@ -46,17 +100,22 @@ pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// The quote of lines `first..=last` of `lines`, joined by spaces. Lines out of range are left out.
+/// The quote of the lines `picked` of `lines`, joined by spaces. Lines out of range are left out.
 #[must_use]
-pub fn quote(lines: &[String], first: usize, last: usize) -> String {
-    let end = last.saturating_add(1).min(lines.len());
-    lines.get(first..end).map_or_else(String::new, |part| part.join(" "))
+pub fn quote(lines: &[String], picked: &[usize]) -> String {
+    picked
+        .iter()
+        .filter_map(|&line| lines.get(line))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Finds `quote` in the page's `lines` again, as the (first, last) line indexes that hold it, `None` when it is not on the
-/// page. The comparison ignores case and the spacing between words; a quote that spans lines matches across them.
+/// page. The comparison ignores case and the spacing between words; a quote that spans lines matches across them. A quote
+/// that is on the page more than once is the one nearest to the line `was`, where it started before.
 #[must_use]
-pub fn reanchor(lines: &[String], quote: &str) -> Option<(usize, usize)> {
+pub fn reanchor(lines: &[String], quote: &str, was: usize) -> Option<(usize, usize)> {
     let needle = normalize(quote);
     if needle.is_empty() {
         return None;
@@ -68,18 +127,20 @@ pub fn reanchor(lines: &[String], quote: &str) -> Option<(usize, usize)> {
         joined.push_str(&normalize(line));
         joined.push(' ');
     }
-    let at = joined.find(&needle)?;
-    let last_byte = at + needle.len() - 1;
-    let first = starts.partition_point(|&s| s <= at).saturating_sub(1);
-    let last = starts.partition_point(|&s| s <= last_byte).saturating_sub(1).max(first);
-    Some((first, last))
+    let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
+    let (first, at) = joined
+        .match_indices(&needle)
+        .map(|(at, _)| (line_of(at), at))
+        .min_by_key(|(line, _)| line.abs_diff(was))?;
+    // The byte after the quote is still on its last line: each line ends with a space.
+    Some((first, line_of(at + needle.len())))
 }
 
 /// The text the agent gets for a highlight: `[thesis.pdf p2 p2.t14–t16 → main.tex:212–218] "quote"`. `source` is the
 /// `SyncTeX` source reference (`main.tex:212–218`) when the PDF has one; without it the bracket names only the PDF.
 #[must_use]
 pub fn ask_text(file: &str, highlight: &Highlight, source: Option<&str>) -> String {
-    let range = range_ref(highlight.page, highlight.first, highlight.last);
+    let range = lines_ref(highlight.page, &highlight.lines);
     let page = highlight.page + 1;
     let head = match source {
         Some(src) => format!("[{file} p{page} {range} → {src}]"),
@@ -98,15 +159,47 @@ fn clip(quote: &str) -> String {
     }
 }
 
-/// What the sidecar file keeps. Phase 3 adds the ink to it.
+/// What the sidecar file keeps.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notes {
     /// Every highlight of the document, in the order they were made.
     #[serde(default)]
     pub highlights: Vec<Highlight>,
-    /// The pen strokes of the document (page points from the top-left corner), drawn over its pages.
-    #[serde(default)]
-    pub ink: Vec<InkStroke>,
+    /// What is drawn on the pages, in the PDF or not yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Annot>,
+    /// The marks as they were in the PDF when it was last read or saved: a mark that differs was changed here since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved: Vec<Annot>,
+    /// The pen strokes of a sidecar from before the marks: read, never written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ink: Vec<OldStroke>,
+}
+
+/// A pen stroke as an older sidecar has it: the points in page points from the top-left corner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OldStroke {
+    page: u32,
+    points: Vec<[f32; 2]>,
+    color: [u8; 3],
+    width: f32,
+}
+
+impl OldStroke {
+    /// The stroke as a mark named `id`.
+    #[must_use]
+    pub fn into_mark(self, id: String) -> Annot {
+        Annot {
+            id,
+            page: self.page,
+            color: self.color,
+            width: self.width,
+            filled: false,
+            shape: Shape::Ink {
+                strokes: vec![self.points],
+            },
+        }
+    }
 }
 
 /// The sidecar file of `pdf`: `thesis.pdf` → `thesis.pdf.notes.json`, in the same folder.
@@ -121,19 +214,36 @@ pub fn sidecar_path(pdf: &Path) -> PathBuf {
 pub fn load(pdf: &Path) -> Result<Notes, String> {
     let path = sidecar_path(pdf);
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} is not valid notes: {e}", path.display())),
+        Ok(text) => parse(&path, &text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Notes::default()),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
 
-/// Writes `notes` to the sidecar of `pdf` through a temporary file, so a reader never sees half of it.
-pub fn save(pdf: &Path, notes: &Notes) -> Result<(), String> {
+fn parse(sidecar: &Path, text: &str) -> Result<Notes, String> {
+    serde_json::from_str(text).map_err(|e| format!("{} is not valid notes: {e}", sidecar.display()))
+}
+
+/// [`load`], with `None` for a PDF that has no sidecar.
+pub fn load_if_there(pdf: &Path) -> Result<Option<Notes>, String> {
+    if sidecar_path(pdf).exists() {
+        load(pdf).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Lets `change` make the new notes of `pdf` from the ones its sidecar has now (`None`: there is no sidecar), and writes them.
+/// `None` from `change` leaves the file. No other session writes in between. A sidecar that is not valid notes is an error
+/// that names the file, and is not written over.
+pub fn change(pdf: &Path, change: impl FnOnce(Option<Notes>) -> Option<Notes>) -> Result<(), String> {
     let path = sidecar_path(pdf);
-    let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    settings_file::change_text(&path, FileKind::Document, |text| {
+        let there = text.map(|text| parse(&path, text)).transpose()?;
+        // Without spaces: the file is written at every change, and indented it is four times as large.
+        let new = change(there).map(|notes| serde_json::to_string(&notes)).transpose();
+        Ok((new.map_err(|e| e.to_string())?, ()))
+    })
 }
 
 #[cfg(test)]
@@ -145,36 +255,67 @@ mod tests {
     }
 
     #[test]
-    fn a_range_names_its_page_and_its_lines_from_one() {
-        assert_eq!(range_ref(1, 13, 13), "p2.t14");
-        assert_eq!(range_ref(1, 13, 15), "p2.t14–t16");
+    fn a_reference_names_its_page_and_its_lines_from_one() {
+        assert_eq!(lines_ref(1, &[13]), "p2.t14");
+        assert_eq!(lines_ref(1, &[13, 14, 15]), "p2.t14–t16");
+        assert_eq!(lines_ref(1, &[1, 2, 4]), "p2.t2–t3, t5", "runs with a gap are listed");
+        assert_eq!(lines_ref(1, &[]), "");
     }
 
     #[test]
-    fn a_quote_joins_its_lines_and_ignores_lines_past_the_page() {
+    fn a_quote_joins_its_picked_lines_and_ignores_lines_past_the_page() {
         let page = lines(&["one", "two", "three"]);
-        assert_eq!(quote(&page, 1, 2), "two three");
-        assert_eq!(quote(&page, 1, 9), "two three");
+        assert_eq!(quote(&page, &[1, 2]), "two three");
+        assert_eq!(quote(&page, &[0, 2]), "one three", "a set need not be a run");
+        assert_eq!(quote(&page, &[1, 9]), "two");
+    }
+
+    #[test]
+    fn a_sidecar_from_before_mouse_selections_reads_its_first_and_last_line_as_lines() {
+        let old = r#"{"highlights":[{"page":1,"first":13,"last":15,"quote":"q"}]}"#;
+        let notes: Notes = serde_json::from_str(old).expect("the old sidecar reads");
+        assert_eq!(notes.highlights[0].lines, vec![13, 14, 15]);
+        assert_eq!(notes.highlights[0].quote, "q");
+        let new = r#"{"highlights":[{"page":0,"lines":[2,4],"quote":"q"}]}"#;
+        let notes: Notes = serde_json::from_str(new).expect("the new sidecar reads");
+        assert_eq!(notes.highlights[0].lines, vec![2, 4]);
     }
 
     #[test]
     fn a_quote_is_found_again_across_a_changed_line_break() {
         let before = lines(&["Energy per request falls", "with batching on every node."]);
-        assert_eq!(reanchor(&before, "falls with batching"), Some((0, 1)));
+        assert_eq!(reanchor(&before, "falls with batching", 0), Some((0, 1)));
         let moved = lines(&["Intro", "Energy per request", "falls with batching on every node."]);
         assert_eq!(
-            reanchor(&moved, "Energy per request falls with batching on every node."),
+            reanchor(&moved, "Energy per request falls with batching on every node.", 0),
             Some((1, 2))
         );
-        assert_eq!(reanchor(&moved, "a sentence that was removed"), None);
+        assert_eq!(reanchor(&moved, "a sentence that was removed", 0), None);
+    }
+
+    #[test]
+    fn a_quote_that_is_twice_on_the_page_is_found_where_it_was() {
+        let page = lines(&["Results", "of the run", "Results", "of the run", "Results"]);
+        assert_eq!(reanchor(&page, "Results", 2), Some((2, 2)));
+        assert_eq!(reanchor(&page, "Results", 4), Some((4, 4)));
+        assert_eq!(reanchor(&page, "Results of", 3), Some((2, 3)));
+        assert_eq!(reanchor(&page, "Results of", 0), Some((0, 1)));
+        assert_eq!(reanchor(&page, "Results", 9), Some((4, 4)), "the nearest");
+    }
+
+    #[test]
+    fn a_run_of_lines_in_a_notes_file_is_not_read_without_end() {
+        let hostile = r#"{"highlights":[{"page":0,"first":5,"last":18446744073709551615,"quote":"q"}]}"#;
+        let notes: Notes = serde_json::from_str(hostile).expect("reads");
+        assert_eq!(notes.highlights[0].lines.len(), MAX_RUN_LINES);
+        assert_eq!(notes.highlights[0].lines.first(), Some(&5));
     }
 
     #[test]
     fn the_text_the_agent_gets_names_the_pdf_page_range_and_source() {
         let h = Highlight {
             page: 1,
-            first: 13,
-            last: 15,
+            lines: vec![13, 14, 15],
             quote: "Energy per request falls".into(),
             note: None,
         };
@@ -192,8 +333,7 @@ mod tests {
     fn a_long_quote_is_cut_with_an_ellipsis() {
         let h = Highlight {
             page: 0,
-            first: 0,
-            last: 0,
+            lines: vec![0],
             quote: "x".repeat(QUOTE_CHARS + 5),
             note: None,
         };
@@ -210,19 +350,23 @@ mod tests {
         let notes = Notes {
             highlights: vec![Highlight {
                 page: 0,
-                first: 2,
-                last: 2,
+                lines: vec![2],
                 quote: "q".into(),
                 note: Some(String::new()),
             }],
-            ink: vec![InkStroke {
+            marks: vec![Annot {
+                id: "spidair-1".into(),
                 page: 0,
-                points: vec![[1.0, 2.0], [3.0, 4.0]],
                 color: [221, 51, 51],
                 width: 2.0,
+                filled: false,
+                shape: Shape::Ink {
+                    strokes: vec![vec![[1.0, 2.0], [3.0, 4.0]]],
+                },
             }],
+            ..Notes::default()
         };
-        save(&pdf, &notes).expect("the sidecar is written");
+        change(&pdf, |_| Some(notes.clone())).expect("the sidecar is written");
         assert_eq!(load(&pdf), Ok(notes));
     }
 
@@ -233,5 +377,38 @@ mod tests {
         fs::write(sidecar_path(&pdf), "{ not json").expect("written");
         let err = load(&pdf).expect_err("a broken sidecar is refused");
         assert!(err.contains("thesis.pdf.notes.json"), "{err}");
+    }
+
+    /// Four sessions add their highlights to the notes of one PDF at once: every one is in the file.
+    #[test]
+    fn highlights_added_at_the_same_time_all_stay() {
+        const SESSIONS: usize = 4;
+        const ROUNDS: usize = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = &dir.path().join("thesis.pdf");
+        let add = |page: usize, line: usize| {
+            let added = Highlight {
+                page,
+                lines: vec![line],
+                quote: format!("page {page} line {line}"),
+                note: None,
+            };
+            let written = change(pdf, |there| {
+                let mut notes = there.unwrap_or_default();
+                notes.highlights.push(added);
+                Some(notes)
+            });
+            written.unwrap();
+        };
+        std::thread::scope(|scope| {
+            for session in 0..SESSIONS {
+                scope.spawn(move || (0..ROUNDS).for_each(|round| add(session, round)));
+            }
+        });
+        assert_eq!(load(pdf).unwrap().highlights.len(), SESSIONS * ROUNDS);
+        let names = fs::read_dir(dir.path()).unwrap().count();
+        if cfg!(unix) {
+            assert_eq!(names, 1, "only the notes are beside the PDF");
+        }
     }
 }

@@ -156,6 +156,7 @@ fn sample_rows() -> Vec<SettingRow> {
                 min: Some(1.0),
                 max: Some(100.0),
                 step: 5.0,
+                whole: false,
             },
             json!(60),
         ),
@@ -236,7 +237,7 @@ fn settings_is_the_last_side_tab_after_the_built_in_ones() {
     assert_eq!(
         app.side().view_ids(),
         [
-            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings"
+            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings"
         ]
     );
 }
@@ -359,4 +360,26 @@ fn the_tab_as_text() {
     run_command(&mut app, "/settings");
     let lines = screen(&mut app, 60, 30);
     insta::assert_snapshot!("settings_tab_60x30", text_of(&lines));
+}
+
+/// New rows while the screen shows a theme preview keep it pending: Esc still undoes it.
+#[test]
+fn new_rows_keep_a_theme_preview_pending() {
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    // The Theme row is the fifth stop: the model, thinking, cache and action rows come first.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Right);
+    let data = CommandData {
+        settings: sample_rows(),
+        ..CommandData::default()
+    };
+    app.handle_ui(UiRequest::SetCommandData(Box::new(data)), Instant::now());
+    let shown = text_of(&screen(&mut app, 120, 40));
+    assert!(shown.contains("‹ light ›"), "{shown}");
+    press(&mut app, KeyCode::Esc);
+    let shown = text_of(&screen(&mut app, 120, 40));
+    assert!(shown.contains("‹ dark ›"), "Esc undid the preview: {shown}");
 }

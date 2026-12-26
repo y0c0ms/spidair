@@ -122,6 +122,46 @@ pub(crate) fn lookup(configured: Option<&Path>) -> Option<PathBuf> {
     )
 }
 
+/// A browser name the settings may hold (`edge`, `chrome` or `firefox`) instead of a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preferred {
+    Edge,
+    Chrome,
+    /// The pool needs a Chromium browser, so `firefox` means auto-detect.
+    Firefox,
+}
+
+fn preferred(configured: &Path) -> Option<Preferred> {
+    let name = configured.to_str()?.to_ascii_lowercase();
+    if configured.components().count() != 1 {
+        return None;
+    }
+    match name.as_str() {
+        "edge" => Some(Preferred::Edge),
+        "chrome" => Some(Preferred::Chrome),
+        "firefox" => Some(Preferred::Firefox),
+        _ => None,
+    }
+}
+
+/// True when `configured` names a browser rather than a file path.
+fn is_name(configured: &Path) -> bool {
+    preferred(configured).is_some()
+}
+
+/// The message for the tool when no browser is found; a configured path that is not there is named.
+pub(crate) fn missing_reason(configured: Option<&Path>) -> String {
+    if let Some(p) = configured
+        && !is_name(p)
+    {
+        return format!(
+            "configured browser {} not found (set `browser` in spidair-local.json or SPIDAIR_BROWSER)",
+            p.display()
+        );
+    }
+    "no Chrome or Chromium found (set `browser` in spidair-local.json or SPIDAIR_BROWSER)".to_owned()
+}
+
 /// The lookup on `platform`: `configured`; then the platform's order. `env` gives the environment variables (`HOME` or
 /// `USERPROFILE` for the home directory, `PATH`, and the Windows base directories); `system_apps` is macOS's
 /// `/Applications`.
@@ -131,43 +171,63 @@ fn find_in(
     env: &dyn Fn(&str) -> Option<OsString>,
     system_apps: &Path,
 ) -> Option<PathBuf> {
-    if let Some(p) = configured {
-        return Some(p.to_path_buf());
-    }
+    let path_dirs: Vec<PathBuf> = env("PATH").map(|p| spidair_types::path_dirs_of(&p)).unwrap_or_default();
+    let preference = match configured {
+        Some(p) => match preferred(p) {
+            Some(preference) => Some(preference),
+            None if p.is_file() => return Some(p.to_path_buf()),
+            None => return program_on_path(platform, p, &path_dirs),
+        },
+        None => None,
+    };
     let home = env("HOME").or_else(|| env("USERPROFILE")).map(PathBuf::from);
-    let path_dirs: Vec<PathBuf> = env("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
     let puppeteer = |installs: &[(&str, &str)]| {
         let cache = home.as_ref()?.join(".cache/puppeteer");
         installs
             .iter()
             .find_map(|(product, exe)| newest(&cache.join(product), "", &[exe]))
     };
-    match platform {
+    let find = |only: Option<&str>| match platform {
         Platform::Linux => puppeteer(&[LINUX_HEADLESS_SHELL])
             .or_else(|| on_path(&path_dirs, &LINUX_PATH_NAMES))
             .or_else(|| puppeteer(&[LINUX_CHROME])),
         Platform::Windows => {
             let bases: Vec<PathBuf> = WINDOWS_BASES.iter().filter_map(|v| env(v)).map(PathBuf::from).collect();
             let install = |relative: &[&str]| bases.iter().map(|b| join_all(b, relative)).find(|p| p.is_file());
-            install(WINDOWS_CHROME_PATH)
-                .or_else(|| install(WINDOWS_EDGE_PATH))
-                .or_else(|| on_path(&path_dirs, &WINDOWS_PATH_NAMES))
-                .or_else(|| {
-                    let root = join_all(&PathBuf::from(env("LOCALAPPDATA")?), &[PLAYWRIGHT_DIR]);
-                    newest(&root, PLAYWRIGHT_PREFIX, &PLAYWRIGHT_EXES)
-                })
-                .or_else(|| puppeteer(&[WINDOWS_CHROME, WINDOWS_HEADLESS_SHELL]))
+            let chromium = || {
+                on_path(&path_dirs, &WINDOWS_PATH_NAMES)
+                    .or_else(|| {
+                        let root = join_all(&PathBuf::from(env("LOCALAPPDATA")?), &[PLAYWRIGHT_DIR]);
+                        newest(&root, PLAYWRIGHT_PREFIX, &PLAYWRIGHT_EXES)
+                    })
+                    .or_else(|| puppeteer(&[WINDOWS_CHROME, WINDOWS_HEADLESS_SHELL]))
+            };
+            match only {
+                Some("edge") => install(WINDOWS_EDGE_PATH),
+                Some("chrome") => install(WINDOWS_CHROME_PATH).or_else(chromium),
+                _ => install(WINDOWS_CHROME_PATH)
+                    .or_else(|| install(WINDOWS_EDGE_PATH))
+                    .or_else(chromium),
+            }
         }
         Platform::MacOs => {
             let roots = std::iter::once(system_apps.to_path_buf()).chain(home.as_ref().map(|h| h.join("Applications")));
+            let apps: Vec<&[&str]> = match only {
+                Some("edge") => vec![MAC_APPS[2]],
+                Some("chrome") => vec![MAC_APPS[0], MAC_APPS[1]],
+                _ => MAC_APPS.to_vec(),
+            };
             roots
-                .flat_map(|root| MAC_APPS.iter().map(move |app| join_all(&root, app)))
+                .flat_map(|root| apps.iter().map(move |app| join_all(&root, app)))
                 .find(|p| p.is_file())
                 .or_else(|| puppeteer(&MAC_CHROME))
                 .or_else(|| puppeteer(&MAC_HEADLESS_SHELL))
         }
+    };
+    match preference {
+        Some(Preferred::Edge) => find(Some("edge")).or_else(|| find(None)),
+        Some(Preferred::Chrome) => find(Some("chrome")).or_else(|| find(None)),
+        Some(Preferred::Firefox) | None => find(None),
     }
 }
 
@@ -176,6 +236,19 @@ fn on_path(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     names
         .iter()
         .find_map(|name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()))
+}
+
+/// A configured bare program name (`chromium`, `google-chrome-stable`) as found on `PATH`.
+fn program_on_path(platform: Platform, name: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.components().count() != 1 {
+        return None;
+    }
+    let name = name.to_str()?;
+    let exe = format!("{name}.exe");
+    match platform {
+        Platform::Windows => on_path(dirs, &[name, &exe]),
+        Platform::Linux | Platform::MacOs => on_path(dirs, &[name]),
+    }
 }
 
 /// `base` joined with each of `parts`.
@@ -241,16 +314,125 @@ mod tests {
     }
 
     #[test]
-    fn configured_wins_on_every_platform() {
+    fn configured_file_wins_on_every_platform_and_a_missing_one_is_not_used() {
         let none = env_of(&[]);
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("my-browser");
+        touch(&exe);
         for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
-            let got = find_in(
-                platform,
-                Some(Path::new("/opt/x/chrome")),
-                &none,
-                Path::new("/nonexistent"),
+            let got = find_in(platform, Some(&exe), &none, Path::new("/nonexistent"));
+            assert_eq!(got, Some(exe.clone()), "{platform:?}");
+            let missing = tmp.path().join("missing-browser");
+            assert_eq!(
+                find_in(platform, Some(&missing), &none, Path::new("/nonexistent")),
+                None,
+                "{platform:?}"
             );
-            assert_eq!(got, Some(PathBuf::from("/opt/x/chrome")), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn a_configured_program_name_is_found_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        touch(&bin.join("my-chromium"));
+        let env = env_of(&[("PATH", std::env::join_paths([&bin]).unwrap())]);
+        let got = |name: &str| find_in(Platform::Linux, Some(Path::new(name)), &env, Path::new("/nonexistent"));
+        assert_eq!(got("my-chromium"), Some(bin.join("my-chromium")));
+        assert_eq!(got("other-chromium"), None);
+    }
+
+    #[test]
+    fn browser_names_choose_that_product_or_the_next_installed_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        touch(&bin.join("chromium"));
+        let path = std::env::join_paths([&bin]).unwrap();
+        let env = env_of(&[("PATH", path)]);
+        let empty = env_of(&[]);
+        assert_eq!(
+            find_in(
+                Platform::Linux,
+                Some(Path::new("edge")),
+                &env,
+                Path::new("/nonexistent")
+            ),
+            Some(bin.join("chromium")),
+            "edge on Linux falls back to the Chromium found"
+        );
+        assert_eq!(
+            find_in(
+                Platform::Linux,
+                Some(Path::new("chrome")),
+                &env,
+                Path::new("/nonexistent")
+            ),
+            Some(bin.join("chromium"))
+        );
+        assert_eq!(
+            find_in(
+                Platform::Linux,
+                Some(Path::new("firefox")),
+                &env,
+                Path::new("/nonexistent")
+            ),
+            Some(bin.join("chromium"))
+        );
+        assert_eq!(
+            find_in(
+                Platform::Linux,
+                Some(Path::new("edge")),
+                &empty,
+                Path::new("/nonexistent")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_browser_name_picks_that_product_over_the_usual_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, bin) = (tmp.path().join("local"), tmp.path().join("bin"));
+        let (system, home) = (tmp.path().join("system"), tmp.path().join("home"));
+        let windows = env_of(&[
+            ("LOCALAPPDATA", os(&local)),
+            ("PATH", std::env::join_paths([&bin]).unwrap()),
+        ]);
+        let mac = env_of(&[("HOME", os(&home))]);
+        let look = |platform, env: &dyn Fn(&str) -> Option<OsString>, name: &str| {
+            find_in(platform, Some(Path::new(name)), env, &system)
+        };
+
+        let edge = local.join("Microsoft/Edge/Application/msedge.exe");
+        let chromium = bin.join("chromium.exe");
+        touch(&edge);
+        touch(&chromium);
+        assert_eq!(look(Platform::Windows, &windows, "chrome"), Some(chromium));
+        let chrome = local.join("Google/Chrome/Application/chrome.exe");
+        touch(&chrome);
+        assert_eq!(look(Platform::Windows, &windows, "edge"), Some(edge));
+
+        let system_edge = system.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+        let user_chromium = home.join("Applications/Chromium.app/Contents/MacOS/Chromium");
+        touch(&system_edge);
+        touch(&user_chromium);
+        assert_eq!(look(Platform::MacOs, &mac, "chrome"), Some(user_chromium));
+        touch(&system.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+        assert_eq!(look(Platform::MacOs, &mac, "edge"), Some(system_edge));
+    }
+
+    #[test]
+    fn a_missing_browser_is_explained_and_only_a_configured_path_is_named() {
+        const NONE_FOUND: &str = "no Chrome or Chromium found (set `browser` in spidair-local.json or SPIDAIR_BROWSER)";
+        for (configured, want) in [
+            (None, NONE_FOUND),
+            (Some("edge"), NONE_FOUND),
+            (
+                Some("/x/chrome"),
+                "configured browser /x/chrome not found (set `browser` in spidair-local.json or SPIDAIR_BROWSER)",
+            ),
+        ] {
+            assert_eq!(missing_reason(configured.map(Path::new)), want, "{configured:?}");
         }
     }
 

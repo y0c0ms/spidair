@@ -1,6 +1,7 @@
 //! The rows of the subagent tool, a port of Node's `extensions/view-mode/subagent-row.ts`:
 //!   ▸ name  task (cut to one line when collapsed; ctrl+o shows it whole)
-//!   └ Running in background (ID `<run id>`)          launch result of an async run
+//!   └ Started in background                          a spawn or a reply: its runs go on in a job
+//!   └ Running in background (ID `<run id>`)          launch result of an async run (Node sessions)
 //!   └ Done · 7 tools · 8k tok · 19s                 foreground result that carries progress
 //! The completion of an async run arrives later as a notification, not on this row, so the row keeps its launch state.
 
@@ -23,6 +24,8 @@ pub(super) struct Progress {
 pub(super) struct SubagentInfo {
     pub(super) run_id: Option<String>,
     pub(super) is_async: bool,
+    /// The result was a job's receipt (every spawn and reply): the runs go on in the background.
+    pub(super) job: bool,
     pub(super) progress: Option<Progress>,
 }
 
@@ -57,6 +60,7 @@ pub(super) fn subagent_info(details: Option<&Value>, args: &Value) -> SubagentIn
     SubagentInfo {
         run_id,
         is_async: args.get("async").and_then(Value::as_bool) == Some(true) || get("asyncId").is_some(),
+        job: false,
         progress,
     }
 }
@@ -234,6 +238,10 @@ pub(super) fn subagent_state_row(state: CallState, info: Option<&SubagentInfo>) 
         CallState::Error => return arrow("Failed".into(), Token::Error),
         CallState::Running => return arrow("Running".into(), Token::Muted),
         CallState::Ok => {}
+    }
+    // Not "running": the line stays on screen after the runs ended, and the tree under it says where each run stands.
+    if info.is_some_and(|i| i.job) {
+        return arrow("Started in background".into(), Token::Muted);
     }
     if let Some(info) = info.filter(|i| i.is_async) {
         let id = info.run_id.as_ref().map(|id| format!(" (ID {id})")).unwrap_or_default();

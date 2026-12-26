@@ -7,7 +7,7 @@
 //!
 //! No provider is available in a test, so the session is made to exist with the Anthropic mock (one finished turn) and
 //! everything after that is raw bytes: `/edit`, clicks, drags and keys, as the operator does them.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -60,6 +60,11 @@ fn row_cells(screen: &str, row: u16) -> Vec<char> {
         .collect()
 }
 
+/// The divider's glyph: the double line of the rounded tier or the heavy line of the unicode tiers (see the glyph tiers).
+fn is_divider(c: char) -> bool {
+    matches!(c, '║' | '┃')
+}
+
 /// `(row, column)` of the side column's divider: the header row it draws is the first row with exactly one `║`.
 pub(crate) fn divider(screen: &str) -> (u16, u16) {
     // The divider is a vertical line: the column holding `║` on the most rows. Counting per line breaks once the main
@@ -68,7 +73,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
     let mut per_column: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for line in &lines {
         for (column, c) in line.iter().enumerate() {
-            if *c == '║' {
+            if is_divider(*c) {
                 *per_column.entry(column).or_default() += 1;
             }
         }
@@ -85,7 +90,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
         );
     let row = lines
         .iter()
-        .position(|line| line.get(column) == Some(&'║'))
+        .position(|line| line.get(column).is_some_and(|c| is_divider(*c)))
         .expect("the divider's first row");
     (
         u16::try_from(row).expect("a row"),
@@ -94,7 +99,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
 }
 
 /// `(column, row)` of the first screen cell holding `glyph`.
-fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
+pub(crate) fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
     for (row, line) in screen.lines().enumerate() {
         if let Some(byte) = line.find(glyph) {
             let column = line[..byte].chars().count();
@@ -135,8 +140,9 @@ fn prompt_line(screen: &str) -> String {
         .lines()
         .nth(top + 1)
         .unwrap_or_else(|| panic!("the prompt's input row:\n{}", ruler(screen)));
+    // The editor's text ends at its right border; the round button (the mic) is drawn after the border.
     let inner: String = line.chars().skip_while(|c| *c != '│').skip(1).collect();
-    inner.trim_end_matches('│').trim().to_owned()
+    inner.split('│').next().unwrap_or_default().trim().to_owned()
 }
 
 /// The text of the screen left of `column` (the main view: the transcript or the edit pane, and the prompt).
@@ -157,7 +163,7 @@ fn right_of(screen: &str, column: u16) -> String {
         .join("\n")
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args([
             "-c",
@@ -177,8 +183,21 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+/// How the Browser tab's words start in a pty, which shows no pictures: off Linux it says first that there is no live browser.
+const FIRST_WORDS: &str = if cfg!(target_os = "linux") {
+    "This terminal cannot show"
+} else {
+    "The live browser works"
+};
+/// The part of [`FIRST_WORDS`] that a narrow column keeps whole.
+const FIRST: usize = if cfg!(target_os = "linux") {
+    "This terminal".len()
+} else {
+    "The live".len()
+};
+
 /// The Browser tab is opt-in (`panel.browserTab`, off by default): these tests click it, so the agent dir turns it on.
-fn browser_tab_on(h: &Harness) {
+pub(crate) fn browser_tab_on(h: &Harness) {
     let settings =
         serde_json::json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "panel": {"browserTab": true}});
     std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
@@ -215,6 +234,7 @@ pub(crate) fn session_at(cols: Option<u16>) -> (Harness, Term) {
     (h, term)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_files_tab_takes_the_keys_and_the_search_row_gets_them() {
     let (_h, mut term) = session();
@@ -254,6 +274,7 @@ fn a_click_on_the_files_tab_takes_the_keys_and_the_search_row_gets_them() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     let (_h, mut term) = session_at(Some(200));
@@ -268,14 +289,13 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     );
     click(&mut term, browser, browser_row);
     term.wait_settled(std::time::Duration::from_millis(300));
-    term.send(b"p");
     term.send(b"u.zzz");
     term.wait_settled(std::time::Duration::from_millis(400));
     let screen = term.screen();
     let (_, column) = divider(&screen);
     assert!(
-        right_of(&screen, column).contains("u.zzz"),
-        "the URL row holds the typed URL with a file open in the main view:\n{}",
+        right_of(&screen, column).contains(FIRST_WORDS),
+        "the Browser tab is open with a file open in the main view:\n{}",
         ruler(&screen)
     );
     assert!(
@@ -287,6 +307,7 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     let (_h, mut term) = session_at(Some(200));
@@ -305,14 +326,13 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     let (browser, browser_row) = tab_cell(&screen, ViewIcon::Browser);
     click(&mut term, browser, browser_row);
     term.wait_settled(std::time::Duration::from_millis(300));
-    term.send(b"p");
     term.send(b"u.zzz");
     term.wait_settled(std::time::Duration::from_millis(400));
     let screen = term.screen();
     let (_, column) = divider(&screen);
     assert!(
-        right_of(&screen, column).contains("u.zzz"),
-        "the URL row holds the typed URL:\n{}",
+        right_of(&screen, column).contains(FIRST_WORDS),
+        "the Browser tab is open:\n{}",
         ruler(&screen)
     );
     assert!(
@@ -323,6 +343,7 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_rail_expand_button_opens_the_column_on_the_current_tab() {
     // A first start with nothing to show: the saved layout puts the panel on its icon rail (see `rail_prefs`), so the
@@ -367,6 +388,7 @@ fn the_rail_expand_button_opens_the_column_on_the_current_tab() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
     let (_h, mut term) = session();
@@ -394,9 +416,8 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
             })
             .unwrap_or_else(|| panic!("the pane's rule stops at the new divider {after}:\n{}", ruler(&screen)));
         let cells = row_cells(&screen, rule_row);
-        assert_eq!(
-            cells[usize::from(after)],
-            '║',
+        assert!(
+            is_divider(cells[usize::from(after)]),
             "the divider is at {after}:\n{}",
             ruler(&screen)
         );
@@ -411,7 +432,7 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
         let title = row_cells(&screen, rule_row - 1);
         let status_end = title
             .iter()
-            .position(|c| *c == '║')
+            .position(|c| is_divider(*c))
             .expect("the divider on the title row");
         let text: String = title[..status_end].iter().collect();
         assert!(
@@ -440,6 +461,7 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_divider_drag_resizes_the_files_view() {
     let (_h, mut term) = session();
@@ -471,17 +493,19 @@ fn a_divider_drag_resizes_the_files_view() {
         "the Files rule spans the column's new width:\n{}",
         ruler(&screen)
     );
-    // And the folder path above it was re-derived: it uses the newly won columns instead of the old width.
-    let path_row = u16::try_from(search_row.saturating_sub(1)).expect("a row");
-    let path: String = row_cells(&screen, path_row).iter().collect();
+    // And the search field above it was laid out again: it starts in the newly won columns, and its buttons end the row.
+    let field_row = u16::try_from(search_row.saturating_sub(1)).expect("a row");
+    let field: String = row_cells(&screen, field_row).iter().collect();
+    let start = field.find("search in").map(|at| field[..at].chars().count());
     assert!(
-        path.trim_end().matches(|c: char| c != ' ').count() > 40,
-        "the path bar row follows the new width:\n{}",
+        start.is_some_and(|start| start < usize::from(before)) && field.trim_end().ends_with("Contents"),
+        "the search field follows the new width:\n{}",
         ruler(&screen)
     );
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rail_icon_opens_the_column_and_the_divider_then_resizes_that_view() {
     // A first start with nothing to show: the panel is on its icon rail. Clicking the Browser icon opens the column on
@@ -515,18 +539,16 @@ fn a_rail_icon_opens_the_column_and_the_divider_then_resizes_that_view() {
         "the click opened the column on the Browser tab:\n{}",
         ruler(&screen)
     );
+    // The words of the tab's first line: as many as the column has room for.
     let hint = |screen: &str, column: u16| {
-        screen.lines().find(|line| line.contains("p/F6 url")).map_or_else(
-            || panic!("the Browser hint row is on the screen:\n{}", ruler(screen)),
-            |line| {
-                line.chars()
-                    .skip(usize::from(column))
-                    .collect::<String>()
-                    .trim_end()
-                    .chars()
-                    .count()
-            },
-        )
+        let column = right_of(screen, column);
+        column
+            .lines()
+            .find_map(|line| line.find(&FIRST_WORDS[..FIRST]).and_then(|at| line.get(at..)))
+            .map_or_else(
+                || panic!("the Browser tab says why it shows no page:\n{}", ruler(screen)),
+                |line| line.trim_end().chars().count(),
+            )
     };
     let narrow = hint(&screen, before);
     term.send(&mouse('M', 0, before, 10));

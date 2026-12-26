@@ -13,6 +13,7 @@ use super::{App, Reply};
 use crate::component::Component;
 use crate::dialog::Dialog;
 use crate::editor::Editor;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::{RenderCtx, SidePanel};
 use crate::panel::tabs;
 use crate::theme::{Theme, Token};
@@ -24,19 +25,52 @@ impl App {
     /// (see [`crate::prompt_frame::ESC_HINT`]), and the prompt's cursor is not drawn (see [`App::draw`]): the operator
     /// sees which box the next key goes to.
     fn sync_prompt_frame(&mut self, area: Rect) {
-        let scrolled_up = !self.transcript.is_at_bottom();
+        // With something new below, the button at the foot of the chat says how to get there. A plan is a document read from
+        // its start: it has no newest end to go back to.
+        let shown = self.shown_transcript();
+        let scrolled_up = matches!(self.tabs.current(), tabs::Current::Agent | tabs::Current::Run(_))
+            && !shown.is_at_bottom()
+            && !shown.has_news();
         self.frame_width = area.width;
         let owner = self.key_owner();
         let elsewhere = owner.is_some();
         self.prompt.set_keys_owner(owner);
+        let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::has_keys);
+        self.prompt
+            .set_in_browser(browser && self.side.focused() && self.side.current_id() == Some("browser"));
         self.prompt.set_feedback(self.plan_feedback());
         self.editor
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
         let footer = self.prompt_footer();
-        let borders = self.prompt.borders(&footer, scrolled_up, area.width);
+        let borders = self.prompt.borders(&footer, scrolled_up, self.prompt_width(area.width));
         self.editor.set_frame(Some(self.prompt.editor_frame(borders)));
         self.footer.set_native(self.editor.hides_footer());
         self.editor.set_max_rows((area.height * 3 / 10).max(5));
+    }
+
+    /// The columns the prompt's editor and frame get of `width`: the round button's columns are taken off them while the
+    /// round button is shown, so the text never runs under the button and the frame's right border stays visible.
+    pub(super) fn prompt_width(&self, width: u16) -> u16 {
+        if self.round_button_shown(width) {
+            width.saturating_sub(crate::voice::render::BUTTON_WIDTH)
+        } else {
+            width
+        }
+    }
+
+    /// Whether the prompt line is shown: the editor is the prompt area (no dialog, or one that takes the editor). The
+    /// round button is on the prompt line only then (VM-48: the voice on/off control, the mic or the square).
+    pub(super) fn prompt_line_shown(&self) -> bool {
+        self.dialogs.front().is_none_or(|(dialog, _)| dialog.uses_editor())
+    }
+
+    /// Whether the round button is drawn on a screen `width` columns wide: the prompt line is shown, and voice is on (the
+    /// square) or off with the voice endpoints set on a prompt line of at least `OFF_BUTTON_MIN_WIDTH` columns (the mic).
+    /// Otherwise nothing of voice is drawn on the prompt line (VM-48).
+    pub(super) fn round_button_shown(&self, width: u16) -> bool {
+        self.prompt_line_shown()
+            && (self.voice.strip.is_on()
+                || (self.voice.configured && width >= crate::voice::render::OFF_BUTTON_MIN_WIDTH))
     }
 
     /// The instant a frame is painted at: the wall clock, or the one a test fixed (see [`App::fix_draw_clock`]).
@@ -45,6 +79,10 @@ impl App {
     }
 
     /// Lays out and paints the whole screen into `frame`, places the cursor, and clears the dirty flag.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the screen's rows; the voice panel adds its own row split"
+    )]
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         self.sync_plan();
         self.dirty = false;
@@ -59,9 +97,10 @@ impl App {
         };
         // Space goes to the input first, then the command list, the footer, the chrome around the editor, the header;
         // the transcript gets the rest.
-        let input = take(match self.dialogs.front_mut() {
+        let prompt_width = self.prompt_width(width);
+        let input_rows = take(match self.dialogs.front_mut() {
             Some((dialog, _)) if !dialog.uses_editor() => dialog.height(width),
-            _ => self.editor.height(width),
+            _ => self.editor.height(prompt_width),
         });
         // The command list stays out of the way of a dialog.
         let completion_want = if self.dialogs.is_empty() {
@@ -70,6 +109,7 @@ impl App {
             0
         };
         let completion = take(completion_want);
+        let voice = take(self.voice_height(prompt_width, area.height));
         let footer = take(self.footer.height(width));
         let above = take(self.widgets.height_above(main_width));
         let below = take(self.widgets.height_below(width));
@@ -80,7 +120,12 @@ impl App {
         let in_main_column = |r: Rect| Rect::new(r.x, r.y, main_width, r.height);
         let above = in_main_column(rows.next(above));
         let completion = rows.next(completion);
-        let (input, below, footer) = (rows.next(input), rows.next(below), rows.next(footer));
+        // As wide as the prompt box under it, side column or not (operator, 2026-12-22).
+        let voice_rows = rows.next(voice);
+        let voice_panel = Rect::new(voice_rows.x, voice_rows.y, prompt_width, voice_rows.height);
+        let (prompt, below, footer) = (rows.next(input_rows), rows.next(below), rows.next(footer));
+        // The editor keeps the columns the round button takes at the prompt line's right end.
+        let input = Rect::new(prompt.x, prompt.y, prompt_width, prompt.height);
         let (main, side_column) = split_side(body, side, self.side.takes_over());
         // The tab strip is the main area's own top row (the side column keeps its full height): it shows once a second
         // main view has ever been opened in the session, and then never hides, so the layout does not jump.
@@ -89,12 +134,6 @@ impl App {
         self.find_area = find_area;
         let side_column = side_column.unwrap_or_default();
         self.side_area = side_column;
-        if side_column.width == 0
-            && let Some(view) = self.browser_mut()
-        {
-            // The URL line cannot be seen (a narrow screen): it must not keep the keys.
-            view.leave_url();
-        }
         self.set_diagram_caps(width);
         self.transcript_area = transcript;
         let buf = frame.buffer_mut();
@@ -102,6 +141,7 @@ impl App {
         self.draw_tab_strip(strip_row, buf);
         self.paint_main(transcript, buf);
         let find_cursor = (find_area.height > 0).then(|| self.draw_find(find_area, buf)).flatten();
+        self.find_drawn();
         // The collapsed rail stacks the main area's views at its bottom (once a second one has been opened, as the tab
         // strip does), and a click on one of those icons switches the view as the strip's click does.
         let mut slots = self.tabs.items(&self.edit);
@@ -123,22 +163,38 @@ impl App {
         self.widgets.render_below(below, buf, theme);
         self.footer.render(footer, buf, theme);
         self.input_area = input;
-        let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme);
+        let now = self.paint_now();
+        let held = self.typing_held_until(now).is_some();
+        let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme, held);
+        let round = self.round_button_shown(width);
+        Self::paint_voice(
+            &mut self.voice,
+            (voice_panel, prompt),
+            buf,
+            theme,
+            now,
+            (round, self.glyph_tier),
+        );
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's
         // commit box) goes over everything the same way, and only while the column is on screen.
-        let overlay_open = Self::paint_overlay(&mut self.overlay, self.overlay_fade.steps(), area, buf, theme);
+        let overlay_open = Self::paint_overlay(
+            &mut self.overlay,
+            self.overlay_fade.steps(),
+            self.prompt.glyphs(),
+            area,
+            buf,
+            theme,
+        );
         let cx = self.render_ctx(theme);
         let boxed = Self::paint_side_box(&mut self.side, side_column, area, buf, &cx);
         // The prompt's cursor is only drawn while the prompt has the keys: a caret blinking in a box that types
         // nothing is the clearest sign of where the next key does *not* go (see `sync_prompt_frame`).
-        // While the find bar has the keys, the caret is in its query field, not in the prompt.
-        let finding = find_cursor.is_some() && self.find_takes_keys();
-        let keys_elsewhere = !finding && (self.side.focused() || self.browser_takes_keys());
-        let cursor = find_cursor.filter(|_| finding).or(cursor);
+        // While the find bar is open, the caret is in its query field, not in the prompt.
+        let keys_elsewhere = find_cursor.is_none() && self.side.focused();
+        let cursor = find_cursor.or(cursor);
         Self::place_cursor(frame, cursor, area, overlay_open || boxed || keys_elsewhere);
-        self.hide_browser_unless_shown();
         self.hide_side_images_unless_shown();
     }
 
@@ -263,17 +319,22 @@ impl App {
         }
     }
 
-    /// Paints the input area (the front dialog, or the editor) and returns where the cursor goes.
+    /// Paints the input area (the front dialog, or the editor) and returns where the cursor goes. `held`: the typed keys go
+    /// to the prompt for now, and the dialog says so in place of its keys (see [`App::typed_ahead`]).
     fn paint_input(
         dialogs: &mut VecDeque<(Dialog, Reply)>,
         editor: &mut Editor,
         input: Rect,
         buf: &mut Buffer,
         theme: &Theme,
+        held: bool,
     ) -> Option<Position> {
         match dialogs.front_mut() {
             Some((dialog, _)) if !dialog.uses_editor() => {
                 dialog.render(input, buf, theme);
+                if held {
+                    dialog.render_typing_hold(input, buf, theme);
+                }
                 dialog.cursor(input)
             }
             _ => {

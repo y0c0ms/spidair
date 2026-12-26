@@ -59,6 +59,7 @@ fn number(id: &str, group: &str, min: f64, max: f64, step: f64, value: f64) -> S
             min: Some(min),
             max: Some(max),
             step,
+            whole: false,
         },
         json!(value),
     )

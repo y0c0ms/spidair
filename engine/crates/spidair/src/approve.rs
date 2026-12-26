@@ -135,7 +135,7 @@ pub(crate) fn start_mode(args: &Args, agent_dir: &Path, env: &Env) -> Result<Mod
 
 /// `approval.mode` of the agent dir's `settings.json`; a missing file or key gives none. A file that is not valid
 /// JSON gives `ask`, the strictest mode, until it is fixed: a broken file must not leave the run yolo. The startup
-/// notice says so.
+/// notice says so. An `approval` that is not an object (`"approval": "ask"`) is an error: it read as "not set", which is yolo.
 fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
     let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
         Ok(text) => text,
@@ -149,7 +149,16 @@ fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
         ));
         return Ok(Some(Mode::Ask.as_str().to_owned()));
     };
-    match settings.get("approval").and_then(|a| a.get("mode")) {
+    let approval = match settings.get("approval") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(approval)) => approval,
+        Some(other) => {
+            return Err(Error::Config(format!(
+                "approval in settings.json must be an object like {{\"mode\": \"ask\"}} (got {other})"
+            )));
+        }
+    };
+    match approval.get("mode") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => Ok(Some(name.clone())),
         Some(other) => Err(Error::Config(format!(
@@ -161,7 +170,10 @@ fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
 /// The approval state a process starts with from its environment, after the mode: the grants in [`GRANTS_ENV`], which
 /// an engine that handed a session over sets. Nothing when the variable is absent.
 pub(crate) fn inherited_grants(env: &Env) -> Result<Vec<(String, String)>> {
-    let Some(text) = env.get(GRANTS_ENV) else {
+    // The variable stays in the environment of an engine that restarted, and its subagents inherit that: the answers
+    // were given to the session, not to them.
+    let child = crate::subagents::spawn_depth(env) > 0;
+    let Some(text) = env.get(GRANTS_ENV).filter(|_| !child) else {
         return Ok(Vec::new());
     };
     serde_json::from_str(&text).map_err(|e| {
@@ -179,7 +191,9 @@ pub(crate) fn grants_env_value(grants: &[(String, String)]) -> String {
 /// The approver of this process: its start mode (see [`start_mode`]), for the session in `cwd`, with the grants an
 /// engine that handed the session over kept (see [`inherited_grants`]).
 pub(crate) fn approver(args: &Args, agent_dir: &Path, env: &Env, cwd: &Path) -> Result<Arc<Approver>> {
-    let approver = Approver::new(cwd, start_mode(args, agent_dir, env)?).with_agent_dir(agent_dir, env.home().ok());
+    let approver = Approver::new(cwd, start_mode(args, agent_dir, env)?)
+        .with_agent_dir(agent_dir, env.home().ok())
+        .protecting(crate::guard_settings::protected(env, cwd));
     approver.restore_grants(&inherited_grants(env)?);
     Ok(Arc::new(approver))
 }
@@ -354,6 +368,54 @@ mod tests {
         );
     }
 
+    /// A folder in place of the file: it is there and cannot be read, which is not the same as no settings.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_stops_the_start_instead_of_giving_yolo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("settings.json")).unwrap();
+        let none = Env::fixed(Vec::<(&str, &str)>::new());
+        assert!(start_mode(&argv(&[]), dir.path(), &none).is_err());
+        assert_eq!(
+            start_mode(&argv(&["--approve", "ask"]), dir.path(), &none).unwrap(),
+            Mode::Ask,
+            "a flag needs no settings"
+        );
+    }
+
+    /// The engine that takes a session over runs what the user allowed for the session, and still asks for the rest.
+    #[tokio::test]
+    async fn a_restarted_engine_keeps_the_grants_it_is_handed_and_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |vars: Vec<(&str, &str)>| approver(&argv(&[]), dir.path(), &Env::fixed(vars), Path::new("/w"));
+        let handed = r#"[["bash","rm"],["edit","src"]]"#;
+        let restarted = start(vec![(INHERITED_MODE_ENV, "cached"), (GRANTS_ENV, handed)]).unwrap();
+        assert_eq!(
+            restarted.grants(),
+            [
+                ("bash".to_owned(), "rm".to_owned()),
+                ("edit".to_owned(), "src".to_owned())
+            ]
+        );
+        let rm = serde_json::json!({"command": "rm x"});
+        let mv = serde_json::json!({"command": "mv x y"});
+        assert_eq!(
+            restarted.check("bash", &rm, None).await,
+            Ok(()),
+            "allowed before the restart"
+        );
+        assert!(restarted.check("bash", &mv, None).await.is_err(), "never allowed");
+
+        let fresh = start(vec![(INHERITED_MODE_ENV, "cached")]).unwrap();
+        assert!(fresh.grants().is_empty(), "nothing handed over, nothing granted");
+        assert!(fresh.check("bash", &rm, None).await.is_err());
+
+        let err = start(vec![(GRANTS_ENV, "rm")]).err().unwrap().to_string();
+        assert!(
+            err.contains("SPIDAIR_APPROVAL_GRANTS: expected a JSON array of [tool, pattern] pairs"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn bad_modes_are_errors_that_list_the_valid_ones() {
         let dir = tempfile::tempdir().unwrap();
@@ -369,6 +431,29 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("use ask, cached, write or yolo"), "{err}");
+        for wrong in [r#""ask""#, r#"["ask"]"#, "true"] {
+            settings_file(dir.path(), &format!(r#"{{"approval": {wrong}}}"#));
+            let err = start_mode(&argv(&[]), dir.path(), &none).unwrap_err().to_string();
+            assert!(
+                err.contains("must be an object") && err.contains(wrong),
+                "{wrong}: {err}"
+            );
+            let flag = start_mode(&argv(&["--approve", "write"]), dir.path(), &none).unwrap();
+            assert_eq!(flag, Mode::Write, "a flag still wins");
+        }
+        for unset in [
+            "{}",
+            r#"{"approval": null}"#,
+            r#"{"approval": {}}"#,
+            r#"{"approval": {"mode": null}}"#,
+        ] {
+            settings_file(dir.path(), unset);
+            assert_eq!(
+                start_mode(&argv(&[]), dir.path(), &none).unwrap(),
+                Mode::Yolo,
+                "{unset}"
+            );
+        }
         settings_file(dir.path(), r#"{"approval": {"mode": 3}}"#);
         let err = start_mode(&argv(&[]), dir.path(), &none).unwrap_err().to_string();
         assert!(
@@ -376,5 +461,22 @@ mod tests {
             "{err}"
         );
         assert!(Args::try_parse_from(["spidair", "--approve", "always"]).is_err());
+    }
+
+    /// The variable of a restart stays in that engine's environment: a subagent of it inherits the variable and must
+    /// not take over the operator's answers.
+    #[test]
+    fn a_subagent_does_not_inherit_the_session_grants() {
+        let grants = r#"[["bash","cargo"]]"#;
+        let env = Env::fixed([(GRANTS_ENV, grants)]);
+        assert_eq!(inherited_grants(&env).unwrap(), [("bash".into(), "cargo".into())]);
+        let env = Env::fixed([(GRANTS_ENV, grants), ("SPIDAIR_SUBAGENT_DEPTH", "0")]);
+        assert_eq!(
+            inherited_grants(&env).unwrap().len(),
+            1,
+            "depth 0 is the session itself"
+        );
+        let env = Env::fixed([(GRANTS_ENV, grants), ("SPIDAIR_SUBAGENT_DEPTH", "1")]);
+        assert_eq!(inherited_grants(&env).unwrap().len(), 0, "a child starts without them");
     }
 }

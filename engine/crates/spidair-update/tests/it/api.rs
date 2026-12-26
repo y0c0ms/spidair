@@ -23,9 +23,21 @@ fn the_recorded_forgejo_answer_parses() {
     assert!(releases.iter().all(|release| !release.assets.is_empty()));
     assert!(releases.iter().any(|release| release.draft));
     assert!(releases.iter().any(|release| release.prerelease));
-    // The CI releases are drafts and prereleases: nothing there is installable on the stable channel.
+    // No recorded tag is a version, so nothing there is installable. A recorded draft and a recorded prerelease stay so
+    // under a version tag.
     let current = Version::new(0, 1, 0);
     assert!(spidair_update::newest(&releases, &current).is_none());
+    for unfinished in [
+        releases.iter().find(|release| release.draft),
+        releases.iter().find(|release| release.prerelease),
+    ] {
+        let mut tagged = unfinished.expect("recorded").clone();
+        tagged.tag_name = "v9.9.9".into();
+        assert_eq!(tagged.stable_version(), None);
+        // The draft and prerelease flags are all that refuses it.
+        (tagged.draft, tagged.prerelease) = (false, false);
+        assert_eq!(tagged.stable_version(), Some(Version::new(9, 9, 9)));
+    }
 }
 
 #[test]
@@ -186,15 +198,4 @@ async fn a_chunked_body_is_refused_at_the_cap_while_it_is_read() {
         .to_string();
     assert!(error.contains("larger than"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn a_release_without_its_assets_is_not_installable() {
-    let version = Version::new(0, 1, 1);
-    let release = Release {
-        tag_name: "v0.1.1".into(),
-        ..Release::default()
-    };
-    assert_eq!(release.stable_version(), Some(version));
-    assert!(release.asset("SHA384SUMS").is_none());
 }

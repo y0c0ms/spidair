@@ -178,6 +178,19 @@ mod tests {
     }
 
     #[test]
+    fn each_format_changes_its_unit_at_the_unit() {
+        assert_eq!(fmt_tokens(9_949_999.0), "9.9M");
+        assert_eq!(fmt_tokens(9_950_000.0), "10M");
+        assert_eq!(
+            [fmt_elapsed(59_999), fmt_elapsed(60_000), fmt_elapsed(60 * 60_000)],
+            ["59s", "1m", "1h00m"]
+        );
+        assert_eq!(fmt_ttft(100.0), "0.1s");
+        // The sum of no costs is `-0.0` in Rust.
+        assert_eq!(fmt_cost(-0.0), "$0.000");
+    }
+
+    #[test]
     fn context_colour_thresholds() {
         assert_eq!(context_color(Some(71.0)), Token::Warning);
         assert_eq!(context_color(Some(90.0)), Token::Warning);
@@ -190,6 +203,8 @@ mod tests {
         let t = compute_timing(Some(1000), Some(1400), 2400, 300);
         assert_eq!(t.ttft_ms, Some(400.0));
         assert_eq!(t.decode_tps, Some(300.0));
+        let two_seconds = compute_timing(Some(0), Some(100), 2100, 300);
+        assert_eq!(two_seconds.decode_tps, Some(150.0));
         let short = compute_timing(Some(0), Some(100), 140, 4);
         assert_eq!(
             short,

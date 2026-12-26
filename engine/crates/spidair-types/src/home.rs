@@ -61,6 +61,37 @@ mod tests {
     }
 
     #[test]
+    fn windows_takes_a_drive_with_forward_slashes_but_no_path_relative_to_a_drive() {
+        let slashes = env(&[("HOME", "C:/Users/other"), ("USERPROFILE", PROFILE)]);
+        assert_eq!(home_from(&slashes, true), Some(PathBuf::from("C:/Users/other")));
+        let relative = env(&[("HOME", "C:Users"), ("USERPROFILE", PROFILE)]);
+        assert_eq!(home_from(&relative, true), Some(PathBuf::from(PROFILE)));
+    }
+
+    #[test]
+    fn the_home_of_the_process_is_its_home_variable() {
+        // Read in a child run of this test with `HOME` set: setting it here needs `unsafe` in edition 2024.
+        const CHILD: &str = "SPIDAIR_HOME_TEST_CHILD";
+        const HOME: &str = if cfg!(windows) { "C:\\Users\\you" } else { "/home/you" };
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(home_dir(), Some(PathBuf::from(HOME)));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "home::tests::the_home_of_the_process_is_its_home_variable",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", HOME)
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
     fn windows_skips_an_msys_home_for_the_profile() {
         // Git Bash sets HOME=/c/Users/Jo\u{e3}o; a Windows process cannot open that path.
         let msys = env(&[("HOME", "/c/Users/Jo\u{e3}o"), ("USERPROFILE", PROFILE)]);

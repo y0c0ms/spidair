@@ -15,6 +15,7 @@ rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+spidair-config = { path = "../spidair-config" }
 
 [lints]
 workspace = true

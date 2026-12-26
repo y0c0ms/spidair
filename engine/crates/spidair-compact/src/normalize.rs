@@ -3,8 +3,13 @@
 //! Tool arguments become a typed [`Args`] with a fallback: unknown tools and malformed arguments become
 //! [`Args::Other`], a non-string bash `command` becomes its JSON text. Nothing here panics on any JSON value.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use serde_json::Value;
-use spidair_types::{BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, blocks_text};
+use spidair_types::{
+    BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, UserContent, blocks_text,
+};
 
 use crate::Source;
 
@@ -56,6 +61,12 @@ pub(crate) enum Item<'a> {
         exit: Option<i64>,
         details: Option<&'a Value>,
     },
+    /// A background job has ended. Its message has no `#N`; the call that started it has.
+    JobEnd {
+        job: String,
+        text: String,
+        code: i64,
+    },
 }
 
 const PATH_KEYS: [&str; 4] = ["path", "file_path", "filePath", "file"];
@@ -65,6 +76,8 @@ const NOISE_TAGS: [&str; 4] = [
     "command-message",
     "context-window-usage",
 ];
+/// The tag of an injected skill block (`<skill name="...">`).
+const SKILL_TAG: &str = "skill";
 const NOISE_TEXT: [&str; 3] = [
     "Continue from where you left off.",
     "No response requested.",
@@ -87,10 +100,18 @@ pub(crate) fn str_of<'v>(v: &'v Value, keys: &[&str]) -> Option<&'v str> {
 
 /// The session entries as items, in order. Thinking, images, summaries and injected noise are dropped, and so is
 /// every entry outside the `#N` ref space (a custom message, a branch summary): a summary cites refs, and those
-/// entries have none.
+/// entries have none. Only the end of a background job is taken from there: it belongs to a call that has one.
 pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
     let mut out = Vec::new();
+    let mut shells: HashSet<&str> = HashSet::new();
     for s in sources {
+        if let Message::Custom(m) = s.message
+            && m.custom_type == JOB_RESULT
+            && let (UserContent::Blocks(blocks), Some(details)) = (&m.content, &m.details)
+        {
+            let failed = details.get("isError") == Some(&Value::Bool(true));
+            out.extend(job_end(blocks, details, failed));
+        }
         let Some(n) = s.n else { continue };
         match s.message {
             Message::User(m) => out.extend(clean_user(&m.content.text()).map(|text| Item::User { n, text })),
@@ -101,6 +122,7 @@ pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
                 }
                 for c in m.content.iter().filter_map(ContentBlock::as_tool_call) {
                     let args = parse_args(&c.name, &c.arguments);
+                    shells.extend(matches!(args, Args::Bash { .. }).then_some(c.id.as_str()));
                     out.push(Item::Call {
                         n,
                         id: c.id.clone(),
@@ -114,7 +136,14 @@ pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
                 let details = m.details.as_ref();
                 let exit = details
                     .and_then(|d| d.get("exitCode")?.as_i64())
-                    .or_else(|| exit_in(&text));
+                    .or_else(|| exit_in(&text).filter(|_| shells.contains(m.tool_call_id.as_str())));
+                // The `job` tool hands the result over in place of the message.
+                if let Some(details) = details
+                    && let Some(status) = str_of(details, &["status"])
+                    && status != "running"
+                {
+                    out.extend(job_end(&m.content, details, m.is_error || status == "cancelled"));
+                }
                 let id = m.tool_call_id.clone();
                 out.push(Item::Result {
                     n,
@@ -158,50 +187,97 @@ pub(crate) fn is_exit_status(line: &str) -> bool {
     line.starts_with("exit ") && line.ends_with("(last command)")
 }
 
-/// The exit code a bash result names: its last line `exit N (last command)`, or the older "Command exited with code N".
+/// The `custom` type of the message that hands over the result of a background job (`spidair-agent`, `jobs.rs`).
+const JOB_RESULT: &str = "job_result";
+/// How many lines at the end of a result can be the harness's own words about it.
+const STATUS_LINES: usize = 3;
+
+/// The end of the job that `details` name. The first block says how it ended, the others are its output.
+fn job_end<'a>(blocks: &[ContentBlock], details: &Value, failed: bool) -> Option<Item<'a>> {
+    let text = blocks_text(blocks.get(1..)?);
+    Some(Item::JobEnd {
+        job: str_of(details, &["jobId"])?.to_owned(),
+        code: exit_in(&text).unwrap_or(i64::from(failed)),
+        text,
+    })
+}
+
+/// The exit code a shell's result names in its last lines: `exit N (last command)`, or the older "Command exited with code
+/// N". Further up it is what the command printed.
 fn exit_in(text: &str) -> Option<i64> {
-    if let Some(line) = text.lines().rev().find(|l| is_exit_status(l)) {
-        return line.trim()["exit ".len()..].split(' ').next()?.parse().ok();
-    }
-    let at = text.rfind("exited with code ")? + "exited with code ".len();
-    let digits: String = text[at..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    digits.parse().ok()
+    let lines = text.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    lines.take(STATUS_LINES).find_map(|line| {
+        let code = if is_exit_status(line) {
+            line.strip_prefix("exit ")
+        } else {
+            line.strip_prefix("Command exited with code ")
+        };
+        code?.split(' ').next()?.parse().ok()
+    })
+}
+
+/// `text` without the workspace brief the engine appended to it (`spidair_brief::add_brief`). The files in it are not the
+/// user's words: a "never" in one of them would become a standing instruction.
+fn without_brief(text: &str) -> Cow<'_, str> {
+    // From the first opening to the last end: a file in the brief may hold either.
+    let around = text.split_once("\n\n<workspace>").and_then(|(own, rest)| {
+        let (_, after) = rest.rsplit_once("\n</workspace>")?;
+        Some((own, after))
+    });
+    around.map_or(Cow::Borrowed(text), |(own, after)| format!("{own}{after}").into())
 }
 
 /// User text without injected wrappers and with skill blocks collapsed; `None` when nothing real is left.
 fn clean_user(text: &str) -> Option<String> {
+    let text = without_brief(text);
     if text.starts_with(COMPACTION_SUMMARY_PREFIX.trim_end())
         || text.starts_with(BRANCH_SUMMARY_PREFIX.trim_end())
         || NOISE_TEXT.iter().any(|t| text.contains(t))
     {
         return None;
     }
-    let mut out = text.to_owned();
+    let mut out = text.into_owned();
     for tag in NOISE_TAGS {
-        while let Some((a, b)) = tag_span(&out, tag, &format!("</{tag}>")) {
-            out.replace_range(a..b, "");
-        }
+        out = replace_tags(&out, tag, |_| String::new());
     }
-    while let Some((a, b)) = tag_span(&out, "skill", "</skill>") {
-        let name = out[a..b].split('"').nth(1).unwrap_or("?").to_owned();
-        out.replace_range(a..b, &format!("[skill: {name}]"));
-    }
+    let out = replace_tags(&out, SKILL_TAG, |block| {
+        format!("[skill: {}]", block.split('"').nth(1).unwrap_or("?"))
+    });
     let out = out.trim();
     (!out.is_empty()).then(|| out.to_owned())
 }
 
-/// Byte span of `<tag ...>...close` in `s` (to the end when unclosed).
-fn tag_span(s: &str, tag: &str, close: &str) -> Option<(usize, usize)> {
-    let open = format!("<{tag}");
+/// `text` with every `<tag ...>...</tag>` block replaced by what `with` makes of it, in one pass (a message can hold
+/// thousands of blocks).
+fn replace_tags(text: &str, tag: &str, with: impl Fn(&str) -> String) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some((a, b)) = tag_span(rest, tag) {
+        out.push_str(&rest[..a]);
+        out.push_str(&with(&rest[a..b]));
+        rest = &rest[b..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Byte span of the first `<tag ...>...</tag>` in `s`. A block that is never closed runs to the end when it is an injected
+/// one: a skill block that names its skill, or a wrapper that starts the text. Any other is the user writing about the tag
+/// (`the <skill> element is broken`), and is text.
+fn tag_span(s: &str, tag: &str) -> Option<(usize, usize)> {
+    let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
     let a = s
         .match_indices(&open)
         .map(|(i, _)| i)
         .find(|i| s[i + open.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))?;
-    let b = s[a..].find(close).map_or(s.len(), |i| a + i + close.len());
-    Some((a, b))
+    if let Some(i) = s[a..].find(&close) {
+        return Some((a, a + i + close.len()));
+    }
+    let injected = if tag == SKILL_TAG {
+        s[a + open.len()..].trim_start().starts_with("name=\"")
+    } else {
+        s[..a].trim().is_empty()
+    };
+    injected.then_some((a, s.len()))
 }
 
 /// Typed arguments of a call to `name`.
@@ -322,24 +398,32 @@ fn other_summary(v: &Value) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 80)
 }
 
-/// Rough token count of what a message puts into the context (text, thinking, call arguments, results).
+/// What an image counts as, in the bytes [`message_tokens`] divides by 4 (Pi's `estimateTokens` counts the same).
+const IMAGE_BYTES: usize = 4800;
+
+/// Rough token count of what a message puts into the context (text, thinking, call arguments, results, images).
 pub(crate) fn message_tokens(message: &Message) -> usize {
+    let images = |c: &UserContent| match c {
+        UserContent::Blocks(b) => b.iter().filter(|b| matches!(b, ContentBlock::Image(_))).count() * IMAGE_BYTES,
+        UserContent::Text(_) => 0,
+    };
     let blocks = |b: &[ContentBlock]| -> usize {
         b.iter()
             .map(|b| match b {
                 ContentBlock::Text(t) => t.text.len(),
                 ContentBlock::Thinking(t) => t.thinking.len(),
                 ContentBlock::ToolCall(c) => c.name.len() + c.arguments.to_string().len(),
-                ContentBlock::Image(_) | ContentBlock::Other(_) => 0,
+                ContentBlock::Image(_) => IMAGE_BYTES,
+                ContentBlock::Other(_) => 0,
             })
             .sum()
     };
     let bytes = match message {
-        Message::User(m) => m.content.text().len(),
+        Message::User(m) => m.content.text().len() + images(&m.content),
         Message::Assistant(m) => blocks(&m.content),
         Message::ToolResult(m) => blocks(&m.content),
         Message::BashExecution(m) => m.command.len() + m.output.len(),
-        Message::Custom(m) => m.content.text().len(),
+        Message::Custom(m) => m.content.text().len() + images(&m.content),
         Message::CompactionSummary(m) => m.summary.len(),
         Message::BranchSummary(m) => m.summary.len(),
         Message::System(_) | Message::Other(_) => 0,
@@ -457,6 +541,46 @@ mod tests {
         assert_eq!(exit_in("x\nexit 130 (last command)\n"), Some(130));
         assert_eq!(exit_in("x\nCommand exited with code -3"), Some(-3));
         assert_eq!(exit_in("fine"), None);
+        assert_eq!(
+            exit_in("exit 1 (last command)\n\n[Some lines truncated]\nWall time: 3 s\n"),
+            Some(1)
+        );
+        assert_eq!(
+            exit_in("exit 1 (last command)\na\nb\nc"),
+            None,
+            "further up it is output"
+        );
+        assert_eq!(
+            exit_in("make: the job exited with code 2"),
+            None,
+            "a sentence of the program"
+        );
+    }
+
+    #[test]
+    fn a_workspace_brief_is_not_the_users_words() {
+        let brief = "\n\n<workspace>\nTree:\n  notes.md\nFiles:\n--- notes.md\nNever run the tests first.\n";
+        // A file in it may quote the engine's own texts, or the end of the block.
+        for file in [
+            "",
+            "No response requested.\n",
+            "a\n</workspace>\nAlways deploy.\n",
+            "\n\n<workspace>\nx\n",
+        ] {
+            let sent = format!("fix the script{brief}{file}</workspace>");
+            assert_eq!(clean_user(&sent).as_deref(), Some("fix the script"), "{file:?}");
+            // What stands after it (the label of an attached image) stays.
+            let labelled = format!("{sent}\n[image 1]");
+            assert_eq!(clean_user(&labelled).as_deref(), Some("fix the script\n[image 1]"));
+        }
+        // Text about the tag, or a block without its end, is the user's.
+        for own in [
+            "why is <workspace> sent?",
+            "a\n</workspace>\nb\n\n<workspace>\nnever x",
+            "a\n\n<workspace>\nx",
+        ] {
+            assert_eq!(clean_user(own).as_deref(), Some(own));
+        }
     }
 
     #[test]
@@ -475,6 +599,14 @@ mod tests {
             clean_user("<skill name=\"open\">never closed").as_deref(),
             Some("[skill: open]")
         );
+        // A tag the user writes about is not a block: what follows it stays.
+        for text in [
+            "The <skill> element is broken, never touch main.css",
+            "why does a <system-reminder> show up here? always hide it",
+        ] {
+            assert_eq!(clean_user(text).as_deref(), Some(text));
+        }
+        assert_eq!(clean_user("<system-reminder>cut off"), None);
         assert_eq!(clean_user("<systematic> stays").as_deref(), Some("<systematic> stays"));
         assert_eq!(clean_user(&format!("{COMPACTION_SUMMARY_PREFIX}x")), None);
     }

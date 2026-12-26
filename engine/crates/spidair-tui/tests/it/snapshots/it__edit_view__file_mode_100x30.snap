@@ -1,34 +1,35 @@
 ---
 source: crates/spidair-tui/tests/it/edit_view.rs
+assertion_line: 445
 expression: "steady(&masked(&shown, dir.path()))"
 ---
- A Agent F a.txt ×                                               ║  4·G Git     A1 D  F  G  N  +4 »
- VIEW a.txt    diff  file    +2 -1                reloaded Ns ago║ ─────────────────────────────────
-─────────────────────────────────────────────────────────────────║ G <repo> · main v
-1 one                                                            ║ CHANGES · 1 file
-2 two changed                                                    ║ STAGED (0) nothing staged
-3 three                                                          ║ CHANGES (1)
-4 four                                                           ║   M a.txt                   +2 -1
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║
-                                                                 ║ ╭ Commit ───────────────────────╮
-                                                                 ║ │                               │
-                                                                 ║ │                               │
-                                                                 ║ │[ ] amend (alt+a)   [ ] sign-of│
-                                                                 ║ │0 staged · 1 changed · on main │
-                                                                 ║ │[ Cancel ]          [ Commit ] │
-                                                                 ║ ╰───────────────────────────────╯
-                                                                 ║ ─────────────────────────────────
-4 lines · 100% · i edit · t diff · [ ] next file · esc to prompt ║ esc back to prompt · enter open …
+ A Agent F a.txt ×                                               ┃  4·G Git     A1 D  F  G  N  +4 »
+ VIEW a.txt    diff  file    +2 -1                reloaded Ns ago┃ ─────────────────────────────────
+─────────────────────────────────────────────────────────────────┃ G <repo> · main v
+1 one                                                            ┃ CHANGES · 1 file
+2 two changed                                                    ┃ STAGED (0) nothing staged
+3 three                                                          ┃ CHANGES (1)
+4 four                                                           ┃   M a.txt                   +2 -1
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃
+                                                                 ┃ ╭ Commit ───────────────────────╮
+                                                                 ┃ │                               │
+                                                                 ┃ │                               │
+                                                                 ┃ │[ ] amend (alt+a)   [ ] sign-of│
+                                                                 ┃ │0 staged · 1 changed · on main │
+                                                                 ┃ │[ Cancel ]          [ Commit ] │
+                                                                 ┃ ╰───────────────────────────────╯
+                                                                 ┃ ─────────────────────────────────
+4 lines · 100% · i edit · t diff · [ ] next file · esc to prompt ┃ esc back to prompt · enter open …
 ╭─ keys: editor | no-model | /  | $0.000 ────────────────────────────────────────── esc to prompt ─╮
 │                                                                                                  │
 ╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

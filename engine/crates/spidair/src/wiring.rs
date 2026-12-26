@@ -7,11 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use serde_json::Value;
-use spidair_agent::{Agent, HookChain, LifecycleHook, ToolHook};
+use spidair_agent::{Agent, AgentConfig, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
 use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
 use spidair_config::Env;
-use spidair_guard::Redactor;
 use spidair_hooks::{HooksConfig, ShellHooks};
 use spidair_plan::{Approval, PLAN_PROMPT_SECTION, PlanApproval, PlanGate, PlanMode, ProposePlan};
 use spidair_provider::BustNotifier;
@@ -134,6 +133,9 @@ pub(crate) struct Links {
     /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); print, line and rpc modes give
     /// [`stderr_notifier`].
     pub(crate) notify: Option<spidair_agent::Notifier>,
+    /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
+    /// `interactive::mcp_late`).
+    pub(crate) mcp_late: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).
@@ -339,6 +341,10 @@ pub(crate) struct Wiring {
     headless: Arc<Headless>,
 }
 
+/// How a model that has `propose_plan` only through `use_tool` calls it, after [`PLAN_PROMPT_SECTION`].
+const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
+    {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
+
 impl Wiring {
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
@@ -370,6 +376,7 @@ impl Wiring {
             .unwrap_or_else(|| Arc::clone(&headless) as Arc<dyn PlanApproval>);
         // The verify hook reads its entries and env here, once per run (see `VerifyInputs`).
         let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
+        let command_for_redact = Arc::clone(&parts.command);
         let verify = Arc::new(Verify::new(VerifyInputs {
             headless: parts.verify.headless,
             has_ui: parts.verify.has_ui,
@@ -378,7 +385,7 @@ impl Wiring {
             env_ladder: std::env::var("SPIDAIR_EFFORT_LADDER").ok(),
             cwd: parts.cwd,
             home,
-            redactor: Redactor::from_env(),
+            redact: Arc::new(move |text: &str| command_for_redact.redact(text)),
             log: parts
                 .verify
                 .session
@@ -411,6 +418,11 @@ impl Wiring {
         }
     }
 
+    /// Puts the secret guard's settings in force again (the Settings tab changed them); what is wrong with their files.
+    pub(crate) fn follow_secret_guard(&self, env: &Env, cwd: &Path) -> Vec<String> {
+        crate::guard_settings::follow(&self.command, env, cwd)
+    }
+
     /// Moves the run's hooks to the workspace `cwd`: the command guard's checks, the hook commands' directory and the
     /// verify command's. Called when a session of another folder is opened in this run.
     pub(crate) fn set_cwd(&self, cwd: &Path) {
@@ -424,18 +436,21 @@ impl Wiring {
         self.plan.clone()
     }
 
-    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on.
-    pub(crate) fn system_prompt(&self, base: &str) -> String {
-        if self.plan.enabled() {
-            format!("{base}\n\n{PLAN_PROMPT_SECTION}")
-        } else {
-            base.to_owned()
+    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on. The section says how
+    /// the agent of `cfg` calls `propose_plan`: a model without native tool changes does not have it in its tool list, and
+    /// adding it there would re-write the cached prompt from its first token.
+    pub(crate) fn system_prompt(&self, base: &str, cfg: &AgentConfig) -> String {
+        if !self.plan.enabled() {
+            return base.to_owned();
         }
+        let dispatched = cfg.lazy_tools.is_some() && !spidair_agent::declares_mid_conversation(&cfg.model);
+        let how = if dispatched { PROPOSE_WITH_USE_TOOL } else { "" };
+        format!("{base}\n\n{PLAN_PROMPT_SECTION}{how}")
     }
 
     /// Sets the agent's system prompt for the next prompt (see [`Wiring::system_prompt`]).
     pub(crate) fn prompt_starts(&self, agent: &Agent, base: &str) {
-        agent.set_system_prompt(self.system_prompt(base));
+        agent.set_system_prompt(self.system_prompt(base, &agent.config()));
     }
 
     /// The plan the last `propose_plan` handed over to a headless approver, if any (taken: shown once).
@@ -542,6 +557,49 @@ mod tests {
             .any(|dir| PathBuf::from(dir).join("Git").join("bin").join("bash.exe").is_file())
     }
 
+    /// The Settings tab saves the guard's mode and calls this: the run's own command guard obeys the file as it is now, and what
+    /// is wrong with it comes back to be shown.
+    #[test]
+    fn the_runs_guard_follows_the_settings_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".config/spidair/user-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let env = Env::fixed([
+            ("HOME", dir.path().display().to_string()),
+            ("SPIDAIR_CONFIG", dir.path().join("none.json").display().to_string()),
+        ]);
+        let command = spidair::guard::guard_hook(dir.path());
+        let wiring = Wiring::new(Parts {
+            screen: None,
+            hooks: HooksConfig::default(),
+            cwd: dir.path().to_path_buf(),
+            session_id: "s".into(),
+            plan_on: false,
+            guard: command.clone(),
+            command,
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: no_verify(),
+        });
+        let reads_a_secret = || {
+            let args = json!({"command": "cat .env"});
+            wiring.tool_hook.before("bash", &args).is_ok()
+        };
+        assert!(!reads_a_secret(), "block is the default");
+        std::fs::write(&file, r#"{"secret-guard": {"mode": "redact"}}"#).unwrap();
+        assert_eq!(wiring.follow_secret_guard(&env, dir.path()), Vec::<String>::new());
+        assert!(reads_a_secret(), "redact lets it run");
+        std::fs::write(&file, "{ broken").unwrap();
+        let problems = wiring.follow_secret_guard(&env, dir.path());
+        assert!(
+            problems.len() == 1 && problems[0].contains("user-settings.json"),
+            "{problems:?}"
+        );
+        assert!(!reads_a_secret(), "a broken file blocks again");
+    }
+
     #[test]
     fn the_notifier_reaches_hooks_and_recursion_stops_at_one_level() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,6 +688,53 @@ mod tests {
         assert_eq!(read_verify_settings(dir.path()), VerifySettings::default());
     }
 
+    /// A provider nobody asks.
+    struct Silent;
+
+    impl spidair_types::Provider for Silent {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+    }
+
+    #[test]
+    fn the_verify_redaction_reads_the_current_folders_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let parts = |cwd: &Path| Parts {
+            screen: None,
+            hooks: HooksConfig::default(),
+            cwd: cwd.to_path_buf(),
+            session_id: "s".into(),
+            plan_on: false,
+            guard: spidair::guard::guard_hook(cwd),
+            command: spidair::guard::guard_hook(cwd),
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: no_verify(),
+        };
+        let wiring = Wiring::new(parts(dir.path()));
+        std::fs::write(dir.path().join(".env"), "DB_PASSWORD=plainwordsecret\n").unwrap();
+        let redacted = wiring.verify.redact("settings: plainwordsecret");
+        assert!(!redacted.contains("plainwordsecret"), "{redacted}");
+        assert!(
+            redacted.starts_with("settings: "),
+            "the rest of the output stays: {redacted}"
+        );
+        let guard = spidair::guard::guard_hook(dir.path()).redact("settings: plainwordsecret");
+        assert!(guard.starts_with("settings: "), "{guard}");
+        wiring.set_cwd(other.path());
+        std::fs::write(other.path().join(".env"), "DB_PASSWORD=otherplainsecret\n").unwrap();
+        let redacted = wiring.verify.redact("settings: otherplainsecret");
+        assert!(!redacted.contains("otherplainsecret"), "{redacted}");
+    }
+
     #[test]
     fn plan_section_follows_plan_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -648,11 +753,27 @@ mod tests {
             verify: no_verify(),
         };
         let on = Wiring::new(parts());
-        assert!(on.system_prompt("base").starts_with("base\n\nPlan mode is on"));
+        let mut cfg = AgentConfig::new(Arc::new(Silent), spidair_types::Model::default());
+        let listed = on.system_prompt("base", &cfg);
+        assert!(listed.starts_with("base\n\nPlan mode is on"));
+        assert!(
+            !listed.contains("use_tool"),
+            "without a registry the tool is in the list"
+        );
         let off = Wiring::new(Parts {
             plan_on: false,
             ..parts()
         });
-        assert_eq!(off.system_prompt("base"), "base");
+        assert_eq!(off.system_prompt("base", &cfg), "base");
+        // The section told a model to call a tool that was not in its list, and the call failed.
+        cfg.lazy_tools = Some(spidair_lazy::Registry::new(Vec::new(), Vec::new(), None));
+        let dispatched = on.system_prompt("base", &cfg);
+        assert!(
+            dispatched.contains(r#"use_tool: {"name": "propose_plan", "arguments": {"plan": "#),
+            "{dispatched}"
+        );
+        cfg.model.api = "anthropic-messages".into();
+        cfg.model.compat = Some(json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true}));
+        assert_eq!(on.system_prompt("base", &cfg), listed, "a native model has it declared");
     }
 }

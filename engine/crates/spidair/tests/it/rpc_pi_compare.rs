@@ -200,16 +200,16 @@ fn script() -> Vec<Step> {
 
 /// The Pi CLI to run, or `None` (skip). `SPIDAIR_PI_CLI`, when set, is the only candidate.
 fn pi_cli() -> Option<PathBuf> {
-    let rel = "node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
+    let rel = "tools/pi-ref/node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
     if let Some(explicit) = std::env::var_os("SPIDAIR_PI_CLI") {
         let explicit = PathBuf::from(explicit);
         return explicit.is_file().then_some(explicit);
     }
     // The package dir at run time (nextest sets it; a Windows archive has its own path), else the build's.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
-    let mut candidates = vec![Path::new(&manifest).join("../../../").join(rel)];
+    let mut candidates = vec![Path::new(&manifest).join("../../").join(rel)];
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join("projects/spidair-dev").join(rel));
+        candidates.push(PathBuf::from(home).join("projects/spidair-dev/engine").join(rel));
     }
     candidates.into_iter().find(|p| p.is_file())
 }

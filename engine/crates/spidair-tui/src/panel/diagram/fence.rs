@@ -73,9 +73,56 @@ fn opening(line: &str) -> Option<(char, usize, String)> {
     (marker != '`' || !slice_or_empty(trimmed, len..).contains('`')).then_some((marker, len, info))
 }
 
-/// A line that closes a fence opened with `marker` repeated `len` times: the same marker, at least `len` times, and
-/// nothing else but spaces.
+/// A line that closes a fence opened with `marker` repeated `len` times: up to three leading spaces, the same marker
+/// at least `len` times, and nothing else but spaces (no tabs).
 fn closes(line: &str, marker: char, len: usize) -> bool {
-    let text = line.trim();
-    text.chars().count() >= len && text.chars().all(|c| c == marker)
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let run = trimmed.chars().take_while(|c| *c == marker).count();
+    run >= len && slice_or_empty(trimmed, run..).chars().all(|c| c == ' ')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drawing_lines, newest_mermaid};
+
+    #[test]
+    fn the_count_of_a_streamed_fence_ends_with_its_closing_line() {
+        assert_eq!(drawing_lines("Here:\n```mermaid\nflowchart TD\nA --> B"), Some(2));
+        assert_eq!(drawing_lines("Here:\n```mermaid\nflowchart TD\nA --> B\n```\n"), None);
+        assert_eq!(
+            drawing_lines("```mermaid\nflowchart TD\n```\nand\n```mermaid\npie"),
+            Some(1),
+            "the next fence counts from its own start"
+        );
+    }
+
+    #[test]
+    fn an_opening_fence_takes_up_to_three_spaces() {
+        assert_eq!(newest_mermaid("   ```mermaid\npie\n```\n").as_deref(), Some("pie\n"));
+        assert_eq!(
+            newest_mermaid("    ```mermaid\npie\n```\n"),
+            None,
+            "four are a code block"
+        );
+    }
+
+    #[test]
+    fn tildes_and_longer_runs_open_a_fence() {
+        assert_eq!(newest_mermaid("~~~mermaid\npie\n~~~\n").as_deref(), Some("pie\n"));
+        assert_eq!(
+            newest_mermaid("````mermaid\npie\n```\n````\n").as_deref(),
+            Some("pie\n```\n"),
+            "a shorter run inside does not close it"
+        );
+        assert_eq!(newest_mermaid("``mermaid\npie\n``\n"), None, "two are inline code");
+    }
+
+    #[test]
+    fn only_a_tilde_fence_takes_a_backtick_in_its_info() {
+        assert_eq!(newest_mermaid("```mermaid `x`\npie\n```\n"), None);
+        assert_eq!(newest_mermaid("~~~mermaid `x`\npie\n~~~\n").as_deref(), Some("pie\n"));
+    }
 }

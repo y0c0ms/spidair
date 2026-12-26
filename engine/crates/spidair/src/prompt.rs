@@ -83,7 +83,7 @@ fn rg_on_path() -> bool {
     }
     *FOUND.get_or_init(|| {
         let exe = if cfg!(windows) { "rg.exe" } else { "rg" };
-        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
+        spidair_types::path_dirs().iter().any(|dir| dir.join(exe).is_file())
     })
 }
 

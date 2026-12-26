@@ -18,19 +18,14 @@ const READ_ONLY_TOOL: &str = "kitbash";
 #[tokio::test]
 #[ignore = "live: needs the Kitbash MCP server at ~/.local/share/kitbash/build/index.js and node; run with --run-ignored"]
 async fn live_kitbash_lists_tools_and_calls_a_read_only_one() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        eprintln!("skip: HOME is not set");
-        return;
-    };
+    // Run on request only, so a missing prerequisite is a failure, not a pass.
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
     let entry = home.join(".local/share/kitbash/build/index.js");
-    if !entry.is_file() {
-        eprintln!("skip: Kitbash entry point missing at {}", entry.display());
-        return;
-    }
-    if std::process::Command::new("node").arg("--version").output().is_err() {
-        eprintln!("skip: node is not on PATH");
-        return;
-    }
+    assert!(entry.is_file(), "Kitbash entry point missing at {}", entry.display());
+    std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .expect("node is on PATH");
 
     let spec = ServerSpec::Stdio {
         command: "node".into(),

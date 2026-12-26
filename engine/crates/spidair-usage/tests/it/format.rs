@@ -199,6 +199,14 @@ fn footer_names_the_window_that_resets_soonest() {
     );
 }
 
+/// The report line of a provider whose cached result is `ago_ms` old.
+fn cached_line(ago_ms: u64) -> String {
+    let mut r = ok("anthropic", "Anthropic", Vec::new());
+    r.note = Some("n".to_owned());
+    r.cached_at_ms = Some(NOW_SECS * 1000 - ago_ms);
+    format_report(&[r], now()).lines().nth(2).unwrap_or_default().to_owned()
+}
+
 #[test]
 fn footer_names_the_most_used_antigravity_family() {
     let reset = |at: &str| Some(at.to_owned());
@@ -219,17 +227,10 @@ fn footer_names_the_most_used_antigravity_family() {
 
 #[test]
 fn cached_ages_read_in_minutes_hours_and_days() {
-    let now_ms = NOW_SECS * 1000;
-    let age = |ago_ms: u64| {
-        let mut r = ok("anthropic", "Anthropic", Vec::new());
-        r.note = Some("n".to_owned());
-        r.cached_at_ms = Some(now_ms - ago_ms);
-        format_report(&[r], now()).lines().nth(2).unwrap().to_owned()
-    };
-    assert!(age(10_000).ends_with("(cached just now)"));
-    assert!(age(5 * 60_000).ends_with("(cached 5m ago)"));
-    assert!(age(3 * 3_600_000).ends_with("(cached 3h ago)"));
-    assert!(age(2 * 86_400_000).ends_with("(cached 2d ago)"));
+    assert!(cached_line(10_000).ends_with("(cached just now)"));
+    assert!(cached_line(5 * 60_000).ends_with("(cached 5m ago)"));
+    assert!(cached_line(3 * 3_600_000).ends_with("(cached 3h ago)"));
+    assert!(cached_line(2 * 86_400_000).ends_with("(cached 2d ago)"));
 }
 
 #[test]
@@ -313,4 +314,31 @@ fn latest_exhausted_reset_needs_an_exhausted_window_with_a_reset() {
         latest_exhausted_reset(&[window("5h", 80, Some("2026-05-01T14:00:00Z"), None)]),
         None
     );
+}
+
+#[test]
+fn countdown_reads_exactly_one_minute_as_one_minute() {
+    assert_eq!(
+        reset_countdown("2026-05-01T12:01:00Z", now()).as_deref(),
+        Some("resets in 1m")
+    );
+}
+
+#[test]
+fn countdown_counts_from_a_time_before_the_epoch() {
+    let before_epoch = UNIX_EPOCH - Duration::from_secs(3600);
+    assert_eq!(
+        reset_countdown("1970-01-01T00:00:00Z", before_epoch).as_deref(),
+        Some("resets in 1h 0m")
+    );
+}
+
+#[test]
+fn cached_ages_change_unit_exactly_at_each_boundary() {
+    assert!(cached_line(59_999).ends_with("(cached just now)"));
+    assert!(cached_line(60_000).ends_with("(cached 1m ago)"));
+    assert!(cached_line(59 * 60_000).ends_with("(cached 59m ago)"));
+    assert!(cached_line(60 * 60_000).ends_with("(cached 1h ago)"));
+    assert!(cached_line(23 * 3_600_000).ends_with("(cached 23h ago)"));
+    assert!(cached_line(24 * 3_600_000).ends_with("(cached 1d ago)"));
 }

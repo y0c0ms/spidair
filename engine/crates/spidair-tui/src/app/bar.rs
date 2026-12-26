@@ -32,4 +32,16 @@ impl App {
             _ => false,
         }
     }
+
+    /// A left press on the chat's "new messages" button goes to the end and follows again. Returns whether it was the
+    /// button's.
+    pub(super) fn news_click(&mut self, m: MouseEvent) -> bool {
+        let pressed = m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.chat_on_show()
+            && self.shown_transcript().news_button_at(m.column, m.row);
+        if pressed {
+            self.shown_transcript_mut().scroll_to_bottom();
+        }
+        pressed
+    }
 }

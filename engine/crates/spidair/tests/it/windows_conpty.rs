@@ -11,6 +11,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +41,9 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// The gap between the pieces of a herdr `send-text` paste (a line sent, then the next one): longer than a burst's gap, so
 /// each piece is read apart.
 const HERDR_PIECE_GAP: Duration = Duration::from_millis(50);
+/// The gap between the pieces of a paste that a loaded machine hands over late: past the reader's 100 ms paste window. GitHub
+/// run 51625163989 had 123 ms between a CR and its LF.
+const LATE_PIECE_GAP: Duration = Duration::from_millis(150);
 /// The gap the split test writes its two halves with: a split inside a line, or between two lines, as a slow pipe gives.
 const SPLIT_GAP: Duration = Duration::from_millis(30);
 /// How long the split test waits after its paste before it checks that nothing was sent (a submit would show by then).
@@ -244,6 +248,34 @@ fn assert_paste_is_one_editor_buffer(paste: &[u8]) {
     assert_pieces_are_one_editor_buffer(&[paste], Duration::ZERO);
 }
 
+/// Whether the editor's box shows `line`: a cell of the screen between box borders (`│`) starts with it. A transcript
+/// prompt is drawn with `❯`, not in a box, so only the editor matches.
+fn editor_shows(screen: &str, line: &str) -> bool {
+    screen
+        .lines()
+        .any(|row| row.split('│').any(|cell| cell.trim_start().starts_with(line)))
+}
+
+/// Whether the engine's input trace ends on a wait that returned nothing: every read key has been applied.
+fn engine_idle(agent: &Path) -> bool {
+    let log = fs::read_to_string(agent.join("spidair.log")).unwrap_or_default();
+    log.lines()
+        .rev()
+        .find(|line| line.contains("input-trace"))
+        .is_some_and(|line| line.contains("returned 0 messages"))
+}
+
+/// Waits until the editor shows the three lines of [`THREE_LINES`] and the engine has applied them. The Enter after it is then
+/// a key of its own: sent while the text is still being read, it would be a line end in the read of the text (a paste's
+/// newline, not a submit), and the split would never be sent. The engine answers the wait within [`WAIT`] or the test fails.
+fn wait_until_typed(engine: &Conpty) {
+    let agent = engine.agent();
+    wait_until("the split's three lines in the editor, applied", engine, || {
+        let screen = engine.screen();
+        THREE_LINES.split('\n').all(|line| editor_shows(&screen, line)) && engine_idle(&agent)
+    });
+}
+
 /// A bracketed paste with CRLF line ends, written in one write: the probe the operator ran through `ConPTY`.
 #[test]
 fn conpty_bracketed_paste_with_crlf_is_one_editor_buffer() {
@@ -280,6 +312,20 @@ fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
     );
 }
 
+/// A CRLF paste in late pieces, cut between a CR and its LF and inside a line: each CRLF is one line break, and the piece with
+/// two characters before its line end does not submit.
+#[test]
+fn a_crlf_paste_in_late_pieces_is_one_editor_buffer() {
+    assert_pieces_are_one_editor_buffer(
+        &[
+            b"line one\r".as_slice(),
+            b"\nline tw".as_slice(),
+            b"o\r\nline three".as_slice(),
+        ],
+        LATE_PIECE_GAP,
+    );
+}
+
 /// The three-line paste split at every offset, the two halves written 30 ms apart: each split is one editor buffer, nothing
 /// is sent while it is in the editor, and on Enter the prompt is the three lines. One engine serves every split (one turn
 /// each), so the test stays inside its pty time limit.
@@ -297,6 +343,7 @@ fn a_three_line_paste_split_at_every_offset_is_one_editor_buffer() {
         engine.write(&payload[..at]);
         thread::sleep(SPLIT_GAP);
         engine.write(&payload[at..]);
+        wait_until_typed(&engine);
         thread::sleep(SPLIT_SETTLE);
         let sent = user_messages(&agent);
         assert_eq!(

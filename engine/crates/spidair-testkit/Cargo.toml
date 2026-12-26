@@ -58,7 +58,9 @@ must_use_candidate = "allow"
 
 [dependencies]
 proptest.workspace = true
+spidair-image.workspace = true
 serde_json.workspace = true
+shuttle.workspace = true  # the randomised schedules of the race tests (src/race.rs)
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
@@ -66,3 +68,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true }

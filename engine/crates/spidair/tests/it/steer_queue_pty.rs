@@ -56,19 +56,26 @@ fn route(body: &Value, one_slot: bool) -> Reply {
         return Reply::Text("GOT-QUEUED: the note arrived".to_owned());
     }
     match role(body).as_str() {
-        "manager" => match (turns(body), one_slot) {
-            (0, _) => dispatch(
-                &json!({"model": CHILD_MODEL, "thinking": "off", "task": "child ask the manager one question"}),
-            ),
-            (1, true) => dispatch(
-                &json!({"model": CHILD_MODEL, "thinking": "off", "task": "child hold the slot", "async": true}),
-            ),
-            (1, false) | (2, true) => {
-                let first = tool_results(body).into_iter().next().unwrap_or_default();
-                dispatch(&json!({"action": "reply", "id": waiting_id(&first), "message": SLOW_ANSWER}))
+        "manager" => {
+            // The question comes back as a job result (the child's first call is async); the manager's calls are told
+            // apart by the receipts it has seen: ask (1), then with one slot the hold (2), then the reply.
+            let seen = user_text(body);
+            let receipts = tool_results(body).iter().filter(|r| r.starts_with("Started")).count();
+            let question = waiting_id(&seen);
+            let before_reply = if one_slot { 2 } else { 1 };
+            match receipts {
+                0 => dispatch(
+                    &json!({"model": CHILD_MODEL, "thinking": "off", "task": "child ask the manager one question"}),
+                ),
+                1 if one_slot && !question.is_empty() => {
+                    dispatch(&json!({"model": CHILD_MODEL, "thinking": "off", "task": "child hold the slot"}))
+                }
+                n if n == before_reply && !question.is_empty() => {
+                    dispatch(&json!({"action": "reply", "id": question, "message": SLOW_ANSWER}))
+                }
+                _ => Reply::Text("MANAGER-WAITING: the child is still working".to_owned()),
             }
-            _ => Reply::Text("MANAGER-DONE".to_owned()),
-        },
+        }
         "child" => {
             if user_text(body).contains(SLOW_ANSWER) || user_text(body).contains("child hold") {
                 Reply::Hold
@@ -178,9 +185,9 @@ fn start_reply(setup: &Setup, term: &mut Term, one_slot: bool) {
     term.type_line(MANAGER_PROMPT);
     if one_slot {
         wait_for_request(setup, term, "the run that holds the slot", "child hold the slot");
-        // The parent's third request follows its hold-the-slot call; its answer is the reply, which now waits for a slot.
+        // The reply's receipt is the parent's third: the reply is sent in its job, and it waits for a slot.
         wait_until(setup, term, "the parent's reply", |b| {
-            role(b) == "manager" && turns(b) == 2
+            role(b) == "manager" && tool_results(b).iter().filter(|r| r.starts_with("Started")).count() == 3
         });
         thread::sleep(Duration::from_millis(500));
     } else {
@@ -200,19 +207,28 @@ fn a_message_queued_while_a_reply_waits_for_a_slot_is_delivered_without_an_esc()
     assert!(term.is_running(), "the app exited:\n{}", term.screen());
 }
 
-/// Esc while a message is queued behind a waiting reply sends the queued message: it is not dropped. The message is still
-/// queued when the Esc arrives (the reply has not returned), so the Esc is the only way it can go out.
+/// A reply that waits for a slot does not hold the manager's turn: the reply's receipt ends it, so nothing is queued, and a
+/// message the operator sends goes out at once as a run of its own. An Esc with nothing to stop does no harm.
 #[test]
-fn esc_sends_the_queued_message_instead_of_dropping_it() {
+fn a_message_sent_while_a_reply_waits_for_a_slot_is_delivered_at_once() {
     let setup = Setup::new(true);
     let mut term = setup.spawn();
     start_reply(&setup, &mut term, true);
+    let sent = Instant::now();
     term.type_line(QUEUED);
-    term.wait_for("Steering: queued note");
+    let deadline = sent + Duration::from_secs(5);
+    while !setup.mock.requests().iter().any(|b| user_text(b).contains(QUEUED)) {
+        assert!(
+            Instant::now() < deadline,
+            "the message did not reach the model at once:\n{}",
+            term.screen()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     term.send(b"\x1b");
     thread::sleep(Duration::from_millis(150));
     term.send(b"\x1b");
-    wait_for_request(&setup, &term, "the message sent by Esc", QUEUED);
+    thread::sleep(Duration::from_millis(300));
     assert!(
         !term.raw().contains("panicked"),
         "a panic after the Esc:\n{}",

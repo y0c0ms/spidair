@@ -1,4 +1,4 @@
-//! The local core adapter (`extensions/gemini-direct/engine-adapter.mjs`, run by `node`) as an external provider,
+//! The local core adapter (`engine/adapters/gemini-direct/engine-adapter.mjs`, run by `node`) as an external provider,
 //! through the real `spidair` binary, with a fake core (`engine/tools/fake-gemini-direct`, no network, no sign-in):
 //! the shared scenarios of `external_provider_e2e` (text, reasoning, tool round trip, error, cancel, crash and
 //! restart, model list), the login over the protocol, the no-op without the core, and `--declare` / `--install`.
@@ -19,7 +19,7 @@ use crate::support::plain_canonical;
 fn adapter() -> PathBuf {
     plain_canonical(
         &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-            .join("../../../extensions/gemini-direct/engine-adapter.mjs"),
+            .join("../../adapters/gemini-direct/engine-adapter.mjs"),
     )
 }
 
@@ -326,7 +326,11 @@ fn without_the_core_nothing_is_registered() {
     let (ok, out, err) = env.print("hi");
     assert!(!ok && !out.contains("echo: hi"), "stdout: {out}\nstderr: {err}");
     let log = std::fs::read_to_string(env.agent().join("spidair.log")).unwrap_or_default();
-    assert!(log.contains(&format!("external {}", env.provider.name)), "log: {log}");
+    // The engine's own line: the child's stderr line is written by a reader thread and may miss a short run.
+    assert!(
+        log.contains(&format!("external provider {}", env.provider.name)) && log.contains("core not found"),
+        "log: {log}"
+    );
 }
 
 #[test]
@@ -389,6 +393,40 @@ fn install_writes_is_idempotent_and_refuses_a_different_file() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("not overwritten"), "{err}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"name":"mine"}"#);
+}
+
+/// The script moved from `extensions/` to `engine/adapters/` (#109): a declaration that names the old, gone path gets
+/// the new one and keeps what else is in it; one whose old script is still there is left alone.
+#[test]
+fn install_repairs_a_declaration_that_names_the_old_place() {
+    if node_missing() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut old = declared();
+    let file = home
+        .path()
+        .join(".config/spidair/providers.d")
+        .join(format!("{}.json", old["name"].as_str().unwrap()));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let gone = home.path().join("checkout/extensions/gemini-direct/engine-adapter.mjs");
+    *old["args"].as_array_mut().unwrap().last_mut().unwrap() = json!(gone);
+    old["env"] = json!({ "KEPT": "yes" });
+    std::fs::write(&file, old.to_string()).unwrap();
+    let (code, out, err) = run_adapter("--install", &fake_core(), home.path());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("updated the adapter path"), "{out}");
+    let now: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let mut want = declared();
+    want["env"] = json!({ "KEPT": "yes" });
+    assert_eq!(now, want);
+    // The old script still exists (an older checkout): not touched.
+    std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+    std::fs::write(&gone, "").unwrap();
+    std::fs::write(&file, old.to_string()).unwrap();
+    let (code, _, err) = run_adapter("--install", &fake_core(), home.path());
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old.to_string());
 }
 
 #[test]

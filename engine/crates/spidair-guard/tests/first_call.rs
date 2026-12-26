@@ -23,14 +23,13 @@ fn ordinary_text_compiles_no_gitleaks_rule() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "timing: debug builds are too slow to time")]
 fn first_call_on_ordinary_text_is_fast() {
     let redactor = Redactor::new([]);
     let text = ordinary_text(100_000);
     let start = std::time::Instant::now();
     let _ = redactor.redact(&text);
     let elapsed = start.elapsed();
-    // A generous bound: the regressed build spent 1.6 s here in release. Debug builds are too slow to time.
-    if !cfg!(debug_assertions) {
-        assert!(elapsed.as_millis() < 100, "first call took {elapsed:?}");
-    }
+    // A generous bound: the regressed build spent 1.6 s here in release.
+    assert!(elapsed.as_millis() < 100, "first call took {elapsed:?}");
 }

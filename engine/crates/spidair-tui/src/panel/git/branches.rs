@@ -19,6 +19,10 @@ pub(crate) struct Branch {
     pub(crate) ahead: u32,
     /// Commits behind its upstream.
     pub(crate) behind: u32,
+    /// The remote `git push` would take it to (its own, or `remote.pushDefault`), when it is configured.
+    pub(crate) push_remote: Option<String>,
+    /// Whether it has an upstream.
+    pub(crate) tracks: bool,
 }
 
 /// The remote branches of one remote.
@@ -45,9 +49,34 @@ impl Branches {
         self.local.iter().position(|branch| branch.current)
     }
 
-    /// The first remote, the one the local branches track by convention (`origin`).
-    pub(crate) fn first_remote(&self) -> Option<&Remote> {
-        self.remotes.first()
+    /// The remote a push of the local branch `branch` goes to: the configured one, else `origin`, else the first. Never
+    /// simply the first: `fork` sorts before `origin`.
+    pub(crate) fn push_remote(&self, branch: &str) -> String {
+        let configured = self
+            .local
+            .iter()
+            .find(|local| local.name == branch)
+            .and_then(|local| local.push_remote.clone());
+        let origin = self.remotes.iter().find(|remote| remote.name == "origin");
+        configured
+            .or_else(|| {
+                origin
+                    .or_else(|| self.remotes.first())
+                    .map(|remote| remote.name.clone())
+            })
+            .unwrap_or_else(|| "origin".to_owned())
+    }
+}
+
+/// `name` as git must be given it where it takes a revision: `refs/heads/<name>` for a local branch that a tag of the
+/// same name shadows (git takes the tag for the short form); any other name (`origin/main`, a hash) as it is.
+pub(crate) fn revision(repo: &Path, name: &str) -> String {
+    let exists = |full: &str| status::git(repo, &["rev-parse", "--verify", "-q", full], TIMEOUT).is_ok();
+    let branch = format!("refs/heads/{name}");
+    if exists(&format!("refs/tags/{name}")) && exists(&branch) {
+        branch
+    } else {
+        name.to_owned()
     }
 }
 
@@ -61,7 +90,8 @@ pub(crate) fn read(repo: &Path) -> Result<Branches, String> {
         repo,
         &[
             "for-each-ref",
-            "--format=%(refname:short)%09%(HEAD)%09%(upstream:track,nobracket)",
+            // Not `refname:short`: it says `heads/x` when a tag is called `x` too, a name no branch verb takes.
+            "--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream:track,nobracket)%09%(push:remotename)%09%(upstream:remotename)",
             "refs/heads",
         ],
         TIMEOUT,
@@ -78,7 +108,7 @@ pub(crate) fn read(repo: &Path) -> Result<Branches, String> {
     })
 }
 
-/// Parses the `%(refname:short)\t%(HEAD)\t%(upstream:track)` output of a `refs/heads` call.
+/// Parses the name, `HEAD`, track, push remote and upstream remote fields of a `refs/heads` call.
 ///
 /// A `*` in the second field marks the current branch; the third field is git's `ahead 2, behind 0`, `behind 1`,
 /// `gone` or empty (no upstream).
@@ -93,11 +123,17 @@ pub(crate) fn parse_branches(out: &str) -> Vec<Branch> {
             let head = fields.next().unwrap_or("").trim();
             let track = fields.next().unwrap_or("");
             let (ahead, behind) = parse_track(track);
+            // `.` is a branch of this repository: nothing to push to.
+            let remote = |field: Option<&str>| field.map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
+            let push_remote = remote(fields.next()).filter(|name| name != ".");
+            let tracks = remote(fields.next()).is_some();
             Some(Branch {
                 name: name.to_owned(),
                 current: head == "*",
                 ahead,
                 behind,
+                push_remote,
+                tracks,
             })
         })
         .collect()

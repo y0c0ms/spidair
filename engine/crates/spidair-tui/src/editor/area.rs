@@ -45,7 +45,7 @@ use ratatui::text::Span;
 use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::highlight::{Plain, Syntax};
+use crate::highlight::{Plain, Shades, Syntax};
 use crate::theme::{Theme, Token};
 
 /// Columns a tab occupies in a new area.
@@ -77,6 +77,8 @@ pub struct AreaStyle {
     pub line_numbers: bool,
     /// The numbers in that gutter.
     pub line_number_style: Style,
+    /// The code colours of the theme.
+    pub(crate) shades: Shades,
 }
 
 impl AreaStyle {
@@ -89,6 +91,7 @@ impl AreaStyle {
             selection: theme.bg(Token::SelectedBg),
             line_numbers: true,
             line_number_style: theme.fg(Token::Muted),
+            shades: Shades::new(theme),
         }
     }
 }
@@ -452,7 +455,7 @@ impl Area {
             .select_style(style.selection)
             .cursor_style(style.cursor)
             .text_wrap(TextWrap::Word(WRAP_MARGIN))
-            .text_style(self.colours.iter().map(|c| Style::new().fg(*c)))
+            .text_style(self.colours.iter().map(|c| Style::new().fg(style.shades.of(*c))))
             .render(text_rect, buf, &mut self.state);
         // After the text: its layout of this frame says which screen row starts which line.
         if gutter > 0 {
@@ -900,5 +903,112 @@ mod tests {
         plain.set_language(Some("txt"));
         assert_eq!(plain.parses(), 0, "no grammar, no parse");
         assert!(plain.plain_note().is_none(), "an unknown extension says nothing");
+    }
+
+    #[test]
+    fn the_generation_moves_with_the_text_and_not_with_a_frame() {
+        let mut area = Area::with_text("abc");
+        let before = area.generation();
+        let rect = Rect::new(0, 0, 12, 2);
+        area.render(rect, &mut Buffer::empty(rect), &AreaStyle::default());
+        assert_eq!(area.generation(), before, "a frame changes no text");
+        assert_eq!(area.handle_key(key(KeyCode::Char('x'))), KeyOutcome::Edited);
+        let typed = area.generation();
+        assert_ne!(typed, before, "a typed character is a new text");
+        area.set_text("other");
+        assert_ne!(area.generation(), typed, "and so is a replaced one");
+    }
+
+    #[test]
+    fn select_span_marks_the_match_of_a_search_in_graphemes() {
+        // `wörld` is bytes 5..11 of its line and the columns 4 to 8.
+        let mut area = Area::with_text("one\nthé wörld wide");
+        assert!(area.select_span(1, 5, 11), "the line is there");
+        assert_eq!(
+            (area.cursor_line(), area.cursor_column()),
+            (1, 4),
+            "the cursor is at its start"
+        );
+
+        let rect = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        area.render(rect, &mut buf, &style);
+        let selected = style.selection.bg.expect("the selection style has a background");
+        let marked: String = (0..20_u16)
+            .filter(|x| buf[(*x, 1)].bg == selected)
+            .map(|x| buf[(x, 1)].symbol())
+            .collect();
+        assert_eq!(marked, "wörld");
+
+        assert!(!area.select_span(9, 0, 1), "there is no line 9");
+        assert_eq!((area.cursor_line(), area.cursor_column()), (1, 4), "nothing moved");
+    }
+
+    #[test]
+    fn the_tab_key_indents_by_the_tab_width() {
+        for (width, indent) in [(2, "  "), (0, " ")] {
+            let mut area = Area::new();
+            area.set_tab_width(width);
+            assert_eq!(area.handle_key(key(KeyCode::Tab)), KeyOutcome::Edited);
+            assert_eq!(area.text(), indent, "a tab width of {width}");
+        }
+    }
+
+    #[test]
+    fn selecting_past_the_end_of_the_text_keeps_the_cursor_on_it() {
+        let mut area = Area::with_text("ab");
+        area.set_cursor(0, 2);
+        area.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!((area.cursor_line(), area.cursor_column()), (0, 2));
+        area.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(area.text(), "abx", "typing goes on at the end");
+    }
+
+    #[test]
+    fn a_pane_with_no_rows_neither_scrolls_nor_parses() {
+        let mut area = Area::with_text(&"fn main() {}\n".repeat(10));
+        area.set_language(Some("rs"));
+        area.set_cursor(5, 0);
+        area.handle_key(key(KeyCode::Char('x')));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 4));
+        area.render(Rect::new(0, 0, 20, 0), &mut buf, &AreaStyle::default());
+        assert_eq!(area.scroll_top(), 0, "the first line is still the top one");
+        assert_eq!(area.parses(), 1, "the changed text waits for a frame that shows it");
+    }
+
+    #[test]
+    fn a_long_line_wraps_inside_the_pane_and_not_over_its_neighbour() {
+        let mut area = Area::with_text("abcdefghijklmnopqrstuvwxyz");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 5));
+        area.render(Rect::new(0, 0, 12, 5), &mut buf, &AreaStyle::default());
+        let cells = |from: u16, to: u16| -> String {
+            (0..5_u16)
+                .flat_map(|y| (from..to).map(move |x| (x, y)))
+                .map(|at| buf[at].symbol())
+                .collect()
+        };
+        assert_eq!(cells(0, 2).trim_end(), "1", "one line, one number");
+        assert_eq!(cells(2, 12).replace(' ', ""), "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(
+            cells(12, 20).trim(),
+            "",
+            "the columns right of the pane are not its own"
+        );
+    }
+
+    #[test]
+    fn a_keyword_has_the_same_colour_on_every_row() {
+        let (_, buf) = drew("fn a() {}\nfn b() {}\nfn c() {}\n", "rs", 20, 4);
+        // The cursor covers the `f` of the first row, so the `n` stands for it.
+        let keyword = buf[(1, 0)].fg;
+        assert_ne!(keyword, buf[(2, 0)].fg, "`fn` is coloured, the space after it is not");
+        for y in [1_u16, 2] {
+            assert_eq!((buf[(0, y)].fg, buf[(1, y)].fg), (keyword, keyword), "row {y}");
+            assert_eq!(buf[(2, y)].fg, buf[(2, 0)].fg, "row {y}: the space");
+        }
     }
 }

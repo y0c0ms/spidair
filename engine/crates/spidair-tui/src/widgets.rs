@@ -10,19 +10,21 @@ use std::time::{Duration, Instant};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use spidair_anim::{AnimId, AnimationWidget, Ticker, WorkingIndicator};
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::{Theme, Token};
 
-/// How long a notification stays.
+/// How long a notification stays. An error stays longer: until a key is pressed after this time (see [`Widgets::key_pressed`]).
 pub const NOTIFY_TTL: Duration = Duration::from_secs(4);
 /// Pi's cap on the lines of one widget; more are cut and marked.
 const MAX_WIDGET_LINES: usize = 10;
 /// Notifications shown at once; older ones go first.
 const MAX_NOTES: usize = 3;
+/// Most rows one error takes; the rest is cut.
+const MAX_ERROR_ROWS: usize = 5;
 
 /// Where a widget goes (Pi `placement`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +42,7 @@ pub enum Level {
     Info,
     /// `Warning: ` in the warning color.
     Warning,
-    /// `Error: ` in the error color.
+    /// `Error: ` in the error color, wrapped, and shown until a key is pressed: nobody may be looking when it comes.
     Error,
 }
 
@@ -165,13 +167,21 @@ impl Widgets {
             until: now + NOTIFY_TTL,
         });
         if self.notes.len() > MAX_NOTES {
-            self.notes.remove(0);
+            // The oldest that is not an error: later news must not push an unread error out.
+            let oldest = self.notes.iter().position(|n| n.level != Level::Error).unwrap_or(0);
+            self.notes.remove(oldest);
         }
+    }
+
+    /// A key was pressed: someone is there, so the errors that have been shown for [`NOTIFY_TTL`] go.
+    pub fn key_pressed(&mut self, now: Instant) {
+        self.notes.retain(|n| n.until > now);
     }
 
     /// When [`tick`](Self::tick) should run next: the next animation frame or notification expiry. `None` when idle.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let expiry = self.notes.iter().map(|n| n.until.max(now)).min();
+        let expiry = self.notes.iter().filter(|n| n.level != Level::Error);
+        let expiry = expiry.map(|n| n.until.max(now)).min();
         match (self.ticker.next_deadline(now), expiry) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -182,13 +192,14 @@ impl Widgets {
     pub fn tick(&mut self, now: Instant) -> bool {
         let animated = self.ticker.tick(now);
         let before = self.notes.len();
-        self.notes.retain(|n| n.until > now);
+        self.notes.retain(|n| n.level == Level::Error || n.until > now);
         animated || self.notes.len() != before
     }
 
-    /// Rows wanted above the editor at `width` columns (lines are cut, not wrapped).
-    pub fn height_above(&self, _width: u16) -> u16 {
-        rows(self.notes.len() + usize::from(self.working.is_some()) + slot_rows(&self.above))
+    /// Rows wanted above the editor at `width` columns (errors are wrapped, other lines are cut).
+    pub fn height_above(&self, width: u16) -> u16 {
+        let notes: usize = self.notes.iter().map(|n| note_rows(n, width).len()).sum();
+        rows(notes + usize::from(self.working.is_some()) + slot_rows(&self.above))
     }
 
     /// Rows wanted below the editor.
@@ -199,7 +210,14 @@ impl Widgets {
     /// Draws notifications, working indicator and the widgets above the editor into `area`.
     pub fn render_above(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let mut area = area;
-        let notes: Vec<Line<'static>> = self.notes.iter().map(|n| note_line(n, theme)).collect();
+        let notes: Vec<Line<'static>> = (self.notes.iter())
+            .flat_map(|n| {
+                let style = theme.fg(note_kind(n.level).1);
+                note_rows(n, area.width)
+                    .into_iter()
+                    .map(move |row| Line::styled(row, style))
+            })
+            .collect();
         area = draw(&notes, area, buf);
         if let Some(frame) = self.working.and_then(|id| self.ticker.frame(id))
             && area.height > 0
@@ -240,13 +258,39 @@ fn slot_lines(slots: &[Slot], theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-fn note_line(n: &Note, theme: &Theme) -> Line<'static> {
-    let (prefix, token) = match n.level {
+/// The prefix and the colour of a notification.
+fn note_kind(level: Level) -> (&'static str, Token) {
+    match level {
         Level::Info => ("", Token::Muted),
         Level::Warning => ("Warning: ", Token::Warning),
         Level::Error => ("Error: ", Token::Error),
-    };
-    Line::styled(format!("{prefix}{}", n.text), theme.fg(token))
+    }
+}
+
+/// The rows of a notification in an area of `width` columns: an error wraps (its instruction is often at the end), at most
+/// [`MAX_ERROR_ROWS`] rows; the others take one row, which the area cuts.
+fn note_rows(n: &Note, width: u16) -> Vec<String> {
+    let text = format!("{}{}", note_kind(n.level).0, n.text);
+    if n.level != Level::Error {
+        return vec![text];
+    }
+    // One column of padding on each side, as `draw` leaves on the left.
+    let width = usize::from(width.saturating_sub(2)).max(1);
+    let mut rows: Vec<String> = crate::markdown::wrap(&[Span::raw(text)], width)
+        .into_iter()
+        .map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+        .collect();
+    if rows.len() > MAX_ERROR_ROWS {
+        rows.truncate(MAX_ERROR_ROWS);
+        if let Some(last) = rows.last_mut() {
+            *last = last
+                .chars()
+                .take(width.saturating_sub(4))
+                .chain(" ...".chars())
+                .collect();
+        }
+    }
+    rows
 }
 
 /// Draws `lines` with Pi's one column of padding from the top of `area`; returns the area left below them.
@@ -305,14 +349,52 @@ mod tests {
         assert!(!w.tick(t0 + ms(3999)));
         assert!(w.tick(t0 + NOTIFY_TTL));
         assert_eq!(w.height_above(80), 1);
-        assert_eq!(w.next_deadline(t0 + NOTIFY_TTL), Some(t0 + ms(5000)));
-        assert!(w.tick(t0 + ms(6000)));
+        assert_eq!(
+            w.next_deadline(t0 + NOTIFY_TTL),
+            None,
+            "an error waits for a key, not for a time"
+        );
+        w.key_pressed(t0 + ms(6000));
         assert_eq!(w.next_deadline(t0 + ms(6000)), None);
         for i in 0..5 {
             w.notify(format!("n{i}"), Level::Warning, t0);
         }
         assert_eq!(w.notes.len(), MAX_NOTES);
         assert_eq!(w.notes[0].text, "n2");
+    }
+
+    /// The lost session of 2026-12-21: its only warning was cut before the instruction, and gone after 4 seconds.
+    #[test]
+    fn an_error_is_wrapped_and_stays_until_a_key_is_pressed() {
+        let mut w = Widgets::new(&Theme::default());
+        let t0 = Instant::now();
+        let text = format!("{}and the way out is /clone", "the session is not saved ".repeat(7));
+        assert!(text.len() > 190);
+        w.notify(text, Level::Error, t0);
+        for i in 0..4 {
+            w.notify(format!("later news {i}"), Level::Info, t0 + ms(100));
+        }
+        let shown = |w: &Widgets| {
+            let area = Rect::new(0, 0, 80, w.height_above(80));
+            let mut buf = Buffer::empty(area);
+            w.render_above(area, &mut buf, &Theme::default());
+            let cells = buf.content().iter().map(ratatui::buffer::Cell::symbol);
+            cells
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(shown(&w).contains("and the way out is /clone"), "{}", shown(&w));
+        w.key_pressed(t0 + ms(500));
+        w.tick(t0 + Duration::from_secs(3600));
+        assert!(shown(&w).contains("/clone"), "nobody was there: it stays");
+        assert_eq!(w.height_above(80), 3);
+        w.key_pressed(t0 + Duration::from_secs(3601));
+        assert_eq!(w.height_above(80), 0);
+        w.notify("word ".repeat(500), Level::Error, t0);
+        assert_eq!(usize::from(w.height_above(40)), MAX_ERROR_ROWS);
+        assert!(shown(&w).ends_with("..."));
     }
 
     #[test]

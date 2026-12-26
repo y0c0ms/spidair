@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode, is_read_only};
+use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode};
 use spidair_types::BoxFuture;
 
 /// Answers every question with `answer` and counts the questions.
@@ -183,12 +183,18 @@ fn decide_reports_asks_with_summary() {
     assert_eq!(Path::new("/w").display().to_string(), "/w");
 }
 
-#[test]
-fn read_only_bash_is_allowed_in_every_mode_and_mutating_bash_is_not() {
-    for command in ["cat a | wc -l", "git log --oneline -5", "grep -r x . && ls"] {
-        assert!(is_read_only(command), "{command}");
+#[tokio::test]
+async fn read_only_bash_is_allowed_in_every_mode_and_mutating_bash_is_not() {
+    for mode in Mode::ALL {
+        let app = Approver::new("/w", mode);
+        let fake = Fake::new(Answer::AllowOnce);
+        for command in ["cat a | wc -l", "git log --oneline -5", "grep -r x . && ls"] {
+            run(&app, bash(command), Some(fake.as_ref())).await.unwrap();
+        }
+        assert_eq!(fake.asked(), 0, "{mode}");
+        run(&app, bash("rm x"), Some(fake.as_ref())).await.unwrap();
+        assert_eq!(fake.asked(), usize::from(mode != Mode::Yolo), "{mode}");
     }
-    assert!(!is_read_only("rm x"));
 }
 
 /// A question nobody answers in time is refused with that wait named, not as a denial by the user, and is not kept.
@@ -383,5 +389,58 @@ async fn grants_travel_with_the_session_across_a_hand_over() {
             .check("bash", &serde_json::json!({"command": "cargo test"}), Some(ask))
             .await
             .is_err()
+    );
+}
+
+/// VM-87: a subagent child has no question channel. Its mutating call is refused with the no-question message, and no
+/// question reaches the parent. The parent's channel is live first (its own call is asked once), so the child's refusal
+/// is measured against a channel that works: if the child's call reached it, the count would move.
+#[tokio::test]
+async fn vm87_a_child_mutating_call_is_refused_and_the_parent_is_not_asked() {
+    let app = Approver::new("/w", Mode::Ask);
+    let parent = Fake::new(Answer::AllowOnce);
+    run(&app, bash("rm -rf build"), Some(parent.as_ref()))
+        .await
+        .expect("the parent's own call is answered AllowOnce");
+    assert_eq!(
+        parent.asked(),
+        1,
+        "the parent's channel is wired: its call is asked once"
+    );
+    let refused = run(&app, bash("rm -rf build"), None)
+        .await
+        .expect_err("a child's mutating call is refused");
+    assert!(
+        refused.contains("nobody can answer here"),
+        "the refusal says no one can answer: {refused}"
+    );
+    assert_eq!(
+        parent.asked(),
+        1,
+        "the child's call does not reach the parent's channel"
+    );
+}
+
+/// `/resume` of a session of another folder: the question shows the file that the edit will change, and an "allow for this
+/// session" is for the folder it was seen in.
+#[tokio::test]
+async fn after_a_move_the_question_and_its_grant_are_about_the_new_folder() {
+    let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(old.path().join("a.rs"), "old\n").unwrap();
+    std::fs::write(new.path().join("a.rs"), "new\n").unwrap();
+    let app = Approver::new(old.path(), Mode::Cached);
+    let record = Record {
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    app.set_cwd(new.path());
+    let write = json!({"path": "a.rs", "content": "mine\n"});
+    app.check("write", &write, Some(&record)).await.expect("allowed");
+    let seen = record.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(seen[0].detail.ends_with("-new\n+mine"), "{}", seen[0].detail);
+    assert_eq!(app.grants(), [("write".to_owned(), ".".to_owned())]);
+    let in_old = json!({"path": old.path().join("a.rs"), "content": "mine\n"});
+    assert!(
+        matches!(app.decide("write", &in_old), spidair_approve::Decision::Ask(_)),
+        "the folder left behind is not covered"
     );
 }

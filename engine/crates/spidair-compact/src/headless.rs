@@ -844,12 +844,25 @@ mod tests {
 
     #[test]
     fn digest_is_deterministic() {
-        let msgs = vec![
-            user("a"),
-            assistant(vec![call("1", "bash", json!({"command": "ls"}))]),
-            user("b"),
-        ];
-        assert_eq!(digest_of(&msgs), digest_of(&msgs));
+        // Tools with equal counts are listed by name, whatever order they were counted in.
+        let msgs = answered(
+            &[
+                ("1", "h", json!({})),
+                ("2", "c", json!({})),
+                ("3", "f", json!({})),
+                ("4", "a", json!({})),
+                ("5", "g", json!({})),
+                ("6", "d", json!({})),
+                ("7", "b", json!({})),
+                ("8", "e", json!({})),
+            ],
+            "ok",
+        );
+        let text = digest_of(&msgs);
+        assert!(
+            text.contains("Tools used: a x1, b x1, c x1, d x1, e x1, f x1, g x1, h x1."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1277,15 +1290,15 @@ mod tests {
     #[test]
     fn system_counts_content_sections_and_tools_added() {
         let mut extra = Extra::new();
-        extra.insert("sections".into(), json!({"a": "abcd"}));
-        extra.insert("toolsAdded".into(), json!([]));
+        extra.insert("sections".into(), json!({"a": "abcdefgh"}));
+        extra.insert("toolsAdded".into(), json!(["abcdefgh"]));
         let system = Message::System(SystemMessage {
-            content: UserContent::from("ab"),
+            content: UserContent::from("abcd"),
             extra,
             ..Default::default()
         });
-        // 2 + 4 + len("[]") 2 = 8 chars.
-        assert_eq!(pi_message_tokens(&system), 2);
+        // 4 + 8 + len(`["abcdefgh"]`) 12 = 24 chars; without any one part the count is lower.
+        assert_eq!(pi_message_tokens(&system), 6);
     }
 
     #[test]
@@ -1468,14 +1481,16 @@ mod tests {
 
     #[test]
     fn the_digest_budget_shrinks_by_each_kept_request() {
-        let long = "z".repeat(1000);
+        // Five requests of 1.5 KB against the 4000 budget: the newest two fit.
+        let long = "z".repeat(1500);
         let tally = Tally {
-            requests: vec![format!("{long}a"), format!("{long}b"), format!("{long}c")],
+            requests: ["a", "b", "c", "d", "e"].map(|tag| format!("{long}{tag}")).to_vec(),
             ..Default::default()
         };
         let text = tally.render(1, None);
-        assert_eq!(text.lines().filter(|l| l.starts_with("- zzz")).count(), 3, "{text}");
-        assert!(!text.contains("oldest omitted"), "{text}");
+        let kept: Vec<&str> = text.lines().filter(|l| l.starts_with("- zzz")).collect();
+        assert_eq!(kept, [format!("- {long}d"), format!("- {long}e")], "{text}");
+        assert!(text.contains("(3 oldest omitted)"), "{text}");
     }
 
     #[test]
@@ -1551,9 +1566,29 @@ mod tests {
     fn a_bash_message_counts_its_command_and_its_output_together() {
         let bash = Message::BashExecution(BashExecutionMessage {
             command: "abcd".into(),
-            output: String::new(),
+            output: "abcdefgh".into(),
             ..Default::default()
         });
-        assert_eq!(pi_message_tokens(&bash), 1);
+        assert_eq!(pi_message_tokens(&bash), 3);
+    }
+
+    /// Notes over six turns with a 200-unit conclusion each, after an oldest one of `oldest` units.
+    fn notes_after_six_turns(oldest: usize) -> String {
+        let mut msgs = vec![user("start"), reply_text(&"z".repeat(oldest))];
+        for letter in ["a", "b", "c", "d", "e", "f"] {
+            msgs.push(user("go on"));
+            msgs.push(reply_text(&letter.repeat(200)));
+        }
+        build_notes(&msgs, None)
+    }
+
+    #[test]
+    fn a_decision_that_exactly_fills_the_notes_budget_is_kept_and_one_unit_more_drops_it() {
+        // Header 17, title 50 and six lines of 203 (bullet, text, newline) leave the oldest line 213 units.
+        let fits = notes_after_six_turns(210);
+        assert!(fits.ends_with(&format!("\n- {}", "z".repeat(210))), "{fits}");
+        assert_eq!(jlen(&fits), 1499);
+        let over = notes_after_six_turns(211);
+        assert!(over.ends_with(&format!("\n- {}", "a".repeat(200))), "{over}");
     }
 }

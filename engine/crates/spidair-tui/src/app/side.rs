@@ -16,22 +16,19 @@ use spidair_todo::TodoState;
 use spidair_types::ContentBlock;
 
 use super::{App, AppCommand, slash};
-use spidair_browser_view::ViewInput;
 
-use crate::panel::browser::{BrowserBadge, BrowserView, Control, PauseReason, ViewEvent};
-use crate::panel::browser_feed::BrowserRequest;
-use crate::panel::changes::{self, Baseline};
+use crate::panel::changes::Baseline;
 use crate::panel::changes_local::EditBaselines;
 use crate::panel::git::repos;
 use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
-use crate::panel::side::browser::BrowserSide;
+use crate::panel::side::board::BoardView;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
-use crate::panel::side::inbox::InboxView;
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
@@ -64,7 +61,7 @@ pub(super) enum SideMouse {
 }
 
 /// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Notes, Todo, Jobs,
-/// Inbox, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
+/// Board, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
 /// [`App::with_panel_settings`]).
@@ -77,7 +74,7 @@ pub(super) fn side_panel() -> SidePanel {
         Box::new(NotesView::new()),
         Box::new(TodoView::default()),
         Box::new(JobsView::new()),
-        Box::new(InboxView::new()),
+        Box::new(BoardView::new()),
         Box::new(SettingsSide::new()),
     ];
     let mut panel = SidePanel::new(views, false);
@@ -111,6 +108,10 @@ impl SideNotices {
 /// The host's hook for the side panel's layout: called with `(collapsed, tab id)`.
 pub(super) type LayoutHook = Box<dyn Fn(bool, &str)>;
 
+/// Tab ids a saved layout may name that moved: the PDF view is hosted by the Diagrams tab (2026-12-21), and the Board
+/// replaced the Inbox tab, so a layout that named either opens its new tab.
+const MOVED_TABS: &[(&str, &str)] = &[("pdf", "diagrams"), ("inbox", "board")];
+
 /// The hook that keeps the side panel's layout (collapsed, tab) and the last state it was called with.
 #[derive(Default)]
 pub(super) struct LayoutSave {
@@ -124,7 +125,11 @@ impl App {
     #[must_use]
     pub fn with_side_layout(mut self, collapsed: bool, tab: Option<String>, save: LayoutHook) -> Self {
         self.side.set_collapsed(collapsed);
-        if let Some(tab) = tab {
+        if let Some(saved) = tab {
+            let tab = MOVED_TABS
+                .iter()
+                .find(|(old, _)| *old == saved)
+                .map_or(saved, |(_, new)| (*new).to_owned());
             // A tab that registers later (an extension's, see `with_side_views`) is selected when it does.
             self.side.select_when_registered(&tab);
         }
@@ -166,10 +171,8 @@ impl App {
                 now,
             );
         } else {
-            match self.side.current_id() {
-                Some("browser") => self.viewport.force(),
-                Some("files") => self.refresh_files(),
-                _ => {}
+            if self.side.current_id() == Some("files") {
+                self.refresh_files();
             }
             if self.notices.tabs_once(now) {
                 let order = format!("tabs: {}", self.side.tab_order());
@@ -181,7 +184,7 @@ impl App {
 
     /// Opens tab `id` for new content: selects it while the panel shows, else only marks it on the rail (collapsed is
     /// sticky: nothing pops the panel open).
-    fn open_tab(&mut self, id: &str) {
+    pub(super) fn open_tab(&mut self, id: &str) {
         if self.side.shows_rail() {
             self.side.mark_unseen(id);
         } else {
@@ -193,7 +196,17 @@ impl App {
     /// here), the Git tab reads the repository it sits in, and the Notes tab its `.spidair/notes/` folder. Outside a git
     /// repository the Files tab lists the files edit and write calls changed (see [`App::with_edit_baselines`]).
     #[must_use]
-    pub fn with_session_cwd(mut self, cwd: PathBuf) -> Self {
+    pub fn with_session_cwd(self, cwd: PathBuf) -> Self {
+        let mut app = self.starting_in(cwd);
+        if let Some(files) = app.side.view_mut::<FilesView>() {
+            files.settle();
+        }
+        app
+    }
+
+    /// [`App::with_session_cwd`] for a start: git answers for the baseline while the app is on screen already.
+    #[must_use]
+    pub fn starting_in(mut self, cwd: PathBuf) -> Self {
         self.set_session_cwd(cwd);
         self
     }
@@ -203,16 +216,6 @@ impl App {
     pub(crate) fn set_folder(&mut self, cwd: PathBuf, attachments: Option<PathBuf>) {
         self.set_session_cwd(cwd);
         self.attachments = attachments;
-    }
-
-    /// The program the Jobs tab's shell starts with, as the host resolved `jobs.shell` and `SPIDAIR_SHELL` (see
-    /// [`JobsView::set_shell_program`]).
-    #[must_use]
-    pub fn with_jobs_shell(mut self, program: String) -> Self {
-        if let Some(jobs) = self.side.view_mut::<JobsView>() {
-            jobs.set_shell_program(program);
-        }
-        self
     }
 
     /// Ends the Jobs tab's shell and its process group (see [`JobsView::stop_shell`]): on `/restart` and a session switch.
@@ -227,10 +230,7 @@ impl App {
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_shell_cwd(cwd.clone());
         }
-        let mut view = match changes::capture(&cwd) {
-            Ok(baseline) => FilesView::new(cwd.clone(), baseline),
-            Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
-        };
+        let mut view = FilesView::starting(cwd.clone(), self.edit_baselines.clone());
         // The pinned folders are the settings', not the session's: a session switch keeps the list the Files tab has.
         if let Some(pins) = self.side.view::<FilesView>().map(|files| files.pins().to_vec()) {
             view.set_pins(pins);
@@ -244,6 +244,9 @@ impl App {
         if let Some(notes) = self.side.view_mut::<NotesView>() {
             notes.set_cwd(cwd.clone());
             notes.set_icon_mode(icons);
+        }
+        if let Some(board) = self.side.view_mut::<BoardView>() {
+            board.set_cwd(cwd.clone());
         }
         self.edit.set_repo(cwd.clone());
         self.session_cwd = Some(cwd);
@@ -299,17 +302,43 @@ impl App {
         self
     }
 
+    /// Alt+Shift+B: shows the Board at full width, with the keys. On the Board already, it toggles the full width.
+    pub(super) fn open_board(&mut self) {
+        let before = self.side.current_id();
+        let on_board = before == Some("board");
+        let Some(board) = self.side.view_mut::<BoardView>() else {
+            return;
+        };
+        if on_board {
+            board.set_full(!board.full());
+        } else {
+            board.set_full(true);
+        }
+        if !self.side.focus_view("board") {
+            return;
+        }
+        self.edit.blur();
+        self.after_view_change(before);
+        self.save_side_layout();
+    }
+
     /// Opens the Files tab's search field from anywhere (`ctrl+p`, the prompt and the edit pane included): the column
     /// shows the tab, takes the keys, and the field has them. The edit pane gives up the keys, as a click on the tab does.
     pub(super) fn open_files_search(&mut self) {
         let before = self.side.current_id();
+        // The keys were the prompt's (or the edit pane's) when the column did not have them: its `esc` gives them back.
+        let from_prompt = !self.side.focused();
         if !self.side.focus_view("files") {
             return;
         }
         self.edit.blur();
         self.after_view_change(before);
         if let Some(files) = self.side.view_mut::<FilesView>() {
-            files.focus_search();
+            if from_prompt {
+                files.focus_search_from_prompt();
+            } else {
+                files.focus_search();
+            }
         }
         self.save_side_layout();
     }
@@ -324,29 +353,9 @@ impl App {
         self.side.view::<DiagramsView>()
     }
 
-    /// The browser view (the Browser tab's state), `None` only if the side panel lost its Browser view.
-    pub fn browser(&self) -> Option<&BrowserView> {
-        self.side.view::<BrowserSide>().map(BrowserSide::view)
-    }
-
-    /// The browser view, mutably.
-    pub(super) fn browser_mut(&mut self) -> Option<&mut BrowserView> {
-        self.side.view_mut::<BrowserSide>().map(BrowserSide::view_mut)
-    }
-
-    /// Replaces the browser view (new terminal capabilities or settings).
-    pub(super) fn set_browser_view(&mut self, view: BrowserView) {
-        if let Some(browser) = self.side.view_mut::<BrowserSide>() {
-            *browser.view_mut() = view;
-        }
-    }
-
-    /// The browser tab is drawn: the column is drawn with the Browser tab current, and the stream is shown.
-    pub(super) fn browser_drawn(&self) -> bool {
-        self.side_area.width > 0
-            && !self.side.shows_rail()
-            && self.side.current_id() == Some("browser")
-            && self.browser().is_some_and(BrowserView::shown)
+    /// The Diagrams view, mutably.
+    pub fn diagrams_mut(&mut self) -> Option<&mut DiagramsView> {
+        self.side.view_mut::<DiagramsView>()
     }
 
     /// Whether the side column has something to show: a run, an opened diagram or a mermaid fence being drawn, a shown
@@ -366,172 +375,11 @@ impl App {
             .side
             .view::<DiagramsView>()
             .is_some_and(|d| d.count() > 0 || d.drawing().is_some());
-        let browser = self.browser().is_some_and(|b| b.shown() || b.wants_column());
+        let browser = self.side.current_id() == Some("browser")
+            && self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
         let files = self.side.view::<FilesView>().is_some_and(|f| f.count() > 0);
         let content_tab = matches!(self.side.current_id(), Some("files" | "git" | "notes"));
         agents || jobs || diagrams || browser || files || content_tab || self.side.focused() || self.side.asked()
-    }
-
-    /// Applies the browser tool's request and returns the status line for the model. Open mounts `feed` (a feed already
-    /// mounted is replaced) and pins the Browser view, so the column shows whatever the agent does; close unmounts it.
-    /// Either way the column follows the stream's `driving` state (see [`BrowserView`]).
-    pub fn browser_request(&mut self, request: BrowserRequest) -> String {
-        self.dirty = true;
-        match request {
-            BrowserRequest::Open(feed) => {
-                if self.browser_feed.is_some() {
-                    self.end_browser();
-                }
-                self.browser_feed = Some(feed);
-                self.viewport.force();
-                if let Some(view) = self.browser_mut() {
-                    view.pin();
-                }
-            }
-            BrowserRequest::Close => {
-                if self.browser_feed.take().is_none() {
-                    return "The browser view was not open.".to_owned();
-                }
-                self.end_browser();
-                return "The browser view is closed. The agent and the browser daemon keep running.".to_owned();
-            }
-            BrowserRequest::OpenFailed(message) => self.browser_mut().map_or((), |view| view.open_failed(message)),
-            BrowserRequest::Status => {}
-        }
-        self.browser_status()
-    }
-
-    /// The status line of the browser view: the feed, the stream, the agent's state and the column.
-    fn browser_status(&self) -> String {
-        let Some(view) = self.browser().filter(|_| self.browser_feed.is_some()) else {
-            return "The browser view is not connected.".to_owned();
-        };
-        if !view.is_active() {
-            return "The browser view is connected. It waits for the stream; the column shows when the stream starts."
-                .to_owned();
-        }
-        let state = match (view.is_driving(), view.pause_reason()) {
-            (true, _) => "The agent is driving the browser.",
-            (false, Some(PauseReason::Stop)) => "The agent is stopped.",
-            (false, Some(PauseReason::User)) => "You have control; the agent is paused until you resume it.",
-            (false, None) => "The agent is not driving the browser.",
-        };
-        if view.shown() {
-            format!("The browser view is open in the side panel. {state}")
-        } else {
-            format!("The browser view is connected but its column is not shown. {state}")
-        }
-    }
-
-    /// The browser stream ended or was closed: its view ends, and the side panel leaves the Browser tab for Agents when
-    /// that tab was the shown one.
-    fn end_browser(&mut self) {
-        let was_current = self.side.current_id() == Some("browser");
-        let was_shown = self.browser().is_some_and(BrowserView::shown);
-        if let Some(view) = self.browser_mut() {
-            view.end();
-        }
-        if was_current && was_shown {
-            self.select_view("agents");
-        }
-    }
-
-    /// Whether the browser stream is active and whether it is shown, as `(active, shown)`.
-    fn browser_state(&self) -> (bool, bool) {
-        self.browser().map_or((false, false), |b| (b.is_active(), b.shown()))
-    }
-
-    /// Takes what the browser feed received since the last tick and applies it to the Browser view. A stream that
-    /// starts selects its tab when the column opens for it, else marks the tab. True when the screen may change: an
-    /// event arrived, the stream ended, or the shown tab shows a frame that may still be decoding.
-    pub(super) fn poll_browser(&mut self, now: Instant) -> bool {
-        let drained = match self.browser_feed.as_mut() {
-            Some(feed) => feed.drain(),
-            None => return false,
-        };
-        let (was_active, was_shown) = self.browser_state();
-        let mut changed = !drained.events.is_empty();
-        // A page arriving marks the tab; a bare hello (a connect with no page yet) does not.
-        let frame_arrived = drained.events.iter().any(|e| matches!(e, ViewEvent::Frame(_)));
-        for event in drained.events {
-            // A (re)connect starts a stream: the daemon has not got the panel's size for it yet.
-            if matches!(event, ViewEvent::Hello { .. }) {
-                self.viewport.force();
-            }
-            if let Some(view) = self.browser_mut() {
-                view.apply(event);
-            }
-        }
-        // A picked element goes into the prompt; the browser view has left pick mode, and `pick` off follows.
-        if let Some(text) = self.browser_mut().and_then(BrowserView::take_picked) {
-            self.insert_picked(&text, now);
-            changed = true;
-        }
-        self.send_browser(None);
-        // The tab's dot while the agent drives or the operator took over (`BrowserView::badge`): marked on every tick
-        // while the tab is not current, so the dot stays until the tab is opened (selecting it clears the mark).
-        if matches!(
-            self.browser().map(BrowserView::badge),
-            Some(BrowserBadge::Driving | BrowserBadge::Takeover)
-        ) {
-            self.side.mark_unseen("browser");
-        }
-        if drained.ended {
-            self.end_browser();
-            self.browser_feed = None;
-            changed = true;
-        }
-        let (active, shown) = self.browser_state();
-        if shown && ((active && !was_active) || !was_shown) {
-            self.open_tab("browser");
-        } else if frame_arrived {
-            self.side.mark_unseen("browser");
-        }
-        changed || (self.browser_drawn() && self.browser().is_some_and(|b| b.decoding_at(now)))
-    }
-
-    /// Ctrl+X while the Browser tab shows: the stream's stop while the agent drives (once), its resume while the agent
-    /// is paused (see [`BrowserView::control`]).
-    pub(super) fn stop_browser(&mut self) {
-        let control = self.browser_mut().and_then(BrowserView::control);
-        // A resume sends the viewport again (see `ViewportSync::force`).
-        if control == Some(Control::Resume) {
-            self.viewport.force();
-        }
-        let Some(feed) = &self.browser_feed else {
-            return;
-        };
-        match control {
-            Some(Control::Stop) => feed.stop(),
-            Some(Control::Resume) => feed.resume(),
-            None => {}
-        }
-    }
-
-    /// Sends what the browser view produced on the feed: a view input (with its id), and a change of pick mode (`pick`).
-    /// A change with no feed mounted is dropped with the feed.
-    pub(super) fn send_browser(&mut self, sent: Option<(u64, ViewInput)>) {
-        let pick = self.browser_mut().and_then(BrowserView::take_pick_request);
-        let queued = self.browser_mut().and_then(BrowserView::take_queued_input);
-        let Some(feed) = &self.browser_feed else {
-            return;
-        };
-        for (id, input) in queued.into_iter().chain(sent) {
-            feed.send_input(id, input);
-        }
-        if let Some(on) = pick {
-            feed.set_pick(on);
-        }
-    }
-
-    /// The Browser tab is not drawn: its kitty image must leave the terminal too. Called after the frame, so the
-    /// delete goes out with it; a no-op while the tab stays shown.
-    pub(super) fn hide_browser_unless_shown(&mut self) {
-        if !self.browser_drawn()
-            && let Some(view) = self.browser_mut()
-        {
-            view.hide();
-        }
     }
 
     /// Shows view `id` (nothing for an unknown id). The Files tab is refreshed when it becomes current.
@@ -539,6 +387,21 @@ impl App {
         let before = self.side.current_id();
         self.side.select(id);
         self.after_view_change(before);
+    }
+
+    /// `open_view` and the "open \<view\>" voice phrases (VM-67): expands the column and shows the view `name` names, without
+    /// taking the keys. The answer is what the model reads; an unknown name changes nothing and lists the names.
+    pub(super) fn open_view_named(&mut self, name: &str) -> String {
+        let available = self.side.view_ids();
+        match super::view_names::resolve_view(name, &available) {
+            Ok(id) => {
+                self.side.set_collapsed(false);
+                self.select_view(id);
+                self.dirty = true;
+                format!("Opened {}.", super::view_names::display_name(id))
+            }
+            Err(message) => message,
+        }
     }
 
     /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for Notes).
@@ -568,18 +431,45 @@ impl App {
         }
     }
 
-    /// Re-reads the changed files of the session (synchronous: a few git calls, once after each run and when the Files
-    /// tab is shown). The Files tab gets a dot when the list changed while it is not current. A failed read keeps the
-    /// list.
+    /// Re-reads the changed files of the session: after each run and when the Files tab is shown. Git runs on a thread (see
+    /// [`FilesView::refresh`]).
     pub(super) fn refresh_files(&mut self) {
         if self.session_cwd.is_none() {
             return;
         }
-        let changed = self
-            .side
-            .view_mut::<FilesView>()
-            .is_some_and(|files| files.refresh().unwrap_or(false));
-        if changed {
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.refresh();
+        }
+        self.mark_moved_files();
+    }
+
+    /// [`App::refresh_files`] that waits for git (see [`FilesView::refresh_now`]).
+    pub(super) fn refresh_files_now(&mut self) {
+        if self.session_cwd.is_none() {
+            return;
+        }
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.refresh_now();
+        }
+        self.mark_moved_files();
+    }
+
+    /// Hands the file panes the Files tab's changed files and where they came from.
+    pub(super) fn sync_edit_changes(&mut self) {
+        let Some(files) = self.side.view::<FilesView>().filter(|_| self.session_cwd.is_some()) else {
+            return;
+        };
+        let (changes, root) = (files.changes().to_vec(), files.changes_root().to_path_buf());
+        let baselines = files.local_baselines().cloned();
+        self.edit.set_change_source(root, baselines);
+        self.edit.set_changes(changes);
+    }
+
+    /// The Files tab gets a dot when its change list changed while it is not current.
+    fn mark_moved_files(&mut self) {
+        if self.side.view_mut::<FilesView>().is_some_and(FilesView::take_moved) {
+            // The open panes' counts, diffs and `[`/`]` follow the list.
+            self.sync_edit_changes();
             self.side.mark_unseen("files");
         }
     }
@@ -613,10 +503,14 @@ impl App {
         }
     }
 
-    /// A tool call started: an edit or write call's path is kept for its end (see [`FilesView::tool_started`]).
+    /// A tool call started: an edit or write call's path is kept for its end (see [`FilesView::tool_started`]), and a
+    /// bash call's command is kept for the job it may become (see [`JobsView::tool_started`]).
     pub(super) fn tool_started(&mut self, call_id: &str, tool_name: &str, args: &serde_json::Value) {
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.tool_started(call_id, tool_name, args);
+        }
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.tool_started(call_id, tool_name, args);
         }
     }
 
@@ -629,28 +523,25 @@ impl App {
         let Some(files) = self.side.view_mut::<FilesView>() else {
             return;
         };
-        let Some(path) = files.take_edited_path(call_id) else {
+        if files.take_edited_path(call_id).is_none() {
             return;
-        };
-        if files.file_edited(&path).unwrap_or(false) {
-            self.side.mark_unseen("files");
         }
+        files.files_written();
+        self.mark_moved_files();
     }
 
     /// A bash call ended: a command can write any file, so the Files view re-reads the changes and re-diffs the open
-    /// file whatever it is (see [`FilesView::command_ended`]); the tab gets a dot when the list changed while it is not
+    /// file whatever it is (see [`FilesView::files_written`]); the tab gets a dot when the list changed while it is not
     /// current. A command can also stage, commit or move the branch, so the Git tab re-reads its status too.
     pub(super) fn bash_ended(&mut self) {
         if self.session_cwd.is_none() {
             return;
         }
         self.refresh_git();
-        let Some(files) = self.side.view_mut::<FilesView>() else {
-            return;
-        };
-        if files.command_ended().unwrap_or(false) {
-            self.side.mark_unseen("files");
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.files_written();
         }
+        self.mark_moved_files();
     }
 
     /// The todo list the Todo view shows; the tab gets a dot when it is not current.
@@ -769,11 +660,25 @@ impl App {
         if !git_drawn && let Some(git) = self.side.view_mut::<GitView>() {
             git.hide_graph_image();
         }
-        let current = self.shown_tab();
+        let current = self.shown_tab().and_then(|_| self.side.active_id());
         for view in self.side.views_mut() {
             if Some(view.id()) != current {
                 view.hide_images();
             }
+        }
+    }
+
+    /// The terminal has lost its pictures (another program had the screen): the side views forget what they sent, so the next
+    /// frame sends it again.
+    pub(super) fn resend_pictures(&mut self) {
+        if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
+            diagrams.hide_images();
+        }
+        if let Some(git) = self.side.view_mut::<GitView>() {
+            git.hide_graph_image();
+        }
+        for view in self.side.views_mut() {
+            view.hide_images();
         }
     }
 
@@ -800,17 +705,34 @@ impl App {
             self.open_tab("diagrams");
             opened = true;
         }
-        let agents = self.side.view_mut::<AgentsView>().is_some_and(|a| a.tick(now));
-        let jobs = self.side.view_mut::<JobsView>().is_some_and(|j| j.tick(now));
+        let agents_shown = self.view_shown("agents");
+        let jobs_shown = self.view_shown("jobs");
+        let agents = self
+            .side
+            .view_mut::<AgentsView>()
+            .is_some_and(|a| a.tick(now, agents_shown));
+        let jobs = self
+            .side
+            .view_mut::<JobsView>()
+            .is_some_and(|j| j.tick(now, jobs_shown));
         let shown = self.shown_tab();
         let views = self.side.tick_views(now, shown);
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
-        let notes = self.side.view_mut::<NotesView>().is_some_and(|n| n.tick(now));
+        let notes_shown = self.view_shown("notes");
+        let files_shown = self.view_shown("files");
+        let notes = self
+            .side
+            .view_mut::<NotesView>()
+            .is_some_and(|n| n.tick(now, notes_shown));
         // Files takes its workers' results here too, so a listing that lands while the column is collapsed (or on
         // another tab) ends the loading shimmer under its rail icon without a click.
-        let files = self.side.view_mut::<FilesView>().is_some_and(|f| f.tick(now));
+        let files = self
+            .side
+            .view_mut::<FilesView>()
+            .is_some_and(|f| f.tick(now, files_shown));
+        self.mark_moved_files();
         let panel = self.side.tick(now);
         // A view's background result (a PDF page, its text) leaves its request for the app here, as after a key.
         self.drain_view_request(now);
@@ -855,15 +777,27 @@ impl App {
                 ("files", None),
             ];
         }
-        let agents = self.side.view::<AgentsView>().and_then(|a| a.next_deadline(now));
-        let jobs = self.side.view::<JobsView>().and_then(|j| j.next_deadline(now));
+        let agents = self
+            .side
+            .view::<AgentsView>()
+            .and_then(|a| a.next_deadline(now, self.view_shown("agents")));
+        let jobs = self
+            .side
+            .view::<JobsView>()
+            .and_then(|j| j.next_deadline(now, self.view_shown("jobs")));
         let views = self.side.views_deadline(now, self.shown_tab());
         let git = self
             .side
             .view::<GitView>()
             .and_then(|g| g.next_deadline(now, self.view_shown("git")));
-        let notes = self.side.view::<NotesView>().and_then(|n| n.next_deadline(now));
-        let files = self.side.view::<FilesView>().and_then(|f| f.next_deadline(now));
+        let notes = self
+            .side
+            .view::<NotesView>()
+            .and_then(|n| n.next_deadline(now, self.view_shown("notes")));
+        let files = self
+            .side
+            .view::<FilesView>()
+            .and_then(|f| f.next_deadline(now, self.view_shown("files")));
         [
             ("agents", agents),
             ("jobs", jobs),
@@ -911,7 +845,6 @@ impl App {
             return false;
         }
         let before = self.side.current_id();
-        let was = self.side.collapsed();
         let was_focused = self.side.focused();
         let used = self.side.handle_key(key);
         // A key that gives the column the keys (alt+N, alt+0) takes them from the edit pane, as a click on the header
@@ -925,9 +858,6 @@ impl App {
             self.rail.focus = super::run_keys::Focus::Prompt;
         }
         self.after_view_change(before);
-        if was && !self.side.collapsed() && self.side.current_id() == Some("browser") {
-            self.viewport.force();
-        }
         self.save_side_layout();
         self.drain_view_request(now);
         used
@@ -935,7 +865,7 @@ impl App {
 
     /// Does what the current view left for the app after a key or a mouse event ([`ViewRequest`](crate::panel::side::ViewRequest)): open the edit pane,
     /// put text in the prompt, copy to the clipboard.
-    fn drain_view_request(&mut self, now: Instant) {
+    pub(super) fn drain_view_request(&mut self, now: Instant) {
         if let Some(request) = self.side.take_request() {
             self.apply_view_request(request, now);
         }
@@ -1025,6 +955,10 @@ impl App {
     /// A press a view takes as a drag (the Jobs tab's shell divider) starts it: its moves and its release go to the view
     /// wherever the pointer is, as the width drag's do. `None` for every other event.
     fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool, now: Instant) -> Option<SideMouse> {
+        // A new press ends a view's drag whose release was lost, so it takes no later drag or release.
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.side_drag == DividerDrag::Body {
+            self.side_drag = DividerDrag::Idle;
+        }
         match m.kind {
             // A right press in the body is the view's: the Files tab unpins the pinned root under it.
             MouseEventKind::Down(MouseButton::Right) if on_column => {
@@ -1036,12 +970,13 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
                 self.side.handle_mouse(m);
                 self.side_drag = DividerDrag::Body;
+                self.give_body_keys(now);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
-                self.side.handle_mouse(m);
+                self.side.drag_view(m);
             }
             MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
-                self.side.handle_mouse(m);
+                self.side.drag_view(m);
                 self.side_drag = DividerDrag::Idle;
             }
             _ => return None,
@@ -1059,6 +994,12 @@ impl App {
             ..m
         };
         self.side.handle_mouse(click);
+        self.give_body_keys(now);
+    }
+
+    /// The column takes the keys after a press in its body (a click, or a press the view grabs, see
+    /// [`SideView::grabs_press`]), as a click on its header does. A view's open box keeps every key, so nothing is given.
+    fn give_body_keys(&mut self, now: Instant) {
         if !self.side.modal() {
             self.side.set_focused(true);
             self.edit.blur();
@@ -1093,7 +1034,6 @@ impl App {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.selection = None;
             let before = self.side.current_id();
-            let was = self.side.collapsed();
             // A click on one of the rail's main-view icons is the tab strip's click: the main area switches, the column
             // stays as it is (collapsed, on its own tab, without the keys).
             if let MouseOutcome::MainView(index) = self.side.handle_mouse(m) {
@@ -1108,9 +1048,6 @@ impl App {
                 self.edit.blur();
             } else {
                 self.rail.focus = super::run_keys::Focus::Prompt;
-            }
-            if was && !self.side.collapsed() && self.side.current_id() == Some("browser") {
-                self.viewport.force();
             }
             self.save_side_layout();
         }

@@ -2,15 +2,18 @@
 
 use crate::common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{Mock, Reply, collect, data, event, last, model};
 use serde_json::{Value, json};
 use spidair_provider::{Auth, MAX_RETRIES, provider_for};
 use spidair_types::{
-    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Secret, StopReason, StreamRequest, ThinkingContent,
-    ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
+    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Refusal, Secret, StopReason, StreamRequest,
+    ThinkingContent, ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ANTHROPIC: &str = "anthropic-messages";
 const OPENAI: &str = "openai-completions";
@@ -284,15 +287,20 @@ async fn retries_429_with_retry_after_then_succeeds() {
     let mock = Mock::start(vec![
         Reply::Status(
             429,
-            vec![("retry-after", "0")],
+            vec![("retry-after", "1")],
             r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#.into(),
         ),
-        Reply::Status(529, vec![("retry-after-ms", "1")], "overloaded".into()),
+        Reply::Status(529, vec![("retry-after-ms", "1500")], "overloaded".into()),
         Reply::Sse(text_stream("after retry")),
     ])
     .await;
     let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let started = std::time::Instant::now();
     let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    // The server's delays are 1 s and 1.5 s. The client's own backoff is at most 0.5 s and 1 s, so a run that ignored
+    // either header ends in 2 s or less.
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(2500), "{waited:?}");
     assert_eq!(last(&events).0.text(), "after retry");
     assert_eq!(mock.seen().len(), 3);
     assert_eq!(events.iter().filter(|e| **e == AssistantEvent::Start).count(), 1);
@@ -337,6 +345,53 @@ async fn gives_up_after_max_retries_and_on_client_errors() {
     let mock = Mock::start(vec![Reply::Status(429, vec![("x-should-retry", "false")], "{}".into())]).await;
     let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
     assert!(!last(&events).1);
+}
+
+/// A 400 names an element of the body that was sent. Blank blocks are not sent, so its number there is not the block's
+/// number in the conversation, which is the one the repair of the conversation needs.
+#[tokio::test]
+async fn a_refused_element_of_an_answer_is_told_as_the_block_of_the_conversation_it_came_from() {
+    for (element, block) in [(0, 1), (1, 3), (2, 4)] {
+        let error = format!(
+            r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"messages.1.content.{element}.text: refused"}}}}"#
+        );
+        let mock = Mock::start(vec![Reply::Status(400, vec![], error)]).await;
+        let model = model(ANTHROPIC, &mock.url);
+        let mut req = request(ANTHROPIC, &mock.url);
+        let answer = AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking(ThinkingContent::default()),
+                ContentBlock::text("one"),
+                ContentBlock::text(" "),
+                ContentBlock::text("two"),
+                ContentBlock::text("three"),
+            ],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        };
+        req.messages.push(answer.into());
+        req.messages.push(UserMessage::new("go on").into());
+        let events = collect(provider_for(&model, key()).unwrap().as_ref(), req).await;
+        let sent = mock.seen()[0].body["messages"][1]["content"].clone();
+        let texts: Vec<&str> = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        assert_eq!(
+            last(&events).0.refusal(),
+            Some(Refusal {
+                message: 1,
+                block: Some(block)
+            }),
+            "element {element}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -451,11 +506,41 @@ async fn cancel_ends_with_aborted() {
     assert!(!retryable);
 }
 
+/// Reads from `sock` until the client closes the connection.
+async fn until_closed(sock: &mut tokio::net::TcpStream) {
+    let mut buf = [0u8; 8192];
+    while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+}
+
 #[tokio::test]
 async fn dropped_receiver_and_bad_config() {
-    let mock = Mock::start(vec![Reply::Sse(text_stream("ignored"))]).await;
+    // A panic in the stream's task fails no test by itself: count the ones on this (current-thread) runtime.
+    let panics = Arc::new(AtomicUsize::new(0));
+    let (seen, thread, report) = (panics.clone(), std::thread::current().id(), std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == thread {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        report(info);
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = provider_for(&model(ANTHROPIC, &url), key()).unwrap();
+    drop(provider.stream(request(ANTHROPIC, &url), CancelToken::new()));
+    let server = async {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // The answer stays open: only the client can end the connection.
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        until_closed(&mut sock).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("a stream nobody reads is ended");
+    assert_eq!(panics.load(Ordering::SeqCst), 0, "the stream task ends without a panic");
+
+    let mock = Mock::start(Vec::new()).await;
     let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
-    drop(provider.stream(request(ANTHROPIC, &mock.url), CancelToken::new()));
     let mut req = request(ANTHROPIC, &mock.url);
     req.headers.insert("bad header".into(), "x".into());
     let events = collect(provider.as_ref(), req).await;
@@ -635,4 +720,75 @@ async fn parallel_tool_calls_that_all_say_index_zero_stay_separate_calls() {
             ("call_b", "bash", json!({"cmd": "ls"})),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_answer_after_a_retry_keeps_nothing_of_the_failed_attempt() {
+    let failed =
+        data(&json!({"id": "chatcmpl-1", "model": "spare", "choices": [{"delta": {}, "finish_reason": "error"}]}));
+    let answer =
+        data(&json!({"id": "chatcmpl-2", "choices": [{"delta": {"content": "Four."}, "finish_reason": "stop"}]}));
+    let mock = Mock::start(vec![Reply::Sse(vec![failed]), Reply::Sse(vec![answer])]).await;
+    let provider = provider_for(&model(OPENAI, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(OPENAI, &mock.url)).await;
+    assert_eq!(mock.seen().len(), 2);
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "Four."));
+    assert_eq!(msg.error_message, None, "a good answer carries no error");
+    assert_eq!(msg.response_id.as_deref(), Some("chatcmpl-2"));
+    assert_eq!(msg.response_model, None);
+}
+
+/// Answers every request on `sock` until the client closes it.
+async fn serve_kept_alive(mut sock: tokio::net::TcpStream, reply: String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    loop {
+        // A request is complete with its head and `content-length` bytes of body.
+        let whole = buf.windows(4).position(|w| w == b"\r\n\r\n").and_then(|head| {
+            let text = String::from_utf8_lossy(&buf[..head]).to_lowercase();
+            let len = text.split("content-length: ").nth(1)?.split("\r\n").next()?;
+            Some(head + 4 + len.parse::<usize>().ok()?)
+        });
+        match whole {
+            Some(end) if buf.len() >= end => {
+                buf.drain(..end);
+                if sock.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            _ => match sock.read_buf(&mut buf).await {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_provider_goes_on_with_the_open_connection_of_the_last_one() {
+    // A model switch builds a new provider: it does not pay for another connection and TLS handshake.
+    let answer = data(&json!({"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}));
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{answer}",
+        answer.len()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::clone(&connections);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            opened.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_kept_alive(sock, reply.clone()));
+        }
+    });
+    for _ in 0..10 {
+        let provider = provider_for(&model(OPENAI, &url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(OPENAI, &url)).await;
+        assert_eq!(last(&events).0.text(), "x");
+    }
+    // A connection may still be on its way back to the pool when the next request starts, so not every one is reused.
+    let connections = connections.load(Ordering::SeqCst);
+    assert!(connections < 10, "ten providers opened {connections} connections");
 }

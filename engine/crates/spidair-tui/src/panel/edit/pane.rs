@@ -2,6 +2,8 @@
 //! and in Edit, and where a click lands. The state it draws lives in [`super::EditView`]; see the
 //! [module docs of the pane](super) for the focus levels, the threading rule and the save rule.
 
+use std::path::Path;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -9,6 +11,7 @@ use ratatui::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::chrome::fit_left;
 use super::jobs::Write;
 use super::marks::{self, Kind};
 use super::{
@@ -39,10 +42,7 @@ impl EditView {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                self.focus = Focus::Nav;
-                if let Some(area) = &mut self.area {
-                    area.set_read_only(true);
-                }
+                self.stop_editing();
                 true
             }
             KeyCode::Char('s') if ctrl => self.save(now),
@@ -132,10 +132,15 @@ impl EditView {
             return Some(true);
         }
         // Marked against a branch's version, the file's changes are the branch's, not the tree's: nothing writes.
-        if let Some(base) = self.marks_base.clone()
+        if let Some(rev) = self.marks_base.clone()
             && matches!(key.code, KeyCode::Char('s' | 'x'))
             && plain
         {
+            let base = self
+                .bases
+                .iter()
+                .find(|base| base.rev == rev)
+                .map_or(&rev, |base| &base.label);
             self.notice = Some((
                 format!("read only against {base}: stage and discard in the Git tab"),
                 Level::Info,
@@ -224,10 +229,10 @@ impl EditView {
         true
     }
 
-    /// `[`/`]`: opens the previous or the next changed file. A dirty buffer is not thrown away: the same file is kept
-    /// as it is, and another one is left for the app to ask about ([`EditView::take_switch`]).
+    /// `[`/`]`: asks for the previous or the next changed file. The app opens it ([`EditView::take_switch`]): it owns
+    /// the tabs, and asks first when this buffer has unsaved text.
     fn walk(&mut self, dir: isize) -> bool {
-        let Some(repo) = self.repo.clone() else {
+        let Some(root) = self.changes_root().map(Path::to_path_buf) else {
             return false;
         };
         let Some(last) = self.changes.len().checked_sub(1) else {
@@ -242,14 +247,10 @@ impl EditView {
         let Some(change) = self.changes.get(to).cloned() else {
             return false;
         };
-        let target = repo.join(&change.path);
-        if self.dirty {
-            if self.path.as_deref() != Some(target.as_path()) {
-                self.switch = Some(target);
-            }
-            return true;
+        let target = root.join(&change.path);
+        if self.path.as_deref() != Some(target.as_path()) {
+            self.switch = Some(target);
         }
-        self.open(target, None);
         true
     }
 
@@ -393,7 +394,8 @@ impl EditView {
             .map_or(0, |(added, removed)| {
                 cols(added).saturating_add(1).saturating_add(cols(removed))
             })
-            .max(note.map_or(0, cols));
+            .max(note.map_or(0, cols))
+            .max(self.base_note().map_or(0, |text| cols(&text)));
         let chips_w = cols(CHIP_DIFF).saturating_add(cols(CHIP_FILE));
         // What the path must keep to still say which file it is; the chips give way first (the badge already says
         // which stage is on), then the counts, so the badge never pushes the file's own name off a narrow title.
@@ -401,7 +403,10 @@ impl EditView {
         let mut with_chips = false;
         let mut with_counts = false;
         let mut path_room = room;
+        // A compare or commit tab is no file: it has no diff and file views to switch between.
+        let has_views = !matches!(self.mode, Mode::Compare | Mode::Patch);
         for (chips, counts) in [(true, true), (false, true), (true, false), (false, false)] {
+            let chips = chips && has_views;
             let counts = counts && counts_w > 0;
             let extra = (if chips { chips_w.saturating_add(GAP) } else { 0 }).saturating_add(if counts {
                 counts_w.saturating_add(GAP)
@@ -442,16 +447,7 @@ impl EditView {
     fn draw_counts(&self, rect: Rect, buf: &mut Buffer, theme: &Theme) {
         let room = |x: u16| usize::from(rect.right().saturating_sub(x));
         // A base other than HEAD: the title names it (and the marked view's change counter), not the session's counts.
-        if self.base_index > 0
-            && matches!(self.mode, Mode::Diff | Mode::Marked)
-            && let Some(label) = self.base_label()
-        {
-            let mut text = format!("vs {label}");
-            if self.mode == Mode::Marked
-                && let Some((at, of)) = self.change_position()
-            {
-                let _ = std::fmt::Write::write_fmt(&mut text, format_args!(" · change {at}/{of}"));
-            }
+        if let Some(text) = self.base_note() {
             buf.set_stringn(rect.x, rect.y, &text, room(rect.x), theme.fg(Token::Dim));
             return;
         }
@@ -691,6 +687,17 @@ impl EditView {
     /// The file's contents in the buffer, or why there is none yet.
     fn draw_file(&mut self, rect: Rect, buf: &mut Buffer, theme: &Theme) {
         let style = AreaStyle::from_theme(theme);
+        let mut rect = rect;
+        // The last read failed (the file is gone, or no text now): the old text stays, under a line saying so.
+        if let (Some(error), Some(_), false) = (&self.error, &self.area, self.loaded) {
+            buf.set_stringn(rect.x, rect.y, error, usize::from(rect.width), theme.fg(Token::Error));
+            rect = Rect::new(
+                rect.x,
+                rect.y.saturating_add(1),
+                rect.width,
+                rect.height.saturating_sub(1),
+            );
+        }
         if let Some(area) = &mut self.area {
             if area.text().is_empty() {
                 buf.set_stringn(
@@ -736,33 +743,6 @@ fn diff_style(line: &str, theme: &Theme) -> Style {
         theme.fg(Token::ToolDiffRemoved)
     } else {
         Style::default()
-    }
-}
-
-/// `s` cut from the left to at most `max` columns with a leading `…` when cut: the end of a path is what stays.
-fn fit_left(s: &str, max: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max {
-        return s.to_owned();
-    }
-    match max {
-        0 => String::new(),
-        1 => "…".to_owned(),
-        _ => {
-            let keep = max - 1;
-            let mut used = 0;
-            let mut tail: Vec<&str> = Vec::new();
-            for grapheme in s.graphemes(true).rev() {
-                let width = UnicodeWidthStr::width(grapheme);
-                if used + width > keep {
-                    break;
-                }
-                used += width;
-                tail.push(grapheme);
-            }
-            let mut out = String::from("…");
-            out.extend(tail.iter().rev().copied());
-            out
-        }
     }
 }
 

@@ -125,11 +125,19 @@ pub(crate) async fn ask(
         let Some(chunk) = chunk.map_err(|e| http_error(&e))? else {
             break;
         };
-        for event in events.push(&chunk) {
+        'chunk: for event in events.push(&chunk) {
             collected.event(&event.data)?;
+            if collected.finished() {
+                break 'chunk;
+            }
+        }
+        if collected.finished() {
+            break;
         }
     }
-    if let Some(event) = events.finish() {
+    if !collected.finished()
+        && let Some(event) = events.finish()
+    {
         collected.event(&event.data)?;
     }
     collected.finish(started)
@@ -175,6 +183,10 @@ struct Collected {
     searched: bool,
     sources: Vec<Source>,
     model: Option<String>,
+    /// A final event (`response.completed`, `response.done` or `response.incomplete`) arrived.
+    terminal: bool,
+    /// Why the response was incomplete, when `response.incomplete` said so.
+    incomplete: Option<String>,
 }
 
 impl Collected {
@@ -191,7 +203,21 @@ impl Collected {
             self.searched = true;
         }
         match kind {
-            "response.created" | "response.completed" | "response.done" => self.answered(event.get("response")),
+            "response.created" => self.answered(event.get("response")),
+            "response.completed" | "response.done" => {
+                self.answered(event.get("response"));
+                self.terminal = true;
+            }
+            "response.incomplete" => {
+                self.answered(event.get("response"));
+                self.terminal = true;
+                let reason = event
+                    .pointer("/response/incomplete_details/reason")
+                    .or_else(|| event.pointer("/response/incomplete_details"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason given");
+                self.incomplete = Some(reason.to_owned());
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                     self.deltas.push_str(delta);
@@ -213,6 +239,10 @@ impl Collected {
             _ => {}
         }
         Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.terminal
     }
 
     /// The model of a response object (`response.created`, `response.completed`).
@@ -281,6 +311,16 @@ impl Collected {
     /// The answer: the finished items' text (else the deltas), the sources the stream carried (else the links the
     /// answer itself makes). No web search, or nothing at all, is an error.
     fn finish(self, started: Instant) -> Result<Answer, SearchError> {
+        if let Some(reason) = self.incomplete {
+            return Err(SearchError::Parse(format!(
+                "Codex answer is incomplete ({reason}); no complete answer was returned"
+            )));
+        }
+        if !self.terminal {
+            return Err(SearchError::Parse(
+                "Codex stream ended before response.completed; the answer is incomplete".into(),
+            ));
+        }
         if !self.searched {
             return Err(SearchError::Unavailable(NO_SEARCH.to_owned()));
         }

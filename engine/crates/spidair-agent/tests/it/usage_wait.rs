@@ -14,7 +14,8 @@ use spidair_types::{BoxFuture, Message, UserMessage, ids};
 use tokio::sync::Notify;
 
 const RATE_LIMIT: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
-const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
+/// An overflow that reads like a limit too.
+const OVERFLOW: &str = "429 prompt is too long: 213462 tokens > 200000 maximum";
 const MIN: Duration = Duration::from_mins(1);
 const HOUR: Duration = Duration::from_hours(1);
 /// The slack the wall clock needs against the paused tokio clock.
@@ -366,4 +367,21 @@ async fn a_reset_past_the_eight_hour_cap_is_reported_and_never_resumed() {
     tokio::time::sleep(10 * HOUR).await;
     assert_eq!(mock.count(), 1, "no resume was sent");
     assert_eq!(resume_turns(&mock), 0);
+}
+
+/// Away mode does not report the work as done while a resume may come.
+#[tokio::test(start_paused = true)]
+async fn work_is_pending_from_the_limit_until_the_resume_is_cancelled() {
+    let gate = Arc::new(Notify::new());
+    let source: Arc<dyn UsageSource> = Arc::new(Gated(gate.clone(), vec![exhausted_until(now_ms() + 3_600_000)]));
+    let mock = Mock::new(vec![Reply::Fail(RATE_LIMIT.into())]);
+    let agent = agent(&mock, Some(source));
+    agent.prompt(user("go")).await;
+    assert!(agent.is_idle() && agent.pending_resume().is_none());
+    assert!(agent.work_pending(), "the reset is being looked up");
+    gate.notify_one();
+    pending(&agent).await;
+    assert!(agent.work_pending(), "the resume is scheduled");
+    assert!(agent.cancel_usage_wait());
+    assert!(!agent.work_pending(), "nothing comes any more");
 }

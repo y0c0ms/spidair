@@ -146,14 +146,23 @@ fn an_empty_diff_draws_no_changes_instead_of_a_blank_body() {
     let h = Harness::new(vec![]);
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
-    // Written after spawn, so the session's baseline (captured at start) does not know it: it is a change of the
-    // session, and an empty one at that — its diff has no lines, so the body must say "(no changes)".
-    std::fs::write(h.cwd.join("empty.txt"), "").unwrap();
-
-    edit(&mut term, "empty.txt");
-    // The title is drawn with the first frame; the body note lands when the diff job is drained a tick later.
-    term.wait_for("empty.txt");
-    term.wait_for("(no changes)");
+    // Written after spawn, so the session's baseline does not know it: it is a change of the session, and an empty one at
+    // that, whose diff has no lines, so the body must say "(no changes)". The baseline is captured beside the first frame: on
+    // a busy machine it can still take in the first file, and then the next one is the change.
+    for i in 0..10 {
+        let name = format!("empty{i}.txt");
+        std::fs::write(h.cwd.join(&name), "").unwrap();
+        edit(&mut term, &name);
+        // The title is drawn with the first frame; the body note lands when the diff job is drained a tick later.
+        term.wait_for(&name);
+        term.wait_settled(Duration::from_millis(500));
+        if term.screen().contains("(no changes)") {
+            break;
+        }
+        // Back to the prompt.
+        term.send(b"\x1b");
+        term.wait_settled(Duration::from_millis(500));
+    }
 
     let screen = term.screen();
     assert!(
@@ -161,7 +170,7 @@ fn an_empty_diff_draws_no_changes_instead_of_a_blank_body() {
         "an empty diff says so instead of a blank body:\n{screen}"
     );
     assert!(
-        screen.contains("empty.txt"),
+        screen.contains("empty"),
         "the pane's title still names the file:\n{screen}"
     );
     term.quit();

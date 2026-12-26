@@ -72,12 +72,23 @@ impl Release {
     }
 }
 
-/// The newest stable release whose version is greater than `current`, with its version.
+/// Whether `release` can be installed on this platform: it has this target's engine archive, the checksum manifest and
+/// its signature. False on a platform no archive is built for.
+fn installable(release: &Release, version: &Version) -> bool {
+    target().is_some_and(|target| {
+        [engine_asset_name(version, target).as_str(), SUMS_ASSET, SUMS_SIG_ASSET]
+            .iter()
+            .all(|name| release.asset(name).is_some())
+    })
+}
+
+/// The newest stable release whose version is greater than `current` and that can be installed on this platform (see
+/// `installable`), with its version.
 pub fn newest<'a>(releases: &'a [Release], current: &Version) -> Option<(&'a Release, Version)> {
     releases
         .iter()
         .filter_map(|release| release.stable_version().map(|version| (release, version)))
-        .filter(|(_, version)| version > current)
+        .filter(|(release, version)| version > current && installable(release, version))
         .max_by(|(_, left), (_, right)| left.cmp(right))
 }
 
@@ -121,8 +132,25 @@ mod tests {
             tag_name: tag.to_owned(),
             draft,
             prerelease,
+            assets: platform_assets(tag.trim_start_matches('v'), target().unwrap()),
             ..Release::default()
         }
+    }
+
+    /// The files a release holds for one target.
+    fn platform_assets(version: &str, target: &str) -> Vec<Asset> {
+        let archive = Version::parse(version).map(|version| engine_asset_name(&version, target));
+        [
+            archive.unwrap_or_default(),
+            SUMS_ASSET.to_owned(),
+            SUMS_SIG_ASSET.to_owned(),
+        ]
+        .into_iter()
+        .map(|name| Asset {
+            name,
+            ..Asset::default()
+        })
+        .collect()
     }
 
     fn version(text: &str) -> Version {
@@ -162,6 +190,20 @@ mod tests {
         assert!(newest(&releases, &version("0.1.5")).is_none());
         assert!(of_version(&releases, &version("0.1.2")).is_some());
         assert!(of_version(&releases, &version("0.1.4-rc.1")).is_none());
+    }
+
+    #[test]
+    fn a_release_without_this_platforms_files_is_not_offered() {
+        let current = version("0.1.0");
+        let mut other_platform = release("v0.3.0", false, false);
+        other_platform.assets = platform_assets("0.3.0", "aarch64-apple-darwin");
+        let mut unsigned = release("v0.4.0", false, false);
+        unsigned.assets.retain(|asset| asset.name != SUMS_SIG_ASSET);
+        let mut empty = release("v0.5.0", false, false);
+        empty.assets.clear();
+        let releases = vec![release("v0.2.0", false, false), other_platform, unsigned, empty];
+        assert_eq!(newest(&releases, &current).unwrap().1, version("0.2.0"));
+        assert!(newest(&releases[1..], &current).is_none());
     }
 
     #[test]

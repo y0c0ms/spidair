@@ -11,19 +11,35 @@ pub struct Commitment {
     pub cost_usd: f64,
 }
 
-/// The commitments of one process, read at each budget check. The subagent runner sets the reader once; until then
+type Reader = OnceLock<Arc<dyn Fn() -> Commitment + Send + Sync>>;
+
+/// The commitments of one process, read at each budget check. The subagent runner sets the readers once; until then
 /// nothing is committed.
 #[derive(Clone, Default)]
-pub struct Commitments(Arc<OnceLock<Arc<dyn Fn() -> Commitment + Send + Sync>>>);
+pub struct Commitments {
+    all: Arc<Reader>,
+    spent: Arc<Reader>,
+}
 
 impl Commitments {
     /// Sets the reader. A second call keeps the first reader.
     pub fn set(&self, read: impl Fn() -> Commitment + Send + Sync + 'static) {
-        let _ = self.0.set(Arc::new(read));
+        let _ = self.all.set(Arc::new(read));
+    }
+
+    /// Sets the reader of what the children have spent so far, the part of [`Commitments::get`] that no longer waits
+    /// to be spent. A second call keeps the first reader.
+    pub fn set_spent(&self, read: impl Fn() -> Commitment + Send + Sync + 'static) {
+        let _ = self.spent.set(Arc::new(read));
     }
 
     /// The commitments now.
     pub fn get(&self) -> Commitment {
-        self.0.get().map_or(Commitment::default(), |read| read())
+        self.all.get().map_or(Commitment::default(), |read| read())
+    }
+
+    /// What the children have spent now.
+    pub fn spent(&self) -> Commitment {
+        self.spent.get().map_or(Commitment::default(), |read| read())
     }
 }

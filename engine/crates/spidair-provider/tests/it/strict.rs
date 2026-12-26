@@ -119,16 +119,19 @@ async fn limit_rejection_is_resent_non_strict_and_the_session_is_remembered() {
 
 #[tokio::test]
 async fn a_session_without_the_mark_still_sends_strict_tools() {
-    let mock = Mock::start(vec![text_reply("strict"), text_reply("other")]).await;
+    let mock = Mock::start(vec![limit_reply(), text_reply("resent"), text_reply("other")]).await;
     let stats = CacheStats::default();
     let p = provider(&mock.url, &stats);
+    // one session is rejected, and so marked
     let events = collect(p.as_ref(), request(&mock.url, "fallback-s2", vec![prefer_tool("read")])).await;
-    assert_eq!(last(&events).0.text(), "strict");
+    assert_eq!(last(&events).0.text(), "resent");
+    // another session is not
     let events = collect(p.as_ref(), request(&mock.url, "fallback-s3", vec![prefer_tool("read")])).await;
     assert_eq!(last(&events).0.text(), "other");
     let seen = mock.seen();
-    assert_eq!(sent_strict(&seen[0].body), vec![true]);
-    assert_eq!(sent_strict(&seen[1].body), vec![true]);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(sent_strict(&seen[1].body), vec![false]);
+    assert_eq!(sent_strict(&seen[2].body), vec![true]);
 }
 
 #[tokio::test]

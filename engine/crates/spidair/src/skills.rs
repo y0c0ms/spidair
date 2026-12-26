@@ -10,46 +10,61 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use spidair_skills::{Skill, injection, load_skills};
-use spidair_types::{CustomMessage, Extra, Message, UserContent, ids};
+use spidair_agent::{CompactOutcome, Compaction};
+use spidair_skills::{Control, Skill, available_skills, injection, load_skills};
+use spidair_types::{BoxFuture, CancelToken, CustomMessage, Extra, Message, Model, Result, UserContent, ids};
 
 use spidair::config::Env;
 
 /// The custom message type of an injected skill (Node's `skill-inject` entry).
 const ENTRY: &str = "skill-inject";
 
-/// The skills of one run, loaded at start.
+/// The skills of one run: the folders, and the switches that decide which of them are on. The folders are read at each
+/// injection, so a skill installed during the session is found.
 pub(crate) struct Skills {
-    skills: Vec<Skill>,
+    dirs: Vec<PathBuf>,
+    control: Arc<Control>,
 }
 
 impl Skills {
     /// The run's skills when injection is on; None when it is off. `cwd` is the run's working directory, `root` the
     /// package root that holds `skills/` and `skills-cluster/` ([`package_root`]).
-    pub(crate) fn for_run(env: &Env, cwd: &Path, root: Option<&Path>) -> Option<Self> {
+    pub(crate) fn for_run(env: &Env, cwd: &Path, root: Option<&Path>, control: &Arc<Control>) -> Option<Self> {
         if !enabled(env) {
             return None;
         }
         Some(Self {
-            skills: load_skills(&skill_dirs(env, cwd, root)),
+            dirs: skill_dirs(env, cwd, root),
+            control: Arc::clone(control),
         })
     }
 
     /// [`Skills::for_run`], or none in the headless profile: Node does not load skill-inject there (`lazy-tools` and
     /// `skill-inject` are not loaded), whatever `skillInject` says.
-    pub(crate) fn for_profile(env: &Env, cwd: &Path, root: Option<&Path>, headless: bool) -> Option<Self> {
+    pub(crate) fn for_profile(
+        env: &Env,
+        cwd: &Path,
+        root: Option<&Path>,
+        headless: bool,
+        control: &Arc<Control>,
+    ) -> Option<Self> {
         if headless {
             return None;
         }
-        Self::for_run(env, cwd, root)
+        Self::for_run(env, cwd, root, control)
     }
 
-    /// The hidden message for `prompt`: the best match's text, unless the history already holds that skill (Node
-    /// skips a skill injected earlier in the context).
+    /// The hidden message for `prompt`: the best match's text among the skills that are on, unless the history already
+    /// holds that skill (Node skips a skill injected earlier in the context).
     pub(crate) fn message_for(&self, prompt: &str, history: &[Message]) -> Option<Message> {
-        let found = injection(prompt, &self.skills)?;
+        let on: Vec<Skill> = load_skills(&self.dirs)
+            .into_iter()
+            .filter(|s| self.control.effective(&s.name))
+            .collect();
+        let found = injection(prompt, &on)?;
         let injected = history.iter().any(|m| match m {
             Message::Custom(c) => c.custom_type == ENTRY && skill_of(c.details.as_ref()) == Some(found.skill.as_str()),
             _ => false,
@@ -96,18 +111,27 @@ pub(crate) fn current_root(env: &Env) -> Option<PathBuf> {
 /// The `<available_skills>` block of the system prompt (`spidair_skills::available_skills`), from the same folders the
 /// injection reads. None when there are no skills, and none when `skillInject.enabled` is on: Node's extension empties
 /// `systemPromptOptions.skills`, which drops Pi's listing, and the injected skill takes its place.
-pub(crate) fn prompt_listing(env: &Env, cwd: &Path, root: Option<&Path>) -> Option<String> {
+///
+/// The listing holds the skills that are on (`control`), and records which names it lists ([`Control::listed`]).
+pub(crate) fn prompt_listing(env: &Env, cwd: &Path, root: Option<&Path>, control: &Control) -> Option<String> {
     if enabled(env) {
+        control.set_listed(std::iter::empty());
         return None;
     }
-    spidair_skills::available_skills(&load_skills(&skill_dirs(env, cwd, root)))
+    let on: Vec<Skill> = load_skills(&skill_dirs(env, cwd, root))
+        .into_iter()
+        .filter(|s| control.effective(&s.name))
+        .collect();
+    control.set_listed(on.iter().filter(|s| !s.user_only()).map(|s| s.name.clone()));
+    available_skills(&on)
 }
 
-/// The skill folders in load order, as the launcher picks them: `skillInject.dirs` (relative ones under the cwd) when
-/// set, replacing the defaults; else the package root's `skills/`, then its `skills-cluster/` in cluster mode. No
-/// other folder: Node starts Pi with `--no-skills`, so neither the agent dir's `skills/` nor the project's
-/// `.spidair/skills/` is loaded.
-fn skill_dirs(env: &Env, cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+/// The skill folders in load order: the user's folder (`~/.config/spidair/skills`, installed skills) first, so it wins a
+/// name; then `skillInject.dirs` (relative ones under the cwd) when set, replacing the shipped folders; else the package
+/// root's `skills/`, then its `skills-cluster/` in cluster mode. No other folder: Node starts Pi with `--no-skills`, so
+/// neither the agent dir's `skills/` nor the project's `.spidair/skills/` is loaded.
+pub(crate) fn skill_dirs(env: &Env, cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![user_dir(env)];
     let configured = inject_setting(env, "dirs").and_then(|v| {
         v.as_array().map(|list| {
             list.iter()
@@ -116,21 +140,70 @@ fn skill_dirs(env: &Env, cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
                 .collect::<Vec<_>>()
         })
     });
-    if let Some(dirs) = configured {
+    if let Some(shipped) = configured {
+        dirs.extend(shipped);
         return dirs;
     }
     let Some(root) = root else {
-        return Vec::new();
+        return dirs;
     };
-    let mut dirs = vec![root.join("skills")];
+    dirs.push(root.join("skills"));
     if cluster(env, cwd) {
         dirs.push(root.join("skills-cluster"));
     }
     dirs
 }
 
+/// The folder skills are installed into and read from: `~/.config/spidair/skills` (`USERPROFILE` on Windows).
+#[must_use]
+pub(crate) fn user_dir(env: &Env) -> PathBuf {
+    home_config(env).join("skills")
+}
+
+/// `compaction` as the agent calls it, asking for the skills listing to be rebuilt at the next prompt once a compaction
+/// has run (see [`Control::request_refresh`]): the listing is part of the prefix, and a compaction rewrites the history
+/// after it anyway.
+pub(crate) fn after_compaction(inner: Arc<dyn Compaction>, control: Arc<Control>) -> Arc<dyn Compaction> {
+    Arc::new(RefreshListing { inner, control })
+}
+
+struct RefreshListing {
+    inner: Arc<dyn Compaction>,
+    control: Arc<Control>,
+}
+
+impl Compaction for RefreshListing {
+    fn threshold(&self, model: &Model) -> Option<u64> {
+        self.inner.threshold(model)
+    }
+
+    fn overflow_retry(&self, model: &Model) -> bool {
+        self.inner.overflow_retry(model)
+    }
+
+    fn recovers_overflow(&self) -> bool {
+        self.inner.recovers_overflow()
+    }
+
+    fn checks_each_response(&self) -> bool {
+        self.inner.checks_each_response()
+    }
+
+    fn tokens(&self, messages: &[Message]) -> u64 {
+        self.inner.tokens(messages)
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async move {
+            let outcome = self.inner.compact(messages, cancel).await?;
+            self.control.request_refresh();
+            Ok(outcome)
+        })
+    }
+}
+
 /// `skillInject.enabled` is true in the config defaults, unless the user settings set it otherwise.
-fn enabled(env: &Env) -> bool {
+pub(crate) fn enabled(env: &Env) -> bool {
     inject_setting(env, "enabled") == Some(Value::Bool(true))
 }
 
@@ -169,7 +242,7 @@ fn user_settings_path(env: &Env) -> PathBuf {
         .map_or_else(|| home_config(env).join("user-settings.json"), PathBuf::from)
 }
 
-fn home_config(env: &Env) -> PathBuf {
+pub(crate) fn home_config(env: &Env) -> PathBuf {
     let home = env.get("HOME").or_else(|| env.get("USERPROFILE")).unwrap_or_default();
     PathBuf::from(home).join(".config").join("spidair")
 }
@@ -288,14 +361,19 @@ mod tests {
         fn root(&self) -> &Path {
             &self.root
         }
+
+        /// The switches of this fixture's agent dir (its own home, no state file).
+        fn control(&self) -> Arc<Control> {
+            Arc::new(Control::open(self.dir.path()))
+        }
     }
 
     #[test]
     fn skill_injection_is_off_in_the_headless_profile_whatever_the_settings_say() {
         let fx = Fixture::new();
         let env = fx.with_injection();
-        assert!(Skills::for_profile(&env, &fx.cwd, Some(fx.root()), true).is_none());
-        let interactive = Skills::for_profile(&env, &fx.cwd, Some(fx.root()), false);
+        assert!(Skills::for_profile(&env, &fx.cwd, Some(fx.root()), true, &fx.control()).is_none());
+        let interactive = Skills::for_profile(&env, &fx.cwd, Some(fx.root()), false, &fx.control());
         assert_eq!(injected(interactive.as_ref(), USER).as_deref(), Some("user-skill"));
     }
 
@@ -303,7 +381,7 @@ mod tests {
     fn the_dirs_are_the_package_roots_skills_then_cluster_at_run_time() {
         let fx = Fixture::new();
         let env = fx.with_injection();
-        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()));
+        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()), &fx.control());
         assert_eq!(injected(run.as_ref(), USER).as_deref(), Some("user-skill"));
         assert_eq!(
             injected(run.as_ref(), LAB),
@@ -319,7 +397,11 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            injected(Skills::for_run(&lab_env, &fx.cwd, Some(fx.root())).as_ref(), LAB).as_deref(),
+            injected(
+                Skills::for_run(&lab_env, &fx.cwd, Some(fx.root()), &fx.control()).as_ref(),
+                LAB
+            )
+            .as_deref(),
             Some("lab-skill")
         );
     }
@@ -340,7 +422,7 @@ mod tests {
             &format!(r#"{{"skillInject":{{"dirs":["{}"]}}}}"#, custom.display()),
         );
         let env = fx.env(vec![("SPIDAIR_USER_SETTINGS", user_settings.display().to_string())]);
-        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()));
+        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()), &fx.control());
         assert_eq!(injected(run.as_ref(), USER), None, "the defaults are not loaded");
         assert_eq!(
             injected(run.as_ref(), "Quince rhubarb jam recipes."),
@@ -352,7 +434,7 @@ mod tests {
         let user_plain = write_json(fx.dir.path(), "plain.json", r#"{"skillInject":{"enabled":true}}"#);
         write_file(&fx.config, r#"{"skillInject":{"dirs":["../../custom"]}}"#);
         let env = fx.env(vec![("SPIDAIR_USER_SETTINGS", user_plain.display().to_string())]);
-        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()));
+        let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()), &fx.control());
         assert_eq!(
             injected(run.as_ref(), "Quince rhubarb jam recipes.").as_deref(),
             Some("custom-skill")
@@ -364,7 +446,7 @@ mod tests {
     fn the_prompt_lists_the_skills_unless_the_injection_replaces_them() {
         let fx = Fixture::new();
         let env = fx.env(Vec::new());
-        let listing = prompt_listing(&env, &fx.cwd, Some(fx.root())).expect("a listing");
+        let listing = prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control()).expect("a listing");
         assert!(listing.starts_with("The following skills provide specialized instructions for specific tasks.\n"));
         assert!(listing.contains("Use the read tool to load a skill's file when the task matches its description."));
         let location = fx
@@ -390,15 +472,15 @@ mod tests {
 
         // Cluster mode adds the cluster folder to the listing.
         let lab_env = fx.env(vec![("SPIDAIR_SKILLS", "cluster".to_owned())]);
-        let listing = prompt_listing(&lab_env, &fx.cwd, Some(fx.root())).expect("a listing");
+        let listing = prompt_listing(&lab_env, &fx.cwd, Some(fx.root()), &fx.control()).expect("a listing");
         assert!(listing.contains("<name>lab-skill</name>"), "{listing}");
 
         // Injection on: Node's extension empties the listing and injects the matching skill instead.
         let env = fx.with_injection();
-        assert_eq!(prompt_listing(&env, &fx.cwd, Some(fx.root())), None);
+        assert_eq!(prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control()), None);
         // No package root, no skills: the shipped folders are the only ones.
-        assert_eq!(prompt_listing(&env, &fx.cwd, None), None);
-        assert_eq!(prompt_listing(&fx.env(Vec::new()), &fx.cwd, None), None);
+        assert_eq!(prompt_listing(&env, &fx.cwd, None, &fx.control()), None);
+        assert_eq!(prompt_listing(&fx.env(Vec::new()), &fx.cwd, None, &fx.control()), None);
     }
 
     #[test]
@@ -472,11 +554,58 @@ mod tests {
         );
     }
 
+    /// Only the skill that is in the history already is skipped: another one injected earlier does not stop it.
+    #[test]
+    fn a_skill_is_injected_after_another_one_was() {
+        let fx = Fixture::new();
+        let runs = Skills::for_run(&fx.with_injection(), &fx.cwd, Some(fx.root()), &fx.control());
+        let runs = runs.expect("on");
+        let earlier = runs.message_for("Knitting wool scarves", &[]).expect("a match");
+        let Some(Message::Custom(next)) = runs.message_for(USER, &[earlier]) else {
+            panic!("the second skill is injected too");
+        };
+        assert_eq!(skill_of(next.details.as_ref()), Some("user-skill"));
+    }
+
+    /// A compaction that answers `yes` to both questions the agent asks about when to compact.
+    struct Answers {
+        yes: bool,
+    }
+
+    impl Compaction for Answers {
+        fn threshold(&self, _model: &Model) -> Option<u64> {
+            None
+        }
+
+        fn recovers_overflow(&self) -> bool {
+            self.yes
+        }
+
+        fn checks_each_response(&self) -> bool {
+            self.yes
+        }
+
+        fn compact<'a>(&'a self, _: &'a [Message], _: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+            Box::pin(async { Err(spidair_types::Error::Aborted) })
+        }
+    }
+
+    /// Rebuilding the listing after a compaction does not change when the agent compacts.
+    #[test]
+    fn the_refresh_of_the_listing_keeps_the_compactions_own_rules() {
+        let fx = Fixture::new();
+        for yes in [true, false] {
+            let wrapped = after_compaction(Arc::new(Answers { yes }), fx.control());
+            assert_eq!(wrapped.recovers_overflow(), yes);
+            assert_eq!(wrapped.checks_each_response(), yes);
+        }
+    }
+
     #[test]
     fn the_message_is_hidden_and_skipped_when_the_skill_is_already_in_the_history() {
         let fx = Fixture::new();
         let env = fx.with_injection();
-        let runs = Skills::for_run(&env, &fx.cwd, Some(fx.root())).expect("on");
+        let runs = Skills::for_run(&env, &fx.cwd, Some(fx.root()), &fx.control()).expect("on");
         let Some(Message::Custom(m)) = runs.message_for(USER, &[]) else {
             panic!("a custom message for a matching prompt");
         };

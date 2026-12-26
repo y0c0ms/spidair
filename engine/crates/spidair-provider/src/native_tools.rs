@@ -37,6 +37,8 @@ pub(crate) struct Resolved {
 #[derive(Default)]
 struct Session {
     id: Option<String>,
+    /// The conversation the record is of ([`ToolLoads::generation`]).
+    generation: u64,
     /// The tool list the session's first request sent; it never changes, so the cached prefix holds.
     declared: Vec<ToolDef>,
     /// The tools the wire has now: `declared`, then every addition, without the withdrawals.
@@ -79,7 +81,8 @@ impl ToolChanges {
     ) -> Resolved {
         let mut guard = self.lock();
         let mut current = match guard.take() {
-            Some(current) if current.id.as_deref() == session => current,
+            Some(current) if current.id.as_deref() == session && !current.replaced_by(loads) => current,
+            Some(earlier) if earlier.holds_part(session, loads) => earlier.cut_to(session, defs, turns, loads),
             _ => Session::start(session, defs, loads),
         };
         let last = turns.last().cloned();
@@ -139,6 +142,84 @@ impl ToolChanges {
 }
 
 impl Session {
+    /// Whether the host replaced the conversation since this record was made: `loads` are this session's, of a later
+    /// generation.
+    fn replaced_by(&self, loads: Option<&ToolLoads>) -> bool {
+        loads.is_some_and(|loads| {
+            Some(loads.session.as_str()) == self.id.as_deref() && loads.generation > self.generation
+        })
+    }
+
+    /// Whether the conversation of `loads` (this request's session) is a part of the one this record is of.
+    fn holds_part(&self, session: Option<&str>, loads: Option<&ToolLoads>) -> bool {
+        loads.is_some_and(|loads| {
+            Some(loads.session.as_str()) == session && self.id.as_ref().is_some_and(|id| loads.part_of.contains(id))
+        })
+    }
+
+    /// The record of a conversation that is a part of this record's (`/tree`, `/clone`, `/fork`; see
+    /// [`ToolLoads::part_of`]). The fixed list stays the one that was sent. A load the file holds goes on the turn the file
+    /// gives it; any other change (a tool a mode declares, `propose_plan`, which no entry of the file records) stays where it
+    /// is while its turn is in `turns`, and is dropped with its turn.
+    fn cut_to(
+        mut self,
+        session: Option<&str>,
+        defs: &[ToolDef],
+        turns: &[ToolAnchor],
+        loads: Option<&ToolLoads>,
+    ) -> Self {
+        let place = |anchor: &Option<ToolAnchor>| {
+            anchor
+                .as_ref()
+                .and_then(|anchor| turns.iter().position(|turn| turn == anchor))
+        };
+        let file = loads.map_or(&[][..], |loads| loads.loads.as_slice());
+        let mut changes = std::mem::take(&mut self.changes);
+        changes.retain_mut(|change| {
+            let elsewhere = |name: &String| {
+                file.iter()
+                    .any(|load| load.anchor != change.anchor && load.names.contains(name))
+            };
+            change.added.retain(|def| !elsewhere(&def.name));
+            place(&change.anchor).is_some() && !(change.added.is_empty() && change.removed.is_empty())
+        });
+        for load in file {
+            let on_wire = |name: &String| {
+                self.declared
+                    .iter()
+                    .chain(changes.iter().flat_map(|change| &change.added))
+                    .any(|def| def.name == *name)
+            };
+            let added: Vec<ToolDef> = load
+                .names
+                .iter()
+                .filter(|name| !on_wire(name))
+                .filter_map(|name| defs.iter().find(|def| def.name == *name))
+                .cloned()
+                .collect();
+            if !added.is_empty() {
+                changes.push(Change {
+                    anchor: load.anchor.clone(),
+                    added,
+                    removed: Vec::new(),
+                });
+            }
+        }
+        // In the order of the conversation; a load no request followed yet goes last.
+        changes.sort_by_key(|change| place(&change.anchor).unwrap_or(usize::MAX));
+        self.sent.clone_from(&self.declared);
+        for change in &changes {
+            self.sent.retain(|def| !change.removed.contains(&def.name));
+            self.sent.extend(change.added.iter().cloned());
+        }
+        Self {
+            id: session.map(str::to_owned),
+            generation: loads.map_or(0, |loads| loads.generation),
+            changes,
+            ..self
+        }
+    }
+
     /// The record of a session whose first request this process makes. Without `loads` (a new conversation, or a
     /// session this process has not seen but whose file holds no loads) the first request's list is fixed as it is.
     ///
@@ -151,6 +232,7 @@ impl Session {
     fn start(session: Option<&str>, defs: &[ToolDef], loads: Option<&ToolLoads>) -> Self {
         let mut state = Self {
             id: session.map(str::to_owned),
+            generation: 0,
             declared: defs.to_vec(),
             sent: defs.to_vec(),
             changes: Vec::new(),
@@ -158,6 +240,7 @@ impl Session {
         let Some(loads) = loads.filter(|loads| Some(loads.session.as_str()) == session) else {
             return state;
         };
+        state.generation = loads.generation;
         if loads.first.is_empty() {
             let loaded: Vec<&str> = loads
                 .loads
@@ -215,6 +298,8 @@ impl ToolChanges {
             session: session.to_owned(),
             first: current.declared.iter().map(|def| def.name.clone()).collect(),
             loads,
+            generation: 0,
+            part_of: Vec::new(),
         })
     }
 }
@@ -357,6 +442,8 @@ mod tests {
             session: session.into(),
             first: Vec::new(),
             loads,
+            generation: 0,
+            part_of: Vec::new(),
         }
     }
 
@@ -400,6 +487,8 @@ mod tests {
             session: "s".into(),
             first: vec!["read".into(), "bash".into()],
             loads: Vec::new(),
+            generation: 0,
+            part_of: Vec::new(),
         };
         let defs = [def("read"), def("bash"), def("web_search")];
         let first = state.resolve(Some("s"), &defs, &[turn(1), result("t2")], Some(&seed));
@@ -452,6 +541,144 @@ mod tests {
         assert_eq!(later.declared, [def("read")]);
         assert_eq!(later.changes.len(), 1, "the record's own change, not the seed's");
         assert_eq!(later.changes[0].anchor, Some(result("t2")));
+    }
+
+    #[test]
+    fn a_replaced_conversation_of_the_session_drops_the_record_and_starts_from_its_loads() {
+        // `/tree` back to before the load: the same session, a conversation without the turn that loaded web_search.
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let defs = [def("read"), def("web_search")];
+        let loaded = state.resolve(Some("s"), &defs, &[turn(1), result("t2")], None);
+        assert_eq!(loaded.changes.len(), 1);
+        let seed = ToolLoads {
+            session: "s".into(),
+            first: vec!["read".into()],
+            loads: Vec::new(),
+            generation: 1,
+            part_of: Vec::new(),
+        };
+        let back = state.resolve(Some("s"), &[def("read")], &[turn(1), turn(3)], Some(&seed));
+        assert_eq!(back.declared, [def("read")]);
+        assert!(
+            back.changes.is_empty(),
+            "nothing is added to or withdrawn from the first turn"
+        );
+        // The new record holds from then on: the same loads with the next request do not start it over.
+        let later = state.resolve(Some("s"), &defs, &[turn(1), turn(3), result("t4")], Some(&seed));
+        assert_eq!(later.changes.len(), 1);
+        let again = state.resolve(
+            Some("s"),
+            &defs,
+            &[turn(1), turn(3), result("t4"), turn(5)],
+            Some(&seed),
+        );
+        assert_eq!(again.changes[0].anchor, Some(result("t4")));
+    }
+
+    /// The loads of a conversation cut out of one of `part_of`, as the host reads them from the file of `session`.
+    fn part(session: &str, part_of: &[&str], loads: Vec<ToolLoad>) -> ToolLoads {
+        ToolLoads {
+            session: session.into(),
+            first: vec!["read".into()],
+            loads,
+            generation: 1,
+            part_of: part_of.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_conversation_keeps_the_list_that_was_sent_and_the_changes_whose_turns_are_there() {
+        // Plan mode on from the start: its tool is in the fixed list, and the file does not say so. Then plan is off.
+        let state = ToolChanges::default();
+        let sent = [def("read"), def("propose_plan")];
+        state.resolve(Some("s"), &sent, &[turn(1)], None);
+        let defs = [def("read"), def("propose_plan"), def("web_search")];
+        state.resolve(Some("s"), &defs, &[turn(1), result("t2")], None);
+        let seed = part("copy", &["s"], vec![load(Some(result("t2")), &["web_search"])]);
+        let copy = state.resolve(Some("copy"), &defs, &[turn(1), result("t2"), turn(3)], Some(&seed));
+        assert_eq!(copy.declared, sent, "the list that was sent");
+        assert_eq!(copy.changes.len(), 1);
+        assert_eq!(copy.changes[0].anchor, Some(result("t2")));
+        // Back to before the load, and a clone of a conversation no request was sent for in between.
+        let seed = part("later", &["unsent", "copy"], Vec::new());
+        let back = state.resolve(Some("later"), &sent, &[turn(1), turn(4)], Some(&seed));
+        assert_eq!(back.declared, sent);
+        assert!(back.changes.is_empty(), "the load went with its turn");
+    }
+
+    #[test]
+    fn a_tool_a_mode_declared_stays_at_its_turn_or_goes_with_it() {
+        // Plan mode turned on at the third turn: a change the file does not record.
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let defs = [def("read"), def("propose_plan")];
+        state.resolve(Some("s"), &defs, &[turn(1), turn(2), turn(3)], None);
+        let seed = part("copy", &["s"], Vec::new());
+        let copy = state.resolve(Some("copy"), &defs, &[turn(1), turn(2), turn(3), turn(4)], Some(&seed));
+        assert_eq!(copy.declared, [def("read")]);
+        assert_eq!(copy.changes.len(), 1);
+        assert_eq!(copy.changes[0].anchor, Some(turn(3)), "it stays at its turn");
+        let turns = [turn(1), turn(2), turn(3), turn(4), turn(6)];
+        let next = state.resolve(Some("copy"), &defs, &turns, Some(&seed));
+        assert_eq!(next.changes.len(), 1);
+        assert_eq!(
+            next.changes[0].anchor,
+            Some(turn(3)),
+            "and with the copy's next request, whose cached prefix holds it there"
+        );
+        let seed = part("copy", &["copy"], Vec::new());
+        let seed = ToolLoads { generation: 2, ..seed };
+        let back = state.resolve(Some("copy"), &defs, &[turn(1), turn(5)], Some(&seed));
+        assert_eq!(back.declared, [def("read")], "never in the fixed list");
+        assert_eq!(
+            back.changes[0].anchor,
+            Some(turn(5)),
+            "declared again with this request"
+        );
+    }
+
+    #[test]
+    fn a_copy_keeps_a_mode_tool_at_its_turn_beside_a_load_the_file_holds() {
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let planning = [def("read"), def("propose_plan")];
+        state.resolve(Some("s"), &planning, &[turn(1), turn(2)], None);
+        let defs = [def("read"), def("propose_plan"), def("web_search")];
+        state.resolve(Some("s"), &defs, &[turn(1), turn(2), result("t3")], None);
+        let seed = part("copy", &["s"], vec![load(Some(result("t3")), &["web_search"])]);
+        let turns = [turn(1), turn(2), result("t3"), turn(4)];
+        let copy = state.resolve(Some("copy"), &defs, &turns, Some(&seed));
+        assert_eq!(copy.changes.len(), 2);
+        assert_eq!(copy.changes[0].anchor, Some(turn(2)));
+        assert_eq!(copy.changes[0].added, [def("propose_plan")]);
+        assert_eq!(copy.changes[1].anchor, Some(result("t3")));
+        assert_eq!(copy.changes[1].added, [def("web_search")]);
+    }
+
+    #[test]
+    fn a_session_that_is_no_part_of_the_last_one_declares_the_list_of_its_own_file() {
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1)], None);
+        let seed = part("unrelated", &[], Vec::new());
+        let opened = state.resolve(Some("unrelated"), &[def("read")], &[turn(8)], Some(&seed));
+        assert_eq!(opened.declared, [def("read")]);
+        assert!(opened.changes.is_empty(), "nothing of the last session is withdrawn");
+    }
+
+    #[test]
+    fn a_load_a_compaction_moved_is_back_on_the_turn_the_file_gives_it() {
+        // The compaction moved the load to its first user turn (4), which the conversation before it holds too.
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let defs = [def("read"), def("web_search")];
+        state.resolve(Some("s"), &defs, &[turn(1), result("t2")], None);
+        let compacted = state.resolve(Some("s"), &defs, &[turn(4)], None);
+        assert_eq!(compacted.changes[0].anchor, Some(turn(4)));
+        let seed = part("s", &["s"], vec![load(Some(result("t2")), &["web_search"])]);
+        let back = state.resolve(Some("s"), &defs, &[turn(1), result("t2"), turn(4)], Some(&seed));
+        assert_eq!(back.changes.len(), 1);
+        assert_eq!(back.changes[0].anchor, Some(result("t2")));
     }
 
     #[test]

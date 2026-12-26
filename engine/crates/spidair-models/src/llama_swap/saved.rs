@@ -1,13 +1,13 @@
 //! The saved llama-swap entry in the spidair config file (namespace `llama-swap`) and its provider config.
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use spidair_types::{Error, InputModality, ModelCost, ModelDefinition, ModelsConfig, ProviderConfig, Result, Secret};
+use spidair_types::settings_file::{self, FileKind};
+use spidair_types::{InputModality, ModelCost, ModelDefinition, ModelsConfig, ProviderConfig, Result, Secret};
 
-use super::{PROVIDER, platform};
+use super::PROVIDER;
 
 /// The config namespace of the saved entry.
 pub const NAMESPACE: &str = "llama-swap";
@@ -28,18 +28,7 @@ pub struct SavedLlamaSwap {
 /// The whole config object. A missing file is empty; an unreadable, invalid or non-object file is an error, so the
 /// caller can report it and the file is never overwritten.
 fn read_config(path: &Path) -> Result<Map<String, Value>> {
-    let text = match spidair_types::open_shared(path).and_then(std::io::read_to_string) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
-        Err(e) => return Err(e.into()),
-    };
-    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))? {
-        Value::Object(map) => Ok(map),
-        _ => Err(Error::Config(format!(
-            "spidair config {} is not a JSON object",
-            path.display()
-        ))),
-    }
+    Ok(settings_file::read_object(path)?)
 }
 
 /// The saved entry at `path`, or `None` when there is none. A broken config file is an error.
@@ -62,29 +51,16 @@ pub fn load_saved(path: &Path) -> Result<Option<SavedLlamaSwap>> {
     }))
 }
 
-/// Writes the llama-swap namespace of the config at `path` and keeps every other namespace. Atomic (temp file, then
-/// rename), mode 0600 on unix. A broken config file is an error and is left as it is.
+/// Writes the llama-swap namespace of the config at `path` and keeps every other namespace as the file has it now. A broken
+/// config file is an error and is left as it is.
 pub fn save_saved(value: &SavedLlamaSwap, path: &Path) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    // The read, the merge and the rename under one lock: two writers neither rename at once nor lose each other's namespace.
-    let _lock = spidair_types::lock_for_write(path)?;
-    let mut config = read_config(path)?;
-    config.insert(
-        NAMESPACE.to_owned(),
-        serde_json::json!({ "baseUrl": value.base_url, "models": value.models }),
-    );
-    let mut text = serde_json::to_string_pretty(&config)?;
-    text.push('\n');
-    let tmp = spidair_types::temp_beside(path);
-    let written = platform::create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    spidair_types::replace_file(&tmp, path)?;
-    Ok(())
+    settings_file::change_object(path, FileKind::Secret, |config| {
+        config.insert(
+            NAMESPACE.to_owned(),
+            serde_json::json!({ "baseUrl": value.base_url, "models": value.models }),
+        );
+        Ok(())
+    })
 }
 
 /// The engine provider config for the saved entry: an OpenAI-compatible provider named [`PROVIDER`] at `<root>/v1`,

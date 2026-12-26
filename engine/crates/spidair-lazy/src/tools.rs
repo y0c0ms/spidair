@@ -259,7 +259,7 @@ async fn run_loaded(shared: &Shared, call_id: String, args: &Value, ctx: ToolCon
         Err(text) => return Ok(failed(text)),
     }
     if let Some(gate) = &shared.gate
-        && let Err(text) = gate.before_call(&call_id, name, &arguments).await
+        && let Err(text) = gate.before_call(&call_id, &dormant.def.name, &arguments).await
     {
         return Ok(failed(text));
     }

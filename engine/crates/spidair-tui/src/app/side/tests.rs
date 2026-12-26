@@ -1,17 +1,28 @@
-//! The Browser tab's unseen dot: a bare connect does not mark it, a page that arrives does. The tab is opt-in
+//! The Browser tab and the agent: it opens when the agent drives, and Ctrl+X makes the agent wait. The tab is opt-in
 //! (`panel.browserTab`), so every app here turns it on.
 
+use std::io::Cursor;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use spidair_browser_view::{Frame, PauseReason};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use ratatui::layout::Rect;
+use spidair_browser_view::{PauseReason, ViewEvent};
 
-use super::super::App;
-use crate::panel::browser::{BrowserView, ViewEvent};
-use crate::panel::browser_feed::BrowserFeed;
+use super::super::{App, AppCommand};
+use crate::panel::browser_feed::{BrowserFeed, BrowserRequest, FeedCommand};
+use crate::panel::image::{Caps, ImageMode};
 use crate::panel::settings::PanelSettings;
+use crate::panel::side::board::{BoardView, CHANGES_DIR};
+use crate::panel::side::diagrams::{DiagramsView, Shown};
 use crate::panel::side::{RenderCtx, SideView, ViewIcon};
+use crate::panel::zoom;
 use crate::theme::Theme;
+use spidair_types::ImageContent;
 
 fn hello(driving: bool, reason: Option<PauseReason>) -> ViewEvent {
     ViewEvent::Hello {
@@ -22,27 +33,12 @@ fn hello(driving: bool, reason: Option<PauseReason>) -> ViewEvent {
     }
 }
 
-fn frame(seq: u64) -> ViewEvent {
-    ViewEvent::Frame(Frame {
-        seq,
-        tab_id: 1,
-        url: "https://example.test/".to_owned(),
-        title: "example".to_owned(),
-        ts: 0,
-        width: 1,
-        height: 1,
-        css_width: Some(1280),
-        css_height: Some(800),
-        jpeg: Vec::new(),
-    })
-}
-
 /// An app with the browser feed mounted and the Agents tab current; returns the app, the event sender and the command
 /// receiver (kept so the feed's commands do not fail).
 fn app_with_feed() -> (
     App,
     mpsc::Sender<ViewEvent>,
-    tokio::sync::mpsc::UnboundedReceiver<crate::panel::browser_feed::FeedCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<FeedCommand>,
 ) {
     let (tx, rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -53,43 +49,62 @@ fn app_with_feed() -> (
 }
 
 #[test]
-fn a_bare_hello_leaves_the_browser_tab_unmarked() {
+fn a_browser_that_is_only_connected_keeps_the_tab_that_is_shown() {
     let (mut app, tx, _cmd) = app_with_feed();
+    let before = app.side.current_id();
     tx.send(hello(false, None)).ok();
-    app.poll_browser(Instant::now());
-    assert!(app.browser().is_some_and(BrowserView::is_active), "the stream started");
-    assert!(!app.side.is_unseen("browser"), "a connect with no page is not unseen");
+    app.poll_browser();
+    assert_eq!(app.side.current_id(), before);
 }
 
 #[test]
-fn a_frame_marks_the_browser_tab() {
-    let (mut app, tx, _cmd) = app_with_feed();
-    tx.send(hello(false, None)).ok();
-    tx.send(frame(1)).ok();
-    app.poll_browser(Instant::now());
-    assert!(app.side.is_unseen("browser"), "a page that arrives is unseen");
-}
-
-#[test]
-fn a_drive_or_a_takeover_opens_the_browser_tab() {
-    // A shown stream selects its tab, so the tab needs no dot: the column opened on it.
-    let (mut app, tx, _cmd) = app_with_feed();
+fn an_agent_that_starts_to_drive_opens_the_browser_tab_and_can_be_stopped() {
+    let (mut app, tx, mut cmd) = app_with_feed();
     tx.send(hello(true, None)).ok();
-    app.poll_browser(Instant::now());
+    app.poll_browser();
     assert_eq!(app.side.current_id(), Some("browser"), "the agent drives");
+    assert!(
+        app.browser_request(BrowserRequest::Status)
+            .contains("driving the browser")
+    );
 
-    let (mut app, tx, _cmd) = app_with_feed();
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    app.side_area = Rect::new(60, 0, 60, 30);
+    assert!(app.browser_key(ctrl_x));
+    app.live_browser_wants();
+    assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::TakeOver));
     tx.send(hello(false, Some(PauseReason::User))).ok();
-    app.poll_browser(Instant::now());
-    assert_eq!(app.side.current_id(), Some("browser"), "the operator took over");
+    app.poll_browser();
+    assert!(app.browser_key(ctrl_x));
+    app.live_browser_wants();
+    assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Resume));
+    drop(tx);
+    app.poll_browser();
+    assert!(!app.browser_key(ctrl_x), "the agent's side is gone: nothing to stop");
+}
+
+#[test]
+fn f6_opens_the_tab_and_asks_for_the_browser() {
+    let (mut app, _tx, _cmd) = app_with_feed();
+    assert!(app.browser_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)));
+    assert_eq!(app.side.current_id(), Some("browser"));
+    // Where there is no hidden display there is no browser to start: the tab says so.
+    let asked = matches!(app.live_browser_wants(), Some(AppCommand::OpenBrowser(_)));
+    assert_eq!(asked, cfg!(target_os = "linux"));
 }
 
 #[test]
 fn a_saved_built_in_tab_is_shown_after_start() {
-    for tab in ["inbox", "jobs"] {
+    for tab in ["board", "jobs"] {
         let app = App::new(Theme::default()).with_side_layout(false, Some(tab.to_owned()), Box::new(|_, _| {}));
         assert_eq!(app.side.current_id(), Some(tab), "the saved {tab} tab starts shown");
     }
+    let old = App::new(Theme::default()).with_side_layout(false, Some("inbox".to_owned()), Box::new(|_, _| {}));
+    assert_eq!(
+        old.side.current_id(),
+        Some("board"),
+        "a layout saved with the Inbox tab opens the Board"
+    );
 }
 
 /// A view an extension adds after the built-ins (the tab the saved layout names).
@@ -105,7 +120,7 @@ impl SideView for LateView {
     fn icon(&self) -> ViewIcon {
         ViewIcon::Server
     }
-    fn render(&mut self, _area: ratatui::layout::Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -126,4 +141,592 @@ fn a_saved_extension_tab_is_shown_once_the_tab_registers() {
 fn a_saved_tab_that_no_view_has_is_not_shown() {
     let app = App::new(Theme::default()).with_side_layout(false, Some("gone".to_owned()), Box::new(|_, _| {}));
     assert_eq!(app.side.current_id(), Some("agents"));
+}
+
+/// A view the PDF pack's stand-in: hosted by the Diagrams tab, it opens `.pdf` files, keeps a page that `j` moves, and
+/// records the image mode and capabilities it is given.
+struct PdfLike {
+    got: std::sync::Arc<std::sync::Mutex<Option<(ImageMode, Caps)>>>,
+    page: u32,
+    zoom: usize,
+    file: Option<String>,
+}
+
+impl SideView for PdfLike {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn host(&self) -> Option<&'static str> {
+        Some("diagrams")
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn accepts(&self, path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|e| e == "pdf")
+    }
+    fn open_file(&mut self, path: &std::path::Path) {
+        self.file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.page = 1;
+    }
+    fn set_image_caps(&mut self, mode: ImageMode, caps: Caps) {
+        *self.got.lock().unwrap() = Some((mode, caps));
+    }
+    fn zoom_label(&self) -> Option<String> {
+        Some(zoom::label(self.zoom))
+    }
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(change) = zoom::from_key(key) {
+            self.zoom = zoom::next(self.zoom, change);
+            return true;
+        }
+        if key.code == KeyCode::Char('j') {
+            self.page += 1;
+            return true;
+        }
+        false
+    }
+    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, _wheel: crate::panel::wheel::Wheel) -> bool {
+        if let Some(change) = zoom::from_wheel(ev) {
+            self.zoom = zoom::next(self.zoom, change);
+            return true;
+        }
+        false
+    }
+    fn render(&mut self, area: Rect, buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {
+        buf.set_string(
+            area.x,
+            area.y,
+            format!("pdf page {}", self.page),
+            ratatui::style::Style::default(),
+        );
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn a_file_opened_in_an_extension_tab_gets_the_terminals_image_caps() {
+    // Before: the probe's capabilities reached only Diagrams, the Git graph and the browser, so the PDF pack's view kept
+    // its blank default and drew every page as the `[image]` placeholder.
+    let caps = Caps {
+        kitty: true,
+        sixel: false,
+        color: true,
+        truecolor: true,
+    };
+    let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut app = App::new(Theme::default()).with_browser_caps(caps);
+    app.side.register(Box::new(PdfLike {
+        got: got.clone(),
+        page: 1,
+        zoom: zoom::DEFAULT_STEP,
+        file: None,
+    }));
+    *got.lock().unwrap() = None;
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    let (mode, given) = got
+        .lock()
+        .unwrap()
+        .expect("the view was given capabilities when its file opened");
+    assert_eq!(given, caps);
+    assert_ne!(mode, ImageMode::Off);
+    assert_eq!(
+        app.side.current_id(),
+        Some("diagrams"),
+        "the PDF is shown in the Diagrams tab"
+    );
+}
+
+/// A PDF stand-in, not yet opened, as the pack registers it.
+fn pdf_view() -> PdfLike {
+    PdfLike {
+        got: std::sync::Arc::default(),
+        page: 1,
+        zoom: zoom::DEFAULT_STEP,
+        file: None,
+    }
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// The body row of the side panel `app` draws, as text, joined.
+fn side_text(app: &mut App) -> String {
+    let area = Rect::new(0, 0, 60, 12);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.side.render(area, &mut buf, &Theme::default(), Instant::now());
+    (0..area.height)
+        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_hosted_view_has_no_tab_of_its_own() {
+    let mut app = App::new(Theme::default());
+    let diagrams = app.side.view_ids().iter().position(|id| *id == "diagrams");
+    assert_eq!(
+        app.side.register(Box::new(pdf_view())),
+        diagrams,
+        "registered into its host's index"
+    );
+    assert!(!app.side.view_ids().contains(&"pdf"), "no tab, so no icon in the strip");
+    assert!(!app.side.tab_order().contains("PDF"), "no number key either");
+}
+
+#[test]
+fn opening_a_pdf_selects_diagrams_and_lists_the_file() {
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(pdf_view()));
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+    let diagrams = app.side.view::<DiagramsView>().expect("the diagrams view");
+    assert_eq!(diagrams.shown(), Some(Shown::Hosted("pdf")));
+    assert_eq!(
+        diagrams.meta(),
+        "report.pdf 1/1",
+        "the PDF is the one entry, named by its file"
+    );
+    let rows = side_text(&mut app);
+    assert!(rows.contains("pdf page 1"), "the PDF is drawn in the tab: {rows}");
+}
+
+#[test]
+fn switching_to_a_diagram_and_back_keeps_the_pdf_page() {
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(pdf_view()));
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    app.side.set_focused(true);
+    app.side.handle_key(press(KeyCode::Char('j')));
+    app.side.handle_key(press(KeyCode::Char('j')));
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.page), Some(3));
+
+    // An image is listed after the PDF and shown: the tab draws it, not the PDF.
+    app.side
+        .view_mut::<DiagramsView>()
+        .expect("the diagrams view")
+        .show_image(&ImageContent {
+            data: "AA==".into(),
+            mime_type: "image/gif".into(),
+        });
+    assert!(!side_text(&mut app).contains("pdf page"), "the image is drawn instead");
+
+    // Left goes to the newer entry, which is the PDF; Right back to the image.
+    assert!(app.side.handle_key(press(KeyCode::Left)));
+    assert_eq!(
+        app.side.view::<DiagramsView>().and_then(DiagramsView::shown),
+        Some(Shown::Hosted("pdf"))
+    );
+    assert!(app.side.handle_key(press(KeyCode::Right)));
+    assert!(!side_text(&mut app).contains("pdf page"));
+    assert!(app.side.handle_key(press(KeyCode::Left)));
+    let rows = side_text(&mut app);
+    assert!(rows.contains("pdf page 3"), "back on the PDF, on its page: {rows}");
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.page), Some(3));
+}
+
+#[test]
+fn keys_reach_the_hosted_view_while_it_is_shown() {
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(pdf_view()));
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    app.side.set_focused(true);
+    assert!(app.side.handle_key(press(KeyCode::Char('j'))));
+    assert_eq!(
+        app.side.view::<PdfLike>().map(|p| p.page),
+        Some(2),
+        "the PDF took the key"
+    );
+    assert_eq!(
+        app.side.view::<DiagramsView>().map(DiagramsView::count),
+        Some(1),
+        "and the tab listed nothing new"
+    );
+    assert!(app.side.handle_key(press(KeyCode::Esc)));
+    assert!(!app.side.focused(), "Esc gives the keys back, as on any tab");
+}
+
+#[test]
+fn a_saved_pdf_tab_opens_diagrams() {
+    let app = App::new(Theme::default()).with_side_layout(false, Some("pdf".to_owned()), Box::new(|_, _| {}));
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+}
+
+/// A flowchart that renders, as a finished answer's fence opens it in the Diagrams tab.
+const ZOOM_FLOW: &str =
+    "```mermaid\nflowchart TD\n  A[Start] --> B{Choose}\n  B -->|yes| C[Left]\n  B -->|no| D[Right]\n```\n";
+
+/// Draws `app` into a 120 x 40 screen (the column's place is then known to the mouse) and returns the screen as text.
+fn draw_screen(app: &mut App) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("test terminal");
+    term.draw(|frame| app.draw(frame)).expect("draw");
+    let buf = term.backend().buffer();
+    (0..40)
+        .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The Diagrams tab's header meta (`1/1 · 100%`).
+fn diagrams_meta(app: &App) -> String {
+    app.side.view::<DiagramsView>().expect("the diagrams view").meta()
+}
+
+/// An app with one flowchart open in the Diagrams tab, the tab shown and the column focused (`focused`), drawn once.
+fn zoom_app(focused: bool) -> App {
+    let mut app = App::new(Theme::default());
+    app.side
+        .view_mut::<DiagramsView>()
+        .expect("the diagrams view")
+        .open_newest(ZOOM_FLOW, 400);
+    app.select_view("diagrams");
+    app.side.set_focused(focused);
+    let _ = draw_screen(&mut app);
+    app
+}
+
+fn ctrl_key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+/// A ctrl+wheel step over the middle of the column's body.
+fn ctrl_wheel(app: &App, kind: MouseEventKind) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: app.side_area.x + 5,
+        row: app.side_area.y + 5,
+        modifiers: KeyModifiers::CONTROL,
+    }
+}
+
+#[test]
+fn ctrl_plus_zooms_the_diagram_in_the_diagrams_tab() {
+    let mut app = zoom_app(true);
+    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    let screen = draw_screen(&mut app);
+    assert!(screen.contains("125%"), "the header shows the level: {screen}");
+    let _ = app.handle_key(ctrl_key('0'), Instant::now());
+    assert_eq!(diagrams_meta(&app), "1/1 · 100%", "ctrl+0 resets");
+}
+
+#[test]
+fn ctrl_wheel_zooms_the_diagram_only_while_the_column_has_the_keys() {
+    let mut app = zoom_app(true);
+    let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
+    let _ = app.side_mouse(up, Instant::now());
+    assert_eq!(diagrams_meta(&app), "1/1 · 125%", "ctrl+wheel up zooms in");
+
+    app.side.set_focused(false);
+    let _ = app.side_mouse(up, Instant::now());
+    assert_eq!(
+        diagrams_meta(&app),
+        "1/1 · 125%",
+        "with the prompt focused nothing zooms"
+    );
+}
+
+#[test]
+fn the_zoom_keys_do_nothing_with_the_prompt_focused() {
+    let mut app = zoom_app(false);
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+}
+
+#[test]
+fn the_zoom_keys_do_nothing_on_another_tab() {
+    let mut app = zoom_app(true);
+    app.select_view("files");
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    let zoom = app
+        .side
+        .view::<DiagramsView>()
+        .expect("the diagrams view")
+        .viewer()
+        .zoom_step();
+    assert_eq!(zoom, zoom::DEFAULT_STEP, "the Diagrams zoom did not change");
+}
+
+/// A half-block colour terminal without graphics.
+const HALF_BLOCKS: Caps = Caps {
+    kitty: false,
+    sixel: false,
+    color: true,
+    truecolor: true,
+};
+
+/// A `w x h` PNG in which the left half of the columns is red and the right half blue, base64 as the transcript holds
+/// it.
+fn striped_png(w: u32, h: u32) -> String {
+    let img = RgbImage::from_fn(w, h, |x, _| {
+        if x < w / 2 {
+            Rgb([220, 30, 30])
+        } else {
+            Rgb([30, 30, 220])
+        }
+    });
+    let mut bytes = Vec::new();
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .expect("encode");
+    STANDARD.encode(bytes)
+}
+
+/// Draws `app` at 120 x 40 until `done` holds on the screen text, then returns that screen.
+fn settle_screen(app: &mut App, mut done: impl FnMut(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let screen = draw_screen(app);
+        if done(&screen) {
+            return screen;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for the screen:\n{screen}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The count of screen rows holding half-block image cells.
+fn image_rows(screen: &str) -> usize {
+    screen.lines().filter(|l| l.contains('\u{2580}')).count()
+}
+
+/// An app at the default column width with a focused Diagrams tab showing one `64 x 32` striped image.
+fn image_app() -> App {
+    let settings = PanelSettings {
+        images: ImageMode::On,
+        ..PanelSettings::default()
+    }
+    .with_low_motion(true);
+    let mut app = App::new(Theme::default())
+        .with_panel_settings(settings)
+        .with_browser_caps(HALF_BLOCKS);
+    app.side
+        .view_mut::<DiagramsView>()
+        .expect("the diagrams view")
+        .show_image(&ImageContent {
+            data: striped_png(64, 32),
+            mime_type: "image/png".into(),
+        });
+    app.select_view("diagrams");
+    app.side.set_focused(true);
+    app
+}
+
+#[test]
+fn ctrl_plus_zooms_an_image_wider_and_taller_in_the_diagrams_tab() {
+    let mut app = image_app();
+    let at_100 = settle_screen(&mut app, |s| image_rows(s) > 0);
+    assert!(
+        at_100.contains("100%"),
+        "the default-width header shows the level: {at_100}"
+    );
+    let rows_100 = image_rows(&at_100);
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    let at_125 = settle_screen(&mut app, |s| image_rows(s) > rows_100);
+    assert!(at_125.contains("125%"), "the header follows the level: {at_125}");
+    assert!(
+        image_rows(&at_125) > rows_100,
+        "the picture is scaled up with its level"
+    );
+}
+
+#[test]
+fn an_image_wider_than_the_body_pans_sideways_with_the_shared_keys() {
+    let mut app = image_app();
+    let at_100 = settle_screen(&mut app, |s| image_rows(s) > 0);
+    assert!(!at_100.contains('\u{25c2}'), "nothing hidden on the left at 100 %");
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    let zoomed = settle_screen(&mut app, |s| s.contains('\u{25b8}'));
+    assert!(zoomed.contains("125%"), "{zoomed}");
+    assert!(!zoomed.contains('\u{25c2}'));
+    assert!(app.side.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT,)));
+    let panned = settle_screen(&mut app, |s| s.contains('\u{25c2}'));
+    assert!(
+        panned.contains('\u{25c2}'),
+        "shift+right pans the picture right: {panned}"
+    );
+    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+}
+
+#[test]
+fn zooming_a_top_down_flowchart_makes_it_wider_as_well_as_taller() {
+    let mut app = zoom_app(true);
+    let size = |app: &App| {
+        app.side
+            .view::<DiagramsView>()
+            .expect("the diagrams view")
+            .viewer()
+            .diagram()
+            .map_or((0, 0), |d| (d.width, d.height))
+    };
+    let (w0, h0) = size(&app);
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    let (w1, h1) = size(&app);
+    assert!(w1 > w0, "zoomed in, the top-down chart is wider: {w0} -> {w1} columns");
+    assert!(h1 > h0, "and taller: {h0} -> {h1} rows");
+}
+
+#[test]
+fn the_hosted_pdf_zooms_through_the_shared_level_and_keeps_the_level_in_the_default_header() {
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(pdf_view()));
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    app.side.set_focused(true);
+    let at_100 = draw_screen(&mut app);
+    assert!(
+        at_100.contains("100%"),
+        "the default-width header names the level: {at_100}"
+    );
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP));
+
+    let _ = app.handle_key(ctrl_key('='), Instant::now());
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP + 1));
+    let at_125 = draw_screen(&mut app);
+    assert!(at_125.contains("125%"), "the header follows the PDF's level: {at_125}");
+
+    let _ = app
+        .side
+        .handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP));
+
+    let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
+    let _ = app.side_mouse(up, Instant::now());
+    assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP + 1));
+    let at_125_again = draw_screen(&mut app);
+    assert!(at_125_again.contains("125%"), "{at_125_again}");
+}
+
+/// An app with the Board shown on a repository of one backlog card, drawn once; and where the card and the Approved row
+/// are on its screen (column, row).
+fn board_app() -> (tempfile::TempDir, App, (u16, u16), u16) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = std::process::Command::new("git")
+        .current_dir(dir.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["init", "-q"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success());
+    let changes = dir.path().join(CHANGES_DIR);
+    std::fs::create_dir_all(&changes).expect("the changes folder");
+    std::fs::write(changes.join("a.md"), "# Alpha\n\nstatus: backlog\n").expect("a card");
+    let mut app = App::new(Theme::default());
+    let board = app.side.view_mut::<BoardView>().expect("the Board");
+    board.set_cwd(dir.path().to_path_buf());
+    board.tick_shown(Instant::now(), true);
+    board.settle();
+    app.select_view("board");
+    // With the keys, so the welcome screen of a new session does not hold the column back.
+    app.side.set_focused(true);
+    let screen = draw_screen(&mut app);
+    let at = |needle: &str| {
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let x = line.split_once(needle)?.0.chars().count();
+                Some((u16::try_from(x).expect("a column"), u16::try_from(y).expect("a row")))
+            })
+            .unwrap_or_else(|| panic!("{needle} is on the screen:\n{screen}"))
+    };
+    let card = at("Alpha");
+    let approved = at("Approved").1;
+    (dir, app, card, approved)
+}
+
+/// Sends the left button at a cell, as the terminal reports it, and draws.
+fn left(app: &mut App, kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) {
+    let event = MouseEvent {
+        kind: kind(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_terminal(Event::Mouse(event), Instant::now());
+    let _ = draw_screen(app);
+}
+
+fn card_on_disk(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join(CHANGES_DIR).join("a.md")).expect("the card")
+}
+
+#[test]
+fn a_card_held_out_of_the_column_and_back_drops_where_it_is_released() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // Over the transcript: the Board still has the drag.
+    left(&mut app, MouseEventKind::Drag, 2, approved);
+    assert!(draw_screen(&mut app).contains("Release here to cancel"));
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(
+        card_on_disk(&dir).contains("status: approved"),
+        "{}",
+        card_on_disk(&dir)
+    );
+}
+
+#[test]
+fn a_release_over_the_transcript_reaches_the_board_and_moves_nothing() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, 2, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"));
+    // The Board let go: a later move over its rows drags nothing.
+    assert!(draw_screen(&mut app).contains("Drag a card"));
+}
+
+#[test]
+fn a_new_press_elsewhere_ends_a_drag_whose_release_was_lost() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // The release never arrives. A selection in the transcript is dragged over to the Board and released there.
+    left(&mut app, MouseEventKind::Down, 2, 3);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"), "{}", card_on_disk(&dir));
+}
+
+#[test]
+fn a_press_on_an_empty_part_of_the_column_ends_a_drag_whose_release_was_lost() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // The release never arrives; the next press is below the rows, and is dragged up to Approved.
+    let below = app.side_area.bottom() - 6;
+    left(&mut app, MouseEventKind::Down, column, below);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"), "{}", card_on_disk(&dir));
+}
+
+#[test]
+fn the_divider_is_still_dragged_beside_a_board() {
+    let (_dir, mut app, (_, row), _) = board_app();
+    let divider = app.side_area.x;
+    left(&mut app, MouseEventKind::Down, divider, row);
+    left(&mut app, MouseEventKind::Drag, divider - 20, row);
+    let release = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: divider - 20,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let command = app.handle_terminal(Event::Mouse(release), Instant::now());
+    assert!(matches!(command, Some(AppCommand::SetPanelWidth(_))), "{command:?}");
+    let _ = draw_screen(&mut app);
+    assert!(app.side_area.x < divider, "the column is wider");
 }

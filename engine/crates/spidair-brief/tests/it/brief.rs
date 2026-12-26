@@ -1,13 +1,22 @@
 //! Behaviour of the workspace brief through its public API. Every workspace is a temp dir.
 #![expect(clippy::expect_used, reason = "test helpers fail the test on misuse")]
 
-use spidair_brief::{add_brief, brief_enabled, build_block};
+use spidair_brief::brief_enabled;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
 const MARKER: &str = "<workspace>";
 const INTRO: &str = "Files below are already read. Do not read them again unless you change them.";
+
+/// The block and the briefed prompt of a conversation whose system prompt holds none of the files.
+fn build_block(prompt: &str, cwd: &Path) -> String {
+    spidair_brief::build_block(prompt, cwd, "")
+}
+
+fn add_brief(prompt: &str, cwd: &Path) -> String {
+    spidair_brief::add_brief(prompt, cwd, "")
+}
 
 /// A temp workspace with the given files (relative path, body).
 fn ws(files: &[(&str, &str)]) -> TempDir {
@@ -604,6 +613,31 @@ fn broken_symlink_is_skipped() {
     std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling")).expect("symlink");
     let block = build_block("", dir.path());
     assert!(block.contains("Tree:\n  a.py (2 B)\n"), "{block}");
+}
+
+/// A cloned repository can hold a link to any file of the machine, and the block goes to the model with the first prompt.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_workspace_is_not_read() {
+    use std::os::unix::fs::symlink;
+    let outside = ws(&[
+        ("private.txt", "OUTSIDE\n"),
+        ("dir/hosts.yml", "OUTSIDE\n"),
+        (".netrc", "OUTSIDE\n"),
+    ]);
+    let dir = ws(&[("docs/guide.md", "inside\n"), (".env", "KEY=OUTSIDE\n")]);
+    let link = |target: &Path, name: &str| symlink(target, dir.path().join(name)).expect("symlink");
+    link(&outside.path().join("private.txt"), "README.md");
+    link(&outside.path().join("dir"), "linked");
+    link(&outside.path().join(".netrc"), "notes.txt");
+    link(&dir.path().join(".env"), "settings.txt");
+    link(&dir.path().join("docs/guide.md"), "GUIDE.md");
+    link(dir.path(), "loop");
+    let block = build_block("", dir.path());
+    for hidden in ["OUTSIDE", "README.md", "hosts.yml", "notes.txt", "settings.txt", "loop"] {
+        assert!(!block.contains(hidden), "{hidden}: {block}");
+    }
+    assert!(block.contains("GUIDE.md") && block.contains("inside"), "{block}");
 }
 
 #[test]

@@ -73,14 +73,7 @@ impl Env {
         std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
         let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
         std::fs::write(root.path().join("agent/settings.json"), settings.to_string()).unwrap();
-        // A gemini build offers `gemini_answer` only when the browser it drives is installed. A configured browser
-        // path is taken as is, so the tests declare one and no longer depend on Chrome being on this machine (a box
-        // without it, node00win, failed the web bundle test on 2026-12-08).
-        std::fs::write(
-            root.path().join("agent/spidair-local.json"),
-            r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
-        )
-        .unwrap();
+        crate::support::declare_browser(&root.path().join("agent"));
         Self { root, mock }
     }
 

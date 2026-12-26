@@ -4,10 +4,10 @@
 //! (`spidair/src/interactive/favorites.rs`) also writes the starred ids to `enabledModels` in `settings.json`, the Ctrl+P
 //! list (Node `cycle.mjs`).
 
-use std::io::Write;
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use spidair_types::settings_file::{self, FileKind};
 
 /// The file the favourites are kept in, in the agent dir (Node `FAVORITES_FILE`).
 pub const FILE: &str = "favorite-models.json";
@@ -25,17 +25,10 @@ pub struct Favorites {
 
 /// A missing file means no favourites. A file that is not a JSON object is an error, and is left as it is.
 pub fn load(dir: &Path) -> Result<Favorites, String> {
-    let file = dir.join(FILE);
-    let text = match spidair_types::open_shared(&file).and_then(std::io::read_to_string) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Favorites::default()),
-        Err(e) => return Err(e.to_string()),
-    };
-    let Value::Object(map) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("{} is not valid JSON: {e}", file.display()))?
-    else {
-        return Err(format!("{} is not a JSON object", file.display()));
-    };
+    Ok(of_object(&settings_file::read_object(&dir.join(FILE))?))
+}
+
+fn of_object(map: &Map<String, Value>) -> Favorites {
     let strings = |key: &str| -> Vec<String> {
         map.get(key)
             .and_then(Value::as_array)
@@ -48,20 +41,23 @@ pub fn load(dir: &Path) -> Result<Favorites, String> {
             ids.push(id);
         }
     }
-    Ok(Favorites {
+    Favorites {
         ids,
         recent: strings("recent"),
-    })
+    }
 }
 
-/// Writes the favourites (Node `saveFavorites`): the recent list is cut to [`RECENT_MAX`]. Atomic (temp file, then
-/// rename), mode 0600 on unix.
-pub fn save(dir: &Path, favorites: &Favorites) -> Result<(), String> {
-    let recent: Vec<&String> = favorites.recent.iter().take(RECENT_MAX).collect();
-    let mut text =
-        serde_json::to_string_pretty(&json!({ "ids": favorites.ids, "recent": recent })).map_err(|e| e.to_string())?;
-    text.push('\n');
-    write_private(&dir.join(FILE), &text)
+/// Lets `change` change the favourites the file has now, and writes them back: the recent list is cut to [`RECENT_MAX`]
+/// (Node `saveFavorites`). Another session's stars stay.
+pub fn update(dir: &Path, change: impl FnOnce(&mut Favorites)) -> Result<(), String> {
+    settings_file::change_object(&dir.join(FILE), FileKind::Secret, |map| {
+        let mut favorites = of_object(map);
+        change(&mut favorites);
+        favorites.recent.truncate(RECENT_MAX);
+        map.insert("ids".to_owned(), json!(favorites.ids));
+        map.insert("recent".to_owned(), json!(favorites.recent));
+        Ok(())
+    })
 }
 
 /// Stars (`favorite`) or unstars `key` in `ids`, keeping the order of the others (Node `toggle` in `panels.ts`).
@@ -77,40 +73,6 @@ pub fn cycle_list(ids: &[String]) -> Option<Vec<String>> {
     let mut list = ids.to_vec();
     list.sort();
     (!list.is_empty()).then_some(list)
-}
-
-/// Writes `text` to `path` through a temp file beside it and a rename, mode 0600 on unix.
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let _lock = spidair_types::lock_for_write(path).map_err(|e| e.to_string())?;
-    let tmp = spidair_types::temp_beside(path);
-    let written = create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    spidair_types::replace_file(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
-}
-
-#[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
 }
 
 #[cfg(test)]
@@ -129,7 +91,7 @@ mod tests {
             ids: strs(&["b/y", "a/x"]),
             recent: strs(&["b/y"]),
         };
-        save(dir.path(), &saved).unwrap();
+        update(dir.path(), |f| f.clone_from(&saved)).unwrap();
         assert_eq!(
             load(dir.path()).unwrap(),
             saved,
@@ -140,14 +102,7 @@ mod tests {
     #[test]
     fn the_file_is_the_node_format() {
         let dir = tempfile::tempdir().unwrap();
-        save(
-            dir.path(),
-            &Favorites {
-                ids: strs(&["a/x"]),
-                recent: Vec::new(),
-            },
-        )
-        .unwrap();
+        update(dir.path(), |f| f.ids = strs(&["a/x"])).unwrap();
         let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert_eq!(text, "{\n  \"ids\": [\n    \"a/x\"\n  ],\n  \"recent\": []\n}\n");
     }
@@ -156,14 +111,7 @@ mod tests {
     fn recent_is_cut_to_twenty_on_save() {
         let dir = tempfile::tempdir().unwrap();
         let recent: Vec<String> = (0..25).map(|i| format!("p/m{i}")).collect();
-        save(
-            dir.path(),
-            &Favorites {
-                ids: Vec::new(),
-                recent,
-            },
-        )
-        .unwrap();
+        update(dir.path(), |f| f.recent = recent).unwrap();
         let back = load(dir.path()).unwrap();
         assert_eq!(back.recent.len(), 20);
         assert_eq!(back.recent[0], "p/m0");
@@ -234,28 +182,24 @@ mod unreadable_tests {
         panic!("{} never read back", path.display());
     }
 
+    /// Several sessions star models at once while one reads: every star stays, and no read sees half a file.
     #[test]
-    fn concurrent_writes_of_one_favorites_file_all_land() {
+    fn stars_set_at_the_same_time_all_stay() {
+        const SESSIONS: usize = 8;
+        const STARS: usize = 20;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("favorites.json");
-        let write = |t: usize, i: usize| {
-            write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
-        };
-        let read = || {
-            let text = read_whole(&path);
-            assert!(
-                text.split_once('-')
-                    .is_some_and(|(t, i)| t.parse::<usize>().is_ok() && i.parse::<usize>().is_ok()),
-                "{text:?} is not a whole write"
-            );
+        let dir = dir.path();
+        update(dir, |_| {}).unwrap();
+        let read = || drop(serde_json::from_str::<Value>(&read_whole(&dir.join(FILE))).expect("a whole file"));
+        let star = |session: usize, star: usize| {
+            update(dir, |f| set_in(&mut f.ids, &format!("{session}/{star}"), true)).expect("a star");
         };
         std::thread::scope(|s| {
-            let write = &write;
-            let read = &read;
-            s.spawn(move || (0..400).for_each(|_| read()));
-            for t in 0..8 {
-                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            s.spawn(move || (0..200).for_each(|_| read()));
+            for session in 0..SESSIONS {
+                s.spawn(move || (0..STARS).for_each(|n| star(session, n)));
             }
         });
+        assert_eq!(load(dir).unwrap().ids.len(), SESSIONS * STARS);
     }
 }

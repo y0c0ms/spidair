@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Port gaps table of DECISIONS.md: where the Rust engine differs from Pi (the Node harness's core).
+"""The Port gaps table of DECISIONS.md: where the Rust engine differs from Pi (the core of the removed Node harness).
 
   port-gaps.py           print the table
   port-gaps.py --write   replace the table between the markers in DECISIONS.md
@@ -13,7 +13,8 @@ Three kinds of row, sorted in this order:
 - a marker comment in engine/crates: "Not ported", "not ported", "TODO(port", "unlike Pi" or "Pi does" (not "as Pi does",
   which states parity). A marker a feature row already cites is not repeated.
 
-The Pi bundle is $PORT_GAPS_PI_ROOT, default the operator's node_modules/@earendil-works. Without it, --check prints
+The Pi bundle is $PORT_GAPS_PI_ROOT, default the reference package of tools/pi-ref (`npm ci` there), else that of the
+operator's checkout, else what the removed Node harness installed at the checkout's root. Without it, --check prints
 SKIPPED and passes (gate.sh shows the line), unless CI=true or PORT_GAPS_REQUIRE=1 is set: then --check fails, because a
 CI run has no bundle and must not skip the table. --write and the plain print fail.
 
@@ -33,7 +34,10 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parents[1]
 DECISIONS = ROOT / "DECISIONS.md"
 CATALOG = TOOLS / "port-gaps.toml"
-DEFAULT_PI_ROOT = Path.home() / "projects/spidair-dev/node_modules/@earendil-works"
+PI_SCOPE = "node_modules/@earendil-works"
+CHECKOUT = Path.home() / "projects/spidair-dev"
+PI_PLACES = (TOOLS / "pi-ref" / PI_SCOPE, CHECKOUT / "engine/tools/pi-ref" / PI_SCOPE, CHECKOUT / PI_SCOPE)
+DEFAULT_PI_ROOT = next((place for place in PI_PLACES if place.is_dir()), PI_PLACES[0])
 BEGIN = "<!-- port-gaps:begin -->"
 END = "<!-- port-gaps:end -->"
 HEADER = "| feature | pi location | Rust status | engine file (marker text) | impact |"

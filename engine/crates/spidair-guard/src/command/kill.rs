@@ -3,7 +3,7 @@
 //! the text the model wrote), the harness that runs the guard, and the background jobs of this session (the harness's
 //! descendants). A bracketed pattern (`[r]sync`) does not match its own text, so it passes.
 
-use super::{Blocked, Check, Cmd, strs};
+use super::{Blocked, Check, Cmd, strs, when};
 use regex::Regex;
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
@@ -100,6 +100,26 @@ pub(super) fn check(cmd: &Cmd<'_>, typed: &str) -> Check {
     target(cmd).map_or(Ok(()), |t| matches(&t, typed))
 }
 
+/// `kill -9 -1`: the process id -1 stands for every process of the user. The first `-1` can also be the signal
+/// (`kill -1 PID`).
+pub(super) fn everyone(args: &[String]) -> Check {
+    let (mut signalled, mut all) = (false, false);
+    let mut words = strs(args);
+    while let Some(w) = words.next() {
+        if w == "--" {
+            all |= words.any(|w| w == "-1");
+            break;
+        }
+        // `-s KILL` too: the name after it is no process.
+        if !signalled && w.starts_with('-') {
+            signalled = true;
+        } else {
+            all |= w == "-1";
+        }
+    }
+    when(all, "kill.all-processes")
+}
+
 /// `pgrep PATTERN | xargs kill`: the pgrep pattern is a kill pattern.
 pub(super) fn pipe(cmd: &Cmd<'_>, next: Option<&Cmd<'_>>, typed: &str) -> Check {
     let feeds_kill = next.is_some_and(|n| n.head == "xargs" && strs(n.args).any(|a| a == "kill"));
@@ -115,9 +135,8 @@ fn matches(t: &Target, typed: &str) -> Check {
     let Ok(re) = Regex::new(&t.source) else { return Ok(()) };
     if t.typed && re.is_match(typed) {
         return Err(Blocked {
-            rule: RULE,
             detail: Some("It matches this command line: the shell running it would be killed.".into()),
-            target: None,
+            ..RULE.into()
         });
     }
     let hits: Vec<Proc> = session(t.full)
@@ -138,9 +157,8 @@ fn matches(t: &Target, typed: &str) -> Check {
         })
         .collect();
     Err(Blocked {
-        rule: RULE,
         detail: Some(format!("It would hit {}.", named.join(", "))),
-        target: None,
+        ..RULE.into()
     })
 }
 

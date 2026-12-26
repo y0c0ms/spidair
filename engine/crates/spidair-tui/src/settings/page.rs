@@ -151,6 +151,13 @@ impl SettingsPage {
         }
     }
 
+    /// Replaces the row with `row`'s id by `row`; the cursor stays where it is. Nothing happens without such a row.
+    pub fn set_row(&mut self, row: SettingRow) {
+        if let Some(old) = self.rows.iter_mut().find(|old| old.id == row.id) {
+            *old = row;
+        }
+    }
+
     /// The focused button of the cursor's buttons row (0 on any other row).
     pub fn button(&self) -> usize {
         self.button
@@ -167,12 +174,24 @@ impl SettingsPage {
             .collect()
     }
 
-    /// Replaces the rows of a list page with `rows`, keeping the cursor on the same place (clamped to the new rows). An
-    /// open edit is closed.
+    /// Replaces the rows of a list page with `rows`. The cursor stays on its row (by id; on the same place when that row is
+    /// gone) and an open edit stays with its row: the host sends the rows after every save, also while the page is in use.
     pub fn replace_rows(&mut self, rows: Vec<SettingRow>) {
-        let cursor = self.cursor.min(rows.len().saturating_sub(1));
+        let moved = |at: usize| rows.iter().position(|row| row.id == self.rows[at].id);
+        let at = self.cursor_index();
+        let cursor = at
+            .and_then(moved)
+            .unwrap_or_else(|| at.unwrap_or(0).min(rows.len().saturating_sub(1)));
+        let edit = self.edit.as_ref().and_then(|edit| {
+            moved(edit.row).map(|row| Edit {
+                row,
+                text: edit.text.clone(),
+                error: edit.error.clone(),
+            })
+        });
         *self = Self::list(rows);
         self.cursor = cursor;
+        self.edit = edit;
     }
 
     /// The index (in [`SettingsPage::rows`]) of the row under the cursor, `None` when the cursor is not on a row.
@@ -318,7 +337,7 @@ impl SettingsPage {
             }
             RowKind::Buttons(_) => self.press(),
             RowKind::Pin => PageAction::None,
-            RowKind::Toggle | RowKind::Choice(_) => self.change(Dir::Enter),
+            RowKind::Toggle | RowKind::Choice(_) | RowKind::NamedChoice(_) => self.change(Dir::Enter),
         }
     }
 
@@ -396,12 +415,19 @@ impl SettingsPage {
         };
         let row = &mut self.rows[edit.row];
         let Some(value) = parse_number(row, &edit.text) else {
-            edit.error = Some(format!(
-                "{} must be a number from {}, got \"{}\"",
-                row.label,
-                range_text(row),
-                edit.text
-            ));
+            let fraction = matches!(row.kind, RowKind::Number { whole: true, .. })
+                && edit.text.parse().is_ok_and(|typed: f64| typed.fract() != 0.0);
+            edit.error = Some(if fraction {
+                // Short: the tab's column is narrow, and this is the whole of what to do about it.
+                format!("Whole numbers only, {}", range_text(row))
+            } else {
+                format!(
+                    "{} must be a number from {}, got \"{}\"",
+                    row.label,
+                    range_text(row),
+                    edit.text
+                )
+            });
             return PageAction::None;
         };
         let value = number_value(value);

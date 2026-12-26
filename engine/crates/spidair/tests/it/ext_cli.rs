@@ -133,6 +133,34 @@ fn disable_then_enable_round_trips_and_keeps_other_keys() {
 }
 
 #[test]
+fn disabling_twice_lists_the_extension_once_and_keeps_the_other_ones() {
+    let sb = Sandbox::new();
+    for id in ["away", "loop-guard", "away", "loop-guard"] {
+        let out = sb.run(&["ext", "disable", id]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).trim(), format!("{id}: disabled"));
+    }
+    assert_eq!(
+        sb.settings()["nativeExtensions"]["disabled"],
+        serde_json::json!(["away", "loop-guard"])
+    );
+}
+
+#[test]
+fn build_with_settings_that_cannot_be_read_fails_and_makes_no_workspace() {
+    let sb = Sandbox::new();
+    ok(fs::write(sb.agent.join("settings.json"), "{ broken"));
+    let out = sb.run(&["ext", "build"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("spidair ext build: ") && err.contains("settings.json"),
+        "{err}"
+    );
+    assert!(!sb.extensions.join("build").exists(), "nothing is built");
+}
+
+#[test]
 fn unknown_id_fails_and_lists_the_known_ids() {
     let sb = Sandbox::new();
     let out = sb.run(&["ext", "disable", "nope"]);
@@ -205,14 +233,26 @@ fn doctor_is_ok_in_a_clean_dir() {
 #[test]
 fn doctor_browser_row_names_the_configured_browser() {
     let sb = Sandbox::new();
-    let out = sb.run_env(&["ext", "doctor"], &[("SPIDAIR_BROWSER", "/opt/chrome-test")], &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let want = if cfg!(feature = "gemini") {
-        "ok: browser (gemini_answer): /opt/chrome-test"
-    } else {
-        "ok: browser (gemini_answer): not built (the gemini feature is off)"
+    let browser = sb.home.join("chrome-test");
+    let path = browser.display().to_string();
+    let row = || {
+        let out = sb.run_env(&["ext", "doctor"], &[("SPIDAIR_BROWSER", &path)], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out).lines().last().map(str::to_owned)
     };
-    assert_eq!(stdout(&out).lines().last(), Some(want), "{}", stdout(&out));
+    let want = |text: String| {
+        Some(if cfg!(feature = "gemini") {
+            text
+        } else {
+            "ok: browser (gemini_answer): not built (the gemini feature is off)".to_owned()
+        })
+    };
+    assert_eq!(
+        row(),
+        want(format!("warning: browser (gemini_answer): {path} is not there"))
+    );
+    ok(fs::write(&browser, ""));
+    assert_eq!(row(), want(format!("ok: browser (gemini_answer): {path}")));
 }
 
 /// With no browser configured and none on PATH or in the puppeteer cache, the row warns and says to set
@@ -307,6 +347,26 @@ fn a_non_default_user_extension_is_on_and_disable_then_enable_round_trips() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
+}
+
+/// Turning the pdf pack on says where its helper is; turning it on again, or off, says what changed.
+#[test]
+fn installing_the_pdf_pack_turns_it_on_and_names_its_helper() {
+    let sb = Sandbox::new();
+    sb.write_settings(&serde_json::json!({ "theme": "dark" }));
+    let helper = [("SPIDAIR_PDF_HELPER", "/opt/tools/spidair-pdf")];
+    let lines = |args: &[&str]| {
+        let out = sb.run_env(args, &helper, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out).lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let on = lines(&["ext", "install", "pdf"]);
+    assert_eq!(on, ["pdf: on", "helper: /opt/tools/spidair-pdf"]);
+    assert_eq!(sb.settings(), serde_json::json!({ "theme": "dark", "packs": ["pdf"] }));
+    let again = lines(&["ext", "install", "pdf"]);
+    assert_eq!(again, ["pdf: on (no change)", "helper: /opt/tools/spidair-pdf"]);
+    assert_eq!(lines(&["ext", "disable", "pdf"]), ["pdf: off"]);
+    assert_eq!(sb.settings()["packs"], serde_json::json!([]));
 }
 
 fn write_manifest(dir: &Path, id: &str, version: &str, default_on: bool) {

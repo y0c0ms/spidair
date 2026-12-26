@@ -5,6 +5,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use spidair_session::{InboxItem, Question};
 use spidair_todo::{TodoItem, TodoState, TodoStatus};
 
 use super::super::{MouseOutcome, SidePanel};
@@ -76,6 +77,34 @@ fn wheel(kind: MouseEventKind) -> MouseEvent {
         row: 2,
         modifiers: KeyModifiers::NONE,
     }
+}
+
+/// An open question with `options`, its default and no answer.
+fn question(id: &str, options: &[&str], default: Option<&str>) -> InboxItem {
+    InboxItem::Question(Question {
+        id: id.into(),
+        text: format!("question {id}?"),
+        run: None,
+        options: options.iter().map(|o| (*o).to_owned()).collect(),
+        default: default.map(str::to_owned),
+        recommended: None,
+        answer: None,
+        by_default: false,
+        asked_at: 1,
+        answered_at: None,
+        done: false,
+        also_asked: false,
+    })
+}
+
+/// A question the snapshot still has but the Todo tab must not show: answered or dismissed.
+fn closed(id: &str, done: bool, answer: Option<&str>) -> InboxItem {
+    let InboxItem::Question(mut q) = question(id, &[], None) else {
+        unreachable!("question builds a question")
+    };
+    q.done = done;
+    q.answer = answer.map(str::to_owned);
+    InboxItem::Question(q)
 }
 
 #[test]
@@ -291,4 +320,300 @@ fn the_rows_are_built_once_per_width_until_the_state_changes() {
     assert_eq!(builds(&p), 3, "a new state builds them again");
     frame(&mut p, 31);
     assert_eq!(builds(&p), 3, "and the frame after it reuses them");
+}
+
+#[test]
+fn an_open_question_is_at_the_top_above_the_todo_items() {
+    let mut p = panel(Some(fixture()));
+    p.view_mut::<TodoView>()
+        .expect("the view")
+        .set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
+    let buf = render(&mut p, 60, 14);
+    let line_of = |needle: &str| (0..14).find(|&y| row(&buf, y).contains(needle));
+    let need = line_of("Needs you").expect("the Needs you heading");
+    let question_line = line_of("question q1?").expect("the question's text");
+    let list = line_of("Todo 1/3").expect("the todo list's title");
+    assert!(need < question_line, "the heading comes before the question");
+    assert!(question_line < list, "the question is above the todo items");
+    assert!(row(&buf, question_line + 1).contains("○ yes"), "its first option");
+    assert!(
+        row(&buf, question_line + 2).contains("● skip (default)"),
+        "the default is picked"
+    );
+}
+
+#[test]
+fn an_answer_by_option_sends_the_request_the_board_sent() {
+    let mut view = TodoView::default();
+    view.set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
+    assert!(view.on_key(key(KeyCode::Enter)), "enter sends the picked option");
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q1".into(),
+            answer: "skip".into()
+        }),
+        "the default is picked first"
+    );
+    assert!(view.on_key(key(KeyCode::Left)));
+    assert!(view.on_key(key(KeyCode::Enter)));
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q1".into(),
+            answer: "yes".into()
+        })
+    );
+    assert_eq!(view.take_request(), None, "taken once");
+}
+
+#[test]
+fn an_answer_typed_is_sent_and_esc_drops_it() {
+    let mut view = TodoView::default();
+    view.set_questions(&[question("q2", &[], None)]);
+    assert!(view.on_key(key(KeyCode::Char('e'))));
+    assert!(view.takes_text() && view.takes_esc(), "a typed answer takes the keys");
+    for c in "north".chars() {
+        view.on_key(key(KeyCode::Char(c)));
+    }
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q2".into(),
+            answer: "north".into()
+        })
+    );
+    assert!(!view.takes_text(), "sent: the keys are the list's again");
+    view.on_key(key(KeyCode::Char('e')));
+    view.on_key(key(KeyCode::Char('x')));
+    view.on_key(key(KeyCode::Esc));
+    assert_eq!(view.take_request(), None, "esc sends nothing");
+    assert!(!view.takes_text());
+}
+
+#[test]
+fn d_dismisses_the_first_question_and_the_next_one_takes_the_keys_after_the_snapshot() {
+    let mut view = TodoView::default();
+    view.set_questions(&[question("q3", &["a"], None), question("q4", &["b"], None)]);
+    view.on_key(key(KeyCode::Char('d')));
+    assert_eq!(view.take_request(), Some(ViewRequest::DoneInbox { id: "q3".into() }));
+    view.set_questions(&[question("q4", &["b"], None)]);
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q4".into(),
+            answer: "b".into()
+        })
+    );
+}
+
+#[test]
+fn answered_and_dismissed_questions_are_not_shown() {
+    let mut view = TodoView::default();
+    view.set_questions(&[
+        closed("answered", false, Some("yes")),
+        closed("dismissed", true, None),
+        question("open", &[], None),
+    ]);
+    assert_eq!(view.meta(), "1 need you");
+    assert_eq!(view.badge(), Badge::Count(1));
+    let ids: Vec<&str> = view.questions.items().iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, ["open"]);
+}
+
+#[test]
+fn the_badge_and_the_meta_count_the_open_questions_with_the_todo_items() {
+    let mut view = TodoView {
+        state: Some(fixture()),
+        ..TodoView::default()
+    };
+    view.set_questions(&[question("q", &["y"], None)]);
+    assert_eq!(view.meta(), "1 need you · 2 open");
+    assert_eq!(view.badge(), Badge::Count(3));
+    let mut questions_only = TodoView::default();
+    questions_only.set_questions(&[question("q", &["y"], None)]);
+    assert_eq!(questions_only.meta(), "1 need you");
+    assert_eq!(questions_only.badge(), Badge::Count(1));
+}
+
+#[test]
+fn the_legend_names_the_question_keys_while_a_question_is_open() {
+    let mut p = panel(Some(fixture()));
+    p.view_mut::<TodoView>()
+        .expect("the view")
+        .set_questions(&[question("q", &["y"], None)]);
+    let buf = render(&mut p, 60, 14);
+    assert!(
+        (0..14).any(|y| row(&buf, y).contains("enter send · ←→ pick")),
+        "the question's keys"
+    );
+    let mut p = panel(Some(fixture()));
+    let buf = render(&mut p, 60, 14);
+    assert!(
+        (0..14).any(|y| row(&buf, y).contains("↑↓ scroll")),
+        "the list's key without questions"
+    );
+}
+
+#[test]
+fn an_empty_needs_you_draws_nothing_and_the_list_is_as_before() {
+    let mut p = panel(Some(fixture()));
+    let before = screen(&mut p, 36, 8);
+    p.view_mut::<TodoView>().expect("the view").set_questions(&[]);
+    assert_eq!(screen(&mut p, 36, 8), before, "no question, the same screen");
+    assert!(!before.contains("Needs you"));
+    let mut empty = panel(None);
+    empty.view_mut::<TodoView>().expect("the view").set_questions(&[]);
+    let line = row(&render(&mut empty, 60, 10), 2);
+    assert!(
+        line.contains("no items · the agent adds them with its todo tool"),
+        "the empty line: {line}"
+    );
+}
+
+#[test]
+fn snapshot_todo_with_a_question_at_60_columns() {
+    let mut p = panel(Some(fixture()));
+    p.view_mut::<TodoView>()
+        .expect("the view")
+        .set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
+    insta::assert_snapshot!("todo_question_60", screen(&mut p, 60, 14));
+}
+
+/// The mark moved in the state and not on the screen, so Enter sent an answer the operator did not see.
+#[test]
+fn an_answer_key_redraws_the_answer() {
+    let mut p = panel(Some(fixture()));
+    p.set_focused(true);
+    p.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("q", &["yes", "skip"], Some("skip"))]);
+    let text = |p: &mut SidePanel| {
+        let shown = render(p, 50, 20);
+        (0..20).map(|y| row(&shown, y)).collect::<Vec<_>>().join("\n")
+    };
+    let before = text(&mut p);
+    assert!(p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Left)));
+    let picked = text(&mut p);
+    assert_ne!(before, picked, "the mark moved");
+    let view = p.view_mut::<TodoView>().unwrap();
+    for k in [
+        KeyCode::Char('e'),
+        KeyCode::Char('m'),
+        KeyCode::Char('y'),
+        KeyCode::Char('w'),
+    ] {
+        assert!(view.on_key(key(k)));
+    }
+    let typed = text(&mut p);
+    assert!(typed.contains("myw"), "the typed answer is shown:\n{typed}");
+}
+
+/// A question above forty items, in a panel that shows ten rows, scrolled `down` rows.
+fn scrolled_away(down: usize) -> SidePanel {
+    let mut p = panel(Some(pending(40)));
+    p.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("q", &["yes", "skip"], Some("skip"))]);
+    render(&mut p, 36, 10);
+    for _ in 0..down {
+        p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Down));
+        render(&mut p, 36, 10);
+    }
+    p
+}
+
+#[test]
+fn a_key_for_a_question_out_of_sight_shows_it_and_answers_nothing() {
+    for code in [KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char('e'), KeyCode::Right] {
+        let mut p = scrolled_away(20);
+        assert!(!screen(&mut p, 36, 10).contains("Needs you"));
+        let view = p.view_mut::<TodoView>().unwrap();
+        assert!(view.on_key(key(code)), "{code:?} is used");
+        assert!(
+            view.take_request().is_none() && !view.takes_text(),
+            "{code:?} did nothing unseen"
+        );
+        let shown = screen(&mut p, 36, 10);
+        assert!(shown.contains("Needs you") && shown.contains("skip"), "{shown}");
+        // Now that it is on the screen, the key is the question's.
+        let view = p.view_mut::<TodoView>().unwrap();
+        view.on_key(key(KeyCode::Enter));
+        assert!(view.take_request().is_some());
+    }
+}
+
+#[test]
+fn a_question_is_answered_as_long_as_one_of_its_rows_shows() {
+    // The head, the question and its two options are the rows 0 to 3; row 4 is the blank after them.
+    let mut p = scrolled_away(3);
+    assert!(screen(&mut p, 36, 10).contains("skip"));
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_some(), "its last option is on the screen");
+    let mut p = scrolled_away(4);
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_none());
+}
+
+#[test]
+fn text_for_an_answer_that_was_scrolled_away_goes_on_into_it() {
+    let mut p = scrolled_away(0);
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Char('e')));
+    view.on_key(key(KeyCode::Char('n')));
+    render(&mut p, 36, 10);
+    for _ in 0..20 {
+        p.view_mut::<TodoView>().unwrap().on_mouse(
+            wheel(MouseEventKind::ScrollDown),
+            Rect::new(0, 0, 36, 10),
+            Wheel::default(),
+        );
+        render(&mut p, 36, 10);
+    }
+    assert!(!screen(&mut p, 36, 10).contains("Needs you"));
+    p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Char('o')));
+    assert!(
+        screen(&mut p, 36, 10).contains("no"),
+        "both letters are in the answer, on the screen"
+    );
+    // Scrolled away again, Enter shows the answer before it sends it.
+    for _ in 0..20 {
+        p.view_mut::<TodoView>().unwrap().on_mouse(
+            wheel(MouseEventKind::ScrollDown),
+            Rect::new(0, 0, 36, 10),
+            Wheel::default(),
+        );
+        render(&mut p, 36, 10);
+    }
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_none());
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_some());
+}
+
+#[test]
+fn keys_that_are_not_the_questions_scroll_the_list_as_before() {
+    let mut p = scrolled_away(20);
+    let before = p.view_mut::<TodoView>().unwrap().offset;
+    let view = p.view_mut::<TodoView>().unwrap();
+    assert!(!view.on_key(key(KeyCode::Char('x'))));
+    assert!(view.on_key(key(KeyCode::Up)));
+    assert_eq!(view.offset, before - 1);
+    let mut free = panel(Some(pending(40)));
+    free.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("free", &[], None)]);
+    render(&mut free, 36, 10);
+    let view = free.view_mut::<TodoView>().unwrap();
+    view.offset = 20;
+    assert!(
+        !view.on_key(key(KeyCode::Left)),
+        "a question without options has nothing to pick"
+    );
+    assert_eq!(view.offset, 20);
 }

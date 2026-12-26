@@ -8,6 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::diff::{DiffKind, DiffLine, DiffRow, DiffView, Hidden, parse_display_diff, view_rows};
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::text;
 use crate::theme::{Theme, Token};
 
@@ -55,6 +56,8 @@ pub(super) struct Layout<'a> {
     /// Work mode without ctrl+o: unchanged lines are hidden, two on each side of a change.
     pub(super) collapsed: bool,
     pub(super) expand_hint: &'a str,
+    /// The bar at the edge of a changed line.
+    pub(super) bar: &'a str,
 }
 
 /// A side of a row as the cell draws it: the kind decides the bar and the tint, the pieces are the text.
@@ -152,7 +155,7 @@ pub(super) fn fit(parts: &[Seg], width: usize) -> (Vec<Seg>, usize) {
 }
 
 /// One side, exactly `width` cells: the bar, the number, a space, the text, and the line's tint to the edge.
-fn cell(side: Option<&Side>, num_w: usize, width: usize) -> Vec<Seg> {
+fn cell(side: Option<&Side>, num_w: usize, width: usize, bar: &str) -> Vec<Seg> {
     if width == 0 {
         return Vec::new();
     }
@@ -162,11 +165,11 @@ fn cell(side: Option<&Side>, num_w: usize, width: usize) -> Vec<Seg> {
     let (tint, bar) = match side.kind {
         DiffKind::Removed => (
             Some(Token::ToolErrorBg),
-            Seg::of("▌", Some(Token::ToolDiffRemoved), None),
+            Seg::of(bar, Some(Token::ToolDiffRemoved), None),
         ),
         DiffKind::Added => (
             Some(Token::ToolSuccessBg),
-            Seg::of("▌", Some(Token::ToolDiffAdded), None),
+            Seg::of(bar, Some(Token::ToolDiffAdded), None),
         ),
         DiffKind::Context => (None, Seg::new(" ")),
     };
@@ -191,12 +194,12 @@ fn cell(side: Option<&Side>, num_w: usize, width: usize) -> Vec<Seg> {
 }
 
 /// Both sides of a row, [`SEP`] between them, exactly `width` cells.
-fn side_row(left: Option<&Side>, right: Option<&Side>, num_w: usize, width: usize) -> Vec<Seg> {
+fn side_row(left: Option<&Side>, right: Option<&Side>, num_w: usize, width: usize, bar: &str) -> Vec<Seg> {
     let left_w = width.saturating_sub(SEP_W) / 2;
     let right_w = width.saturating_sub(SEP_W + left_w);
-    let mut out = cell(left, num_w, left_w);
+    let mut out = cell(left, num_w, left_w, bar);
     out.push(Seg::of(SEP, Some(Token::Dim), None));
-    out.extend(cell(right, num_w, right_w));
+    out.extend(cell(right, num_w, right_w, bar));
     out
 }
 
@@ -257,9 +260,9 @@ pub(super) fn layout_rows(rows: &[DiffRow], opts: &Layout<'_>) -> Vec<Vec<Seg>> 
                     pieces: vec![Seg::new(text)],
                 };
                 if side {
-                    out.push(side_row(Some(&old), Some(&new), num_w, width));
+                    out.push(side_row(Some(&old), Some(&new), num_w, width, opts.bar));
                 } else {
-                    out.push(cell(Some(&old), num_w, width));
+                    out.push(cell(Some(&old), num_w, width, opts.bar));
                 }
             }
             DiffView::Row(DiffRow::Change { left, right }) => {
@@ -270,9 +273,13 @@ pub(super) fn layout_rows(rows: &[DiffRow], opts: &Layout<'_>) -> Vec<Vec<Seg>> 
                 let left = left.as_ref().map(|l| removed_side(l, pair.as_ref().map(|p| &p.0)));
                 let right = right.as_ref().map(|r| added_side(r, pair.as_ref().map(|p| &p.1)));
                 if side {
-                    out.push(side_row(left.as_ref(), right.as_ref(), num_w, width));
+                    out.push(side_row(left.as_ref(), right.as_ref(), num_w, width, opts.bar));
                 } else {
-                    out.extend(left.iter().chain(right.iter()).map(|one| cell(Some(one), num_w, width)));
+                    out.extend(
+                        left.iter()
+                            .chain(right.iter())
+                            .map(|one| cell(Some(one), num_w, width, opts.bar)),
+                    );
                 }
             }
         }
@@ -317,12 +324,13 @@ pub(super) fn spans(row: &[Seg], theme: &Theme) -> Vec<Span<'static>> {
 
 /// The body lines of an edit's diff at `width`: side by side from [`SIDE_BY_SIDE_COLS`], collapsed to the changes and
 /// their context unless `expanded`.
-pub(super) fn lines(diff: &str, width: usize, expanded: bool, theme: &Theme) -> Vec<Line<'static>> {
+pub(super) fn lines(diff: &str, width: usize, expanded: bool, icons: IconMode, theme: &Theme) -> Vec<Line<'static>> {
     let rows = parse_display_diff(diff);
     let opts = Layout {
         width,
         collapsed: !expanded,
         expand_hint: EXPAND_HINT,
+        bar: glyphs(icons).edge_bar,
     };
     layout_rows(&rows, &opts)
         .iter()
@@ -365,6 +373,7 @@ mod tests {
                 width,
                 collapsed,
                 expand_hint: EXPAND,
+                bar: "▌",
             },
         )
     }
@@ -415,6 +424,20 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "▌" && s.tone == Some(Token::ToolDiffAdded))
         );
+    }
+
+    #[test]
+    fn the_unicode_tier_marks_the_changed_lines_with_a_heavy_bar() {
+        let opts = Layout {
+            width: 160,
+            collapsed: false,
+            expand_hint: EXPAND,
+            bar: glyphs(IconMode::Unicode).edge_bar,
+        };
+        let rows = layout_rows(&parse_display_diff(SAMPLE), &opts);
+        let change = &rows[1];
+        assert!(change.iter().any(|s| s.text == "┃"));
+        assert!(!change.iter().any(|s| s.text == "▌"));
     }
 
     #[test]

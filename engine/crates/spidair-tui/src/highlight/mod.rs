@@ -17,6 +17,7 @@ use ratatui::text::Span;
 use tree_sitter::{InputEdit, Node, Parser, Point, QueryCursor, QueryMatch, StreamingIterator, Tree};
 
 pub(crate) use self::file::{Plain, Syntax, language_of};
+pub(crate) use self::grammars::Shades;
 use crate::text::slice_or_empty;
 use grammars::Config;
 
@@ -212,12 +213,13 @@ fn paint_match(config: &Config, m: &QueryMatch<'_, '_>, colour: &mut [Option<Col
     }
 }
 
-/// Colours the bytes of `node` that lie at or after `start` (the first byte painted).
+/// Colours the bytes of `node` that lie in the painted window: from `start` for as long as `colour` is.
 fn paint_node(colour: &mut [Option<Color>], start: usize, node: Node<'_>, c: Color) {
     let from = node.start_byte().max(start) - start;
-    let to = node.end_byte().max(start) - start;
-    if from < to {
-        colour[from..to].fill(Some(c));
+    // A comment or a code block can run past the window's last row, too.
+    let to = (node.end_byte().max(start) - start).min(colour.len());
+    if let Some(bytes) = colour.get_mut(from..to) {
+        bytes.fill(Some(c));
     }
 }
 

@@ -118,9 +118,11 @@ mod tests {
             format!("BEGIN KEY\n{}", body(3, 40)),
             // A certificate is not a key.
             format!("-----BEGIN CERTIFICATE-----\n{}-----END CERTIFICATE-----", body(3, 64)),
-            // A git log of SHAs: 40 hex characters, one per line.
-            "commit 3f786850e387550fdab836ed7e6dc881de23001b\ncommit 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"
+            // SHA-1 hashes, one per line, are 40 characters: not body lines, even under a BEGIN KEY line.
+            "BEGIN KEY\n3f786850e387550fdab836ed7e6dc881de23001b\n4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"
                 .to_owned(),
+            // SHA-256 sums are as long as a body line, but no BEGIN and KEY line is above them.
+            format!("sums:\n{}\n{}\n", "3f786850".repeat(8), "4b825dc6".repeat(8)),
         ] {
             assert!(key_body_hits(&text).is_empty(), "{text}");
         }

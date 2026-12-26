@@ -29,10 +29,12 @@ spidair-skills.workspace = true
 spidair-models.workspace = true
 spidair-sesync.workspace = true
 spidair-types.workspace = true
+spidair-image.workspace = true
 spidair-agent.workspace = true
 spidair-lazy.workspace = true
 spidair-tools.workspace = true
 spidair-session.workspace = true
+spidair-voice.workspace = true
 spidair-proctree.workspace = true
 spidair-provider.workspace = true
 spidair-rpc.workspace = true
@@ -51,18 +53,19 @@ spidair-usage.workspace = true
 reqwest.workspace = true
 spidair-http.workspace = true
 flate2.workspace = true
-regex.workspace = true
 sha2.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 spidair-mcp.workspace = true
 spidair-browser-view.workspace = true
+spidair-desk.workspace = true
 spidair-checkpoint.workspace = true
 spidair-rolebash.workspace = true
 spidair-extmgr.workspace = true
 spidair-userexts.workspace = true
 spidair-ext.workspace = true
 semver.workspace = true
+same-file = "1.0.6"  # an export is refused onto the session's own file, by whatever name
 ext-builtin.workspace = true
 ext-pdf.workspace = true
 spidair-import.workspace = true
@@ -77,6 +80,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 [target.'cfg(unix)'.dependencies]
 # Process groups: spidair kills the helpers of the browser and daemon it started (`browser_host.rs`).
 nix = { workspace = true, features = ["signal"] }
+signal-hook.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
@@ -85,6 +89,8 @@ ratatui.workspace = true
 wiremock.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process"] }
 spidair-testkit.workspace = true
+image.workspace = true
+proptest.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 rusqlite.workspace = true

@@ -5,14 +5,15 @@
 //! Mirrors `extensions/status-line/index.ts` (`buildInput`, `agent_start`/`agent_end`, `message_*`, `refreshGit`).
 
 use std::path::PathBuf;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use spidair_types::{AgentEvent, AssistantEvent, Message, Usage};
+use spidair_types::{AgentEvent, AssistantEvent, Message, RequestWait, Usage, ids};
 
 use super::{QUIT_WINDOW, STOP_WINDOW};
 use crate::editor::{Chrome, EditorFrame, FrameSegment};
 use crate::footer::FooterData;
-use crate::git_status::{GitStatus, GitWatch};
+use crate::git_status::{GitStatus, GitWatch, RepoStamp, StampWatch};
 use crate::prompt_frame::format::compute_timing;
 use crate::prompt_frame::icons::IconMode;
 use crate::prompt_frame::{Borders, Context, FrameInput, Hint, Latest, Swarm, Timing, Working};
@@ -20,15 +21,18 @@ use crate::text::slice_or_empty;
 use crate::theme::Token;
 
 /// Providers with no cost (Node's `LOCAL_PROVIDERS`).
-const LOCAL_PROVIDERS: &[&str] = &["llama-swap"];
+pub(super) const LOCAL_PROVIDERS: &[&str] = &["llama-swap"];
 /// Characters per thinking token, the estimate of Node's thinking-guard (`estimateTokens`).
 const THINKING_CHARS_PER_TOKEN: f64 = 4.0;
 /// Spinner frame period of a live run (Node's `SPINNER_PERIOD_MS`).
 const SPINNER_PERIOD_MS: u64 = 100;
 /// How long git may run before the branch is read again while it is still busy.
 const GIT_POLL: Duration = Duration::from_millis(50);
-/// How often the folder's git status is read while the frame is shown (the 1 s tick).
+/// How often the folder's repository is checked while the frame is shown (the 1 s tick). A check reads the repository's
+/// stamp (see [`RepoStamp`]); git runs only when the stamp moved since the last read.
 const GIT_PERIOD: Duration = Duration::from_secs(1);
+/// The longest a status goes unread. An edit to a working file moves no stamp, so its dirty count comes at this read.
+const GIT_FALLBACK: Duration = Duration::from_secs(30);
 /// The period once nothing runs and [`GIT_QUIET_READS`] reads in a row found the same status: two git processes a
 /// second were most of an idle session's CPU (2 % on the welcome screen, 2026-12-03). A run, its end, or a change
 /// brings the 1 s period back.
@@ -62,8 +66,13 @@ pub(super) struct Stats {
     git_watch: GitWatch,
     /// The folder git was last asked about.
     git_cwd: Option<PathBuf>,
-    /// When git was last asked (the period of [`GIT_PERIOD`] counts from here).
+    /// When git was last asked (the fallback of [`GIT_FALLBACK`] counts from here).
     git_asked: Option<Instant>,
+    /// When the repository was last checked (the period of [`GIT_PERIOD`] counts from here).
+    git_checked: Option<Instant>,
+    /// The repository's stamp when git was last asked.
+    git_stamp: Option<RepoStamp>,
+    git_stamps: StampWatch,
     /// Reads in a row that found the status unchanged (see [`GIT_IDLE_PERIOD`]).
     git_quiet: u32,
     /// The current model's runtime state (a local llama-swap model that is starting or stopping).
@@ -74,8 +83,12 @@ pub(super) struct Stats {
     quit_until: Option<Instant>,
     /// Esc was pressed once at the prompt during a run: the top border shows the stop hint until this instant.
     stop_until: Option<Instant>,
+    /// The model request of the run that waits now for a usage window or a refusal: the top border counts it down.
+    waiting: Option<RequestWait>,
     /// Who holds the keys when it is not the prompt, as the top border names it (see [`Stats::set_keys_owner`]).
     keys_owner: Option<String>,
+    /// The browser has the keys: the way back to the prompt is its own.
+    in_browser: bool,
     /// The prompt is a plan's feedback box: the top border says so (see [`Stats::set_feedback`]).
     feedback: bool,
 }
@@ -99,12 +112,17 @@ impl Stats {
             git_watch: GitWatch::new(),
             git_cwd: None,
             git_asked: None,
+            git_checked: None,
+            git_stamp: None,
+            git_stamps: StampWatch::default(),
             git_quiet: 0,
             model_state: None,
             cwd_label: String::new(),
             quit_until: None,
             stop_until: None,
+            waiting: None,
             keys_owner: None,
+            in_browser: false,
             feedback: false,
         }
     }
@@ -117,6 +135,11 @@ impl Stats {
     /// True while the stop hint shows.
     pub(super) fn stop_armed(&self) -> bool {
         self.stop_until.is_some()
+    }
+
+    /// True while the run's model request waits for a usage window or a refusal.
+    pub(super) fn waiting(&self) -> bool {
+        self.waiting.is_some()
     }
 
     /// Esc was pressed once at the prompt during a run, at `now`: the stop hint shows for [`STOP_WINDOW`].
@@ -175,11 +198,36 @@ impl Stats {
         }
     }
 
-    /// Asks the git watch for the status of the folder, now or after the read in flight.
+    /// Asks the git watch for the status of the folder, now or after the read in flight. The stamp is taken before the
+    /// read, so a change that lands during it is seen by the next check.
     fn ask_git(&mut self, now: Instant) {
         if let Some(cwd) = self.git_cwd.clone() {
+            // One that has not answered is taken as none: it differs from the one that answers later, which asks git again.
+            self.git_stamp = match self.git_stamps.look(&cwd) {
+                Poll::Ready(stamp) => stamp,
+                Poll::Pending => None,
+            };
             self.git_watch.request(cwd);
             self.git_asked = Some(now);
+            self.git_checked = Some(now);
+        }
+    }
+
+    /// One check of the folder's repository: git is asked when the stamp moved since the last read or the fallback
+    /// ([`GIT_FALLBACK`]) has passed. Otherwise nothing runs, and the check counts as a read that found nothing new.
+    fn check_git(&mut self, now: Instant) {
+        let Some(cwd) = self.git_cwd.clone() else {
+            return;
+        };
+        self.git_checked = Some(now);
+        let Poll::Ready(stamp) = self.git_stamps.look(&cwd) else {
+            return;
+        };
+        let stale = self.git_asked.is_some_and(|asked| now >= asked + GIT_FALLBACK);
+        if stamp != self.git_stamp || stale {
+            self.ask_git(now);
+        } else {
+            self.git_quiet = self.git_quiet.saturating_add(1);
         }
     }
 
@@ -193,6 +241,7 @@ impl Stats {
                 self.run_tokens = (0, 0);
             }
             AgentEvent::AgentEnd { .. } => {
+                self.waiting = None;
                 self.last_run = self.run_started.map(|start| now.saturating_duration_since(start));
                 self.run_started = None;
                 self.in_flight = None;
@@ -211,6 +260,8 @@ impl Stats {
             AgentEvent::MessageUpdate {
                 assistant_message_event,
             } => self.on_stream(assistant_message_event, now),
+            AgentEvent::RequestWait { wait } => self.waiting = Some(wait.clone()),
+            AgentEvent::RequestWaitEnd { .. } => self.waiting = None,
             AgentEvent::MessageEnd { message } => {
                 if let Message::Assistant(msg) = &**message {
                     self.finish_response(&msg.usage, now);
@@ -253,7 +304,7 @@ impl Stats {
         self.thinking_chars = None;
     }
 
-    /// Expires the quit hint, asks git again once [`GIT_PERIOD`] has passed, and polls the git reads. The status when
+    /// Expires the quit hint, checks the repository once [`GIT_PERIOD`] has passed, and polls the git reads. The status when
     /// a read finished since the last call and it differs from the one shown: a read that found the same status is
     /// not a change.
     pub(super) fn tick(&mut self, now: Instant) -> Option<GitStatus> {
@@ -264,8 +315,8 @@ impl Stats {
         if self.stop_until.is_some_and(|t| now >= t) {
             self.stop_until = None;
         }
-        if self.git_asked.is_some_and(|t| now >= t + self.git_period()) {
-            self.ask_git(now);
+        if self.git_checked.is_some_and(|t| now >= t + self.git_period()) {
+            self.check_git(now);
         }
         let status = self.git_watch.poll()?;
         self.adopt_git(status)
@@ -298,7 +349,7 @@ impl Stats {
         let spin = self.run_started.map(|_| now + Duration::from_millis(SPINNER_PERIOD_MS));
         let quit = self.quit_until.map(|t| t.max(now));
         let stop = self.stop_until.map(|t| t.max(now));
-        let ask = self.git_asked.map(|t| (t + self.git_period()).max(now));
+        let ask = self.git_checked.map(|t| (t + self.git_period()).max(now));
         let poll = self.git_watch.busy().then(|| now + GIT_POLL);
         [spin, quit, stop, ask, poll].into_iter().flatten().min()
     }
@@ -307,6 +358,11 @@ impl Stats {
     /// dims itself, so a box without the keys never looks like the one that takes them.
     pub(super) fn set_keys_owner(&mut self, owner: Option<String>) {
         self.keys_owner = owner;
+    }
+
+    /// The browser has every key (`true`), Esc included: the top border names the key that gives them back.
+    pub(super) fn set_in_browser(&mut self, on: bool) {
+        self.in_browser = on;
     }
 
     /// The prompt is a plan's feedback box (`true`): its top border says what Enter and Esc do.
@@ -391,9 +447,15 @@ impl Stats {
             quit_armed: self.quit_until.is_some(),
             stop_armed: self.stop_until.is_some(),
             keys_owner: self.keys_owner.clone(),
+            in_browser: self.in_browser,
             feedback: self.feedback,
             usage: footer.usage.clone(),
-            wait_note: footer.wait_note.clone(),
+            wait_note: self
+                .waiting
+                .as_ref()
+                .map(|wait| wait.status_line(ids::now_ms()))
+                .or_else(|| footer.wait_note.clone()),
+            not_saved: footer.not_saved,
         }
     }
 }
@@ -455,6 +517,9 @@ fn cwd_label(cwd: &str, home: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::process::Stdio;
+
     use super::*;
 
     #[test]
@@ -499,6 +564,85 @@ mod tests {
         assert_eq!(chars_to_tokens(0), 0.0);
         assert_eq!(chars_to_tokens(10), 3.0);
         assert_eq!(chars_to_tokens(14), 4.0);
+    }
+
+    /// A git repository with one commit, in `dir`.
+    fn repo(dir: &Path) {
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Stats of a prompt on a fresh repository, whose first read has landed. The repository is kept by the returned
+    /// directory, and `t0` is the time of that read.
+    fn started_on_repo() -> (tempfile::TempDir, Stats, Instant) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo(dir.path());
+        let t0 = Instant::now();
+        let mut stats = Stats::new(t0);
+        let footer = FooterData {
+            cwd: dir.path().display().to_string(),
+            ..FooterData::default()
+        };
+        stats.on_footer(&footer, t0);
+        for _ in 0..1000 {
+            if stats.tick(t0).is_some() {
+                return (dir, stats, t0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the first git read never landed");
+    }
+
+    /// The proof of the lazy read: a repository nothing changed in is not asked again at its checks. Before it, git ran
+    /// at every check (every second, then every five), each read two git processes. Now only the fallback reads it.
+    #[test]
+    fn an_unchanged_repository_is_not_asked_again_until_the_fallback() {
+        let (_dir, mut stats, t0) = started_on_repo();
+        for second in 1..30 {
+            stats.tick(t0 + Duration::from_secs(second));
+        }
+        assert_eq!(
+            stats.git_asked,
+            Some(t0),
+            "no git ran in 29 checks of an unchanged repository"
+        );
+        stats.tick(t0 + Duration::from_secs(30));
+        assert_eq!(
+            stats.git_asked,
+            Some(t0 + Duration::from_secs(30)),
+            "the fallback reads at 30 s"
+        );
+    }
+
+    /// A commit moves the repository's stamp, so the next check reads the status again.
+    #[test]
+    fn a_commit_is_read_at_the_next_check() {
+        let (dir, mut stats, t0) = started_on_repo();
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "second"]);
+        stats.tick(t0 + Duration::from_secs(1));
+        assert_eq!(stats.git_asked, Some(t0 + Duration::from_secs(1)));
     }
 }
 

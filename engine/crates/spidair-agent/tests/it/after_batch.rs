@@ -92,11 +92,16 @@ async fn after_batch_sees_the_whole_batch_before_after_call_and_can_rewrite_it()
     assert!(result_text(&common::result_of(&agent, "c2")).ends_with("verify"));
     // The UI saw each call end before the batch hook (its result is the original one, as emitted).
     let events = drain(&mut rx);
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::ToolExecutionEnd { tool_call_id, .. } if tool_call_id == "c1"))
-    );
+    let ended = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id, result, ..
+            } if tool_call_id == "c1" => Some(spidair_types::blocks_text(&result.content)),
+            _ => None,
+        })
+        .expect("c1 ended");
+    assert_eq!(ended, r#"{"x":1}"#, "the echo's own output, without the hook's text");
     assert_eq!(mock.count(), 2);
 }
 

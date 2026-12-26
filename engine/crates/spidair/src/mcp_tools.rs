@@ -8,6 +8,7 @@
 //! A subagent child without a broker has no MCP tools. Each server or tool that fails is a startup notice (see
 //! `spidair_types::startup_notice`) and the run goes on without it. Messages name servers and tools only; they never hold values.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use spidair_mcp::bundle::{McpBundle, bundles};
 use spidair_mcp::config::McpConfig;
 use spidair_subagents::settings::{DEPTH_ENV, MCP_BROKER_ENV};
 use spidair_types::Tool;
+use spidair_types::startup_steps::waiting;
 
 use crate::config::Env;
 
@@ -92,8 +94,42 @@ pub async fn setup(env: &Env, agent_dir: &Path) -> Mcp {
     }
 }
 
+/// The servers of a main session that shows its screen before they answer: the tools of every server with a fresh cache, by its
+/// name, and the servers that have to be asked (see `interactive::mcp_late`).
+pub struct Asked {
+    /// Every server of `mcp.json`, as [`Mcp::bundles`].
+    pub bundles: Vec<McpBundle>,
+    /// The tools of the servers with a cache.
+    pub known: BTreeMap<String, Vec<Arc<dyn Tool>>>,
+    /// The servers without one. A disabled server is not here: it is not started.
+    pub late: Vec<McpBundle>,
+}
+
+/// The [`Asked`] of this process, without starting a server. `None` for a subagent child, whose tools are its parent's.
+pub fn setup_late(env: &Env, agent_dir: &Path) -> Option<Asked> {
+    if route(env.get(MCP_BROKER_ENV).as_deref(), env.get(DEPTH_ENV).is_some()) != Route::OwnServers {
+        return None;
+    }
+    let bundles = own_bundles(
+        &agent_dir.join(MCP_FILE),
+        &agent_dir.join(MCP_CACHE_DIR),
+        &agent_dir.join(AUTH_DIR),
+    );
+    let (mut known, mut late) = (BTreeMap::new(), Vec::new());
+    for bundle in bundles.iter().filter(|bundle| bundle.server().enabled()) {
+        match bundle.cached() {
+            Some(tools) => {
+                known.insert(bundle.name().to_owned(), tools);
+            }
+            None => late.push(bundle.clone()),
+        }
+    }
+    Some(Asked { bundles, known, late })
+}
+
 /// The tools the broker at `socket` allows this child. A broker that cannot be reached gives none, with a startup notice.
 async fn from_broker(socket: &Path) -> Vec<Arc<dyn Tool>> {
+    let _step = waiting("the MCP tools of the session that started this one");
     match broker_tools(socket).await {
         Ok(tools) => tools,
         Err(e) => {
@@ -115,13 +151,22 @@ pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBun
 }
 
 /// The tools of the bundles, loaded with `refresh = false`, so a server starts only when its cache is missing or
-/// stale. The bundles load concurrently; a bundle that fails is a startup notice.
+/// stale. The bundles load concurrently; a bundle that fails is a startup notice. A disabled server is skipped: it
+/// starts nothing and offers no tool.
 pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     // A stale cache costs one server start per bundle, so they start together.
     let tasks: Vec<_> = list
         .iter()
+        .filter(|bundle| bundle.server().enabled())
         .cloned()
-        .map(|bundle| tokio::spawn(async move { (bundle.name().to_owned(), bundle.load(false).await) }))
+        .map(|bundle| {
+            tokio::spawn(async move {
+                let step = waiting(format!("the MCP server {} (its list of tools)", bundle.name()));
+                let loaded = bundle.load(false).await;
+                drop(step);
+                (bundle.name().to_owned(), loaded)
+            })
+        })
         .collect();
     let mut tools = Vec::new();
     for task in tasks {
@@ -227,6 +272,24 @@ mod tests {
             .map(|t| t.definition().name)
             .collect();
         assert!(names.contains(&"mcp__fake__echo".to_owned()), "{names:?}");
+    }
+
+    /// The cache an earlier process left for the server of [`write_mcp_json`]: its fingerprint is the SHA-256 the file format
+    /// fixes for that entry. The server does not exist, so its tool can only come from the cache.
+    #[tokio::test]
+    async fn a_server_with_a_fresh_cache_offers_its_tools_without_being_started() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mcp_json(dir.path(), "/nonexistent/never-run");
+        let cache = dir.path().join(MCP_CACHE_DIR);
+        std::fs::create_dir(&cache).expect("cache dir");
+        let listed = serde_json::json!({
+            "fingerprint": "3aac20b77773acda97af416d4abdc9af45e49e218166b472ea4f6c7f0c2ea6a1",
+            "tools": [{"name": "echo", "description": "Echo.", "input_schema": {"type": "object"}}],
+        });
+        std::fs::write(cache.join("fake.json"), listed.to_string()).expect("cache");
+        let mcp = setup(&Env::fixed::<&str, &str>([]), dir.path()).await;
+        let names: Vec<String> = mcp.tools.iter().map(|t| t.definition().name).collect();
+        assert_eq!(names, ["mcp__fake__echo"]);
     }
 
     #[tokio::test]

@@ -40,6 +40,8 @@ pub enum DeclaredKind {
         max: Option<f64>,
         /// The change of one step, from `x-row.step`.
         step: f64,
+        /// The property's type is `integer`: a fraction is not a value of it.
+        whole: bool,
     },
 }
 
@@ -90,12 +92,13 @@ fn kind_of(property: &Value, row: &Map<String, Value>) -> Option<(DeclaredKind, 
     }
     match property.get("type").and_then(Value::as_str)? {
         "boolean" => Some((DeclaredKind::Toggle, Value::Bool(false))),
-        "number" | "integer" => {
+        kind @ ("number" | "integer") => {
             let min = property.get("minimum").and_then(Value::as_f64);
             let max = property.get("maximum").and_then(Value::as_f64);
             let step = row.get("step").and_then(Value::as_f64).unwrap_or(1.0);
             let fallback = min.map_or(Value::from(0), Value::from);
-            Some((DeclaredKind::Number { min, max, step }, fallback))
+            let whole = kind == "integer";
+            Some((DeclaredKind::Number { min, max, step, whole }, fallback))
         }
         _ => None,
     }
@@ -158,10 +161,26 @@ mod tests {
                 min: Some(1.0),
                 max: Some(50.0),
                 step: 5.0,
+                whole: true,
             }
         );
         assert_eq!(every.default, json!(1.0), "the minimum when no default");
         assert_eq!(every.help, "Seconds.");
+    }
+
+    #[test]
+    fn a_number_property_takes_fractions_and_an_integer_does_not() {
+        let toggle = json!({ "type": "boolean", "x-row": { "label": "On", "group": "Herdr" } });
+        let rows = declared_rows(&json!({ "properties": { "on": toggle } }));
+        assert_eq!(rows[0].kind, DeclaredKind::Toggle);
+        for (of, whole) in [("number", false), ("integer", true)] {
+            let property = json!({ "type": of, "x-row": { "label": "Every", "group": "Herdr" } });
+            let rows = declared_rows(&json!({ "properties": { "every": property } }));
+            let DeclaredKind::Number { whole: got, .. } = &rows[0].kind else {
+                panic!("a number row: {rows:?}");
+            };
+            assert_eq!(*got, whole, "{of}");
+        }
     }
 
     #[test]

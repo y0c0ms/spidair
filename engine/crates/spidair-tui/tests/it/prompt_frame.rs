@@ -106,6 +106,7 @@ fn frame_input(v: &Value) -> FrameInput {
         jobs: 0,
         scrolled_up: bool_of(v, "scrolledUp"),
         stop_armed: false,
+        in_browser: false,
         keys_owner: match (bool_of(v, "paneKeys"), bool_of(v, "sideKeys")) {
             (true, _) => Some("editor".to_owned()),
             (false, true) => Some("side panel".to_owned()),
@@ -115,6 +116,7 @@ fn frame_input(v: &Value) -> FrameInput {
         quit_armed: bool_of(v, "quitArmed"),
         usage: None,
         wait_note: None,
+        not_saved: false,
     }
 }
 
@@ -350,10 +352,12 @@ fn plain_input(model: &str) -> FrameInput {
         scrolled_up: false,
         stop_armed: false,
         keys_owner: None,
+        in_browser: false,
         feedback: false,
         quit_armed: false,
         usage: None,
         wait_note: None,
+        not_saved: false,
     }
 }
 
@@ -405,6 +409,38 @@ fn usage_and_wait_note_are_hooks_that_stay_out_when_unset() {
     input.usage = Some(String::new());
     input.wait_note = None;
     assert_eq!(borders(&input, 120, g), plain, "empty and unset text add nothing");
+}
+
+#[test]
+fn a_session_that_is_not_saved_is_said_first_and_at_any_width() {
+    let g = glyphs(parse_icon_mode("unicode"));
+    let mut input = plain_input("a-model-with-a-long-name");
+    input.not_saved = true;
+    for width in [120, 60, 40] {
+        let top = borders(&input, width, g).top;
+        assert_eq!(top[0].segments[0].text, "NOT SAVED", "at {width} columns");
+        assert_eq!(top[0].segments[0].token, Token::Error);
+    }
+}
+
+#[test]
+fn a_wait_note_that_does_not_fit_keeps_its_time() {
+    let g = glyphs(parse_icon_mode("unicode"));
+    let mut input = plain_input("m");
+    input.wait_note = Some("usage limit · resuming 14:05 (in 15m) · esc cancels".into());
+    let shown = |width| -> Vec<String> {
+        borders(&input, width, g)
+            .top
+            .iter()
+            .flat_map(|item| item.segments.iter().map(|s| s.text.clone()))
+            .collect()
+    };
+    assert!(shown(120).contains(&"usage limit · resuming 14:05 (in 15m) · esc cancels".to_owned()));
+    assert!(
+        shown(40).contains(&"resuming 14:05 (in 15m)".to_owned()),
+        "{:?}",
+        shown(40)
+    );
 }
 
 /// The text of each cell of row `y`, the cell after a wide glyph skipped.

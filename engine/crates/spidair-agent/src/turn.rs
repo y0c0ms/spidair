@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 use spidair_provider::is_context_overflow;
 use spidair_types::{
     AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Error, Extra,
-    Message, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput,
-    ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, without_nulls,
+    Message, RequestWait, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome,
+    ToolOutput, ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, log_line, without_nulls,
 };
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, spawn};
 use crate::effort;
+use crate::heal;
 use crate::hook::ToolHook;
 use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
@@ -45,12 +47,13 @@ fn enter_turn(agent: &Agent, pending: &mut Vec<Message>, added: &mut Vec<Message
     }
 }
 
-/// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
-async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
+/// The turn loop of [`run`]. Returns the usage limit the run ended on, if it did (see `usage_wait`).
+async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<usage_wait::Limit> {
     agent.with(|st| st.emit(&AgentEvent::AgentStart));
     let mut added: Vec<Message> = Vec::new();
     let mut pending = initial;
     let mut turn = 0;
+    let mut healing = heal::Healing::default();
     loop {
         turn += 1;
         enter_turn(&agent, &mut pending, &mut added);
@@ -62,15 +65,14 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         first_request_barrier(&agent, turn).await;
         let message = stream_response(&agent, &cancel, turn).await;
         added.push(Message::Assistant(message.clone()));
-        if message.stop_reason == StopReason::Error
-            && let Some(notice) = overflow_retry(&agent, &message, &cancel).await
-        {
-            pending = vec![notice];
-            continue;
-        }
-        if message.stop_reason != StopReason::Error {
-            agent.with(|st| st.overflow_retried = false);
-        }
+        let message = match recover(&agent, message, &mut healing, &cancel).await {
+            Recovery::Retry(notice) => {
+                pending = vec![notice];
+                continue;
+            }
+            Recovery::Stop(message) => keep_error(&mut added, message),
+        };
+        response_judged(&agent, &message, &mut healing);
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             return end_failed_turn(&agent, message, &added, &cancel).await;
         }
@@ -99,6 +101,54 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
             return None;
         }
         pending = next_turn_messages(&agent, &added, &cancel, calls.is_empty()).await?;
+    }
+}
+
+/// What the end of a response settles: an overflow may be retried again after an answer, and the repairs of the conversation
+/// are confirmed by an answer or taken back.
+fn response_judged(agent: &Agent, message: &AssistantMessage, healing: &mut heal::Healing) {
+    if message.stop_reason != StopReason::Error {
+        agent.with(|st| st.overflow_retried = false);
+    }
+    let answered = !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted);
+    heal::settle(agent, healing, answered);
+}
+
+/// The response a run stops at, as the run reports it: the messages it added keep the same response, with its error.
+fn keep_error(added: &mut [Message], message: AssistantMessage) -> AssistantMessage {
+    if let Some(Message::Assistant(last)) = added.last_mut() {
+        *last = message.clone();
+    }
+    message
+}
+
+/// What a failed response leads to: a retry after this notice, or the response as it stands.
+enum Recovery {
+    Retry(Message),
+    Stop(AssistantMessage),
+}
+
+/// The recovery of a failed response: the compact-and-retry of an overflow ([`overflow_retry`]), else the repair of a refused
+/// request ([`heal::after_refusal`]).
+async fn recover(
+    agent: &Agent,
+    message: AssistantMessage,
+    healing: &mut heal::Healing,
+    cancel: &CancelToken,
+) -> Recovery {
+    // The compaction works on what the session holds, so repairs no answer has confirmed are taken back first.
+    let window = agent.with(|st| st.cfg.model.context_window);
+    if message.stop_reason == StopReason::Error && is_context_overflow(&message, window) {
+        heal::settle(agent, healing, false);
+    }
+    if message.stop_reason == StopReason::Error
+        && let Some(notice) = overflow_retry(agent, &message, cancel).await
+    {
+        return Recovery::Retry(notice);
+    }
+    match heal::after_refusal(agent, message, healing, cancel) {
+        heal::Next::Retry(notice) => Recovery::Retry(notice),
+        heal::Next::Stop(message) => Recovery::Stop(message),
     }
 }
 
@@ -149,13 +199,16 @@ async fn next_turn_messages(
 }
 
 /// Ends the run after a response that errored or was aborted: its `turn_end` event, then the settle, then `agent_end`.
-/// Returns the usage limit the response hit, if any (see `usage_wait`).
+/// An error end starts the next run at once with the messages queued meanwhile (the error stays in the conversation);
+/// an aborted run leaves them queued for the host's abort (`Agent::abort_and_send_queued`). Returns the usage limit
+/// the response hit, if any (see `usage_wait`); `None` when queued messages took over the next run.
 async fn end_failed_turn(
     agent: &Agent,
     message: AssistantMessage,
     added: &[Message],
     cancel: &CancelToken,
-) -> Option<String> {
+) -> Option<usage_wait::Limit> {
+    let error = message.stop_reason == StopReason::Error;
     let limit = agent.with(|st| usage_wait::limit_of(st, &message));
     agent.with(|st| {
         st.emit(&AgentEvent::TurnEnd {
@@ -164,18 +217,34 @@ async fn end_failed_turn(
         });
     });
     agent.settle_events(cancel).await;
-    agent.with(|st| agent.end_run(st, added));
-    limit
+    let resume_queued = error && !cancel.is_cancelled();
+    agent.with(|st| {
+        agent.end_run(st, added);
+        let resumed = resume_queued && agent.start_queued_in(st);
+        // Noted in the step that ends the run: a prompt right after it is an input the resume must not come after.
+        limit
+            .filter(|_| !resumed)
+            .map(|text| usage_wait::Limit::ended_run(st, text))
+    })
 }
 
 /// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be
 /// aborted before it starts, and the queued message would be shown as that aborted turn's. They stay queued for the
 /// next run.
-fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
-    if cancel.is_cancelled() {
-        return Vec::new();
+pub(crate) fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
+    // Asked under the lock `Agent::abort` cancels under: an Esc in between would leave the steer in the aborted run.
+    let taken = agent.with(|st| {
+        if cancel.is_cancelled() {
+            Vec::new()
+        } else {
+            st.take_steering()
+        }
+    });
+    let steers = taken.iter().filter(|m| matches!(m, Message::User(_))).count();
+    if steers > 0 {
+        log_line(&format!("queue: {steers} steer(s) taken at a tool boundary"));
     }
-    agent.with(crate::agent::State::take_steering)
+    taken
 }
 
 /// Ends the response in `acc` with `reason` and `error`.
@@ -214,30 +283,37 @@ fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
 /// request (its directive markers carry the level, see `spidair_provider`), so a change reaches the next request. Any other
 /// model fixes it: the first request after the session starts or a compaction takes the chosen level, as the lifecycle
 /// hooks map it (the effort ladder), and later requests send the same level.
+///
+/// The level is chosen and fixed as one step: a level set while the hooks map the one before is taken instead of it, so a
+/// change that was accepted (see [`Agent::change_thinking`]) is in the request, or is told that it came too late.
 fn request_effort(agent: &Agent) -> ThinkingLevel {
-    let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
-        (
-            st.request_thinking,
-            st.cfg.thinking,
-            st.cfg.lifecycle_hooks.clone(),
-            spidair_provider::takes_mid_convo_effort(&st.cfg.model),
-        )
-    });
-    if mid_convo {
-        let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
-        // The first request also fixes thinking on or off: a change to or from off is refused from then on (`refusal`).
-        if fixed.is_none() {
-            agent.with(|st| st.request_thinking = Some(level));
+    loop {
+        let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
+            (
+                st.request_thinking,
+                st.cfg.thinking,
+                st.cfg.lifecycle_hooks.clone(),
+                spidair_provider::takes_mid_convo_effort(&st.cfg.model),
+            )
+        });
+        if let Some(level) = fixed.filter(|_| !mid_convo) {
+            return level;
         }
-        return level;
+        // Only the request effort takes the mapped level: the chosen level stays the user's (`cfg.thinking`).
+        let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
+        let settled = agent.with(|st| {
+            let settled = st.cfg.thinking == chosen;
+            if settled {
+                // On a model that takes mid-conversation effort too: the first request fixes thinking on or off, and a
+                // change to or from off is refused from then on (`refusal`).
+                st.request_thinking.get_or_insert(level);
+            }
+            settled
+        });
+        if settled {
+            return level;
+        }
     }
-    if let Some(level) = fixed {
-        return level;
-    }
-    let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
-    // Only the request effort takes the mapped level: the chosen level stays the user's (`cfg.thinking`).
-    agent.with(|st| st.request_thinking = Some(level));
-    level
 }
 
 /// Streams one response; emits `message_start` / `message_update` / `message_end` and appends the final message.
@@ -247,11 +323,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     let thinking = request_effort(agent);
     let (mut req, messages, provider, hook, usage_from) = agent.with(|st| {
         let cfg = &st.cfg;
-        let mut tools: Vec<_> = cfg.tools.iter().map(|t| t.definition()).collect();
-        if cfg.job_tool {
-            tools.push(JobTool(agent.downgrade()).definition());
-        }
-        tools.extend(lazy::declared(cfg).iter().map(|t| t.definition()));
+        let tools = agent.declared_tools(cfg);
         let req = StreamRequest {
             system_prompt: cfg.system_prompt.clone(),
             tools,
@@ -264,6 +336,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
                     .is_some_and(|c| c.recovers_overflow() && c.overflow_retry(&cfg.model)),
             session_id: cfg.session_id.clone(),
             tool_loads: cfg.tool_loads.clone(),
+            longest_wait: cfg.longest_wait,
             ..StreamRequest::new(cfg.model.clone())
         };
         let mut messages = st.messages.clone();
@@ -283,8 +356,9 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     let hooks = agent.with(|st| st.cfg.lifecycle_hooks.clone());
     let mut acc = AssistantAccumulator::new(&req.model);
     acc.message_mut().thinking_level = Some(configured.as_str().to_owned());
-    acc.message_mut().request_settings = spidair_provider::request_settings(&req.model, &req.system_prompt);
+    acc.message_mut().request_settings = spidair_provider::request_settings(&req.model, &req.system_prompt, &req.tools);
     let mut start_sent = false;
+    let mut waited = Duration::ZERO;
     if let Err(reason) = hooks.iter().try_for_each(|hook| hook.before_turn(turn)) {
         fail(&mut acc, StopReason::Error, reason);
     } else {
@@ -302,12 +376,13 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             Ok(messages) => {
                 req.anchor_from = convert_to_llm(&messages[..usage_from.min(messages.len())]).len();
                 req.messages = convert_to_llm(&messages);
-                stream_into(agent, &provider, req, cancel, &mut acc, &mut start_sent).await;
+                waited = stream_into(agent, &provider, req, cancel, &mut acc, &mut start_sent).await;
             }
         }
     }
     let mut message = acc.into_message();
-    message.duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    // The response's own time: hours spent waiting for a usage window are not the model's.
+    message.duration_ms = u64::try_from(started.elapsed().saturating_sub(waited).as_millis()).ok();
     agent.with(|st| {
         if !start_sent {
             st.emit(&AgentEvent::MessageStart {
@@ -322,7 +397,42 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     message
 }
 
-/// Feeds the provider's events into `acc` until `done` / `error`, an early end of the stream, or abort.
+/// Follows the waits of one request: tells the subscribers when one starts, changes and ends.
+#[derive(Default)]
+struct WaitWatch {
+    /// When the wait began: the wall clock (epoch ms) for what is told, the timer for the response's own time.
+    since: Option<(u64, Instant)>,
+    /// The time spent waiting, by the timer.
+    total: Duration,
+}
+
+impl WaitWatch {
+    fn started(&mut self, agent: &Agent, wait: RequestWait) {
+        self.since.get_or_insert((ids::now_ms(), Instant::now()));
+        agent.with(|st| {
+            st.request_wait = Some(wait.clone());
+            st.emit(&AgentEvent::RequestWait { wait });
+        });
+    }
+
+    /// The wait is over, if there was one; `resumed` when the request was answered.
+    fn ended(&mut self, agent: &Agent, resumed: bool) {
+        let Some((since, timer)) = self.since.take() else {
+            return;
+        };
+        self.total += timer.elapsed();
+        agent.with(|st| {
+            st.request_wait = None;
+            st.emit(&AgentEvent::RequestWaitEnd {
+                resumed,
+                waited_ms: ids::now_ms().saturating_sub(since),
+            });
+        });
+    }
+}
+
+/// Feeds the provider's events into `acc` until `done` / `error`, an early end of the stream, or abort. Returns how long
+/// the request waited for a usage window or a refusal.
 async fn stream_into(
     agent: &Agent,
     provider: &Arc<dyn spidair_types::Provider>,
@@ -330,7 +440,8 @@ async fn stream_into(
     cancel: &CancelToken,
     acc: &mut AssistantAccumulator,
     start_sent: &mut bool,
-) {
+) -> Duration {
+    let mut wait_watch = WaitWatch::default();
     let recorded = (
         acc.message().thinking_level.clone(),
         acc.message().request_settings.clone(),
@@ -341,7 +452,8 @@ async fn stream_into(
             biased;
             () = cancel.cancelled() => {
                 fail(acc, StopReason::Aborted, Error::Aborted.to_string());
-                return;
+                wait_watch.ended(agent, false);
+                return wait_watch.total;
             }
             ev = rx.recv() => ev,
         };
@@ -351,8 +463,21 @@ async fn stream_into(
                 StopReason::Error,
                 "provider stream ended without a result".to_owned(),
             );
-            return;
+            wait_watch.ended(agent, false);
+            return wait_watch.total;
         };
+        let event = match event {
+            AssistantEvent::Waiting { wait } => {
+                wait_watch.started(agent, wait);
+                continue;
+            }
+            event => event,
+        };
+        if wait_watch.since.is_some() {
+            wait_watch.ended(agent, !matches!(event, AssistantEvent::Error { .. }));
+            // The response starts now, not when its request was first refused.
+            acc.message_mut().timestamp = ids::now_ms();
+        }
         if !*start_sent {
             *start_sent = true;
             let message = Box::new(Message::Assistant(acc.message().clone()));
@@ -362,7 +487,7 @@ async fn stream_into(
         match event {
             AssistantEvent::Done { .. } | AssistantEvent::Error { .. } => {
                 (acc.message_mut().thinking_level, acc.message_mut().request_settings) = recorded;
-                return;
+                return wait_watch.total;
             }
             AssistantEvent::Start => {}
             other => agent.with(|st| {
@@ -410,15 +535,12 @@ async fn execute_batch(
             st.cfg.tool_hook.clone(),
         )
     });
+    // The batch's own token, a child of the run's: Esc cancels it (`Agent::interrupt_tools`) and the run goes on.
+    let batch = cancel.child_token();
+    agent.with(|st| st.tool_batch = Some(batch.clone()));
     let mut slots = Vec::with_capacity(calls.len());
     for call in calls {
-        agent.with(|st| {
-            st.emit(&AgentEvent::ToolExecutionStart {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                args: call.arguments.clone(),
-            });
-        });
+        emit_start(agent, call);
         // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
         // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it
         // used.
@@ -442,10 +564,16 @@ async fn execute_batch(
             (None, Some(tool)) => {
                 let ctx = ToolContext {
                     cwd: cwd.clone(),
-                    cancel: cancel.child_token(),
+                    cancel: batch.child_token(),
                     updates: ToolUpdates::default(),
                 };
-                Slot::Running(tokio::spawn(run_call(agent.clone(), tool, call.clone(), ctx)))
+                Slot::Running(tokio::spawn(run_call(
+                    agent.clone(),
+                    tool,
+                    call.clone(),
+                    ctx,
+                    cancel.clone(),
+                )))
             }
             (text, _) => {
                 let out = ToolOutput::error(text.unwrap_or_default());
@@ -460,7 +588,7 @@ async fn execute_batch(
     for (call, slot) in calls.iter().zip(slots) {
         let (out, duration_ms) = match slot {
             Slot::Ready(out) => (out, None),
-            Slot::Running(task) => await_call(agent, call, task, cancel).await,
+            Slot::Running(task) => await_call(agent, call, task, &batch).await,
         };
         outs.push(out);
         durations.push(duration_ms);
@@ -468,6 +596,7 @@ async fn execute_batch(
     if let Some(hook) = &hook {
         hook.after_batch(calls, &mut outs, cancel).await;
     }
+    agent.with(|st| st.tool_batch = None);
     let mut results = Vec::with_capacity(calls.len());
     for ((call, out), duration_ms) in calls.iter().zip(outs).zip(durations) {
         if let Some(hook) = &hook {
@@ -513,6 +642,41 @@ async fn await_call(
     (out, None)
 }
 
+/// Emits one partial result of a call as its `tool_execution_update` (through the tool hook, if any).
+fn forward_update(agent: &Agent, hook: Option<&Arc<dyn ToolHook>>, call: &ToolCall, partial: ToolOutput) {
+    let partial = match hook {
+        Some(hook) => hook.after(&call.name, partial),
+        None => partial,
+    };
+    agent.with(|st| {
+        st.emit(&AgentEvent::ToolExecutionUpdate {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            partial_result: partial,
+        });
+    });
+}
+
+/// The tool keeps its update channel for its job (a subagent's run tree reaches the parent this way): the updates go on
+/// as the job runs, and the channel closes when the job's task ends. Not into another conversation: after `/new` or
+/// `/resume` the call is not there.
+fn forward_late(
+    agent: &Agent,
+    hook: Option<Arc<dyn ToolHook>>,
+    call: &ToolCall,
+    mut rx: mpsc::UnboundedReceiver<ToolOutput>,
+) {
+    let (agent, call) = (agent.clone(), call.clone());
+    let session = agent.with(|st| st.cfg.session_id.clone());
+    spawn(async move {
+        while let Some(partial) = rx.recv().await {
+            if agent.with(|st| st.cfg.session_id == session || jobs::holds_call(&st.messages, &call.id)) {
+                forward_update(&agent, hook.as_ref(), &call, partial);
+            }
+        }
+    });
+}
+
 /// Why `call` must not run, before any hook: the response was cut off, the run is aborted, the arguments are invalid,
 /// or the tool does not exist. `None`: the call may run.
 fn refusal(call: &ToolCall, known: bool, truncated: bool, cancel: &CancelToken) -> Option<String> {
@@ -547,6 +711,16 @@ async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelT
     gated.or_else(|| hook.before_call(&call.id, &call.name, &call.arguments).err())
 }
 
+fn emit_start(agent: &Agent, call: &ToolCall) {
+    agent.with(|st| {
+        st.emit(&AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        });
+    });
+}
+
 fn emit_end(agent: &Agent, call: &ToolCall, out: &ToolOutput, duration_ms: Option<u64>) {
     agent.with(|st| {
         st.emit(&AgentEvent::ToolExecutionEnd {
@@ -564,26 +738,17 @@ async fn run_call(
     tool: Arc<dyn Tool>,
     call: ToolCall,
     mut ctx: ToolContext,
+    run: CancelToken,
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
+    let cancel = ctx.cancel.clone();
     let (updates, mut rx) = ToolUpdates::channel();
     ctx.updates = updates
+        .with_run(run)
         .with_preempt(agent.preempt_flag())
         .with_input(agent.input_flag());
     let hook = agent.with(|st| st.cfg.tool_hook.clone());
-    let forward = |partial: ToolOutput| {
-        let partial = match &hook {
-            Some(hook) => hook.after(&call.name, partial),
-            None => partial,
-        };
-        agent.with(|st| {
-            st.emit(&AgentEvent::ToolExecutionUpdate {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                partial_result: partial,
-            });
-        });
-    };
+    let forward = |partial: ToolOutput| forward_update(&agent, hook.as_ref(), &call, partial);
     let mut fut = tool.execute(call.id.clone(), call.arguments.clone(), ctx);
     let result = loop {
         tokio::select! {
@@ -595,12 +760,18 @@ async fn run_call(
     while let Ok(partial) = rx.try_recv() {
         forward(partial);
     }
-    drop(rx);
     let out = match result {
         Ok(ToolOutcome::Done(out)) => out,
         Ok(ToolOutcome::Pending(job)) => {
-            let grace = agent.with(|st| st.cfg.job_grace);
-            match jobs::await_grace(job, grace).await {
+            forward_late(&agent, hook.clone(), &call, rx);
+            // A subagent's result is a job message, and a call the operator interrupted hands its job over at once: the
+            // turn goes on now, not after the grace.
+            let grace = if !job.delegated && !cancel.is_cancelled() {
+                agent.with(|st| st.cfg.job_grace)
+            } else {
+                Duration::ZERO
+            };
+            match jobs::await_grace(job, grace, &cancel).await {
                 Ok(out) => out,
                 Err(job) => jobs::register(&agent, job, &call),
             }

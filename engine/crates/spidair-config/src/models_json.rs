@@ -9,13 +9,14 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use spidair_types::{Error, Result};
+use spidair_types::Result;
+use spidair_types::settings_file::{self, FileKind};
 
 /// The `subagent` flag `models.json` holds for `provider/id`: `Some(true)`/`Some(false)` when it says, `None` when the
 /// file says nothing (or does not parse), which the registry reads as "the metadata says nothing" (capable).
 #[must_use]
 pub fn subagent(path: &Path, provider: &str, id: &str) -> Option<bool> {
-    let root = read(path).ok()?;
+    let root = settings_file::read_object(path).ok()?;
     root.get("providers")?
         .get(provider)?
         .get("modelOverrides")?
@@ -25,111 +26,38 @@ pub fn subagent(path: &Path, provider: &str, id: &str) -> Option<bool> {
 }
 
 /// Sets (`Some`) or clears (`None`) `providers.<provider>.modelOverrides.<id>.subagent` in the `models.json` at
-/// `path`, creating the file and the entries it needs. A missing file is written; a file that is not a JSON object is
-/// an error and is left as it is. Written atomically (temp file, then rename), mode 0600 on unix.
+/// `path`, creating the file and the entries it needs. The rest of the file is kept as it is at that moment. A file that is
+/// not a JSON object is an error and is left alone. Mode 0600 on unix.
 pub fn set_subagent(path: &Path, provider: &str, id: &str, subagent: Option<bool>) -> Result<()> {
-    let mut root = read(path)?;
-    if !root.is_object() {
-        return Err(Error::Config(format!("{} is not a JSON object", path.display())));
-    }
-    let mut providers = child(&object_of(&root), "providers");
-    let mut entry = child(&providers, provider);
-    let mut overrides = child(&entry, "modelOverrides");
-    match subagent {
-        Some(flag) => {
-            let mut model = child(&overrides, id);
-            model.insert("subagent".to_owned(), Value::Bool(flag));
-            overrides.insert(id.to_owned(), Value::Object(model));
-        }
-        None => {
-            overrides.remove(id);
-        }
-    }
-    if overrides.is_empty() {
-        entry.remove("modelOverrides");
-    } else {
-        entry.insert("modelOverrides".to_owned(), Value::Object(overrides));
-    }
-    if entry.is_empty() {
-        providers.remove(provider);
-    } else {
-        providers.insert(provider.to_owned(), Value::Object(entry));
-    }
-    if providers.is_empty() {
-        if let Some(root) = root.as_object_mut() {
-            root.remove("providers");
-        }
-    } else {
-        root["providers"] = Value::Object(providers);
-    }
-    let mut text = serde_json::to_string_pretty(&root)?;
-    text.push('\n');
-    write_private(path, &text)
+    settings_file::change_object(path, FileKind::Secret, |root| {
+        let mut providers = child(root, "providers");
+        let mut entry = child(&providers, provider);
+        let mut overrides = child(&entry, "modelOverrides");
+        let mut model = child(&overrides, id);
+        match subagent {
+            Some(flag) => model.insert("subagent".to_owned(), Value::Bool(flag)),
+            None => model.remove("subagent"),
+        };
+        put_or_remove(&mut overrides, id, model);
+        put_or_remove(&mut entry, "modelOverrides", overrides);
+        put_or_remove(&mut providers, provider, entry);
+        put_or_remove(root, "providers", providers);
+        Ok(())
+    })
 }
 
-/// `value` as a JSON object; anything else is an empty one (the caller checked the root is an object).
-fn object_of(value: &Value) -> Map<String, Value> {
-    value.as_object().cloned().unwrap_or_default()
+/// Sets `map[key]` to `value`; an empty one is removed instead.
+fn put_or_remove(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
+    if value.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_owned(), Value::Object(value));
+    }
 }
 
 /// The object at `key` of `map`; a missing (or non-object) key is an empty one.
 fn child(map: &Map<String, Value>, key: &str) -> Map<String, Value> {
     map.get(key).and_then(Value::as_object).cloned().unwrap_or_default()
-}
-
-/// `models.json` as JSON: a missing file is `{}`; a file that does not parse is an error (never overwritten blind).
-fn read(path: &Path) -> Result<Value> {
-    match spidair_types::open_shared(path).and_then(std::io::read_to_string) {
-        Ok(text) => {
-            let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
-            Ok(root)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Writes `text` atomically: a temp file next to `path`, then a rename. Mode 0600 on unix (the file may hold keys).
-fn write_private(path: &Path, text: &str) -> Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _lock = spidair_types::lock_for_write(path)?;
-    let tmp = spidair_types::temp_beside(path);
-    let written = {
-        let mut file = create_private(&tmp)?;
-        file.write_all(text.as_bytes())
-    };
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    if let Err(e) = spidair_types::replace_file(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_private(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    Ok(std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?)
-}
-
-#[cfg(not(unix))]
-fn create_private(path: &Path) -> Result<std::fs::File> {
-    Ok(std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?)
 }
 
 #[cfg(test)]
@@ -207,6 +135,18 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_mark_keeps_the_models_other_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        let with = |model: Value| json!({"providers": {"p": {"modelOverrides": {"m": model}}}});
+        let before = with(json!({"contextWindow": 7, "subagent": true}));
+        std::fs::write(&file, before.to_string()).unwrap();
+        set_subagent(&file, "p", "m", None).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value, with(json!({"contextWindow": 7})));
+    }
+
+    #[test]
     fn a_file_that_does_not_parse_is_an_error_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("models.json");
@@ -214,6 +154,17 @@ mod tests {
         assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
         assert_eq!(subagent(&file, "p", "m"), None);
+    }
+
+    /// Only a missing file may be started afresh: a file saved in another encoding holds the operator's providers and keys.
+    #[test]
+    fn a_file_that_is_not_utf_8_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        let latin1 = b"{\"providers\": {\"\xe9\": {\"apiKey\": \"k\"}}}";
+        std::fs::write(&file, latin1).unwrap();
+        assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), latin1);
     }
 
     /// The text of `path` as a reader sees it while writers replace the file: a rename that another writer's rename
@@ -228,30 +179,41 @@ mod tests {
         panic!("{} never read back", path.display());
     }
 
+    /// Sessions mark models at the same time while one reads: every mark stays, and no read sees half a file.
     #[test]
-    fn concurrent_writes_of_one_config_file_all_land() {
+    fn marks_set_at_the_same_time_all_stay() {
+        const SESSIONS: usize = 8;
+        const MARKS: usize = 20;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("models.json");
-        let write = |t: usize, i: usize| {
-            write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
-        };
-        let read = || {
-            let text = read_whole(&path);
-            assert!(is_a_write(&text), "{text:?} is not a whole write");
+        let path = &dir.path().join("models.json");
+        set_subagent(path, "first", "m", Some(true)).unwrap();
+        let read = || drop(serde_json::from_str::<Value>(&read_whole(path)).expect("a whole file"));
+        let mark = |session: usize, mark: usize| {
+            set_subagent(path, "p", &format!("{session}-{mark}"), Some(false)).expect("a mark");
         };
         std::thread::scope(|s| {
-            let write = &write;
-            let read = &read;
-            s.spawn(move || (0..400).for_each(|_| read()));
-            for t in 0..8 {
-                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            s.spawn(move || (0..200).for_each(|_| read()));
+            for session in 0..SESSIONS {
+                s.spawn(move || (0..MARKS).for_each(|n| mark(session, n)));
             }
         });
+        let value: Value = serde_json::from_str(&read_whole(path)).unwrap();
+        let marks = value["providers"]["p"]["modelOverrides"].as_object().unwrap();
+        assert_eq!(marks.len(), SESSIONS * MARKS);
     }
 
-    /// Whether `text` is one of the `t-i` values the concurrent test writes.
-    fn is_a_write(text: &str) -> bool {
-        text.split_once('-')
-            .is_some_and(|(t, i)| t.parse::<usize>().is_ok() && i.parse::<usize>().is_ok())
+    #[test]
+    fn concurrent_marks_of_different_models_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let ids: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+        let mark = |id: &String| set_subagent(&path, "p", id, Some(false)).expect("a concurrent mark");
+        std::thread::scope(|s| {
+            for own in ids.chunks(25) {
+                s.spawn(move || own.iter().for_each(mark));
+            }
+        });
+        let lost: Vec<&String> = ids.iter().filter(|m| subagent(&path, "p", m) != Some(false)).collect();
+        assert_eq!(lost, Vec::<&String>::new());
     }
 }

@@ -181,9 +181,11 @@ fn input_is_not_mutated() {
     let mut sent = SentMessages::default();
     let payload = json!({ "model": "m", "messages": [{ "role": "user", "content": format!("key {OMNI}") }] });
     let before = payload.clone();
-    send(&mut sent, &payload, &known);
-    send(&mut sent, &payload, &known);
+    let (first, _) = send(&mut sent, &payload, &known);
+    let (second, _) = send(&mut sent, &payload, &known);
     assert_eq!(payload, before);
+    assert_eq!(first["messages"][0]["content"], "key [REDACTED:OMNIROUTE_API_KEY]");
+    assert_eq!(second, first, "the same payload sends the same bytes again");
 }
 
 // Not a Node case: clear() on session shutdown drops the record, so the next session starts from scratch.

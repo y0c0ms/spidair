@@ -1,88 +1,23 @@
-//! The Files tab's project search by name: an index of every path under the project root, built on a thread, and the
-//! ranking of a query over it.
+//! The Files tab's name search: the ranking of a query over the paths of a folder (see [`super::index`]).
 //!
-//! The index holds the paths relative to the root (dot files included, `.git` left out, the `.gitignore` and `.ignore`
-//! files honoured), at most [`INDEX_CAP`] of them. A query is matched against each path, lowercased, and the matches
-//! come back in three tiers: a match in the **file name** first (`approval` in `approval.rs`), then a match of **whole
-//! words** of the path (`bust` in `src/bust/mod.rs`, a word bounded by `/`, `.`, `_`, `-` or the ends), then a **loose**
-//! match, where the query's characters occur in order with anything between them. Inside a tier a prefix of the name
-//! comes first, then the shorter path, then the path's own order, so the same query always lists the same way.
+//! A query is matched against each path, lowercased, and the matches come back in three tiers: a match in the **file
+//! name** first (`approval` in `approval.rs`), then a match of **whole words** of the path (`bust` in `src/bust/mod.rs`, a
+//! word bounded by `/`, `.`, `_`, `-` or the ends), then a **loose** match, where the query's characters occur in order with
+//! anything between them. Inside a tier a prefix of the name comes first, then the shorter path, then the path's own
+//! order, so the same query always lists the same way.
+//!
+//! A home folder has a million paths, more than one frame can match. A [`Ranking`] goes through them a slice at a time, as
+//! they arrive, and holds the best [`KEEP`] of the ones it has seen.
 
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::cmp::Ordering;
+use std::time::Instant;
 
-/// Paths one index keeps: past this the walk stops and the index says it was cut short.
-pub const INDEX_CAP: usize = 100_000;
+use super::index::Entry;
 
-/// One path under the project root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    /// The path relative to the root, with `/` separators.
-    pub rel: String,
-    /// `rel` lowercased: what the query is matched against.
-    lower: String,
-    /// Whether the path is a folder.
-    pub dir: bool,
-}
-
-impl Entry {
-    /// The entry of the path `rel` (relative, with `/` separators); `dir` says whether it is a folder.
-    #[must_use]
-    pub fn new(rel: String, dir: bool) -> Self {
-        let lower = rel.to_lowercase();
-        Self { rel, lower, dir }
-    }
-
-    /// The last component of the path, lowercased.
-    fn name(&self) -> &str {
-        self.lower.rsplit('/').next().unwrap_or(self.lower.as_str())
-    }
-}
-
-/// Every path under a project root, as the name search reads them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Index {
-    /// The paths, in the order the walk found them.
-    pub entries: Vec<Entry>,
-    /// Whether the walk stopped at [`INDEX_CAP`] (some paths are not searched).
-    pub truncated: bool,
-}
-
-/// Walks `root` into an index. The walk reads the whole tree, so it belongs on a thread (see [`spawn`]).
-#[must_use]
-pub fn build(root: &Path) -> Index {
-    let mut index = Index::default();
-    let walk = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .add_custom_ignore_filename(".rgignore")
-        .filter_entry(|entry| entry.file_name().to_str() != Some(".git"))
-        .build();
-    for entry in walk.flatten() {
-        if entry.depth() == 0 {
-            continue;
-        }
-        if index.entries.len() >= INDEX_CAP {
-            index.truncated = true;
-            break;
-        }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        let dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-        index.entries.push(Entry::new(rel, dir));
-    }
-    index
-}
-
-/// Builds the index of `root` on a thread and sends it over `tx` when it is done.
-pub fn spawn(root: PathBuf, tx: Sender<Index>) {
-    std::thread::spawn(move || {
-        // The view that asked may be gone (a session switch): nobody is left to take the index, which is fine.
-        let _ = tx.send(build(&root));
-    });
-}
+/// Matches a ranking keeps, the best ones: more rows than anyone scrolls through. The rest are counted.
+pub const KEEP: usize = 1000;
+/// Paths matched between two looks at the clock.
+const STEP: usize = 512;
 
 /// Which part of a path a query matched, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,7 +33,7 @@ pub enum Tier {
 /// One path the query matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
-    /// The index of the path in [`Index::entries`].
+    /// The index of the path in [`super::index::Index::entries`].
     pub at: usize,
     /// How it matched.
     pub tier: Tier,
@@ -106,61 +41,206 @@ pub struct Found {
     pub hit: Vec<usize>,
 }
 
-/// The paths of `entries` the `query` matches and `keep` lets through, best match first. An empty query (after
-/// trimming) matches nothing: the caller shows the folder then.
-#[must_use]
-pub fn rank<F: Fn(&str) -> bool>(query: &str, entries: &[Entry], keep: F) -> Vec<Found> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut found: Vec<(Found, usize)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| keep(entry.rel.as_str()))
-        .filter_map(|(at, entry)| matched(&needle, entry).map(|(tier, rank, hit)| (Found { at, tier, hit }, rank)))
-        .collect();
-    found.sort_by(|(a, rank_a), (b, rank_b)| {
-        let (ea, eb) = (&entries[a.at], &entries[b.at]);
-        (a.tier, rank_a, ea.rel.len(), &ea.rel).cmp(&(b.tier, rank_b, eb.rel.len(), &eb.rel))
-    });
-    found.into_iter().map(|(found, _)| found).collect()
+/// One match while it is being ranked: what decides its place, best first, and the path's index.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    tier: Tier,
+    rank: usize,
+    len: usize,
+    at: usize,
 }
 
-/// How `needle` (lowercase, not empty) matches `entry`: its tier, a rank inside the tier (smaller first), and the
-/// characters that matched. `None` when it does not match at all.
-fn matched(needle: &str, entry: &Entry) -> Option<(Tier, usize, Vec<usize>)> {
-    let name = entry.name();
-    let name_start = entry.lower.len() - name.len();
-    if let Some(at) = name.find(needle) {
-        let from = char_index(&entry.lower, name_start + at);
-        // A prefix of the name ranks first, the rest by where it sits.
-        return Some((Tier::Name, at, span(from, needle)));
+impl Place {
+    /// The order of two matches of `entries`, the better one first.
+    fn cmp(&self, other: &Self, entries: &[Entry]) -> Ordering {
+        let rel = |place: &Self| entries.get(place.at).map(|entry| entry.rel.as_str());
+        (self.tier, self.rank, self.len)
+            .cmp(&(other.tier, other.rank, other.len))
+            .then_with(|| rel(self).cmp(&rel(other)))
     }
-    let word = entry.lower.match_indices(needle).find(|(at, _)| {
-        let before = entry.lower.get(..*at).and_then(|head| head.chars().next_back());
-        let after = entry
-            .lower
-            .get(*at + needle.len()..)
-            .and_then(|tail| tail.chars().next());
-        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
-    });
-    if let Some((at, _)) = word {
-        return Some((Tier::Word, at, span(char_index(&entry.lower, at), needle)));
-    }
-    let mut wanted = needle.chars().peekable();
-    let mut hit = Vec::new();
-    for (index, c) in entry.lower.chars().enumerate() {
-        if wanted.peek() == Some(&c) {
-            hit.push(index);
-            wanted.next();
+}
+
+/// A query on its way through the paths of an index that may still be growing.
+#[derive(Debug, Default)]
+pub struct Ranking {
+    /// The query, trimmed and lowercase. An empty one matches nothing: the caller shows the folder then.
+    needle: String,
+    /// How many of the index's paths were matched.
+    next: usize,
+    /// The best matches so far (no order), and the worst place a new one must beat once there are [`KEEP`].
+    best: Vec<Place>,
+    bar: Option<Place>,
+    /// How many paths matched.
+    total: usize,
+}
+
+impl Ranking {
+    /// The ranking of `query`, at the start of the paths.
+    #[must_use]
+    pub fn new(query: &str) -> Self {
+        Self {
+            needle: query.trim().to_lowercase(),
+            ..Self::default()
         }
     }
-    if wanted.peek().is_some() {
-        return None;
+
+    /// Whether every path of `entries` was matched.
+    #[must_use]
+    pub fn done(&self, entries: &[Entry]) -> bool {
+        self.needle.is_empty() || self.next >= entries.len()
     }
-    let width = hit.last().zip(hit.first()).map_or(0, |(last, first)| last - first);
-    Some((Tier::Loose, width, hit))
+
+    /// How many paths matched so far, the ones past [`KEEP`] included.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Goes on through `entries`, the paths `keep` lets through, until `until` or their end. At least one step is made.
+    pub fn advance(&mut self, entries: &[Entry], keep: impl Fn(&str) -> bool, until: Option<Instant>) {
+        let mut lower = String::new();
+        while !self.done(entries) {
+            let end = (self.next + STEP).min(entries.len());
+            self.step(entries, &keep, end, &mut lower);
+            self.next = end;
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+        }
+    }
+
+    /// Matches the paths from the next one up to `end`. `lower` is the room for a path in lowercase.
+    fn step(&mut self, entries: &[Entry], keep: impl Fn(&str) -> bool, end: usize, lower: &mut String) {
+        for (at, entry) in entries.iter().enumerate().take(end).skip(self.next) {
+            lowercase(&entry.rel, lower);
+            if let Some((tier, rank)) = place(&self.needle, lower).filter(|_| keep(entry.rel.as_str())) {
+                let len = entry.rel.len();
+                self.add(Place { tier, rank, len, at }, entries);
+            }
+        }
+    }
+
+    /// Counts a match, and keeps it when it is one of the best.
+    fn add(&mut self, place: Place, entries: &[Entry]) {
+        self.total += 1;
+        if self.bar.is_some_and(|bar| place.cmp(&bar, entries).is_gt()) {
+            return;
+        }
+        self.best.push(place);
+        if self.best.len() >= KEEP * 4 {
+            self.best.select_nth_unstable_by(KEEP - 1, |a, b| a.cmp(b, entries));
+            self.best.truncate(KEEP);
+            self.bar = self.best.last().copied();
+        }
+    }
+
+    /// The best matches so far, best first, with the characters that matched.
+    #[must_use]
+    pub fn found(&self, entries: &[Entry]) -> Vec<Found> {
+        let mut best = self.best.clone();
+        best.sort_unstable_by(|a, b| a.cmp(b, entries));
+        best.truncate(KEEP);
+        let mut lower = String::new();
+        best.into_iter()
+            .filter_map(|place| {
+                lowercase(&entries.get(place.at)?.rel, &mut lower);
+                Some(Found {
+                    at: place.at,
+                    tier: place.tier,
+                    hit: hits(&self.needle, &lower, place),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The paths of `entries` the `query` matches and `keep` lets through, best match first (the best [`KEEP`]).
+#[must_use]
+pub fn rank<F: Fn(&str) -> bool>(query: &str, entries: &[Entry], keep: F) -> Vec<Found> {
+    let mut ranking = Ranking::new(query);
+    ranking.advance(entries, keep, None);
+    ranking.found(entries)
+}
+
+/// Writes `text` in lowercase into `out`, whose memory is used again for the next path.
+fn lowercase(text: &str, out: &mut String) {
+    out.clear();
+    if text.is_ascii() {
+        out.push_str(text);
+        out.make_ascii_lowercase();
+    } else {
+        out.push_str(&text.to_lowercase());
+    }
+}
+
+/// The byte the file name of the path `lower` starts at.
+fn name_start(lower: &str) -> usize {
+    lower.rfind('/').map_or(0, |at| at + 1)
+}
+
+/// The byte `needle` starts at in `lower`, inside the file name.
+fn in_name(needle: &str, lower: &str) -> Option<usize> {
+    let start = name_start(lower);
+    Some(start + lower.get(start..)?.find(needle)?)
+}
+
+/// How `needle` matches the path `lower` (both lowercase, the needle not empty): its tier, and a rank inside the tier,
+/// smaller first. `None` when it does not match at all.
+fn place(needle: &str, lower: &str) -> Option<(Tier, usize)> {
+    // A prefix of the name ranks first; the rest are equal, so that the shorter path decides (`.pdf` in a home folder
+    // lists the near files, not every deep one with a short name).
+    if let Some(at) = in_name(needle, lower) {
+        return Some((Tier::Name, usize::from(at > name_start(lower))));
+    }
+    if let Some(at) = word(needle, lower) {
+        return Some((Tier::Word, at));
+    }
+    let (first, last) = loose(needle, lower, |_| {})?;
+    Some((Tier::Loose, last - first))
+}
+
+/// The byte `needle` starts at in `lower` as a run of whole words.
+fn word(needle: &str, lower: &str) -> Option<usize> {
+    lower
+        .match_indices(needle)
+        .find(|(at, _)| {
+            let before = lower.get(..*at).and_then(|head| head.chars().next_back());
+            let after = lower.get(*at + needle.len()..).and_then(|tail| tail.chars().next());
+            before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+        })
+        .map(|(at, _)| at)
+}
+
+/// Finds the characters of `needle` in order in `lower`, and tells `each` the index of every one. The first and the last
+/// of them, or `None` when one is missing.
+fn loose(needle: &str, lower: &str, mut each: impl FnMut(usize)) -> Option<(usize, usize)> {
+    let mut wanted = needle.chars();
+    let mut want = wanted.next()?;
+    let mut first = None;
+    for (index, c) in lower.chars().enumerate() {
+        if c == want {
+            each(index);
+            let first = *first.get_or_insert(index);
+            match wanted.next() {
+                Some(next) => want = next,
+                None => return Some((first, index)),
+            }
+        }
+    }
+    None
+}
+
+/// The characters of the path `lower` that `needle` matched as `place` says.
+fn hits(needle: &str, lower: &str, place: Place) -> Vec<usize> {
+    match place.tier {
+        Tier::Name => in_name(needle, lower).map_or_else(Vec::new, |at| span(char_index(lower, at), needle)),
+        Tier::Word => span(char_index(lower, place.rank), needle),
+        Tier::Loose => {
+            let mut hit = Vec::new();
+            loose(needle, lower, |index| hit.push(index));
+            hit
+        }
+    }
 }
 
 /// The characters from `from` (a character index) that a `needle` of `needle`'s length covers.
@@ -271,27 +351,75 @@ mod tests {
     }
 
     #[test]
-    fn build_lists_the_tree_relative_and_leaves_out_git() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("src")).expect("mkdir");
-        std::fs::create_dir_all(root.join(".git")).expect("mkdir");
-        std::fs::write(root.join("src/main.rs"), "").expect("write");
-        std::fs::write(root.join(".env.example"), "").expect("write");
-        std::fs::write(root.join(".git/HEAD"), "").expect("write");
-        std::fs::write(root.join(".ignore"), "ignored.log\n").expect("write");
-        std::fs::write(root.join("ignored.log"), "").expect("write");
-        let index = build(root);
-        let rels: Vec<&str> = index.entries.iter().map(|e| e.rel.as_str()).collect();
-        assert!(rels.contains(&"src/main.rs"), "{rels:?}");
-        assert!(rels.contains(&"src"), "folders are searched too");
-        assert!(rels.contains(&".env.example"), "dot files are kept");
-        assert!(
-            !rels.iter().any(|rel| rel.starts_with(".git")),
-            "git is left out: {rels:?}"
+    fn an_extension_lists_the_shorter_path_first_whatever_the_length_of_the_name() {
+        let entries = index_of(&["src/work/copy/papers/ucc.pdf", "Downloads/timetable.pdf"]);
+        let found = rank(".pdf", &entries, |_| true);
+        assert_eq!(
+            names(&entries, &found),
+            ["Downloads/timetable.pdf", "src/work/copy/papers/ucc.pdf"]
         );
-        assert!(!rels.contains(&"ignored.log"), "the .ignore file is honoured: {rels:?}");
-        assert!(!index.truncated);
-        assert!(index.entries.iter().any(|e| e.rel == "src" && e.dir));
+        assert_eq!(found[0].hit, [19, 20, 21, 22]);
+    }
+
+    #[test]
+    fn a_name_that_starts_with_the_query_comes_before_a_shorter_path() {
+        let entries = index_of(&["docs/my-report.md", "docs/report-of-the-year.md"]);
+        let found = rank("report", &entries, |_| true);
+        assert_eq!(
+            names(&entries, &found),
+            ["docs/report-of-the-year.md", "docs/my-report.md"]
+        );
+    }
+
+    #[test]
+    fn letters_close_together_rank_before_letters_far_apart_wherever_they_are() {
+        // `p` and `f` are two characters apart in the first path and six in the second, which is shorter and earlier.
+        let entries = index_of(&["docs/crates/p/f.rs", "panel/files.rs"]);
+        let found = rank("pf", &entries, |_| true);
+        assert_eq!(names(&entries, &found), ["docs/crates/p/f.rs", "panel/files.rs"]);
+    }
+
+    /// The best thousand are the right ones in whatever order the paths arrive. `report-0998.txt` arrives last here, when
+    /// the ranking has already thrown the worst ones away: it has a place in the list, though near the end of it.
+    #[test]
+    fn a_match_that_arrives_late_still_takes_its_place_among_the_best_thousand() {
+        let best: Vec<String> = (0..1000).map(|i| format!("d/report-{i:04}.txt")).collect();
+        for stride in 1..=40 {
+            // 4001 is prime, so each stride visits every number once, 998 as the last one.
+            let entries: Vec<Entry> = (1..=4001)
+                .map(|i| Entry::new(format!("d/report-{:04}.txt", (i * stride * 97 + 998) % 4001), false))
+                .collect();
+            assert_eq!(entries[4000].rel, "d/report-0998.txt");
+            let found = rank("report", &entries, |_| true);
+            assert_eq!(names(&entries, &found), best, "stride {stride}");
+        }
+    }
+
+    /// A ranking that stops at every step and sees the paths in batches ends with what one pass gives, and it keeps the
+    /// best thousand while it counts them all.
+    #[test]
+    fn a_ranking_in_slices_over_a_growing_index_ends_as_one_pass_does() {
+        let mut all: Vec<Entry> = (0..9000)
+            .map(|i| Entry::new(format!("d{}/Report-{:04}.txt", i % 13, (i * 7919) % 9000), false))
+            .collect();
+        all.push(Entry::new("deep/down/report".into(), true));
+        let whole = rank("report", &all, |_| true);
+        assert_eq!(whole.len(), KEEP);
+        assert_eq!(
+            all[whole[0].at].rel, "deep/down/report",
+            "the last path read is the best match"
+        );
+
+        let mut ranking = Ranking::new(" Report ");
+        let mut steps = 0;
+        for end in [10, 700, 4000, all.len()] {
+            while !ranking.done(&all[..end]) {
+                ranking.advance(&all[..end], |_| true, Some(Instant::now()));
+                steps += 1;
+            }
+        }
+        assert!(steps > 10, "each call stops at the clock: {steps}");
+        assert_eq!(ranking.found(&all), whole);
+        assert_eq!(ranking.total(), all.len());
     }
 }

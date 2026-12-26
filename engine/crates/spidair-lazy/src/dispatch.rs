@@ -60,6 +60,25 @@ pub(crate) fn announcement(bundles: &[&str], new: &[ToolDef], already: &[String]
     format!("[spidair] {line}{how}\n\n{blocks}")
 }
 
+/// The bundles and the new tools an [`announcement`] names, read back from its text: a session's file holds the notice of each
+/// load a prompt made. Empty lists for a text that is none.
+pub fn announced(text: &str) -> (Vec<&str>, Vec<&str>) {
+    let after = |lead: &str| -> Vec<&str> {
+        // The names end with the sentence: neither an id nor a tool's name holds ". ".
+        text.lines()
+            .next()
+            .and_then(|line| line.strip_prefix("[spidair] ")?.split_once(lead))
+            .map(|(_, rest)| {
+                rest.split_once(". ")
+                    .map_or(rest, |(names, _)| names)
+                    .split(", ")
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (after("Bundles loaded: "), after("Tools loaded: "))
+}
+
 /// The `arguments` of a `use_tool` call: an object, a JSON object string, or nothing (an empty object).
 pub(crate) fn tool_arguments(raw: Option<&Value>) -> Result<Value, String> {
     let value = match raw {
@@ -229,6 +248,29 @@ mod tests {
             "[spidair] Bundles loaded: mcp. Already loaded: mcp__server__one. They are in your tool list now: call \
              each one by name."
         );
+    }
+
+    #[test]
+    fn an_announcement_names_its_load_to_a_later_process() {
+        let def = |name: &str| ToolDef {
+            name: name.into(),
+            description: "Loads. Tools loaded: none. ".into(),
+            ..Default::default()
+        };
+        for via_use_tool in [true, false] {
+            let text = announcement(
+                &["web", "mcp"],
+                &[def("web_search"), def("mcp__a__b")],
+                &["old".into()],
+                via_use_tool,
+            );
+            assert_eq!(announced(&text), (vec!["web", "mcp"], vec!["web_search", "mcp__a__b"]));
+        }
+        let single = announcement(&[], &[def("web_search")], &[], true);
+        assert_eq!(announced(&single), (vec![], vec!["web_search"]));
+        let none_runs = "[spidair] Bundles loaded: web. No tool of them can run on this machine.";
+        assert_eq!(announced(none_runs), (vec!["web"], vec![]));
+        assert_eq!(announced("Bundles loaded: web. "), (vec![], vec![]), "not a notice");
     }
 
     #[test]

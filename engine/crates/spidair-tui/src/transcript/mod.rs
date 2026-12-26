@@ -6,18 +6,22 @@
 //! are revealed smoothly with [`StreamReveal`](spidair_anim::StreamReveal): call [`Transcript::tick`] before drawing
 //! and wake up at [`Transcript::next_deadline`].
 //!
-//! Scrolling: at the bottom the view follows new output; scrolled up, it stays on the lines it shows while new
-//! output arrives below.
+//! Scrolling: at the bottom the view follows new output; scrolled up, it stays on the text it shows whatever arrives and
+//! whatever the size, and a button at its foot says that something new came in below (see [`place`]).
 
 mod ask;
 mod bar;
 mod block;
 mod brief;
 mod card;
+mod ending;
 mod find;
 mod history;
 #[cfg(test)]
 mod history_tests;
+mod place;
+#[cfg(test)]
+mod place_tests;
 mod shell;
 mod subagent;
 mod thinking;
@@ -34,12 +38,17 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Value, json};
 use spidair_anim::FRAME_CAP;
-use spidair_types::{AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, StopReason, ToolOutput};
+use spidair_types::{
+    AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, RequestWait, StopReason, ToolOutput, ids,
+    without_voice_note,
+};
 
 pub(crate) use self::block::image_label;
 use self::block::{Block, Ctx, Kind, Reveal, content_text};
 use self::find::Finds;
-use self::history::HISTORY_SCREENS;
+use self::history::Older;
+pub use self::history::{OlderHistory, OlderPiece};
+use self::place::Place;
 use self::thinking::{ThinkingStyle, next_step_ms};
 use self::tool::Tool;
 use crate::component::Component;
@@ -85,13 +94,15 @@ struct View {
 /// The conversation view.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent view switches: thinking, tool output, the scrollbar and the armed stop hint"
+    reason = "independent view switches: thinking, tool output, the scrollbar, the news below and the armed stop hint"
 )]
 pub struct Transcript {
     blocks: Vec<Block>,
     /// The older history of a resumed session, as the events it was read as, in order: all of it precedes every block.
     /// It is turned into blocks only when the view needs it (see [`Transcript::load_history`]).
     pending: Vec<AgentEvent>,
+    /// What came before `pending`, still where it is stored (see [`Transcript::set_older`]).
+    older: Option<Older>,
     /// Blocks that history added in front of the others, in all (see [`Transcript::prepended`]).
     prepended: usize,
     /// Block of each tool call id.
@@ -100,6 +111,8 @@ pub struct Transcript {
     message: Vec<Option<usize>>,
     /// Blocks whose text is still being revealed.
     live: Vec<usize>,
+    /// The block of the model request that waits now, and its wait (see [`Transcript::wait_started`]).
+    wait: Option<(usize, RequestWait)>,
     /// When the reveal started moving: its frames are on a [`FRAME_CAP`] grid from here.
     epoch: Instant,
     now: Instant,
@@ -113,6 +126,12 @@ pub struct Transcript {
     /// The widest diagram that stays a placeholder (see [`Transcript::set_diagram_cap`]).
     diagram_cap: u16,
     scroll: Scroll,
+    /// The text a scrolled-up view keeps on its top row (see [`Transcript::hold_place`]).
+    place: Option<Place>,
+    /// Something new came in below a view that does not show the end (see [`Transcript::note_news`]).
+    news: bool,
+    /// The row of the "new messages" button the last render drew.
+    news_row: Option<Rect>,
     view: Option<View>,
     /// The layout row (block, line) each screen row of the last render drew (see [`Transcript::row_key`]).
     keys: Vec<(usize, usize)>,
@@ -144,10 +163,12 @@ impl Transcript {
         Self {
             blocks: Vec::new(),
             pending: Vec::new(),
+            older: None,
             prepended: 0,
             tools: HashMap::new(),
             message: Vec::new(),
             live: Vec::new(),
+            wait: None,
             epoch: Instant::now(),
             now: Instant::now(),
             show_thinking: false,
@@ -161,6 +182,9 @@ impl Transcript {
             theme: Theme::default(),
             diagram_cap: u16::MAX,
             scroll: Scroll::Tail,
+            place: None,
+            news: false,
+            news_row: None,
             view: None,
             keys: Vec::new(),
             bar: false,
@@ -170,7 +194,8 @@ impl Transcript {
     }
 
     /// Blocks that history added in front of the others, in all. A block index taken at count `n` is `k` blocks further
-    /// on once `prepended()` has grown by `k`, so whoever keeps block indices (a selection) shifts them by the difference.
+    /// on once `prepended()` has grown by `k` (less once it has shrunk: old history was dropped again), so whoever keeps
+    /// block indices (a selection) shifts them by the difference.
     pub fn prepended(&self) -> usize {
         self.prepended
     }
@@ -182,7 +207,7 @@ impl Transcript {
 
     /// True before the first block (and before any history waiting to become one).
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.pending.is_empty()
+        self.blocks.is_empty() && !self.has_history()
     }
 
     /// The widest mermaid diagram the transcript draws as a placeholder (see [`Transcript::set_diagram_cap`]).
@@ -212,12 +237,19 @@ impl Transcript {
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::MessageStart { .. }
             | AgentEvent::QueueUpdate { .. }
+            | AgentEvent::Compacted
             // A job's output line is for the Jobs tab, not the transcript.
             | AgentEvent::JobProgress { .. }
-            | AgentEvent::JobPid { .. } => {}
+            | AgentEvent::JobPid { .. }
+            // A repair or a local summary shows as the notice the retry carries (a custom message), not as the blocks it replaced.
+            | AgentEvent::SessionRepairs { .. }
+            | AgentEvent::SessionDrop { .. }
+            | AgentEvent::SessionCompaction { .. } => {}
             AgentEvent::MessageUpdate {
                 assistant_message_event: e,
             } => self.stream(e),
+            AgentEvent::RequestWait { wait } => self.wait_started(wait),
+            AgentEvent::RequestWaitEnd { resumed, waited_ms } => self.wait_ended(*resumed, *waited_ms),
             AgentEvent::MessageEnd { message } => self.message_end(message),
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
@@ -248,9 +280,18 @@ impl Transcript {
             AgentEvent::JobStarted { job_id, summary, .. } => {
                 self.add(Kind::Label(format!("job {job_id} started: {summary}"), Token::Muted));
             }
-            AgentEvent::JobFinished { job_id, result, .. } => {
+            AgentEvent::JobFinished {
+                job_id,
+                result,
+                cancelled,
+                ..
+            } => {
                 let mut tool = Tool::finished("job", json!({}), result.clone());
-                let verb = if result.is_error { "failed" } else { "finished" };
+                let verb = match (*cancelled, result.is_error) {
+                    (true, _) => "cancelled",
+                    (false, true) => "failed",
+                    (false, false) => "finished",
+                };
                 tool.title = Some(format!("job {job_id} {verb}"));
                 self.add(Kind::Tool(Box::new(tool)));
             }
@@ -382,9 +423,12 @@ impl Transcript {
         let n = usize::try_from(lines.unsigned_abs()).unwrap_or(usize::MAX);
         if lines < 0 {
             self.reveal_above(view.width, view.height, n + usize::from(view.height));
-            let (block, line) = self.top_row(view.width, view.height);
-            let (block, line) = self.up(block, line, n, view.width);
-            self.scroll = Scroll::At { block, line };
+            let top = self.top_row(view.width, view.height);
+            let (block, line) = self.up(top.0, top.1, n, view.width);
+            // With nothing above to show the view did not move: it goes on following.
+            if (block, line) != top {
+                self.scroll = Scroll::At { block, line };
+            }
         } else if lines > 0 && self.scroll != Scroll::Tail {
             let (block, line) = self.top_row(view.width, view.height);
             self.down(block, line, n, view);
@@ -417,18 +461,19 @@ impl Transcript {
         self.scroll == Scroll::Tail
     }
 
-    /// The top row the view shows: its scroll position, or at the tail the top of the last render (the tail's top at
-    /// `width` and `height` before the first one).
+    /// The top row the view shows: its scroll position (see [`Transcript::shown_top`]), or at the tail the top of the last
+    /// render (the tail's top at `width` and `height` before the first one).
     fn top_row(&mut self, width: u16, height: u16) -> (usize, usize) {
         match (self.scroll, self.view) {
-            (Scroll::At { block, line }, _) => (block, line),
             (Scroll::Tail, Some(view)) => view.top,
-            (Scroll::Tail, None) => self.tail_top(width, height),
+            _ => self.shown_top(width, height),
         }
     }
 
     fn page(&self) -> i32 {
-        self.view.map_or(1, |v| i32::from(v.height.saturating_sub(1).max(1)))
+        let button = u16::from(self.news_row.is_some());
+        self.view
+            .map_or(1, |v| i32::from(v.height.saturating_sub(1 + button).max(1)))
     }
 
     fn stream(&mut self, e: &AssistantEvent) {
@@ -469,13 +514,50 @@ impl Transcript {
         }
     }
 
+    /// The model request waits for a usage window or a refusal: one notice says why and until when. The next refusals of
+    /// the same request change that notice, so hours of waiting leave one block, not one per try.
+    fn wait_started(&mut self, wait: &RequestWait) {
+        let kind = Kind::Notice(wait.notice(ids::now_ms(), "Esc"), Token::Warning);
+        let block = match &self.wait {
+            Some((i, _)) => {
+                let i = *i;
+                self.set_block(i, kind);
+                i
+            }
+            None => self.add(kind),
+        };
+        self.wait = Some((block, wait.clone()));
+    }
+
+    /// The wait is over: its notice says how long it took and whether the turn went on.
+    fn wait_ended(&mut self, resumed: bool, waited_ms: u64) {
+        if let Some((block, wait)) = self.wait.take() {
+            let text = wait.outcome(resumed, waited_ms);
+            self.set_block(block, Kind::Notice(vec![text], Token::Dim));
+        }
+    }
+
+    /// Shows `kind` in place of what block `i` holds.
+    fn set_block(&mut self, i: usize, kind: Kind) {
+        self.find_stale();
+        self.note_news(i);
+        if let Some(block) = self.blocks.get_mut(i) {
+            block.kind = kind;
+            block.reset();
+        }
+    }
+
     fn message_end(&mut self, message: &Message) {
         match message {
             Message::Assistant(a) => self.assistant_end(a),
             Message::User(u) => {
-                let text = content_text(&u.content.to_blocks());
-                let (user, brief) = brief::split(&text);
-                self.add(Kind::User(user.to_owned(), brief));
+                let mut blocks = u.content.to_blocks();
+                // The voice note in front of a spoken message is for the model, not for the screen.
+                if let Some(ContentBlock::Text(first)) = blocks.first_mut() {
+                    first.text = without_voice_note(&first.text).to_owned();
+                }
+                let brief = brief::take(&mut blocks);
+                self.add(Kind::User(content_text(&blocks), brief));
             }
             Message::ToolResult(r) => {
                 let output = ToolOutput {
@@ -563,7 +645,9 @@ impl Transcript {
     fn add(&mut self, kind: Kind) -> usize {
         self.find_stale();
         self.blocks.push(Block::new(kind));
-        self.blocks.len() - 1
+        let i = self.blocks.len() - 1;
+        self.note_news(i);
+        i
     }
 
     fn map_content(&mut self, content_index: usize, block: usize) {
@@ -597,6 +681,8 @@ impl Transcript {
             f(t);
         }
         block.invalidate();
+        self.note_news(i);
+        let block = &self.blocks[i];
         // A running call keeps its clock (spinner and time) moving: it stays in the live list until it ends.
         let running = matches!(&block.kind, Kind::Tool(t) if t.is_running());
         if running && !self.live.contains(&i) {
@@ -686,6 +772,7 @@ impl Transcript {
         }
         r.shown = n;
         block.invalidate();
+        self.note_news(i);
         (true, behind)
     }
 
@@ -698,6 +785,11 @@ impl Transcript {
 
     /// Height of block `i` at `width`, laying it out when needed.
     fn block_height(&mut self, i: usize, width: u16) -> usize {
+        self.block_lines(i, width).len()
+    }
+
+    /// The lines of block `i` at `width`, laid out when needed.
+    fn block_lines(&mut self, i: usize, width: u16) -> &[Line<'static>] {
         let expanded = self.tools_expanded || self.widened(i);
         let ctx = Ctx {
             theme: &self.theme,
@@ -710,7 +802,7 @@ impl Transcript {
             tools_expanded: expanded,
             stop_armed: self.stop_armed,
         };
-        self.blocks[i].lines(&ctx).len()
+        self.blocks[i].lines(&ctx)
     }
 
     /// The position `n` lines above (`block`, `line`), stopping at the top.
@@ -891,21 +983,19 @@ impl Component for Transcript {
             self.reset(|_| true);
         }
         self.drawn_bar = None;
+        self.news_row = None;
         if area.width == 0 || area.height == 0 {
             return;
         }
         let height = area.height;
-        self.reveal_above(area.width, height, usize::from(height) * HISTORY_SCREENS);
+        self.fit_history(area.width, height);
         let (width, bar) = self.text_width(area.width, height);
         self.bar = bar;
-        let scroll = self.scroll;
-        let top = match scroll {
-            Scroll::At { block, line } if self.fills(block, line, width, height) => (block, line),
-            _ => {
-                self.scroll = Scroll::Tail;
-                self.tail_top(width, height)
-            }
-        };
+        self.hold_place(width);
+        let top = self.shown_top(width, height);
+        // News is what the screen does not show. The button gets a row of its own, so it covers no text.
+        self.news = self.has_news() && self.fills(top.0, top.1, width, height.saturating_add(1));
+        let rows = height - u16::from(self.news && height > 1);
         self.view = Some(View { width, height, top });
         // A search that ran before the view had a width (the first frame after ctrl+f) placed no match: place it now.
         if self.find.as_ref().is_some_and(|finds| finds.at.is_none()) {
@@ -913,7 +1003,7 @@ impl Component for Transcript {
         }
         let first = top.0.min(self.blocks.len());
         self.keys.clear();
-        let (mut y, end) = (area.y, area.y + height);
+        let (mut y, end) = (area.y, area.y + rows);
         for i in first..self.blocks.len() {
             if y >= end {
                 break;
@@ -953,6 +1043,9 @@ impl Component for Transcript {
                 }
                 y += 1;
             }
+        }
+        if rows < height {
+            self.draw_news_button(Rect::new(area.x, end, width, 1), buf, theme);
         }
         if bar {
             // The bar follows the scroll: the thumb is the screen's window over the whole conversation.

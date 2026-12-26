@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spidair_agent::{Agent, AgentConfig};
-use spidair_testkit::mock_anthropic::Reply;
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
-use super::harness::{Hang, mock_rig, start, start_model};
+use super::harness::{Hang, mock_rig, real_provider, start, start_model};
 
 #[tokio::test]
 async fn get_state_on_a_fresh_session_has_pis_fields() {
@@ -91,29 +91,42 @@ async fn get_last_assistant_text_returns_the_reply() {
 
 #[tokio::test]
 async fn get_session_stats_counts_messages_and_sums_usage() {
-    let (mut rig, _mock) = mock_rig(vec![Reply::Text("hello world".into())]).await;
-    rig.client.send(r#"{"type":"prompt","message":"hi"}"#).await;
-    rig.client.until_settled().await;
+    let mock = MockAnthropic::start(vec![Reply::Text("hello world".into()), Reply::Text("again".into())]).await;
+    // $1 per output token and nothing else, so the cost is the number of output tokens.
+    let mut model = start_model(&mock.base_url());
+    model.cost.output = 1_000_000.0;
+    let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
+    let mut rig = start(agent, &mock.base_url(), None);
+    for prompt in [
+        r#"{"type":"prompt","message":"hi"}"#,
+        r#"{"type":"prompt","message":"more"}"#,
+    ] {
+        rig.client.call_until_settled(prompt).await;
+    }
 
     let messages = rig.client.call(r#"{"type":"get_messages"}"#).await;
-    let usage = messages["data"]["messages"][1]["usage"].clone();
     let stats = rig.client.call(r#"{"id":"st","type":"get_session_stats"}"#).await;
     assert_eq!(stats["command"], "get_session_stats");
     let data = &stats["data"];
     assert_eq!(data["sessionId"], "test-session");
-    assert_eq!(data["userMessages"], 1);
-    assert_eq!(data["assistantMessages"], 1);
+    assert_eq!(data["userMessages"], 2);
+    assert_eq!(data["assistantMessages"], 2);
     assert_eq!(data["toolCalls"], 0);
     assert_eq!(data["toolResults"], 0);
-    assert_eq!(data["totalMessages"], 2);
-    assert_eq!(data["tokens"]["input"], usage["input"]);
-    assert_eq!(data["tokens"]["output"], usage["output"]);
-    let total = ["input", "output", "cacheRead", "cacheWrite"]
-        .iter()
-        .map(|k| usage[*k].as_u64().unwrap_or(0))
-        .sum::<u64>();
-    assert_eq!(data["tokens"]["total"], total);
-    assert!(data["cost"].is_number());
+    assert_eq!(data["totalMessages"], 4);
+    // The mock reports no uncached input and 5 output tokens per reply; the cache split is read off each message.
+    assert_eq!(data["tokens"]["input"], 0);
+    assert_eq!(data["tokens"]["output"], 10);
+    let sum = |key: &str| {
+        [1, 3]
+            .iter()
+            .map(|i| messages["data"]["messages"][*i]["usage"][key].as_u64().expect("usage"))
+            .sum::<u64>()
+    };
+    assert_eq!(data["tokens"]["cacheRead"], sum("cacheRead"));
+    assert_eq!(data["tokens"]["cacheWrite"], sum("cacheWrite"));
+    assert_eq!(data["tokens"]["total"], 10 + sum("cacheRead") + sum("cacheWrite"));
+    assert_eq!(data["cost"], 10.0);
     assert!(data.get("contextUsage").is_none());
 }
 
@@ -128,5 +141,46 @@ async fn abort_retry_and_get_commands_answer_without_state() {
         rig.client.call(r#"{"id":"c","type":"get_commands"}"#).await,
         json!({"id": "c", "type": "response", "command": "get_commands", "success": true,
                "data": {"commands": []}})
+    );
+}
+
+/// The client closed its reading end and keeps the other one open: the server must end, not serve nobody for ever.
+#[tokio::test]
+async fn a_server_whose_output_is_gone_ends_although_its_input_is_open() {
+    use tokio::io::AsyncWriteExt as _;
+    let model = start_model("http://unused.invalid");
+    let agent = Agent::new(AgentConfig::new(Arc::new(Hang), model));
+    let host = super::harness::Recording::new("http://unused.invalid");
+    let info = spidair_rpc::ServeInfo {
+        session_id: "s".into(),
+        session_file: None,
+        session_name: None,
+    };
+    let (mut input, server_input) = tokio::io::duplex(1 << 16);
+    let (output, server_output) = tokio::io::duplex(1 << 16);
+    drop(output);
+    let asks = tokio::sync::mpsc::unbounded_channel().1;
+    let reader = tokio::io::BufReader::new(server_input);
+    let serving = tokio::spawn(spidair_rpc::serve(
+        agent,
+        info,
+        Arc::new(host),
+        asks,
+        reader,
+        server_output,
+    ));
+    // The failed write is seen after the command that comes next.
+    let ended = async {
+        while !serving.is_finished() {
+            let _ = input.write_all(b"{\"type\":\"get_state\"}\n").await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the server ends");
+    assert!(
+        serving.await.expect("no panic").is_err(),
+        "the failed write is reported"
     );
 }

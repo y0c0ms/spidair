@@ -7,13 +7,13 @@
 //! touching it for [`LOCK_STALE`]) and replaces the file atomically with mode 0600 — the rules `spidair/src/oauth.rs`
 //! follows for the engine's own logins. Messages name the provider, never a token.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
+use spidair_types::settings_file::{FileKind, write_whole};
 use spidair_types::{CancelToken, Secret};
 
 use super::excerpt;
@@ -150,7 +150,8 @@ fn stored_login(path: &Path) -> Result<Option<Login>, SearchError> {
 
 /// The login of `auth.json` refreshed under Pi's lock, as `spidair/src/oauth.rs` does it: the expiry is re-read
 /// under the lock (a login another process refreshed is taken as it is), the lock is touched before the request, and
-/// the new login is written back before the lock is released, so a rotated refresh token is never lost.
+/// the new login is written back before the lock is released, so a rotated refresh token is never lost. A cancel ends the
+/// caller's wait, not a refresh that is under way: the server may have rotated the token already.
 async fn refreshed(
     client: &reqwest::Client,
     token_url: &str,
@@ -158,10 +159,11 @@ async fn refreshed(
     cancel: &CancelToken,
 ) -> Result<Token, SearchError> {
     let (path, url) = (auth_file.to_owned(), token_url.to_owned());
-    let (client, cancel) = (client.clone(), cancel.clone());
+    let client = client.clone();
+    let stop = cancel.clone();
     // The lock is a blocking wait; the token request runs on the runtime while the lock is held.
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    let refresh = tokio::task::spawn_blocking(move || {
         let lock = Lock::acquire(&path)?;
         let mut map = read_store(&path)?;
         let login = map
@@ -172,35 +174,33 @@ async fn refreshed(
             return login.token();
         }
         lock.keep_fresh()?;
-        if cancel.is_cancelled() {
+        if stop.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        let fresh = handle.block_on(refresh(&client, &url, &login.refresh, &cancel))?;
+        let mut fresh = handle.block_on(refresh(&client, &url, &login.refresh))?;
+        if fresh.account_id.is_none() {
+            fresh.account_id.clone_from(&login.account_id);
+        }
         map.insert(PROVIDER.to_owned(), fresh.to_value());
         write_store(&path, &map)?;
         fresh.token()
-    })
-    .await
-    .map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
+    });
+    let done = tokio::select! {
+        done = refresh => done,
+        () = cancel.cancelled() => return Err(SearchError::Cancelled),
+    };
+    done.map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
 }
 
 /// A new login from `refresh` (the refresh token is rotated: the old one stops working).
-async fn refresh(
-    client: &reqwest::Client,
-    token_url: &str,
-    refresh: &Secret,
-    cancel: &CancelToken,
-) -> Result<Login, SearchError> {
+async fn refresh(client: &reqwest::Client, token_url: &str, refresh: &Secret) -> Result<Login, SearchError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.0.as_str()),
         ("client_id", CLIENT_ID),
     ];
-    let sent = tokio::select! {
-        () = cancel.cancelled() => return Err(SearchError::Cancelled),
-        sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send() => sent,
-    };
-    let response = sent.map_err(|e| http_error(&e))?;
+    let sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send();
+    let response = sent.await.map_err(|e| http_error(&e))?;
     let status = response.status();
     let body = response.text().await.map_err(|e| http_error(&e))?;
     if !status.is_success() {
@@ -308,6 +308,8 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
+                // The engine's own copy of this lock leaves an `owner` file inside the folder.
+                let _ = std::fs::remove_file(dir.join("owner"));
                 let _ = std::fs::remove_dir(dir);
                 Ok(std::fs::create_dir(dir).is_ok())
             }
@@ -372,25 +374,10 @@ fn read_store(path: &Path) -> Result<Map<String, Value>, SearchError> {
     }
 }
 
-/// Writes `map` to `path` atomically (a temp file in the same folder, then a rename), readable by the owner only.
+/// Replaces `path` by `map` in one rename, readable by the owner only. The caller holds the lock.
 fn write_store(path: &Path, map: &Map<String, Value>) -> Result<(), SearchError> {
-    let text = serde_json::to_string_pretty(map).map_err(|e| SearchError::Unavailable(format!("auth.json: {e}")))?;
-    write_file(path, &text)
-}
-
-fn write_file(path: &Path, text: &str) -> Result<(), SearchError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| store_error(&e))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(&e))?;
-    tmp.write_all(text.as_bytes()).map_err(|e| store_error(&e))?;
-    tmp.as_file().sync_all().map_err(|e| store_error(&e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600)).map_err(|e| store_error(&e))?;
-    }
-    tmp.persist(path).map_err(|e| store_error(&e.error))?;
-    Ok(())
+    let text = format!("{:#}", Value::Object(map.clone()));
+    write_whole(path, &text, FileKind::Secret).map_err(|e| store_error(&e))
 }
 
 /// A file failure about `auth.json`, named as such and never carrying a value.

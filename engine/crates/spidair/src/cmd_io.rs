@@ -11,10 +11,15 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use spidair_tui::app::UiRequest;
+use spidair_tui::settings::pins;
 use spidair_tui::widgets::Level;
+use spidair_types::settings_file::{self, FileKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::compact_host::{SharedSession, lock};
+
+/// The settings file in the agent dir.
+const SETTINGS_FILE: &str = "settings.json";
 
 /// Shows `text` as a notice.
 fn notify(ui: &UnboundedSender<UiRequest>, text: impl Into<String>, level: Level) {
@@ -39,6 +44,7 @@ fn export_session(session: Option<&SharedSession>, path: &str) -> Result<PathBuf
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     if Path::new(path).extension().is_some_and(|e| e == "jsonl") {
         let out = cwd.join(path);
+        refuse_own_file(&file, &out)?;
         std::fs::copy(&file, &out).map_err(|e| e.to_string())?;
         return Ok(out);
     }
@@ -48,8 +54,20 @@ fn export_session(session: Option<&SharedSession>, path: &str) -> Result<PathBuf
     } else {
         cwd.join(path)
     };
+    refuse_own_file(&file, &out)?;
     std::fs::write(&out, session_html(&file)?).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// An export onto the session's own file, by whatever name (a link, a hard link), would empty it before it is read.
+fn refuse_own_file(file: &Path, out: &Path) -> Result<(), String> {
+    if same_file::is_same_file(file, out).unwrap_or(false) {
+        return Err(format!(
+            "{} is this session's own file: choose another name",
+            out.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The session's file, which must exist: an unsaved session has nothing to export.
@@ -259,7 +277,7 @@ pub(crate) fn boot_enabled(setting: Option<bool>, env: Option<&str>) -> bool {
 /// file in `agent_dir` (missing, unreadable or not a boolean: the default), with `SPIDAIR_BOOT` overriding it (see
 /// [`boot_enabled`]). The TUI's own terminal checks (a tty, the size, `NO_COLOR`) still apply on top.
 pub(crate) fn boot_animation_on(agent_dir: &Path, env: Option<&str>) -> bool {
-    let setting = read_settings(&agent_dir.join("settings.json"))
+    let setting = read_settings(&agent_dir.join(SETTINGS_FILE))
         .ok()
         .as_ref()
         .and_then(boot_setting);
@@ -268,40 +286,7 @@ pub(crate) fn boot_animation_on(agent_dir: &Path, env: Option<&str>) -> bool {
 
 /// The settings file of `agent_dir`, read as a JSON object; a missing file is an empty object.
 pub(crate) fn read_settings(file: &Path) -> Result<Value, String> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(e.to_string()),
-    };
-    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-        Ok(value) if value.is_object() => Ok(value),
-        _ => Err("settings.json is not a JSON object; nothing was changed".into()),
-    }
-}
-
-/// Writes the settings file, creating its dir.
-fn write_settings(file: &Path, value: &Value) -> Result<(), String> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let mut text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    text.push('\n');
-    std::fs::write(file, text).map_err(|e| e.to_string())
-}
-
-/// Sets `value[path[0]][path[1]]...` to `new`, making the objects on the way (other keys are kept).
-pub(crate) fn set_path(value: &mut Value, path: &[&str], new: Value) {
-    let Some((last, parents)) = path.split_last() else {
-        return;
-    };
-    let mut at = value;
-    for key in parents {
-        if !at.get(*key).is_some_and(Value::is_object) {
-            at[*key] = json!({});
-        }
-        at = &mut at[*key];
-    }
-    at[*last] = new;
+    Ok(Value::Object(settings_file::read_object(file)?))
 }
 
 /// `tui.bootAnimation` as saved (`None` when absent or not a boolean).
@@ -309,18 +294,31 @@ fn boot_setting(value: &Value) -> Option<bool> {
     value.pointer("/tui/bootAnimation").and_then(Value::as_bool)
 }
 
-/// Saves one setting: sets `path` to `value` in the agent dir's settings.json (the other keys are kept). The file is
-/// read first, so one that is not a JSON object is left alone with the error.
+/// Saves one setting: sets `path` to `value` in the agent dir's settings.json (the other keys are kept as
+/// the file has them now). A file that is not a JSON object is left alone with the error.
 pub(crate) fn save_setting(agent_dir: &Path, path: &[String], value: Value) -> Result<(), String> {
-    save_setting_in(&agent_dir.join("settings.json"), path, value)
+    save_setting_in(&agent_dir.join(SETTINGS_FILE), path, value)
+}
+
+/// Saves the pinned folders a view changed from `before` to `after`, on top of the ones the settings hold now.
+pub(crate) fn save_pins(agent_dir: &Path, before: &[String], after: &Value) -> Result<(), String> {
+    let file = agent_dir.join(SETTINGS_FILE);
+    settings_file::change_object(&file, FileKind::Settings, |settings| {
+        let [section, key] = pins::PINS_KEY;
+        let files = settings_file::object_at(settings, section);
+        let after = pins::pins_in(Some(after));
+        let now = pins::pins_in(files.get(key));
+        files.insert(key.to_owned(), json!(pins::merged(before, &after, &now)));
+        Ok(())
+    })
 }
 
 /// Saves one setting in `file` (a settings file: the agent dir's settings.json, or the user's user-settings.json).
 pub(crate) fn save_setting_in(file: &Path, path: &[String], value: Value) -> Result<(), String> {
-    let mut settings = read_settings(file)?;
-    let keys: Vec<&str> = path.iter().map(String::as_str).collect();
-    set_path(&mut settings, &keys, value);
-    write_settings(file, &settings)
+    settings_file::change_object(file, FileKind::Settings, |settings| {
+        settings_file::set_path(settings, path, value);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -355,6 +353,25 @@ mod tests {
             UiRequest::Notify { text, .. } => text,
             other => panic!("expected a notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_export_onto_the_sessions_own_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = saved_session(dir.path());
+        let file = lock(&session).path().to_path_buf();
+        let before = std::fs::read(&file).unwrap();
+        let (hard, page) = (dir.path().join("hard.jsonl"), dir.path().join("page.html"));
+        std::fs::hard_link(&file, &hard).unwrap();
+        std::fs::hard_link(&file, &page).unwrap();
+        for out in [&file, &hard, &page] {
+            let refused = export_session(Some(&session), out.to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("own file"), "{refused}");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "{}", out.display());
+        }
+        let other = dir.path().join("other.jsonl");
+        export_session(Some(&session), other.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), before);
     }
 
     /// A `gh` stand-in: `auth status` exits with `auth`; `gist create` prints a URL when it is given the file.
@@ -448,20 +465,6 @@ exit 2\n"
     }
 
     #[test]
-    fn set_path_keeps_the_other_keys() {
-        let mut v = json!({"defaultModel": "m", "tui": {"theme": "dark"}});
-        set_path(&mut v, &["tui", "bootAnimation"], json!(false));
-        set_path(&mut v, &["defaultThinkingLevel"], json!("high"));
-        assert_eq!(
-            v,
-            json!({"defaultModel": "m", "tui": {"theme": "dark", "bootAnimation": false}, "defaultThinkingLevel": "high"})
-        );
-        // A non-object on the way is replaced by an object.
-        set_path(&mut v, &["defaultModel", "x"], json!(1));
-        assert_eq!(v["defaultModel"], json!({"x": 1}));
-    }
-
-    #[test]
     fn settings_round_trip_through_the_file_and_keep_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
@@ -475,6 +478,28 @@ exit 2\n"
         assert_eq!(back["extra"], json!([1, 2]));
         assert_eq!(back["defaultModel"], "m");
         assert!(std::fs::read_to_string(&file).unwrap().ends_with("}\n"));
+    }
+
+    #[test]
+    fn pins_are_saved_on_top_of_what_another_session_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SETTINGS_FILE);
+        save_pins(dir.path(), &[], &json!("no list")).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"files":{"pins":["/a","/theirs"],"sort":"name"},"theme":"dark"}"#,
+        )
+        .unwrap();
+        save_pins(dir.path(), &["/a".to_owned()], &json!(["/a", "/mine"])).unwrap();
+        assert_eq!(
+            read_settings(&file).unwrap(),
+            json!({"files": {"pins": ["/a", "/mine", "/theirs"], "sort": "name"}, "theme": "dark"})
+        );
+        save_pins(dir.path(), &["/a".to_owned(), "/mine".to_owned()], &json!(["/mine"])).unwrap();
+        assert_eq!(
+            read_settings(&file).unwrap()["files"]["pins"],
+            json!(["/mine", "/theirs"])
+        );
     }
 
     #[test]

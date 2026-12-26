@@ -6,9 +6,12 @@
 //! panel draws the parser's screen, follows the pane's size, and scrolls back through the parser's scrollback.
 //!
 //! The shell starts when [`PanelTerminal::start`] is called (the Jobs tab does it on the first focus) and ends with
-//! [`PanelTerminal::stop`] or when the terminal is dropped: that kills the shell's whole process group on Unix (the
-//! shell leads its own session, see `portable-pty`), and its Job Object on Windows. A shell that exits stays on screen
+//! [`PanelTerminal::stop`] or when the terminal is dropped: that kills what the shell started (on Unix its session and its
+//! process tree, see [`spidair_proctree::kill_session`]; on Windows its Job Object). A shell that exits stays on screen
 //! with its last output until it is started again.
+//!
+//! Input goes to the pty from a thread of its own: a write waits while the shell's program does not read (a paste into a
+//! `sleep 60`), and the screen must not wait with it.
 
 mod keys;
 
@@ -16,6 +19,7 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -53,13 +57,16 @@ fn shell_name(program: &str) -> &str {
     file.strip_suffix(".exe").unwrap_or(file)
 }
 
-/// A running shell: its pty, its writer, the child, and the parser its output is read into.
+/// A running shell: its pty, the queue to its input, the child, and the parser its output is read into.
 struct Live {
     master: Box<dyn MasterPty + Send>,
-    /// Shared with the reader thread, which answers the shell's cursor-position queries (see [`read_output`]).
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// The bytes for the pty's input, written by [`write_input`]'s thread. The reader thread has a copy, for the answers to
+    /// the shell's cursor-position queries (see [`read_output`]).
+    input: Sender<Vec<u8>>,
+    /// The program this shell runs: the choice in Settings may have changed since its start.
+    program: String,
     child: Box<dyn Child + Send + Sync>,
-    /// The Job Object on Windows (a no-op on Unix, where [`kill_group`] does the job).
+    /// The Job Object on Windows (a no-op on Unix, where [`spidair_proctree::kill_session`] does the job).
     tree: ProcessTree,
     parser: Arc<Mutex<vt100::Parser>>,
     /// Set by the reader thread after each chunk of output; the Jobs tab takes it to redraw.
@@ -80,8 +87,10 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        // The group first (the shell's jobs too), then the child itself, reaped so no zombie is left behind.
-        kill_group(self.child.process_id());
+        // What the shell started first (its jobs), then the child itself, reaped so no zombie is left behind.
+        if let Some(pid) = self.child.process_id() {
+            spidair_proctree::kill_session(pid, self.ended);
+        }
         self.tree.kill();
         self.child.kill().ok();
         self.child.wait().ok();
@@ -97,8 +106,6 @@ pub(super) struct PanelTerminal {
     failed: Option<String>,
     /// The screen's size (rows, columns) the pty and the parser have.
     size: (u16, u16),
-    /// Lines scrolled back from the live screen; 0 is the live screen.
-    scroll: usize,
 }
 
 impl PanelTerminal {
@@ -111,7 +118,6 @@ impl PanelTerminal {
             live: None,
             failed: None,
             size: START_SIZE,
-            scroll: 0,
         }
     }
 
@@ -144,13 +150,12 @@ impl PanelTerminal {
             }
             Err(e) => self.failed = Some(e.to_string()),
         }
-        self.scroll = 0;
     }
 
-    /// Ends the shell and its process group now.
+    /// Ends the shell and what it started, now.
     pub(super) fn stop(&mut self) {
         self.live = None;
-        self.scroll = 0;
+        self.failed = None;
     }
 
     /// Notes whether the shell has exited since the last look: true once, when it has.
@@ -194,7 +199,7 @@ impl PanelTerminal {
                 self.scroll_to_live();
                 if let Some(live) = self.live.as_mut() {
                     let application_cursor = lock(&live.parser).screen().application_cursor();
-                    write_all(&live.writer, &keys::encode(key, application_cursor));
+                    send(&live.input, keys::encode(key, application_cursor));
                 }
             }
             _ => {}
@@ -211,33 +216,32 @@ impl PanelTerminal {
             return;
         };
         let bracketed = lock(&live.parser).screen().bracketed_paste();
-        if bracketed {
-            // The text cannot end the paste early: a literal end marker in it is dropped.
-            let body = text.replace("\x1b[201~", "");
-            let mut bytes = b"\x1b[200~".to_vec();
-            bytes.extend_from_slice(body.as_bytes());
-            bytes.extend_from_slice(b"\x1b[201~");
-            write_all(&live.writer, &bytes);
-        } else {
-            write_all(&live.writer, text.as_bytes());
-        }
+        send(&live.input, paste_bytes(text, bracketed));
     }
 
-    /// Scrolls the scrollback by `lines` (positive: back into the history). The parser clamps it to what it kept.
+    /// Scrolls the scrollback by `lines` (positive: back into the history). The parser clamps it to what it kept. Its own
+    /// offset is the start: it moves with each line the shell prints while scrolled back, and a resize resets it.
     pub(super) fn scroll_by(&mut self, lines: isize) {
         let Some(live) = self.live.as_ref() else {
             return;
         };
         let mut parser = lock(&live.parser);
-        parser
-            .screen_mut()
-            .set_scrollback(self.scroll.saturating_add_signed(lines));
-        self.scroll = parser.screen().scrollback();
+        let back = parser.screen().scrollback().saturating_add_signed(lines);
+        parser.screen_mut().set_scrollback(back);
+    }
+
+    /// Lines scrolled back from the live screen; 0 is the live screen.
+    #[cfg(test)]
+    fn scrolled_back(&self) -> usize {
+        self.live
+            .as_ref()
+            .map_or(0, |live| lock(&live.parser).screen().scrollback())
     }
 
     fn scroll_to_live(&mut self) {
-        let back = isize::try_from(self.scroll).unwrap_or(isize::MAX);
-        self.scroll_by(-back);
+        if let Some(live) = self.live.as_ref() {
+            lock(&live.parser).screen_mut().set_scrollback(0);
+        }
     }
 
     /// Draws the terminal into `area`: a rule above and below it (the lower one is the divider), the title in the
@@ -262,7 +266,7 @@ impl PanelTerminal {
 
     /// The upper rule's title: what the shell is and what the next key does.
     fn title(&self, focused: bool) -> String {
-        let name = shell_name(&self.program);
+        let name = shell_name(self.live.as_ref().map_or(&self.program, |live| &live.program));
         if let Some(error) = &self.failed {
             format!(" shell · {name} could not start: {error} ")
         } else if self.live.as_ref().is_some_and(|live| live.ended) {
@@ -288,7 +292,7 @@ impl PanelTerminal {
         };
         let parser = lock(&live.parser);
         let screen = parser.screen();
-        let cursor = (!screen.hide_cursor() && focused && self.scroll == 0).then(|| screen.cursor_position());
+        let cursor = (!screen.hide_cursor() && focused && screen.scrollback() == 0).then(|| screen.cursor_position());
         for row in 0..area.height {
             for col in 0..area.width {
                 paint_cell(screen, buf, (area.x + col, area.y + row), (row, col), cursor);
@@ -342,20 +346,24 @@ fn spawn(program: &str, cwd: &Path, size: (u16, u16)) -> io::Result<Live> {
     let mut command = CommandBuilder::new(program);
     command.cwd(cwd);
     command.env("TERM", "xterm-256color");
+    // A test's shell that ends by `exit` or ctrl+d would save what the test typed into the developer's ~/.bash_history.
+    #[cfg(test)]
+    command.env("HISTFILE", "");
     let child = pair.slave.spawn_command(command).map_err(io::Error::other)?;
     drop(pair.slave);
     let tree = ProcessTree::assign(child.process_id());
     let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-    let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(io::Error::other)?));
+    let input = write_input(pair.master.take_writer().map_err(io::Error::other)?);
     let (Some(rows), Some(cols)) = (NonZeroU16::new(size.0), NonZeroU16::new(size.1)) else {
         return Err(io::Error::other("a shell screen has no room"));
     };
     let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
     let dirty = Arc::new(AtomicBool::new(true));
-    read_output(reader, Arc::clone(&parser), Arc::clone(&dirty), Arc::clone(&writer));
+    read_output(reader, Arc::clone(&parser), Arc::clone(&dirty), input.clone());
     Ok(Live {
         master: pair.master,
-        writer,
+        input,
+        program: program.to_owned(),
         child,
         tree,
         parser,
@@ -369,12 +377,12 @@ fn spawn(program: &str, cwd: &Path, size: (u16, u16)) -> io::Result<Live> {
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 
 /// Feeds the shell's output to `parser` until the pty closes (the shell exited, or its master was dropped). A
-/// cursor-position query in the output is answered on `writer`.
+/// cursor-position query in the output is answered on `input`.
 fn read_output(
     mut reader: Box<dyn Read + Send>,
     parser: Arc<Mutex<vt100::Parser>>,
     dirty: Arc<AtomicBool>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: Sender<Vec<u8>>,
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -384,7 +392,7 @@ fn read_output(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    feed(&parser, &writer, &buf[..n], &mut carry);
+                    feed(&parser, &input, &buf[..n], &mut carry);
                     dirty.store(true, Ordering::Release);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -396,7 +404,7 @@ fn read_output(
 
 /// Feeds one chunk of the shell's output to `parser`, and answers a cursor-position query it holds, if any. A query cut by
 /// the end of the previous read is answered too: `carry` holds the last bytes of that read, and the shell waits for the answer.
-fn feed(parser: &Mutex<vt100::Parser>, writer: &Mutex<Box<dyn Write + Send>>, chunk: &[u8], carry: &mut Vec<u8>) {
+fn feed(parser: &Mutex<vt100::Parser>, input: &Sender<Vec<u8>>, chunk: &[u8], carry: &mut Vec<u8>) {
     let answer = {
         let mut parser = lock(parser);
         parser.process(chunk);
@@ -407,7 +415,7 @@ fn feed(parser: &Mutex<vt100::Parser>, writer: &Mutex<Box<dyn Write + Send>>, ch
         asked.then(|| cursor_report(parser.screen()))
     };
     if let Some(answer) = answer {
-        write_all(writer, answer.as_bytes());
+        send(input, answer.into_bytes());
     }
 }
 
@@ -417,10 +425,37 @@ fn cursor_report(screen: &vt100::Screen) -> String {
     format!("\x1b[{};{}R", row + 1, col + 1)
 }
 
-fn write_all(writer: &Mutex<Box<dyn Write + Send>>, bytes: &[u8]) {
-    // A shell that has gone away takes no more input; the next draw shows it ended.
-    let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-    writer.write_all(bytes).and_then(|()| writer.flush()).ok();
+/// Starts the thread that writes the pty's input: what is sent on the queue, in its order. It ends once the queue's
+/// senders are gone (the shell is dropped and its output has closed).
+fn write_input(mut writer: Box<dyn Write + Send>) -> Sender<Vec<u8>> {
+    let (input, queue) = channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for bytes in queue {
+            // A shell that has gone away takes no more input; the next draw shows it ended.
+            writer.write_all(&bytes).and_then(|()| writer.flush()).ok();
+        }
+    });
+    input
+}
+
+/// Queues `bytes` for the pty's input; never waits.
+fn send(input: &Sender<Vec<u8>>, bytes: Vec<u8>) {
+    input.send(bytes).ok();
+}
+
+/// The bytes a paste of `text` sends: wrapped in the markers when the shell turned bracketed paste on. An end marker in
+/// the text is taken out until none is left (taking one out can put another together), so no paste ends early and runs
+/// the rest of the text as typed commands.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    const END: &str = "\x1b[201~";
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut body = text.to_owned();
+    while body.contains(END) {
+        body = body.replace(END, "");
+    }
+    format!("\x1b[200~{body}{END}").into_bytes()
 }
 
 fn pty_size(rows: u16, cols: u16) -> PtySize {
@@ -444,19 +479,6 @@ fn color(color: vt100::Color) -> Color {
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
 }
-
-/// Kills the process group `pid` leads: the shell is its session's leader (see `portable-pty`), so its jobs are in it.
-#[cfg(unix)]
-fn kill_group(pid: Option<u32>) {
-    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 1) else {
-        return;
-    };
-    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL).ok();
-}
-
-/// On Windows the child's Job Object ends its tree (see [`ProcessTree`]).
-#[cfg(not(unix))]
-fn kill_group(_pid: Option<u32>) {}
 
 #[cfg(test)]
 #[path = "panel_terminal_tests.rs"]

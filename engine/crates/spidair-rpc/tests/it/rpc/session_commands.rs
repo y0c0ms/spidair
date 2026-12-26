@@ -104,6 +104,7 @@ async fn a_refused_record_keeps_the_model_and_the_level() {
     let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
     let host = Arc::new(Recording::refusing(&mock.base_url()));
     let mut rig = start_with_host(agent, host, None);
+    rig.client.call(r#"{"type":"set_thinking_level","level":"high"}"#).await;
     let reply = rig
         .client
         .call(&format!(
@@ -114,6 +115,8 @@ async fn a_refused_record_keeps_the_model_and_the_level() {
     assert_eq!(reply["error"], "the session refused the switch");
     let state = rig.client.call(r#"{"type":"get_state"}"#).await;
     assert_eq!(state["data"]["model"]["id"], MODEL);
+    // The plain model would clamp `high` to `off`: a refused switch leaves the level too.
+    assert_eq!(state["data"]["thinkingLevel"], "high");
 }
 
 #[tokio::test]
@@ -125,6 +128,14 @@ async fn new_session_starts_empty_and_keeps_the_model_and_the_thinking_level() {
         .await;
     let before = rig.client.call(r#"{"type":"get_state"}"#).await;
     assert_eq!(before["data"]["messageCount"], 2);
+    // A name and queued messages (held while idle) belong to the old session.
+    rig.client
+        .call(r#"{"type":"set_session_name","name":"old work"}"#)
+        .await;
+    rig.client.call(r#"{"type":"steer","message":"old steer"}"#).await;
+    rig.client
+        .call(r#"{"type":"follow_up","message":"old follow-up"}"#)
+        .await;
 
     let reply = rig.client.call(r#"{"id":"n","type":"new_session"}"#).await;
     assert_eq!(
@@ -140,7 +151,14 @@ async fn new_session_starts_empty_and_keeps_the_model_and_the_thinking_level() {
         after["data"]["sessionName"].is_null(),
         "a new session has no name: {after}"
     );
+    let queued = rig.client.call(r#"{"type":"clear_queue"}"#).await;
+    assert_eq!(queued["data"], json!({"steering": [], "followUp": []}));
     assert_eq!(rig.agent.messages().len(), 0);
+    assert_eq!(
+        rig.agent.config().session_id.as_deref(),
+        Some(NEW_SESSION),
+        "requests name the new session"
+    );
 }
 
 #[tokio::test]

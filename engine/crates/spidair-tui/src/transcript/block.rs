@@ -8,7 +8,7 @@ use spidair_anim::StreamReveal;
 use spidair_types::{ContentBlock, ImageContent};
 
 use super::brief::Brief;
-use super::thinking::{ThinkingStyle, run_elapsed_ms, thinking_line};
+use super::thinking::{ThinkingStyle, in_theme, run_elapsed_ms, thinking_line};
 use super::tool::Tool;
 use super::view::{notice_mark, prompt_markdown};
 use crate::markdown::{self, Finished, OpenCode, pad};
@@ -30,6 +30,8 @@ pub(super) enum Kind {
     Tool(Box<Tool>),
     /// A one-line note: job started, error, compaction, custom message.
     Label(String, Token),
+    /// A notice of several sentences, wrapped to the width: a headline in the token's colour, then dim lines.
+    Notice(Vec<String>, Token),
 }
 
 /// Streamed text and how many graphemes the block shows, with the times its run started and ended (thinking).
@@ -190,7 +192,14 @@ impl Block {
             }
             Kind::Thinking(r) => hidden_thinking(r, ctx, inner, thinking),
             Kind::Tool(tool) => tool.layout(ctx),
+            // An error is never cut: its reason is often at the end of the provider's message.
+            // A warning is read whole too: it says what was done and what it cost.
+            Kind::Label(text, token @ (Token::Error | Token::Warning)) => {
+                let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+                notice(&rows, *token, inner, theme, ctx.thinking_style.icons)
+            }
             Kind::Label(text, token) => vec![label(text, *token, inner, theme, ctx.thinking_style.icons)],
+            Kind::Notice(lines, token) => notice(lines, *token, inner, theme, ctx.thinking_style.icons),
         };
         Cache::whole(ctx.width, lines, diagrams)
     }
@@ -219,6 +228,7 @@ impl Block {
     pub(super) fn search_text(&self, out: &mut String, icons: IconMode) {
         match &self.kind {
             Kind::User(text, _) | Kind::Label(text, _) => out.push_str(text),
+            Kind::Notice(lines, _) => out.push_str(&lines.join("\n")),
             Kind::Text(r) | Kind::Thinking(r) => out.push_str(r.stream.text()),
             Kind::Tool(tool) => tool.search_text(out, icons),
         }
@@ -395,7 +405,7 @@ fn hidden_thinking(r: &mut Reveal, ctx: &Ctx<'_>, width: usize, style: Style) ->
                 ctx.thinking_style,
                 width,
             );
-            pad(vec![line], Style::new())
+            pad(vec![in_theme(line, ctx.theme)], Style::new())
         }
     }
 }
@@ -411,6 +421,27 @@ fn label(text: &str, token: Token, width: usize, theme: &Theme, icons: IconMode)
     let mut line = text::truncate(&shown, width.saturating_sub(1), "…");
     line.spans.insert(0, Span::raw(" "));
     line
+}
+
+/// A notice: its mark and headline in the token's colour, the other lines dim, all wrapped and lined up after the mark.
+fn notice(lines: &[String], token: Token, width: usize, theme: &Theme, icons: IconMode) -> Vec<Line<'static>> {
+    let mark = notice_mark(token, icons);
+    let indent = text::width(mark) + 2;
+    let room = width.saturating_sub(indent + 1).max(1);
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let style = theme.fg(if i == 0 { token } else { Token::Dim });
+        for (j, mut row) in wrap(&Line::styled(line.clone(), style), room).into_iter().enumerate() {
+            let lead = if i == 0 && j == 0 {
+                Span::styled(format!(" {mark} "), style)
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            row.spans.insert(0, lead);
+            out.push(row);
+        }
+    }
+    out
 }
 
 /// `[image: image/png, 34 KB]`.

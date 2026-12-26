@@ -44,7 +44,19 @@ fn read_only_commands() {
         "ls\npwd",
         "find . -name x -print",
         "sort -r a",
+        "sort --reverse a",
         "uniq a",
+        // Text that only looks like an expansion, and the folders `$HOME` and `$PWD`.
+        "cat $HOME/notes.txt",
+        "cat \"$PWD/notes.txt\"",
+        "grep '$x' a",
+        "grep 'a$b' a",
+        "grep \\$x a",
+        "grep x$ a",
+        "grep \"x$\" a",
+        "grep \"a\" '$x'",
+        "git show HEAD@{1}",
+        "git log -C --stat",
         "file -b a",
     ] {
         assert!(is_read_only(cmd), "should be read-only: {cmd}");
@@ -58,7 +70,36 @@ fn git_write_flags_without_a_branch_name() {
         "git branch --move",
         "git branch --copy",
         "git branch --edit-description",
+        "git branch --track",
+        "git branch --force",
+        "git branch -d",
+        "git branch -M",
+        "git branch -u",
         "git tag -d v1",
+    ] {
+        assert!(!is_read_only(cmd), "should be mutating: {cmd}");
+    }
+}
+
+/// Each of these wrote, or ran another program, in a shell.
+#[test]
+fn commands_that_write_by_a_less_known_spelling() {
+    for cmd in [
+        "sort -ro out in",
+        "sort -uo out in",
+        "sort --outp=out in",
+        "sort --o=out in",
+        "cat in | uniq - out",
+        "file -Cm magic",
+        "git branch --set-upstream-to=other",
+        "git branch --unset-upstream",
+        "rg --hyperlink-format=default --hostname-bin=./h.sh --color=always a a",
+        "sort {-o,out} in",
+        "sort $'-ofile' in",
+        "sort ${X:--ofile} in",
+        "find v -name victim -{print,delete}",
+        "find v $'-delete'",
+        "find v ${X:--delete}",
     ] {
         assert!(!is_read_only(cmd), "should be mutating: {cmd}");
     }

@@ -67,6 +67,11 @@ fn ends_token(after: &str) -> bool {
     }
 }
 
+/// Whether `text` holds a token of the command `name`.
+pub(super) fn holds(text: &str, name: &str) -> bool {
+    tokens(text).any(|t| t.command.name == name)
+}
+
 /// The first token of `text` whose command runs inline.
 pub(super) fn inline_token(text: &str) -> Option<Token> {
     tokens(text).find(|t| t.command.inline)
@@ -160,6 +165,13 @@ mod tests {
             sent("fix /loop, then stop"),
             Some(CommandOutcome::Send(AppCommand::Loop("fix, then stop".into())))
         );
+        for line in ["fix it\n/loop the tests", "fix it /loop\nthe tests"] {
+            assert_eq!(
+                sent(line),
+                Some(CommandOutcome::Send(AppCommand::Loop("fix it\nthe tests".into()))),
+                "{line:?}: a line break on one side stays one"
+            );
+        }
         assert_eq!(
             sent("use /loop"),
             Some(CommandOutcome::Send(AppCommand::Loop("use".into())))
@@ -183,6 +195,9 @@ mod tests {
             "/loopy now",
             "use /loopy",
             "x /loop/x",
+            "x /loop/",
+            "x /loop/ y",
+            "x /loop_ y",
             "x /loop-x",
             "x /loop.md",
             "x /loop..",
@@ -244,7 +259,11 @@ mod tests {
     fn the_highlight_is_the_command_that_runs() {
         assert_eq!(runnable_range("use /loop x"), Some(4..9));
         assert_eq!(runnable_range("/afk"), Some(0..4));
-        assert_eq!(runnable_range("/new x"), Some(0..4));
+        assert_eq!(
+            runnable_range("/new x"),
+            None,
+            "a sentence that starts with a name is a prompt"
+        );
         assert_eq!(runnable_range("hi /new"), None);
         assert_eq!(runnable_range("\\/loop x"), None);
         assert_eq!(runnable_range("/nope /loop x"), Some(6..11));

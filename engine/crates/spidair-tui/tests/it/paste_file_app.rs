@@ -139,6 +139,36 @@ fn send_inline_sends_the_prompt_as_pasted_and_saves_nothing() {
     assert_eq!(app.dialogs(), 0);
     assert!(!attachments.exists());
 }
+/// A big paste that was not offered when it arrived, because the prompt began with `/` then, is offered on send.
+#[test]
+fn a_paste_offered_on_send_is_attached_or_sent_inline_as_answered() {
+    for attach in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let attachments = dir.path().join("attachments");
+        let mut app = app_with(cfg(true), Some(attachments.clone()));
+        let now = Instant::now();
+        let text = lines(30);
+        type_chars(&mut app, "/", now);
+        paste(&mut app, &text, now);
+        assert_eq!(app.dialogs(), 0, "a command's argument is not offered");
+        key(&mut app, KeyCode::Home, now);
+        key(&mut app, KeyCode::Delete, now);
+        assert_eq!(enter(&mut app, now), None, "the offer comes before the send");
+        assert_eq!(app.dialogs(), 1);
+        if !attach {
+            key(&mut app, KeyCode::Down, now);
+        }
+        let sent = enter(&mut app, now);
+        if attach {
+            let file = saved_file(&attachments, 1);
+            assert_eq!(sent, Some(AppCommand::Prompt(reference_of(&text, &file))));
+        } else {
+            assert_eq!(sent, Some(AppCommand::Prompt(text)));
+            assert!(!attachments.exists());
+        }
+    }
+}
+
 #[test]
 fn esc_cancels_the_paste_and_leaves_the_editor_as_it_was() {
     let dir = tempfile::tempdir().unwrap();

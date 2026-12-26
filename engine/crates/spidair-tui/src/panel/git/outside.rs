@@ -36,11 +36,15 @@ impl GitView {
     }
 
     /// Draws the repository pane: the explanation and the init line outside a repository, the list's header, the list
-    /// and the one error row a failed write leaves.
+    /// and the foot (a failed write, the `git init` question).
     pub(super) fn draw_repo_pane(&mut self, area: Rect, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme;
-        let bottom = area.bottom();
         let mut y = area.y;
+        // Nothing of the repository view is drawn: its rectangles of the last frame must not take a click.
+        self.chip = Rect::default();
+        self.message_area = Rect::default();
+        self.graph_area = Rect::default();
+        self.graph_hits.clear();
         if let Some(dir) = self.outside.clone() {
             let text = format!("{} is not inside a git repository.", dir.display());
             let lines = repos::wrap(&text, usize::from(area.width));
@@ -66,12 +70,13 @@ impl GitView {
             foot_row(area, y, canvas.buf, theme, header, Token::Dim);
             y = y.saturating_add(1);
         }
-        let error = u16::from(self.error.is_some());
-        let list = Rect::new(area.x, y, area.width, bottom.saturating_sub(y).saturating_sub(error));
+        let asks = self.confirm.is_some() || self.error.is_some() || self.warning.is_some();
+        let foot = if asks { self.foot_rows(area) } else { 0 };
+        let below = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)).intersection(area);
+        let list = Rect::new(below.x, below.y, below.width, below.height.saturating_sub(foot));
         self.draw_rows(list, canvas);
-        if let Some(error) = &self.error {
-            foot_row(area, bottom.saturating_sub(1), canvas.buf, theme, error, Token::Error);
-        }
+        let foot = foot.min(area.height);
+        self.draw_foot(Rect::new(area.x, area.bottom() - foot, area.width, foot), canvas);
     }
 
     /// One row of the repository list: the repository's path relative to the active folder, with a `▸`.

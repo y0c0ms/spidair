@@ -230,3 +230,41 @@ async fn a_log_write_failure_does_not_fail_the_call() {
     assert!(!out.is_error, "{:?}", out.content);
     assert!(!agent.join("search").exists());
 }
+
+#[tokio::test]
+async fn a_failed_queries_search_logs_no_phrasing_and_names_every_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("agent");
+    let searxng = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&searxng)
+        .await;
+    // DuckDuckGo is cooling down, so both phrasings fail at once without waiting for a slot.
+    std::fs::create_dir_all(agent.join("search")).unwrap();
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    std::fs::write(
+        agent.join("search").join("duckduckgo-cooldown.json"),
+        json!({"strikes": 1, "blocked_until_ms": now + 600_000, "reason": "captcha", "starts_ms": []}).to_string(),
+    )
+    .unwrap();
+    let out = finished_search(
+        &tool(cfg(&searxng, &agent), "web_search"),
+        json!({"queries": ["my private question", "another one"]}),
+    )
+    .await;
+    assert!(out.is_error);
+    let lines = log_lines(&agent);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["backends"], json!(["searxng", "duckduckgo"]));
+    let raw = std::fs::read_to_string(agent.join("search").join("search.log")).unwrap();
+    for phrase in ["my private question", "another one"] {
+        assert!(!raw.contains(phrase), "{phrase} in the log: {raw}");
+    }
+}

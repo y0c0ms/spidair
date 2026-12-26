@@ -1,7 +1,8 @@
 //! Recorded-request checks shared by the wire tests (`anthropic`, `openai`, `google`, `external`): a conversation with
-//! thinking blocks in its history, one change of the chosen level, and the bytes of the next request before its new user
-//! message. The request effort is fixed for the session, so the next request sends the same `thinking` and effort fields
-//! as the last one, and the new user message is the user's text alone.
+//! thinking blocks in its history, one change of the request's level, and the bytes of the next request before its new
+//! user message. None of these requests has a cache-safe level switch: each test names the one field that moves. So the
+//! agent keeps that field as the first request sent it until the user agrees to switch (`docs/engine/THINKING-LEVELS.md`;
+//! `spidair-agent`, `tests/it/thinking_level.rs`).
 
 use std::collections::BTreeSet;
 
@@ -23,6 +24,7 @@ pub(crate) fn answer(model: &Model, text: &str) -> Message {
         provider: model.provider.clone(),
         model: model.id.clone(),
         stop_reason: StopReason::Stop,
+        thinking_level: Some("high".to_owned()),
         ..AssistantMessage::default()
     })
 }
@@ -58,8 +60,8 @@ fn fields(map: &Map<String, Value>, messages: &str) -> BTreeSet<String> {
     map.keys().filter(|key| key.as_str() != messages).cloned().collect()
 }
 
-/// Asserts that the request `next`, sent after `previous` with a level change in between, keeps the bytes of `previous`
-/// before its new user message: every request field other than the messages (the system prompt, the tools, `thinking`,
+/// Asserts that the request `next`, sent after `previous` (with its level field already set to the new one), keeps the
+/// bytes of `previous` before its new user message: every request field other than the messages (the system prompt, the tools, `thinking`,
 /// the effort) is identical, and so is every message of `previous`. The new message is the last one. Cache markers are
 /// ignored.
 pub(crate) fn assert_bytes_before_new_message_identical(previous: &Value, next: &Value, messages: &str) {

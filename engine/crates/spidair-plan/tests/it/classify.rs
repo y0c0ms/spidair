@@ -68,6 +68,27 @@ const READ_ONLY: &[&str] = &[
     "ls 2>/dev/null",
     "ls > /dev/null",
     "echo done 2>/dev/null",
+    // Comments, as bash reads them.
+    "# it's here\nls",
+    "ls # it's here; rm x\npwd",
+    "echo a#b; ls \\\n -l",
+    // Text that only looks like an expansion.
+    "rg 'foo$' src",
+    "rg \"foo$\" src",
+    "git log --format='%h {x,y}' -3",
+    "git show HEAD@{1}",
+    "find $HOME/src -name '*.rs'",
+    "find ${HOME}/src -name '*.rs'",
+    "cat ${FILE} $1",
+    "echo $?",
+    "ls $(echo $(pwd)) -l",
+    "sort -- names.txt",
+    "sort ./*.txt",
+    "cat $FILE *.md",
+    "ls {a,b}",
+    "cat <<< word",
+    "sort <(ls)",
+    "curl --cookie a=b https://example.com",
     "",
 ];
 
@@ -149,6 +170,55 @@ const MUTATING: &[&str] = &[
     "ls >&-",
     "ls >/etc/passwd",
     "ls >\"/dev/null\"",
+    // A quote that bash does not read as one hid the next command.
+    "ls # it's here\ntouch x",
+    "echo $'\\'' ; touch x #'",
+    "cat <<E\necho '\nE\ntouch x #'",
+    "echo a\\ #b ; touch x",
+    "echo a\\\n#b ; touch x",
+    // The words bash makes are not the ones in the text.
+    "a=-delete; find victim $a",
+    "find victim $a",
+    "find victim \"$a\"",
+    "echo -delete; find victim $_",
+    "find victim $(echo -delete)",
+    "find victim ${a}",
+    "find victim $1",
+    "find victim $@",
+    "ls $1; rm x",
+    "ls ${a}; rm x",
+    "ls $(echo $(pwd)); rm x",
+    "ls $(pwd; rm x)",
+    "echo $(rm x",
+    // Bash runs what these hold, or gives a program a file to write to.
+    "echo $[x=1]",
+    "ls >(cat)",
+    "cat <<< a; rm x",
+    "find victim `echo -delete`",
+    "find victim -{delete,true}",
+    "find *",
+    "sort *.txt",
+    "GIT_EXTERNAL_DIFF='touch x;:' git diff",
+    "PATH=$PWD/b:$PATH; ls",
+    "FOO=1 ls",
+    "./ls",
+    "/tmp/bin/ls",
+    "x='$(touch y)'; echo ${x@P}",
+    "echo ${x@P}",
+    "echo ${x:=y}",
+    // Options that write, by their other spellings.
+    "sort --out=x in",
+    "sort --compress-prog=./c in",
+    "echo hi | uniq - x",
+    "uniq src/*",
+    "file -C -m m",
+    "file --comp -m m",
+    "curl --libcurl x https://x",
+    "curl --etag-save x https://x",
+    "curl -w '%output{x}hi' https://x",
+    "rg --hostname-bin=./h a",
+    "git branch --unset-up",
+    "date --se='2020-01-01'",
 ];
 
 #[test]
@@ -178,6 +248,10 @@ fn reason_names_the_command() {
         classify_bash("echo a > b"),
         Verdict::Mutating("output redirection (>) writes a file".into())
     );
+    let Verdict::Mutating(reason) = classify_bash("FOO=1 ls") else {
+        panic!("an assignment is refused");
+    };
+    assert!(reason.contains("write the value where it is used"), "{reason}");
     assert_eq!(
         classify_bash("git push"),
         Verdict::Mutating("git push may change the repository".into())

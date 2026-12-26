@@ -9,6 +9,7 @@ use spidair::config::{Config, Env};
 use spidair::rewind::Rewind;
 use spidair_agent::Agent;
 use spidair_brief::{add_brief, brief_enabled};
+use spidair_skills::Control;
 use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
 use spidair_types::Message;
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::prompt;
 use crate::setup::BasePrompt;
 use crate::skills::{self, Skills};
+use crate::skills_host::SkillsHost;
 use crate::wiring::Wiring;
 
 /// The skill, brief and checkpoint preparation of the user's prompts, as the line mode does it.
@@ -39,9 +41,19 @@ pub(super) struct Prompts {
     pub(super) base_prompt: String,
     /// The inputs the system prompt and the skills are rebuilt from when the run moves to another folder (None in tests).
     pub(super) base: Option<BasePrompt>,
+    /// The folder the base prompt is built for: a compaction's rebuild uses it.
+    pub(super) folder: PathBuf,
+    /// The `/skills` host of the run (None in tests).
+    pub(super) skills_host: Option<SkillsHost>,
 }
 
 impl Prompts {
+    /// Gives the prompts the `/skills` host of the run.
+    pub(super) fn with_skills_host(mut self, host: SkillsHost) -> Self {
+        self.skills_host = Some(host);
+        self
+    }
+
     /// Gives the prompts the agent's plan wiring: each prompt starts with the system prompt plan mode asks for.
     pub(super) fn with_plan(mut self, wiring: Wiring, base_prompt: String, base: BasePrompt) -> Self {
         self.wiring = Some(wiring);
@@ -53,6 +65,7 @@ impl Prompts {
     /// The run moved to `cwd` (see `Controls::enter_folder`): the brief names it, and the skills and the system prompt are
     /// the folder's.
     pub(super) fn follow_folder(&mut self, cwd: &Path) {
+        self.folder = cwd.to_path_buf();
         if self.brief_root.is_some() {
             self.brief_root = Some(cwd.to_path_buf());
         }
@@ -65,6 +78,12 @@ impl Prompts {
     /// The text the agent gets for `text`. Matching skill text is queued as steering first, so the run starts with the
     /// prompt and then the skill text (Node's after-prompt message).
     pub(super) fn prepare(&mut self, agent: &Agent, text: &str) -> String {
+        // A compaction ran since the last prompt: the listing of the system prompt follows the skill switches now.
+        if let Some(base) = &self.base
+            && base.control().take_refresh()
+        {
+            self.base_prompt = base.text(&self.folder);
+        }
         if let Some(wiring) = &self.wiring {
             wiring.prompt_starts(agent, &self.base_prompt);
         }
@@ -87,7 +106,7 @@ impl Prompts {
         if agent.messages().iter().any(has_brief) {
             return text.to_owned();
         }
-        add_brief(text, root)
+        add_brief(text, root, &self.base_prompt)
     }
 
     /// The conversation was replaced: the next prompt is briefed unless the new history already holds a brief.
@@ -122,6 +141,7 @@ pub(super) fn prompts_for(
     cwd: &Path,
     rewind: Option<Arc<Rewind>>,
     ui: UnboundedSender<UiRequest>,
+    control: &Arc<Control>,
 ) -> Prompts {
     let brief = brief_enabled(config.profile().as_deref(), config.settings().workspace_brief.enabled);
     Prompts {
@@ -130,7 +150,9 @@ pub(super) fn prompts_for(
             cwd,
             skills::current_root(env).as_deref(),
             prompt::is_headless(config.profile().as_deref()),
+            control,
         ),
+        folder: cwd.to_path_buf(),
         brief_root: brief.then(|| cwd.to_path_buf()),
         briefed: false,
         rewind,
@@ -138,5 +160,6 @@ pub(super) fn prompts_for(
         wiring: None,
         base_prompt: String::new(),
         base: None,
+        skills_host: None,
     }
 }

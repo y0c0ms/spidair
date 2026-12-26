@@ -393,8 +393,9 @@ fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
     term.send(b"/");
     term.send(b"boot");
     term.send(ENTER);
-    // The help line is cut at this width after `SPIDAIR_`.
-    term.wait_for("The start-up animation. SPIDAIR_");
+    // The help wraps in the panel: it names the variable whole.
+    term.wait_for("The start-up animation.");
+    term.wait_for("SPIDAIR_BOOT");
     esc(&mut term);
     esc(&mut term);
     term.wait_gone("esc to prompt");
@@ -514,7 +515,7 @@ fn trust_saves_the_decision_to_the_trust_store_and_shows_it_next_time() {
     term.wait_for("Project trust · saved decision: none");
     // Typing filters the choices: "Do not trust" is the only one with "do not" in it.
     term.type_line("do not");
-    term.wait_for("Saved trust decision: untrusted. Restart spidair for this to take effect.");
+    term.wait_for("Saved. It decides about project agents, at the next start.");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("trust.json")).unwrap()).unwrap();
     assert_eq!(
         saved[h.cwd.to_str().unwrap()],
@@ -544,6 +545,27 @@ fn changelog_lists_the_entries_of_the_named_file_and_esc_closes_it() {
     term.wait_for("What's New (esc to close)");
     term.wait_for("shipped the widget");
     term.wait_for("## [1.1.0] - 2026-01-01");
+    term.send(ESC);
+    term.wait_gone("What's New");
+    term.quit();
+}
+
+/// A changelog longer than the dialog is read to its end: Page Down is the report's, not the transcript's.
+#[test]
+fn a_long_changelog_pages_down_to_its_last_entry() {
+    let h = Harness::new(vec![]);
+    let file = h.root.path().join("CHANGELOG.md");
+    let lines: Vec<String> = (1..=25).map(|i| format!("- change number {i:02}")).collect();
+    std::fs::write(&file, format!("## 2026-01-02\n\n{}\n", lines.join("\n"))).unwrap();
+    let mut term = h.spawn(&[], &[("SPIDAIR_CHANGELOG", file.to_str().unwrap())]);
+    term.wait_for(READY);
+    term.type_line("/changelog");
+    term.wait_for("change number 01");
+    term.wait_for("pgup/pgdn");
+    for _ in 0..3 {
+        term.send(b"\x1b[6~");
+    }
+    term.wait_for("change number 25");
     term.send(ESC);
     term.wait_gone("What's New");
     term.quit();

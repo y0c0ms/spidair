@@ -77,7 +77,7 @@ fn the_queue_hint_says_esc_again_to_stop_after_one_esc_and_reverts_after_the_win
     queue(&mut app, &["draft"], &[], now);
     assert_eq!(
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now),
-        None,
+        Some(AppCommand::InterruptTools),
         "the first esc only arms the stop"
     );
     let armed = screen(&mut app, 100, 24);
@@ -174,10 +174,10 @@ fn row_text(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-/// The side panel's divider: the first column of the divider (`║`) in the top row.
+/// The side panel's divider: the first column of the divider (`┃`) in the top row.
 fn divider_x(buf: &Buffer) -> u16 {
     (0..buf.area.width)
-        .find(|&x| buf[(x, 0)].symbol() == "║")
+        .find(|&x| buf[(x, 0)].symbol() == "┃")
         .unwrap_or_else(|| panic!("the side panel divider"))
 }
 

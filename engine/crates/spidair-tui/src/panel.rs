@@ -10,7 +10,6 @@
 //! How the panel looks is its [`Design`]; every design draws the same state and registers the same mouse targets
 //! (select, collapse, scroll), so a new design is one render function.
 
-pub mod browser;
 pub mod browser_feed;
 pub mod cell;
 pub mod changes;
@@ -32,6 +31,7 @@ mod spark;
 pub mod tabs;
 pub mod viewer;
 pub mod wheel;
+pub mod zoom;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

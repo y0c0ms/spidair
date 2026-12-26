@@ -25,24 +25,30 @@ mod index;
 mod lock;
 mod migrate;
 mod name;
+mod older;
+mod outline;
 mod saver;
 mod session;
 mod session_id;
 mod stats;
 mod swarm;
 mod tree;
+mod voice_entry;
 
-pub use context::{Context, ModelRef, messages_of_path};
+pub use context::{AfterReply, Context, ModelRef, messages_of_path};
 pub use entry::{
     BranchSummaryEntry, CURRENT_VERSION, CompactionEntry, ContextEditEntry, CustomEntry, CustomMessageEntry, Entry,
-    InboxEntry, MessageEntry, ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
+    InboxEntry, MessageEntry, ModelChangeEntry, RepairEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };
 pub use inbox::{
     ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, RunRef,
     Speaker, Thread, ThreadLine, unread_counts,
 };
 pub use lock::{Claim, claim, remove_lock_file};
-pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
+pub use older::OlderEntries;
+pub use saver::{
+    EventSource, Identity, SaveNotice, SaveWatch, Saver, SaverHandle, SharedSession, save_event, save_history,
+};
 pub use session::{
     DETACHED_MESSAGE, LoadObserver, NewCompaction, OPEN_ELSEWHERE_MESSAGE, PathReader, Session, SessionInfo,
     check_opens, default_session_dir, entries_loaded_on_this_thread, replace_session_file, with_load_progress,
@@ -51,3 +57,4 @@ pub use session::{
 pub use session_id::new_session_id;
 pub use stats::SessionStats;
 pub use tree::UserEntry;
+pub use voice_entry::{VOICE_MARKER, is_spoken, spoken_prompt};

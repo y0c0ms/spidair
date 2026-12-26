@@ -1,8 +1,7 @@
 //! The apply step of `/import-providers` and `spidair providers import`: writes `auth.json` under Pi's lock (see
-//! `oauth::update_store`) and the `providers` of `models.json` atomically. No key is ever put in a result or an error.
+//! `oauth::update_store`) and the `providers` of `models.json` under its lock. No key is ever put in a result or an error.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,6 +11,7 @@ use spidair_import::{
     Applied, Existing, ImportRow, Paths, PlanRow, Resolution, Status, apply, grant_entry, grant_status, oauth_grant,
     plan, vertex_entry, vertex_id,
 };
+use spidair_types::settings_file::{self, FileKind};
 
 use crate::oauth;
 
@@ -31,14 +31,7 @@ fn models_path(agent_dir: &Path) -> PathBuf {
 
 /// `models.json` as a JSON object (missing: empty). A BOM is skipped; broken JSON is an error.
 fn read_models(path: &Path) -> Result<Map<String, Value>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-            Ok(Value::Object(m)) => Ok(m),
-            _ => Err("models.json is not a JSON object; left untouched".into()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(format!("models.json: {}", e.kind())),
-    }
+    Ok(settings_file::read_object(path)?)
 }
 
 fn providers_of(models: &Map<String, Value>) -> Result<Map<String, Value>, String> {
@@ -49,40 +42,20 @@ fn providers_of(models: &Map<String, Value>) -> Result<Map<String, Value>, Strin
     }
 }
 
-/// Writes `models` to `path`: a temp file in the same folder, then a rename; 0600 on unix.
-fn write_models(path: &Path, models: &Map<String, Value>) -> Result<(), String> {
-    let io = |e: std::io::Error| format!("models.json: {}", e.kind());
-    let text = serde_json::to_string_pretty(models).map_err(|_| "models.json: could not be written".to_string())?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
-    tmp.write_all(text.as_bytes()).map_err(io)?;
-    tmp.write_all(b"\n").map_err(io)?;
-    tmp.as_file().sync_all().map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600)).map_err(io)?;
-    }
-    tmp.persist(path).map_err(|e| io(e.error))?;
-    Ok(())
-}
-
 /// Changes the `providers` of `models.json`; the file is written only when `change` says it changed something.
 /// Everything else in the file is kept.
 fn update_providers<R>(
     agent_dir: &Path,
     change: impl FnOnce(&mut Map<String, Value>) -> (R, bool),
 ) -> Result<R, String> {
-    let path = models_path(agent_dir);
-    let mut models = read_models(&path)?;
-    let mut providers = providers_of(&models)?;
-    let (out, changed) = change(&mut providers);
-    if changed {
-        models.insert("providers".into(), Value::Object(providers));
-        write_models(&path, &models)?;
-    }
-    Ok(out)
+    settings_file::change_object(&models_path(agent_dir), FileKind::Secret, |models| {
+        let mut providers = providers_of(models)?;
+        let (out, changed) = change(&mut providers);
+        if changed {
+            models.insert("providers".into(), Value::Object(providers));
+        }
+        Ok(out)
+    })
 }
 
 /// What spidair has now: the `auth.json` map and the models `providers`.
@@ -108,8 +81,8 @@ pub(crate) fn plan_rows(agent_dir: &Path, rows: &[ImportRow]) -> Result<Vec<Plan
     ))
 }
 
-/// Applies the selected rows of `plan`: `auth.json` under the lock, then the models `providers`, both atomic. The
-/// status is taken again under the lock, so a second call changes nothing. `resolve(id)` answers a conflict. When
+/// Applies the selected rows of `plan`: `auth.json` under its lock, and in that the models `providers` under theirs. The
+/// status is taken again under both locks, so a second call changes nothing. `resolve(id)` answers a conflict. When
 /// `models.json` is broken nothing is written.
 pub(crate) fn apply_rows(
     agent_dir: &Path,
@@ -117,20 +90,15 @@ pub(crate) fn apply_rows(
     plan: &[PlanRow],
     resolve: &dyn Fn(&str) -> Resolution,
 ) -> Result<Applied, String> {
-    let models_file = models_path(agent_dir);
-    let models = read_models(&models_file)?;
-    let mut providers = providers_of(&models)?;
-    let applied = oauth::update_store(&auth_path(agent_dir), |auth| {
-        let applied = apply(rows, plan, resolve, auth, &mut providers);
-        if applied.providers_changed {
-            let mut models = models.clone();
-            models.insert("providers".into(), Value::Object(providers.clone()));
-            write_models(&models_file, &models).map_err(spidair_types::Error::Config)?;
-        }
-        Ok(applied)
+    oauth::update_store(&auth_path(agent_dir), |auth| {
+        update_providers(agent_dir, |providers| {
+            let applied = apply(rows, plan, resolve, auth, providers);
+            let changed = applied.providers_changed;
+            (applied, changed)
+        })
+        .map_err(spidair_types::Error::Config)
     })
-    .map_err(|e| e.to_string())?;
-    Ok(applied)
+    .map_err(|e| e.to_string())
 }
 
 /// Which Google routes to apply.
@@ -253,8 +221,8 @@ fn apply_vertex(
     })
 }
 
-/// The local core adapter script: `SPIDAIR_GEMINI_DIRECT_ADAPTER`, else `<exe dir>/../../../extensions/gemini-direct/engine-adapter.mjs`
-/// when it exists.
+/// The local core adapter script: `SPIDAIR_GEMINI_DIRECT_ADAPTER`, else `<exe dir>/../../adapters/gemini-direct/engine-adapter.mjs`
+/// (a binary in `engine/target/<profile>/`) when it exists.
 fn adapter_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SPIDAIR_GEMINI_DIRECT_ADAPTER").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
@@ -264,8 +232,7 @@ fn adapter_path() -> Option<PathBuf> {
     let p = dir
         .join("..")
         .join("..")
-        .join("..")
-        .join("extensions")
+        .join("adapters")
         .join("gemini-direct")
         .join("engine-adapter.mjs");
     p.is_file().then_some(p)

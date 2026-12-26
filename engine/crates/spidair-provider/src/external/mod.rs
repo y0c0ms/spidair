@@ -7,6 +7,7 @@
 //! name with [`get`]; `provider_with_cache` serves models whose `api` is [`EXTERNAL_API`] from that registry.
 
 mod conn;
+mod log;
 mod platform;
 mod provider;
 mod wire;
@@ -43,8 +44,11 @@ pub struct ExternalSpec {
     pub cwd: Option<PathBuf>,
     /// The program is stopped after this long with nothing in flight.
     pub idle_timeout: Duration,
-    /// File the program's stderr lines are appended to, as `external <name>: <line>`.
+    /// File the program's stderr lines are appended to, as `external <name>: <line>` (redacted, at most 500 characters a
+    /// line and 200 lines a minute).
     pub log_file: Option<PathBuf>,
+    /// Hides the secrets of a line before it is logged. The default changes nothing: the host sets its redactor.
+    pub redact: fn(&str) -> String,
 }
 
 impl ExternalSpec {
@@ -58,6 +62,7 @@ impl ExternalSpec {
             cwd: None,
             idle_timeout: Duration::from_mins(5),
             log_file: None,
+            redact: str::to_owned,
         }
     }
 }

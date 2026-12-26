@@ -16,6 +16,8 @@ use crate::report::{RunResult, RunStatus};
 
 /// Output kept per run, in bytes; the rest is dropped (Node's cap).
 pub const MAX_OUTPUT: usize = 1_000_000;
+/// After the process exits, output pipes held open by a leftover process are given this long, then the readers end.
+const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 
 /// Runs one verify command: the seam between the hook and the process. The real one is [`Process`]; tests use a fake.
 pub trait Exec: Send + Sync {
@@ -106,7 +108,7 @@ pub(crate) async fn run(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    spidair_proctree::new_session(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -129,12 +131,18 @@ pub(crate) async fn run(
     let snapshot = |output: &Arc<Mutex<Vec<u8>>>| {
         String::from_utf8_lossy(&output.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
     };
-    // The process has ended once it is reaped and its output is closed (a grandchild that keeps the pipes open keeps
-    // the run going until the time limit, as in Node).
+    // The process has ended once it is reaped and its output is closed; a leftover process that keeps the pipes open
+    // gets a short grace after the exit, then the readers are ended and the known exit status is kept.
     let finished = async {
         let status = child.wait().await;
-        for pump in pumps {
-            let _ = pump.await;
+        let drained = async {
+            for pump in &mut pumps {
+                let _ = (&mut *pump).await;
+            }
+        };
+        let _ = tokio::time::timeout(EXIT_STDIO_GRACE, drained).await;
+        for pump in &pumps {
+            pump.abort();
         }
         status
     };
@@ -153,6 +161,9 @@ pub(crate) async fn run(
             Ok(Err(e)) => (RunStatus::Error(e.to_string()), false),
         },
     };
+    for pump in &pumps {
+        pump.abort();
+    }
     // The run ended on its own: let whatever it left behind keep running, exactly as the unix killpg path never fires.
     if !killed {
         tree.release();
@@ -320,6 +331,37 @@ mod tests {
         let r = go("echo should-not-run", Duration::from_secs(5), &cancel).await;
         assert_eq!(r.status, RunStatus::Aborted);
         assert_eq!(r.output, "");
+    }
+
+    #[tokio::test]
+    async fn a_leftover_process_holding_the_output_does_not_turn_a_finished_run_into_a_timeout() {
+        let cancel = CancelToken::new();
+        let started = std::time::Instant::now();
+        let r = go("sleep 30 & exit 0", Duration::from_secs(5), &cancel).await;
+        assert_eq!(r.status, RunStatus::Exit(Some(0)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    // `ps -o sid=` is Linux's; macOS `ps` has no `sid` column.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_run_gets_its_own_session_without_the_terminal() {
+        let sid = |pid: u32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "sid=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+        };
+        let mine = sid(std::process::id()).expect("our session");
+        let cancel = CancelToken::new();
+        let r = go("ps -o sid= -p $$", Duration::from_secs(5), &cancel).await;
+        let child: u32 = r.output.trim().parse().expect("the child's session id");
+        assert_ne!(child, mine, "the child left our session");
     }
 
     #[tokio::test]

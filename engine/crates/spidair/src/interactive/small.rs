@@ -31,7 +31,7 @@ pub(super) fn apply(controls: &Controls, command: AppCommand) {
             controls.agent.config().model,
             &hint,
         ),
-        AppCommand::Todo(args) => crate::cmd_todo::run(&controls.ui, controls.session.as_ref(), &args),
+        AppCommand::Todo(args) => crate::cmd_todo::run(&controls.ui, controls.session.as_ref(), &controls.todo, &args),
         // The away extension owns away mode: `/afk` is its own command (`pi.registerCommand("afk")` in Node).
         AppCommand::Afk(args) => controls.ext.command(&controls.agent, "afk", &args),
         AppCommand::AfkInline(args) => controls.ext.command(&controls.agent, AFK_INLINE_COMMAND, &args),

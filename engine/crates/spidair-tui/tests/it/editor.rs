@@ -236,6 +236,10 @@ fn paste_normalises_and_collapses() {
     e.handle_paste("x\r\ny\rz\t\u{7}");
     assert_eq!(e.text(), "x\ny\nz    ");
     ctrl(&mut e, 'c');
+    // Two line ends in a row are two, whatever their bytes.
+    e.handle_paste("a\r\n\r\nb\r\rc\n\nd");
+    assert_eq!(e.text(), "a\n\nb\n\nc\n\nd");
+    ctrl(&mut e, 'c');
     let big: Vec<String> = (1..=42).map(|i| format!("line {i}")).collect();
     let big = format!("{}\n", big.join("\n"));
     typed(&mut e, "see ");
@@ -297,7 +301,11 @@ fn enter_on_empty_text_resets_the_live_pastes() {
     ctrl(&mut e, 'c');
     press(&mut e, KeyCode::Enter);
     assert!(e.take_submit().is_none());
-    assert_eq!(e.take_submitted_pastes(), vec!["stale".to_owned()]);
+    assert_eq!(
+        e.take_submitted_pastes(),
+        Vec::<String>::new(),
+        "a deleted paste is none of the prompt's"
+    );
     typed(&mut e, "x");
     press(&mut e, KeyCode::Enter);
     assert_eq!(e.take_submit().as_deref(), Some("x"));
@@ -345,7 +353,7 @@ fn history_add_load_save() {
     for t in ["a", "a", "  ", "b \"q\"\nc", "a"] {
         h.add(t);
     }
-    assert_eq!(h.len(), 3);
+    assert_eq!((h.len(), h.is_empty()), (3, false));
     assert_eq!(h.get(0), Some("a"));
     assert_eq!(h.get(1), Some("b \"q\"\nc"));
     assert_eq!(h.get(3), None);
@@ -380,4 +388,229 @@ fn set_text_is_undoable() {
     ctrl(&mut e, 'z');
     ctrl(&mut e, 'z');
     assert_eq!(e.text(), "old");
+}
+
+/// A paste big enough to collapse into a marker: one line of `c`.
+fn big(c: &str) -> String {
+    c.repeat(20_001)
+}
+
+/// What Enter submits.
+fn submitted(e: &mut Editor) -> String {
+    press(e, KeyCode::Enter);
+    e.take_submit().unwrap_or_default()
+}
+
+/// A marker cut and yanked twice stands for its paste both times, also after one copy is deleted: deleting it used to drop
+/// the paste, and the other copy was sent as the words `[paste #1 20001 chars]`.
+#[test]
+fn a_marker_yanked_twice_keeps_its_paste_when_one_copy_is_deleted() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    ctrl(&mut e, 'y');
+    ctrl(&mut e, 'y');
+    assert_eq!(e.text(), "[paste #1 20001 chars][paste #1 20001 chars]");
+    press(&mut e, KeyCode::Backspace);
+    assert_eq!(e.text(), "[paste #1 20001 chars]");
+    assert_eq!(submitted(&mut e), big("y"));
+}
+
+/// A key press that deletes.
+type Delete = fn(&mut Editor);
+
+/// The word and character deletes take a marker whole, as Backspace does: a part of one is not a marker, so its paste was
+/// lost and the stump was sent.
+#[test]
+fn a_delete_next_to_a_marker_takes_all_of_it() {
+    let after: [(&str, Delete); 3] = [
+        ("ctrl+w", |e| {
+            ctrl(e, 'w');
+        }),
+        ("alt+backspace", |e| {
+            alt(e, KeyCode::Backspace);
+        }),
+        ("backspace", |e| {
+            press(e, KeyCode::Backspace);
+        }),
+    ];
+    for (name, delete) in after {
+        let mut e = editor("see ");
+        e.handle_paste(&big("y"));
+        delete(&mut e);
+        assert_eq!(e.text(), "see ", "{name} after a marker");
+    }
+    let before: [(&str, Delete); 2] = [
+        ("delete", |e| {
+            press(e, KeyCode::Delete);
+        }),
+        ("alt+d", |e| {
+            alt(e, KeyCode::Char('d'));
+        }),
+    ];
+    for (name, delete) in before {
+        let mut e = Editor::new();
+        e.handle_paste(&big("y"));
+        typed(&mut e, " end");
+        ctrl(&mut e, 'a');
+        delete(&mut e);
+        assert_eq!(e.text(), " end", "{name} before a marker");
+    }
+    let mut e = editor("see ");
+    e.insert_image("/tmp/a.png", None);
+    typed(&mut e, " ");
+    ctrl(&mut e, 'w');
+    assert_eq!(e.text(), "see ", "ctrl+w skips the space and takes the image marker");
+    ctrl(&mut e, 'y');
+    assert_eq!(
+        submitted(&mut e),
+        "see /tmp/a.png",
+        "the yanked marker is the image again"
+    );
+}
+
+/// Pasted text that holds the words of another paste's marker is sent as it was pasted.
+#[test]
+fn a_marker_inside_a_pasted_text_is_not_expanded() {
+    let mut e = Editor::new();
+    let first = format!("see [paste #2 20001 chars] {}", big("y"));
+    e.handle_paste(&first);
+    e.handle_paste(&big("z"));
+    assert_eq!(submitted(&mut e), format!("{first}{}", big("z")));
+}
+
+/// A marker cut from one prompt and yanked into a later one still stands for its paste, not for the later prompt's.
+#[test]
+fn a_marker_yanked_after_a_submit_is_its_own_paste() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    typed(&mut e, "other");
+    assert_eq!(submitted(&mut e), "other");
+    e.handle_paste(&big("z"));
+    ctrl(&mut e, 'a');
+    ctrl(&mut e, 'y');
+    assert_eq!(submitted(&mut e), format!("{}{}", big("y"), big("z")));
+}
+
+/// A cut marker is its paste again when the paste itself was undone in between.
+#[test]
+fn a_marker_yanked_after_undo_keeps_its_paste() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    ctrl(&mut e, 'z');
+    ctrl(&mut e, 'z');
+    assert_eq!(e.text(), "", "the cut and the paste are undone");
+    e.handle_paste(&big("z"));
+    ctrl(&mut e, 'y');
+    assert_eq!(submitted(&mut e), format!("{}{}", big("z"), big("y")));
+}
+
+/// Down brings a newer prompt back with the cursor at its end; Up from there is still the older prompt.
+#[test]
+fn up_from_the_end_of_a_recalled_prompt_goes_on_to_the_older_one() {
+    let mut e = Editor::new();
+    for p in ["first", "second", "third"] {
+        e.history_mut().add(p);
+    }
+    press(&mut e, KeyCode::Up);
+    press(&mut e, KeyCode::Up);
+    assert_eq!(e.text(), "second");
+    press(&mut e, KeyCode::Down);
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("third", 5));
+    press(&mut e, KeyCode::Up);
+    assert_eq!(e.text(), "second");
+}
+
+#[test]
+fn a_paste_of_exactly_twenty_thousand_characters_is_shown_as_it_is() {
+    let mut e = Editor::new();
+    e.handle_paste(&"y".repeat(20_000));
+    assert_eq!(e.text(), "y".repeat(20_000));
+}
+
+/// paste-file's `minLines` sets how many lines collapse a paste.
+#[test]
+fn the_collapse_setting_is_the_line_count_that_makes_a_marker() {
+    let mut e = Editor::new();
+    e.set_collapse_lines(3);
+    e.handle_paste("a\nb");
+    assert_eq!(e.text(), "a\nb");
+    e.handle_paste("c\nd\ne");
+    assert_eq!(e.text(), "a\nb[paste #1 +3 lines]");
+}
+
+/// The message names an image by its path as a word, so the text and the paste next to its marker are kept apart from it.
+#[test]
+fn an_image_path_is_a_word_of_its_own_in_the_message() {
+    let mut e = editor("look");
+    e.insert_image("/tmp/a.png", None);
+    e.handle_paste(&big("y"));
+    assert_eq!(submitted(&mut e), format!("look /tmp/a.png {}", big("y")));
+}
+
+#[test]
+fn replace_range_counts_bytes_over_the_lines_and_stops_at_the_end() {
+    let mut e = editor("one\ntwo\nthree");
+    e.replace_range(4..7, "2");
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("one\n2\nthree", 5));
+    e.replace_range(6..99, "3");
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("one\n2\n3", 7));
+}
+
+#[test]
+fn a_word_move_right_goes_past_the_spaces_at_the_end_of_a_line() {
+    let mut e = editor("ab  ");
+    ctrl(&mut e, 'a');
+    alt(&mut e, KeyCode::Right);
+    assert_eq!(e.cursor_offset(), 2);
+    alt(&mut e, KeyCode::Right);
+    assert_eq!(e.cursor_offset(), 4);
+}
+
+/// A draw at 60 columns: the vertical moves follow the rows of the last one.
+fn lay_out(e: &mut Editor) {
+    let area = Rect::new(0, 0, 60, 8);
+    e.render(area, &mut Buffer::empty(area), &Theme::default());
+}
+
+/// Up and Down never leave the cursor inside a paste marker: down goes past it, up goes before it, and its edges are
+/// places of their own.
+#[test]
+fn a_vertical_move_stops_at_the_edge_of_a_paste_marker() {
+    let marker = "[paste #1 +30 lines]";
+    let ruler = "0123456789012345678901234567";
+    let paste = vec!["row"; 30].join("\n");
+    // The ruler above the marker: moving down lands at the marker's end, or on its start.
+    for (column, landed) in [(5, marker.len()), (0, 0), (marker.len(), marker.len()), (23, 23)] {
+        let mut e = Editor::new();
+        typed(&mut e, ruler);
+        ctrl(&mut e, 'j');
+        e.handle_paste(&paste);
+        typed(&mut e, " tail");
+        lay_out(&mut e);
+        press(&mut e, KeyCode::Up);
+        press(&mut e, KeyCode::Home);
+        for _ in 0..column {
+            press(&mut e, KeyCode::Right);
+        }
+        press(&mut e, KeyCode::Down);
+        assert_eq!(e.cursor_offset() - ruler.len() - 1, landed, "down from {column}");
+    }
+    // The marker above the ruler: moving up lands at the marker's start, or on its end.
+    for (column, landed) in [(5, 0), (0, 0), (marker.len(), marker.len()), (23, 23)] {
+        let mut e = Editor::new();
+        e.handle_paste(&paste);
+        typed(&mut e, " tail");
+        ctrl(&mut e, 'j');
+        typed(&mut e, ruler);
+        lay_out(&mut e);
+        press(&mut e, KeyCode::Home);
+        for _ in 0..column {
+            press(&mut e, KeyCode::Right);
+        }
+        press(&mut e, KeyCode::Up);
+        assert_eq!(e.cursor_offset(), landed, "up from {column}");
+    }
 }

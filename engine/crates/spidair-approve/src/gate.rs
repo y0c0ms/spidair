@@ -2,7 +2,7 @@
 //! the user's answer through an [`AskBridge`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -71,6 +71,16 @@ impl Approver {
     #[must_use]
     pub fn with_agent_dir(mut self, dir: impl Into<PathBuf>, home: Option<PathBuf>) -> Self {
         self.files = Some(AgentFiles::new(dir.into(), home));
+        self
+    }
+
+    /// Counts `files` as the agent's own too: config files elsewhere that may loosen the command guard. A change to one
+    /// asks as a change to `settings.json` does. Call it after [`Approver::with_agent_dir`].
+    #[must_use]
+    pub fn protecting(mut self, files: Vec<PathBuf>) -> Self {
+        if let Some(agent) = &mut self.files {
+            agent.protect(files);
+        }
         self
     }
 
@@ -183,6 +193,11 @@ impl Approver {
         (decide(state.mode, &risk, &key, &state.grants), false)
     }
 
+    /// Whether the call changes one of the agent's own files, which takes an answer of its own in every mode.
+    pub fn changes_agent_file(&self, tool: &str, args: &Value) -> bool {
+        self.judge(tool, args).1
+    }
+
     /// Checks a call: `Ok` to run it, `Err(message)` to refuse it (the model gets the message). An `ask` decision goes
     /// to `bridge`; without one it is refused. `AllowSession` stores the key where grants are consulted; a refusal is
     /// not stored.
@@ -193,10 +208,9 @@ impl Approver {
             Decision::Deny(message) => return Err(message),
             Decision::Ask(req) => req,
         };
-        let req = AskRequest {
-            detail: detail(&self.cwd(), &req.summary, tool, args),
-            ..req
-        };
+        if self.away() {
+            return Err(away_refusal(&req.summary));
+        }
         let Some(bridge) = bridge else {
             return Err(if agent_file {
                 config::refusal(&req.summary)
@@ -208,9 +222,25 @@ impl Approver {
             tool: req.tool.clone(),
             pattern: req.pattern.clone(),
         };
+        let mut req = AskRequest {
+            detail: detail(&self.cwd(), &self.home(), &req.summary, tool, args),
+            ..req
+        };
+        // The dialog draws the detail alone: without this line it looks like any other question, and a stray Enter
+        // would allow it.
+        if agent_file {
+            req.detail = format!("{}\n{}", config::WHY, req.detail);
+            req.deny_focused = true;
+        }
         let (offers_session, summary) = (req.offers_session, req.summary.clone());
         let answer = bridge.ask(req).await;
         self.answered(answer, &key, offers_session, &summary)
+    }
+
+    /// The home folder that `~` stands for in the paths of a question.
+    fn home(&self) -> PathBuf {
+        let set = self.files.as_ref().and_then(AgentFiles::home);
+        set.map_or_else(|| std::env::home_dir().unwrap_or_default(), Path::to_path_buf)
     }
 
     /// Asks the user about `req` in every mode, and runs the call only on an answer that allows it. A session grant of
@@ -224,6 +254,9 @@ impl Approver {
         };
         if req.offers_session && self.state().grants.contains(&key) {
             return Ok(());
+        }
+        if self.away() {
+            return Err(away_refusal(&req.summary));
         }
         let (offers_session, summary) = (req.offers_session, req.summary.clone());
         let answer = bridge.ask(req).await;
@@ -251,4 +284,12 @@ impl Approver {
             )),
         }
     }
+}
+
+/// The refusal of a call that would ask while away mode is on: at once, not after the dialog's wait.
+fn away_refusal(summary: &str) -> String {
+    format!(
+        "Away mode is on and nobody can answer: {summary} needs approval and did not run. Do not retry it; go on with \
+         other work and ask the user when they are back."
+    )
 }

@@ -1,19 +1,26 @@
 //! `/trust`: the project trust decision for this folder, saved to `trust.json` in the agent dir as Node spidair does
 //! (Pi's `ProjectTrustStore`: the same file and format, `{ "<folder>": true | false | null }`, and the nearest saved
-//! ancestor decides). The engine does not gate project resources on the decision yet, so it takes effect when they
-//! are gated.
+//! ancestor decides). One thing obeys the decision: the agents in the folder's `.spidair/agents`, which replace an agent
+//! of the same name and get MCP servers only in a trusted folder (`spidair_subagents::agents::discover_for`). Other
+//! project resources load without it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
+use spidair_types::settings_file::{self, FileKind};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 /// The store's file name in the agent dir.
 const FILE: &str = "trust.json";
+
+/// Whether the saved decision for `cwd` trusts it. No decision, or a store that cannot be read, is no.
+pub(crate) fn is_trusted(agent_dir: &Path, cwd: &Path) -> bool {
+    matches!(Store::new(agent_dir).entry(cwd), Ok(Some(saved)) if saved.trusted)
+}
 
 /// `/trust`: shows the choice in a select dialog and saves it. Runs in a task of its own: the dialog waits for the user.
 pub(super) fn show(ui: &UnboundedSender<UiRequest>, agent_dir: &Path, cwd: &Path) {
@@ -51,10 +58,10 @@ async fn choose(ui: &UnboundedSender<UiRequest>, store: &Store, cwd: &Path) {
     };
     match store.set_many(&choice.updates) {
         Ok(()) => {
-            let word = if choice.trusted { "trusted" } else { "untrusted" };
             notify(
                 ui,
-                format!("Saved trust decision: {word}. Restart spidair for this to take effect."),
+                // Short enough for one line of a narrow screen. The next `/trust` shows the saved decision.
+                "Saved. It decides about project agents, at the next start.",
                 Level::Info,
             );
         }
@@ -166,6 +173,12 @@ impl Store {
         let Value::Object(entries) = value else {
             return Err(format!("Invalid trust store {shown}: expected an object"));
         };
+        self.decisions(entries)
+    }
+
+    /// The entries of the store, each checked to be a decision.
+    fn decisions(&self, entries: Map<String, Value>) -> Result<BTreeMap<String, Option<bool>>, String> {
+        let shown = self.path.display();
         let mut data = BTreeMap::new();
         for (key, value) in entries {
             let decision = match value {
@@ -198,23 +211,20 @@ impl Store {
         Ok(None)
     }
 
-    /// Writes the updates in order: each folder's old key is replaced, a `None` decision removes it (Pi's `setMany`).
+    /// Writes the updates in order into the store as the file is now: each folder's old key is replaced, a `None` decision
+    /// removes it (Pi's `setMany`).
     fn set_many(&self, updates: &[(PathBuf, Option<bool>)]) -> Result<(), String> {
-        let mut data = self.read()?;
-        for (path, decision) in updates {
-            let key = canonical(path).to_string_lossy().into_owned();
-            data.remove(&key);
-            if let Some(trusted) = decision {
-                data.insert(key, Some(*trusted));
+        settings_file::change_object(&self.path, FileKind::Settings, |data| {
+            self.decisions(data.clone())?;
+            for (path, decision) in updates {
+                let key = canonical(path).to_string_lossy().into_owned();
+                match decision {
+                    Some(trusted) => data.insert(key, Value::Bool(*trusted)),
+                    None => data.remove(&key),
+                };
             }
-        }
-        let shown = self.path.display();
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{shown}: {e}"))?;
-        }
-        let mut text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-        text.push('\n');
-        std::fs::write(&self.path, text).map_err(|e| format!("{shown}: {e}"))
+            Ok(())
+        })
     }
 }
 
@@ -226,6 +236,20 @@ mod tests {
         let dir = root.join(rel);
         std::fs::create_dir_all(&dir).unwrap();
         canonical(&dir)
+    }
+
+    #[test]
+    fn a_folder_is_trusted_only_by_a_saved_yes_for_it_or_an_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, work) = (folder(root.path(), "agent"), folder(root.path(), "work/app"));
+        assert!(!is_trusted(&agent, &work), "no decision");
+        let store = Store::new(&agent);
+        store.set_many(&[(folder(root.path(), "work"), Some(true))]).unwrap();
+        assert!(is_trusted(&agent, &work), "an ancestor");
+        store.set_many(&[(work.clone(), Some(false))]).unwrap();
+        assert!(!is_trusted(&agent, &work), "the nearer no");
+        std::fs::write(agent.join(FILE), "broken").unwrap();
+        assert!(!is_trusted(&agent, &work), "unreadable");
     }
 
     #[test]

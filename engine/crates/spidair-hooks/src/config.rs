@@ -46,7 +46,9 @@ pub struct HookCommand {
     /// Only `"command"` runs; another type is reported and skipped.
     #[serde(rename = "type", default = "command_type")]
     pub kind: String,
-    /// The command line, run with `sh -c` (Git Bash or `cmd /C` on Windows).
+    /// The command line, run with `sh -c` (Git Bash or `cmd /C` on Windows). A hook of another type has none; one of type
+    /// `command` without it is reported and skipped.
+    #[serde(default)]
     pub command: String,
     /// Seconds before the command and its process group are killed (default 30, at least 1).
     #[serde(default = "default_timeout")]

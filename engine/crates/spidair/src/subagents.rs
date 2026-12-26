@@ -20,12 +20,14 @@ use spidair_session::RunRef;
 use spidair_subagents::AgentDef;
 use spidair_subagents::agents;
 use spidair_subagents::discovery;
-use spidair_subagents::model::Report;
+use spidair_subagents::model::{Report, RunStatus};
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
 use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
 use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
+use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
-use spidair_types::{BoxFuture, Tool};
+use spidair_types::settings_file::{self, FileKind};
+use spidair_types::{BoxFuture, Message, Tool};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, tools};
@@ -84,26 +86,10 @@ pub(crate) fn config_file(env: &Env, exe: Option<&Path>) -> PathBuf {
 /// directory) is created. The runner reads the key for a child whose call and agent name no model; a session that is
 /// already running keeps the tools it was built with, so it takes effect at the next one.
 pub(crate) fn save_default_model(path: &Path, model: &str) -> Result<(), String> {
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", path.display()))?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
-    let object = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{}: not a JSON object", path.display()))?;
-    let subagents = object.entry("subagents").or_insert_with(|| serde_json::json!({}));
-    if !subagents.is_object() {
-        *subagents = serde_json::json!({});
-    }
-    subagents["defaultModel"] = serde_json::Value::from(model);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
+    settings_file::change_object(path, FileKind::Settings, |root| {
+        settings_file::set_path(root, &["subagents", "defaultModel"], serde_json::Value::from(model));
+        Ok(())
+    })
 }
 
 /// The tool names a child can be given with `--tools`: the built-in ones, the web tools this agent dir enables, `todo`,
@@ -142,7 +128,8 @@ pub(crate) fn subagent_runner(
     let home = env.get("HOME").or_else(|| env.get("USERPROFILE")).map(PathBuf::from);
     let names = engine_tool_names(config, env);
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
+    let trusted = crate::interactive::is_trusted(agent_dir, cwd);
+    let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available, trusted);
     // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too; `usage` (the
     // provider quota report) rides along so a child can plan around quota resets as the parent does.
     agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME, crate::usage_tool::TOOL_NAME]);
@@ -257,6 +244,14 @@ pub(crate) fn set_runs_session(
     runner.set_inbox(session.map(|s| inbox_sink(s, ui.cloned())));
 }
 
+/// Whether a subagent run is queued or working. One that waits for its supervisor or was interrupted goes on only when
+/// someone acts.
+pub(crate) fn runs_working(runs: &Registry) -> bool {
+    runs.snapshot()
+        .iter()
+        .any(|run| matches!(run.status, RunStatus::Queued | RunStatus::Running))
+}
+
 /// The sink that records what a run reports in `session`'s inbox: a question (answering it replies to the run) or a
 /// milestone, each with its run and agent. A failed write detaches the session, which the host reports once. A recorded
 /// report sends the UI the next inbox snapshot (`ui`), since the UI refreshes its inbox only at the parent's own events.
@@ -291,9 +286,8 @@ fn inbox_sink(session: &SharedSession, ui: Option<UnboundedSender<UiRequest>>) -
 }
 
 /// Serves `session` from its start: its Leads flag is the runner's (see `apply_session_swarm_mode`), the runs it launches
-/// are its own (see `set_runs_session`), the agent is told each job whose result reaches its conversation, and the results
-/// of the session's runs that finished before they were delivered (an earlier engine process ended first) are delivered to
-/// the agent now, as their `job_result` messages.
+/// are its own (see `set_runs_session`), and the registry is told each job whose result reaches its conversation. What the
+/// session is still owed is delivered later (see [`deliver_owed_runs`]).
 pub(crate) fn serve_session(
     runner: Option<&Arc<Runner>>,
     session: Option<&SharedSession>,
@@ -307,13 +301,28 @@ pub(crate) fn serve_session(
     set_runs_session(Some(runner), session, ui);
     let registry = Arc::clone(runner.registry());
     agent.set_job_delivered(Some(Arc::new(move |job_id: &str| registry.mark_delivered(job_id))));
-    let Some(session) = session else {
-        return;
+}
+
+/// Delivers to the agent, as their `job_result` messages, the results of `session`'s runs that finished and were never
+/// delivered: an earlier engine process ended first. The first one starts a run of the idle agent at once, so whoever saves
+/// and shows the agent's events must be subscribed before this. A run that started unheard reached the model and neither the
+/// file nor the screen, and the session could not be compacted from then on.
+pub(crate) fn deliver_owed_runs(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>, agent: &Agent) {
+    for result in owed_runs(runner, session) {
+        agent.deliver(result);
+    }
+}
+
+/// The results [`deliver_owed_runs`] delivers, as their messages. Each is given out once.
+pub(crate) fn owed_runs(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) -> Vec<Message> {
+    let (Some(runner), Some(session)) = (runner, session) else {
+        return Vec::new();
     };
     let id = lock(session).id().to_owned();
-    for (node, result) in runner.registry().undelivered(&id) {
-        spidair_agent::deliver_recovered(agent, &node.id, SUBAGENT_TOOL, &result);
-    }
+    let owed = runner.registry().undelivered(&id);
+    owed.iter()
+        .map(|(node, result)| spidair_agent::recovered_result(&node.id, SUBAGENT_TOOL, result))
+        .collect()
 }
 
 /// The models a spawn's model is checked against: the model files read again at each check (`Config::reread_models`, no

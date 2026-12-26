@@ -46,23 +46,15 @@
       "text"
     ],
     [
-      " ",
-      "text"
-    ],
-    [
-      "▒",
-      "thinkingMedium"
-    ],
-    [
       " medium",
       "dim"
     ],
     [
-      " ────",
+      " ──────",
       "border"
     ],
     [
-      " ↓ new below · ctrl+end ",
+      " scrolled up · ctrl+end ",
       "accent"
     ],
     [
@@ -76,7 +68,7 @@
       "border"
     ],
     [
-      "█ 12%",
+      "ctx 12%",
       "warning"
     ],
     [
@@ -160,7 +152,7 @@
       "text"
     ],
     [
-      " ──────────╯",
+      " ────────╯",
       "border"
     ]
   ]

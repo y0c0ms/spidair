@@ -103,7 +103,7 @@ fn the_incident_three_escapes_leave_the_git_filter_and_the_panel_without_stoppin
     assert!(!app.side().focused(), "esc 2 gave the keys back");
     assert_eq!(
         esc(&mut app, now),
-        None,
+        Some(AppCommand::InterruptTools),
         "esc 3 is the prompt's first: it arms the stop and aborts nothing"
     );
     assert!(app.is_running(), "the run goes on");
@@ -122,9 +122,13 @@ fn the_incident_three_escapes_leave_the_git_filter_and_the_panel_without_stoppin
 fn a_second_escape_after_the_window_only_arms_the_stop_again() {
     let mut app = running_app();
     let start = Instant::now();
-    assert_eq!(esc(&mut app, start), None);
+    assert_eq!(esc(&mut app, start), Some(AppCommand::InterruptTools));
     let late = start + Duration::from_millis(1200);
-    assert_eq!(esc(&mut app, late), None, "1.2 s later is a first press again");
+    assert_eq!(
+        esc(&mut app, late),
+        Some(AppCommand::InterruptTools),
+        "1.2 s later is a first press again"
+    );
     let soon = late + Duration::from_millis(300);
     assert_eq!(esc(&mut app, soon), Some(AppCommand::Abort));
 }
@@ -133,7 +137,7 @@ fn a_second_escape_after_the_window_only_arms_the_stop_again() {
 fn the_stop_hint_leaves_the_frame_after_its_window() {
     let mut app = running_app();
     let now = Instant::now();
-    assert_eq!(esc(&mut app, now), None);
+    assert_eq!(esc(&mut app, now), Some(AppCommand::InterruptTools));
     assert!(screen(&mut app).contains("esc again to stop the run"));
     app.tick(now + Duration::from_millis(1100));
     assert!(
@@ -183,7 +187,11 @@ fn escape_closes_a_dialog_and_the_next_escapes_still_need_two_presses() {
     );
     assert_eq!(esc(&mut app, now), None, "esc closes the list, the run goes on");
     assert!(app.is_running());
-    assert_eq!(esc(&mut app, now), None, "at the prompt, the first esc only arms");
+    assert_eq!(
+        esc(&mut app, now),
+        Some(AppCommand::InterruptTools),
+        "at the prompt, the first esc interrupts the tool and arms the stop"
+    );
     assert_eq!(esc(&mut app, now), Some(AppCommand::Abort));
 }
 
@@ -299,7 +307,7 @@ fn app_with_one_run() -> App {
 /// Agents tab has one pane, so they change nothing).
 #[test]
 fn esc_returns_the_keys_from_agents_with_and_without_a_run() {
-    for mut app in [App::new(Theme::default()), app_with_one_run()] {
+    for mut app in [Box::new(App::new(Theme::default())), Box::new(app_with_one_run())] {
         leave_welcome(&mut app);
         alt(&mut app, '1');
         draw(&mut app);
@@ -372,7 +380,7 @@ fn the_frame_names_each_tabs_pane() {
         ('5', "keys: side panel · Notes · list"),
         ('6', "keys: side panel · Todo"),
         ('7', "keys: side panel · Jobs · list"),
-        ('8', "keys: side panel · Inbox · answers"),
+        ('8', "keys: side panel · Board"),
     ] {
         alt(&mut app, digit);
         assert!(
@@ -447,4 +455,21 @@ fn tab_on_a_one_pane_tab_still_goes_to_the_prompt() {
         !screen(&mut app).contains("Todo · "),
         "no pane is named on a one-pane tab"
     );
+}
+
+/// Alt+V is the prompt's voice key: a file open in the main area has the keys until Esc gives them back.
+#[test]
+fn the_voice_key_waits_while_the_file_pane_has_the_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "alpha\n").expect("write");
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    typed(&mut app, &format!("/edit {}", file.display()), now);
+    assert_eq!(press_at(&mut app, KeyCode::Enter, NONE, now), None);
+
+    assert_eq!(press(&mut app, KeyCode::Char('v'), ALT), None, "the pane has the keys");
+    assert_eq!(esc(&mut app, now), None, "esc gives them to the prompt");
+    let sent = press(&mut app, KeyCode::Char('v'), ALT);
+    assert!(matches!(sent, Some(AppCommand::Voice(_))), "{sent:?}");
 }

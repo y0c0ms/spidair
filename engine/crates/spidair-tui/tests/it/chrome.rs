@@ -250,6 +250,8 @@ fn notifications_per_level() {
     w.notify("Provider returned 529", Level::Error, t0);
     assert_snapshot!(widgets_buffer(&w, 40));
     w.tick(t0 + Duration::from_secs(5));
+    assert_eq!(w.height_above(40), 1, "the error waits for a key");
+    w.key_pressed(t0 + Duration::from_secs(5));
     assert_eq!(w.height_above(40), 0);
 }
 

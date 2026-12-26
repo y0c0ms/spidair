@@ -21,7 +21,10 @@ pub fn referenced_dirs(tool: &str, input: &Value, cx: &Context) -> Vec<PathBuf> 
     let field = |k: &str| input.get(k).and_then(Value::as_str);
     match (tool, field("command"), field("path")) {
         ("bash", Some(cmd), _) => found.line(cmd, &cx.cwd, 0),
-        ("read" | "grep" | "write" | "edit", _, Some(path)) => found.path(path, &cx.cwd),
+        ("read" | "grep" | "write" | "edit", _, Some(path)) => {
+            let opened = spidair_types::path::expand(path, &cx.home);
+            found.path(&opened.to_string_lossy(), &cx.cwd);
+        }
         _ => {}
     }
     found.dirs

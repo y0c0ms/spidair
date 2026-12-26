@@ -126,7 +126,7 @@ fn a_rerun_rewrites_nothing_and_leaves_the_sources_alone() {
     let mine: Vec<PathBuf> = h
         .snapshot()
         .into_iter()
-        .filter(|(path, _)| path.starts_with(&h.agent))
+        .filter(|(path, _)| path.starts_with(&h.agent) && path.extension().is_some_and(|end| end == "json"))
         .map(|(path, _)| path)
         .collect();
     let (code, out) = h.run(&opts(Some("pi"), true, &[], KEEP));
@@ -215,7 +215,7 @@ fn a_broken_models_json_is_refused_and_nothing_is_written() {
     let (code, out) = h.run(&opts(Some("pi"), true, &[], REPLACE));
     assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains("error: models.json is not a JSON object; left untouched"),
+        out.contains("models.json is not a JSON object (line 1); nothing was changed"),
         "{out}"
     );
     assert_eq!(h.models_text(), "{ not json");
@@ -487,6 +487,10 @@ fn google_only_limits_the_routes() {
     assert!(out.contains("google-vertex:proj-b  added"), "{out}");
     assert!(!out.contains("proj-a"), "{out}");
     assert!(!h.agent.join("auth.json").exists(), "the grant was not chosen");
+    assert!(!out.contains("was not found"), "{out}");
+    let (code, out) = h.run(&opts(Some("google"), true, &["proj-z"], KEEP));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("note: project proj-z was not found"), "{out}");
 
     let h = Machine::new();
     h.omp(true);
@@ -503,4 +507,17 @@ fn google_only_limits_the_routes() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(h.auth()["google-antigravity"]["type"], "oauth");
     assert!(!h.agent.join("models.json").exists(), "no project was chosen");
+}
+
+#[test]
+fn google_yes_with_failing_gcloud_prints_the_note() {
+    let h = Machine::new();
+    h.omp(true);
+    h.failing_gcloud();
+    let (code, out) = h.run(&opts(Some("google"), true, &[], KEEP));
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("note: gcloud configurations list: exited with code 3"),
+        "{out}"
+    );
 }

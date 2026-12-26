@@ -4,9 +4,8 @@
 //! `cmd_session`.
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -20,13 +19,14 @@ use spidair::config::{AgentDir, Config, Env};
 use spidair::ext_host::ExtHost;
 use spidair::mcp_tools;
 use spidair::rewind::Rewind;
-use spidair_agent::{Agent, ToolHook};
+use spidair_agent::{Agent, Held, ToolHook};
 use spidair_approve::{Approver, AskBridge};
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
 use spidair_provider::model_switch_warning;
 use spidair_rpc::Host;
+pub(crate) use trust::is_trusted;
 
 use crate::SideViewsFn;
 use crate::resume_hint;
@@ -35,7 +35,7 @@ use crate::signals;
 use spidair_subagents::runner::Runner;
 use spidair_subagents::tool::SubagentTool;
 use spidair_todo::TodoStore;
-use spidair_tui::app::{App, AppCommand, LoadScreen, PlanLink, UiRequest, approval_bridge, plan_link};
+use spidair_tui::app::{App, AppCommand, PlanLink, Presence, UiRequest, approval_bridge, is_program_notice, plan_link};
 use spidair_tui::commands::{CommandData, ModelInfo, ModelRefresh, SwarmMode};
 use spidair_tui::footer::FooterData;
 use spidair_tui::keys::Keymap;
@@ -44,6 +44,7 @@ use spidair_tui::run_panel::show_until_stopped;
 use spidair_tui::settings::{SaveKey, SessionKey};
 use spidair_tui::theme::Theme;
 use spidair_tui::widgets::Level;
+use spidair_types::startup_steps::{behind, waiting};
 use spidair_types::{Error, InputModality, Result, ThinkingLevel, Tool, UserMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -62,6 +63,7 @@ use crate::settings_rows::{self, SessionValues};
 use crate::edit_baseline::EditBaselineHook;
 use crate::ext_screen::Ext;
 use crate::footer_data;
+use crate::guard_settings;
 use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
@@ -71,7 +73,6 @@ use crate::swarm_tool;
 use crate::usage_host;
 use crate::welcome_recent::{self, welcome_info};
 use crate::wiring::{BudgetLink, Links};
-use spidair_session::with_load_progress;
 
 mod cache_idle;
 mod capability;
@@ -84,7 +85,11 @@ mod import_panel;
 pub(crate) mod inbox_host;
 mod jobs_host;
 mod loop_host;
+mod mail;
+mod mcp_late;
 pub(crate) mod model_info;
+mod money_question;
+pub(crate) mod opening;
 mod predicted_bust;
 mod prompts;
 mod relay;
@@ -93,11 +98,15 @@ pub(crate) mod scope;
 mod sessions;
 mod small;
 mod trust;
+mod voice_host;
+pub(crate) mod waiting;
 
 use self::folder::Location;
 use self::jobs_host::{reply_run, stop_run};
+use self::money_question::{Attendance, keep_unsent, may_send};
+use self::opening::while_loading;
 use self::restart_host::{restart_command, restart_failed};
-use self::sessions::{delete_sesync_session, resume_reads};
+use self::sessions::{delete_sesync_session, rename_session, resume_reads};
 
 /// How often the footer's live values are fed when nothing else changed them (the usage wait note, the swarm count).
 const FEED_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -133,17 +142,38 @@ pub(crate) fn wanted(args: &Args) -> bool {
     clippy::cognitive_complexity,
     reason = "startup assembly (agent, plan approver, subagents, footer, relays); each part needs the ones before it"
 )]
-pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> Result<u8> {
+pub(crate) async fn run(
+    args: &Args,
+    extra: Vec<Box<dyn Extension>>,
+    side_views: SideViewsFn,
+    opening: Option<Arc<spidair_tui::app::Opening>>,
+) -> Result<u8> {
     let cwd = std::env::current_dir()?;
     let env = Env::process();
-    let mut config = Config::load(AgentDir::locate()?, env.clone())?;
+    let agent_dir = AgentDir::locate()?;
+    // The picture draws on its own thread: the engine loads while the boot animation plays, or, where that is off, under the
+    // loading bar of a big session.
+    opening::animate(opening.as_ref(), agent_dir.path(), &env);
+    let mut config = Config::load(agent_dir, env.clone())?;
     config.set_profile(args.profile.clone());
-    // The loading frame comes before anything else that takes time: the first frame does not wait for the models or
-    // the session (see `loading_screen`).
-    let loading = loading_screen(args, &config, &cwd);
-    config.discover_models().await;
+    opening::with_session(opening.as_ref(), args, &config, &cwd);
+    // An external provider's approval question is asked on the normal screen, not over the opening.
+    crate::external_host::set_asking_screen(opening.clone());
+    {
+        let _step = waiting("the model servers' lists of models");
+        config.discover_models().await;
+    }
     register_llama_swap(&mut config, &env).await;
-    crate::external_host::register_external(&mut config, &env).await;
+    let needs = |config: &Config, name: &str, known: bool| {
+        if known {
+            asks_for_an_unknown_model(args, config, name)
+        } else {
+            needs_provider(args, config, name)
+        }
+    };
+    let late_providers = crate::external_host::register_external_behind(&mut config, &env, &needs).await;
+    crate::external_host::set_asking_screen(None);
+    spidair_types::startup_mark("models");
     // A bad `panel` value stops the start here, before the agent is built.
     let panel = panel_host::panel_settings(config.settings())?;
     // Whether this start fetches models.dev itself, once and in the background: a fresh agent dir (no cache, or one
@@ -153,17 +183,26 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
     // The plan approver goes to `propose_plan` now; the app that answers it is built on the UI thread below.
     let (plan_ui, link) = plan_link();
+    // What the agent waits for the operator on: herdr says `blocked` while one of these dialogs is open.
+    let waits = approval_forward::Waits::default();
+    let plan_ui = waits.plans(plan_ui);
     let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
     // The approval questions go to the app's dialog (the same UI channel the extensions use, made here). The subagent tool
     // asks on it too, so the channel and the bridge exist before the tools are built.
     let (ui_tx, ui_rx) = unbounded_channel();
-    let approval = approval_bridge(ui_tx.clone());
-    let (runner, mut tools, problems, mcp_bundles) =
-        runner_and_tools(&config, &env, &cwd, &approver, &budget, &approval).await;
+    let approval = waits.approvals(approval_bridge(ui_tx.clone()));
+    // `--tools` declares its tools with the first request, so it waits for the servers that have them.
+    let behind_the_screen = args.tools.is_none();
+    let (runner, mut tools, problems, mcp) =
+        runner_and_tools(&config, &env, &cwd, &approver, &budget, &approval, behind_the_screen).await;
+    let mcp_bundles = mcp.bundles;
+    spidair_types::startup_mark("agents");
     // The restart tool and the state the hand-over shares: the handle is filled once the agent, the run registry and
     // the session exist, and the tool rides the lazy `restart_engine` bundle (only this TUI registers it).
     let restart = Arc::new(crate::restart::Handle::default());
     tools.push(Arc::new(crate::restart::RestartTool::new(Arc::clone(&restart))));
+    // The `open_view` tool of the lazy `ui-navigation` bundle (VM-66): the side panel shows the view it names.
+    tools.push(Arc::new(crate::navigation_tool::OpenViewTool::new(ui_tx.clone())));
     // The questionnaire tool: this process has a terminal to ask on, so the top level always offers it (`--tools`
     // still filters it).
     let (ask_tx, ask_rx) = unbounded_channel();
@@ -171,8 +210,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The swarm tool: its switches go to the command loop below, which sets the mode as `/swarm` does.
     let (swarm_tx, swarm_rx) = unbounded_channel();
     tools.push(Arc::new(spidair_subagents::swarm::SetSwarmModeTool::new(swarm_tx)));
+    let desk = panel
+        .browser_tab
+        .then(|| crate::browser_desk::DeskHost::new(crate::browser_desk::dir(config.dir().path()), ui_tx.clone()));
     // One browser for the top level: `browser_view` and the browser MCP tool share it, and the first MCP call starts it.
-    let browser = crate::browser_tool::shared_host(env.home().ok());
+    let browser = crate::browser_tool::shared_host(env.home().ok(), desk);
     tools.push(crate::browser_tool::tool(ui_tx.clone(), browser.clone()));
     crate::browser_tool::guard_browser_mcp(&mut tools, browser.clone());
     // `mcp__spidair__login`: the model signs the user in to an MCP server that needs OAuth (the user confirms, the
@@ -181,14 +223,20 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let http = mcp_bundles
         .iter()
         .any(|b| matches!(b.server().spec(), spidair_mcp::config::ServerSpec::Http { .. }));
-    if http {
-        tools.push(Arc::new(crate::mcp_login::McpLoginTool::new(
+    let login: Option<Arc<dyn Tool>> = http.then(|| {
+        Arc::new(crate::mcp_login::McpLoginTool::new(
             config.dir().path().to_path_buf(),
-            mcp_bundles,
+            mcp_bundles.clone(),
             ui_tx.clone(),
             Arc::clone(&lazy_slot),
-        )));
-    }
+        )) as Arc<dyn Tool>
+    });
+    tools.extend(login.clone());
+    let mcp_host = Arc::new(crate::mcp_host::McpHost::new(
+        config.dir().path(),
+        mcp_bundles.clone(),
+        ui_tx.clone(),
+    ));
     let controls_approver = Arc::clone(&approver);
     // The prompt-cache stats and bust warning the first provider and a model switch's provider share (see `setup`).
     let bust_agent: cache_notice::AgentSlot = Arc::default();
@@ -206,9 +254,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             base_prompt,
             base,
             todo,
+            control,
         },
         host,
-    ) = while_loading(loading.as_ref(), || {
+    ) = while_loading(opening.as_ref(), || {
         build_hosted(
             args,
             &config,
@@ -224,6 +273,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
                 cache_stats: cache_stats.clone(),
                 edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
                 notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
+                mcp_late: !mcp.late.is_empty(),
             },
         )
     })?;
@@ -232,8 +282,21 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     if let Some(session) = &session {
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
+    restart.follow_plan(wiring.plan_mode());
+    let restarting = Arc::clone(&restart);
     host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
+    let looping = Arc::new(Mutex::new(loop_host::Loop::new(&config.settings().loop_settings)));
+    // Before the session start: from then on herdr says `idle` (which notifies the operator) only when nothing here
+    // will go on by itself.
+    let (runs, rounds) = (Arc::clone(runner.registry()), Arc::clone(&looping));
+    let asked = waits.clone();
+    host.watch_quiet(
+        &agent,
+        crate::restart::report().is_some(),
+        move || crate::subagents::runs_working(&runs) || rounds.lock().unwrap_or_else(PoisonError::into_inner).going(),
+        move || asked.any(),
+    );
     let plan = wiring.plan_mode();
     let rewind = rewind.map(Arc::new);
     let cfg = agent.config();
@@ -241,11 +304,35 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         lazy_slot.set(registry).ok();
     }
     let messages = agent.messages();
+    let late = cfg.lazy_tools.clone().filter(|_| !mcp.late.is_empty()).map(|registry| {
+        let (agent, browser) = (agent.clone(), browser.clone());
+        let session = session.clone();
+        let loads = registry.clone();
+        let place = mcp_late::Place {
+            registry,
+            all: Box::new(move |mut tools| {
+                crate::browser_tool::guard_browser_mcp(&mut tools, browser.clone());
+                tools.extend(login.clone());
+                tools
+            }),
+            restore: Box::new(move || {
+                // Looked at when the tools come: a `/resume` may have put another conversation in place since the start.
+                if let Some(session) = &session
+                    && !agent.messages().is_empty()
+                    && let Err(e) = setup::restore_loads(&loads, &agent, session, None)
+                {
+                    crate::ext_host::log_line(&format!("the tools the session had loaded are not back: {e}"));
+                }
+            }),
+        };
+        mcp_late::LateServers::ask(mcp.late, mcp.known, place, ui_tx.clone(), &mcp_host)
+    });
     let mut footer = footer_data::startup(&cwd, &cfg.model, cfg.thinking, &messages);
     follow_context_edit(&mut footer, session.as_ref());
 
     let (app_tx, app_rx) = unbounded_channel();
     let (cmd_tx, cmd_rx) = unbounded_channel();
+    let presence = Presence::default();
     tokio::spawn(swarm_tool::forward_switches(swarm_rx, cmd_tx.downgrade()));
     let (sync_tx, sync_rx) = unbounded_channel();
     let ext = Ext {
@@ -259,10 +346,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     if let Some(shared) = &session
         && !messages.is_empty()
     {
-        while_loading(loading.as_ref(), || cmd_session::replay_session(shared, &ui_tx));
+        while_loading(opening.as_ref(), || cmd_session::replay_session(shared, &ui_tx));
     }
-    // The loading frame ends here: the terminal is the app's from the next line on.
-    drop(loading);
     // A restart hands this session the state of the engine that started it (away mode with its events, the approval
     // mode): give it back before the session start, so the first frame and the continuation run are what the operator
     // left. An ordinary start of the session restores nothing.
@@ -285,12 +370,16 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     }
     ext.set_session(session.as_ref());
     ext.set_agent_model(&agent);
-    ext.emit(&agent, EventName::SessionStart, json!({}));
+    {
+        let _step = waiting("the extensions (the programs they start)");
+        ext.emit(&agent, EventName::SessionStart, json!({}));
+    }
     // Prompt words given on the command line start the conversation, as in Pi.
     if let Some(text) = args.initial_prompt(None) {
         cmd_tx.send(AppCommand::Prompt(text)).ok();
     }
 
+    predicted_bust::process_start();
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
     let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
     runner.swarm_leads().store(leads, Ordering::SeqCst);
@@ -301,11 +390,20 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         leads,
         scope,
         idle_asked: None,
+        app_run: "none",
     }));
     let usage = usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?;
-    let prompts =
-        prompts_for(&config, &env, &cwd, rewind.clone(), ui_tx.clone()).with_plan(wiring.clone(), base_prompt, base);
+    let skills_host = crate::skills_host::SkillsHost::new(
+        &env,
+        config.dir().path(),
+        crate::skills::current_root(&env),
+        Arc::clone(&control),
+    );
+    let prompts = prompts_for(&config, &env, &cwd, rewind.clone(), ui_tx.clone(), &control)
+        .with_plan(wiring.clone(), base_prompt, base)
+        .with_skills_host(skills_host);
     let controls = Controls {
+        voice: Arc::default(),
         agent: agent.clone(),
         host: Arc::new(
             RpcHost::new(Arc::clone(&config), Arc::clone(&usage), &env, &cwd).with_cache(cache_options(
@@ -332,15 +430,33 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         prompts: Arc::new(Mutex::new(prompts)),
         rewind: rewind.clone(),
         browser,
-        looping: Arc::new(Mutex::new(loop_host::Loop::new(&config.settings().loop_settings))),
+        looping,
         restart,
         todo,
         runner: Some(Arc::clone(&runner)),
+        mcp: Some(Arc::clone(&mcp_host)),
+        late,
+        attendance: Attendance {
+            presence: presence.clone(),
+            waits: waits.clone(),
+            patience: cache_notice::unattended_after(&env),
+        },
+        mail: Arc::default(),
     };
+    controls.mail.follow(&controls);
     controls.refresh_commands();
+    for provider in late_providers {
+        tokio::spawn(ask_provider(controls.clone(), provider));
+    }
+    voice_host::start_with_voice(&controls);
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
-    // once the relay is subscribed (below), so no event of the continuation is lost.
-    let restart_continuation = crate::restart::after_restart(session.as_ref(), &ui_tx);
+    // once the relay is subscribed (below), so no event of the continuation is lost. The messages the old engine's
+    // queues held are put back in the agent's queues and sent with that continuation or in a run of their own.
+    let restart_start = crate::restart::after_restart(session.as_ref(), &ui_tx);
+    if let (None, Some(session)) = (&restart_start, &session) {
+        crate::restart::offer_unsent(session, &ui_tx);
+    }
+    let restart_queued = restart_start.as_ref().is_some_and(|start| !start.queued.is_empty());
     // The start fills the models.dev catalogue itself when there was nothing to read (see `wants_models_dev_fetch`):
     // one fetch, off the UI thread, the same path Ctrl+R takes, its answer arriving as `UiRequest::ModelsRefreshed`.
     // The first frame does not wait for it, a dead endpoint is one quiet footer line, and nothing retries it.
@@ -364,6 +480,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let (usage_tx, usage_rx) = unbounded_channel();
     let relay = Relay {
         controls: controls.clone(),
+        saves: spidair_session::SaveWatch::default(),
         app: app_tx,
         rewind: rewind.clone(),
         budget,
@@ -386,13 +503,31 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         ui_tx.clone(),
         stop_runs_rx,
     ));
+    if let Some(start) = &restart_start {
+        agent.requeue(start.queued.steering.clone(), start.queued.follow_up.clone());
+    }
     inbox_host::start(&controls);
-    let commands = tokio::spawn(apply_commands(controls, cmd_rx));
-    if let Some(text) = restart_continuation {
-        cmd_tx.send(AppCommand::Continuation(text)).ok();
+    // The results an earlier engine did not get to deliver, now that the relay saves and shows what the agent does.
+    let owed = crate::subagents::owed_runs(Some(&runner), session.as_ref());
+    let commands = tokio::spawn(async move {
+        deliver_owed(&controls, owed).await;
+        apply_commands(controls, cmd_rx).await
+    });
+    if let Some(start) = restart_start {
+        if let Some(text) = start.continuation {
+            cmd_tx.send(AppCommand::Continuation(text)).ok();
+        }
+        if restart_queued {
+            cmd_tx.send(AppCommand::StartQueued).ok();
+        }
     }
     let (stop_asks_tx, stop_asks_rx) = oneshot::channel();
-    tokio::spawn(approval_forward::forward_asks(ask_rx, ui_tx.clone(), stop_asks_rx));
+    tokio::spawn(approval_forward::forward_asks(
+        ask_rx,
+        ui_tx.clone(),
+        waits,
+        stop_asks_rx,
+    ));
     // A local model that is starting or stopping says so in the prompt frame (llama-swap's `GET /running`).
     crate::local_state::watch(ui_tx.clone(), agent.clone(), &env);
     // A dev build behind main says so once (off the hot path: a background git read, see `behind_main`).
@@ -400,13 +535,25 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The Jobs tab's shell: the program `jobs.shell` names when it exists, else the detected default, said once.
     let shell_settings =
         cmd_io::read_settings(&config.dir().path().join("settings.json")).unwrap_or_else(|_| json!({}));
-    let shell = crate::jobs_shell::startup(&shell_settings, env.get("SPIDAIR_SHELL").as_deref());
     let pins: Vec<PathBuf> = spidair_tui::settings::pins::pins_of(&shell_settings)
         .into_iter()
         .map(PathBuf::from)
         .collect();
-    if let Some(text) = spidair_tui::panel::side::jobs::shell_detect::missing_notice(&shell) {
-        ui_tx.send(UiRequest::Notice { text }).ok();
+    {
+        let (ui, named) = (ui_tx.clone(), env.get("SPIDAIR_SHELL"));
+        // The detection asks for a file in every folder of PATH, and one of them can be on a network drive.
+        let find = move || {
+            let _step = behind("the shells of this machine (the folders of PATH)");
+            let shell = crate::jobs_shell::startup(&shell_settings, named.as_deref());
+            if let Some(text) = spidair_tui::panel::side::jobs::shell_detect::missing_notice(&shell) {
+                ui.send(UiRequest::Notice { text }).ok();
+            }
+            ui.send(UiRequest::SetJobsShell(shell.program)).ok();
+        };
+        std::thread::Builder::new()
+            .name("spidair-shells".into())
+            .spawn(find)
+            .ok();
     }
 
     let keys_file = config.dir().path().join("keybindings.json");
@@ -417,8 +564,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The icon mode from `status-line.icons`, read here at startup (the same file as the subagent settings).
     let icons = icon_mode::load(&env, std::env::current_exe().ok().as_deref());
     let prefs_dir = config.dir().path().to_path_buf();
-    // A UI-thread panic writes its location and backtrace here, after the terminal is restored.
-    spidair_tui::app::set_panic_log(config.dir().path().join("spidair.log"));
     // A stop request (SIGTERM or SIGHUP) ends the UI as Ctrl+C does, so the terminal is restored; the exit code is the
     // request's (see `signals`).
     let stop_code = Arc::new(AtomicU8::new(0));
@@ -433,14 +578,20 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             }
         });
     }
-    let ui = App::run(
+    // A launcher's restart candidate is up: its session is open and its UI starts now. The launcher starts the previous build
+    // when this build exits non-zero before the file exists (see `launcher`).
+    if let Some(file) = args.launcher_handover.as_deref() {
+        std::fs::write(spidair_tui::app::ready_marker(file), b"").ok();
+    }
+    let ui = App::run_after(
+        opening,
         move || {
             let app = ui_app(&keys_file, plan, link, icons, theme, &config, &cwd)
-                .with_session_cwd(cwd.clone())
+                .starting_in(cwd.clone())
                 .with_file_pins(pins.clone())
-                .with_jobs_shell(shell.program.clone())
                 .with_edit_baselines(baselines.clone())
                 .with_boot_animation(boot)
+                .with_presence(presence)
                 .with_welcome_info(welcome);
             panel_host::mount(app, panel, feed, prefs_dir, side_views())
         },
@@ -475,8 +626,56 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     ui?;
     // `App::run` returned, so the terminal is back on the normal screen. A `/restart` never gets here: its hand-over
     // execs the new engine (or, on Windows, exits with its status) inside `App::run`.
+    if let Some(why) = restarting.failure() {
+        // The screen it was shown on is gone, and it never got a frame there.
+        writeln!(io::stdout(), "{why}").ok();
+    }
     resume_hint::print_on_exit(exit_session.as_ref());
     Ok(stop_code.load(Ordering::SeqCst))
+}
+
+/// Whether this start cannot go on without the models of the external provider `name`, which nobody knows yet: a model was
+/// asked for on the command line or by the session that is resumed (it can be one of these), the settings name the
+/// provider, or there is no other model.
+fn needs_provider(args: &Args, config: &Config, name: &str) -> bool {
+    let settings = config.settings();
+    let asked = args.model.is_some() || args.provider.is_some() || args.resume || args.session.is_some();
+    asked
+        || settings.default_provider.as_deref() == Some(name)
+        || settings.enabled_models.iter().any(|pattern| pattern.contains(name))
+        || config.available().is_empty()
+}
+
+/// Whether the command line names a model of the provider `name` that the list of its last start does not have: only the
+/// program can say whether it has it by now, and without it this start would end, as every later one.
+fn asks_for_an_unknown_model(args: &Args, config: &Config, name: &str) -> bool {
+    let named = setup::model_pattern(args, None).ok().flatten();
+    named.is_some_and(|pattern| {
+        pattern.strip_prefix(name).is_some_and(|rest| rest.starts_with('/')) && config.resolve(Some(&pattern)).is_err()
+    })
+}
+
+/// Asks an external provider for its models behind the screen; the `/model` list follows when they are others than before.
+async fn ask_provider(controls: Controls, provider: crate::external_host::LateProvider) {
+    let name = provider.name().to_owned();
+    let step = behind(crate::external_host::asked_for(&name));
+    let answer = provider.ask(&controls.agent_dir).await;
+    drop(step);
+    match answer {
+        Ok(None) => {}
+        Ok(Some(models)) => {
+            controls.config.external_answered(&name, models);
+            match controls.host.reread_models() {
+                Ok(_) => controls.refresh_commands(),
+                Err(e) => controls.notify(format!("{name}: the model list was not re-read: {e}"), Level::Warning),
+            }
+        }
+        Err(e) => {
+            let text = format!("external provider: {e}");
+            crate::ext_host::log_line(&text);
+            controls.notify(text, Level::Warning);
+        }
+    }
 }
 
 /// The footer's context percent follows Pi's usage after a context edit, when the resumed session says so.
@@ -502,16 +701,29 @@ fn ui_app(
     cwd: &Path,
 ) -> App {
     let themes = config.dir().path().join(spidair_tui::theme::USER_THEMES_DIR);
-    let app = App::new(theme).with_themes_dir(themes).with_plan_mode(plan, link);
+    let voice = crate::settings_voice::configured(&config.settings().voice);
+    let restart_draft = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_ENV);
+    let restart_draft_file = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV);
+    let app = App::new(theme)
+        .with_themes_dir(themes)
+        .with_plan_mode(plan, link)
+        .with_voice_configured(voice)
+        .with_restart_draft(restart_draft)
+        .with_restart_draft_file(restart_draft_file);
     let mut app = crate::paste_file_host::apply(app, config, cwd);
     app.set_icon_mode(icons);
     app.set_keybindings(Keymap::load(keys_file), Instant::now());
+    app.set_runs_dir(spidair_subagents::runner::runs_dir(config.dir().path()));
     app
 }
 
 /// The agent's runner and the tools it offers at the top level: `subagent` when the depth allows it, and the MCP tools.
 /// This process is the top-level session (children run in rpc mode), so it has no supervisor to contact. The problems
 /// of the agent definitions come back for [`report_problems`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the runner and the tools are built from, and whether the MCP servers may answer later"
+)]
 async fn runner_and_tools(
     config: &Arc<Config>,
     env: &Env,
@@ -519,12 +731,8 @@ async fn runner_and_tools(
     approver: &Arc<Approver>,
     budget: &BudgetLink,
     approval: &Arc<dyn AskBridge>,
-) -> (
-    Arc<Runner>,
-    Vec<Arc<dyn Tool>>,
-    Vec<String>,
-    Vec<spidair_mcp::bundle::McpBundle>,
-) {
+    behind_the_screen: bool,
+) -> (Arc<Runner>, Vec<Arc<dyn Tool>>, Vec<String>, mcp_tools::Asked) {
     let depth = crate::subagents::spawn_depth(env);
     let (settings, searched) = subagent_settings_found(env, std::env::current_exe().ok().as_deref());
     // The notice of a searched config file goes to the log: the terminal is the UI's from the alternate screen on.
@@ -535,13 +743,28 @@ async fn runner_and_tools(
     // The headless profile forces subagents and MCP off: no subagent tool, and no MCP server starts.
     let headless = prompt::is_headless(config.profile().as_deref());
     let subagent = !headless && settings.offered(depth).0;
-    let mcp = if headless {
-        mcp_tools::Mcp::none()
+    // The servers are asked for their tools behind the screen: only what their caches hold is there now.
+    let asked = if headless || !behind_the_screen {
+        None
     } else {
-        mcp_tools::setup(env, config.dir().path()).await
+        mcp_tools::setup_late(env, config.dir().path())
     };
-    let bundles = mcp.bundles.clone();
-    let child = child_hook(mcp.bundles, Some(Arc::clone(approver)));
+    let (mcp_tools, asked) = if let Some(asked) = asked {
+        (asked.known.values().flatten().cloned().collect(), asked)
+    } else {
+        let mcp = if headless {
+            mcp_tools::Mcp::none()
+        } else {
+            mcp_tools::setup(env, config.dir().path()).await
+        };
+        let asked = mcp_tools::Asked {
+            bundles: mcp.bundles,
+            known: BTreeMap::new(),
+            late: Vec::new(),
+        };
+        (mcp.tools, asked)
+    };
+    let child = child_hook(asked.bundles.clone(), Some(Arc::clone(approver)));
     let (runner, problems) = subagent_runner(config, env, cwd, settings, depth, child);
     runner.track_commitments(&budget.commitments());
     let mut tools: Vec<Arc<dyn Tool>> = if subagent {
@@ -560,8 +783,8 @@ async fn runner_and_tools(
     } else {
         Vec::new()
     };
-    tools.extend(mcp.tools);
-    (runner, tools, problems, bundles)
+    tools.extend(mcp_tools);
+    (runner, tools, problems, asked)
 }
 
 /// Notices on the screen at `level`: the agent's notices are info notices that fade (see
@@ -628,6 +851,9 @@ struct Shared {
     idle_asked: Option<u64>,
     /// The models Ctrl+P cycles and `/model` lists, as `provider/id`; `None` is all of them (the favourites set it).
     scope: Option<Vec<String>>,
+    /// The last run event the app was sent (`AgentStart` or `AgentEnd`; `none` before any): where the app's running flag
+    /// stands. A prompt that meets a busy agent logs it (see the `Prompt` arm of `apply`).
+    app_run: &'static str,
 }
 
 fn lock_state(state: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -677,21 +903,31 @@ pub(crate) struct Controls {
     todo: TodoStore,
     /// The subagent runner the Jobs tab stops and replies to; `None` where no runs are started (tests).
     runner: Option<Arc<Runner>>,
+    /// The voice runtime: the helper process while voice is on (see `voice_host`).
+    voice: Arc<voice_host::Voice>,
+    /// The MCP servers `/mcp` lists and acts on; `None` where no servers are set up (tests).
+    mcp: Option<Arc<crate::mcp_host::McpHost>>,
+    /// The MCP servers asked behind the screen, when the start had to ask any.
+    late: Option<Arc<mcp_late::LateServers>>,
+    /// Whether the operator is there to be asked (see [`money_question`]).
+    attendance: Attendance,
+    /// The messages of `spidair send`.
+    mail: Arc<mail::Mail>,
 }
 
 impl Controls {
     /// Ends the answer in progress, if any, and waits until the relay has passed on every event the agent emitted so
     /// far, before the conversation changes (Pi aborts first). Without this, the tail of the old answer could be saved
-    /// to, or shown in, the session that replaces it.
-    pub(crate) async fn settle(&self) {
-        // Both are no-ops when the agent is idle.
-        self.agent.abort();
-        self.agent.wait_idle().await;
+    /// to, or shown in, the session that replaces it. No run starts while the returned value is held (a background job that
+    /// ends starts one otherwise): hold it until the other conversation is in place.
+    pub(crate) async fn settle(&self) -> Held {
+        let held = self.agent.take_over().await;
         let (ack, relayed) = oneshot::channel();
         // A relay that has stopped drops the ack: nothing is left to wait for.
         if self.relay_sync.send(ack).is_ok() {
             relayed.await.ok();
         }
+        held
     }
 
     /// The text the agent gets for a user prompt (see [`Prompts::prepare`]).
@@ -700,8 +936,17 @@ impl Controls {
         prompts.prepare(&self.agent, text)
     }
 
-    /// The conversation was replaced (see [`Prompts::conversation_replaced`]).
-    fn conversation_replaced(&self) {
+    /// The conversation was replaced (see [`Prompts::conversation_replaced`]): the tools loaded are the new one's (see
+    /// [`setup::restore_loads`]). `cut_from` is the session it was cut out of, when it is a part of the one before.
+    fn conversation_replaced(&self, cut_from: Option<String>) {
+        if let (Some(registry), Some(session)) = (self.agent.config().lazy_tools, &self.session)
+            && let Err(e) = setup::restore_loads(&registry, &self.agent, session, cut_from)
+        {
+            self.notify(
+                format!("The session's loaded tools were not restored: {e}"),
+                Level::Warning,
+            );
+        }
         self.prompts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -710,6 +955,17 @@ impl Controls {
 
     fn notify(&self, text: String, level: Level) {
         self.ui.send(UiRequest::Notify { text, level }).ok();
+    }
+
+    /// The agent did not take the operator's `text`: it is stopping for a restart. The text goes back to the editor, whose draft
+    /// the new engine starts with, and a notice says so.
+    fn say_if_not_sent(&self, taken: bool, text: String) {
+        if taken {
+            return;
+        }
+        let notice = format!("not sent, the engine is stopping for a restart: {text}");
+        self.ui.send(UiRequest::Dequeued(vec![text])).ok();
+        self.notify(notice, Level::Warning);
     }
 
     /// The cache warning of a switch that makes the next prompt re-read the context (`cache-control.warn`: false turns
@@ -729,6 +985,9 @@ impl Controls {
     /// aborted. They go out as the next run once the aborted one has ended. The aborted run does not take them itself
     /// (see `Agent::abort`).
     fn abort_and_send_queued(&self) {
+        if self.end_wait() {
+            return;
+        }
         let controls = self.clone();
         tokio::spawn(async move {
             let takes_images = controls.takes_images();
@@ -750,6 +1009,20 @@ impl Controls {
                     .ok();
             }
         });
+    }
+
+    /// Ends the wait of the run's request for a usage window or a refusal; false when nothing waits. A new run would only
+    /// wait again, so the messages typed meanwhile go back to the editor.
+    fn end_wait(&self) -> bool {
+        if self.agent.request_wait().is_none() {
+            return false;
+        }
+        let texts = self.take_queued();
+        self.agent.abort();
+        if !texts.is_empty() {
+            self.ui.send(UiRequest::Dequeued(texts)).ok();
+        }
+        true
     }
 
     /// Whether the model takes images in a prompt (its `input` lists them).
@@ -819,6 +1092,14 @@ impl Controls {
         })
     }
 
+    /// Tells the extensions the model the agent has now (herdr shows it, and its resume command names it).
+    fn model_changed(&self) {
+        let model = self.agent.config().model;
+        self.ext.set_agent_model(&self.agent);
+        let named = json!({"model": {"provider": model.provider, "id": model.id}});
+        self.ext.emit(&self.agent, EventName::ModelSelect, named);
+    }
+
     /// `/model`: the rpc `set_model` switch, then the footer and the success notice. The switch is recorded in the
     /// session (`model_change`), which is what a resume reads back: without the entry, resuming the session reverts to
     /// the model the session last recorded.
@@ -826,6 +1107,9 @@ impl Controls {
         let from = self.agent.config().model;
         match spidair_rpc::switch_model(&self.agent, self.host.as_ref(), provider, model_id) {
             Ok(model) => {
+                // The session keeps the level the operator chose. A model that lacks it sends another, which the footer
+                // shows (`spidair_rpc::sent_level`): not a choice, so it is not recorded, and a resume works it out again.
+                let thinking = self.agent.config().thinking;
                 let recorded = match &self.session {
                     Some(session) => lock(session)
                         .append_model_change(&model.provider, &model.id)
@@ -833,7 +1117,6 @@ impl Controls {
                         .map_err(|e| e.to_string()),
                     None => Ok(()),
                 };
-                let thinking = self.agent.config().thinking;
                 self.footer(|f| {
                     f.model = Some(model.id.clone());
                     f.provider = Some(model.provider.clone());
@@ -850,6 +1133,7 @@ impl Controls {
                         Level::Error,
                     ),
                 }
+                self.model_changed();
                 let long_retention = self.long_retention();
                 self.warn_cache_switch(|tokens| model_switch_warning(&from, &model, tokens, long_retention));
             }
@@ -863,10 +1147,17 @@ impl Controls {
     async fn save_setting(&self, save: &SaveKey, value: &Value) {
         let result = match save {
             SaveKey::Setting { path } => cmd_io::save_setting(&self.agent_dir, path, value.clone()),
+            SaveKey::Pins { before } => cmd_io::save_pins(&self.agent_dir, before, value),
             SaveKey::UserSetting { path } => {
                 let saved = cmd_io::save_setting_in(&user_settings_path(&Env::process()), path, value.clone());
                 if saved.is_ok() {
                     self.send_icon_mode();
+                }
+                // The secret guard follows its settings at once, whichever user setting was saved.
+                let follow = |wiring: &crate::wiring::Wiring| wiring.follow_secret_guard(&Env::process(), &self.cwd());
+                let prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+                for problem in prompts.wiring.as_ref().map(follow).unwrap_or_default() {
+                    self.notify(problem, Level::Warning);
                 }
                 saved
             }
@@ -970,17 +1261,21 @@ impl Controls {
         let target = match spidair_rpc::checked_thinking(&self.agent, level) {
             Ok(target) => target,
             Err(refusal) => {
+                self.show_level_in_force();
                 self.notify(refusal, Level::Error);
                 return;
             }
         };
         let before = self.agent.config().thinking;
+        let chosen = self.agent.chosen_thinking();
         let mut switch_now = false;
         if predicted_bust::level_change_asks(
             &self.agent.config().model,
             self.agent.request_thinking().is_some(),
             target != before,
         ) {
+            // Not changed yet: the question is read over the level in force.
+            self.show_level_in_force();
             match predicted_bust::ask_level(self, target.as_str()).await {
                 // Switch now: the next request sends the level, and re-reads the prompt.
                 Some(0) => switch_now = true,
@@ -993,9 +1288,17 @@ impl Controls {
                 }
             }
         }
-        let applied = match spidair_rpc::set_thinking(&self.agent, target) {
+        // Not asked, so nothing was fixed a moment ago: a run whose first request went out since then refuses the change, which
+        // is asked when the level is chosen again.
+        let set = if switch_now {
+            spidair_rpc::set_thinking
+        } else {
+            spidair_rpc::set_thinking_unless_fixed
+        };
+        let applied = match set(&self.agent, target) {
             Ok(applied) => applied,
             Err(refusal) => {
+                self.show_level_in_force();
                 self.notify(refusal, Level::Error);
                 return;
             }
@@ -1006,7 +1309,7 @@ impl Controls {
             self.agent.set_request_thinking(Some(applied));
         }
         let recorded = match &self.session {
-            Some(session) if applied != before => lock(session)
+            Some(session) if applied != chosen => lock(session)
                 .append_thinking_level_change(applied)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
@@ -1032,6 +1335,14 @@ impl Controls {
                 Level::Error,
             ),
         }
+        self.refresh_commands();
+    }
+
+    /// The level in force, sent to the screen when a chosen one is not (or not yet) set: the screen shows a chosen level
+    /// from the key press on.
+    fn show_level_in_force(&self) {
+        let config = self.agent.config();
+        self.footer(|f| f.thinking_level = config.model.reasoning.then(|| config.thinking.as_str().to_owned()));
         self.refresh_commands();
     }
 
@@ -1117,6 +1428,13 @@ impl Controls {
         let available = self.host.available_models();
         let models = scope::panel_models(available.clone(), scope.as_deref());
         let cycle = scope::in_scope(available, scope.as_deref());
+        let mut settings = settings_rows::for_agent_dir(
+            &self.agent_dir,
+            &crate::ext_cli::extensions_dir().unwrap_or_default(),
+            &session,
+            icons,
+        );
+        settings.push(guard_settings::row(&guard_settings::load(&Env::process(), &self.cwd())));
         let data = CommandData {
             models: models.iter().map(model_info).collect(),
             cycle_models: cycle.iter().map(model_info).collect(),
@@ -1130,25 +1448,31 @@ impl Controls {
                 cmd_login::signed_in(&self.agent_dir, &crate::skills::config_path(&env), &env)
             },
             login_external: crate::external_host::login_names(),
-            settings: settings_rows::for_agent_dir(
-                &self.agent_dir,
-                &crate::ext_cli::extensions_dir().unwrap_or_default(),
-                &session,
-                icons,
-            ),
+            settings,
             provider_errors: Vec::new(),
             model_sources: self.host.model_sources(),
         };
         self.ui.send(UiRequest::SetCommandData(Box::new(data))).ok();
     }
 
-    /// `/compact`: the conversation is compacted now; the footer's context size is unknown until the next answer.
-    /// `true` when it was compacted.
+    /// The footer's context is the agent's messages as they stand: after a compaction the usage from before it no longer
+    /// counts. Shared by `compact` and the compactions inside a run (`AgentEvent::Compacted`, see `Relay::relay`).
+    fn refresh_context(&self) {
+        let messages = self.agent.messages();
+        self.footer(|f| {
+            f.set_context(&messages);
+            follow_context_edit(f, self.session.as_ref());
+        });
+    }
+
+    /// `/compact`: the conversation is compacted now, and the footer shows the compacted context's estimate at once. `true`
+    /// when it was compacted. Every compaction the operator starts goes through here (`/compact`, the cache-idle and
+    /// predicted-bust questions, the loop host).
     async fn compact(&self) -> bool {
-        self.settle().await;
+        drop(self.settle().await);
         match self.agent.compact().await {
             Ok(outcome) => {
-                self.footer(|f| f.context_used = None);
+                self.refresh_context();
                 self.notify(format!("Compacted from {} tokens", outcome.tokens_before), Level::Info);
                 true
             }
@@ -1158,6 +1482,26 @@ impl Controls {
             }
         }
     }
+}
+
+/// The `/skills` popup's commands: the host's answer comes back as `UiRequest::SetSkills` (see `skills_host::command`).
+fn skills_command(controls: &Controls, command: &AppCommand) {
+    let host = controls
+        .prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .skills_host
+        .clone();
+    let Some(host) = host else {
+        return;
+    };
+    let cwd = controls
+        .location
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .cwd
+        .clone();
+    crate::skills_host::command(&host, &cwd, &controls.ui, command);
 }
 
 /// Notice of the session commands when this run keeps no session file (`--no-session`).
@@ -1184,27 +1528,73 @@ async fn resume_import(controls: &Controls, path: &Path, tool: &str) {
     reason = "one arm per host command; the Inbox tab adds four to the table; the `/thinking` command and the Settings tab's thinking row each await the level question"
 )]
 async fn apply(controls: &Controls, command: AppCommand) -> bool {
+    let _waiting = waiting::reason(&command).map(|reason| waiting::Waiting::start(controls.ui.clone(), reason));
     match command {
         // Agent::start starts a run when idle and queues the message as a follow-up while one is active. Unlike
         // Agent::prompt it does not wait for the run to end, which the command loop must not do.
         AppCommand::Prompt(text) => {
             // A prompt typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`).
             loop_host::typed_prompt(controls, &text);
-            controls.agent.start(controls.prompt_message(&text, true));
+            // The app sends a prompt when its own running flag says the agent is idle, and that flag can lag the engine
+            // (after a restart the continuation run is the engine's). A prompt that meets a run is a steer: a follow-up
+            // would wait for the whole run to end, the next tool boundary is where it belongs.
+            let message = controls.prompt_message(&text, true);
+            let taken = if controls.agent.is_idle() {
+                controls.agent.start(message)
+            } else {
+                let app_run = lock_state(&controls.state).app_run;
+                crate::ext_host::log_line(&format!(
+                    "queue: prompt met a busy agent (the app thought it idle; its last run event: {app_run})"
+                ));
+                controls.agent.steer_or_start(message)
+            };
+            controls.say_if_not_sent(taken, text);
+        }
+        AppCommand::FollowUp(text) => {
+            let taken = controls.agent.start(controls.prompt_message(&text, true));
+            controls.say_if_not_sent(taken, text);
         }
         // A continuation is the restart's message, not the operator's (away mode and a running command ignore it), but it
         // starts a run the same way.
-        AppCommand::FollowUp(text) | AppCommand::Continuation(text) => {
+        AppCommand::Continuation(text) => {
             controls.agent.start(controls.prompt_message(&text, true));
         }
-        AppCommand::Steer(text) => controls.agent.steer(controls.prompt_message(&text, false)),
+        // The messages a restart carried are already in the agent's queues; a run with the next batch starts here,
+        // unless the continuation's run (or another) is already active.
+        AppCommand::StartQueued => {
+            controls.agent.start_queued();
+        }
+        // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
+        // queued to an idle agent would wait for the next event.
+        AppCommand::Steer(text) => {
+            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, false));
+            controls.say_if_not_sent(taken, text);
+        }
+        // As a prompt when idle and as a steer during a run, but it is no loop prompt: nobody typed it.
+        AppCommand::FromProgram(text) => {
+            let idle = controls.agent.is_idle();
+            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
+            controls.say_if_not_sent(taken, text);
+        }
+        AppCommand::InterruptTools => controls.agent.interrupt_tools(),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
+            controls.voice.run_aborted();
             controls.abort_and_send_queued();
+        }
+        // The wait may have ended while the key was on its way: then the turn goes on, and this Esc does nothing.
+        AppCommand::EndWait => {
+            if controls.agent.request_wait().is_some() {
+                loop_host::pause(controls);
+                controls.end_wait();
+            } else if controls.agent.cancel_usage_wait() {
+                controls.notify("The planned resume is cancelled.".to_owned(), Level::Info);
+            }
         }
         AppCommand::Dequeue => controls.dequeue(),
         AppCommand::Loop(args) => loop_host::command(controls, &args).await,
+        AppCommand::Voice(command) => voice_host::command(controls, command),
         AppCommand::SetModel { provider, model_id } => controls.set_model(&provider, &model_id),
         AppCommand::SetSubagentModel { provider, model_id } => controls.set_subagent_model(&provider, &model_id),
         AppCommand::RefreshModels => controls.refresh_models(Refresh::Asked),
@@ -1215,7 +1605,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::RestartFailed(error) => restart_failed(controls, &error),
         AppCommand::Fork => cmd_session::fork(&controls.ui, controls.session.as_ref(), controls.branching()),
         AppCommand::Clone => match controls.session.as_ref() {
-            Some(session) if setup::session_detached(session) => controls.save_copy().await,
+            Some(session) if controls.is_ahead_of(session) => controls.save_copy().await,
             _ => cmd_session::clone_session(&controls.ui, controls.session.as_ref(), controls.branching()),
         },
         AppCommand::Name(name) => cmd_session::name(&controls.ui, controls.session.as_ref(), &name),
@@ -1229,10 +1619,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let controls = controls.clone();
             tokio::spawn(async move { reply_run(&controls, &id, &text).await });
         }
-        AppCommand::AnswerQuestion { .. }
-        | AppCommand::InboxDone(_)
-        | AppCommand::InboxSeen(_)
-        | AppCommand::ReplyThread { .. } => inbox_host::command(controls, command),
+        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) => inbox_host::command(controls, command).await,
         AppCommand::Reload => cmd_session::reload(&controls.ui),
         AppCommand::SessionInfo => cmd_session::session_info(&controls.ui, controls.session.as_ref()),
         AppCommand::Login(provider) => cmd_login::login(&controls.ui, &provider, controls.on_login()),
@@ -1254,14 +1641,17 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         }
         AppCommand::NewSession => controls.new_session().await,
         AppCommand::Resume(id) => controls.resume(&id).await,
+        AppCommand::ResumeFile(path) => controls.open_session(&path).await,
         AppCommand::ResumeData => resume_host::spawn(resume_reads(controls), controls.ui.clone()),
+        AppCommand::SkillsData
+        | AppCommand::SkillsSet { .. }
+        | AppCommand::SkillsRefresh
+        | AppCommand::SkillsInstall { .. } => skills_command(controls, &command),
         AppCommand::DeleteSession { id, path } => {
-            let result = resume_host::delete(&controls.agent_dir, &id, &path);
+            let result = resume_host::delete(&controls.agent_dir, controls.sessions_dir().as_deref(), &id, &path);
             controls.ui.send(UiRequest::ResumeDeleted { path, result }).ok();
         }
-        AppCommand::RenameSession { id, path, name } => {
-            resume_host::spawn_rename(controls.agent_dir.clone(), id, path, name, controls.ui.clone());
-        }
+        AppCommand::RenameSession { id, path, name } => rename_session(controls, id, path, name),
         AppCommand::ResumePreview { path, tool } => {
             crate::resume_preview::spawn(path, tool, controls.ui.clone());
         }
@@ -1284,6 +1674,10 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         | AppCommand::SetFavorite { .. }
         | AppCommand::SetSubagentCapability { .. } => small::apply(controls, command),
         AppCommand::Usage => crate::cmd_usage::spawn(controls.ui.clone(), usage_host::service(&controls.agent_dir)),
+        AppCommand::McpData
+        | AppCommand::McpSetEnabled { .. }
+        | AppCommand::McpReconnect(_)
+        | AppCommand::McpSignIn(_) => crate::mcp_host::command(controls.mcp.as_ref(), &controls.ui, command),
         AppCommand::Update(args) => crate::cmd_update::spawn_tui(controls.ui.clone(), &controls.agent_dir, &args),
         AppCommand::Quit => return false,
     }
@@ -1299,82 +1693,89 @@ fn operator_text(command: &AppCommand) -> Option<&str> {
     }
 }
 
-/// The start of the notices the operator's bridges type into the pane (`gh-bridge`, `agent-bridge`). They arrive as typed
-/// text, but they are not the operator: an `input` event for them has the source `bridge`, so no `interactive` reader
-/// (away mode's "the user is back") takes them for the operator.
-const BRIDGE_NOTICE_PREFIXES: [&str; 2] = ["[gh-bridge]", "[agent-bridge]"];
-
-/// The `source` of an `input` event for `text`: `bridge` for a bridge's notice, else `interactive` (typed by the operator).
-fn input_source(text: &str) -> &'static str {
-    let text = text.trim_start();
-    if BRIDGE_NOTICE_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
-        "bridge"
-    } else {
-        "interactive"
+/// The next command: the app's, else a message a program sent (`spidair send`). `None` once the app is gone.
+async fn next_command(controls: &Controls, commands: &mut UnboundedReceiver<AppCommand>) -> Option<AppCommand> {
+    tokio::select! {
+        biased;
+        command = commands.recv() => command.map(told_apart),
+        text = controls.mail.next() => Some(AppCommand::FromProgram(text)),
     }
+}
+
+/// `command`, as a program's message when its text is a line a program typed (see [`is_program_notice`]).
+fn told_apart(command: AppCommand) -> AppCommand {
+    match command {
+        AppCommand::Prompt(text) | AppCommand::Steer(text) | AppCommand::FollowUp(text) if is_program_notice(&text) => {
+            AppCommand::FromProgram(text)
+        }
+        command => command,
+    }
+}
+
+/// Delivers the results the session is owed: from an earlier engine, or from jobs that ended while another session was open.
+/// They start a run, so the operator is asked first when that re-writes the cached prompt; not now leaves them for the next
+/// message's run.
+async fn deliver_owed(controls: &Controls, owed: Vec<spidair_types::Message>) {
+    if owed.is_empty() {
+        return;
+    }
+    // This can be the session's first request, so it waits for the MCP servers as a typed message does.
+    if let Some(late) = &controls.late {
+        late.before(&AppCommand::StartQueued).await;
+    }
+    let now = predicted_bust::before_own_run(controls).await;
+    for result in owed {
+        if now {
+            controls.agent.deliver(result);
+        } else {
+            controls.agent.notice(result);
+        }
+    }
+}
+
+/// Tells the extensions (and voice) of the message `command` sends to the agent, before the agent gets it.
+fn announce(controls: &Controls, command: &AppCommand) {
+    let (text, source) = if let Some(text) = operator_text(command) {
+        // Voice mode reads aloud only what answers spoken words.
+        controls.voice.typed(text);
+        (text, "interactive")
+    } else if let AppCommand::FromProgram(text) = command {
+        (text.as_str(), "program")
+    } else {
+        return;
+    };
+    let payload = json!({"text": text, "source": source});
+    controls.ext.emit(&controls.agent, EventName::Input, payload);
 }
 
 /// Applies the UI's commands in order until it quits or closes the channel. An operator message goes to the extensions
 /// first, as Pi's `input` event with `source: "interactive"`: the user typed in the editor, which is what away's "the
-/// user is back" handler reads (a bridge notice has `source: "bridge"`, see [`input_source`]). That holds whether the
-/// agent is idle (a prompt) or running (a steer, a follow-up, queued and delivered later: the same message, so it is
-/// dispatched once, here). A prompt then goes to `before_agent_start`. A queued steer also reaches the running tool calls
-/// (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or `/resume` may have replaced the one
-/// it started with.
-async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
-    while let Some(command) = commands.recv().await {
-        // A prompt after a long idle period is first put to the operator (see `cache_idle`); a cancelled one is not sent.
-        if let AppCommand::Prompt(text) = &command
-            && !cache_idle::before_prompt(&controls, text).await
-        {
+/// user is back" handler reads. A program's message has `source: "program"`: it is not the user, whether it came through
+/// `spidair send` or was typed into the pane. That holds whether the agent is idle (a prompt) or running (a steer, a
+/// follow-up, queued and delivered later: the same message, so it is dispatched once, here). A queued steer
+/// also reaches the running tool calls (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or
+/// `/resume` may have replaced the one it started with.
+async fn apply_commands(controls: Controls, commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
+    let mut commands = voice_host::ahead_of_the_queue(Arc::clone(&controls.voice), commands);
+    while let Some(command) = next_command(&controls, &mut commands).await {
+        if let Some(late) = &controls.late {
+            late.before(&command).await;
+        }
+        if operator_text(&command).is_some() {
+            // Spoken words come here without a key.
+            controls.attendance.presence.touch(Instant::now());
+        }
+        // What costs a re-send of the whole context is first put to the operator (see `money_question`).
+        if !may_send(&controls, &command).await {
+            keep_unsent(&controls, command);
             continue;
         }
-        if let Some(text) = operator_text(&command) {
-            controls.ext.emit(
-                &controls.agent,
-                EventName::Input,
-                json!({"text": text, "source": input_source(text)}),
-            );
-        }
-        if let AppCommand::Prompt(text) = &command {
-            controls
-                .ext
-                .emit(&controls.agent, EventName::BeforeAgentStart, json!({"prompt": text}));
-        }
+        announce(&controls, &command);
         if !apply(&controls, command).await {
             break;
         }
     }
     controls.session
-}
-
-/// Sessions smaller than this load without a loading frame: the frame would only flash.
-const LOADING_MIN_BYTES: u64 = 1 << 20;
-
-/// The loading frame of this start, when it loads a session big enough to show one (see [`LoadScreen`]). `None` when
-/// there is no terminal to draw it on.
-fn loading_screen(args: &Args, config: &Config, cwd: &Path) -> Option<Arc<Mutex<LoadScreen>>> {
-    let path = setup::session_to_load(args, config, cwd)?;
-    let size = std::fs::metadata(&path).ok()?.len();
-    if size < LOADING_MIN_BYTES {
-        return None;
-    }
-    LoadScreen::enter(size).ok().map(|screen| Arc::new(Mutex::new(screen)))
-}
-
-/// Runs `f` with the bytes it reads from the session reported to the loading frame, when there is one. Only for work
-/// on this thread: the observer is set for the thread, and `f` must not await.
-fn while_loading<T>(loading: Option<&Arc<Mutex<LoadScreen>>>, f: impl FnOnce() -> T) -> T {
-    match loading {
-        Some(screen) => {
-            let screen = Arc::clone(screen);
-            with_load_progress(
-                Rc::new(move |bytes| screen.lock().unwrap_or_else(PoisonError::into_inner).advance(bytes)),
-                f,
-            )
-        }
-        None => f(),
-    }
 }
 
 /// The agent and its session, built with the default-on and user extensions after its guard and before its user hooks
@@ -1433,10 +1834,14 @@ mod tests {
         StreamRequest,
     };
     use spidair_usage::UsageService;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Semaphore, mpsc};
 
     use super::*;
     use spidair_types::UserMessage;
+
+    mod first_request;
+    mod switches;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {
@@ -1462,6 +1867,58 @@ mod tests {
                 tx.send(done).await.ok();
             });
             rx
+        }
+    }
+
+    /// The first request waits for `gate` and fails with an error; later requests answer "ok" at once.
+    struct FailsOnce {
+        gate: Arc<Semaphore>,
+        started: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for FailsOnce {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.started.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let gate = self.gate.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                Self::answer(first, gate, tx).await;
+            });
+            rx
+        }
+    }
+
+    impl FailsOnce {
+        async fn answer(first: bool, gate: Arc<Semaphore>, tx: mpsc::Sender<AssistantEvent>) {
+            let message = if first {
+                gate.acquire().await.unwrap().forget();
+                AssistantMessage {
+                    stop_reason: StopReason::Error,
+                    error_message: Some("overloaded".into()),
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    stop_reason: StopReason::Stop,
+                    ..AssistantMessage::default()
+                }
+            };
+            let event = if first {
+                AssistantEvent::Error {
+                    reason: StopReason::Error,
+                    message: Box::new(message),
+                    retryable: false,
+                }
+            } else {
+                AssistantEvent::Done {
+                    reason: StopReason::Stop,
+                    message: Box::new(message),
+                }
+            };
+            tx.send(event).await.ok();
         }
     }
 
@@ -1658,13 +2115,11 @@ mod tests {
 
         assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
         assert_eq!(next_request(&mut requests).await, ["first"]);
-        // While the run is active: steering is delivered next, a prompt and a follow-up wait in order. Each
-        // request answers when the test adds one permit.
+        // While the run is active: a steer and a prompt are both steers, delivered at the next batch boundary in the order
+        // typed; a follow-up waits for the run to end. Each request answers when the test adds one permit.
         assert!(apply(&controls, AppCommand::Steer("steer".into())).await);
         assert!(apply(&controls, AppCommand::Prompt("queued".into())).await);
         assert!(apply(&controls, AppCommand::FollowUp("later".into())).await);
-        gate.add_permits(1);
-        assert_eq!(next_request(&mut requests).await, ["first", "steer"]);
         gate.add_permits(1);
         assert_eq!(next_request(&mut requests).await, ["first", "steer", "queued"]);
         gate.add_permits(1);
@@ -1706,6 +2161,25 @@ mod tests {
         );
     }
 
+    /// An Esc meant for a wait that has just ended by itself does not stop the turn that went on.
+    #[tokio::test]
+    async fn an_end_of_the_wait_that_comes_too_late_leaves_the_turn_alone() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::Steer("steer".into())).await);
+        assert!(apply(&controls, AppCommand::EndWait).await);
+        assert!(!agent.is_idle(), "the turn goes on");
+        assert_eq!(agent.clear_queues().0, ["steer"], "the queue is untouched");
+    }
+
     /// The texts of the next `Dequeued` the app is sent; a stall or a closed channel fails the test.
     async fn next_dequeued(ui: &mut UnboundedReceiver<UiRequest>) -> Vec<String> {
         loop {
@@ -1740,6 +2214,7 @@ mod tests {
     async fn a_failed_start_fetch_is_one_footer_line_and_a_later_one_takes_it_away() {
         let (base, mut ui) = controls(idle_agent(Model::default()), Vec::new());
         let failing = Controls {
+            voice: Arc::default(),
             host: Arc::new(FailingCatalogue),
             ..base
         };
@@ -1847,6 +2322,7 @@ mod tests {
         let (usage_tx, usage_rx) = unbounded_channel();
         let relay = Relay {
             controls: controls.clone(),
+            saves: spidair_session::SaveWatch::default(),
             app,
             rewind: None,
             budget: BudgetLink::new(
@@ -1869,6 +2345,15 @@ mod tests {
         Arc::new(Config::load(AgentDir::new(dir), Env::fixed(std::iter::empty::<(&str, &str)>())).unwrap())
     }
 
+    /// An operator who just pressed a key.
+    fn present() -> Attendance {
+        Attendance {
+            presence: Presence::default(),
+            waits: approval_forward::Waits::default(),
+            patience: std::time::Duration::from_mins(5),
+        }
+    }
+
     /// Controls over `agent` and a host of `models`, with the UI's requests on the returned receiver.
     pub(crate) fn controls(agent: Agent, models: Vec<Model>) -> (Controls, UnboundedReceiver<UiRequest>) {
         let (ui, requests) = unbounded_channel();
@@ -1877,8 +2362,10 @@ mod tests {
             leads: false,
             scope: None,
             idle_asked: None,
+            app_run: "none",
         }));
         let controls = Controls {
+            voice: Arc::default(),
             agent,
             host: Arc::new(Catalogue(models)),
             ext: test_ext(&ui),
@@ -1902,6 +2389,10 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            mcp: None,
+            late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         (controls, requests)
     }
@@ -2090,6 +2581,7 @@ mod tests {
         let session = Session::create(dir.path(), dir.path()).unwrap();
         let (base, _ui) = controls(idle_agent(Model::default()), Vec::new());
         let controls = Controls {
+            voice: Arc::default(),
             host: Arc::new(RpcHost::new(
                 Arc::clone(&config),
                 usage_host::service(dir.path()).unwrap(),
@@ -2137,6 +2629,59 @@ mod tests {
             })
             .collect();
         assert_eq!(levels, [Some("high".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn a_visit_to_a_model_without_the_chosen_level_does_not_change_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
+        // `lows` always thinks and has no `medium` or `off`, as a model whose map has only low and high.
+        let mut lows = model("p", "lows", true);
+        lows.thinking_level_map = Some(
+            ["off", "minimal", "medium"]
+                .map(|level| (level.to_owned(), None))
+                .into_iter()
+                .collect(),
+        );
+        controls.host = Arc::new(Catalogue(vec![model("p", "b", true), lows]));
+        old.append_thinking_level_change(ThinkingLevel::Off).unwrap();
+        controls.session = Some(Arc::new(Mutex::new(old)));
+        let to = |id: &str| AppCommand::SetModel {
+            provider: "p".into(),
+            model_id: id.into(),
+        };
+        let levels = |controls: &Controls| {
+            let session = lock(controls.session.as_ref().unwrap());
+            let entries = session.path_entries().unwrap();
+            entries
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::ThinkingLevelChange(t) => t.thinking_level,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        apply(&controls, to("b")).await;
+        for (chosen, sent) in [(ThinkingLevel::Off, "low"), (ThinkingLevel::Medium, "high")] {
+            apply(&controls, AppCommand::SetThinking(chosen)).await;
+            drain(&mut ui);
+            apply(&controls, to("lows")).await;
+            assert_eq!(
+                controls.agent.config().thinking.as_str(),
+                sent,
+                "what the requests send"
+            );
+            apply(&controls, to("b")).await;
+            assert_eq!(controls.agent.config().thinking, chosen, "the choice is back");
+        }
+        assert_eq!(levels(&controls), ["off", "medium"], "only the choices are recorded");
+        // A choice made on the model that lacks the old one replaces it, also when it is the level sent already.
+        apply(&controls, to("lows")).await;
+        apply(&controls, AppCommand::SetThinking(ThinkingLevel::High)).await;
+        apply(&controls, to("b")).await;
+        assert_eq!(controls.agent.config().thinking, ThinkingLevel::High);
+        assert_eq!(levels(&controls), ["off", "medium", "high"]);
     }
 
     #[tokio::test]
@@ -2197,6 +2742,38 @@ mod tests {
         )));
     }
 
+    /// The screen shows a chosen level from the key press on (issue #87), so a refused one has to be taken back.
+    #[tokio::test]
+    async fn a_refused_level_sends_the_level_in_force_again() {
+        let reasoning = model("p", "r", true);
+        let agent = idle_agent(reasoning.clone());
+        agent.set_thinking(ThinkingLevel::Medium);
+        agent.set_request_thinking(Some(ThinkingLevel::Medium));
+        let (controls, mut ui) = controls(agent.clone(), vec![reasoning]);
+        apply(&controls, AppCommand::SetThinking(ThinkingLevel::Off)).await;
+        assert_eq!(
+            agent.config().thinking,
+            ThinkingLevel::Medium,
+            "off is refused mid-session"
+        );
+        let sent = drain(&mut ui);
+        assert!(sent.iter().any(|r| matches!(
+            r,
+            UiRequest::SetFooterData(d) if d.thinking_level.as_deref() == Some("medium")
+        )));
+        assert!(sent.iter().any(|r| matches!(
+            r,
+            UiRequest::SetCommandData(d) if d.thinking.as_deref() == Some("medium")
+        )));
+        assert!(sent.iter().any(|r| matches!(
+            r,
+            UiRequest::Notify {
+                level: Level::Error,
+                ..
+            }
+        )));
+    }
+
     #[tokio::test]
     async fn set_swarm_without_a_session_says_it_is_not_saved_and_when_it_takes_effect() {
         let (controls, mut ui) = controls(idle_agent(Model::default()), Vec::new());
@@ -2220,6 +2797,7 @@ mod tests {
         let models = vec![model("p", "a", false), model("p", "b", false), model("q", "c", false)];
         let (base, mut requests) = controls(idle_agent(Model::default()), models);
         let controls = Controls {
+            voice: Arc::default(),
             agent_dir: dir.path().to_path_buf(),
             ..base
         };
@@ -2284,6 +2862,7 @@ mod tests {
         let config = Arc::new(Config::load(AgentDir::new(dir.path()), env.clone()).unwrap());
         let (base, mut ui) = controls(idle_agent(Model::default()), Vec::new());
         let controls = Controls {
+            voice: Arc::default(),
             host: Arc::new(RpcHost::new(
                 Arc::clone(&config),
                 usage_host::service(dir.path()).unwrap(),
@@ -2352,6 +2931,7 @@ mod tests {
         let session: SharedSession = Arc::new(Mutex::new(Session::create(dir.path(), dir.path()).unwrap()));
         let (ui, mut requests) = unbounded_channel();
         let controls = Controls {
+            voice: Arc::default(),
             agent: idle_agent(Model::default()),
             host: Arc::new(Catalogue(Vec::new())),
             ext: test_ext(&ui),
@@ -2374,12 +2954,17 @@ mod tests {
                 leads: false,
                 scope: None,
                 idle_asked: None,
+                app_run: "none",
             })),
             agent_dir: dir.path().to_path_buf(),
             looping: Arc::new(Mutex::new(loop_host::Loop::new(&Value::Null))),
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            mcp: None,
+            late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -2428,6 +3013,7 @@ mod tests {
         let (ui, requests) = unbounded_channel();
         let (cmd_tx, commands) = unbounded_channel();
         let controls = Controls {
+            voice: Arc::default(),
             agent: idle_agent(model("p", "a", true)),
             host: Arc::new(Catalogue(vec![model("p", "a", true), model("p", "b", true)])),
             ext: test_ext(&ui),
@@ -2451,11 +3037,16 @@ mod tests {
                 leads: false,
                 scope: None,
                 idle_asked: None,
+                app_run: "none",
             })),
             looping: Arc::new(Mutex::new(loop_host::Loop::new(&Value::Null))),
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            mcp: None,
+            late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -2581,6 +3172,34 @@ mod tests {
             controls.agent.request_thinking(),
             Some(ThinkingLevel::Low),
             "the restored level is checked against the effort of the restored requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_another_models_session_keeps_the_effort_that_model_was_sent_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        old.append_model_change("p", "b").unwrap();
+        old.append_thinking_level_change(ThinkingLevel::Low).unwrap();
+        old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
+        old.append_message(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::text("answer")],
+            provider: "p".into(),
+            model: "b".into(),
+            thinking_level: Some("low".to_owned()),
+            ..AssistantMessage::default()
+        }))
+        .unwrap();
+        let old_id = old.id().to_owned();
+        let (controls, _ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+        assert_eq!(controls.agent.config().model.id, "b");
+        assert_eq!(
+            controls.agent.request_thinking(),
+            Some(ThinkingLevel::Low),
+            "its cached prompt is still there: a level change must ask first"
         );
     }
 
@@ -3357,7 +3976,77 @@ mod tests {
             notices(&drain(&mut ui)),
             [("Compacted from 1234 tokens".to_owned(), Level::Info)]
         );
-        assert_eq!(controls.state.lock().unwrap().footer.context_used, None);
+        assert_eq!(
+            controls.state.lock().unwrap().footer.context_used,
+            Some(0),
+            "no messages are left"
+        );
+    }
+
+    /// A compaction that keeps a summary and one short user message, and reports 360 000 tokens before.
+    struct Shrinker;
+
+    impl spidair_agent::Compaction for Shrinker {
+        fn threshold(&self, _model: &Model) -> Option<u64> {
+            None
+        }
+
+        fn compact<'a>(
+            &'a self,
+            _messages: &'a [Message],
+            _cancel: CancelToken,
+        ) -> BoxFuture<'a, Result<spidair_agent::CompactOutcome>> {
+            Box::pin(async {
+                Ok(spidair_agent::CompactOutcome {
+                    messages: vec![
+                        Message::User(UserMessage::new("summary")),
+                        Message::User(UserMessage::new("tail")),
+                    ],
+                    summary: "summary".into(),
+                    tokens_before: 360_000,
+                    first_kept_entry_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_shows_the_compacted_context_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
+        let mut cfg = AgentConfig::new(Arc::new(idle_provider()), model("p", "a", true));
+        cfg.compaction = Some(Arc::new(Shrinker));
+        controls.agent = Agent::new(cfg);
+        let before = AssistantMessage {
+            usage: spidair_types::Usage {
+                input: 360_000,
+                total_tokens: 360_000,
+                ..spidair_types::Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        controls
+            .state
+            .lock()
+            .unwrap()
+            .footer
+            .add_event(&AgentEvent::MessageEnd {
+                message: Box::new(Message::Assistant(before)),
+            });
+        assert_eq!(controls.state.lock().unwrap().footer.context_used, Some(360_000));
+
+        assert!(apply(&controls, AppCommand::Compact).await);
+        // "summary" and "tail" are 2 and 1 estimated tokens: the footer's last frame shows the compacted context.
+        let footer = drain(&mut ui)
+            .into_iter()
+            .filter_map(|r| match r {
+                UiRequest::SetFooterData(f) => Some(f),
+                _ => None,
+            })
+            .last()
+            .expect("the footer was sent");
+        assert_eq!(footer.context_used, Some(3));
+        assert_eq!(controls.state.lock().unwrap().footer.context_used, Some(3));
     }
 
     #[tokio::test]
@@ -3493,6 +4182,38 @@ mod tests {
         let copied = Session::open(saved.path()).unwrap().build_context().unwrap();
         assert_eq!(copied.messages.len(), 2, "the conversation is in the new file");
         assert!(!first_path.exists(), "the lost file is not written back");
+    }
+
+    /// The notice of a read-only session says `/clone` saves it; the copy of its file has nothing of the run.
+    #[tokio::test]
+    async fn clone_of_a_read_only_session_saves_the_messages_its_file_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Session::create(dir.path(), dir.path()).unwrap();
+        chat_as(&mut first, &["before", "ok"], "anthropic", "claude-test");
+        let path = first.path().to_owned();
+        drop(first);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"type\":\"future_kind\",\"payload\":1}\n");
+        std::fs::write(&path, &text).unwrap();
+        let first = Session::open(&path).unwrap();
+        assert!(first.is_read_only());
+        let mut messages = first.build_context().unwrap().messages;
+        messages.push(Message::User(UserMessage::new("said in this run")));
+        let (controls, _ui, _tx, _commands) = session_controls(dir.path(), Some(first));
+        controls.agent.replace_messages(messages);
+
+        assert!(apply(&controls, AppCommand::Clone).await);
+        let shared = controls.session.clone().unwrap();
+        let saved = shared.lock().unwrap();
+        assert_ne!(saved.path(), path);
+        let copied = Session::open(saved.path()).unwrap().build_context().unwrap();
+        assert_eq!(copied.messages.len(), 3, "the run's message is in the new file");
+        assert_eq!(controls.agent.messages().len(), 3, "and still in the conversation");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "the read-only file is as it was"
+        );
     }
 
     #[tokio::test]
@@ -3638,6 +4359,46 @@ mod tests {
         drain(&mut ui);
     }
 
+    /// A compaction inside a run (`AgentEvent::Compacted`) refreshes the footer from the compacted messages, as
+    /// `Controls::compact` does: the run has not ended, so `run_ended` has not run.
+    #[test]
+    fn a_compaction_inside_a_run_shows_the_compacted_context_before_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (controls, mut ui) = controls(idle_agent(Model::default()), Vec::new());
+        let (mut relay, _usage_rx) = test_relay(&controls, unbounded_channel().0, dir.path());
+        let before = AssistantMessage {
+            usage: spidair_types::Usage {
+                input: 360_000,
+                total_tokens: 360_000,
+                ..spidair_types::Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        relay.relay(AgentEvent::MessageEnd {
+            message: Box::new(Message::Assistant(before)),
+        });
+        assert_eq!(controls.state.lock().unwrap().footer.context_used, Some(360_000));
+        // The overflow retry replaced the conversation with a summary and a short tail, and the run goes on.
+        controls.agent.replace_messages(vec![
+            UserMessage::new("summary").into(),
+            UserMessage::new("tail").into(),
+        ]);
+        drain(&mut ui);
+
+        relay.relay(AgentEvent::Compacted);
+
+        let footer = drain(&mut ui)
+            .into_iter()
+            .filter_map(|r| match r {
+                UiRequest::SetFooterData(f) => Some(f),
+                _ => None,
+            })
+            .last()
+            .expect("the footer was sent");
+        // "summary" and "tail" are 2 and 1 estimated tokens.
+        assert_eq!(footer.context_used, Some(3));
+    }
+
     #[test]
     fn the_host_values_reach_the_footer_once_they_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -3655,6 +4416,46 @@ mod tests {
         assert_eq!(data.usage.as_deref(), Some("Anthropic 5h window 82%"));
         relay.set_usage(Some("Anthropic 5h window 82%".into()));
         assert!(drain(&mut ui).is_empty(), "the same text changes nothing");
+    }
+
+    /// The notice of a lost session lasts until a key is pressed; the footer says it for as long as it is true.
+    #[test]
+    fn the_footer_says_so_for_as_long_as_the_session_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session.append_message(UserMessage::new("one").into()).unwrap();
+        let (mut controls, mut ui) = controls(idle_agent(Model::default()), Vec::new());
+        controls.session = Some(Arc::new(Mutex::new(session)));
+        let (mut relay, _usage_rx) = test_relay(&controls, unbounded_channel().0, dir.path());
+        relay.feed();
+        assert!(drain(&mut ui).is_empty(), "a saved session changes nothing");
+
+        std::fs::remove_file(&path).unwrap();
+        relay.relay(AgentEvent::MessageEnd {
+            message: Box::new(UserMessage::new("two").into()),
+        });
+        let said = drain(&mut ui)
+            .into_iter()
+            .any(|r| matches!(r, UiRequest::Notify { text, level: Level::Error } if text.contains("/clone")));
+        assert!(said, "the notice names the way out");
+        for _ in 0..3 {
+            relay.feed();
+            assert!(lock_state(&controls.state).footer.not_saved);
+        }
+        let sent = drain(&mut ui);
+        let [UiRequest::SetFooterData(data)] = sent.as_slice() else {
+            panic!("the footer is sent once: {sent:?}")
+        };
+        assert!(data.not_saved);
+
+        let fresh = Session::create_at(&dir.path().join("fresh.jsonl"), dir.path()).unwrap();
+        *lock(controls.session.as_ref().unwrap()) = fresh;
+        relay.feed();
+        assert!(
+            !lock_state(&controls.state).footer.not_saved,
+            "another session is saved"
+        );
     }
 
     #[test]
@@ -4156,6 +4957,111 @@ mod tests {
         assert_eq!(away_off_notices(&mut ui), 0);
     }
 
+    /// Notes who each `input` event is from.
+    struct Heard(Arc<Mutex<Vec<String>>>);
+
+    impl Extension for Heard {
+        fn name(&self) -> &'static str {
+            "heard"
+        }
+
+        fn handles(&self, name: EventName) -> bool {
+            name == EventName::Input
+        }
+
+        fn on_event(&mut self, event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            let what = event.payload.get("source").and_then(Value::as_str).unwrap_or("nobody");
+            self.0.lock().unwrap().push(what.to_owned());
+            Value::Null
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extensions_hear_who_a_message_is_from() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (mut controls, _ui) = controls(agent.clone(), Vec::new());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let all: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
+        controls.ext.host = Arc::new(ExtHost::for_tui(
+            Arc::new(PassAll),
+            &all,
+            vec![Box::new(Heard(Arc::clone(&heard)))],
+        ));
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::FromProgram("an alarm".into())).unwrap();
+        next_request(&mut requests).await;
+        tx.send(AppCommand::FromProgram("another in the run".into())).unwrap();
+        tx.send(AppCommand::Steer("typed in the run".into())).unwrap();
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(*heard.lock().unwrap(), ["program", "program", "interactive"]);
+        gate.add_permits(10);
+        agent.wait_idle().await;
+    }
+
+    /// The next question the screen is asked: its title and where the answer goes.
+    async fn question(ui: &mut UnboundedReceiver<UiRequest>) -> (String, oneshot::Sender<Option<usize>>) {
+        loop {
+            if let UiRequest::Select { title, reply, .. } = ui.recv().await.expect("a question") {
+                return (title, reply);
+            }
+        }
+    }
+
+    /// A restart into another build re-writes the cached prompt with the message it goes on with. Nobody was asked: only a
+    /// typed prompt was put to the operator.
+    #[tokio::test]
+    async fn a_run_the_engine_starts_after_a_restart_asks_before_it_rewrites_the_prompt() {
+        let model = Model {
+            provider: "anthropic".into(),
+            id: "claude-haiku-5-5".into(),
+            api: "anthropic-messages".into(),
+            compat: Some(json!({"supportsMidConvoEffort": true})),
+            ..Model::default()
+        };
+        let answer = AssistantMessage {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            timestamp: 10,
+            usage: spidair_types::Usage {
+                cache_read: 50_000,
+                ..spidair_types::Usage::default()
+            },
+            request_settings: Some("mid-convo-effort-1/0000000000000000".into()),
+            ..AssistantMessage::default()
+        };
+        for (choice, sent) in [(Some(0), 1), (Some(2), 0), (None, 0)] {
+            let gate = Arc::new(Semaphore::new(10));
+            let (started, mut requests) = unbounded_channel();
+            let agent = Agent::new(AgentConfig::new(Arc::new(Gated { gate, started }), model.clone()));
+            agent.replace_messages(vec![UserMessage::new("hi").into(), Message::Assistant(answer.clone())]);
+            let (controls, mut ui) = controls(agent.clone(), Vec::new());
+            let (tx, rx) = unbounded_channel();
+            let command_loop = tokio::spawn(apply_commands(controls, rx));
+            tx.send(AppCommand::Continuation("the engine restarted".into()))
+                .unwrap();
+            let (title, reply) = question(&mut ui).await;
+            assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+            assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
+            reply.send(choice).unwrap();
+            drop(tx);
+            command_loop.await.unwrap();
+            agent.wait_idle().await;
+            assert_eq!(
+                std::iter::from_fn(|| requests.try_recv().ok()).count(),
+                sent,
+                "{choice:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_quarantine_notice_reaches_the_screen_once() {
         let (ui, mut screen) = unbounded_channel();
@@ -4259,11 +5165,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn follow_up_and_model_change_do_not_add_a_second_brief() {
         let (dir, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (controls, _mock) = briefing(dir.path(), workspace.path(), 4, None);
+        let (controls, mock) = briefing(dir.path(), workspace.path(), 4, None);
         ask(&controls, AppCommand::Prompt, "one").await;
         ask(&controls, AppCommand::FollowUp, "two").await;
         let (provider, model_id) = ("anthropic".to_owned(), "claude-other".to_owned());
         assert!(apply(&controls, AppCommand::SetModel { provider, model_id }).await);
+        mock.expect_bust("model switch");
         ask(&controls, AppCommand::Prompt, "three").await;
         assert!(apply(&controls, AppCommand::Steer("four".into())).await);
         assert_eq!(briefs(&controls), 1);
@@ -4406,5 +5313,420 @@ mod tests {
             assert_eq!(narrow_offered, narrow_accepted, "agent list {list:?}");
             assert_eq!(narrow_accepted, expected, "agent list {list:?}");
         }
+    }
+
+    /// Keeps a job's completer alive until the job is cancelled: its result sender must stay open for the job to run.
+    async fn hold_until_cancelled(done: spidair_types::JobCompleter) {
+        done.cancel.cancelled().await;
+    }
+
+    /// A tool that starts a background job: the job is never finished here, it runs until it is cancelled.
+    struct StartsJob;
+
+    impl Tool for StartsJob {
+        fn definition(&self) -> spidair_types::ToolDef {
+            spidair_types::ToolDef {
+                name: "start_job".into(),
+                description: "Starts a background job.".into(),
+                parameters: json!({"type": "object"}),
+                ..Default::default()
+            }
+        }
+
+        fn execute(
+            &self,
+            _id: String,
+            _args: Value,
+            _ctx: spidair_types::ToolContext,
+        ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
+            Box::pin(async move {
+                let (job, done) = spidair_types::Job::new("sleeping");
+                tokio::spawn(hold_until_cancelled(done));
+                Ok(spidair_types::ToolOutcome::Pending(job))
+            })
+        }
+    }
+
+    /// Asks for `start_job` in its first request and answers "ok" in the rest; each request's messages go to `requests`.
+    struct JobThenAnswer {
+        requests: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for JobThenAnswer {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.requests.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let message = if first {
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(spidair_types::ToolCall::new(
+                        "c1",
+                        "start_job",
+                        json!({}),
+                    ))],
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    ..AssistantMessage::default()
+                }
+            };
+            let reason = if first { StopReason::ToolUse } else { StopReason::Stop };
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                tx.send(AssistantEvent::Done {
+                    reason,
+                    message: Box::new(message),
+                })
+                .await
+                .ok();
+            });
+            rx
+        }
+    }
+
+    /// The operator's message typed after the run has ended reaches the agent as the next prompt at once. The app
+    /// still shows the run as running (its `agent_end` has not reached it), so the message is sent as a steer. Before
+    /// the fix a steer to the idle agent waited in the queue for the next event: no request came.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once() {
+        let (started, mut requests) = unbounded_channel();
+        let provider = Gated {
+            gate: Arc::new(Semaphore::new(1000)),
+            started,
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(provider), Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        agent.wait_idle().await;
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// The same with a background job of the session still running: the run ends with a plain answer, the job goes on,
+    /// and the message typed then is sent at once. Before the fix nothing sent it until the job's result.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once_while_a_job_runs() {
+        let (requests_tx, mut requests) = unbounded_channel();
+        let provider = JobThenAnswer {
+            requests: requests_tx,
+            asked: AtomicBool::new(false),
+        };
+        let mut cfg = AgentConfig::new(Arc::new(provider), Model::default());
+        cfg.tools = vec![Arc::new(StartsJob)];
+        let agent = Agent::new(cfg);
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("start".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["start"]);
+        // The job's receipt is the tool's answer; the model's "ok" ends the run.
+        next_request(&mut requests).await;
+        agent.wait_idle().await;
+        assert!(
+            agent
+                .jobs()
+                .iter()
+                .any(|j| j.status == spidair_agent::JobStatus::Running),
+            "the job still runs when the run has ended"
+        );
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// Messages queued during a run reach the agent in the order they were typed, whatever their kind: A typed as a
+    /// follow-up, then B as a steer, reach the model as A then B. Before the fix the steer came first and A at the run's
+    /// end.
+    #[tokio::test]
+    async fn queued_messages_reach_the_agent_in_the_order_typed() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: gate.clone(),
+                started,
+            }),
+            Model::default(),
+        ));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::FollowUp("A".into())).await);
+        assert!(apply(&controls, AppCommand::Steer("B".into())).await);
+        gate.add_permits(10);
+        let texts = next_request(&mut requests).await;
+        let at = |t: &str| texts.iter().position(|x| x == t);
+        assert!(
+            at("A").is_some() && at("A") < at("B"),
+            "typed A then B, the model got {texts:?}"
+        );
+        agent.wait_idle().await;
+    }
+
+    /// A steer queued during a run that fails on an error reaches the agent as the next prompt without another
+    /// command or event; the error stays in the conversation.
+    #[tokio::test]
+    async fn a_steer_queued_during_a_failed_run_reaches_the_agent_without_another_command() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = FailsOnce {
+            gate: gate.clone(),
+            started,
+            asked: AtomicBool::new(false),
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(provider), Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::Steer("queued before the error".into())).await);
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("queued before the error"),
+            "{texts:?}"
+        );
+        gate.add_permits(1);
+        agent.wait_idle().await;
+        assert!(
+            agent.messages().iter().any(|m| matches!(
+                m,
+                Message::Assistant(a) if a.stop_reason == StopReason::Error
+            )),
+            "the error stays in the conversation"
+        );
+    }
+
+    /// A message queued before a restart is carried through the session and reaches the new engine's agent as a
+    /// prompt right after it resumes; a steer and a follow-up keep their order.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_queued_before_a_restart_is_delivered_after_it() {
+        use clap::Parser as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate-spidair");
+        std::fs::write(&candidate, "#!/bin/sh\necho 'spidair 0.2.0 (cafe)'\n").unwrap();
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::restart::remember_exe();
+
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.flush_pending().unwrap();
+        let shared: SharedSession = Arc::new(Mutex::new(session));
+        let old_agent = idle_agent(Model::default());
+        let args = Args::try_parse_from(["spidair"]).unwrap();
+        let handle = Arc::new(crate::restart::Handle::default());
+        handle.attach(
+            &args,
+            old_agent.clone(),
+            Registry::new(dir.path().join("runs")),
+            Arc::clone(&shared),
+        );
+        old_agent.steer(UserMessage::new("queued before the restart"));
+        old_agent.follow_up(UserMessage::new("queued follow-up"));
+        handle
+            .request(
+                Some(candidate.to_str().unwrap()),
+                None,
+                false,
+                crate::restart::Who::Operator,
+            )
+            .unwrap();
+        let (ui, mut ui_rx) = unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        let host = ExtHost::new(Arc::new(PassAll), &[], Vec::new());
+        assert!(crate::restart::hand_over(&handle, &ui, Some(&shared), &approver, &host));
+        assert!(
+            matches!(ui_rx.recv().await, Some(UiRequest::Handover(_))),
+            "the hand-over starts the new build"
+        );
+        assert_eq!(
+            old_agent.clear_queues(),
+            (Vec::new(), Vec::new()),
+            "the old engine's queue went into the carried state"
+        );
+        let commit = crate::build_identity::build_commit().to_owned();
+        let report = crate::restart::Report {
+            from: commit.clone(),
+            to: commit,
+            from_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            preflight_secs: 0.0,
+            reason: None,
+            agent: false,
+        };
+        let start = crate::restart::after_restart_from(Some(&shared), &ui, &report);
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let new_agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: gate.clone(),
+                started,
+            }),
+            Model::default(),
+        ));
+        let (new_controls, _new_ui) = controls(new_agent.clone(), Vec::new());
+        new_agent.requeue(start.queued.steering, start.queued.follow_up);
+        assert!(apply(&new_controls, AppCommand::StartQueued).await);
+        let first = next_request(&mut requests).await;
+        assert_eq!(
+            first.last().map(String::as_str),
+            Some("queued before the restart"),
+            "{first:?}"
+        );
+        gate.add_permits(1);
+        let second = next_request(&mut requests).await;
+        assert_eq!(
+            second.last().map(String::as_str),
+            Some("queued follow-up"),
+            "{second:?}"
+        );
+        gate.add_permits(1);
+        new_agent.wait_idle().await;
+    }
+
+    /// A tool call that starts, says so, and finishes when the test opens `gate`.
+    struct WaitsForGate {
+        gate: Arc<Semaphore>,
+        entered: UnboundedSender<()>,
+    }
+
+    impl Tool for WaitsForGate {
+        fn definition(&self) -> spidair_types::ToolDef {
+            spidair_types::ToolDef {
+                name: "wait_for_gate".into(),
+                description: "Waits until the test lets it finish.".into(),
+                parameters: json!({"type": "object"}),
+                ..Default::default()
+            }
+        }
+
+        fn execute(
+            &self,
+            _id: String,
+            _args: Value,
+            _ctx: spidair_types::ToolContext,
+        ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
+            Box::pin(async move {
+                self.entered.send(()).ok();
+                self.gate.acquire().await.unwrap().forget();
+                Ok(spidair_types::ToolOutcome::Done(spidair_types::ToolOutput::text(
+                    "waited",
+                )))
+            })
+        }
+    }
+
+    /// Asks for `wait_for_gate` in its first request and answers "done" in the rest; each request's messages go to
+    /// `requests`.
+    struct WaitThenAnswer {
+        requests: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for WaitThenAnswer {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.requests.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let message = if first {
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(spidair_types::ToolCall::new(
+                        "c1",
+                        "wait_for_gate",
+                        json!({}),
+                    ))],
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("done")],
+                    ..AssistantMessage::default()
+                }
+            };
+            let reason = if first { StopReason::ToolUse } else { StopReason::Stop };
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                tx.send(AssistantEvent::Done {
+                    reason,
+                    message: Box::new(message),
+                })
+                .await
+                .ok();
+            });
+            rx
+        }
+    }
+
+    /// The restart's continuation is a normal run: an operator's steer typed while its tool call runs reaches the model
+    /// at that tool boundary, in the next request, before the run ends.
+    #[tokio::test]
+    async fn a_steer_typed_during_the_restart_continuation_is_taken_at_its_tool_boundary() {
+        let (requests_tx, mut requests) = unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let (entered_tx, mut entered) = unbounded_channel();
+        let mut cfg = AgentConfig::new(
+            Arc::new(WaitThenAnswer {
+                requests: requests_tx,
+                asked: AtomicBool::new(false),
+            }),
+            Model::default(),
+        );
+        cfg.tools = vec![Arc::new(WaitsForGate {
+            gate: gate.clone(),
+            entered: entered_tx,
+        })];
+        let agent = Agent::new(cfg);
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Continuation("the engine restarted".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["the engine restarted"]);
+        entered.recv().await.expect("the tool call started");
+        assert!(apply(&controls, AppCommand::Steer("typed during the tool call".into())).await);
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("typed during the tool call"),
+            "the steer waited past the tool boundary: {texts:?}"
+        );
+        agent.wait_idle().await;
+    }
+
+    /// The same message sent as a prompt: the app sends a prompt when its running flag says the agent is idle, and the
+    /// flag lags after a restart. The agent still has a run, so the message must join it at the tool boundary; a
+    /// follow-up would wait for the whole run to end.
+    #[tokio::test]
+    async fn a_prompt_typed_during_the_restart_continuation_is_taken_at_its_tool_boundary() {
+        let (requests_tx, mut requests) = unbounded_channel();
+        let gate = Arc::new(Semaphore::new(0));
+        let (entered_tx, mut entered) = unbounded_channel();
+        let mut cfg = AgentConfig::new(
+            Arc::new(WaitThenAnswer {
+                requests: requests_tx,
+                asked: AtomicBool::new(false),
+            }),
+            Model::default(),
+        );
+        cfg.tools = vec![Arc::new(WaitsForGate {
+            gate: gate.clone(),
+            entered: entered_tx,
+        })];
+        let agent = Agent::new(cfg);
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Continuation("the engine restarted".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["the engine restarted"]);
+        entered.recv().await.expect("the tool call started");
+        assert!(apply(&controls, AppCommand::Prompt("typed during the tool call".into())).await);
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("typed during the tool call"),
+            "the prompt waited for the run to end: {texts:?}"
+        );
+        agent.wait_idle().await;
     }
 }

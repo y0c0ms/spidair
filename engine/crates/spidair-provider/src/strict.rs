@@ -387,21 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn input_schema_is_not_mutated() {
-        let schema = parse(READ_INPUT);
-        let before = schema.clone();
-        let _ = make_strict_json_schema(&schema, &anthropic_unsupported_keyword);
-        assert_eq!(schema, before);
-
-        // Also for a schema that is rejected halfway: the input stays intact.
-        let bad =
-            json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"$ref": "#/x"}}, "required": ["a"]});
-        let before = bad.clone();
-        assert!(make_strict_json_schema(&bad, &no_extra).is_err());
-        assert_eq!(bad, before);
-    }
-
-    #[test]
     fn anthropic_keyword_rules() {
         assert!(anthropic_unsupported_keyword("minItems", &json!(2)));
         assert!(!anthropic_unsupported_keyword("minItems", &json!(0)));

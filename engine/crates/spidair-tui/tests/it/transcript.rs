@@ -189,6 +189,26 @@ fn tools_collapsed_and_expanded() {
     assert!(expanded.contains("│ line 1 ") && expanded.contains("│ line 20 ") && !expanded.contains("hidden"));
 }
 
+/// A job the operator stopped did not fail: its line says what happened to it.
+#[test]
+fn a_cancelled_job_is_not_called_failed() {
+    let mut t = Transcript::new();
+    t.push(
+        &AgentEvent::JobFinished {
+            job_id: "job-7".into(),
+            result: ToolOutput::error("job cancelled"),
+            exit_code: None,
+            cancelled: true,
+        },
+        Instant::now(),
+    );
+    let shown = screen(&mut t, 80, 10);
+    assert!(
+        shown.contains("job job-7 cancelled") && !shown.contains("failed"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn thinking_hidden_and_shown() {
     let mut t = Transcript::new();
@@ -496,6 +516,19 @@ fn tool_events() -> Vec<AgentEvent> {
     ]
 }
 
+#[test]
+fn an_error_is_shown_whole_at_every_width() {
+    let error = r#"Server requested 571s retry delay (max: 60s). 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."},"request_id":"req_01234567890123456789"}"#;
+    let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+    for width in [30u16, 80, 200] {
+        let mut t = Transcript::new();
+        let text = format!("{error}\nsecond line");
+        t.push(&assistant_end(vec![], StopReason::Error, Some(&text)), Instant::now());
+        let out = body(&mut t, width, 40);
+        assert!(squeezed(&out).contains(&squeezed(&text)), "width {width}:\n{out}");
+    }
+}
+
 /// Errors, aborts and the coding-agent message roles.
 fn message_events() -> Vec<AgentEvent> {
     vec![
@@ -557,7 +590,7 @@ fn every_event_kind() {
     for want in [
         "[image: image/png, 34 KB]",
         "edit  src/lib.rs",
-        "▌2     new();",
+        "┃2     new();",
         "$ make",
         "compiling",
         "read  a.txt:10-14",
@@ -690,7 +723,11 @@ fn stays_when_scrolled_up() {
     let before = body(&mut t, 30, 8);
     assert!(before.contains("message 7"), "{before}");
     t.push(&ev_user("message 10"), Instant::now());
-    assert_eq!(body(&mut t, 30, 8), before, "new output does not move the view");
+    // The last row is the button for the new message; no other row changed.
+    let after = body(&mut t, 30, 8);
+    let rows = |s: &str| s.lines().take(7).map(|l| l.trim_end().to_owned()).collect::<Vec<_>>();
+    assert_eq!(rows(&after), rows(&before), "new output does not move the view");
+    assert!(after.ends_with("new messages ↓"), "{after}");
     t.scroll_by(-1000);
     assert!(screen(&mut t, 30, 8).contains("message 0"));
     t.scroll_by(1000);
@@ -725,10 +762,12 @@ fn scrolled_view_survives_resize_and_shrinking_content() {
     screen(&mut t, 30, 4);
     t.scroll_by(-2);
     assert!(!t.is_at_bottom());
-    // Taller than the content below the anchor: back to the tail.
+    let before = screen(&mut t, 30, 4);
+    // Taller than the content below the anchor: all of it shows, and the place is kept for when it is needed again.
     let all = screen(&mut t, 30, 40);
-    assert!(t.is_at_bottom());
     assert!(all.contains("message 0") && all.contains("message 2"));
+    assert!(!t.is_at_bottom());
+    assert_eq!(screen(&mut t, 30, 4), before);
     assert_eq!(screen(&mut t, 0, 5), "");
     let empty = &mut Transcript::default();
     assert!(empty.is_empty());
@@ -760,6 +799,39 @@ fn brief_is_a_chip_live() {
     let mut t = Transcript::new();
     t.push(&user_with_brief(), Instant::now());
     assert_brief_hidden(&screen(&mut t, 80, 12));
+}
+
+/// Issue #107: the image's label came after the text, so the brief was not at the end and was shown whole.
+#[test]
+fn brief_is_a_chip_when_the_message_has_an_image() {
+    let image = || {
+        ContentBlock::Image(spidair_types::ImageContent {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        })
+    };
+    let text = || ContentBlock::text(format!("{BRIEF_PROMPT}\n\n{}", brief_block()));
+    for content in [
+        vec![text(), image()],
+        vec![image(), text()],
+        vec![text(), image(), image()],
+    ] {
+        let images = content.len() - 1;
+        let mut t = Transcript::new();
+        let message = UserMessage {
+            content: content.into(),
+            ..UserMessage::new("")
+        };
+        t.push(
+            &AgentEvent::MessageEnd {
+                message: Box::new(Message::User(message)),
+            },
+            Instant::now(),
+        );
+        let s = screen(&mut t, 80, 16);
+        assert_brief_hidden(&s);
+        assert_eq!(s.matches("[image: image/png").count(), images, "{s}");
+    }
 }
 
 #[test]
@@ -805,4 +877,44 @@ fn workspace_tag_mid_sentence_is_not_cut() {
     );
     let s = screen(&mut t, 80, 8);
     assert!(!s.contains("workspace brief"), "{s}");
+}
+
+/// A finished bash call of `command` that answered `output`, drawn at 80 columns.
+fn bash_shown(command: &str, output: ToolOutput) -> String {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: serde_json::json!({ "command": command }),
+        },
+        now,
+    );
+    t.push(
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            result: output,
+            duration_ms: Some(70),
+        },
+        now,
+    );
+    screen(&mut t, 80, 12)
+}
+
+/// A refused call is not a failed one, and a check piped into `tail` that failed says so although it exited 0.
+#[test]
+fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
+    let shown = bash_shown(
+        "git reset --hard",
+        ToolOutput::error("Blocked by the command guard (git.reset-hard): destroys uncommitted changes."),
+    );
+    assert!(shown.contains("not run") && shown.contains("! Blocked by"), "{shown}");
+    assert!(!shown.contains('✗') && !shown.contains("failed"), "{shown}");
+
+    let shown = bash_shown("pytest | tail -3", ToolOutput::text("1 failed, 4 passed in 0.1s"));
+    assert!(shown.contains("failed: green is only the pipe's exit code"), "{shown}");
+    let shown = bash_shown("pytest | tail -3", ToolOutput::text("5 passed in 0.1s"));
+    assert!(!shown.contains("pipe"), "{shown}");
 }

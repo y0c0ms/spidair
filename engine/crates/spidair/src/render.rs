@@ -4,7 +4,9 @@
 use std::io::Write;
 
 use serde_json::Value;
-use spidair_types::{AgentEvent, AssistantEvent, Message, StopReason, blocks_text};
+use spidair_types::{
+    AgentEvent, AssistantEvent, Message, REFUSED_PROMPT_KEY, RequestWait, StopReason, blocks_text, ids,
+};
 
 /// Longest tool line on stderr, in characters.
 const TOOL_LINE: usize = 120;
@@ -18,6 +20,8 @@ pub(crate) struct Renderer<O, E> {
     at_line_start: bool,
     /// Why the last assistant message failed, if it did.
     failure: Option<String>,
+    /// The wait of the request that was last told of, while it goes on.
+    waiting: Option<RequestWait>,
 }
 
 /// The argument most worth showing for a tool call: a path, a command or a pattern; else the whole object.
@@ -41,6 +45,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
             err,
             at_line_start: true,
             failure: None,
+            waiting: None,
         }
     }
 
@@ -90,6 +95,16 @@ impl<O: Write, E: Write> Renderer<O, E> {
         let _ = writeln!(self.err, "{line}");
     }
 
+    /// The request waits: a line on stderr says why and until when. A check that is refused again adds none.
+    fn wait_started(&mut self, wait: &RequestWait) {
+        if !self.waiting.as_ref().is_some_and(|shown| shown.is_same_wait(wait)) {
+            for line in wait.notice(ids::now_ms(), "Ctrl+C") {
+                self.note(&line);
+            }
+        }
+        self.waiting = Some(wait.clone());
+    }
+
     /// Shows one event.
     pub(crate) fn event(&mut self, event: &AgentEvent) {
         if let AgentEvent::AgentStart = event {
@@ -108,6 +123,13 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 _ => None,
             };
         }
+        // A refused new prompt: its turn ends with the refusal, which replaces the provider's message the failure showed.
+        if let AgentEvent::TurnEnd { message, .. } = event
+            && let Message::Assistant(m) = message.as_ref()
+            && m.extra.contains_key(REFUSED_PROMPT_KEY)
+        {
+            self.failure.clone_from(&m.error_message);
+        }
         if self.json {
             // `agent_settled` is an rpc line: print mode's stream ends at `agent_end`, as it always did.
             if !matches!(event, AgentEvent::AgentSettled { .. }) {
@@ -123,10 +145,25 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 let _ = self.out.flush();
                 self.at_line_start = delta.ends_with('\n');
             }
+            AgentEvent::RequestWait { wait } => self.wait_started(wait),
+            AgentEvent::RequestWaitEnd { resumed, waited_ms } => {
+                if let Some(wait) = self.waiting.take() {
+                    self.note(&wait.outcome(*resumed, *waited_ms));
+                }
+            }
             AgentEvent::ToolExecutionStart { tool_name, args, .. } => self.note(&tool_summary(tool_name, args)),
             AgentEvent::JobStarted { job_id, summary, .. } => self.note(&format!("[job {job_id}] started: {summary}")),
-            AgentEvent::JobFinished { job_id, result, .. } => {
-                let state = if result.is_error { "failed" } else { "done" };
+            AgentEvent::JobFinished {
+                job_id,
+                result,
+                cancelled,
+                ..
+            } => {
+                let state = match (*cancelled, result.is_error) {
+                    (true, _) => "cancelled",
+                    (false, true) => "failed",
+                    (false, false) => "done",
+                };
                 let text = blocks_text(&result.content);
                 let first = text.lines().next().unwrap_or("");
                 self.note(&format!("[job {job_id}] {state}: {first}"));
@@ -211,6 +248,43 @@ mod tests {
             "[read] a.txt\n[job job-1] started: sleep 9\n[job job-1] failed: exit 1\n"
         );
         assert_eq!(failure, None);
+    }
+
+    #[test]
+    fn a_wait_is_told_once_on_stderr_and_its_end_too() {
+        let wait = |attempt| RequestWait {
+            reason: spidair_types::WaitReason::UsageLimit,
+            attempt,
+            since: 0,
+            next_try: ids::now_ms() + 900_000,
+            until: Some(ids::now_ms() + 7_200_000),
+            window: Some("5-hour".into()),
+            status: Some(429),
+            message: "429 slow down".into(),
+        };
+        let (out, err, _) = run(
+            false,
+            &[
+                AgentEvent::RequestWait { wait: wait(1) },
+                AgentEvent::RequestWait { wait: wait(2) },
+                AgentEvent::RequestWaitEnd {
+                    resumed: true,
+                    waited_ms: 7_200_000,
+                },
+            ],
+        );
+        assert_eq!(out, "", "the answer's stream stays clean");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 3, "{err}");
+        assert!(
+            lines[0].starts_with("5-hour usage limit reached. Waiting until "),
+            "{err}"
+        );
+        assert_eq!(
+            lines[1],
+            "Ctrl+C stops waiting; a new model is used only after that. The provider said: 429 slow down"
+        );
+        assert_eq!(lines[2], "Waited 2h 0m for the 5-hour usage limit. The turn continued.");
     }
 
     #[test]

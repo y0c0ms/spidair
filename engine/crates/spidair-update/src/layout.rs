@@ -27,6 +27,25 @@ pub(crate) fn binary_name() -> &'static str {
     if cfg!(windows) { "spidair.exe" } else { "spidair" }
 }
 
+/// The file name of the PDF helper (`spidair-pdf`) on this platform: the release archive holds it next to the engine.
+pub(crate) fn helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-pdf.exe"
+    } else {
+        "spidair-pdf"
+    }
+}
+
+/// The file name of the voice helper (`spidair-voice-io`) on this platform: the release archive holds it next to the engine,
+/// and the engine starts it from its own directory when voice turns on.
+pub(crate) fn voice_helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-voice-io.exe"
+    } else {
+        "spidair-voice-io"
+    }
+}
+
 /// The install under a home directory: `<home>/.local/lib/spidair` with the binaries in `<home>/.local/bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -473,6 +492,11 @@ mod tests {
         );
         assert_eq!(layout.current().unwrap(), Some(version("0.0.5")));
         assert_eq!(layout.previous().unwrap(), Some(version("0.0.1")));
+        // Rolled back: the active version is the old one, and the rollback target is among the newest. Current stays.
+        layout.rollback().unwrap();
+        assert_eq!(layout.current().unwrap(), Some(version("0.0.1")));
+        assert_eq!(layout.prune(KEEP).unwrap(), Vec::<Version>::new());
+        assert!(layout.binary(&version("0.0.1")).is_file());
     }
 
     /// A running process keeps its version folder, even when the version is not among the newest ones and its binary was
@@ -582,6 +606,88 @@ mod tests {
         fs::create_dir_all(layout.previous_link()).unwrap();
         fs::create_dir_all(layout.version_dir(&version("0.2.0"))).unwrap();
         fs::write(layout.binary(&version("0.2.0")), b"new").unwrap();
+        assert!(layout.swap_to(&version("0.2.0")).is_err());
+        assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
+    }
+
+    /// The environment belongs to the whole process, so each case is this test again in a process of its own.
+    #[test]
+    fn the_install_is_found_in_home_and_an_empty_home_is_refused() {
+        const CASE: &str = "SPIDAIR_TEST_HOME_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let found = Layout::locate();
+            if case == "empty" {
+                let error = found.err().unwrap().to_string();
+                assert!(error.contains("HOME is not set"), "{error}");
+            } else {
+                assert_eq!(found.unwrap().root(), Path::new("/home/somebody/.local/lib/spidair"));
+            }
+            return;
+        }
+        for (case, home) in [("set", "/home/somebody"), ("empty", "")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "layout::tests::the_install_is_found_in_home_and_an_empty_home_is_refused",
+                ])
+                .env("HOME", home)
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    /// "Nothing is installed" would let an update or a prune go on over an install it cannot read.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        fs::create_dir_all(layout.root().parent().unwrap()).unwrap();
+        // A file where the engine's folder belongs.
+        fs::write(layout.root(), "").unwrap();
+        assert!(layout.installed().is_err());
+        assert!(layout.current().is_err());
+        assert!(layout.previous().is_err());
+    }
+
+    /// An install made by hand (`current` is a real folder) has no version the updater knows.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_in_place_of_the_link_names_no_version() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        fs::create_dir_all(layout.current_link()).unwrap();
+        assert_eq!(layout.current().unwrap(), None);
+    }
+
+    /// Swapping away from a version whose folder is gone leaves nothing to roll back to: the older `previous` would name the
+    /// version that is active now.
+    #[test]
+    fn a_swap_from_a_version_that_is_gone_leaves_no_rollback_target() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.1.0", "0.2.0"]);
+        fs::remove_dir_all(layout.version_dir(&version("0.2.0"))).unwrap();
+        assert_eq!(layout.swap_to(&version("0.1.0")).unwrap(), Some(version("0.2.0")));
+        assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
+        assert_eq!(layout.previous().unwrap(), None);
+        // Again, with no rollback link to remove.
+        fs::create_dir_all(layout.version_dir(&version("0.3.0"))).unwrap();
+        fs::write(layout.binary(&version("0.3.0")), b"new").unwrap();
+        fs::remove_dir_all(layout.version_dir(&version("0.1.0"))).unwrap();
+        layout.swap_to(&version("0.3.0")).unwrap();
+        assert_eq!(layout.previous().unwrap(), None);
+    }
+
+    #[test]
+    fn a_rollback_link_that_cannot_be_removed_stops_the_swap() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.1.0"]);
+        fs::create_dir_all(layout.version_dir(&version("0.2.0"))).unwrap();
+        fs::write(layout.binary(&version("0.2.0")), b"new").unwrap();
+        fs::remove_dir_all(layout.version_dir(&version("0.1.0"))).unwrap();
+        fs::create_dir_all(layout.previous_link()).unwrap();
         assert!(layout.swap_to(&version("0.2.0")).is_err());
         assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
     }

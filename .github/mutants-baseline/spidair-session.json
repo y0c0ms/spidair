@@ -1,10 +1,9 @@
 {
   "crate": "spidair-session",
-  "score": 98.9,
-  "caught": 559,
-  "missed": 6,
-  "timeout": 1,
-  "unviable": 84,
-  "run": "49092278623",
-  "tree": "d3bce46d"
+  "score": 100.0,
+  "caught": 761,
+  "missed": 0,
+  "timeout": 3,
+  "unviable": 122,
+  "run": "51609560415"
 }

@@ -9,16 +9,19 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hayro::hayro_syntax::Pdf;
 
-use crate::export::export;
-use crate::render::{page_sizes, render_window};
+use crate::annot::Annot;
+use crate::geometry::page_lines;
+use crate::render::{RenderPart, page_sizes, render_window};
+use crate::store::{self, Signed, Stamp};
 use crate::text::page_text;
-use crate::wire::{Envelope, InkStroke, Reply, Request, parse_request};
+use crate::textbox;
+use crate::wire::{Envelope, Reply, Request, parse_request};
 
 /// The helper's idle time before it exits.
 pub const IDLE: Duration = Duration::from_secs(60);
@@ -26,8 +29,12 @@ pub const IDLE: Duration = Duration::from_secs(60);
 /// The last PDF opened, with the file stamp it was read at.
 struct Opened {
     path: PathBuf,
-    stamp: (u64, Option<SystemTime>),
+    stamp: Stamp,
+    /// The PDF without this program's marks, which the tab draws itself.
     pdf: Pdf,
+    /// The marks.
+    annots: Vec<Annot>,
+    signed: Option<Signed>,
 }
 
 /// Reads requests from `input` and writes their replies to `output` until `input` ends or `idle` passes with none.
@@ -62,10 +69,11 @@ pub fn run(input: impl BufRead + Send + 'static, mut output: impl Write, idle: D
 /// The reply to one request. Every failure is a reply, never a panic: a bad PDF is one request's error.
 fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
     let path = match &env.request {
+        Request::TextBox { annot, scale } => return text_box(env.id, annot, *scale),
         Request::Info { path }
         | Request::Render { path, .. }
         | Request::Text { path, .. }
-        | Request::Export { path, .. } => path,
+        | Request::Save { path, .. } => path,
     };
     if let Err(e) = ensure_open(path, opened) {
         return Reply::failed(env.id, e);
@@ -78,6 +86,8 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
             id: env.id,
             ok: true,
             pages: Some(page_sizes(&current.pdf)),
+            annots: current.annots.clone(),
+            signed: current.signed.clone(),
             ..Reply::default()
         },
         Request::Render {
@@ -87,11 +97,17 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
             y,
             w,
             h,
-            ink,
+            annots,
+            marks,
             ..
         } => {
-            let strokes: Vec<InkStroke> = ink.iter().filter(|s| s.page == *page).cloned().collect();
-            match render_window(&current.pdf, *page, *scale, [*x, *y, *w, *h], &strokes) {
+            let on_page: Vec<Annot> = annots.iter().filter(|a| a.page == *page).cloned().collect();
+            let part = RenderPart {
+                index: *page,
+                scale: *scale,
+                window: [*x, *y, *w, *h],
+            };
+            match render_window(&current.pdf, part, &on_page, marks) {
                 Ok(png) => Reply {
                     id: env.id,
                     ok: true,
@@ -102,9 +118,13 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
                 Err(e) => Reply::failed(env.id, e),
             }
         }
-        Request::Export {
-            out, strokes, notes, ..
-        } => match export(path, out, strokes, notes) {
+        Request::Save {
+            out,
+            annots,
+            notes,
+            seen,
+            ..
+        } => match store::save(path, out, annots, notes, *seen) {
             Ok(count) => Reply {
                 id: env.id,
                 ok: true,
@@ -113,11 +133,13 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
             },
             Err(e) => Reply::failed(env.id, e),
         },
+        Request::TextBox { annot, scale } => text_box(env.id, annot, *scale),
         Request::Text { page, .. } => match page_text(path, *page) {
             Ok(text) => Reply {
                 id: env.id,
                 ok: true,
                 text: Some(text),
+                lines: page_lines(&current.pdf, *page).ok(),
                 ..Reply::default()
             },
             Err(e) => Reply::failed(env.id, e),
@@ -125,10 +147,30 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
     }
 }
 
+/// The reply with the picture of a text box.
+fn text_box(id: u64, annot: &Annot, scale: f32) -> Reply {
+    let encoded = textbox::picture(annot, scale).and_then(|picture| {
+        let mut png = io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|e| format!("cannot encode the text: {e}"))?;
+        Ok((picture.dimensions(), png.into_inner()))
+    });
+    match encoded {
+        Ok((size, png)) => Reply {
+            id,
+            ok: true,
+            size: Some(size),
+            png: Some(STANDARD.encode(png)),
+            ..Reply::default()
+        },
+        Err(e) => Reply::failed(id, e),
+    }
+}
+
 /// Makes `opened` the PDF at `path`, reading the file again when it is not the one open or its stamp changed.
 fn ensure_open(path: &Path, opened: &mut Option<Opened>) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let stamp = (meta.len(), meta.modified().ok());
+    let stamp = store::stamp(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     if let Some(cur) = opened.as_ref()
         && cur.path == path
         && cur.stamp == stamp
@@ -136,11 +178,21 @@ fn ensure_open(path: &Path, opened: &mut Option<Opened>) -> Result<(), String> {
         return Ok(());
     }
     let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let pdf = Pdf::new(bytes).map_err(|e| format!("not a readable PDF: {e:?}"))?;
+    let parse = |bytes| Pdf::new(bytes).map_err(|e| format!("not a readable PDF: {e:?}"));
+    let signed = store::signed(&bytes);
+    let mut pdf = parse(bytes.clone())?;
+    let mut annots = Vec::new();
+    if store::has_marks(&pdf) {
+        let (marks, plain) = store::split(&bytes, &pdf)?;
+        annots = marks;
+        pdf = parse(plain)?;
+    }
     *opened = Some(Opened {
         path: path.to_path_buf(),
         stamp,
         pdf,
+        annots,
+        signed,
     });
     Ok(())
 }

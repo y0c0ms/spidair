@@ -49,7 +49,7 @@ pub(crate) struct OpenAi {
 impl Provider for OpenAi {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
         let built = build(&req, &self.auth, self.long_cache, &self.cache);
-        crate::http::start(&self.client, built, req.model, cancel)
+        crate::http::start(&self.client, built, req.model, req.longest_wait, cancel)
     }
 }
 
@@ -732,16 +732,21 @@ mod tests {
     }
 
     #[test]
-    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+    fn a_level_change_moves_only_reasoning_effort() {
+        // No cache-safe switch here: a level that reaches the wire is another `reasoning_effort`, and nothing else moves.
         let model = model();
         let mut req = StreamRequest::new(model.clone());
         req.system_prompt = "be brief".into();
         req.thinking = ThinkingLevel::High;
         req.messages = recorded::thinking_history(&model);
-        let (previous, _) = body(&req);
+        let (mut previous, _) = body(&req);
         req.messages.push(recorded::answer(&model, "six"));
         req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        req.thinking = ThinkingLevel::Low;
         let (next, _) = body(&req);
+        assert_eq!(previous["reasoning_effort"], "high");
+        assert_eq!(next["reasoning_effort"], "low");
+        previous["reasoning_effort"] = json!("low");
         recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
     }
 
@@ -764,6 +769,8 @@ mod tests {
                 anchor: None,
                 names: vec!["find".into()],
             }],
+            generation: 0,
+            part_of: Vec::new(),
         });
         assert_eq!(body(&req).0, plain, "the body is the same with the loads");
     }
@@ -817,8 +824,11 @@ mod tests {
     /// The values are stable across requests (and processes): a changing user-agent busts the server-side prompt cache.
     #[test]
     fn user_agent_is_stable_across_requests() {
-        let req = StreamRequest::new(model());
+        let mut req = StreamRequest::new(model());
         let (_, first) = body(&req);
+        req.messages = vec![UserMessage::new("hi").into()];
+        req.session_id = Some("s1".into());
+        req.thinking = ThinkingLevel::High;
         let (_, second) = body(&req);
         for name in ["user-agent", "accept-language"] {
             assert_eq!(first.headers[name], second.headers[name], "{name} is stable");
@@ -1722,6 +1732,20 @@ mod tests {
         let (_, http) = body(&req);
         assert_eq!(http.headers["session_id"], "s1");
         assert_eq!(http.headers["x-session-affinity"], "s1");
+
+        req.model.compat =
+            Some(json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openai-nosession"}));
+        let (_, http) = body(&req);
+        assert!(!http.headers.contains_key("session_id"), "the openai format only");
+        assert_eq!(http.headers["x-session-affinity"], "s1");
+        assert_eq!(http.headers["x-client-request-id"], "s1");
+
+        req.model.compat = Some(json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter"}));
+        let (_, http) = body(&req);
+        assert_eq!(http.headers["x-session-id"], "s1");
+        for other in ["session_id", "x-session-affinity", "x-client-request-id"] {
+            assert!(!http.headers.contains_key(other), "{other}");
+        }
     }
 
     #[test]
