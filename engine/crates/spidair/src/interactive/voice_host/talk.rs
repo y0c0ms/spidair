@@ -15,12 +15,17 @@ use spidair_voice::transcript::{Finish, drop_reason, finish_of, join};
 
 /// How long an unfinished sentence waits for the user to go on, after the silence that ended it.
 const HOLD: Duration = Duration::from_secs(4);
-/// The reply's words heard again this soon after they played are the speakers, not the user (VM-56).
-const ECHO_WINDOW: Duration = Duration::from_secs(2);
 /// The shortest transcript the echo rule drops: a short answer may repeat the question's words.
 const ECHO_MIN_WORDS: usize = 5;
 /// The share of its words found in what played that makes a transcript the echo (VM-56: 60 percent).
 const ECHO_SHARE: f64 = 0.6;
+/// How a user begins an answer. Said over the reply and not a word of it, it makes the utterance his, however much of the
+/// question he repeats.
+const ANSWERS: [&str; 14] = [
+    "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "please", "don", "stop", "wait", "right", "correct",
+];
+/// The notice of an utterance dropped as the reply heard back: it may have been the user after all.
+const ECHO_DROPPED: &str = "Not sent: it sounded like the reply. Say it again";
 /// This many echoes heard back and the echo canceller is not trusted any more.
 const ECHO_STRIKES: u32 = 2;
 /// The longest wait between two progress words, as a multiple of `voice.spokenProgressSec`.
@@ -152,7 +157,6 @@ pub(super) struct Talk {
     talking: bool,
     /// When the utterance being recognised began.
     heard_from: Option<Instant>,
-    voiced_ms: u64,
     pending: Vec<Sentence>,
     played: Vec<Played>,
     /// The echo canceller is on, so the mic may hear the reply.
@@ -173,7 +177,6 @@ impl Talk {
             held: None,
             talking: false,
             heard_from: None,
-            voiced_ms: 0,
             pending: Vec::new(),
             played: Vec::new(),
             cancelling: false,
@@ -216,9 +219,11 @@ impl Talk {
         // Any other user message is the engine's own (a job's result): the turn goes on as it was.
     }
 
-    pub(super) fn agent_start(&mut self) {
-        if let Some(turn) = self.turn.as_mut() {
-            turn.running = true;
+    pub(super) fn agent_start(&mut self, out: &mut Vec<Act>) {
+        let Some(turn) = self.turn.as_mut() else { return };
+        turn.running = true;
+        if self.pending.is_empty() {
+            out.push(Act::Show(SpeechEvent::Thinking));
         }
     }
 
@@ -277,10 +282,15 @@ impl Talk {
 
     /// The run ended; `failed` when its last answer is an error.
     pub(super) fn agent_end(&mut self, failed: bool, now: Instant, out: &mut Vec<Act>) {
-        let Some(turn) = self.turn.as_mut() else { return };
-        turn.running = false;
-        if failed && self.spoken_turn && !turn.quiet {
-            self.filler(FAILED_PHRASE, now, out);
+        if let Some(turn) = self.turn.as_mut() {
+            turn.running = false;
+            if failed && self.spoken_turn && !turn.quiet {
+                self.filler(FAILED_PHRASE, now, out);
+            }
+        }
+        // With something still to be said, the end of the speech says that the turn is over.
+        if self.pending.is_empty() {
+            out.push(Act::Show(SpeechEvent::AgentIdle));
         }
     }
 
@@ -289,12 +299,11 @@ impl Talk {
         self.heard_from = Some(now);
     }
 
-    pub(super) fn speech_end(&mut self, voiced_ms: u64, now: Instant) {
+    pub(super) fn speech_end(&mut self, voiced_ms: u64, now: Instant, out: &mut Vec<Act>) {
         self.talking = false;
         if voiced_ms < NO_WORDS_MS {
-            self.not_words();
+            self.not_words(out);
         }
-        self.voiced_ms = voiced_ms;
         if let Some(held) = self.held.as_mut() {
             held.due = now + HOLD;
         }
@@ -309,18 +318,19 @@ impl Talk {
         out.push(Act::Show(SpeechEvent::Partial(text)));
     }
 
-    /// An utterance's final text.
-    pub(super) fn heard(&mut self, text: &str, now: Instant, out: &mut Vec<Act>) {
+    /// An utterance's final text, with the voice it holds: its own, for a later noise may have ended before the text came.
+    pub(super) fn heard(&mut self, text: &str, voiced_ms: u64, now: Instant, out: &mut Vec<Act>) {
         let text = one_line(text);
         let text = text.as_str();
-        if let Some(reason) = drop_reason(text, self.voiced_ms) {
-            self.not_words();
+        if let Some(reason) = drop_reason(text, voiced_ms) {
+            self.not_words(out);
             out.push(Act::Log(format!("dropped final: {reason}")));
             return;
         }
         if self.is_echo(text, now) {
-            self.not_words();
+            self.not_words(out);
             self.echoes += 1;
+            out.push(Act::Show(SpeechEvent::Notice(ECHO_DROPPED.to_owned())));
             out.push(Act::Log("dropped final: the reply's own words, heard back".to_owned()));
             if self.echoes == ECHO_STRIKES {
                 self.cancelling = false;
@@ -525,8 +535,10 @@ impl Talk {
         }
     }
 
-    /// What interrupted was no words (a cough, the reply heard back): what the agent says next is spoken again.
-    fn not_words(&mut self) {
+    /// What was heard was no words (a cough, the reply heard back): it leaves the panel, and what the agent says next is
+    /// spoken again when it had interrupted.
+    pub(super) fn not_words(&mut self, out: &mut Vec<Act>) {
+        out.push(Act::Show(SpeechEvent::NotWords));
         if let Some(turn) = self.turn.as_mut()
             && turn.barged
         {
@@ -556,11 +568,13 @@ impl Talk {
     }
 
     /// Whether `text` is what just played, heard back: enough words, most of them in the sentences that played while
-    /// the utterance was heard.
+    /// the utterance was heard. One that began after the reply had ended is the user's: so many words of the reply take
+    /// longer to say than its sound needs to reach the mic.
     fn is_echo(&mut self, text: &str, now: Instant) -> bool {
-        let from = self.heard_from.unwrap_or(now).checked_sub(ECHO_WINDOW).unwrap_or(now);
-        self.played.retain(|p| p.end.is_none_or(|end| end >= from));
-        if !self.cancelling || words(text).len() < ECHO_MIN_WORDS {
+        let began = self.heard_from.unwrap_or(now);
+        self.played.retain(|p| p.end.is_none_or(|end| end >= began));
+        let heard = words(text);
+        if !self.cancelling || heard.len() < ECHO_MIN_WORDS {
             return false;
         }
         let spoken: Vec<String> = self
@@ -569,7 +583,10 @@ impl Talk {
             .filter(|p| p.start <= now)
             .flat_map(|p| p.words.iter().cloned())
             .collect();
-        share(text, &spoken) >= ECHO_SHARE
+        let answers = heard
+            .first()
+            .is_some_and(|word| ANSWERS.contains(&word.as_str()) && !spoken.contains(word));
+        !answers && share(text, &spoken) >= ECHO_SHARE
     }
 }
 

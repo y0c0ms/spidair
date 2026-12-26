@@ -31,6 +31,10 @@ pub enum SpeechEvent {
     OutputLost(String),
     /// The output device is back.
     OutputBack,
+    /// What was heard was no words (noise, the reply heard back): its live words go.
+    NotWords,
+    /// The agent's run ended and nothing of it is still to be said.
+    AgentIdle,
     /// Agent text that will be read aloud, appended dim.
     Produced(String),
     /// The answer's speech starts.
@@ -211,6 +215,12 @@ impl VoiceStrip {
                 self.phase = Some(VoiceState::Listening);
             }
             SpeechEvent::Dropped => self.held = None,
+            SpeechEvent::NotWords => self.partial = None,
+            SpeechEvent::AgentIdle => {
+                if self.phase == Some(VoiceState::Thinking) {
+                    self.phase = Some(VoiceState::Listening);
+                }
+            }
             SpeechEvent::Thinking => self.phase = Some(VoiceState::Thinking),
             SpeechEvent::Speaking => {
                 self.filler = None;

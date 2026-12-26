@@ -51,15 +51,15 @@ fn shown(acts: &[Act]) -> Vec<&SpeechEvent> {
 fn utter(talk: &mut Talk, text: &str, now: Instant) -> Vec<Act> {
     let mut out = Vec::new();
     talk.speech_start(now);
-    talk.speech_end(2000, now);
-    talk.heard(text, now, &mut out);
+    talk.speech_end(2000, now, &mut Vec::new());
+    talk.heard(text, 2000, now, &mut out);
     out
 }
 
 /// The spoken message reaches the conversation and the run starts.
 fn taken(talk: &mut Talk, text: &str, now: Instant) {
     talk.user_message(&format!("[voice] {text}"), now);
-    talk.agent_start();
+    talk.agent_start(&mut Vec::new());
 }
 
 /// The agent answers `reply` in one message.
@@ -91,7 +91,7 @@ fn a_spoken_message_is_answered_aloud_and_a_typed_one_is_not() {
     talk.agent_end(false, t, &mut Vec::new());
     talk.typed("show me the log");
     talk.user_message("show me the log\n\n<workspace>\n</workspace>", t);
-    talk.agent_start();
+    talk.agent_start(&mut Vec::new());
     assert_eq!(
         said(&answer(&mut talk, "Here it is.", t)),
         Vec::<&str>::new(),
@@ -244,9 +244,9 @@ fn a_held_sentence_is_sent_when_no_more_comes_but_not_while_the_user_talks() {
     talk.speech_start(t + ms(1000));
     talk.tick(t + HOLD + ms(1000), &mut out);
     assert_eq!(sent(&out), Vec::<&str>::new(), "the user is speaking");
-    talk.speech_end(100, t + HOLD + ms(1500));
+    talk.speech_end(100, t + HOLD + ms(1500), &mut Vec::new());
     // What he said was noise: the held words still go, a little later.
-    talk.heard(" .", t + HOLD + ms(1600), &mut out);
+    talk.heard(" .", 100, t + HOLD + ms(1600), &mut out);
     talk.tick(t + HOLD * 2 + ms(1400), &mut out);
     assert_eq!(sent(&out), Vec::<&str>::new());
     talk.tick(t + HOLD * 2 + ms(1500), &mut out);
@@ -344,12 +344,12 @@ fn an_interruption_that_was_noise_does_not_silence_the_rest_of_the_turn() {
     talk.speech_start(t + ms(100));
     talk.barge(t + ms(400), &mut out);
     assert!(out.iter().any(|a| matches!(a, Act::Stop { .. })), "{out:?}");
-    talk.speech_end(320, t + ms(600));
+    talk.speech_end(320, t + ms(600), &mut Vec::new());
     assert_eq!(said(&answer(&mut talk, "All passed.", t + ms(900))), ["All passed."]);
     // Words over the reply do silence it, until they are sent.
     talk.speech_start(t + ms(1000));
     talk.barge(t + ms(1300), &mut out);
-    talk.speech_end(900, t + ms(1900));
+    talk.speech_end(900, t + ms(1900), &mut Vec::new());
     assert_eq!(
         said(&answer(&mut talk, "Also the lint.", t + ms(2000))),
         Vec::<&str>::new()
@@ -412,4 +412,132 @@ fn words_of_the_users_own_are_not_taken_for_the_reply() {
         sent(&utter(&mut talk, "No, keep that one until the release is out.", t)).len(),
         1
     );
+}
+
+/// Five words of the reply are its echo. Four are too few to tell it from a short answer, so they are sent.
+#[test]
+fn the_shortest_echo_has_five_words() {
+    let t = Instant::now();
+    for (heard, is_sent) in [
+        ("the database migration finished", true),
+        ("the database migration finished without", false),
+    ] {
+        let mut talk = talk();
+        talk.canceller(true);
+        utter(&mut talk, "Status?", t);
+        taken(&mut talk, "Status?", t);
+        answer(
+            &mut talk,
+            "The database migration finished without any errors today.",
+            t,
+        );
+        let mut out = Vec::new();
+        talk.speaking(1, Some(3000), None, t, &mut out);
+        let out = utter(&mut talk, heard, t + ms(1000));
+        // Whole or held for its rest: either way it is the user's.
+        let taken_as_his = !sent(&out).is_empty() || shown(&out).iter().any(|e| matches!(e, SpeechEvent::Held(_)));
+        assert_eq!(taken_as_his, is_sent, "{heard}: {out:?}");
+    }
+}
+
+/// The answer was dropped as the reply's echo, and nothing said so.
+#[test]
+fn an_answer_that_repeats_the_question_is_the_users() {
+    let t = Instant::now();
+    let question = "Should I delete the old branch now?";
+    let asked = |ended: Option<u64>| {
+        let mut talk = talk();
+        talk.canceller(true);
+        utter(&mut talk, "Status?", t);
+        taken(&mut talk, "Status?", t);
+        answer(&mut talk, question, t);
+        let mut out = Vec::new();
+        talk.speaking(1, Some(2000), None, t, &mut out);
+        if let Some(ended) = ended {
+            talk.played(1, "done", t + ms(ended), &mut out);
+        }
+        talk
+    };
+    let repeated = "Delete the old branch now, please.";
+    let out = utter(&mut asked(Some(2000)), repeated, t + ms(2001));
+    assert_eq!(sent(&out), [repeated], "it began after the reply had ended");
+    let yes = "Yes, delete the old branch now.";
+    let out = utter(&mut asked(None), yes, t + ms(1500));
+    assert_eq!(
+        sent(&out),
+        [yes],
+        "said over the reply's last words, with a word of its own first"
+    );
+    let out = utter(&mut asked(None), repeated, t + ms(1500));
+    assert_eq!(sent(&out), Vec::<&str>::new());
+    assert!(
+        shown(&out)
+            .iter()
+            .any(|e| matches!(e, SpeechEvent::Notice(text) if text.contains("Say it again"))),
+        "a dropped utterance is said: {out:?}"
+    );
+    // The reply's own first word is no answer.
+    let mut talk = talk();
+    talk.canceller(true);
+    utter(&mut talk, "Status?", t);
+    taken(&mut talk, "Status?", t);
+    answer(&mut talk, "No tests failed in the last run.", t);
+    talk.speaking(1, Some(2000), None, t, &mut Vec::new());
+    let out = utter(&mut talk, "no tests failed in the last run", t + ms(500));
+    assert_eq!(sent(&out), Vec::<&str>::new(), "{out:?}");
+}
+
+/// A cough ended before the transcript of the sentence arrived: the sentence was dropped as "150 ms voiced".
+#[test]
+fn a_transcript_is_judged_by_its_own_length_and_not_by_the_latest_noise() {
+    let t = Instant::now();
+    let mut talk = talk();
+    let mut out = Vec::new();
+    talk.speech_start(t);
+    talk.speech_end(3000, t + ms(3000), &mut out);
+    talk.speech_start(t + ms(3500));
+    talk.speech_end(150, t + ms(4700), &mut out);
+    talk.heard("Run the tests again.", 3000, t + ms(5000), &mut out);
+    assert_eq!(sent(&out), ["Run the tests again."]);
+}
+
+/// The live words of a noise stayed on the panel, over the answers to typed prompts.
+#[test]
+fn what_was_no_words_leaves_the_panel() {
+    let t = Instant::now();
+    let mut talk = talk();
+    let mut out = Vec::new();
+    talk.speech_start(t);
+    talk.speech_end(499, t, &mut out);
+    assert_eq!(shown(&out), [&SpeechEvent::NotWords]);
+    out.clear();
+    talk.speech_start(t);
+    talk.speech_end(500, t, &mut out);
+    assert_eq!(shown(&out), Vec::<&SpeechEvent>::new(), "its text may still come");
+    talk.heard("Thank you.", 700, t, &mut out);
+    assert_eq!(shown(&out), [&SpeechEvent::NotWords]);
+}
+
+/// The panel said "Thinking..." until the next utterance when a run ended with nothing said.
+#[test]
+fn a_run_that_ends_with_nothing_to_say_is_over_on_the_panel() {
+    let t = Instant::now();
+    let mut talk = talk();
+    utter(&mut talk, "Check.", t);
+    talk.user_message("[voice] Check.", t);
+    let mut out = Vec::new();
+    talk.agent_start(&mut out);
+    assert_eq!(shown(&out), [&SpeechEvent::Thinking]);
+    out.clear();
+    talk.agent_end(false, t, &mut out);
+    assert_eq!(shown(&out), [&SpeechEvent::AgentIdle]);
+    // With a sentence still playing, its end says so, and a run that goes on does not hide it.
+    answer(&mut talk, "All green.", t);
+    out.clear();
+    talk.agent_start(&mut out);
+    talk.agent_end(false, t, &mut out);
+    assert_eq!(shown(&out), Vec::<&SpeechEvent>::new());
+    talk.played(1, "done", t, &mut out);
+    assert!(shown(&out).contains(&&SpeechEvent::SpeechDone));
+    assert!(!shown(&out).contains(&&SpeechEvent::Thinking));
 }
