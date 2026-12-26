@@ -1,5 +1,6 @@
 //! Area-sampled glyph renderer for the boot spider: the port of `renderScene` in `extensions/status-line/spider.ts`
-//! with the glyph and colour helpers of `assets/mascot/render.ts` and the terminal rules of `lib/terminal.mjs`.
+//! with the glyph and colour helpers of `assets/mascot/render.ts` and the terminal rules of `lib/terminal.mjs` (the
+//! removed Node version: git tag `legacy-node`).
 //!
 //! A cell is one column by two half-rows. Sextant cells (2 by 3 sub-pixels) take a point sample per sub-pixel. Quadrant
 //! cells take an 8 by 8 grid, so a quadrant pixel is the area under it: thin strokes beat empty space, and cells holding
@@ -76,7 +77,7 @@ const OFFSETS_8: [f64; 8] = [0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8
 const OFFSETS_4: [f64; 8] = [0.125, 0.375, 0.625, 0.875, 1.125, 1.375, 1.625, 1.875];
 const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-// Codepoints of the glyph tables (assets/mascot/glyph-tables.ts, generated from Unicode 16), by bit pattern.
+// Codepoints of the glyph tables, by bit pattern, generated from Unicode 16 character names.
 const SEXTANT_CODEPOINTS: [u32; 64] = [
     0x20, 0x1FB00, 0x1FB01, 0x1FB02, 0x1FB03, 0x1FB04, 0x1FB05, 0x1FB06, 0x1FB07, 0x1FB08, 0x1FB09, 0x1FB0A, 0x1FB0B,
     0x1FB0C, 0x1FB0D, 0x1FB0E, 0x1FB0F, 0x1FB10, 0x1FB11, 0x1FB12, 0x1FB13, 0x258C, 0x1FB14, 0x1FB15, 0x1FB16, 0x1FB17,

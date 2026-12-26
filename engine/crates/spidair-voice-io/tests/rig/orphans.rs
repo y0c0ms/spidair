@@ -251,11 +251,19 @@ fn a_tool_gets_no_open_file_of_the_helper() {
     let held: PathBuf = fake.dir.path().join("held");
     let holds = |pid: u32| std::fs::read_link(format!("/proc/{pid}/fd/9")).is_ok_and(|to| to == held);
     assert!(holds(fake.helper.id()), "control: the helper has the file open");
-    let tools: Vec<(u32, String)> = fake
-        .processes()
-        .into_iter()
-        .filter(|(_, line)| line.starts_with("sleep "))
-        .collect();
+    // A tool writes its pid file before it becomes `sleep`: wait for the three of them.
+    let deadline = Instant::now() + WAIT;
+    let tools = loop {
+        let tools: Vec<(u32, String)> = fake
+            .processes()
+            .into_iter()
+            .filter(|(_, line)| line.starts_with("sleep "))
+            .collect();
+        if tools.len() >= 3 || Instant::now() >= deadline {
+            break tools;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(tools.len() >= 3, "the mic, the speaker and the watch: {tools:?}");
     for (pid, line) in tools {
         for standard in 0..3 {

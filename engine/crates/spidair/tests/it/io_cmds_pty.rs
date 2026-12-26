@@ -550,6 +550,27 @@ fn changelog_lists_the_entries_of_the_named_file_and_esc_closes_it() {
     term.quit();
 }
 
+/// A changelog longer than the dialog is read to its end: Page Down is the report's, not the transcript's.
+#[test]
+fn a_long_changelog_pages_down_to_its_last_entry() {
+    let h = Harness::new(vec![]);
+    let file = h.root.path().join("CHANGELOG.md");
+    let lines: Vec<String> = (1..=25).map(|i| format!("- change number {i:02}")).collect();
+    std::fs::write(&file, format!("## 2026-01-02\n\n{}\n", lines.join("\n"))).unwrap();
+    let mut term = h.spawn(&[], &[("SPIDAIR_CHANGELOG", file.to_str().unwrap())]);
+    term.wait_for(READY);
+    term.type_line("/changelog");
+    term.wait_for("change number 01");
+    term.wait_for("pgup/pgdn");
+    for _ in 0..3 {
+        term.send(b"\x1b[6~");
+    }
+    term.wait_for("change number 25");
+    term.send(ESC);
+    term.wait_gone("What's New");
+    term.quit();
+}
+
 #[test]
 fn the_saved_model_list_starts_the_session_and_ctrl_p_opens_the_files_search() {
     // `enabledModels` is what the `/model` panel's favourites save. A start reads it: the session starts on the first

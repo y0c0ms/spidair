@@ -14,7 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use spidair_types::{Error, Result};
 
-/// The built-in theme (a copy of the harness's `themes/spidair-minimal.json`).
+/// The built-in theme.
 const DEFAULT_JSON: &str = include_str!("../assets/spidair-minimal.json");
 /// The light built-in theme, with the same tokens as the default (colours from the Settings tab mock-up).
 const LIGHT_JSON: &str = include_str!("../assets/spidair-light.json");

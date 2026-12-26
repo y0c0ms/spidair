@@ -8,7 +8,7 @@
 # `release` output of `changes`). A ci/ branch or a pull request does not build the release profile (its build took about 15
 # minutes, on the merge path); the same golden path runs there in the Windows test partitions, on the test-profile binary.
 #
-# A change that touches none of engine/, extensions/, config/, package*.json or .github/ skips every job below but `security` (the
+# A change that touches none of engine/, config/ or .github/ skips every job below but `security` (the
 # `changes` job decides); `required checks` still reports, and passes only because nothing it needs was supposed to run.
 name: ci
 #
@@ -37,11 +37,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
+  SPIDAIR_HARNESS: ${{ github.workspace }}   # the repository root, for tests run from a copy of engine/ (cargo-mutants)
 
 jobs:
   changes:
-    name: changes (engine, extensions, config, packages, workflows)
+    name: changes (engine, config, workflows)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -77,7 +77,7 @@ jobs:
           engine=true   # anything unexpected runs everything
           if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
             git diff --name-only "$base" "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
-            if grep -qE '^(engine/|extensions/|config/|package[^/]*\.json$|\.github/)' "$RUNNER_TEMP/changed.txt"; then
+            if grep -qE '^(engine/|config/|\.github/)' "$RUNNER_TEMP/changed.txt"; then
               engine=true
             else
               engine=false
@@ -255,6 +255,7 @@ jobs:
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
+        working-directory: engine/tools/pi-ref
         run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -310,6 +311,7 @@ jobs:
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
+        working-directory: engine/tools/pi-ref
         run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -383,6 +385,7 @@ jobs:
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
+        working-directory: engine/tools/pi-ref
         run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
@@ -822,7 +825,7 @@ jobs:
       - name: one Crate concept per crate; STALE crate concepts are listed as warnings
         if: hashFiles('knowledge/index.md') != ''
         run: python3 knowledge/tools/coverage_check.py
-      - name: no knowledge/ in this copy (the public export ships engine/, config/, extensions/ and .github/ only)
+      - name: no knowledge/ in this copy (the public export ships engine/, config/ and .github/ only)
         if: hashFiles('knowledge/index.md') == ''
         run: echo 'knowledge/ is not in this checkout, nothing to check'
 
@@ -853,5 +856,5 @@ jobs:
           bad = {job: n["result"] for job, n in needs.items() if n["result"] not in accepted(job)}
           for job, result in sorted(bad.items()):
               print(f"{job}: {result}")
-          if os.environ["ENGINE"] == "false": print("no engine, extensions, config, package or workflow path changed: the jobs were skipped")
+          if os.environ["ENGINE"] == "false": print("no engine, config or workflow path changed: the jobs were skipped")
           sys.exit(1 if bad else 0)'

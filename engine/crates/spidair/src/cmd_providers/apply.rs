@@ -253,8 +253,8 @@ fn apply_vertex(
     })
 }
 
-/// The local core adapter script: `SPIDAIR_GEMINI_DIRECT_ADAPTER`, else `<exe dir>/../../../extensions/gemini-direct/engine-adapter.mjs`
-/// when it exists.
+/// The local core adapter script: `SPIDAIR_GEMINI_DIRECT_ADAPTER`, else `<exe dir>/../../adapters/gemini-direct/engine-adapter.mjs`
+/// (a binary in `engine/target/<profile>/`) when it exists.
 fn adapter_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SPIDAIR_GEMINI_DIRECT_ADAPTER").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
@@ -264,8 +264,7 @@ fn adapter_path() -> Option<PathBuf> {
     let p = dir
         .join("..")
         .join("..")
-        .join("..")
-        .join("extensions")
+        .join("adapters")
         .join("gemini-direct")
         .join("engine-adapter.mjs");
     p.is_file().then_some(p)

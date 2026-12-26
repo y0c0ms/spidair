@@ -1,9 +1,9 @@
-//! Model and credential resolution as Node spidair (Pi) does it, read-only.
+//! Model and credential resolution as Pi does it (the removed Node harness ran on Pi), read-only.
 //!
-//! Reads the agent dir Node spidair uses (`$SPIDAIR_AGENT_DIR`, else `~/.config/spidair/agent`): `settings.json`
+//! Reads the agent dir (`$SPIDAIR_AGENT_DIR`, else `~/.config/spidair/agent`): `settings.json`
 //! (default model, thinking level, enabled models), `models.json` (custom providers, overrides), `models-store.json`
-//! (Pi's cached model catalog) and `auth.json` (stored keys and OAuth logins). Nothing is written and OAuth tokens
-//! are never refreshed: an expired login asks the user to run Node spidair once. Secrets only travel inside
+//! (Pi's cached model catalog) and `auth.json` (stored keys and OAuth logins). Nothing is written and no token is
+//! refreshed here: the host refreshes an expired OAuth login (`spidair`'s `oauth` module). Secrets only travel inside
 //! [`Secret`](spidair_types::Secret), which never shows in `Debug` or errors.
 //!
 //! References: pi-coding-agent `config.js`, `core/{settings-manager,model-runtime,provider-composer,model-resolver,

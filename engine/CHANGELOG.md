@@ -13,6 +13,10 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)
 - approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)
+- repository: the old Node version of spidair is removed; an archive of it is kept (docs/LEGACY-NODE.md). The `install.sh` of the engine no longer makes `spidair-node` (engine/retire-node).
+- `/changelog` shows what changed in spidair itself, newest day first, also on an installed release; it showed Pi's changelog, or nothing (engine/retire-node).
+- `/changelog` and `/usage`: a long line wraps instead of being cut at the right edge, and ↑↓ and Page Up/Down scroll the report (the keys scrolled the transcript behind it) (engine/retire-node).
+- local core provider: its script moved to `engine/adapters/gemini-direct/`; `/import-providers` (or `--install`) repairs a declaration that names the old place (engine/retire-node).
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 - chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
 

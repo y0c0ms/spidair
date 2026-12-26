@@ -1,7 +1,7 @@
 //! The pi-subagents built-in agents, embedded in the binary.
 //!
 //! The Node harness gets `worker`, `scout`, `reviewer`, `researcher`, `oracle`, `delegate` and `evidence-auditor` from
-//! the pi-subagents package (`node_modules/pi-subagents/agents/*.md`). The engine has no `node_modules`, so the same
+//! the pi-subagents package (`pi-subagents/agents/*.md`, pinned in `engine/tools/pi-ref`). The engine has no packages at run time, so the same
 //! files are vendored under `builtin-agents/` and compiled in with `include_str!`: same names, aliases, descriptions,
 //! prompts and settings as Node reports them. They are the lowest precedence: a definition of the same name in the
 //! user's, the agent dir's, a scan dir's or the project's folder replaces one (see [`crate::agents::discover`]).
@@ -115,13 +115,12 @@ mod tests {
     use super::*;
     use crate::model::PromptMode;
 
-    /// The worktree's link to the harness's `node_modules` (the brief asks for it in every worktree). The path is read
-    /// at run time from the package root (nextest and cargo set the test cwd there): a compile-time path would point
-    /// outside `engine/`, which a Windows test copy does not have.
+    /// The package's agents in the reference install (`npm ci` in `engine/tools/pi-ref`). The path is read at run time
+    /// from the package root (nextest and cargo set the test cwd there).
     fn package_agents() -> Option<std::path::PathBuf> {
         let dir = std::env::current_dir()
             .ok()?
-            .join("../../../node_modules/pi-subagents/agents");
+            .join("../../tools/pi-ref/node_modules/pi-subagents/agents");
         dir.is_dir().then_some(dir)
     }
 
@@ -138,9 +137,9 @@ mod tests {
             .collect()
     }
 
-    /// Drift between the vendored copies and the Node harness's package: a vendored file must be byte for byte the
-    /// package's, and every built-in the package ships must be vendored. Skipped where the worktree has no
-    /// `node_modules` link; `the_vendored_files_parse` still holds the vendored set together.
+    /// Drift between the vendored copies and the `pi-subagents` package they come from: a vendored file must be byte
+    /// for byte the package's, and every built-in the package ships must be vendored. Skipped where the reference
+    /// package is not installed; `the_vendored_files_parse` still holds the vendored set together.
     #[test]
     fn vendored_files_match_the_package() {
         let Some(dir) = package_agents() else { return };

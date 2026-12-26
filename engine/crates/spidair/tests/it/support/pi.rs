@@ -7,21 +7,21 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// The Pi CLI to run, or `None` (skip). `SPIDAIR_PI_CLI`, when set, is the only candidate; otherwise the package under
-/// the repo's `node_modules`, else under the operator checkout (worktrees have no `node_modules`).
+/// The Pi CLI to run, or `None` (skip). `SPIDAIR_PI_CLI`, when set, is the only candidate; otherwise the package of the
+/// reference install (`npm ci` in `engine/tools/pi-ref`), else that of the operator checkout.
 pub(crate) fn pi_cli() -> Option<PathBuf> {
-    let rel = "node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
+    let rel = "tools/pi-ref/node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
     if let Some(explicit) = std::env::var_os("SPIDAIR_PI_CLI") {
         let explicit = PathBuf::from(explicit);
         return explicit.is_file().then_some(explicit);
     }
     let mut candidates = vec![
         Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-            .join("../../../")
+            .join("../../")
             .join(rel),
     ];
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join("projects/spidair-dev").join(rel));
+        candidates.push(PathBuf::from(home).join("projects/spidair-dev/engine").join(rel));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
