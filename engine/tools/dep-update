@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+"""dep-update: the dependency updates of spidair (design: docs/engine/design/dep-updates.md).
+
+  dep-update plan [--only NAME,...]           what a run would attempt; nothing is committed, pushed or built
+  dep-update run [--only NAME,...] [--max-majors N]
+                                              the run: the semver-compatible updates (one branch), then one branch
+                                              per major (a direct Cargo requirement or a GitHub Action pin); the
+                                              RustSec check; the cards (Board files in docs/engine/changes/) and
+                                              merge-lead for the compatible branch and the cards
+  dep-update install-timer [--enable]         write the systemd --user units (read from origin/main) and enable the timer
+
+NAME is a crate name or an action as owner/repo. --only restricts the run to those items and lets a named major be
+attempted again after a verdict; a default run skips a major already tried at the same version.
+
+Environment: DEP_UPDATE_REPO (the Forgejo checkout, default ~/projects/spidair-dev); DEP_UPDATE_BUILD_HOST (node or
+local; default: node while the operator is on the machine, else local under the locks); DEP_UPDATE_SIZE_CAP (bytes,
+an optional hard cap on the release binary, on top of the +10 % budget).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import time
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+REPO = Path(os.environ.get("DEP_UPDATE_REPO", HOME / "projects/spidair-dev"))
+WORKROOT = HOME / "src/dev"
+STATE = HOME / "build/dep-update"
+LOCKS = HOME / "build/locks"
+PUBLIC = "y0c0ms/spidair"
+MERGE_LEAD = HOME / "bin/merge-lead"
+PUBLIC_EXPORT = HOME / "bin/public-export"
+WINBUILD_RUN = HOME / "bin/winbuild-run"
+AUTHOR = ["-c", "user.name=Claude (cluster maintainer)", "-c", "user.email=claude@node00main"]
+TOLERANCE = 0.10  # the release binary and the release build may be up to 10 % above main's
+MAX_MAJORS = 3  # majors attempted per run; the rest wait for the next run
+OWN_BRANCHES = ("deps/", "docs/dep-cards-")  # the only branches this tool deletes or force-pushes
+# uses: owner/repo[/path]@<40-hex sha> # vX[.Y[.Z]]: only pins with the version comment are updated
+ACTION_RE = re.compile(r"uses:\s*([\w.-]+/[\w.-]+)((?:/[\w./-]+)?)@([0-9a-f]{40})\s*#\s*(v\d+(?:\.\d+){0,2})(?![\w.])")
+BUILD_METRIC_RE = re.compile(r"DEP_METRIC build_seconds=(\d+) size_bytes=(\d+)")
+# The verify steps, in engine/ on the build host, in this order; the first failing step stops the rest. msrv: the
+# workspace's rust-version. deny: cargo-deny (licences, advisories, bans, sources). build: the release binary, timed and
+# sized for the budget. race: gate.sh race, when main has it. smoke: the installed binary's golden path (tests/it/
+# golden_path.rs: a print-mode resume of a session file, a tool call, exit 0), with SPIDAIR_SMOKE_BINARY set to it.
+VERIFY_STEPS = [
+    ("msrv", "rustup toolchain install {msrv} --profile minimal >/dev/null 2>&1; cargo +{msrv} check --workspace --locked"),
+    ("deny", "command -v cargo-deny >/dev/null || cargo install --locked cargo-deny@0.22.2; "
+             "cargo deny check licenses advisories bans sources"),
+    ("build", "start=$(date +%s); cargo build --release --locked -p spidair --features gemini && end=$(date +%s) && "
+              "echo DEP_METRIC build_seconds=$((end-start)) size_bytes=$(stat -c %s \"$CARGO_TARGET_DIR/release/spidair\")"),
+    ("race", 'if grep -q \'LEVEL" = race\' tools/gate.sh; then tools/gate.sh race; '
+             'else echo "SKIPPED: gate.sh race is not on main"; fi'),
+    ("smoke", "SPIDAIR_SMOKE_BINARY=\"$CARGO_TARGET_DIR/release/spidair\" cargo nextest run -p spidair --features gemini "
+              "--test it --locked -E 'test(golden_path)' --no-fail-fast"),
+]
+os.environ["PATH"] = f"{HOME}/.cargo/bin:{os.environ.get('PATH', '')}"
+LOG = None  # the run's log file, once a run starts
+
+
+class Failed(Exception):
+    """A step failed. The message is what the card names."""
+
+
+class Deferred(Exception):
+    """The run cannot go on now: the build node is down while the operator is on the machine, or it dropped out.
+    Nothing is written to main; the next run starts the branch again."""
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    if LOG is not None:
+        LOG.write(line + "\n")
+        LOG.flush()
+
+
+def safe(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+
+
+def tail(path: Path, lines: int = 30) -> str:
+    if not path.exists():
+        return ""
+    return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
+
+
+def git(*args: str, cwd: Path = REPO) -> str:
+    p = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    if p.returncode:
+        raise Failed(f"git {' '.join(args[:3])}: {(p.stderr or p.stdout).strip()}")
+    return p.stdout
+
+
+def run(args: list[str], *, cwd: Path, log_file: Path, env: dict | None = None) -> int:
+    """Runs a command with its output in log_file; returns its exit code."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "a") as f:
+        f.write(f"$ {' '.join(args)}\n")
+        f.flush()
+        return subprocess.run(args, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+
+
+def capture(args: list[str], *, cwd: Path) -> str:
+    p = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+    if p.returncode:
+        raise Failed(f"{' '.join(args[:3])}: exit {p.returncode}: {(p.stderr or p.stdout)[-600:]}")
+    return p.stdout
+
+
+def locked(args: list[str]) -> list[str]:
+    """A command that resolves or builds: measure-quiet first, then build.lock (~/works/locks/CI-RULE.md)."""
+    return ["nice", "-n", "10", "flock", "-o", "-w", "7200", str(LOCKS / "measure-quiet.lock"),
+            "flock", "-o", "-w", "3600", str(LOCKS / "build.lock"), *args]
+
+
+def operator_present() -> bool:
+    """An active, non-idle user session of this machine: the operator is using it."""
+    for line in capture(["loginctl", "list-sessions", "--no-legend"], cwd=HOME).splitlines():
+        if not line.split():
+            continue
+        props = dict(kv.split("=", 1) for kv in capture(
+            ["loginctl", "show-session", line.split()[0], "-p", "Active", "-p", "IdleHint", "-p", "Class"],
+            cwd=HOME).splitlines() if "=" in kv)
+        if props.get("Class") == "user" and props.get("Active") == "yes" and props.get("IdleHint") == "no":
+            return True
+    return False
+
+
+def node_up() -> bool:
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winbuild", "true"],
+                          capture_output=True).returncode == 0
+
+
+def build_host() -> str:
+    """'node' (winbuild-run) while the operator is on the machine; 'local' (under the locks) otherwise. Builds do not
+    run on the machine the operator is using, so the run is deferred when the node is down then."""
+    forced = os.environ.get("DEP_UPDATE_BUILD_HOST")
+    if forced:
+        return forced
+    if not operator_present():
+        return "local"
+    if node_up():
+        return "node"
+    raise Deferred("the operator is on the machine and the build node (winbuild) is down")
+
+
+# --- versions, the registry and the lock ----------------------------------------------------------------------------
+
+def semver(text: str) -> tuple[int, int, int] | None:
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def compat_class(parts: tuple[int, int, int]) -> tuple[str, int]:
+    """Cargo's compatibility class of a version: its first non-zero component (1.x, 0.4.x, 0.0.3)."""
+    major, minor, patch = parts
+    if major:
+        return ("M", major)
+    if minor:
+        return ("m", minor)
+    return ("p", patch)
+
+
+def req_class(req: str) -> tuple[str, int] | None:
+    """The compatibility class of a plain requirement ("1.3.0", "0.43", "^0.3.4"); None for one this does not read
+    (ranges, wildcards, comparators): reported, not attempted."""
+    m = re.fullmatch(r"\s*[\^=]?\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*", req)
+    if not m:
+        return None
+    return compat_class((int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0)))
+
+
+def is_major(req: str, latest: str) -> bool | None:
+    """Whether `latest` leaves the compatibility class of a plain requirement. None: the requirement is not read."""
+    wanted, now = req_class(req), semver(latest)
+    if wanted is None or now is None:
+        return None
+    return wanted != compat_class(now)
+
+
+def locked_spec(name: str, req: str, lock_text: str) -> str:
+    """The package spec cargo update needs when the lock holds several versions of the crate: the highest one in the
+    requirement's compatibility class (the one the direct requirement uses). The bare name when there is one version."""
+    versions = lock_versions(lock_text).get(name, set())
+    if len(versions) < 2:
+        return name
+    same = sorted((v for v in versions if semver(v) and compat_class(semver(v)) == req_class(req)), key=semver)
+    return f"{name}@{same[-1]}" if same else name
+
+
+def cargo_info(wt: Path, name: str) -> dict | None:
+    p = subprocess.run(locked(["cargo", "info", name]), cwd=wt / "engine", text=True, capture_output=True)
+    m = re.search(r"^version: (\S+)(?: \(latest (\S+)\))?", p.stdout, re.M)
+    if p.returncode or not m:
+        return None
+    repo = re.search(r"^repository: (\S+)", p.stdout, re.M)
+    return {"locked": m.group(1), "latest": m.group(2) or m.group(1), "repository": repo.group(1) if repo else ""}
+
+
+def workspace_requirements(wt: Path) -> dict[str, str]:
+    """Direct registry dependencies of the workspace members (normal, dev and build): name -> requirement."""
+    meta = json.loads(capture(locked(["cargo", "metadata", "--format-version", "1", "--locked"]), cwd=wt / "engine"))
+    members = set(meta["workspace_members"])
+    reqs: dict[str, str] = {}
+    for pkg in meta["packages"]:
+        if pkg["id"] in members:
+            for dep in pkg["dependencies"]:
+                if dep.get("path") is None:
+                    reqs.setdefault(dep["name"], dep["req"])
+    return reqs
+
+
+def cargo_majors(wt: Path) -> tuple[list[dict], list[str]]:
+    """Direct dependencies whose latest release leaves the requirement's class, and the ones this cannot read."""
+    majors, unreadable = [], []
+    for name, req in sorted(workspace_requirements(wt).items()):
+        info = cargo_info(wt, name)
+        if info is None:
+            unreadable.append(f"{name} {req}: no answer from the registry")
+            continue
+        verdict = is_major(req, info["latest"])
+        if verdict is None:
+            unreadable.append(f"{name} {req}: requirement not read (latest {info['latest']})")
+        elif verdict:
+            majors.append({"kind": "crate", "name": name, "req": req, "latest": info["latest"],
+                           "repository": info["repository"]})
+    return majors, unreadable
+
+
+def lock_versions(text: str) -> dict[str, set[str]]:
+    versions: dict[str, set[str]] = {}
+    for pkg in tomllib.loads(text)["package"]:
+        versions.setdefault(pkg["name"], set()).add(pkg["version"])
+    return versions
+
+
+def lock_changes(old: dict[str, set[str]], new: dict[str, set[str]]) -> list[tuple[str, str, str]]:
+    """(crate, old versions, new versions) for each crate whose set of versions in the lock changed."""
+    out = []
+    for name in sorted(set(old) | set(new)):
+        if old.get(name, set()) != new.get(name, set()):
+            out.append((name, ",".join(sorted(old.get(name, set())) or ["-"]),
+                        ",".join(sorted(new.get(name, set())) or ["-"])))
+    return out
+
+
+def main_lock() -> str:
+    return git("show", "origin/main:engine/Cargo.lock")
+
+
+def msrv_of(wt: Path) -> str:
+    return tomllib.loads((wt / "engine/Cargo.toml").read_text())["workspace"]["package"]["rust-version"]
+
+
+def bump_requirement(wt: Path, name: str, old_req: str, latest: str) -> list[str]:
+    """Writes the latest release as the requirement, with as many components as the old one, in every manifest
+    that states it directly. Returns the files changed (none: the crate is only transitive). cargo metadata reports a
+    requirement with its caret ("^0.3.4" for "0.3.4"), so the caret is dropped before matching the manifest."""
+    written = old_req.lstrip("^= ")
+    new_req = ".".join(latest.split(".")[: written.count(".") + 1])
+    esc = re.escape(name)
+    plain = re.compile(rf'^(\s*{esc}\s*=\s*)"{re.escape(written)}"', re.M)
+    table = re.compile(rf'^(\s*{esc}\s*=\s*\{{[^}}\n]*?version\s*=\s*)"{re.escape(written)}"', re.M)
+    changed = []
+    for path in [wt / "engine/Cargo.toml", *sorted((wt / "engine/crates").rglob("Cargo.toml"))]:
+        text = path.read_text()
+        new = table.sub(rf'\g<1>"{new_req}"', plain.sub(rf'\g<1>"{new_req}"', text))
+        if new != text:
+            path.write_text(new)
+            changed.append(str(path.relative_to(wt)))
+    return changed
+
+
+# --- GitHub Actions pins ----------------------------------------------------------------------------------------------
+
+def action_pins(wt: Path) -> dict[str, dict]:
+    """owner/repo -> {sha, tag} of the pins in .github/workflows (the first pin of a repo counts)."""
+    pins: dict[str, dict] = {}
+    for path in sorted((wt / ".github/workflows").glob("*.yml")):
+        for repo, _sub, sha, tag in ACTION_RE.findall(path.read_text()):
+            pins.setdefault(repo, {"sha": sha, "tag": tag})
+    return pins
+
+
+def action_latest(repo: str) -> str:
+    p = subprocess.run(["gh", "api", f"repos/{repo}/releases/latest", "--jq", ".tag_name"], cwd=HOME,
+                       text=True, capture_output=True)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    return capture(["gh", "api", f"repos/{repo}/tags", "--jq", ".[0].name"], cwd=HOME).strip()
+
+
+def action_sha(repo: str, tag: str) -> str:
+    return capture(["gh", "api", f"repos/{repo}/commits/{tag}", "--jq", ".sha"], cwd=HOME).strip()
+
+
+def tag_major(tag: str) -> str:
+    m = re.match(r"v(\d+)", tag)
+    return m.group(1) if m else ""
+
+
+def rewrite_action(wt: Path, repo: str, old: dict, new_sha: str, new_tag: str) -> list[str]:
+    """Writes the new pin in each workflow that uses the action; returns the files changed."""
+    pattern = re.compile(rf"(uses:\s*{re.escape(repo)}(?:/[\w./-]+)?)@{old['sha']}(\s*#\s*){re.escape(old['tag'])}(?![\w.])")
+    changed = []
+    for path in sorted((wt / ".github/workflows").glob("*.yml")):
+        text = path.read_text()
+        new = pattern.sub(rf"\g<1>@{new_sha}\g<2>{new_tag}", text)
+        if new != text:
+            path.write_text(new)
+            changed.append(str(path.relative_to(wt)))
+    return changed
+
+
+def discover_actions(wt: Path, only: set[str] | None) -> list[dict]:
+    """Action pins whose latest release is another major (the same major is a compatible update)."""
+    items = []
+    for repo, pin in sorted(action_pins(wt).items()):
+        if only is not None and repo not in only:
+            continue
+        latest = action_latest(repo)
+        if tag_major(latest) != tag_major(pin["tag"]):
+            items.append({"kind": "action", "name": repo, "latest": latest, "old": pin,
+                          "new_sha": action_sha(repo, latest), "repository": f"https://github.com/{repo}/releases"})
+    return items
+
+
+# --- branches, verify, CI -------------------------------------------------------------------------------------------
+
+def branch_exists(branch: str) -> bool:
+    return subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", f"refs/heads/{branch}"],
+                          capture_output=True).returncode == 0
+
+
+def new_worktree(branch: str) -> Path:
+    """A worktree of a new branch from origin/main. An earlier attempt of the same branch is discarded, but only for
+    the branches this tool owns (OWN_BRANCHES)."""
+    if not branch.startswith(OWN_BRANCHES):
+        raise Failed(f"{branch} is not a dep-update branch")
+    path = WORKROOT / ("dep-" + safe(branch))
+    if path.exists():
+        git("worktree", "remove", "--force", str(path))
+    if branch_exists(branch):
+        git("branch", "-D", branch)
+    git("worktree", "add", "-q", "-b", branch, str(path), "origin/main")
+    return path
+
+
+def drop_worktree(path: Path, branch: str | None) -> None:
+    git("worktree", "remove", "--force", str(path))
+    if branch and branch_exists(branch):
+        git("branch", "-D", branch)
+
+
+def commit_and_push(wt: Path, branch: str, message: str) -> str:
+    git("add", "-A", cwd=wt)
+    git(*AUTHOR, "commit", "-q", "--no-verify", "-m", message, cwd=wt)  # no local gate: a compile (CI-RULE)
+    git("push", "-q", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)
+    return git("rev-parse", "HEAD", cwd=wt).strip()
+
+
+def verify(branch: str, wt: Path, host: str, steps: list[tuple[str, str]], msrv: str, logdir: Path) -> list[dict]:
+    """Runs the steps on the build host in order and stops at the first failure. A step is a dict: name, status (ok,
+    skipped, failed), log, and for build the metrics. winbuild-run's 255 means the node dropped: Deferred."""
+    results = []
+    for name, template in steps:
+        cmd = template.format(msrv=msrv)
+        step_log = logdir / f"{name}.log"
+        if host == "node":
+            rc = run([str(WINBUILD_RUN), branch, cmd], cwd=REPO, log_file=step_log,
+                     env=dict(os.environ, WINBUILD_REPO=str(REPO)))
+            if rc == 255:
+                raise Deferred(f"the build node dropped during {branch} ({name}); see {step_log}")
+        else:
+            target = STATE / "target" / safe(branch)
+            rc = run(locked(["bash", "-lc", f"export CARGO_TARGET_DIR={target}; {cmd}"]), cwd=wt / "engine", log_file=step_log)
+        text = step_log.read_text(errors="replace")
+        result = {"name": name, "log": str(step_log), "status": "failed" if rc else "ok"}
+        skipped = re.search(r"^SKIPPED:.*$", text, re.M)
+        if rc == 0 and skipped:
+            result.update(status="skipped", detail=skipped.group(0))
+        if name == "build" and rc == 0:
+            m = BUILD_METRIC_RE.search(text)
+            if not m:
+                raise Failed(f"the build step printed no DEP_METRIC line (log {step_log})")
+            result["metrics"] = {"build_seconds": int(m.group(1)), "size_bytes": int(m.group(2))}
+        results.append(result)
+        log(f"  {branch}: {name} {result['status']}" + (f" ({result['detail']})" if "detail" in result else ""))
+        if rc:
+            break
+    return results
+
+
+def baseline(host: str, msrv: str, logdir: Path, state: dict) -> dict:
+    """The release binary's size and build time on main, built on the same host (cached per main commit)."""
+    main_sha = git("rev-parse", "origin/main").strip()
+    key = main_sha[:12]
+    cache = state.setdefault("baseline", {})
+    if key not in cache:
+        branch = f"dep-baseline-{key}"
+        if not branch_exists(branch):
+            git("branch", "-f", branch, main_sha)
+        wt = WORKROOT / ("dep-" + branch)
+        if not wt.exists():
+            git("worktree", "add", "-q", "--detach", str(wt), main_sha)
+        results = verify(branch, wt, host, VERIFY_STEPS[2:3], msrv, logdir / "baseline")
+        if results[-1]["status"] != "ok":
+            raise Failed(f"the baseline build of main failed (log {results[-1]['log']})")
+        cache[key] = results[-1]["metrics"]
+    return cache[key]
+
+
+def budget_failures(steps: list[dict], host: str, msrv: str, logdir: Path, state: dict) -> list[str]:
+    """Binary size and build time against main's on the same host, +10 % at most, and the optional hard cap."""
+    metrics = next(s["metrics"] for s in steps if "metrics" in s)
+    base = baseline(host, msrv, logdir, state)
+    fails = []
+    for key, label in (("size_bytes", "release binary size"), ("build_seconds", "release build time")):
+        if base[key] and metrics[key] > base[key] * (1 + TOLERANCE):
+            pct = 100 * (metrics[key] - base[key]) / base[key]
+            fails.append(f"{label} {metrics[key]} is {pct:+.1f} % over main's {base[key]} (budget +10 %)")
+    cap = os.environ.get("DEP_UPDATE_SIZE_CAP")
+    if cap and metrics["size_bytes"] > int(cap):
+        fails.append(f"release binary {metrics['size_bytes']} bytes is over DEP_UPDATE_SIZE_CAP={cap}")
+    return fails
+
+
+def verify_all(branch: str, wt: Path, host: str, msrv: str, logdir: Path, state: dict) -> tuple[list[dict], str, str]:
+    """The verify steps plus the budget. Returns the steps, the step that failed ('' when green) and its failure text."""
+    steps = verify(branch, wt, host, VERIFY_STEPS, msrv, logdir)
+    failed = next((s for s in steps if s["status"] == "failed"), None)
+    if failed:
+        return steps, failed["name"], f"failed at {failed['name']}:\n{tail(Path(failed['log']))}"
+    fails = budget_failures(steps, host, msrv, logdir, state)
+    if fails:
+        steps.append({"name": "budget", "status": "failed", "detail": "; ".join(fails), "log": ""})
+        return steps, "budget", "failed at budget: " + "; ".join(fails)
+    return steps, "", ""
+
+
+def advisories(wt: Path) -> list[dict]:
+    """RustSec vulnerabilities of the lock (cargo audit --json; the database is fetched now)."""
+    p = subprocess.run(locked(["cargo", "audit", "--json"]), cwd=wt / "engine", text=True, capture_output=True)
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError as exc:
+        raise Failed(f"cargo audit gave no JSON (exit {p.returncode}): {p.stderr[-400:]}") from exc
+    return [{"id": v["advisory"]["id"], "title": v["advisory"]["title"], "url": v["advisory"].get("url", ""),
+             "crate": v["package"]["name"], "version": v["package"]["version"],
+             "patched": v.get("versions", {}).get("patched", [])}
+            for v in data.get("vulnerabilities", {}).get("list", [])]
+
+
+def ci_gate(branch: str, sha: str, logf: Path) -> dict:
+    """Exports the commit to ci/<branch> on the public repo, waits for GitHub Actions, reruns the failed jobs once and
+    judges what is still red against main's last run (the ratchet merge-lead uses). The ci/ branch is deleted."""
+    name = branch.replace("/", "-")  # the name merge-lead gives its ci/ branch
+    env = dict(os.environ, PUBLIC_EXPORT_OUT=str(STATE / "public-export-ci" / name))
+    if run([str(PUBLIC_EXPORT), "build", sha], cwd=HOME, log_file=logf, env=env):
+        raise Failed(f"public-export build failed (log {logf})")
+    if run([str(PUBLIC_EXPORT), "push-ci", name], cwd=HOME, log_file=logf, env=env):
+        raise Failed(f"public-export push-ci failed (log {logf})")
+    pushed = re.search(r"pushed ci/\S+ ([0-9a-f]{40})", logf.read_text(errors="replace"))
+    if not pushed:
+        raise Failed("push-ci printed no commit id")
+    try:
+        run_id = wait_run(name, pushed.group(1))
+        for attempt in (1, 2):
+            view = json.loads(capture(["gh", "run", "view", str(run_id), "-R", PUBLIC, "--json", "conclusion,jobs,url"],
+                                      cwd=HOME))
+            failed = sorted(j["name"] for j in view["jobs"] if j["conclusion"] not in ("success", "skipped"))
+            if not failed and view["conclusion"] == "success":
+                return {"ok": True, "url": view["url"], "failed": [], "new_red": [], "tolerated": []}
+            if attempt == 2 or not failed:
+                break
+            log(f"  {branch}: rerunning the failed jobs of run {run_id} once")
+            capture(["gh", "run", "rerun", str(run_id), "-R", PUBLIC, "--failed"], cwd=HOME)
+            time.sleep(30)
+            run_id = wait_run(name, pushed.group(1))
+        base_jobs = []
+        base_runs = json.loads(capture(["gh", "run", "list", "-R", PUBLIC, "--workflow", "ci", "--branch", "main",
+                                        "--event", "push", "--status", "completed", "--limit", "1", "--json",
+                                        "databaseId"], cwd=HOME).strip() or "[]")
+        if base_runs:
+            base = json.loads(capture(["gh", "run", "view", str(base_runs[0]["databaseId"]), "-R", PUBLIC, "--json", "jobs"],
+                                      cwd=HOME))
+            base_jobs = [j["name"] for j in base["jobs"] if j["conclusion"] not in ("success", "skipped")]
+        new_red = sorted(set(failed) - set(base_jobs))
+        return {"ok": bool(failed) and not new_red, "url": view["url"], "failed": failed,
+                "new_red": new_red, "tolerated": sorted(set(failed) & set(base_jobs))}
+    finally:
+        subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{PUBLIC}/git/refs/heads/ci/{name}"],
+                       capture_output=True, cwd=HOME)
+
+
+def wait_run(name: str, sha: str) -> int:
+    """The id of the ci.yml run of ci/<name> at sha, once it has completed (3 hours at most)."""
+    deadline = time.time() + 3 * 3600
+    while time.time() < deadline:
+        runs = json.loads(capture(["gh", "run", "list", "-R", PUBLIC, "--workflow", "ci", "--branch", f"ci/{name}",
+                                   "--limit", "20", "--json", "databaseId,headSha,status"], cwd=HOME))
+        for r in runs:
+            if r["headSha"] == sha and r["status"] == "completed":
+                return r["databaseId"]
+        time.sleep(60)
+    raise Failed(f"the CI run of ci/{name} at {sha[:12]} did not complete in 3 hours")
+
+
+# --- the Board's cards and the compatible record ---------------------------------------------------------------------
+
+def card_text(status: str, title: str, summary: str, branch: str, stamp: str, sections: list[str], history: str) -> str:
+    """A card (docs/engine/design/spec-mode.md §7.4): a title, status:, summary:, branch:, sections, History, Answers."""
+    return "\n".join([
+        f"# {title}", "", f"status: {status}", f"summary: {summary}", f"branch: {branch}",
+        "area: dependencies (dep-update, docs/engine/design/dep-updates.md)", "", *sections, "",
+        "## History", f"- {stamp} claude (dep-update): {history}", "", "## Answers", "",
+    ])
+
+
+def fenced(text: str) -> str:
+    return "```\n" + text.strip() + "\n```"
+
+
+def steps_lines(steps: list[dict]) -> str:
+    out = []
+    for s in steps:
+        extra = f" ({s['detail']})" if "detail" in s else ""
+        if "metrics" in s:
+            extra = f" (release binary {s['metrics']['size_bytes']} bytes, release build {s['metrics']['build_seconds']} s)"
+        out.append(f"- {s['name']}: {s['status']}{extra}")
+    return "\n".join(out) or "- not run"
+
+
+def card_path(date: str, slug: str) -> str:
+    return f"docs/engine/changes/{date}-dep-{slug}.md"
+
+
+def advisory_cards(open_adv: list[dict], stamp: str, date: str, branch: str, state: dict) -> list[tuple[str, str]]:
+    """A RustSec advisory still open after the compatible update is not auto-mergeable: a Needs-you card, once."""
+    seen = state.setdefault("advisories", {})
+    out = []
+    for a in open_adv:
+        if a["id"] in seen:
+            continue
+        seen[a["id"]] = stamp
+        patched = ", ".join(a["patched"]) or "none listed"
+        text = card_text("needs-you", f"Fix {a['id']} in {a['crate']} {a['version']}",
+                         f"{a['crate']} {a['version']}: {a['title']} (patched: {patched})", branch, stamp,
+                         ["## Advisory", f"- {a['id']}: {a['title']}", f"- {a['url']}", f"- patched in: {patched}", "",
+                          "## Decision", "No semver-compatible update fixes it: a new major or another crate is the operator's call."],
+                         f"created in needs-you by dep-update: RustSec {a['id']} is open after the compatible update")
+        out.append((card_path(date, f"security-{a['id'].lower()}-{a['crate']}"), text))
+    return out
+
+
+def compat_record(date: str, branch: str, cargo_changes: list[tuple[str, str, str]], pins: list[str],
+                  fixed: list[dict], open_adv: list[dict]) -> str:
+    lock = "\n".join(f"- {n} {o} -> {v} (https://crates.io/crates/{n}/{v.split(',')[-1]})" for n, o, v in cargo_changes) or "- none"
+    acts = "\n".join(f"- {p}" for p in pins) or "- none"
+    fixed_t = "\n".join(f"- {a['id']} in {a['crate']} {a['version']}" for a in fixed) or "- none"
+    open_t = "\n".join(f"- {a['id']} in {a['crate']} {a['version']}: {a['title']}" for a in open_adv) or "- none"
+    return f"""# {branch}: the semver-compatible dependency updates of {date}
+
+Merged: pending (merge-lead) · Area: engine/Cargo.lock, .github/workflows (action pins)
+
+## What changed
+Cargo.lock (cargo update: the newest release each requirement allows):
+{lock}
+
+Action pins (.github/workflows, the same major only):
+{acts}
+
+RustSec advisories fixed by this change:
+{fixed_t}
+
+## Why
+The weekly run (engine/tools/dep-update; docs/engine/design/dep-updates.md) takes every semver-compatible update.
+Majors are separate branches and cards on the Board.
+
+## Incident
+none: a scheduled update
+
+## Test that proves it
+Proof tests: none. A change to the lock and the pins only: the proof is the full gate on GitHub (merge-lead) and the
+build node's checks (msrv, deny, release size and build time, race when main has it, the golden path), in the run's log.
+
+## Not covered
+Majors (cards on the Board). RustSec advisories still open after this change (Needs you):
+{open_t}
+"""
+
+
+def publish_cards(cards: list[tuple[str, str]], stamp: str, logf: Path) -> str:
+    """The cards of one run go in one docs branch, which merge-lead merges: the Board reads the cards from main."""
+    if not cards:
+        return "cards: none this run"
+    branch = f"docs/dep-cards-{stamp}"
+    wt = new_worktree(branch)
+    for rel, text in cards:
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text(text)
+    sha = commit_and_push(wt, branch, f"docs: dependency cards of {stamp} (dep-update)")
+    rc = run([str(MERGE_LEAD), branch, f"docs: dependency cards of {stamp} (dep-update)"], cwd=REPO, log_file=logf)
+    return f"cards: {len(cards)} on {branch} at {sha[:12]}: merge-lead {'merged' if rc == 0 else f'exit {rc}'} (log {logf})"
+
+
+# --- the three kinds of item -------------------------------------------------------------------------------------------
+
+def attempt_compatible(stamp: str, date: str, host: str, msrv: str, logdir: Path, only: set[str] | None,
+                       cards: list[tuple[str, str]], state: dict) -> str:
+    """The semver-compatible updates in one branch: cargo update, the same-major action pins, the record, the verify
+    steps, the RustSec check, then merge-lead (its gate on GitHub merges it on green)."""
+    branch = f"deps/compatible-{date}"
+    wt = new_worktree(branch)
+    logf = logdir / "compatible.log"
+    before = advisories(wt)
+    base_lock = lock_versions(main_lock())
+    if only is None or "compatible" in only:
+        if run(locked(["cargo", "update"]), cwd=wt / "engine", log_file=logf):
+            raise Failed(f"cargo update failed (log {logf})")
+    cargo_changes = lock_changes(base_lock, lock_versions((wt / "engine/Cargo.lock").read_text()))
+    pins = []
+    for repo, pin in sorted(action_pins(wt).items()):
+        if only is not None and repo not in only:
+            continue
+        latest = action_latest(repo)
+        if latest != pin["tag"] and tag_major(latest) == tag_major(pin["tag"]):
+            rewrite_action(wt, repo, pin, action_sha(repo, latest), latest)
+            pins.append(f"{repo} {pin['tag']} -> {latest}")
+    if not cargo_changes and not pins:
+        drop_worktree(wt, branch)
+        cards.extend(advisory_cards(before, stamp, date, branch, state))
+        return "compatible: nothing to update" + (f"; {len(before)} RustSec advisories open (cards)" if before else "")
+    after = advisories(wt)
+    fixed = [a for a in before if a not in after]
+    record = wt / "docs/engine/changes" / f"{date}-compatible-{date}.md"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(compat_record(date, branch, cargo_changes, pins, fixed, after))
+    sha = commit_and_push(wt, branch, f"deps: semver-compatible updates {date} (dep-update)\n\n"
+                          f"{len(cargo_changes)} crates in Cargo.lock, {len(pins)} action pins; record "
+                          f"docs/engine/changes/{record.name}.")
+    cards.extend(advisory_cards(after, stamp, date, branch, state))
+    steps, where, failure = verify_all(branch, wt, host, msrv, logdir / "compatible", state)
+    if failure:
+        cards.append((card_path(date, f"compatible-{date}"), card_text(
+            "backlog", f"Compatible dependency updates of {date}", f"the compatible updates failed at {where}",
+            branch, stamp, ["## Failure", fenced(failure), "", "## Test results", steps_lines(steps)],
+            f"created in backlog by dep-update: failed at {where} (branch {branch} kept)")))
+        return f"compatible: failed at {where}; backlog card; branch {branch} kept"
+    rc = run([str(MERGE_LEAD), branch, f"deps: semver-compatible updates {date} (dep-update, {len(cargo_changes)} crates, "
+              f"{len(pins)} pins)"], cwd=REPO, log_file=logdir / "merge-lead-compatible.log")
+    if rc:
+        return f"compatible: green, but merge-lead exit {rc} (branch {branch} kept; log {logdir}/merge-lead-compatible.log)"
+    return (f"compatible: merged {branch} at {sha[:12]} ({len(cargo_changes)} crates, {len(pins)} pins, "
+            f"{len(fixed)} RustSec advisories fixed)")
+
+
+def attempt_major(item: dict, stamp: str, date: str, host: str, msrv: str, logdir: Path, state: dict,
+                  cards: list[tuple[str, str]], retry: bool) -> str:
+    """One major: its requirement or pin changed, resolved, verified, then CI on GitHub. One card whatever the verdict."""
+    name = item["name"]
+    key = f"{item['kind']}:{name}"
+    seen = state.setdefault("majors", {}).get(key)
+    if seen and seen["version"] == item["latest"] and not retry:
+        return f"{name} {item['latest']}: already {seen['verdict']} ({seen['date']}); --only attempts it again"
+    slug = f"{safe(name)}-{item['latest']}"
+    branch = f"deps/major-{slug}"
+    title = f"Update {name} to {item['latest']}"
+    summary_from = item["req"] if item["kind"] == "crate" else item["old"]["tag"]
+    wt = new_worktree(branch)
+    logf = logdir / f"major-{slug}.log"
+
+    def verdict(v: str) -> None:
+        state["majors"][key] = {"version": item["latest"], "verdict": v, "date": date, "branch": branch}
+
+    def backlog(where: str, text: str, steps: list[dict]) -> str:
+        cards.append((card_path(date, slug), card_text(
+            "backlog", title, f"{name} {summary_from} -> {item['latest']}: failed at {where}", branch, stamp,
+            ["## Failure", fenced(text), "", "## Test results", steps_lines(steps),
+             "", "## Changelog", f"- {item.get('repository') or 'see the release page'}"],
+            f"created in backlog by dep-update: failed at {where} (branch {branch})")))
+        verdict("backlog")
+        return f"{name} {item['latest']}: failed at {where}: backlog card on {branch}"
+
+    try:
+        if item["kind"] == "crate":
+            files = bump_requirement(wt, name, item["req"], item["latest"])
+            if not files:
+                drop_worktree(wt, branch)
+                verdict("not-direct")
+                return f"{name}: no direct requirement in the workspace (a transitive crate follows its parents)"
+            resolve_rc = run(locked(["cargo", "update", "-p", locked_spec(name, item["req"], main_lock())]), cwd=wt / "engine", log_file=logf)
+        else:
+            files = rewrite_action(wt, name, item["old"], item["new_sha"], item["latest"])
+            resolve_rc = 0
+        sha = commit_and_push(wt, branch, f"deps: update {name} to {item['latest']} (major; dep-update {stamp})")
+        if resolve_rc:
+            return backlog("resolve", f"cargo update -p {name} exit {resolve_rc}\n{tail(logf)}", [])
+        changes = lock_changes(lock_versions(main_lock()), lock_versions((wt / "engine/Cargo.lock").read_text())) \
+            if item["kind"] == "crate" else []
+        steps, where, failure = verify_all(branch, wt, host, msrv, logdir / slug, state)
+        if failure:
+            return backlog(where, failure, steps)
+        ci = ci_gate(branch, sha, logdir / f"ci-{slug}.log")
+        if not ci["ok"]:
+            return backlog("CI", f"CI on GitHub failed: {', '.join(ci['new_red'])}\n{ci['url']}", steps)
+        diff = git("diff", "--stat", f"origin/main...{branch}").strip()
+        lines = [f"- {f}" for f in files] + [f"- {n} {o} -> {v}" for n, o, v in changes]
+        changelog = [f"- {item.get('repository') or 'see the release page'}"]
+        if item["kind"] == "crate":
+            changelog.append(f"- crates.io: https://crates.io/crates/{name}/{item['latest']}")
+        else:
+            changelog.append(f"- release: https://github.com/{name}/releases/tag/{item['latest']}")
+        cards.append((card_path(date, slug), card_text(
+            "proposed", title, f"{name} {summary_from} -> {item['latest']} (major): builds, tests and CI pass; approve to merge",
+            branch, stamp,
+            ["## Diff", *lines, fenced(diff), "", "## Changelog", *changelog, "",
+             "## Breaking notes", "The diff changes only the requirement or the pin, and no code: the build, the tests and "
+             "the golden path pass with no change at a call site. A behaviour change no test covers is in the changelog; "
+             "read it before approving.", "", "## Test results", steps_lines(steps),
+             f"- CI on GitHub: passed ({ci['url']})", "", "## Next",
+             f"Approve on the Board (drag to Approved). merge-lead then needs the change record "
+             f"docs/engine/changes/<date>-major-{slug}.md with its proof tests (the requirement is engine code)."],
+            f"created in proposed by dep-update: green (build node, tests, CI {ci['url']}; branch {branch})")))
+        verdict("proposed")
+        return f"{name} {item['latest']}: green: proposed card on {branch}"
+    except Failed as exc:
+        return backlog("setup", str(exc), [])
+
+
+def discover(wt: Path, only: set[str] | None) -> tuple[list[dict], list[str]]:
+    majors, unreadable = cargo_majors(wt)
+    items = [m for m in majors if only is None or m["name"] in only]
+    return items + discover_actions(wt, only), unreadable
+
+
+# --- commands ------------------------------------------------------------------------------------------------------
+
+def detached(path: Path) -> Path:
+    if path.exists():
+        git("worktree", "remove", "--force", str(path))
+    git("worktree", "add", "-q", "--detach", str(path), "origin/main")
+    return path
+
+
+def cmd_plan(opts: argparse.Namespace) -> int:
+    only = set(opts.only.split(",")) if opts.only else None
+    wt = detached(WORKROOT / "dep-discover")
+    try:
+        dry = subprocess.run(locked(["cargo", "update", "--dry-run"]), cwd=wt / "engine", text=True, capture_output=True)
+        print("compatible (cargo update --dry-run):")
+        for line in (dry.stderr + dry.stdout).splitlines():
+            if re.match(r"\s*(Updating|Adding|Removing) \S+ v\S+", line):
+                print("  " + line.strip())
+        print(f"msrv {msrv_of(wt)}; majors and actions (at most {MAX_MAJORS} per run unless --only):")
+        items, unreadable = discover(wt, only)
+        for it in items:
+            if it["kind"] == "crate":
+                print(f"  crate {it['name']} {it['req']} -> {it['latest']} ({it['repository'] or 'no repository'})")
+            else:
+                print(f"  action {it['name']} {it['old']['tag']} -> {it['latest']}")
+        for line in unreadable:
+            print(f"  not read: {line}")
+    finally:
+        git("worktree", "remove", "--force", str(wt))
+    return 0
+
+
+def cmd_run(opts: argparse.Namespace) -> int:
+    global LOG
+    only = set(opts.only.split(",")) if opts.only else None
+    now = dt.datetime.now()
+    stamp, date = now.strftime("%Y-%m-%d-%H%M"), now.date().isoformat()
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / "run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another dep-update run holds the run lock; nothing started")
+        return 0
+    logdir = STATE / "runs" / stamp
+    logdir.mkdir(parents=True, exist_ok=True)
+    LOG = open(logdir / "run.log", "a")
+    state_path = STATE / "state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    results: list[str] = []
+    cards: list[tuple[str, str]] = []
+    try:
+        host = build_host()
+        log(f"run {stamp}: build host {host}; log {logdir}")
+        git("fetch", "-q", "origin")
+        disc = detached(WORKROOT / "dep-discover")
+        try:
+            msrv = msrv_of(disc)
+            items, unreadable = discover(disc, only)
+        finally:
+            git("worktree", "remove", "--force", str(disc))
+        results += [f"not read: {line}" for line in unreadable]
+        majors = [i for i in items if i["kind"] == "crate"]
+        actions = [i for i in items if i["kind"] == "action"]
+        if only is None:
+            majors = majors[:opts.max_majors]
+        try:
+            results.append(attempt_compatible(stamp, date, host, msrv, logdir, only, cards, state))
+        except Failed as exc:
+            results.append(f"compatible: {exc}")
+        for item in majors + actions:
+            try:
+                results.append(attempt_major(item, stamp, date, host, msrv, logdir, state, cards, retry=only is not None))
+            except Failed as exc:
+                results.append(f"{item['name']} {item['latest']}: {exc}")
+            state_path.write_text(json.dumps(state, indent=1))
+        try:
+            results.append(publish_cards(cards, stamp, logdir / "merge-lead-cards.log"))
+        except Failed as exc:
+            results.append(f"cards: {exc}")
+        exit_code = 0
+    except Deferred as exc:
+        results.append(f"deferred: {exc}; nothing was merged, the next run starts again")
+        exit_code = 75
+    finally:
+        state_path.write_text(json.dumps(state, indent=1))
+        for line in results:
+            log(line)
+        (STATE / "last-run.txt").write_text("\n".join(results) + "\n")
+        LOG.close()
+    return exit_code
+
+
+def cmd_install_timer(opts: argparse.Namespace) -> int:
+    units = HOME / ".config/systemd/user"
+    units.mkdir(parents=True, exist_ok=True)
+    for name in ("dep-update.service", "dep-update.timer"):
+        (units / name).write_text(git("show", f"origin/main:engine/tools/systemd/{name}"))
+        print(f"wrote {units / name}")
+    if opts.enable:
+        capture(["systemctl", "--user", "daemon-reload"], cwd=HOME)
+        capture(["systemctl", "--user", "enable", "--now", "dep-update.timer"], cwd=HOME)
+        print("enabled dep-update.timer")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dep-update", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("plan")
+    p.add_argument("--only")
+    p.set_defaults(func=cmd_plan)
+    r = sub.add_parser("run")
+    r.add_argument("--only")
+    r.add_argument("--max-majors", type=int, default=MAX_MAJORS)
+    r.set_defaults(func=cmd_run)
+    t = sub.add_parser("install-timer")
+    t.add_argument("--enable", action="store_true")
+    t.set_defaults(func=cmd_install_timer)
+    opts = ap.parse_args(argv)
+    return opts.func(opts)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
