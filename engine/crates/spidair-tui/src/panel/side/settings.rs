@@ -254,6 +254,15 @@ fn wrapped(text: &str, cols: usize) -> Vec<String> {
         .collect()
 }
 
+/// A row's name on lines of its own, wrapped to `cols`: the marker stands before the first.
+fn label_lines(marker: &str, label: &str, cols: usize) -> Vec<Vec<Part>> {
+    wrapped(label, cols.saturating_sub(2))
+        .into_iter()
+        .enumerate()
+        .map(|(line, text)| vec![Part::Label(format!("{}{text}", if line == 0 { marker } else { "  " }))])
+        .collect()
+}
+
 /// `text` cut to `cols` columns and padded with spaces to `cols`.
 fn fit(text: &str, cols: usize) -> String {
     let cut = clip_to(text, cols);
@@ -671,19 +680,30 @@ impl SettingsSide {
         let cols = self.cols.max(8);
         let on_cursor = self.page.cursor_index() == Some(index);
         let marker = if on_cursor { "› " } else { "  " };
-        if let RowKind::Buttons(buttons) = &row.kind {
+        // A named row that only tells something has no buttons: it is laid out as a row with a value.
+        if let RowKind::Buttons(buttons) = &row.kind
+            && (row.label.is_empty() || !buttons.is_empty())
+        {
             let text = row.value.as_str().unwrap_or_default();
-            // By columns: the cursor's marker is more bytes than columns.
-            let label_cols = if row.label.is_empty() { width(marker) } else { 12 };
-            let line = vec![Part::Label(fit(
-                &format!("{marker}{}", row.label),
-                label_cols.min(cols),
-            ))];
-            let mut flow = Flow {
-                lines: Vec::new(),
-                line,
-                used: label_cols.min(cols),
-                cols,
+            // By columns: the cursor's marker is more bytes than columns. Short names share a column of their own.
+            let label_cols = match width(&row.label) {
+                0 => width(marker),
+                label => (width(marker) + label + 2).max(12),
+            };
+            let mut flow = if label_cols <= cols {
+                Flow {
+                    lines: Vec::new(),
+                    line: vec![Part::Label(fit(&format!("{marker}{}", row.label), label_cols))],
+                    used: label_cols,
+                    cols,
+                }
+            } else {
+                Flow {
+                    lines: label_lines(marker, &row.label, cols),
+                    line: vec![Part::Gap("  ".into())],
+                    used: width(marker),
+                    cols,
+                }
             };
             flow.text(text);
             for (at, button) in buttons.iter().enumerate() {
@@ -708,11 +728,7 @@ impl SettingsSide {
                 Part::Value(value),
             ]];
         }
-        let mut lines: Vec<Vec<Part>> = wrapped(label.get(marker.len()..).unwrap_or_default(), cols.saturating_sub(2))
-            .into_iter()
-            .enumerate()
-            .map(|(line, text)| vec![Part::Label(format!("{}{text}", if line == 0 { marker } else { "  " }))])
-            .collect();
+        let mut lines = label_lines(marker, label.get(marker.len()..).unwrap_or_default(), cols);
         for text in wrapped_value(&value, cols.saturating_sub(width(INDENT))) {
             let pad = cols.saturating_sub(width(&text));
             lines.push(vec![Part::Gap(" ".repeat(pad)), Part::Value(text)]);
@@ -1554,6 +1570,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A name longer than ten letters was cut there, with the text or the button right behind it: "Wake phrasHey spidair".
+    #[test]
+    fn the_name_of_a_row_with_a_text_or_a_button_is_whole_at_every_width() {
+        let rows = [
+            ("Echo canceller", "not checked", None),
+            ("Where transcripts are kept", "the session file only", None),
+            ("Speech-to-text server", "not set", Some("Test voice")),
+            ("Model", "a/b", Some("Change")),
+        ];
+        for cols in 12..90 {
+            let mut tab = SettingsSide::new();
+            let made = rows.iter().map(|(label, value, press)| SettingRow {
+                label: (*label).into(),
+                kind: RowKind::Buttons(press.iter().map(|label| button(label)).collect()),
+                ..harness("Voice", label, json!(value))
+            });
+            tab.set_rows(made.collect());
+            lines_of(&mut tab, cols, 40);
+            for (index, (label, value, press)) in rows.iter().enumerate() {
+                let lines = tab.row_layout(index);
+                let words: Vec<String> = lines
+                    .iter()
+                    .flat_map(|line| texts(line))
+                    .flat_map(|part| part.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                    .filter(|word| word != "›")
+                    .collect();
+                let mut wanted: Vec<String> = [*label, *value].join(" ").split(' ').map(str::to_owned).collect();
+                wanted.extend(
+                    press
+                        .iter()
+                        .flat_map(|p| format!("[{p}]").split(' ').map(str::to_owned).collect::<Vec<_>>()),
+                );
+                assert!(cols < 24 || words == wanted, "{cols}: {lines:?}");
+                let widest = lines.iter().map(|line| width(&texts(line).concat())).max();
+                assert!(widest <= Some(usize::from(cols)), "{cols}: {lines:?}");
+            }
+        }
+        // Short names keep a column of their own; a long one has two spaces after it. Without a button the text is a value.
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![
+            SettingRow {
+                label: "Model".into(),
+                kind: RowKind::Buttons(vec![button("Change")]),
+                ..harness("Voice", "m", json!("a/b"))
+            },
+            SettingRow {
+                label: "Speech server".into(),
+                kind: RowKind::Buttons(vec![button("Test")]),
+                ..harness("Voice", "s", json!("not set"))
+            },
+            SettingRow {
+                label: "Wake phrase".into(),
+                kind: RowKind::Buttons(Vec::new()),
+                ..harness("Voice", "w", json!("Hey spidair"))
+            },
+        ]);
+        lines_of(&mut tab, 40, 20);
+        assert_eq!(
+            texts(&tab.row_layout(0)[0])
+                .concat()
+                .trim_start_matches('›')
+                .trim_start(),
+            "Model     a/b [Change]"
+        );
+        assert_eq!(texts(&tab.row_layout(1)[0]).concat(), "  Speech server  not set [Test]");
+        assert_eq!(
+            texts(&tab.row_layout(2)[0]).concat(),
+            format!("  Wake phrase{}Hey spidair", " ".repeat(15))
+        );
     }
 
     /// The text of each part of a laid-out line.
