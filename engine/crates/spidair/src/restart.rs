@@ -55,7 +55,7 @@ mod preflight;
 mod race;
 mod unsent;
 
-pub(crate) use self::argv::plan_at_start;
+pub(crate) use self::argv::{folder_at_start, plan_at_start};
 use self::argv::{launch_args, restart_env, resume_args};
 use self::cancel::{cancel, still_valid};
 pub(crate) use self::preflight::preflight_startup;
@@ -770,7 +770,12 @@ pub(crate) fn hand_over(
         return false;
     }
     let handover = Handover {
-        env: restart_env(&pending.meta, Some(approver), handle.plan.get().map(PlanMode::enabled)),
+        env: restart_env(
+            &pending.meta,
+            Some(approver),
+            handle.plan.get().map(PlanMode::enabled),
+            std::env::current_dir().ok().as_deref(),
+        ),
         program: pending.candidate,
         args: pending.resumed.args,
         launcher_file: resume.launcher_file.clone(),
@@ -1424,7 +1429,7 @@ mod tests {
             who: Who::Agent,
         };
         let env = |key: &str| {
-            restart_env(&meta, None, None)
+            restart_env(&meta, None, None, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1445,7 +1450,7 @@ mod tests {
             ..meta.clone()
         };
         let report = report_from(|key| {
-            restart_env(&operator, None, None)
+            restart_env(&operator, None, None, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1500,7 +1505,7 @@ mod tests {
         };
         let approver = Approver::new("/w", spidair_approve::Mode::Write);
         approver.restore_grants(&[("bash".into(), "cargo".into())]);
-        let env = restart_env(&meta, Some(&approver), None);
+        let env = restart_env(&meta, Some(&approver), None, None);
         let value = |key: &str| {
             env.iter()
                 .find(|(name, _)| name == key)
@@ -1514,7 +1519,7 @@ mod tests {
             "the session's grants, in the shape `inherited_grants` reads"
         );
         // Without an approver (a test, or a mode that has none) neither variable is set.
-        let bare = restart_env(&meta, None, None);
+        let bare = restart_env(&meta, None, None, None);
         assert!(
             bare.iter()
                 .all(|(name, _)| name != crate::approve::INHERITED_MODE_ENV && name != crate::approve::GRANTS_ENV)

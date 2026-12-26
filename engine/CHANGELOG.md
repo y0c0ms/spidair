@@ -17,6 +17,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: the hidden display's end test compares its own socket, not the number another display may take at once (engine/desk-test-race)
 - prompt: a text pasted while a list is open (it goes to the prompt), a recalled prompt and the first line of an attached paste no longer bring invisible control characters into what the model is sent (engine/chaos-refused-spidair)
 - lint: the spelling check leaves downloaded packages (`node_modules`) out, which had turned the nightly gate red (engine/chaos-refused-spidair)
+- sessions: opening a session brought over from another tool (`--session`, `-c`) no longer moves the run into the folder it records: the start asks first, never offers the home folder, and a restart keeps the answer; `-p` and rpc stay and say so (engine/hole-import)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
 - settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).

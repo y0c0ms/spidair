@@ -1,14 +1,15 @@
 //! The folder a session runs in. A session records the folder it was started in (`cwd` in its header). Starting on a
 //! session of another folder (`-c`, `--session <file or id>`) moves the run into that folder before anything reads the
 //! folder: the working directory is the one every tool, the footer, the project's context files, the extensions and the
-//! child agents use. A recorded folder that does not exist, or does not answer (a share whose host is gone), keeps the run
+//! child agents use. A session brought over from another tool records that tool's folder: the run moves there only when the
+//! operator says yes, and never into the root or the home directory. A recorded folder that does not exist, or does not answer (a share whose host is gone), keeps the run
 //! where it is, and the run says so once.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use spidair_session::{Entry, Session};
+use spidair_session::Session;
 use spidair_types::Result;
 use spidair_types::startup_steps::{waiting, within};
 
@@ -83,12 +84,38 @@ fn folder_now(path: PathBuf, current: &Path) -> Folder {
     }
 }
 
-/// Whether `session` was brought over from another tool: sesync marks the assistant messages it converts (see
-/// `IMPORTED_FROM`). Only the path is read: the messages the session would show.
-pub(crate) fn brought_over(session: &Session) -> bool {
-    session.path_reader().any(|entry| {
-        matches!(&entry, Entry::Message(m) if matches!(&m.message, spidair_types::Message::Assistant(a) if a.is_imported()))
-    })
+/// Whether a run may move into another folder because a session records it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Move {
+    /// The session is spidair's own: the operator worked there with it.
+    Enter,
+    /// The session was brought over from another tool: only the operator can say that the run moves there.
+    Ask,
+    /// The run stays, whatever the operator would say; the text is why.
+    Stay(String),
+}
+
+/// Whether the run moves into `folder`, which the session file at `path` records. The one rule for the start and for `/resume`.
+/// A file that cannot be read may be an imported one.
+pub(crate) fn move_for(path: &Path, folder: &Path) -> Move {
+    if matches!(Session::imported_from(path), Ok(None)) {
+        return Move::Enter;
+    }
+    match refused_folder(folder) {
+        Some(why) => Move::Stay(format!(
+            "The session opens here, not in {why} it records: {}",
+            folder.display()
+        )),
+        None => Move::Ask,
+    }
+}
+
+/// The line a run says when it stays out of the folder an imported session records.
+pub(crate) fn stay_notice(folder: &Path) -> String {
+    format!(
+        "The run stays in this folder; the session records {}.",
+        folder.display()
+    )
 }
 
 /// Why the run may not move into `folder` for a session brought over from another tool: the root of the file system and
@@ -122,8 +149,9 @@ pub(crate) fn silent_notice(folder: &Path) -> String {
 
 /// Moves the run into the folder of the session the arguments open, when that session records another folder which exists,
 /// and names the session's file in `args` (absolute, so it is still found after the move; `-c` names it too). A recorded
-/// folder that does not exist leaves the run here, with the notice in `args.folder_notice`. A start with no session to
-/// open (none named, `--no-session`) is left alone.
+/// folder that does not exist leaves the run here, with the notice in `args.folder_notice`. A session brought over from another
+/// tool moves nothing here: the interactive start asks (`args.folder_question`), every other mode stays and says so. The engine
+/// a restart starts works where the old one did. A start with no session to open (none named, `--no-session`) is left alone.
 pub(crate) fn enter(args: &mut Args) -> Result<()> {
     // A subagent child runs in the folder its parent gave it (a worktree, say), whatever its session file records.
     if args.no_session || !(args.resume || args.session.is_some()) || crate::subagents::spawn_depth(&Env::process()) > 0
@@ -146,9 +174,19 @@ pub(crate) fn enter(args: &mut Args) -> Result<()> {
     drop(step);
     args.resume = false;
     args.session = Some(std::path::absolute(&path)?);
+    if let Some(folder) = crate::restart::folder_at_start(crate::restart::start_value)
+        && std::env::set_current_dir(folder).is_ok()
+    {
+        return Ok(());
+    }
     match folder_for(&recorded, &current) {
         Folder::Here => {}
-        Folder::Enter(folder) => std::env::set_current_dir(folder)?,
+        Folder::Enter(folder) => match move_for(&path, &folder) {
+            Move::Enter => std::env::set_current_dir(folder)?,
+            Move::Ask if crate::interactive::wanted(args) => args.folder_question = Some(folder),
+            Move::Ask => args.folder_notice = Some(stay_notice(&folder)),
+            Move::Stay(why) => args.folder_notice = Some(why),
+        },
         Folder::Gone(folder) => args.folder_notice = Some(gone_notice(&folder)),
         Folder::Silent(folder) => args.folder_notice = Some(silent_notice(&folder)),
     }
@@ -266,6 +304,35 @@ mod tests {
             None,
             "an ordinary folder may be moved into"
         );
+    }
+
+    /// Its own session moves the run; an imported one asks, or stays when the folder is the home directory or the root. A file
+    /// nobody can read is not taken for an own one.
+    #[test]
+    fn only_a_session_of_spidairs_own_moves_the_run_without_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        fs::create_dir_all(&folder).unwrap();
+        let mut own = Session::create(dir.path(), &folder).unwrap();
+        own.append_message(spidair_types::Message::User(spidair_types::UserMessage::new("hi")))
+            .unwrap();
+        assert_eq!(move_for(own.path(), &folder), Move::Enter);
+
+        // Only a question, no answer: the import's header is all that says where it came from.
+        let journal = dir.path().join("journal.jsonl");
+        let header =
+            serde_json::json!({"type": "session", "id": "j1", "timestamp": "2026-11-20T10:00:00.000Z", "cwd": folder});
+        let asked = serde_json::json!({"type": "message", "id": "u1", "timestamp": "2026-11-20T10:00:00.000Z",
+            "message": {"role": "user", "content": "hi"}});
+        fs::write(&journal, format!("{header}\n{asked}\n")).unwrap();
+        let imported = crate::resume_host::import(dir.path(), dir.path(), &journal, "omp").unwrap();
+        assert_eq!(move_for(&imported.path, &folder), Move::Ask);
+        assert_eq!(move_for(&dir.path().join("none.jsonl"), &folder), Move::Ask);
+        let root = folder.ancestors().last().unwrap();
+        let Move::Stay(why) = move_for(&imported.path, root) else {
+            panic!("the root is never moved into");
+        };
+        assert!(why.contains("the root of the file system"), "{why}");
     }
 
     #[test]

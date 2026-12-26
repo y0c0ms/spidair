@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use serde_json::Value;
 use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
 use spidair_types::{
-    BranchSummaryMessage, CompactionSummaryMessage, ContentBlock, Error, Extra, Message, Model, Result, ThinkingLevel,
-    UserContent, log_line, without_voice_note,
+    BranchSummaryMessage, CompactionSummaryMessage, ContentBlock, Error, Extra, IMPORTED_FROM, Message, Model, Result,
+    ThinkingLevel, UserContent, log_line, without_voice_note,
 };
 
 use crate::context::{AfterReply, Context, ModelRef, current_system_message, iso_ms, project, project_sourced};
@@ -248,6 +248,23 @@ fn read_header(path: &Path) -> Result<SessionHeader> {
     })
 }
 
+/// The tool that the session line `line` says it was imported from: the header, or an answer. Only a line that names the mark is
+/// parsed.
+fn import_mark(line: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(line);
+    if !text.contains(IMPORTED_FROM) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let holder = if value["type"] == "session" {
+        &value
+    } else {
+        &value["message"]
+    };
+    let tool = holder.get(IMPORTED_FROM)?;
+    Some(tool.as_str().unwrap_or("another tool").to_owned())
+}
+
 /// The bytes read from the end of a session file by [`check_opens`]: the last entries that the check parses.
 const OPEN_CHECK_TAIL_BYTES: u64 = 64 << 10;
 
@@ -371,6 +388,15 @@ impl Session {
         let header = new_header(cwd, parent_session)?;
         let name = session_file_name(&header.timestamp, &header.id);
         Self::with_header(dir.join(name), header)
+    }
+
+    /// Writes into the header of this session, which has no file yet, that it was brought over from `tool` (see
+    /// [`Session::imported_from`]).
+    pub(crate) fn mark_imported(&mut self, tool: &str) -> Result<()> {
+        self.header.extra.insert(IMPORTED_FROM.to_owned(), tool.into());
+        self.pending = serde_json::to_vec(&self.header)?;
+        self.pending.push(b'\n');
+        Ok(())
     }
 
     /// Starts a new session for `cwd` in the file `path` (`--session <path>` of a file that does not exist yet). The
@@ -549,6 +575,20 @@ impl Session {
     /// without opening the session.
     pub fn recorded_cwd(path: &Path) -> Result<String> {
         Ok(read_header(path)?.cwd)
+    }
+
+    /// The tool the session at `path` was brought over from: its header names it ([`IMPORTED_FROM`]), or, in a file an older
+    /// build imported, one of its answers does. `None` for a session of spidair's own. The lines are read one at a time, all
+    /// of them and not only the active path: a `/tree` back to the first prompt does not make the session spidair's own.
+    ///
+    /// # Errors
+    /// The file cannot be read.
+    pub fn imported_from(path: &Path) -> Result<Option<String>> {
+        index::read_session(path, |file| {
+            let mut lines = BufReader::new(file).split(b'\n');
+            let mark = lines.find_map(|line| line.map(|line| import_mark(&line)).transpose());
+            Ok(mark.transpose()?)
+        })
     }
 
     /// The session file (it may not exist yet, see [`Session::create`]).

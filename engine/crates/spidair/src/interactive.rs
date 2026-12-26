@@ -509,7 +509,11 @@ pub(crate) async fn run(
     inbox_host::start(&controls);
     // The results an earlier engine did not get to deliver, now that the relay saves and shows what the agent does.
     let owed = crate::subagents::owed_runs(Some(&runner), session.as_ref());
+    let folder_question = args.folder_question.clone();
     let commands = tokio::spawn(async move {
+        if let Some(folder) = folder_question {
+            controls.ask_start_folder(&folder).await;
+        }
         deliver_owed(&controls, owed).await;
         apply_commands(controls, cmd_rx).await
     });

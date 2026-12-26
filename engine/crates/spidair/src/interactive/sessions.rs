@@ -21,7 +21,7 @@ use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
 use crate::resume_host;
 use crate::resumed_effort::resumed_effort;
-use crate::session_folder::{self, Folder, folder_for, gone_notice, silent_notice};
+use crate::session_folder::{Folder, Move, folder_for, gone_notice, move_for, silent_notice, stay_notice};
 use crate::session_lookup;
 
 /// Whether a session that records another folder moves the run there: the run moves, or it stays with the reason said.
@@ -330,36 +330,48 @@ impl Controls {
         Ok(owed)
     }
 
-    /// Whether the run moves into `folder`, the folder `session` records. A session brought over from another tool names a
-    /// folder the operator did not start in: the operator is asked first, and the root and the home directory are refused
-    /// whatever the answer. Any other session moves the run.
+    /// Whether the run moves into `folder`, the folder `session` records (see [`move_for`]).
     async fn folder_move(&self, session: &Session, folder: &Path) -> FolderMove {
-        if !session_folder::brought_over(session) {
-            return FolderMove::Enter;
+        match move_for(session.path(), folder) {
+            Move::Enter => FolderMove::Enter,
+            Move::Stay(why) => FolderMove::Stay(why),
+            Move::Ask if self.ask_to_move(folder).await => FolderMove::Enter,
+            Move::Ask => FolderMove::Stay(stay_notice(folder)),
         }
-        if let Some(why) = session_folder::refused_folder(folder) {
-            return FolderMove::Stay(format!(
-                "The session records {}, which the run does not move into ({why}); it opens in this folder.",
-                folder.display()
-            ));
+    }
+
+    /// Asks the operator whether the run moves into `folder`, which an imported session records. "No" is highlighted.
+    async fn ask_to_move(&self, folder: &Path) -> bool {
+        let message = format!(
+            "This session was brought over from another tool. It records another folder:\n{}\nYes: the tools, prompts and approvals of this run work there.\nNo: they stay in {}",
+            folder.display(),
+            self.cwd().display()
+        );
+        crate::cmd_rewind::confirm(&self.ui, "Move into the session's folder?", message).await
+    }
+
+    /// The question of a start on an imported session that records `folder`: the run moves there on a yes. It is asked before
+    /// the first command is taken, so no prompt runs in a folder the operator has not chosen.
+    pub(super) async fn ask_start_folder(&self, folder: &Path) {
+        if !self.ask_to_move(folder).await {
+            return self.notify(stay_notice(folder), Level::Info);
         }
-        let asked = crate::cmd_rewind::confirm(
-            &self.ui,
-            "Move into the session's folder?",
-            format!(
-                "This session was brought over from another tool and records the folder {}. The tools, prompts and approvals of this run would work there.",
-                folder.display()
-            ),
-        )
-        .await;
-        if asked {
-            FolderMove::Enter
-        } else {
-            FolderMove::Stay(format!(
-                "The run stays in this folder; the session records {}.",
-                folder.display()
-            ))
+        let _held = self.settle().await;
+        if let Err(e) = self.enter_folder(folder) {
+            let text = format!("The run stays in this folder; {}: {e}", folder.display());
+            return self.notify(text, Level::Error);
         }
+        // The session is the same one: only what works in the folder follows, the checkpoints and the Jobs tab's shell.
+        crate::cmd_rewind::follow_session(self);
+        self.ui.send(UiRequest::SessionSwitched).ok();
+        let messages = self.agent.messages();
+        let cfg = self.agent.config();
+        let mut data = footer_data::startup(&self.cwd(), &cfg.model, cfg.thinking, &messages);
+        super::follow_context_edit(&mut data, self.session.as_ref());
+        lock_state(&self.state).footer = data.clone();
+        self.ui.send(UiRequest::SetFooterData(Box::new(data))).ok();
+        self.refresh_commands();
+        self.notify(format!("The run moved to {}.", folder.display()), Level::Info);
     }
 
     /// Replaces the conversation with `context`'s (a resume, a tree or rewind move) and restores its settings: the session's
