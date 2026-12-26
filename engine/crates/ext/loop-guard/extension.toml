@@ -1,0 +1,6 @@
+id = "loop-guard"
+name = "Loop guard"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Detects repeated tool calls and repeated assistant text, and steers, blocks or stops the run."
