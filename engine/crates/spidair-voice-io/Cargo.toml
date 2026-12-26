@@ -1,0 +1,32 @@
+[package]
+name = "spidair-voice-io"
+description = "The voice helper process (capture, playback, echo canceller) with its rig mode (P2): JSON lines with the TUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The barge-in rule and the echo matcher are pure (no I/O): the helper emits the confirm, the rule decides it (P5).
+spidair-voice = { path = "../spidair-voice" }
+# float_roundtrip: an event's f64 (the ERLE) decodes to the exact value it was encoded from.
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+# Silero VAD v5 (MIT) runs in process on tract (MIT OR Apache-2.0, pure Rust: no native library and no download at build
+# time). The model file is models/silero_vad.onnx (sha256 in the change record). The noise suppressor is nnnoiseless
+# (BSD-3-Clause, a port of RNNoise), run at 48 kHz on the resampled front end.
+tract-onnx = { version = "0.23", default-features = false }
+nnnoiseless = { version = "0.5", default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+# The loom model of the playback queue (src/gen_queue.rs) runs under RUSTFLAGS="--cfg loom" only.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints]
+workspace = true

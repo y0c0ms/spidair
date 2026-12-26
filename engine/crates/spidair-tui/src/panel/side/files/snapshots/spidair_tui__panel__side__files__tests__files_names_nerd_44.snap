@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/src/panel/side/files/tests.rs
+expression: "screen(&render(&mut v, 44, 14))"
+---
+ 1  session   2  /                  + pin
+/workspidair-devengine
+ [approval             ]  Names   Contents
+[ ] changed only                  sort: name
+────────────────────────────────────────────
+ docs/approval-notes.md                   A
+ engine/src/app/approval.rs
+
+
+
+
+ ↵ open   @ attach
+2 matches in engine · 7 paths
+enter opens · shift+enter sets the root · a…

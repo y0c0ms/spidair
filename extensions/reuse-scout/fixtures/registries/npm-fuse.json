@@ -1,0 +1,21 @@
+{
+  "name": "fuse.js",
+  "dist-tags": {
+    "latest": "7.5.0"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "url": "git+https://github.com/krisk/Fuse.git",
+    "type": "git"
+  },
+  "time": {
+    "7.5.0": "2026-07-13T17:23:36.705Z"
+  },
+  "versions": {
+    "7.5.0": {
+      "name": "fuse.js",
+      "version": "7.5.0",
+      "license": "Apache-2.0"
+    }
+  }
+}

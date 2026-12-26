@@ -1,0 +1,47 @@
+{
+  "objects": [
+    {
+      "downloads": {
+        "weekly": 280824
+      },
+      "package": {
+        "name": "fuzzy-search",
+        "version": "3.3.0",
+        "description": "Simple fuzzy search",
+        "date": "2026-09-19T19:49:46.211Z",
+        "links": {
+          "repository": "git+https://github.com/wouterrutgers/fuzzy-search.git"
+        }
+      }
+    },
+    {
+      "downloads": {
+        "weekly": 19015352
+      },
+      "package": {
+        "name": "fuse.js",
+        "version": "7.5.0",
+        "description": "Lightweight fuzzy-search",
+        "date": "2026-07-13T17:23:36.705Z",
+        "links": {
+          "repository": "git+https://github.com/krisk/Fuse.git"
+        }
+      }
+    },
+    {
+      "downloads": {
+        "weekly": 132104
+      },
+      "package": {
+        "name": "@types/fuzzy-search",
+        "version": "2.1.5",
+        "description": "TypeScript definitions for fuzzy-search",
+        "date": "2023-11-23T15:35:43.225Z",
+        "links": {
+          "repository": "https://github.com/DefinitelyTyped/DefinitelyTyped.git"
+        }
+      }
+    }
+  ],
+  "total": 119700
+}

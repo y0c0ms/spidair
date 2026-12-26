@@ -1,0 +1,301 @@
+//! The Settings tab's saves through the app: a key on a row leaves as [`AppCommand::SaveSetting`] with the row's save key
+//! (the session's, or the settings file's), and the tab keeps its cursor when the host sends the rows again. The tab's own
+//! keys and screen are in `tests/it/settings_tab.rs`.
+
+use std::time::Instant;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+
+use super::{App, AppCommand, UiRequest};
+use crate::commands::CommandData;
+use crate::settings::{Button, RowKind, SaveKey, SessionKey, SettingRow, Tone};
+use crate::theme::Theme;
+
+fn harness(id: &str, value: Value) -> SettingRow {
+    SettingRow {
+        section: crate::settings::Section::Harness,
+        owner: None,
+        id: id.into(),
+        group: "View".into(),
+        label: format!("About {id}"),
+        kind: RowKind::Toggle,
+        value,
+        help: format!("About {id}."),
+        warn: None,
+        save: Some(SaveKey::Setting {
+            path: id.split('.').map(str::to_owned).collect(),
+        }),
+    }
+}
+
+/// The host's rows: one Session row (the cache lifetime of the session), then two Harness rows.
+fn rows() -> Vec<SettingRow> {
+    vec![
+        SettingRow {
+            section: crate::settings::Section::Session,
+            owner: None,
+            id: "session.cacheRetention".into(),
+            group: "Prompt cache".into(),
+            label: "Cache lifetime (this session)".into(),
+            kind: RowKind::Choice(vec!["long".into(), "short".into()]),
+            value: json!("long"),
+            help: "About the cache.".into(),
+            warn: None,
+            save: Some(SaveKey::Session {
+                key: SessionKey::CacheRetention,
+            }),
+        },
+        SettingRow {
+            section: crate::settings::Section::Session,
+            owner: None,
+            id: "session.thinking".into(),
+            group: "Model".into(),
+            label: "Thinking level (this session)".into(),
+            kind: RowKind::Choice(vec!["medium".into(), "high".into()]),
+            value: json!("medium"),
+            help: "About the thinking level.".into(),
+            warn: None,
+            save: Some(SaveKey::Session {
+                key: SessionKey::Thinking,
+            }),
+        },
+        harness("tui.bootAnimation", json!(true)),
+        harness("panel.autoOpenBrowser", json!(true)),
+    ]
+}
+
+/// An app with the host's rows, and the Settings tab open with its keys.
+fn open_tab(settings: Vec<SettingRow>) -> App {
+    let mut app = App::new(Theme::default());
+    let data = CommandData {
+        settings,
+        ..CommandData::default()
+    };
+    app.handle_ui(UiRequest::SetCommandData(Box::new(data)), Instant::now());
+    app.open_settings_tab();
+    app
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), Instant::now());
+}
+
+/// The commands the last keys queued for the host.
+fn sent(app: &mut App) -> Vec<AppCommand> {
+    app.take_outbox()
+}
+
+#[test]
+fn a_session_row_sends_a_session_save_and_the_tab_stays_open() {
+    let mut app = open_tab(rows());
+    // The cursor starts on the first row, the session cache lifetime: Enter moves it to short.
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save: SaveKey::Session {
+                key: SessionKey::CacheRetention,
+            },
+            value: json!("short"),
+        }]
+    );
+    assert!(app.side().focused(), "a change keeps the tab focused");
+}
+
+#[test]
+fn the_thinking_row_of_the_session_sends_a_session_save() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save: SaveKey::Session {
+                key: SessionKey::Thinking,
+            },
+            value: json!("high"),
+        }]
+    );
+}
+
+#[test]
+fn a_harness_row_sends_a_settings_json_save() {
+    let mut app = open_tab(rows());
+    // Two rows down is the boot animation: Enter flips it.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save: SaveKey::Setting {
+                path: vec!["tui".into(), "bootAnimation".into()],
+            },
+            value: json!(false),
+        }]
+    );
+}
+
+#[test]
+fn a_new_set_of_rows_from_the_host_keeps_the_cursor_on_its_row() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    sent(&mut app);
+    // The host saves and sends the rows again, with the new value: the cursor is still on the thinking row.
+    let mut saved = rows();
+    saved[1].value = json!("high");
+    app.handle_ui(
+        UiRequest::SetCommandData(Box::new(CommandData {
+            settings: saved,
+            ..CommandData::default()
+        })),
+        Instant::now(),
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save: SaveKey::Session {
+                key: SessionKey::Thinking,
+            },
+            value: json!("medium"),
+        }],
+        "Enter on the thinking row moves it from high back to medium"
+    );
+}
+
+/// A Settings row of the Theme choices, saved as the top-level `theme`.
+fn theme_row(choices: &[&str], value: &str) -> SettingRow {
+    SettingRow {
+        section: crate::settings::Section::Harness,
+        owner: None,
+        id: "theme".into(),
+        group: "View".into(),
+        label: "Theme".into(),
+        kind: RowKind::Choice(choices.iter().map(|c| (*c).to_owned()).collect()),
+        value: json!(value),
+        help: "About the theme.".into(),
+        warn: None,
+        save: Some(SaveKey::Setting {
+            path: vec!["theme".into()],
+        }),
+    }
+}
+
+#[test]
+fn a_theme_is_drawn_at_once_as_the_cursor_moves_and_enter_saves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let loud = crate::theme::BUILTIN[0]
+        .1
+        .replace("\"name\": \"spidair-minimal\"", "\"name\": \"loud\"");
+    std::fs::write(dir.path().join("loud.json"), loud).unwrap();
+    let mut app = open_tab(vec![theme_row(&["dark", "loud"], "dark")]).with_themes_dir(dir.path().to_path_buf());
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.theme.name, "loud", "the whole screen is drawn in the choice");
+    assert_eq!(sent(&mut app), [], "a preview is not saved");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save: SaveKey::Setting {
+                path: vec!["theme".into()],
+            },
+            value: json!("loud"),
+        }]
+    );
+}
+
+#[test]
+fn esc_draws_the_saved_theme_again_and_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let loud = crate::theme::BUILTIN[0]
+        .1
+        .replace("\"name\": \"spidair-minimal\"", "\"name\": \"loud\"");
+    std::fs::write(dir.path().join("loud.json"), loud).unwrap();
+    let mut app = open_tab(vec![theme_row(&["dark", "loud"], "dark")]).with_themes_dir(dir.path().to_path_buf());
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme.name, "spidair-minimal", "the saved theme (dark) is back");
+    assert_eq!(sent(&mut app), [], "nothing is saved");
+    assert!(
+        app.side().focused(),
+        "the first Esc undoes the preview and keeps the keys"
+    );
+}
+
+/// The action bar: Restart and Update, each running its slash command.
+fn action_bar() -> SettingRow {
+    SettingRow {
+        section: crate::settings::Section::Session,
+        owner: None,
+        id: "session.actions".into(),
+        group: String::new(),
+        label: String::new(),
+        kind: RowKind::Buttons(vec![
+            Button {
+                label: "Manage skills".into(),
+                tone: Tone::Accent,
+                command: "skills".into(),
+            },
+            Button {
+                label: "Restart".into(),
+                tone: Tone::Accent,
+                command: "restart".into(),
+            },
+            Button {
+                label: "Update · 0.2.9".into(),
+                tone: Tone::Ok,
+                command: "update".into(),
+            },
+        ]),
+        value: Value::Null,
+        help: "About the actions.".into(),
+        warn: None,
+        save: None,
+    }
+}
+
+#[test]
+fn the_action_bar_runs_restart_and_update_as_their_slash_commands() {
+    let mut app = open_tab(vec![action_bar()]);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Update(String::new())]);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Restart(String::new())]);
+}
+
+#[test]
+fn the_manage_skills_button_opens_the_skills_popup() {
+    let mut app = open_tab(vec![action_bar()]);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SkillsData],
+        "the button runs /skills, which opens the popup and asks for its skills"
+    );
+}
+
+#[test]
+fn a_release_the_host_found_turns_the_check_button_into_the_install() {
+    let check = SettingRow {
+        id: "session.update".into(),
+        kind: RowKind::Buttons(vec![Button {
+            label: "Check for new version".into(),
+            tone: Tone::Ok,
+            command: "update check".into(),
+        }]),
+        ..action_bar()
+    };
+    let mut app = open_tab(vec![check]);
+    app.handle_ui(UiRequest::SetUpdate(Some("9.9.9".into())), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Update(String::new())]);
+    app.handle_ui(UiRequest::SetUpdate(None), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
+}

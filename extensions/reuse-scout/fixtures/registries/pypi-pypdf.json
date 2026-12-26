@@ -1,0 +1,40 @@
+{
+  "info": {
+    "name": "pypdf",
+    "version": "7.2.0",
+    "license": null,
+    "classifiers": [
+      "Development Status :: 5 - Production/Stable",
+      "Intended Audience :: Developers",
+      "Operating System :: OS Independent",
+      "Programming Language :: Python :: 3",
+      "Programming Language :: Python :: 3 :: Only",
+      "Programming Language :: Python :: 3.10",
+      "Programming Language :: Python :: 3.11",
+      "Programming Language :: Python :: 3.12",
+      "Programming Language :: Python :: 3.13",
+      "Programming Language :: Python :: 3.14",
+      "Programming Language :: Python :: 3.15",
+      "Topic :: Software Development :: Libraries :: Python Modules",
+      "Typing :: Typed"
+    ],
+    "summary": "A pure-python PDF library capable of splitting, merging, cropping, and transforming PDF files",
+    "home_page": null,
+    "project_urls": {
+      "Bug Reports": "https://github.com/py-pdf/pypdf/issues",
+      "Changelog": "https://pypdf.readthedocs.io/en/latest/meta/CHANGELOG.html",
+      "Documentation": "https://pypdf.readthedocs.io/en/latest/",
+      "Source": "https://github.com/py-pdf/pypdf"
+    }
+  },
+  "releases": {
+    "7.2.0": [
+      {
+        "upload_time_iso_8601": "2026-11-26T15:38:52.262761Z",
+        "upload_time": "2026-11-26T15:38:52",
+        "filename": "pypdf-7.2.0-py3-none-any.whl",
+        "packagetype": "bdist_wheel"
+      }
+    ]
+  }
+}
