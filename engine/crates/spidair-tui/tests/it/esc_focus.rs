@@ -456,20 +456,3 @@ fn tab_on_a_one_pane_tab_still_goes_to_the_prompt() {
         "no pane is named on a one-pane tab"
     );
 }
-
-/// Alt+V is the prompt's voice key: a file open in the main area has the keys until Esc gives them back.
-#[test]
-fn the_voice_key_waits_while_the_file_pane_has_the_keys() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let file = dir.path().join("a.txt");
-    std::fs::write(&file, "alpha\n").expect("write");
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    typed(&mut app, &format!("/edit {}", file.display()), now);
-    assert_eq!(press_at(&mut app, KeyCode::Enter, NONE, now), None);
-
-    assert_eq!(press(&mut app, KeyCode::Char('v'), ALT), None, "the pane has the keys");
-    assert_eq!(esc(&mut app, now), None, "esc gives them to the prompt");
-    let sent = press(&mut app, KeyCode::Char('v'), ALT);
-    assert!(matches!(sent, Some(AppCommand::Voice(_))), "{sent:?}");
-}

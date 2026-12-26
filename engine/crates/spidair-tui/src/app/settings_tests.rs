@@ -2,7 +2,6 @@
 //! (the session's, or the settings file's), and the tab keeps its cursor when the host sends the rows again. The tab's own
 //! keys and screen are in `tests/it/settings_tab.rs`.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -10,8 +9,7 @@ use serde_json::{Value, json};
 
 use super::{App, AppCommand, UiRequest};
 use crate::commands::CommandData;
-use crate::panel::side::files::FilesView;
-use crate::settings::{Button, RowKind, SaveKey, SessionKey, SettingRow, Tone, pins};
+use crate::settings::{Button, RowKind, SaveKey, SessionKey, SettingRow, Tone};
 use crate::theme::Theme;
 
 fn harness(id: &str, value: Value) -> SettingRow {
@@ -409,26 +407,4 @@ fn a_release_the_host_found_turns_the_check_button_into_the_install() {
     app.handle_ui(UiRequest::SetUpdate(None), Instant::now());
     press(&mut app, KeyCode::Enter);
     assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
-}
-
-/// The keys of a pinned folder's row save the whole list with the list it was, and the Files tab shows the new one at once.
-#[test]
-fn a_pinned_folder_moves_and_goes_by_keys_and_the_files_tab_has_the_list_at_once() {
-    let texts = |pins: &[&str]| pins.iter().map(|&pin| pin.to_owned()).collect::<Vec<_>>();
-    let mut settings = rows();
-    settings.truncate(1);
-    let mut app = open_tab(pins::with_pins(&settings, &texts(&["/a", "/b", "/c"])));
-    let files = |app: &App| app.side.view::<FilesView>().expect("the Files tab").pins().to_vec();
-    let saved = |before: &[&str], after: Value| AppCommand::SaveSetting {
-        save: SaveKey::Pins { before: texts(before) },
-        value: after,
-    };
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Right);
-    assert_eq!(sent(&mut app), [saved(&["/a", "/b", "/c"], json!(["/b", "/a", "/c"]))]);
-    assert_eq!(files(&app), ["/b", "/a", "/c"].map(PathBuf::from));
-    // The cursor went with the folder: Enter takes that one away.
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(sent(&mut app), [saved(&["/b", "/a", "/c"], json!(["/b", "/c"]))]);
-    assert_eq!(files(&app), ["/b", "/c"].map(PathBuf::from));
 }

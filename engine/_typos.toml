@@ -5,8 +5,7 @@ extend-exclude = ["Cargo.lock", "target", "vendor/**", "mutants.out*", "tools/sc
 # Test strings that are not words: bytes of a cut "café" (0xE9 as \351, or its replacement character), the typed start of a
 # name ("Mak" for "Make"), a string of keys to press. Each pattern matches that text only, so the same letters elsewhere are
 # still checked. A train of 12 branches went red on these (2026-12-23).
-# "cBEIomOT" is a set of option letters of the command guard (git's), not a word (main went red on it, 2026-12-26).
-extend-ignore-re = ['"cBEIomOT"', 'caf\\351', 'caf\\(xe9|xc3|u\{e9\})', 'caf\\u\{FFFD\}', '"(Mak|MAK)"', 'jkgGlh \[\]\.1cs\+x@e/ned']
+extend-ignore-re = ['caf\\351', 'caf\\(xe9|xc3|u\{e9\})', 'caf\\u\{FFFD\}', '"(Mak|MAK)"', 'jkgGlh \[\]\.1cs\+x@e/ned']
 
 [default.extend-words]
 ratatui = "ratatui"

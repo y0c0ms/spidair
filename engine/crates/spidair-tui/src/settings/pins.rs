@@ -16,25 +16,11 @@ pub const PINS_KEY: [&str; 2] = ["files", "pins"];
 /// The pinned folders settings.json holds (`files.pins`), in order: the strings of the list, other items dropped.
 #[must_use]
 pub fn pins_of(settings: &Value) -> Vec<String> {
-    pins_in(settings.pointer("/files/pins"))
-}
-
-/// The strings of the list `pins`; no list is no pin.
-#[must_use]
-pub fn pins_in(pins: Option<&Value>) -> Vec<String> {
-    pins.and_then(Value::as_array)
+    settings
+        .pointer("/files/pins")
+        .and_then(Value::as_array)
         .map(|pins| pins.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default()
-}
-
-/// The list to save when a view changed `before` to `after` and the settings hold `now`: what the view added is in, what it
-/// removed is out, in the order of the view. A folder that another session pinned since stays (at the end), and one that it
-/// unpinned stays out.
-#[must_use]
-pub fn merged(before: &[String], after: &[String], now: &[String]) -> Vec<String> {
-    let kept = after.iter().filter(|pin| now.contains(pin) || !before.contains(pin));
-    let theirs = now.iter().filter(|pin| !before.contains(pin) && !after.contains(pin));
-    kept.chain(theirs).cloned().collect()
 }
 
 /// The row of the pinned folder at `index` in the list, showing `path`.
@@ -130,27 +116,5 @@ mod tests {
         assert_eq!(paths(&rebuilt), ["/x", "/y"]);
         let none = with_pins(&rebuilt, &[]);
         assert_eq!(none.iter().filter(|row| row.id == NO_PINS_ID).count(), 1);
-    }
-
-    #[test]
-    fn a_change_of_the_pins_is_put_on_what_the_settings_hold_now() {
-        let list = |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
-        for (before, after, now, saved) in [
-            ("", "a", "", "a"),
-            ("a", "a b", "a", "a b"),
-            ("a b", "b", "a b", "b"),
-            ("a b", "b a", "a b", "b a"),
-            ("a", "a b", "a c", "a b c"),
-            ("a", "a b", "a b", "a b"),
-            ("a b", "a", "a b c", "a c"),
-            ("a b", "a b d", "a", "a d"),
-            ("a b", "b a", "c a b", "b a c"),
-        ] {
-            assert_eq!(
-                merged(&list(before), &list(after), &list(now)),
-                list(saved),
-                "{before:?} to {after:?} on {now:?}"
-            );
-        }
     }
 }

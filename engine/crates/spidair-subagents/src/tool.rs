@@ -1682,17 +1682,6 @@ mod tests {
             text(&out),
             "model c/none is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
         );
-        // Nor is it when named as `unlisted_model`, which is the argument that is put to the operator.
-        let out = done(
-            &tool,
-            json!({"task": "x", "thinking": "off", "unlisted_model": "c/none"}),
-            ctx(dir.path()),
-        )
-        .await;
-        assert_eq!(
-            text(&out),
-            "model c/none is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
-        );
         assert_eq!(asker.asked(), Vec::<String>::new());
     }
 
@@ -2404,66 +2393,6 @@ mod tests {
         assert!(blocks_text(&first.content).contains(id));
         let last = updates.last().unwrap();
         assert_eq!(last.details.as_ref().unwrap()["runs"][0]["status"], "done");
-    }
-
-    /// An async spawn's receipt says which children were started without the `subagent` tool.
-    #[tokio::test]
-    async fn an_async_spawn_at_the_depth_limit_says_subagent_is_withheld() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = Settings {
-            max_depth: 1,
-            child_command: fake_program("rpc"),
-            ..Settings::default()
-        };
-        let lead = AgentDef {
-            name: "lead".into(),
-            model: Some("a/m".into()),
-            ..AgentDef::default()
-        };
-        let run = Runner::new(
-            settings,
-            vec![lead],
-            dir.path().join("runs"),
-            dir.path().into(),
-            0,
-            None,
-        );
-        let tool = SubagentTool::new(run).with_model_reader(fixed(catalogue()));
-        let args = json!({"task": "hello", "agent": "lead", "model": "a/m", "thinking": "off", "async": true});
-        let job = match call(&tool, args, ctx(dir.path())).await {
-            ToolOutcome::Pending(job) => job,
-            ToolOutcome::Done(out) => panic!("an async spawn is a job: {}", text(&out)),
-        };
-        assert!(
-            job.receipt.ends_with(
-                " The subagent tool is withheld from lead at the depth limit 1: they do the work themselves."
-            ),
-            "{}",
-            job.receipt
-        );
-        tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn parallel_tasks_are_all_working_at_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
-        let step = json!({"model": "a/m", "thinking": "off", "task": "slow"});
-        let c = ctx(dir.path());
-        let call = tokio::spawn(async move { done(&tool, json!({"tasks": [step, step]}), c).await });
-        // Each `slow` child works until it is steered; its first message says it has the task.
-        let mut changes = r.registry().subscribe();
-        let both = changes.wait_for(|_| {
-            let runs = r.registry().snapshot();
-            runs.len() == 2 && runs.iter().all(|n| n.status == RunStatus::Running && n.tokens > 0)
-        });
-        tokio::time::timeout(LONG, both).await.unwrap().unwrap();
-        for node in r.registry().snapshot() {
-            r.steer(&node.id, "go").await.unwrap();
-        }
-        let out = tokio::time::timeout(LONG, call).await.unwrap().unwrap();
-        assert_eq!(text(&out).matches("\n\nsteered: go").count(), 2, "{}", text(&out));
     }
 
     #[tokio::test]

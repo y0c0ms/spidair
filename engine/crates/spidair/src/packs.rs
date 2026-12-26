@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use spidair_types::settings_file::{self, FileKind};
 
 use crate::config::AgentDir;
+use crate::ext_cli::{read_root, write_atomic};
 
 /// The settings key that lists the enabled packs.
 const KEY: &str = "packs";
@@ -43,7 +43,7 @@ pub(crate) fn enabled(pack: &str) -> bool {
     let Ok(agent) = AgentDir::locate() else {
         return false;
     };
-    settings_file::read_object(&agent.path().join("settings.json")).is_ok_and(|root| enabled_in(&root, pack))
+    read_root(&agent.path().join("settings.json")).is_ok_and(|root| enabled_in(&root, pack))
 }
 
 /// Turns the known `pack` on or off in the agent's settings and returns the line to print: the state, and for the PDF
@@ -70,13 +70,12 @@ pub(crate) fn switch(pack: &str, on: bool) -> Result<String, String> {
 
 /// Turns `pack` on or off in the settings file at `path`, keeping the other keys. Returns whether the file changed.
 pub(crate) fn set_in(path: &Path, pack: &str, on: bool) -> Result<bool, String> {
-    settings_file::change_object(path, FileKind::Settings, |root| {
-        let (new, changed) = with_pack(root.clone(), pack, on);
-        if changed {
-            *root = new;
-        }
-        Ok(changed)
-    })
+    let root = read_root(path)?;
+    let (root, changed) = with_pack(root, pack, on);
+    if changed {
+        write_atomic(path, &Value::Object(root))?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -113,7 +112,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("settings.json");
         assert_eq!(set_in(&path, "pdf", true), Ok(true));
-        let root = settings_file::read_object(&path).expect("the file reads back");
+        let root = read_root(&path).expect("the file reads back");
         assert!(enabled_in(&root, "pdf"));
         assert_eq!(set_in(&path, "pdf", true), Ok(false), "nothing to do the second time");
     }

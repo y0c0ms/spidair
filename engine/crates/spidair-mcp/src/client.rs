@@ -295,8 +295,7 @@ impl McpServer {
         };
         outcome.map_err(|message| McpError::Connect {
             server: self.name.clone(),
-            // Cleaned here, not where it is kept: the error itself goes to the panel's notice and to the model.
-            message: without_url_queries(&message),
+            message,
         })
     }
 
@@ -309,7 +308,7 @@ impl McpServer {
                 message: login_required(&self.name),
             }
         } else {
-            other(without_url_queries(&err.to_string()))
+            other(err.to_string())
         }
     }
 
@@ -436,24 +435,5 @@ mod tests {
         drop(slot);
         let err = waiting.await.expect("task").expect_err("refused");
         assert!(matches!(err, McpError::Disabled { .. }), "{err}");
-    }
-
-    /// A failed request's error goes to the model as the tool's result: a token in a URL's query is cut there too.
-    #[test]
-    fn the_error_of_a_failed_request_holds_no_query_string() {
-        let spec = ServerSpec::Stdio {
-            command: "never-run".into(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-        };
-        let data = rmcp::ErrorData::internal_error("no route to http://127.0.0.1:1/mcp?key=SECRET-URL-9 today", None);
-        let err =
-            McpServer::new("web", spec).request_failure(&ServiceError::McpError(data), |message| McpError::Call {
-                tool: "search".into(),
-                message,
-            });
-        let text = err.to_string();
-        assert!(!text.contains("SECRET-URL-9"), "{text}");
-        assert!(text.contains("http://127.0.0.1:1/mcp today"), "{text}");
     }
 }

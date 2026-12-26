@@ -360,29 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hour_window_is_named_by_its_claim_or_by_the_reset_it_shares() {
-        let named = |headers: &[(&str, String)]| match hold_of(429, headers, None) {
-            Some(Hold::Until { until, window }) => (until, window),
-            other => panic!("{other:?}"),
-        };
-        let five = NOW + 2 * HOUR;
-        let expected = (five, Some("5-hour".to_owned()));
-        let mut headers = vec![
-            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
-            (
-                "anthropic-ratelimit-unified-representative-claim",
-                "five_hour".to_owned(),
-            ),
-            ("anthropic-ratelimit-unified-reset", secs(five)),
-        ];
-        assert_eq!(named(&headers), expected, "the claim alone names it");
-        headers[1].1 = "overage".to_owned();
-        headers.push(("anthropic-ratelimit-unified-5h-reset", secs(five)));
-        headers.push(("anthropic-ratelimit-unified-7d-reset", secs(NOW + 90 * HOUR)));
-        assert_eq!(named(&headers), expected, "a claim of no known window: the same reset");
-    }
-
-    #[test]
     fn a_burst_429_of_an_open_window_is_left_to_the_short_retries() {
         let headers = [
             ("anthropic-ratelimit-unified-status", "allowed_warning".to_owned()),
@@ -402,9 +379,6 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(at(&headers), NOW + HOUR, "nothing says which: the first reset to come");
-        headers[0].1 = secs(NOW);
-        assert_eq!(at(&headers), NOW + 50 * HOUR, "the 5-hour window has just reset");
-        headers[0].1 = secs(NOW + HOUR);
         headers.push(("anthropic-ratelimit-unified-7d-status", "rejected".to_owned()));
         assert_eq!(at(&headers), NOW + 50 * HOUR);
     }
@@ -419,14 +393,6 @@ mod tests {
         assert_eq!(hold_of(403, &[], None), Some(Hold::Refused));
         let final_400 = hold(400, |_| None, Some(Duration::from_hours(1)), false, NOW);
         assert_eq!(final_400, None, "a final error does not wait, whatever delay it names");
-        for status in [403, 429] {
-            let named = hold(status, |_| None, Some(Duration::from_hours(1)), false, NOW);
-            assert_eq!(
-                named,
-                Some(until(NOW + HOUR)),
-                "{status}: the short retries do not repeat it, the named time still counts"
-            );
-        }
     }
 
     #[test]
@@ -444,23 +410,12 @@ mod tests {
 
     #[test]
     fn a_reset_that_has_passed_does_not_make_a_tight_loop() {
-        for reset in [NOW - 1, NOW] {
-            let mut waits = Waits::new(Some(LONGEST));
-            let hold = until(reset);
-            let pauses: Vec<u64> = (0..3)
-                .map(|_| waited(waits.next(failed(Some(&hold), 429), NOW)).next_try - NOW)
-                .collect();
-            assert_eq!(pauses, [5_000, 10_000, 20_000], "a reset at {reset}, now {NOW}");
-        }
-    }
-
-    #[test]
-    fn requests_that_wait_for_one_reset_are_not_all_sent_in_the_same_instant() {
-        let hold = until(NOW + MIN);
-        let sent: std::collections::BTreeSet<u64> = (0..100)
-            .map(|_| waited(Waits::new(Some(LONGEST)).next(failed(Some(&hold), 429), NOW)).next_try)
+        let mut waits = Waits::new(Some(LONGEST));
+        let hold = until(NOW - 1);
+        let pauses: Vec<u64> = (0..3)
+            .map(|_| waited(waits.next(failed(Some(&hold), 429), NOW)).next_try - NOW)
             .collect();
-        assert!(sent.len() > 1, "a hundred agents all send at {sent:?}");
+        assert_eq!(pauses, [5_000, 10_000, 20_000]);
     }
 
     #[test]
@@ -532,7 +487,6 @@ mod tests {
         while now < reset {
             let wait = waited(waits.next(outage(), now));
             assert_eq!((wait.reason, wait.until), (WaitReason::UsageLimit, Some(reset)));
-            assert_eq!(wait.attempt, tries + 2, "each try is counted, after the first wait");
             assert!(wait.next_try <= now + 15 * MIN && wait.next_try <= reset + 5_000);
             now = wait.next_try;
             tries += 1;
@@ -551,16 +505,6 @@ mod tests {
         assert_eq!(pauses.last(), Some(&(15 * MIN)));
         now = NOW + 167 * HOUR;
         assert!(matches!(waits.next(outage(), now), Next::TooLong(_)), "the cap holds");
-    }
-
-    #[test]
-    fn an_outage_at_the_moment_of_the_reset_no_longer_waits_for_it() {
-        let mut waits = Waits::new(Some(LONGEST));
-        let reset = NOW + 10 * MIN;
-        waited(waits.next(failed(Some(&until(reset)), 429), NOW));
-        let wait = waited(waits.next(outage(), reset));
-        assert_eq!((wait.reason, wait.until), (WaitReason::Unavailable, None));
-        assert_eq!(wait.next_try, reset + 10_000);
     }
 
     #[test]

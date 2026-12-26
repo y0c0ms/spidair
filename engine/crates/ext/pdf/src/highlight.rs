@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use spidair_pdf::annot::{Annot, Shape};
-use spidair_types::settings_file::{self, FileKind};
 
 /// The most of a quote the agent gets, in characters; a longer one is cut with an ellipsis.
 pub const QUOTE_CHARS: usize = 300;
@@ -214,14 +213,10 @@ pub fn sidecar_path(pdf: &Path) -> PathBuf {
 pub fn load(pdf: &Path) -> Result<Notes, String> {
     let path = sidecar_path(pdf);
     match fs::read_to_string(&path) {
-        Ok(text) => parse(&path, &text),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} is not valid notes: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Notes::default()),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-}
-
-fn parse(sidecar: &Path, text: &str) -> Result<Notes, String> {
-    serde_json::from_str(text).map_err(|e| format!("{} is not valid notes: {e}", sidecar.display()))
 }
 
 /// [`load`], with `None` for a PDF that has no sidecar.
@@ -233,16 +228,16 @@ pub fn load_if_there(pdf: &Path) -> Result<Option<Notes>, String> {
     }
 }
 
-/// Lets `change` make the new notes of `pdf` from the ones its sidecar has now (`None`: there is no sidecar), and writes them.
-/// `None` from `change` leaves the file. No other session writes in between. A sidecar that is not valid notes is an error
-/// that names the file, and is not written over.
-pub fn change(pdf: &Path, change: impl FnOnce(Option<Notes>) -> Option<Notes>) -> Result<(), String> {
+/// Writes `notes` to the sidecar of `pdf` through a temporary file, so a reader never sees half of it.
+pub fn save(pdf: &Path, notes: &Notes) -> Result<(), String> {
     let path = sidecar_path(pdf);
-    settings_file::change_text(&path, FileKind::Document, |text| {
-        let there = text.map(|text| parse(&path, text)).transpose()?;
-        // Without spaces: the file is written at every change, and indented it is four times as large.
-        let new = change(there).map(|notes| serde_json::to_string(&notes)).transpose();
-        Ok((new.map_err(|e| e.to_string())?, ()))
+    // Without spaces: the file is written at every change, and indented it is four times as large.
+    let text = serde_json::to_string(notes).map_err(|e| e.to_string())?;
+    let tmp = spidair_types::temp_beside(&path);
+    fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", path.display())
     })
 }
 
@@ -366,7 +361,7 @@ mod tests {
             }],
             ..Notes::default()
         };
-        change(&pdf, |_| Some(notes.clone())).expect("the sidecar is written");
+        save(&pdf, &notes).expect("the sidecar is written");
         assert_eq!(load(&pdf), Ok(notes));
     }
 
@@ -379,36 +374,88 @@ mod tests {
         assert!(err.contains("thesis.pdf.notes.json"), "{err}");
     }
 
-    /// Four sessions add their highlights to the notes of one PDF at once: every one is in the file.
-    #[test]
-    fn highlights_added_at_the_same_time_all_stay() {
-        const SESSIONS: usize = 4;
-        const ROUNDS: usize = 50;
-        let dir = tempfile::tempdir().unwrap();
-        let pdf = &dir.path().join("thesis.pdf");
-        let add = |page: usize, line: usize| {
-            let added = Highlight {
-                page,
-                lines: vec![line],
-                quote: format!("page {page} line {line}"),
-                note: None,
+    /// One saver of `concurrent_saves`: 50 saves of one highlight each, from writer `i`.
+    fn save_rounds(
+        save_notes: fn(&Path, &Notes, &std::sync::Barrier) -> Result<(), String>,
+        pdf: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> Result<(), String> {
+        let mut first = Ok(());
+        for round in 0..50 {
+            barrier.wait();
+            let notes = Notes {
+                highlights: vec![Highlight {
+                    page: i,
+                    lines: vec![round],
+                    quote: format!("writer {i} round {round}"),
+                    note: None,
+                }],
+                ..Notes::default()
             };
-            let written = change(pdf, |there| {
-                let mut notes = there.unwrap_or_default();
-                notes.highlights.push(added);
-                Some(notes)
-            });
-            written.unwrap();
-        };
-        std::thread::scope(|scope| {
-            for session in 0..SESSIONS {
-                scope.spawn(move || (0..ROUNDS).for_each(|round| add(session, round)));
+            let saved = save_notes(pdf, &notes, seam);
+            if first.is_ok() {
+                first = saved;
             }
-        });
-        assert_eq!(load(pdf).unwrap().highlights.len(), SESSIONS * ROUNDS);
-        let names = fs::read_dir(dir.path()).unwrap().count();
-        if cfg!(unix) {
-            assert_eq!(names, 1, "only the notes are beside the PDF");
         }
+        first
+    }
+
+    /// Four threads save their notes to one PDF at once, 50 rounds each (all four in step), with `save_notes` as the saver. The
+    /// saver's `seam` is a barrier of the four threads, for a saver that pauses between its write and its rename. Returns the
+    /// first save that failed, or the error of the sidecar left behind.
+    fn concurrent_saves(
+        save_notes: fn(&Path, &Notes, &std::sync::Barrier) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("thesis.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut writers = Vec::new();
+        for i in 0..4 {
+            let (pdf, barrier, seam) = (pdf.clone(), barrier.clone(), seam.clone());
+            writers.push(std::thread::spawn(move || {
+                save_rounds(save_notes, &pdf, i, &barrier, &seam)
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap()?;
+        }
+        let loaded = load(&pdf)?;
+        assert_eq!(loaded.highlights.len(), 1, "one set of notes, not a mix");
+        Ok(())
+    }
+
+    /// `save` for `concurrent_saves`: the real code has no pause, so the seam is not waited on.
+    fn save_without_seam(pdf: &Path, notes: &Notes, _seam: &std::sync::Barrier) -> Result<(), String> {
+        save(pdf, notes)
+    }
+
+    /// Four savers of one PDF's notes at once: every save succeeds, and the sidecar reads back whole.
+    #[test]
+    fn concurrent_saves_of_one_pdf_all_succeed_and_leave_one_whole_file() {
+        assert_eq!(concurrent_saves(save_without_seam), Ok(()));
+    }
+
+    /// The fixed temp name `json.tmp` (every saver renames the file another one wrote) is found by the same race. The saver
+    /// pauses between its write and its rename (the seam), so all four write before any renames.
+    // The naive shape fails by ENOENT on the second rename, a Unix behaviour; Windows renames differently, so the proof runs on Unix only (the real-code race test runs everywhere).
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_fixed_temp_name_of_the_notes_is_found_by_the_race() {
+        fn fixed_name_save(pdf: &Path, notes: &Notes, seam: &std::sync::Barrier) -> Result<(), String> {
+            let path = sidecar_path(pdf);
+            let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("json.tmp");
+            let written = fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+            seam.wait();
+            written?;
+            fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        }
+        let found = concurrent_saves(fixed_name_save);
+        assert_eq!(found, Ok(()), "the race found the fixed temp name");
     }
 }

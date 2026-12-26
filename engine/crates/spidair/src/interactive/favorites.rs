@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use spidair_models::favorites;
+use spidair_models::favorites::{self, Favorites};
 use spidair_tui::widgets::Level;
 
 use super::{Controls, lock_state, scope};
@@ -18,8 +18,13 @@ pub(super) fn starred(dir: &Path) -> Vec<String> {
 /// and tells the app the new data. A failure is shown as an error; the files it did not reach are left as they were.
 pub(super) fn set(controls: &Controls, key: &str, favorite: bool) {
     let dir = controls.agent_dir.as_path();
-    let saved =
-        favorites::update(dir, |fav| favorites::set_in(&mut fav.ids, key, favorite)).and_then(|()| save_cycle(dir));
+    let saved = favorites::load(dir).and_then(|mut fav: Favorites| {
+        favorites::set_in(&mut fav.ids, key, favorite);
+        favorites::save(dir, &fav)?;
+        let list = favorites::cycle_list(&fav.ids);
+        scope::save_settings(&dir.join("settings.json"), list.as_deref())?;
+        Ok(list)
+    });
     match saved {
         Ok(list) => {
             let available: Vec<String> = controls.host.available_models().iter().map(scope::full_id).collect();
@@ -30,36 +35,22 @@ pub(super) fn set(controls: &Controls, key: &str, favorite: bool) {
     }
 }
 
-/// Writes the Ctrl+P list of the favourites the file has now, and returns it. They are read while the settings are locked:
-/// of two sessions that star at once, the one that writes last has the stars of both.
-fn save_cycle(dir: &Path) -> Result<Option<Vec<String>>, String> {
-    scope::save_settings(&dir.join("settings.json"), || {
-        Ok(favorites::cycle_list(&favorites::load(dir)?.ids))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use spidair_models::favorites;
 
     use super::super::scope;
-    use super::save_cycle;
 
     #[test]
     fn the_settings_keep_their_other_keys_when_the_list_changes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         std::fs::write(&file, "{\"theme\": \"x\"}").unwrap();
-        favorites::update(dir.path(), |f| f.ids = vec!["b/y".to_owned(), "a/x".to_owned()]).unwrap();
-        assert_eq!(
-            save_cycle(dir.path()).unwrap(),
-            Some(vec!["a/x".to_owned(), "b/y".to_owned()])
-        );
+        let list = spidair_models::favorites::cycle_list(&["b/y".to_owned(), "a/x".to_owned()]);
+        scope::save_settings(&file, list.as_deref()).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(value, json!({"theme": "x", "enabledModels": ["a/x", "b/y"]}));
-        favorites::update(dir.path(), |f| f.ids.clear()).unwrap();
-        assert_eq!(save_cycle(dir.path()).unwrap(), None);
+        scope::save_settings(&file, spidair_models::favorites::cycle_list(&[]).as_deref()).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(
             value,
@@ -78,7 +69,7 @@ mod tests {
         };
         let all = [model("a"), model("b"), model("c"), model("d")];
         let available: Vec<String> = all.iter().map(scope::full_id).collect();
-        let list = favorites::cycle_list(&["p/d".to_owned(), "p/b".to_owned()]);
+        let list = spidair_models::favorites::cycle_list(&["p/d".to_owned(), "p/b".to_owned()]);
         let session = scope::session_scope(list.as_deref(), &available);
         let order: Vec<String> = scope::in_scope(all.to_vec(), session.as_deref())
             .iter()

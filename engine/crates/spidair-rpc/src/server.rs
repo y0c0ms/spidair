@@ -383,6 +383,7 @@ async fn join<T>(handle: JoinHandle<T>) -> io::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::Notify;
 
     use super::*;
@@ -430,6 +431,37 @@ mod tests {
         forwarding.await.unwrap();
         let line = out_rx.try_recv().expect("the agent_end line after the save");
         assert_eq!(line["type"], "agent_end");
+    }
+
+    #[test]
+    fn each_run_settles_once_in_order_even_when_a_follow_up_starts_after_it() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        // Run one ends and settles; its settle handler starts run two, which ends aborted. The pump maps the events as
+        // they come: the first settle is not lost to the second run's start.
+        let events = [
+            AgentEvent::AgentEnd { messages: Vec::new() },
+            AgentEvent::AgentSettled { aborted: false },
+            AgentEvent::AgentStart,
+            AgentEvent::AgentEnd { messages: Vec::new() },
+            AgentEvent::AgentSettled { aborted: true },
+        ];
+        for event in &events {
+            forward(&out_tx, event);
+        }
+        let lines: Vec<Value> = std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+        let types: Vec<&str> = lines.iter().filter_map(|v| v["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "agent_end",
+                "agent_settled",
+                "agent_start",
+                "agent_end",
+                "agent_settled"
+            ]
+        );
+        assert_eq!(lines[1], json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(lines[4], json!({"type": "agent_settled", "aborted": true}));
     }
 
     /// A host with one model that implements only what it must.

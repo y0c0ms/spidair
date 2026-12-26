@@ -3,9 +3,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use spidair_agent::AgentEvents;
 use spidair_testkit::mock_anthropic::Reply;
-use spidair_types::{AgentEvent, UserMessage};
 
 use super::harness::{hang_rig, kinds, mock_rig, response};
 
@@ -119,10 +117,7 @@ async fn prompt_while_running_without_streaming_behavior_fails_with_pis_message(
 
 #[tokio::test]
 async fn prompt_with_streaming_behavior_is_queued_while_running() {
-    for (behavior, id, queued) in [
-        ("steer", "p2", json!({"steering": ["next"], "followUp": []})),
-        ("followUp", "p3", json!({"steering": [], "followUp": ["next"]})),
-    ] {
+    for (behavior, id) in [("steer", "p2"), ("followUp", "p3")] {
         let mut rig = hang_rig();
         rig.client.send(r#"{"id":"p1","type":"prompt","message":"long"}"#).await;
         rig.client.read_until(|v| v["id"] == "p1").await;
@@ -139,8 +134,6 @@ async fn prompt_with_streaming_behavior_is_queued_while_running() {
                    "data": {"disposition": "queued"}}),
             "{behavior}"
         );
-        let cleared = rig.client.call(r#"{"type":"clear_queue"}"#).await;
-        assert_eq!(cleared["data"], queued, "{behavior}");
         rig.client.send(r#"{"type":"abort"}"#).await;
         rig.client.until_settled().await;
     }
@@ -169,11 +162,6 @@ async fn steer_and_follow_up_are_queued_while_running() {
         response(&lines, "f1"),
         &json!({"id": "f1", "type": "response", "command": "follow_up", "success": true,
                "data": {"disposition": "queued"}})
-    );
-    let cleared = rig.client.call(r#"{"type":"clear_queue"}"#).await;
-    assert_eq!(
-        cleared["data"],
-        json!({"steering": ["change course"], "followUp": ["then this"]})
     );
     rig.client.send(r#"{"type":"abort"}"#).await;
     rig.client.until_settled().await;
@@ -420,48 +408,5 @@ async fn a_prompt_a_hook_refuses_is_a_failed_prompt() {
         rig.agent.clear_queues(),
         (vec![], vec![]),
         "nothing is left for the next prompt"
-    );
-}
-
-/// Reads `events` up to the next settle.
-async fn settled(events: &mut AgentEvents) {
-    while let Some(event) = events.recv().await {
-        if matches!(event, AgentEvent::AgentSettled { .. }) {
-            return;
-        }
-    }
-}
-
-/// The second run starts the moment the first has settled, before the pump need have written that line: both settles are
-/// written, each once, after its own run's end.
-#[tokio::test]
-async fn each_run_settles_once_in_order_even_when_a_follow_up_starts_after_it() {
-    let (mut rig, _mock) = mock_rig(vec![Reply::Text("one".into()), Reply::Text("two".into())]).await;
-    let mut events = rig.agent.subscribe();
-    let agent = rig.agent.clone();
-    let follow_up = tokio::spawn(async move {
-        settled(&mut events).await;
-        agent.start(UserMessage::new("and then"));
-        // Keeps pulling until the second run settles: the agent waits for its subscribers.
-        settled(&mut events).await;
-    });
-    rig.client.send(r#"{"type":"prompt","message":"first"}"#).await;
-    let mut lines = rig.client.until_settled().await;
-    lines.extend(rig.client.until_settled().await);
-    follow_up.await.expect("follow-up task");
-    let ends: Vec<&str> = kinds(&lines)
-        .into_iter()
-        .filter(|kind| matches!(*kind, "agent_start" | "agent_end" | "agent_settled"))
-        .collect();
-    assert_eq!(
-        ends,
-        [
-            "agent_start",
-            "agent_end",
-            "agent_settled",
-            "agent_start",
-            "agent_end",
-            "agent_settled"
-        ]
     );
 }

@@ -93,8 +93,6 @@ async fn calls_on_a_dying_server(end_broken: EndBroken) {
         let end = call.await.expect("a call");
         assert_ne!(end, End::Closed { healthy: true }, "a working connection was closed");
     }
-    // The dead connection is gone, so the next call gets a new one.
-    assert_eq!(server.call(end_broken).await, End::Answered, "the server is back");
 }
 
 #[test]

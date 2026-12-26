@@ -274,24 +274,6 @@ mod tests {
         assert!(names.contains(&"mcp__fake__echo".to_owned()), "{names:?}");
     }
 
-    /// The cache an earlier process left for the server of [`write_mcp_json`]: its fingerprint is the SHA-256 the file format
-    /// fixes for that entry. The server does not exist, so its tool can only come from the cache.
-    #[tokio::test]
-    async fn a_server_with_a_fresh_cache_offers_its_tools_without_being_started() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_mcp_json(dir.path(), "/nonexistent/never-run");
-        let cache = dir.path().join(MCP_CACHE_DIR);
-        std::fs::create_dir(&cache).expect("cache dir");
-        let listed = serde_json::json!({
-            "fingerprint": "3aac20b77773acda97af416d4abdc9af45e49e218166b472ea4f6c7f0c2ea6a1",
-            "tools": [{"name": "echo", "description": "Echo.", "input_schema": {"type": "object"}}],
-        });
-        std::fs::write(cache.join("fake.json"), listed.to_string()).expect("cache");
-        let mcp = setup(&Env::fixed::<&str, &str>([]), dir.path()).await;
-        let names: Vec<String> = mcp.tools.iter().map(|t| t.definition().name).collect();
-        assert_eq!(names, ["mcp__fake__echo"]);
-    }
-
     #[tokio::test]
     async fn missing_mcp_json_yields_no_tools() {
         let dir = tempfile::tempdir().expect("tempdir");

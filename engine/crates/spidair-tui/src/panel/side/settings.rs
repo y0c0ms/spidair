@@ -618,8 +618,7 @@ impl SettingsSide {
         let Some(at) = self.page.cursor_row().and_then(pins::position) else {
             return false;
         };
-        let before = pins::paths(self.page.rows());
-        let mut folders = before.clone();
+        let mut folders = pins::paths(self.page.rows());
         if at >= folders.len() {
             return false;
         }
@@ -651,7 +650,9 @@ impl SettingsSide {
             self.page.select_row(index);
         }
         self.request = Some(ViewRequest::SaveSetting {
-            save: SaveKey::Pins { before },
+            save: SaveKey::Setting {
+                path: pins::PINS_KEY.iter().map(|key| (*key).to_owned()).collect(),
+            },
             value: Value::Array(folders.into_iter().map(Value::String).collect()),
         });
         true

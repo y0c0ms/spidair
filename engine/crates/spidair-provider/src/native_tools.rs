@@ -619,14 +619,6 @@ mod tests {
         assert_eq!(copy.declared, [def("read")]);
         assert_eq!(copy.changes.len(), 1);
         assert_eq!(copy.changes[0].anchor, Some(turn(3)), "it stays at its turn");
-        let turns = [turn(1), turn(2), turn(3), turn(4), turn(6)];
-        let next = state.resolve(Some("copy"), &defs, &turns, Some(&seed));
-        assert_eq!(next.changes.len(), 1);
-        assert_eq!(
-            next.changes[0].anchor,
-            Some(turn(3)),
-            "and with the copy's next request, whose cached prefix holds it there"
-        );
         let seed = part("copy", &["copy"], Vec::new());
         let seed = ToolLoads { generation: 2, ..seed };
         let back = state.resolve(Some("copy"), &defs, &[turn(1), turn(5)], Some(&seed));
@@ -636,34 +628,6 @@ mod tests {
             Some(turn(5)),
             "declared again with this request"
         );
-    }
-
-    #[test]
-    fn a_copy_keeps_a_mode_tool_at_its_turn_beside_a_load_the_file_holds() {
-        let state = ToolChanges::default();
-        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
-        let planning = [def("read"), def("propose_plan")];
-        state.resolve(Some("s"), &planning, &[turn(1), turn(2)], None);
-        let defs = [def("read"), def("propose_plan"), def("web_search")];
-        state.resolve(Some("s"), &defs, &[turn(1), turn(2), result("t3")], None);
-        let seed = part("copy", &["s"], vec![load(Some(result("t3")), &["web_search"])]);
-        let turns = [turn(1), turn(2), result("t3"), turn(4)];
-        let copy = state.resolve(Some("copy"), &defs, &turns, Some(&seed));
-        assert_eq!(copy.changes.len(), 2);
-        assert_eq!(copy.changes[0].anchor, Some(turn(2)));
-        assert_eq!(copy.changes[0].added, [def("propose_plan")]);
-        assert_eq!(copy.changes[1].anchor, Some(result("t3")));
-        assert_eq!(copy.changes[1].added, [def("web_search")]);
-    }
-
-    #[test]
-    fn a_session_that_is_no_part_of_the_last_one_declares_the_list_of_its_own_file() {
-        let state = ToolChanges::default();
-        state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1)], None);
-        let seed = part("unrelated", &[], Vec::new());
-        let opened = state.resolve(Some("unrelated"), &[def("read")], &[turn(8)], Some(&seed));
-        assert_eq!(opened.declared, [def("read")]);
-        assert!(opened.changes.is_empty(), "nothing of the last session is withdrawn");
     }
 
     #[test]

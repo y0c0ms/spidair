@@ -1298,25 +1298,24 @@ impl FilesView {
             self.already_pinned = true;
             return true;
         }
-        let before = self.pins.clone();
         self.pins.push(dir);
         self.rebuild_roots();
-        self.save_pins(&before);
+        self.save_pins();
         true
     }
 
     /// `x`, the `− unpin` button and a right click: unpins the pinned folder `path`, and the root it was lights the session instead.
     fn unpin(&mut self, path: &Path) -> bool {
-        let before = self.pins.clone();
+        let before = self.pins.len();
         self.pins.retain(|pin| pin.as_path() != path);
-        if self.pins.len() == before.len() {
+        if self.pins.len() == before {
             return false;
         }
         if self.lit.as_deref() == Some(path) {
             self.lit = Some(self.session.clone());
         }
         self.rebuild_roots();
-        self.save_pins(&before);
+        self.save_pins();
         true
     }
 
@@ -1331,10 +1330,9 @@ impl FilesView {
         if to >= self.pins.len() {
             return false;
         }
-        let before = self.pins.clone();
         self.pins.swap(at, to);
         self.rebuild_roots();
-        self.save_pins(&before);
+        self.save_pins();
         true
     }
 
@@ -1344,13 +1342,22 @@ impl FilesView {
         self.pins.iter().position(|pin| pin.as_path() == lit)
     }
 
-    /// Asks the app to save the pins in the settings (`files.pins`), in their order; they were `before`.
-    fn save_pins(&mut self, before: &[PathBuf]) {
-        let texts =
-            |pins: &[PathBuf]| -> Vec<String> { pins.iter().map(|pin| pin.to_string_lossy().into_owned()).collect() };
+    /// Asks the app to save the pins in the settings (`files.pins`), in their order.
+    fn save_pins(&mut self) {
+        let value = Value::Array(
+            self.pins
+                .iter()
+                .map(|pin| Value::String(pin.to_string_lossy().into_owned()))
+                .collect(),
+        );
         self.request = Some(ViewRequest::SaveSetting {
-            save: SaveKey::Pins { before: texts(before) },
-            value: texts(&self.pins).into(),
+            save: SaveKey::Setting {
+                path: crate::settings::pins::PINS_KEY
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+            },
+            value,
         });
     }
 

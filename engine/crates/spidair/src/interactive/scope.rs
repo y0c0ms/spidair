@@ -5,9 +5,8 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use spidair_types::Model;
-use spidair_types::settings_file::{self, FileKind};
 
 use crate::config::enabled_ids;
 
@@ -73,20 +72,28 @@ pub(super) fn session_scope(enabled: Option<&[String]>, ids: &[String]) -> Optio
     (has_available && !all_available).then(|| list.to_vec())
 }
 
-/// `enabledModels` in the settings file as Pi writes it: `None` removes the key (all models), a list sets it. `patterns` is
-/// asked while the file is locked, so of two writers the later one has the later answer. Returns that answer.
-pub(super) fn save_settings(
-    file: &Path,
-    patterns: impl FnOnce() -> Result<Option<Vec<String>>, String>,
-) -> Result<Option<Vec<String>>, String> {
-    settings_file::change_object(file, FileKind::Settings, |settings| {
-        let patterns = patterns()?;
-        match &patterns {
-            Some(list) => settings.insert(KEY.into(), json!(list)),
-            None => settings.remove(KEY),
+/// `enabledModels` in the settings file as Pi writes it: `None` removes the key (all models), a list sets it.
+pub(super) fn save_settings(file: &Path, patterns: Option<&[String]>) -> Result<(), String> {
+    let mut value = match std::fs::read_to_string(file) {
+        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return Err("settings.json is not a JSON object; nothing was changed".into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Value::Object(map) = &mut value {
+        match patterns {
+            Some(list) => map.insert(KEY.into(), json!(list)),
+            None => map.remove(KEY),
         };
-        Ok(patterns)
-    })
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(file, text).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -123,8 +130,6 @@ mod tests {
         );
         assert_eq!(panel_models(all, None).len(), 3, "no scope: everything");
     }
-
-    use serde_json::Value;
 
     use super::*;
 
@@ -194,13 +199,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         std::fs::write(&file, "{\"defaultProvider\": \"p\"}").unwrap();
-        save_settings(&file, || Ok(Some(ids(&["p/a"])))).unwrap();
+        save_settings(&file, Some(&ids(&["p/a"]))).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             text,
             "{\n  \"defaultProvider\": \"p\",\n  \"enabledModels\": [\n    \"p/a\"\n  ]\n}\n"
         );
-        save_settings(&file, || Ok(None)).unwrap();
+        save_settings(&file, None).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(value, json!({"defaultProvider": "p"}));
     }
@@ -211,8 +216,8 @@ mod tests {
         let file = dir.path().join("settings.json");
         std::fs::write(&file, "[1]").unwrap();
         assert_eq!(
-            save_settings(&file, || Ok(Some(ids(&["p/a"])))).unwrap_err(),
-            format!("{} is not a JSON object; nothing was changed", file.display())
+            save_settings(&file, Some(&ids(&["p/a"]))).unwrap_err(),
+            "settings.json is not a JSON object; nothing was changed"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1]");
     }

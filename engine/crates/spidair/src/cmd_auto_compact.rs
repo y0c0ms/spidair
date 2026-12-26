@@ -14,7 +14,6 @@ use spidair::config::Env;
 use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
 use spidair_types::Model;
-use spidair_types::settings_file::{self, FileKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 const NAMESPACE: &str = "auto-compact";
@@ -168,10 +167,37 @@ pub(crate) fn saved_tokens(file: &Path) -> Option<u64> {
 /// Saves the size (None: Pi's default) under `auto-compact.tokens` in the user settings file, keeping the other keys
 /// (Node's `saveConfigValue`). A file that is not a JSON object is not overwritten.
 pub(crate) fn save_tokens(file: &Path, tokens: Option<u64>) -> Result<(), String> {
-    settings_file::change_object(file, FileKind::Settings, |all| {
-        settings_file::set_path(all, &[NAMESPACE, KEY], tokens.map_or(Value::Null, Value::from));
-        Ok(())
-    })
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut all = match text {
+        None => Map::new(),
+        Some(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => return Err("config is not an object".into()),
+            Err(e) => return Err(e.to_string()),
+        },
+    };
+    let mut mine = all
+        .get(NAMESPACE)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    mine.insert(KEY.into(), tokens.map_or(Value::Null, Value::from));
+    all.insert(NAMESPACE.into(), Value::Object(mine));
+    write_json(file, &Value::Object(all))
+}
+
+/// Writes `value` as Node does (two-space JSON and a newline), creating the dir first.
+fn write_json(file: &Path, value: &Value) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(file, text).map_err(|e| e.to_string())
 }
 
 /// `provider/id`, the key of a model in `compaction.modelOverrides`.
@@ -277,10 +303,17 @@ pub(crate) fn apply_settings(
 /// Applies the threshold to the agent's `settings.json` (Node's `writeAutoCompactSettings`). A missing file is an empty
 /// object; one that is not a JSON object is not overwritten.
 pub(crate) fn write_agent_settings(agent_dir: &Path, tokens: Option<u64>, models: &[Model]) -> Result<(), String> {
-    settings_file::change_object(&agent_dir.join("settings.json"), FileKind::Settings, |settings| {
-        *settings = apply_settings(settings, tokens, models)?;
-        Ok(())
-    })
+    let file = agent_dir.join("settings.json");
+    let settings = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(Value::Object(map)) => map,
+            _ => return Err(format!("{} must hold a JSON object", file.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let out = apply_settings(&settings, tokens, models)?;
+    write_json(&file, &Value::Object(out))
 }
 
 fn notify(ui: &UnboundedSender<UiRequest>, text: impl Into<String>, level: Level) {

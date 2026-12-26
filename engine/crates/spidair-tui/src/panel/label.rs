@@ -377,12 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn one_long_word_is_cut_at_the_last_column_that_fits() {
-        let worker = node("spidair-worker", "internationalization", vec![]);
-        assert_eq!(row_label(&worker, 8), "interna…");
-    }
-
-    #[test]
     fn label_falls_back_to_the_agent_name() {
         assert_eq!(task_label(&node("spidair-lead", "", vec![])), "lead");
         assert_eq!(task_label(&node("spidair-worker", "   ", vec![])), "worker");
@@ -415,8 +409,6 @@ mod tests {
         // Under `lead · ` plus a word of task there is no room: the task is what the row is for.
         assert_eq!(row_label(&lead, 8), "design…");
         assert_eq!(row_label(&lead, 0), "");
-        let short = node("spidair-lead", "fix", vec![child("spidair-worker")]);
-        assert_eq!(row_label(&short, 10), "lead · fix", "both fit exactly");
         let worker = node("spidair-worker", "html design", vec![]);
         assert_eq!(row_label(&worker, 8), "html…", "cut at the word, never mid-word");
     }

@@ -1556,19 +1556,6 @@ pub(crate) mod tests {
     async fn a_child_gets_no_herdr_variables() {
         // The parent's pane is not the child's: a HERDR_* variable given to the child, or inherited from this process,
         // must not reach it.
-        // This process inherited none for sure (CI has none), so the test runs again in a process that did.
-        if std::env::var_os("SPIDAIR_TEST_HERDR_PARENT").is_none() {
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["child::tests::a_child_gets_no_herdr_variables", "--exact"])
-                .env("SPIDAIR_TEST_HERDR_PARENT", "1")
-                .env("HERDR_PANE_ID", "w1:p1")
-                .env("HERDR_ENV", "1")
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&run.stdout);
-            assert!(run.status.success() && text.contains("1 passed"), "{text}");
-            return;
-        }
         let mut cmd = fake("env");
         cmd.env = vec![
             ("HERDR_PANE_ID".into(), "w5:p2J".into()),
@@ -1669,11 +1656,6 @@ pub(crate) mod tests {
                 );
             }
             "where" => agent_end(&std::env::current_dir().unwrap().display().to_string(), "stop"),
-            // reports the system prompt it was started with
-            "system prompt" => {
-                let mut args = std::env::args().skip_while(|a| !a.ends_with("system-prompt"));
-                agent_end(&args.nth(1).unwrap_or_default(), "stop");
-            }
             "exit" => {
                 eprint!("{}TAIL", "x".repeat(3000));
                 std::process::exit(3);

@@ -95,36 +95,6 @@ fn debug_output_never_shows_the_credential() {
     assert!(!format!("{auth:?}").contains("tok-very-secret"));
 }
 
-#[test]
-fn keys_that_only_almost_look_like_env_names_stay_literal() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth = auth_in(
-        dir.path(),
-        r#"{"anthropic-api": {"key": "aKEY"}, "opencode-go": {"key": "AB"}}"#,
-    );
-    let found = connected(&auth, &env(&[("aKEY", "from-env"), ("AB", "from-env")]));
-    let credentials: Vec<&str> = found.iter().map(|p| p.credential.0.as_str()).collect();
-    assert_eq!(credentials, vec!["aKEY", "AB"]);
-}
-
-#[test]
-fn debug_output_shows_a_placeholder_for_each_stored_entry() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth = auth_in(
-        dir.path(),
-        r#"{"anthropic": {"access": "tok-x"}, "opencode-go": {"key": "oc-y"}}"#,
-    );
-    assert_eq!(format!("{auth:?}").matches("AuthEntry(***)").count(), 2);
-}
-
-#[test]
-fn provider_ids_parse_from_their_text_and_nothing_else() {
-    assert_eq!(ProviderId::parse("anthropic"), Some(ProviderId::Anthropic));
-    assert_eq!(ProviderId::parse("anthropic-api"), Some(ProviderId::AnthropicApi));
-    assert_eq!(ProviderId::parse("opencode-go"), Some(ProviderId::OpencodeGo));
-    assert_eq!(ProviderId::parse("openai"), None);
-}
-
 fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }

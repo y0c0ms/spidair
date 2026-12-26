@@ -24,7 +24,6 @@ mod path_dirs;
 mod provider;
 mod repair;
 mod replace;
-pub mod settings_file;
 mod startup_notice;
 pub mod startup_steps;
 mod startup_trace;

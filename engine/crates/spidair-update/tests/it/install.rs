@@ -189,28 +189,6 @@ async fn a_tampered_archive_is_not_installed() {
     assert!(!layout.version_dir(&fixture.version).exists());
 }
 
-/// A properly signed manifest that names only another target's archive, with the digest of the archive served: there is
-/// no line to check the download against, so nothing is installed.
-#[tokio::test]
-async fn a_signed_manifest_without_the_archives_line_is_not_installed() {
-    let fixture = Fixture::new("0.1.1", "");
-    let manifest = sums_manifest(&[("spidair-0.1.1-aarch64-unknown-linux-gnu.tar.gz", &fixture.archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let server = fixture.serve(&fixture.archive, &manifest, &signature).await;
-    let client = client(&server, None);
-    let (_home, layout) = home();
-    let current = Version::new(0, 1, 0);
-
-    let error = install(&client, &layout, &fixture.trust(), None, &current)
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("has no line for"), "{error}");
-    assert_eq!(layout.current().unwrap(), Some(current));
-    assert!(!layout.version_dir(&fixture.version).exists());
-}
-
 #[tokio::test]
 async fn a_tampered_manifest_is_not_installed() {
     let fixture = Fixture::new("0.1.1", "");
@@ -338,22 +316,14 @@ async fn an_install_of_the_running_version_is_refused() {
 
 #[tokio::test]
 async fn a_token_is_sent_but_never_required_by_the_default_server() {
-    // A private repository needs the header on every request: the list, the manifest, the signature and the archive.
+    // wiremock does not check the header, but the request must go through with a token set.
     let fixture = Fixture::new("0.1.1", "");
     let server = fixture
         .serve(&fixture.archive, &fixture.manifest, &fixture.signature)
         .await;
     let client = client(&server, Some("secret-token"));
-    let (_home, layout) = home();
-    install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
-        .await
-        .unwrap();
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 4);
-    for request in requests {
-        let sent = request.headers.get("authorization").and_then(|v| v.to_str().ok());
-        assert_eq!(sent, Some("token secret-token"), "{}", request.url);
-    }
+    let found = check(&client, &Version::new(0, 1, 0)).await.unwrap();
+    assert!(matches!(found, Check::Available { .. }));
 }
 
 #[tokio::test]

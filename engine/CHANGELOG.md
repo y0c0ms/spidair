@@ -9,14 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
-- prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
-- lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
-- settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).
-- tests: 42 tests of the subagents, rpc, mcp and update crates that could not fail now fail when the code breaks; an update whose signed manifest does not name the archive is now tested to be refused (engine/test-audit-subagents-rpc)
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
-- tests: the usage fetch errors, rate-limit windows and env names, and the labelled lazy-tool trigger set run in Rust (engine/rescue-tests)
-- mcp: an error of an MCP server no longer carries the query string of its URL, where some servers take their key: it went to the model with a failed tool call, and into the /mcp panel's notice (engine/mcp-notice-url-secret)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)
 - approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)
 - repository: the old Node version of spidair is removed; an archive of it is kept (docs/LEGACY-NODE.md). The `install.sh` of the engine no longer makes `spidair-node` (engine/retire-node).

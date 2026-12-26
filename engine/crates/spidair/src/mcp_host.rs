@@ -477,7 +477,5 @@ mod tests {
         let error = data.servers[0].error.clone().expect("the failure is shown");
         assert!(!error.contains("SECRET-URL-9"), "{error}");
         assert!(error.contains("127.0.0.1:1/mcp"), "{error}");
-        // The reconnect's notice is on the panel too.
-        assert!(!format!("{data:?}").contains("SECRET-URL-9"), "{data:?}");
     }
 }

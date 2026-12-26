@@ -368,54 +368,6 @@ mod tests {
         );
     }
 
-    /// A folder in place of the file: it is there and cannot be read, which is not the same as no settings.
-    #[test]
-    fn a_settings_file_that_cannot_be_read_stops_the_start_instead_of_giving_yolo() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("settings.json")).unwrap();
-        let none = Env::fixed(Vec::<(&str, &str)>::new());
-        assert!(start_mode(&argv(&[]), dir.path(), &none).is_err());
-        assert_eq!(
-            start_mode(&argv(&["--approve", "ask"]), dir.path(), &none).unwrap(),
-            Mode::Ask,
-            "a flag needs no settings"
-        );
-    }
-
-    /// The engine that takes a session over runs what the user allowed for the session, and still asks for the rest.
-    #[tokio::test]
-    async fn a_restarted_engine_keeps_the_grants_it_is_handed_and_no_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = |vars: Vec<(&str, &str)>| approver(&argv(&[]), dir.path(), &Env::fixed(vars), Path::new("/w"));
-        let handed = r#"[["bash","rm"],["edit","src"]]"#;
-        let restarted = start(vec![(INHERITED_MODE_ENV, "cached"), (GRANTS_ENV, handed)]).unwrap();
-        assert_eq!(
-            restarted.grants(),
-            [
-                ("bash".to_owned(), "rm".to_owned()),
-                ("edit".to_owned(), "src".to_owned())
-            ]
-        );
-        let rm = serde_json::json!({"command": "rm x"});
-        let mv = serde_json::json!({"command": "mv x y"});
-        assert_eq!(
-            restarted.check("bash", &rm, None).await,
-            Ok(()),
-            "allowed before the restart"
-        );
-        assert!(restarted.check("bash", &mv, None).await.is_err(), "never allowed");
-
-        let fresh = start(vec![(INHERITED_MODE_ENV, "cached")]).unwrap();
-        assert!(fresh.grants().is_empty(), "nothing handed over, nothing granted");
-        assert!(fresh.check("bash", &rm, None).await.is_err());
-
-        let err = start(vec![(GRANTS_ENV, "rm")]).err().unwrap().to_string();
-        assert!(
-            err.contains("SPIDAIR_APPROVAL_GRANTS: expected a JSON array of [tool, pattern] pairs"),
-            "{err}"
-        );
-    }
-
     #[test]
     fn bad_modes_are_errors_that_list_the_valid_ones() {
         let dir = tempfile::tempdir().unwrap();

@@ -126,7 +126,7 @@ fn a_rerun_rewrites_nothing_and_leaves_the_sources_alone() {
     let mine: Vec<PathBuf> = h
         .snapshot()
         .into_iter()
-        .filter(|(path, _)| path.starts_with(&h.agent) && path.extension().is_some_and(|end| end == "json"))
+        .filter(|(path, _)| path.starts_with(&h.agent))
         .map(|(path, _)| path)
         .collect();
     let (code, out) = h.run(&opts(Some("pi"), true, &[], KEEP));
@@ -215,7 +215,7 @@ fn a_broken_models_json_is_refused_and_nothing_is_written() {
     let (code, out) = h.run(&opts(Some("pi"), true, &[], REPLACE));
     assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains("models.json is not a JSON object (line 1); nothing was changed"),
+        out.contains("error: models.json is not a JSON object; left untouched"),
         "{out}"
     );
     assert_eq!(h.models_text(), "{ not json");

@@ -7,10 +7,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
-use spidair_types::settings_file::{self, FileKind};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
@@ -173,12 +172,6 @@ impl Store {
         let Value::Object(entries) = value else {
             return Err(format!("Invalid trust store {shown}: expected an object"));
         };
-        self.decisions(entries)
-    }
-
-    /// The entries of the store, each checked to be a decision.
-    fn decisions(&self, entries: Map<String, Value>) -> Result<BTreeMap<String, Option<bool>>, String> {
-        let shown = self.path.display();
         let mut data = BTreeMap::new();
         for (key, value) in entries {
             let decision = match value {
@@ -211,20 +204,23 @@ impl Store {
         Ok(None)
     }
 
-    /// Writes the updates in order into the store as the file is now: each folder's old key is replaced, a `None` decision
-    /// removes it (Pi's `setMany`).
+    /// Writes the updates in order: each folder's old key is replaced, a `None` decision removes it (Pi's `setMany`).
     fn set_many(&self, updates: &[(PathBuf, Option<bool>)]) -> Result<(), String> {
-        settings_file::change_object(&self.path, FileKind::Settings, |data| {
-            self.decisions(data.clone())?;
-            for (path, decision) in updates {
-                let key = canonical(path).to_string_lossy().into_owned();
-                match decision {
-                    Some(trusted) => data.insert(key, Value::Bool(*trusted)),
-                    None => data.remove(&key),
-                };
+        let mut data = self.read()?;
+        for (path, decision) in updates {
+            let key = canonical(path).to_string_lossy().into_owned();
+            data.remove(&key);
+            if let Some(trusted) = decision {
+                data.insert(key, Some(*trusted));
             }
-            Ok(())
-        })
+        }
+        let shown = self.path.display();
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{shown}: {e}"))?;
+        }
+        let mut text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+        text.push('\n');
+        std::fs::write(&self.path, text).map_err(|e| format!("{shown}: {e}"))
     }
 }
 

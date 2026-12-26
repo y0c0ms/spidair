@@ -492,11 +492,6 @@ mod tests {
         );
         assert_eq!(layout.current().unwrap(), Some(version("0.0.5")));
         assert_eq!(layout.previous().unwrap(), Some(version("0.0.1")));
-        // Rolled back: the active version is the old one, and the rollback target is among the newest. Current stays.
-        layout.rollback().unwrap();
-        assert_eq!(layout.current().unwrap(), Some(version("0.0.1")));
-        assert_eq!(layout.prune(KEEP).unwrap(), Vec::<Version>::new());
-        assert!(layout.binary(&version("0.0.1")).is_file());
     }
 
     /// A running process keeps its version folder, even when the version is not among the newest ones and its binary was

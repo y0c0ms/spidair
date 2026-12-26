@@ -800,7 +800,9 @@ fn the_pin_button_pins_the_folder_shown_and_asks_the_app_to_save_the_list() {
     assert_eq!(
         v.take_request(),
         Some(ViewRequest::SaveSetting {
-            save: SaveKey::Pins { before: Vec::new() },
+            save: SaveKey::Setting {
+                path: vec!["files".to_owned(), "pins".to_owned()]
+            },
             value: serde_json::json!([d.path().join("sub").to_string_lossy()]),
         })
     );

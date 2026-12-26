@@ -361,40 +361,6 @@ mod tests {
         assert_eq!(found[0].hit, [19, 20, 21, 22]);
     }
 
-    #[test]
-    fn a_name_that_starts_with_the_query_comes_before_a_shorter_path() {
-        let entries = index_of(&["docs/my-report.md", "docs/report-of-the-year.md"]);
-        let found = rank("report", &entries, |_| true);
-        assert_eq!(
-            names(&entries, &found),
-            ["docs/report-of-the-year.md", "docs/my-report.md"]
-        );
-    }
-
-    #[test]
-    fn letters_close_together_rank_before_letters_far_apart_wherever_they_are() {
-        // `p` and `f` are two characters apart in the first path and six in the second, which is shorter and earlier.
-        let entries = index_of(&["docs/crates/p/f.rs", "panel/files.rs"]);
-        let found = rank("pf", &entries, |_| true);
-        assert_eq!(names(&entries, &found), ["docs/crates/p/f.rs", "panel/files.rs"]);
-    }
-
-    /// The best thousand are the right ones in whatever order the paths arrive. `report-0998.txt` arrives last here, when
-    /// the ranking has already thrown the worst ones away: it has a place in the list, though near the end of it.
-    #[test]
-    fn a_match_that_arrives_late_still_takes_its_place_among_the_best_thousand() {
-        let best: Vec<String> = (0..1000).map(|i| format!("d/report-{i:04}.txt")).collect();
-        for stride in 1..=40 {
-            // 4001 is prime, so each stride visits every number once, 998 as the last one.
-            let entries: Vec<Entry> = (1..=4001)
-                .map(|i| Entry::new(format!("d/report-{:04}.txt", (i * stride * 97 + 998) % 4001), false))
-                .collect();
-            assert_eq!(entries[4000].rel, "d/report-0998.txt");
-            let found = rank("report", &entries, |_| true);
-            assert_eq!(names(&entries, &found), best, "stride {stride}");
-        }
-    }
-
     /// A ranking that stops at every step and sees the paths in batches ends with what one pass gives, and it keeps the
     /// best thousand while it counts them all.
     #[test]

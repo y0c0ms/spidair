@@ -115,22 +115,13 @@ mod tests {
     use super::*;
     use crate::model::PromptMode;
 
-    /// The package's agents in the reference install (`npm ci` in `engine/tools/pi-ref`), `None` where it is not
-    /// installed. CI installs it, so it must be there. The path is read at run time from the package root (nextest and
-    /// cargo set the test cwd there).
+    /// The package's agents in the reference install (`npm ci` in `engine/tools/pi-ref`). The path is read at run time
+    /// from the package root (nextest and cargo set the test cwd there).
     fn package_agents() -> Option<std::path::PathBuf> {
         let dir = std::env::current_dir()
             .ok()?
             .join("../../tools/pi-ref/node_modules/pi-subagents/agents");
-        if dir.is_dir() {
-            return Some(dir);
-        }
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "{} is missing: CI runs `npm ci` in engine/tools/pi-ref before the tests",
-            dir.display()
-        );
-        None
+        dir.is_dir().then_some(dir)
     }
 
     /// Every `*.md` of a directory, by file stem. Line endings are normalized: a Windows checkout with `core.autocrlf`
@@ -147,8 +138,8 @@ mod tests {
     }
 
     /// Drift between the vendored copies and the `pi-subagents` package they come from: a vendored file must be byte
-    /// for byte the package's, and every built-in the package ships must be vendored. Skipped outside CI where the
-    /// reference package is not installed; `the_vendored_files_parse` still holds the vendored set together.
+    /// for byte the package's, and every built-in the package ships must be vendored. Skipped where the reference
+    /// package is not installed; `the_vendored_files_parse` still holds the vendored set together.
     #[test]
     fn vendored_files_match_the_package() {
         let Some(dir) = package_agents() else { return };

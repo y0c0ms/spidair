@@ -43,15 +43,20 @@ impl PdfView {
             self.error = Some(format!("not saved: {e}"));
             return;
         }
+        let disk = match highlight::load_if_there(&path) {
+            Ok(disk) => disk.unwrap_or_else(|| self.synced.clone()),
+            Err(e) => {
+                self.error = Some(format!("not saved: {e}"));
+                return;
+            }
+        };
         let ours = self.notes_now();
-        let written = highlight::change(&path, |disk| {
-            let disk = disk.unwrap_or_else(|| self.synced.clone());
-            let out = notes_sync::apply(&self.synced, &ours, disk.clone());
-            // A click that only selects changes nothing, and the file is not written for it.
-            (out != disk).then_some(out)
-        });
-        if let Err(e) = written {
-            self.error = Some(format!("not saved: {e}"));
+        let out = notes_sync::apply(&self.synced, &ours, disk.clone());
+        // A click that only selects changes nothing, and the file is not written for it.
+        if out != disk
+            && let Err(e) = highlight::save(&path, &out)
+        {
+            self.error = Some(e);
             return;
         }
         self.synced = ours;

@@ -7,13 +7,13 @@
 //! touching it for [`LOCK_STALE`]) and replaces the file atomically with mode 0600 — the rules `spidair/src/oauth.rs`
 //! follows for the engine's own logins. Messages name the provider, never a token.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
-use spidair_types::settings_file::{FileKind, write_whole};
 use spidair_types::{CancelToken, Secret};
 
 use super::excerpt;
@@ -374,10 +374,25 @@ fn read_store(path: &Path) -> Result<Map<String, Value>, SearchError> {
     }
 }
 
-/// Replaces `path` by `map` in one rename, readable by the owner only. The caller holds the lock.
+/// Writes `map` to `path` atomically (a temp file in the same folder, then a rename), readable by the owner only.
 fn write_store(path: &Path, map: &Map<String, Value>) -> Result<(), SearchError> {
-    let text = format!("{:#}", Value::Object(map.clone()));
-    write_whole(path, &text, FileKind::Secret).map_err(|e| store_error(&e))
+    let text = serde_json::to_string_pretty(map).map_err(|e| SearchError::Unavailable(format!("auth.json: {e}")))?;
+    write_file(path, &text)
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), SearchError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| store_error(&e))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(&e))?;
+    tmp.write_all(text.as_bytes()).map_err(|e| store_error(&e))?;
+    tmp.as_file().sync_all().map_err(|e| store_error(&e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600)).map_err(|e| store_error(&e))?;
+    }
+    tmp.persist(path).map_err(|e| store_error(&e.error))?;
+    Ok(())
 }
 
 /// A file failure about `auth.json`, named as such and never carrying a value.

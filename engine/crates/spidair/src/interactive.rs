@@ -1147,7 +1147,6 @@ impl Controls {
     async fn save_setting(&self, save: &SaveKey, value: &Value) {
         let result = match save {
             SaveKey::Setting { path } => cmd_io::save_setting(&self.agent_dir, path, value.clone()),
-            SaveKey::Pins { before } => cmd_io::save_pins(&self.agent_dir, before, value),
             SaveKey::UserSetting { path } => {
                 let saved = cmd_io::save_setting_in(&user_settings_path(&Env::process()), path, value.clone());
                 if saved.is_ok() {

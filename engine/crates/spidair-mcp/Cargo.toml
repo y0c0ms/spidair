@@ -31,7 +31,6 @@ getrandom.workspace = true
 
 [dev-dependencies]
 spidair-testkit.workspace = true
-tokio = { workspace = true, features = ["test-util"] }  # paused time: the 30 s connect limit
 base64.workspace = true
 wiremock.workspace = true
 

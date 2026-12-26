@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spidair_agent::{Agent, AgentConfig};
-use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
+use spidair_testkit::mock_anthropic::Reply;
 
-use super::harness::{Hang, mock_rig, real_provider, start, start_model};
+use super::harness::{Hang, mock_rig, start, start_model};
 
 #[tokio::test]
 async fn get_state_on_a_fresh_session_has_pis_fields() {
@@ -91,42 +91,29 @@ async fn get_last_assistant_text_returns_the_reply() {
 
 #[tokio::test]
 async fn get_session_stats_counts_messages_and_sums_usage() {
-    let mock = MockAnthropic::start(vec![Reply::Text("hello world".into()), Reply::Text("again".into())]).await;
-    // $1 per output token and nothing else, so the cost is the number of output tokens.
-    let mut model = start_model(&mock.base_url());
-    model.cost.output = 1_000_000.0;
-    let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
-    let mut rig = start(agent, &mock.base_url(), None);
-    for prompt in [
-        r#"{"type":"prompt","message":"hi"}"#,
-        r#"{"type":"prompt","message":"more"}"#,
-    ] {
-        rig.client.call_until_settled(prompt).await;
-    }
+    let (mut rig, _mock) = mock_rig(vec![Reply::Text("hello world".into())]).await;
+    rig.client.send(r#"{"type":"prompt","message":"hi"}"#).await;
+    rig.client.until_settled().await;
 
     let messages = rig.client.call(r#"{"type":"get_messages"}"#).await;
+    let usage = messages["data"]["messages"][1]["usage"].clone();
     let stats = rig.client.call(r#"{"id":"st","type":"get_session_stats"}"#).await;
     assert_eq!(stats["command"], "get_session_stats");
     let data = &stats["data"];
     assert_eq!(data["sessionId"], "test-session");
-    assert_eq!(data["userMessages"], 2);
-    assert_eq!(data["assistantMessages"], 2);
+    assert_eq!(data["userMessages"], 1);
+    assert_eq!(data["assistantMessages"], 1);
     assert_eq!(data["toolCalls"], 0);
     assert_eq!(data["toolResults"], 0);
-    assert_eq!(data["totalMessages"], 4);
-    // The mock reports no uncached input and 5 output tokens per reply; the cache split is read off each message.
-    assert_eq!(data["tokens"]["input"], 0);
-    assert_eq!(data["tokens"]["output"], 10);
-    let sum = |key: &str| {
-        [1, 3]
-            .iter()
-            .map(|i| messages["data"]["messages"][*i]["usage"][key].as_u64().expect("usage"))
-            .sum::<u64>()
-    };
-    assert_eq!(data["tokens"]["cacheRead"], sum("cacheRead"));
-    assert_eq!(data["tokens"]["cacheWrite"], sum("cacheWrite"));
-    assert_eq!(data["tokens"]["total"], 10 + sum("cacheRead") + sum("cacheWrite"));
-    assert_eq!(data["cost"], 10.0);
+    assert_eq!(data["totalMessages"], 2);
+    assert_eq!(data["tokens"]["input"], usage["input"]);
+    assert_eq!(data["tokens"]["output"], usage["output"]);
+    let total = ["input", "output", "cacheRead", "cacheWrite"]
+        .iter()
+        .map(|k| usage[*k].as_u64().unwrap_or(0))
+        .sum::<u64>();
+    assert_eq!(data["tokens"]["total"], total);
+    assert!(data["cost"].is_number());
     assert!(data.get("contextUsage").is_none());
 }
 

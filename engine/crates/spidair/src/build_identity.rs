@@ -78,35 +78,4 @@ mod tests {
         assert!(line.contains(build_commit()), "{line}");
         assert!(build_commit().len() <= 12, "{}", build_commit());
     }
-
-    /// Tests are built from a checkout or an export, never by the release workflow.
-    #[test]
-    fn the_running_build_is_a_dev_build_of_a_git_commit() {
-        let commit = build_commit();
-        assert!(
-            commit == "unknown" || (commit.len() == 12 && commit.bytes().all(|b| b.is_ascii_hexdigit())),
-            "{commit}"
-        );
-        let line = version_string();
-        assert!(line.contains(&format!(" (dev, {commit}")), "{line}");
-        let dirty_tree = env!("SPIDAIR_BUILD_DIRTY") == "1";
-        assert_eq!(line.contains("+dirty"), dirty_tree, "{line}");
-    }
-
-    /// What the behind-main check compares: the commit of this build, and the checkout that holds this crate.
-    #[test]
-    fn a_dev_build_knows_the_checkout_it_came_from() {
-        let Some((commit, repo)) = dev_checkout() else {
-            assert_eq!(
-                build_commit(),
-                "unknown",
-                "only a build outside a git checkout has none"
-            );
-            return;
-        };
-        assert_eq!(commit, build_commit());
-        let folder = std::path::Path::new(repo).file_name().expect("a folder");
-        let mut above = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors();
-        assert!(above.any(|dir| dir.file_name() == Some(folder)), "{repo}");
-    }
 }

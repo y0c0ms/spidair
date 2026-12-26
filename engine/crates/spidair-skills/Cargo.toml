@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
-spidair-types.workspace = true
 yaml-rust2.workspace = true
 
 [dev-dependencies]

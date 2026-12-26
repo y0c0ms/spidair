@@ -8,8 +8,7 @@ use common::{Mock, Reply, collect, event, last, model};
 use serde_json::json;
 use spidair_provider::{Auth, BearerToken, MAX_RETRIES, provider_for};
 use spidair_types::{
-    AssistantEvent, CancelToken, RequestWait, Secret, StopReason, StreamRequest, UserMessage, WAIT_TOO_LONG_KEY,
-    WaitReason, ids,
+    AssistantEvent, CancelToken, RequestWait, Secret, StopReason, StreamRequest, UserMessage, WaitReason, ids,
 };
 
 const ANTHROPIC: &str = "anthropic-messages";
@@ -137,12 +136,7 @@ async fn another_providers_retry_after_is_waited_for_up_to_the_longest_wait() {
     let mock = Mock::start(vec![limited()]).await;
     let provider = provider_for(&model(OPENAI, &mock.url), key()).unwrap();
     let events = collect(provider.as_ref(), request(OPENAI, &mock.url, 1)).await;
-    let message = last(&events).0;
-    assert!(
-        message.extra.contains_key(WAIT_TOO_LONG_KEY),
-        "the host is told not to wait for it either"
-    );
-    let text = message.error_message.clone().unwrap();
+    let text = last(&events).0.error_message.clone().unwrap();
     assert!(text.starts_with("Not waiting: usage limit · resumes "), "{text}");
     assert!(text.contains("longest wait of 1 h") && text.contains("429"), "{text}");
     assert!(waits(&events).is_empty(), "{events:?}");

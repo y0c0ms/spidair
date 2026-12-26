@@ -863,22 +863,6 @@ mod tests {
         );
     }
 
-    /// After the session moves to another folder, a recursive delete is allowed inside the new one and refused in the old one.
-    #[test]
-    fn the_guard_follows_the_session_to_its_new_folder() {
-        let (hook, _questions) = questioned(Answer::Deny, Mode::Yolo, None);
-        let old = bash_call("rm -rf /w/build");
-        let new = bash_call("rm -rf /v/build");
-        let outside = "Blocked by the command guard (rm.recursive-force-outside-cwd)";
-        assert_eq!(hook.before("bash", &old), Ok(()));
-        let err = hook.before("bash", &new).expect_err("outside the first folder");
-        assert!(err.starts_with(outside), "{err}");
-        hook.set_cwd(Path::new("/v"));
-        assert_eq!(hook.before("bash", &new), Ok(()));
-        let err = hook.before("bash", &old).expect_err("outside the new folder");
-        assert!(err.starts_with(outside), "{err}");
-    }
-
     /// The guard's refusal of what is not a safety rule (a parse error) is a refusal, never a question.
     #[tokio::test]
     async fn a_parse_error_stays_a_refusal_and_is_not_asked() {

@@ -334,7 +334,6 @@ pub(crate) fn saved_notice(save: &SaveKey, value: &Value) -> String {
         SaveKey::Setting { path } if path.as_slice() == ["jobs", "shell"] => {
             format!("Shell saved: {text}. Takes effect at the next shell start.")
         }
-        SaveKey::Pins { .. } => "Pinned folders saved.".to_owned(),
         SaveKey::Setting { path } => {
             let key = path.join(".");
             format!("Saved {key}: {text}. Takes effect at the next start.")

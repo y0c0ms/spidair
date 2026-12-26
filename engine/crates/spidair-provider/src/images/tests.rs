@@ -157,41 +157,6 @@ fn fitting_the_same_request_twice_gives_the_same_images() {
     assert_eq!(image_data(&first), image_data(&second));
 }
 
-#[test]
-fn turns_without_an_image_do_not_count_towards_the_many_image_limit() {
-    let before = vec![png(2500, 800, 9)];
-    let mut req = request("anthropic-messages", before.clone());
-    req.messages.extend((0..30).map(|_| UserMessage::new("go on").into()));
-    assert_eq!(
-        image_data(&fit_request(req)),
-        before,
-        "one image, in a long conversation"
-    );
-}
-
-#[test]
-fn every_image_of_one_turn_counts_towards_the_many_image_limit() {
-    let images = with_big_image_among(21, png(2500, 800, 9));
-    let mut req = request("anthropic-messages", Vec::new());
-    let blocks: Vec<ContentBlock> = images
-        .into_iter()
-        .map(|data| ContentBlock::image(data, "image/png"))
-        .collect();
-    req.messages.push(UserMessage::new(blocks).into());
-    let req = fit_request(req);
-    let Message::User(UserMessage {
-        content: UserContent::Blocks(blocks),
-        ..
-    }) = &req.messages[0]
-    else {
-        panic!("a user turn with blocks")
-    };
-    let ContentBlock::Image(image) = &blocks[5] else {
-        panic!("the image stays an image")
-    };
-    assert_eq!(size(&image.data), (2000, 640));
-}
-
 /// Every way an image enters a session fits it to `spidair_image::ATTACH` (a paste, `@file`, the read tool, MCP, rpc). Those
 /// limits are within what a request with many images takes, so the 21st image leaves the ones sent before as they were, and
 /// with them the cached prompt (#102).
