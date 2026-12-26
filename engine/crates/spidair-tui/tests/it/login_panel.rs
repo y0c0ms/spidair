@@ -306,3 +306,14 @@ fn llama_swap_not_set_up_says_not_set_and_the_same_help() {
     assert!(text.contains("not set"), "{text}");
     assert_snapshot!("login_llama_swap_not_set_up", text);
 }
+
+/// The open panel follows the host after a logout: the marks and the title are the logins of now.
+#[test]
+fn an_open_panel_takes_the_hosts_logins_of_now() {
+    let mut app = app_with_signed_in(&["OpenAI"]);
+    run_line(&mut app, "/login");
+    assert!(screen(&mut app, 120, 40).contains("stored: OpenAI"));
+    app.handle_ui(UiRequest::SetCommandData(Box::default()), Instant::now());
+    let text = screen(&mut app, 120, 40);
+    assert!(text.contains("stored: none") && text.contains("○ OpenAI"), "{text}");
+}

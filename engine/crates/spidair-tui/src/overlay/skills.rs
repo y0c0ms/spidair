@@ -405,7 +405,16 @@ impl Component for SkillsPanel {
             lines.push(Line::styled("reading the skills…", quiet));
         }
         let rows = usize::from(area.height);
-        let start = window_start(cursor_line, lines.len(), rows);
+        // An install waiting for its second enter: every line wraps to the width, and the window starts at the row asked
+        // about, so the question and the warnings under it are what is on screen.
+        let start = if self.confirm.is_some() {
+            let wrap = |line: &Line<'static>| crate::text::wrap(line, usize::from(area.width).max(1));
+            let above: usize = lines.iter().take(cursor_line).map(|line| wrap(line).len()).sum();
+            lines = lines.iter().flat_map(wrap).collect();
+            above.min(lines.len().saturating_sub(rows))
+        } else {
+            window_start(cursor_line, lines.len(), rows)
+        };
         for (i, line) in lines.iter().skip(start).take(rows).enumerate() {
             buf.set_line(area.x, area.y + u16::try_from(i).unwrap_or(u16::MAX), line, area.width);
         }
@@ -454,14 +463,16 @@ impl SkillsPanel {
                 accent,
             ));
         }
+        // The files to look at first come before the whole list, which may run off the screen.
+        let flagged: Vec<String> = row.files.iter().filter_map(|file| flag(file)).collect();
+        if !flagged.is_empty() {
+            let text = format!("    look first ({}): {}", flagged.len(), flagged.join(", "));
+            lines.push(Line::styled(text, accent));
+        }
         lines.push(Line::styled(
             format!("    files ({}): {}", row.files.len(), row.files.join(", ")),
             quiet,
         ));
-        let flagged: Vec<String> = row.files.iter().filter_map(|file| flag(file)).collect();
-        if !flagged.is_empty() {
-            lines.push(Line::styled(format!("    look first: {}", flagged.join(", ")), accent));
-        }
         lines
     }
 

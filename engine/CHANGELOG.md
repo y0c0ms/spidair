@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- dialogs: an approval is shown ahead of an open report; a cancelled question goes; Tab in the prompt completes with a file open; a drag can end on the tab strip; `/copy` and `/login` follow the session and the logout; the skill install warning is whole; the All tab of `/resume` lists each folder once (engine/fix-m-a-dialogs)
 - tests: 42 tests of the search, fetch, image, text and PDF crates that could not fail now fail when the code breaks (engine/tests-rest-search-pdf)
 - tests: the length a sentence is announced with, the loudness it plays at, and the shell pane's cursor are tested; three branches had landed with these untested (engine/mutation-after)
 - tests: 28 tests of the voice crates that could not fail now fail when the code breaks (engine/tests-rest-voice)

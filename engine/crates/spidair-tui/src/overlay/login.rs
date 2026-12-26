@@ -51,6 +51,15 @@ impl LoginPanel {
         }
     }
 
+    /// The host's answer to a change of the logins (Ctrl+X): the marks follow it, the cursor stays.
+    pub(crate) fn refresh(&mut self, signed_in: &[String], external: &[String]) {
+        let mut state = Self::new(signed_in, external).state;
+        state.filter.clone_from(&self.state.filter);
+        (state.pane, state.group, state.row) = (self.state.pane, self.state.group, self.state.row);
+        self.state = state;
+        self.signed_in = signed_in.to_vec();
+    }
+
     /// The pane state, for tests.
     pub fn state(&self) -> &PaneState<LoginEntry> {
         &self.state

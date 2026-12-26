@@ -422,12 +422,11 @@ impl ResumePanel {
                 .filter(|s| s.cwd == data.folder && matches(&filter, &[&s.title, &s.cwd, &s.id]))
                 .map(Visible::Session)
                 .collect(),
-            Tab::All => data
-                .sessions
-                .iter()
-                .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id]))
-                .map(Visible::Session)
-                .collect(),
+            Tab::All => by_folder(
+                data.sessions
+                    .iter()
+                    .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id])),
+            ),
             Tab::Sesync => data
                 .sesync
                 .iter()
@@ -1160,6 +1159,19 @@ mod tests {
         assert_eq!(in_home("/work/proj", ""), None, "no home");
         assert_eq!(in_home(r"C:\Users\me\proj", r"C:\Users\me").as_deref(), Some(r"~\proj"));
     }
+}
+
+/// The sessions of the All tab: each folder once, under one header, the folders in the order of their newest session.
+fn by_folder<'a>(sessions: impl Iterator<Item = &'a SessionRow>) -> Vec<Visible<'a>> {
+    let mut shown: Vec<&SessionRow> = sessions.collect();
+    let mut folders: Vec<&str> = Vec::new();
+    for session in &shown {
+        if !folders.contains(&session.cwd.as_str()) {
+            folders.push(&session.cwd);
+        }
+    }
+    shown.sort_by_key(|s| folders.iter().position(|folder| *folder == s.cwd));
+    shown.into_iter().map(Visible::Session).collect()
 }
 
 #[cfg(test)]

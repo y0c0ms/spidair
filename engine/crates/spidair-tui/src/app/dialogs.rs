@@ -144,14 +144,50 @@ impl App {
             .push_back((Dialog::Confirm(confirm), Reply::Confirm(reply)));
     }
 
-    /// An input or a list whose requester stopped waiting (a login the browser finished, a question the host answered by
-    /// itself because nobody was there) is not asked any more.
-    fn drop_abandoned(&mut self) {
+    /// Queues an approval. Its 30 s run from the question, not from when it shows, so it goes ahead of a report, which
+    /// only waits to be read. The keys typed just then are held as for a question that comes while the user types: an Enter
+    /// that was to close the report must not allow the call.
+    fn push_approval(&mut self, dialog: Dialog, reply: Reply, now: Instant) {
+        match self
+            .dialogs
+            .iter()
+            .position(|(_, reply)| matches!(reply, Reply::Report))
+        {
+            Some(at) => {
+                if at == 0 {
+                    self.last_typed = Some(now);
+                }
+                self.dialogs.insert(at, (dialog, reply));
+            }
+            None => self.dialogs.push_back((dialog, reply)),
+        }
+    }
+
+    /// A question whose requester stopped waiting (a login the browser finished, a question the host answered by itself
+    /// because nobody was there, a tool call that was cancelled) is not asked any more. True when one went. The id of an
+    /// approval that went is kept, so that the notice of its expiry, which may come after, is still said.
+    pub(super) fn drop_abandoned(&mut self) -> bool {
+        let before = self.dialogs.len();
+        let front = match self.dialogs.front() {
+            Some((_, Reply::Approve(id, ..))) => Some(*id),
+            _ => None,
+        };
+        let gone = &mut self.gone_approval;
         self.dialogs.retain(|(_, reply)| match reply {
             Reply::Input(tx) => !tx.is_closed(),
             Reply::Select(tx) => !tx.is_closed(),
+            Reply::Confirm(tx) => !tx.is_closed(),
+            Reply::Ask(tx) => !tx.is_closed(),
+            Reply::Approve(id, tx, _) => {
+                let closed = tx.is_closed();
+                if closed {
+                    *gone = Some((*id, front == Some(*id)));
+                }
+                !closed
+            }
             _ => true,
         });
+        self.dialogs.len() != before
     }
 
     /// Queues `input` with its placeholder, masked for a secret.
@@ -214,11 +250,13 @@ impl App {
     /// operator may be reading it, and its own deadline decides its fate.
     fn approve_expired(&mut self, id: ApprovalId, now: Instant) {
         let front = |dialogs: &std::collections::VecDeque<(Dialog, Reply)>| matches!(dialogs.front(), Some((_, Reply::Approve(asked, ..))) if *asked == id);
+        // The bridge stops waiting before it says so: the dialog may be gone already.
+        let gone = self.gone_approval.take_if(|(gone, _)| *gone == id);
         // A key pressed for the question that just closed must not answer the one behind it.
-        if front(&self.dialogs) {
+        if gone.is_some_and(|(_, was_front)| was_front) || front(&self.dialogs) {
             self.last_answer = Some((None, now));
         }
-        let mut expired = false;
+        let mut expired = gone.is_some();
         self.dialogs.retain(|(dialog, reply)| {
             let mine =
                 matches!(dialog, Dialog::Approval(_)) && matches!(reply, Reply::Approve(asked, ..) if *asked == id);
@@ -261,6 +299,9 @@ impl App {
     /// The host's command data: the commands' lists, and the rows the Settings tab shows (it keeps its cursor).
     fn set_command_data(&mut self, data: CommandData) {
         self.commands = data;
+        if let Some(crate::overlay::Overlay::Login(panel)) = self.overlay.as_mut() {
+            panel.refresh(&self.commands.login_signed_in, &self.commands.login_external);
+        }
         let rows = self.commands.settings.clone();
         if let Some(settings) = self.side.view_mut::<SettingsSide>() {
             settings.set_rows(rows);
@@ -316,8 +357,7 @@ impl App {
             UiRequest::Ask(request) => self.push_ask(request),
             UiRequest::Approve { id, request, reply } => {
                 let dialog = Dialog::Approval(ApprovalDialog::new(&request));
-                self.dialogs
-                    .push_back((dialog, Reply::Approve(id, reply, request.offers_session)));
+                self.push_approval(dialog, Reply::Approve(id, reply, request.offers_session), now);
             }
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
