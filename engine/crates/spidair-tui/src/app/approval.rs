@@ -278,4 +278,58 @@ mod tests {
         assert_eq!(answer(&DialogOutcome::Selected(0), false), Answer::AllowOnce);
         assert_eq!(answer(&DialogOutcome::Selected(1), false), Answer::Deny);
     }
+
+    /// The approval's 30 s run from the question: a report the user is reading must not hide it until it is refused. An
+    /// Enter pressed to close the report just then allows nothing.
+    #[tokio::test]
+    async fn an_approval_goes_ahead_of_a_report_and_holds_the_typed_keys() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        app.handle_ui(
+            UiRequest::Report {
+                title: "Session".into(),
+                lines: vec!["a line".into()],
+            },
+            now,
+        );
+        let pending = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        assert!(screen(&mut app).contains("rm -rf build"), "the question is in front");
+        press(KeyCode::Enter, &mut app, now + Duration::from_millis(100));
+        assert!(!pending.is_finished(), "an enter meant for the report");
+        press(KeyCode::Char('y'), &mut app, now + Duration::from_secs(5));
+        assert_eq!(pending.await.expect("answered"), Answer::AllowOnce);
+        assert_eq!(app.dialogs(), 1, "the report is still there");
+    }
+
+    /// A call that was cancelled (the run was stopped) takes its question with it.
+    #[tokio::test]
+    async fn the_question_of_a_cancelled_call_goes_at_the_next_tick() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let pending = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        let (reply, answer) = oneshot::channel();
+        app.handle_ui(
+            UiRequest::Confirm {
+                title: "Sure?".into(),
+                message: String::new(),
+                reply,
+            },
+            now,
+        );
+        assert_eq!(app.dialogs(), 2);
+        app.tick(now);
+        assert_eq!(app.dialogs(), 2, "both are waited for");
+        pending.abort();
+        drop(pending.await);
+        drop(answer);
+        app.tick(now);
+        assert_eq!(app.dialogs(), 0);
+        assert!(!screen(&mut app).contains("no answer within"), "nothing timed out");
+    }
 }

@@ -74,7 +74,7 @@ impl App {
         if self.find_takes_keys() && self.find_key(key, now) {
             return None;
         }
-        if self.toggle_focus_key(key) {
+        if self.toggle_focus_key(key, now) {
             return None;
         }
         // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
@@ -106,7 +106,7 @@ impl App {
 
     /// Tab between the side column and the open file view: true when it moved the focus. The buffer being edited
     /// keeps Tab (it is text), so the toggle waits for the view's Nav stage, and a dialog in front keeps the key.
-    fn toggle_focus_key(&mut self, key: KeyEvent) -> bool {
+    fn toggle_focus_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let tab = key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE;
         if !tab
             || !self.edit.is_open()
@@ -119,6 +119,14 @@ impl App {
             self.edit.blur();
             self.side.set_focused(true);
         } else {
+            // From the prompt Tab is the prompt's (a command's completion). From the side column the view has the first
+            // say (a box, or a Tab of its own such as the Files tab's search field).
+            if !self.side.focused() || self.side.modal() {
+                return false;
+            }
+            if self.side_key(key, now) {
+                return true;
+            }
             self.edit.focus();
             self.side.set_focused(false);
         }

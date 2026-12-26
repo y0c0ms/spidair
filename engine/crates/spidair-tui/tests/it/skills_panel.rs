@@ -319,7 +319,7 @@ fn the_confirm_names_the_licence_and_lists_the_files_flagging_scripts_and_non_ma
         "{screen}"
     );
     assert!(
-        screen.contains("look first: scripts/extract.py (script, not .md), notes.txt (not .md)"),
+        screen.contains("look first (2): scripts/extract.py (script, not .md), notes.txt (not .md)"),
         "{screen}"
     );
 }
@@ -339,4 +339,36 @@ fn the_confirm_warns_when_no_licence_was_found() {
         screen.contains("no licence file in the skill or its repository"),
         "{screen}"
     );
+}
+
+/// The files to look at are on screen when the install asks, whole, on a small terminal and far down the list.
+#[test]
+fn the_install_warning_is_whole_and_on_screen_on_a_small_terminal() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    let mut data = shop_data();
+    let mut row = data.shop[0].clone();
+    data.shop = (0..12)
+        .map(|i| {
+            let mut other = row.clone();
+            (other.id, other.name) = (format!("id-{i}"), format!("skill-{i}"));
+            other
+        })
+        .collect();
+    row.license = String::new();
+    row.files = vec!["SKILL.md".into(), "a.txt".into(), "b.txt".into(), "scripts/x.sh".into()];
+    data.shop[4] = row;
+    answer(&mut app, data);
+    press(&mut app, KeyCode::Tab);
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    term.draw(|frame| app.draw(frame)).unwrap();
+    let buf = term.backend().buffer();
+    let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+    for part in ["scripts/x.sh", "look first (3)", "read the terms before", "esc cancels"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
 }

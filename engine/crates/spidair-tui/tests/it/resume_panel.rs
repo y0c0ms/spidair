@@ -724,3 +724,30 @@ fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
         Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
 }
+
+/// The All tab lists each folder once, under one header, whatever order its sessions were used in.
+#[test]
+fn the_all_tab_lists_each_folder_once() {
+    let mut data = without_sesync();
+    let first = data.sessions[0].clone();
+    let mut other = first.clone();
+    (other.id, other.cwd, other.title) = ("other".into(), "/work/elsewhere".into(), "a talk".into());
+    let mut third = first.clone();
+    (third.id, third.title) = ("third".into(), "third".into());
+    data.sessions = vec![first, other, third];
+    let mut app = app(data, "");
+    press(&mut app, KeyCode::Tab);
+    let shown = screen(&mut app);
+    let headers = |folder: &str| {
+        shown
+            .lines()
+            .filter(|line| line.trim_start_matches(['│', ' ']).starts_with(&format!("{folder} ")))
+            .count()
+    };
+    assert_eq!(headers("/work/proj"), 1, "{shown}");
+    assert_eq!(headers("/work/elsewhere"), 1, "{shown}");
+    assert!(
+        shown.find("third").unwrap() < shown.find("/work/elsewhere").unwrap(),
+        "{shown}"
+    );
+}

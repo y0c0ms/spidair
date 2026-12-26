@@ -1623,7 +1623,11 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Reload => cmd_session::reload(&controls.ui),
         AppCommand::SessionInfo => cmd_session::session_info(&controls.ui, controls.session.as_ref()),
         AppCommand::Login(provider) => cmd_login::login(&controls.ui, &provider, controls.on_login()),
-        AppCommand::Logout(provider) => cmd_session::logout(&controls.ui, &provider),
+        AppCommand::Logout(provider) => {
+            cmd_session::logout(&controls.ui, &provider);
+            // The `/login` panel and the next command see what is signed in now.
+            controls.refresh_commands();
+        }
         AppCommand::Export(path) => cmd_io::export(&controls.ui, controls.session.as_ref(), &path),
         AppCommand::Share => cmd_io::share(&controls.ui, controls.session.as_ref()),
         AppCommand::SaveSetting { save, value } => controls.save_setting(&save, &value).await,

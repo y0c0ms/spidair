@@ -146,8 +146,11 @@ impl App {
     /// A click on the tab strip (drawn last frame): the tab under it is shown, its `×` (or a middle click on the tab)
     /// closes it. True when the press was the strip's, so nothing else takes it.
     pub(super) fn tabs_mouse(&mut self, m: MouseEvent) -> bool {
+        // A drag that began elsewhere keeps its moves and its release when it crosses the strip: swallowed here, the
+        // scrollbar or a divider stayed grabbed.
+        let dragging = matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
         let pos = Position::new(m.column, m.row);
-        if self.tabs_area.width == 0 || !self.tabs_area.contains(pos) {
+        if dragging || self.tabs_area.width == 0 || !self.tabs_area.contains(pos) {
             return false;
         }
         let Some(hit) = self.tabs.hit(pos) else {
@@ -640,5 +643,49 @@ mod tests {
             "{}",
             rows.join("\n")
         );
+    }
+
+    /// From the prompt Tab is the prompt's: it completes the command, whatever file is open above.
+    #[test]
+    fn tab_in_the_prompt_completes_a_command_with_a_file_open() {
+        let (_dir, a, _b, mut app) = two_files();
+        open_with(&mut app, &a);
+        while app.edit.is_focused() {
+            key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        assert!(app.edit.is_open(), "a file is on show");
+        assert!(!app.side.focused(), "the prompt has the keys");
+        type_text(&mut app, "/qui");
+        screen(&mut app);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.editor.text().starts_with("/quit"), "{:?}", app.editor.text());
+        assert!(!app.edit.is_focused(), "the pane did not take the keys");
+    }
+
+    /// A release over the tab strip ends the drag it belongs to, and a new press ends one whose release never came.
+    #[test]
+    fn a_release_over_the_tab_strip_lets_go_of_the_scrollbar() {
+        let (_dir, a, b, mut app) = two_files();
+        open_with(&mut app, &a);
+        open_with(&mut app, &b);
+        let shown = strip(&mut app);
+        assert!(
+            shown.contains("a.") && app.tabs_area.width > 0,
+            "the strip is up: {shown}"
+        );
+        let at = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.bar_grab = Some(0);
+        app.handle_terminal(at(MouseEventKind::Up(MouseButton::Left)), Instant::now());
+        assert_eq!(app.bar_grab, None, "released");
+        app.bar_grab = Some(0);
+        app.handle_terminal(at(MouseEventKind::Down(MouseButton::Left)), Instant::now());
+        assert_eq!(app.bar_grab, None, "a new press");
     }
 }
