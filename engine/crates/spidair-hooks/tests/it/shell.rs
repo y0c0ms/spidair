@@ -1,5 +1,5 @@
 //! Shell hooks against fake hook scripts in a temp dir: decisions, non-blocking failures, timeouts, matchers,
-//! the stdin payload, ordering, and the lifecycle points.
+//! the stdin payload, ordering, the lifecycle points, and a refusal that holds however the hook ends.
 //!
 //! Each hook body is written twice: as `sh` (unix, and Git Bash on Windows when it is installed) and as a `.cmd` file
 //! for `cmd /C` (Windows without Git Bash). The two run the same protocol; [`flavor`] picks the one the crate runs.
@@ -212,16 +212,17 @@ fn other_exit_codes_are_non_blocking_and_reported() {
 }
 
 #[test]
-fn a_spawn_failure_is_non_blocking_and_reported() {
+fn a_hook_that_cannot_start_refuses_and_is_reported() {
     let dir = tmp();
     let cmd = script(dir.path(), "ok.sh", "exit 0\n", "exit /b 0\n");
     let (h, notes) = hooks(dir.path().join("missing").as_path(), &one("PreToolUse", "", &[cmd]));
-    assert!(h.before("bash", &json!({})).is_ok());
+    let refused = h.before("bash", &json!({})).unwrap_err();
+    assert!(refused.contains("could not start"), "{refused}");
     assert!(notes.lock().unwrap()[0].contains("could not start"));
 }
 
 #[test]
-fn timeout_kills_the_hook_and_the_turn_goes_on() {
+fn a_timeout_kills_the_hook_and_refuses_the_call() {
     let dir = tmp();
     // 30 s: `sleep` for sh, a ping that waits about 30 s for cmd (`timeout` cannot read a redirected stdin).
     let cmd = script(
@@ -233,7 +234,11 @@ fn timeout_kills_the_hook_and_the_turn_goes_on() {
     let config = json!({"PreToolUse": [{"hooks": [{"command": cmd, "timeout": 1}]}]});
     let (h, notes) = hooks(dir.path(), &config);
     let started = Instant::now();
-    assert!(h.before("bash", &json!({})).is_ok());
+    let refused = h.before("bash", &json!({})).unwrap_err();
+    assert!(
+        refused.contains("PreToolUse hook could not be read (timed out after 1 s"),
+        "{refused}"
+    );
     let took = started.elapsed();
     assert!(took < Duration::from_secs(3), "returned after {took:?}");
     assert!(notes.lock().unwrap()[0].contains("timed out after 1 s"));
@@ -516,4 +521,145 @@ fn notification_without_hooks_spawns_nothing() {
     let (h, notes) = hooks(dir.path(), &json!({"Stop": [{"hooks": [{"command": "exit 2"}]}]}));
     h.fire_notification("hello");
     assert!(notes.lock().unwrap().is_empty());
+}
+
+/// A hook body (`sh`) that leaves a program of its own session behind, which holds the hook's output open, and then does
+/// `rest`. The pause lets the program detach first.
+#[cfg(target_os = "linux")]
+fn leaves_a_daemon(dir: &Path, name: &str, rest: &str) -> String {
+    script(dir, name, &format!("setsid sleep 6 &\nsleep 0.3\n{rest}\n"), "")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deny_holds_when_a_detached_program_keeps_the_output_open() {
+    let dir = tmp();
+    let block = r#"printf '%s' '{"decision":"block","reason":"NOPE"}'"#;
+    let cmd = leaves_a_daemon(dir.path(), "daemon.sh", block);
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    assert_eq!(h.before("bash", &json!({})), Err("NOPE".to_owned()));
+    let cmd = leaves_a_daemon(dir.path(), "stderr.sh", "echo 'not here' >&2\nexit 2");
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    assert_eq!(h.before("bash", &json!({})), Err("not here".to_owned()));
+    let cmd = leaves_a_daemon(dir.path(), "prompt.sh", block);
+    let (h, _) = hooks(dir.path(), &one("UserPromptSubmit", "", &[cmd]));
+    assert_eq!(h.prompt_submit("deploy"), Err("NOPE".to_owned()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_output_without_an_answer_refuses_and_an_answer_that_allows_is_taken() {
+    let dir = tmp();
+    let cmd = leaves_a_daemon(dir.path(), "silent.sh", "exit 0");
+    let (h, notes) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    let refused = h.before("bash", &json!({})).unwrap_err();
+    assert!(refused.contains("holds its output open"), "{refused}");
+    assert!(notes.lock().unwrap()[0].contains("holds its output open"));
+    let allow = r#"printf '%s' '{"decision":"approve"}'"#;
+    let cmd = leaves_a_daemon(dir.path(), "allow.sh", allow);
+    let (h, notes) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    assert_eq!(h.before("bash", &json!({})), Ok(()));
+    assert!(notes.lock().unwrap().is_empty());
+    // The program closed the hook's output: the hook said nothing, which allows.
+    let quiet = script(dir.path(), "quiet.sh", "setsid sleep 6 >/dev/null 2>&1 &\nexit 0\n", "");
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[quiet]));
+    assert_eq!(h.before("bash", &json!({})), Ok(()));
+}
+
+/// On every system: a program the hook leaves in its own group (Windows: its job) is ended, and the deny is read.
+#[test]
+fn a_deny_holds_when_the_hook_leaves_a_program_running() {
+    let dir = tmp();
+    let cmd = script(
+        dir.path(),
+        "left.sh",
+        "sleep 20 &\nprintf '%s' '{\"decision\":\"block\",\"reason\":\"NOPE\"}'\n",
+        "start /b ping -n 21 127.0.0.1\necho {\"decision\":\"block\",\"reason\":\"NOPE\"}",
+    );
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    let started = Instant::now();
+    assert!(h.before("bash", &json!({})).is_err(), "the call is refused");
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_deny_printed_before_the_timeout_holds() {
+    let dir = tmp();
+    let cmd = script(
+        dir.path(),
+        "slow-deny.sh",
+        "printf '%s' '{\"decision\":\"block\",\"reason\":\"NOPE\"}'\nsleep 30\n",
+        "echo {\"decision\":\"block\",\"reason\":\"NOPE\"}\nping -n 31 127.0.0.1>nul",
+    );
+    let config = json!({"PreToolUse": [{"hooks": [{"command": cmd, "timeout": 2}]}]});
+    let (h, _) = hooks(dir.path(), &config);
+    assert_eq!(h.before("bash", &json!({})), Err("NOPE".to_owned()));
+}
+
+#[test]
+fn a_deny_longer_than_what_is_kept_refuses() {
+    let dir = tmp();
+    let long = format!(r#"{{"decision":"block","reason":"{}"}}"#, "x".repeat(100_000));
+    fs::write(dir.path().join("long.json"), long).unwrap();
+    let cmd = script(dir.path(), "long.sh", "cat long.json\n", "type long.json");
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    let refused = h.before("bash", &json!({})).unwrap_err();
+    assert!(refused.contains("longer than 64 KiB"), "{refused}");
+}
+
+#[test]
+fn a_deny_holds_whatever_the_exit_code() {
+    let dir = tmp();
+    let cmd = script(
+        dir.path(),
+        "deny-one.sh",
+        "printf '%s' '{\"decision\":\"block\",\"reason\":\"NOPE\"}'\nexit 1\n",
+        "echo {\"decision\":\"block\",\"reason\":\"NOPE\"}\nexit /b 1",
+    );
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
+    assert_eq!(h.before("bash", &json!({})), Err("NOPE".to_owned()));
+    let cut = script(
+        dir.path(),
+        "cut-one.sh",
+        "printf '%s' '{\"decision\":\"block\"'\nexit 1\n",
+        "echo {\"decision\":\"block\"\nexit /b 1",
+    );
+    let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cut]));
+    let refused = h.before("bash", &json!({})).unwrap_err();
+    assert!(refused.contains("could not be read"), "{refused}");
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_refuses_a_call_and_a_prompt_and_nothing_else() {
+    let dir = tmp();
+    // A word the protocol does not have, and an object that is cut.
+    for (name, answer) in [("word", r#"{"decision":"deny"}"#), ("cut", r#"{"decision":"block","#)] {
+        fs::write(dir.path().join(name), answer).unwrap();
+        let cmd = script(
+            dir.path(),
+            &format!("{name}.sh"),
+            &format!("cat {name}\n"),
+            &format!("type {name}"),
+        );
+        for event in ["PreToolUse", "UserPromptSubmit", "PostToolUse"] {
+            let (h, notes) = hooks(dir.path(), &one(event, "", std::slice::from_ref(&cmd)));
+            let (call, prompt) = (h.before("bash", &json!({})), h.prompt_submit("hi"));
+            let out = h.after("bash", ToolOutput::text("x"));
+            assert_eq!(call.is_err(), event == "PreToolUse", "{name} {event}: {call:?}");
+            assert_eq!(
+                prompt.is_err(),
+                event == "UserPromptSubmit",
+                "{name} {event}: {prompt:?}"
+            );
+            assert_eq!(out.content.len(), 1, "{name} {event}: a result stays as it is");
+            assert_eq!(
+                notes.lock().unwrap().len(),
+                1,
+                "{name} {event}: the problem is reported"
+            );
+            if let Err(refused) = call.and(prompt) {
+                assert!(refused.contains("could not be read"), "{refused}");
+            }
+        }
+    }
 }
