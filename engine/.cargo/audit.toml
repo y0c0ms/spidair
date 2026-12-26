@@ -1,0 +1,16 @@
+# cargo-audit settings for the engine gate (`cargo audit --deny warnings`, run from engine/).
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0543: chrono is unmaintained (a maintenance notice, not a vulnerability; no fixed version exists).
+    # It enters only through oauth2 (rmcp's `auth` feature, used for MCP OAuth). Of oauth2's chrono uses, the
+    # device-code timeout (devicecode.rs) and the introspection timestamps (introspection.rs) are the only ones; the
+    # engine calls neither, and rmcp's auth module does not use chrono (its chrono code sits behind rmcp's `chrono`
+    # feature, which stays off). TODO: drop this ignore when oauth2 no longer depends on chrono or a maintained chrono ships.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2025-0057: fxhash is unmaintained (a maintenance notice, not a vulnerability; no fixed upgrade exists).
+    # It enters only through rat-text -> rat-focus, the edit pane's buffer and focus handling. rat-text is the only
+    # writable text editor core in the engine (the note input and the commit box reuse it), and it has no fxhash-free
+    # alternative today. TODO: drop this ignore when rat-focus stops using fxhash.
+    "RUSTSEC-2025-0057",
+]
