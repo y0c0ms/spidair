@@ -945,7 +945,9 @@ mod tests {
         app.edit.close();
         open_edit(&mut app, "a.txt", now);
         assert!(!app.edit.is_open(), "a deleted changed file opens nothing");
-        assert!(screen(&mut app, SCREEN.0, SCREEN.1).contains("no such file"));
+        // The notice of `gone.txt` is still on screen, so this one is looked for by its file.
+        let shown = screen(&mut app, SCREEN.0, SCREEN.1);
+        assert!(shown.contains("a.txt: no such file"), "{shown}");
     }
 
     #[test]

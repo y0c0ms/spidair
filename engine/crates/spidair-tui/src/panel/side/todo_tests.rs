@@ -455,6 +455,10 @@ fn the_legend_names_the_question_keys_while_a_question_is_open() {
         (0..14).any(|y| row(&buf, y).contains("↑↓ scroll")),
         "the list's key without questions"
     );
+    assert!(
+        !(0..14).any(|y| row(&buf, y).contains("enter send")),
+        "and not the question's"
+    );
 }
 
 #[test]

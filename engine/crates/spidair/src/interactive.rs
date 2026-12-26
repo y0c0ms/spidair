@@ -2177,7 +2177,16 @@ mod tests {
         assert!(apply(&controls, AppCommand::Steer("steer".into())).await);
         assert!(apply(&controls, AppCommand::EndWait).await);
         assert!(!agent.is_idle(), "the turn goes on");
-        assert_eq!(agent.clear_queues().0, ["steer"], "the queue is untouched");
+        gate.add_permits(1);
+        assert_eq!(
+            next_request(&mut requests).await,
+            ["first", "steer"],
+            "the same turn goes on with the queued steer"
+        );
+        gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), agent.wait_idle())
+            .await
+            .expect("the run did not end");
     }
 
     /// The texts of the next `Dequeued` the app is sent; a stall or a closed channel fails the test.
@@ -3984,7 +3993,7 @@ mod tests {
     }
 
     /// A compaction that keeps a summary and one short user message, and reports 360 000 tokens before.
-    struct Shrinker;
+    pub(crate) struct Shrinker;
 
     impl spidair_agent::Compaction for Shrinker {
         fn threshold(&self, _model: &Model) -> Option<u64> {
@@ -4055,9 +4064,12 @@ mod tests {
         let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
         apply(&controls, AppCommand::Compact).await;
         let notes = notices(&drain(&mut ui));
-        assert!(
-            notes.len() == 1 && notes[0].1 == Level::Error && notes[0].0.starts_with("Compaction failed:"),
-            "{notes:?}"
+        assert_eq!(
+            notes,
+            [(
+                "Compaction failed: config: compaction is not configured".to_owned(),
+                Level::Error
+            )]
         );
     }
 
@@ -4416,6 +4428,19 @@ mod tests {
         assert_eq!(data.usage.as_deref(), Some("Anthropic 5h window 82%"));
         relay.set_usage(Some("Anthropic 5h window 82%".into()));
         assert!(drain(&mut ui).is_empty(), "the same text changes nothing");
+        // A subagent run goes live: the next tick shows the count, once.
+        relay
+            .runs
+            .add(None, "worker", "task", 1, dir.path().to_path_buf(), None, None, false)
+            .unwrap();
+        relay.feed();
+        let sent = drain(&mut ui);
+        let [UiRequest::SetFooterData(data)] = sent.as_slice() else {
+            panic!("the swarm count is not shown: {sent:?}")
+        };
+        assert_eq!(data.swarm, 1);
+        relay.feed();
+        assert!(drain(&mut ui).is_empty(), "the same count changes nothing");
     }
 
     /// The notice of a lost session lasts until a key is pressed; the footer says it for as long as it is true.
@@ -4936,8 +4961,22 @@ mod tests {
     async fn a_job_or_child_result_does_not_end_away_mode() {
         let agent = Agent::new(AgentConfig::new(Arc::new(answering_provider()), Model::default()));
         let (controls, mut ui) = away_controls(agent.clone());
+        // The relay as `run` starts it: it hands the run's events to the extensions.
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, usage_rx) = test_relay(&controls, unbounded_channel().0, dir.path());
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (_sync_tx, sync_rx) = unbounded_channel();
+        let relaying = tokio::spawn(relay_until_stopped(
+            agent.subscribe(),
+            relay,
+            usage_rx,
+            stop_rx,
+            sync_rx,
+        ));
         agent.start(UserMessage::new("[job] build finished (job-1)"));
         agent.wait_idle().await;
+        stop_tx.send(()).unwrap();
+        relaying.await.unwrap();
         controls
             .ext
             .emit(&agent, EventName::AgentSettled, json!({"aborted": false}));

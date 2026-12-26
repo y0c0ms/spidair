@@ -358,7 +358,11 @@ fn space_stages_the_row_and_unstages_it_again() {
 #[test]
 fn space_on_a_group_header_takes_the_whole_group() {
     let dir = repo();
+    write(dir.path(), "b.txt", "b\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "a second file"]);
     write(dir.path(), "a.txt", "a\nB\n");
+    write(dir.path(), "b.txt", "B\n");
     write(dir.path(), "new.txt", "n\n");
     let mut view = view_of(dir.path());
     // Nothing is staged, so the CHANGES header is the second row.
@@ -368,7 +372,7 @@ fn space_on_a_group_header_takes_the_whole_group() {
     settle(&mut view);
     assert_eq!(
         entries(&view, Group::Staged),
-        vec![('M', "a.txt".to_owned())],
+        vec![('M', "a.txt".to_owned()), ('M', "b.txt".to_owned())],
         "the whole CHANGES group"
     );
     assert_eq!(entries(&view, Group::Changed).len(), 0);
@@ -578,9 +582,23 @@ fn the_branch_tree_focuses_moves_and_switches() {
     );
     assert!(view.on_key(ch('j')));
     assert_eq!(view.current(), Some(Row::Branch(1)));
+    assert!(view.on_key(ch('S')), "S switches to the branch under the cursor");
+    assert_asks_before_the_switch(&view);
+    assert!(view.on_key(ch('n')), "n drops the switch");
+    assert!(view.confirm.is_none());
     assert!(view.on_key(key(KeyCode::Esc)), "esc goes back to the rows");
     assert!(!view.branches_focus);
     assert!(!view.on_key(key(KeyCode::Esc)), "and the panel unfocuses next");
+}
+
+/// A dirty tree asks before it switches, and "carry the changes" switches to the branch under the cursor.
+fn assert_asks_before_the_switch(view: &GitView) {
+    let confirm = view.confirm.as_ref().expect("a dirty tree asks before it switches");
+    assert_eq!(confirm.question, "switch to feat/edit-view with uncommitted changes");
+    assert!(
+        matches!(&confirm.options[1].act, act::Act::Switch(name) if name == "feat/edit-view"),
+        "carry the changes switches to that branch"
+    );
 }
 
 #[test]
@@ -966,6 +984,11 @@ fn the_tab_names_the_folder_outside_a_repository_in_its_body() {
         thread::sleep(Duration::from_millis(5));
     };
     assert!(words(&text).contains("is not inside a git repository."), "{text}");
+    let unbroken = |text: &str| text.split_whitespace().collect::<String>();
+    assert!(
+        unbroken(&text).contains(&unbroken(&dir.path().display().to_string())),
+        "the folder is named: {text}"
+    );
     assert!(text.contains("I  git init here"), "{text}");
 }
 
@@ -986,6 +1009,7 @@ fn x_on_a_changed_file_asks_in_a_box_and_n_keeps_the_file() {
     assert!(view.modal(), "the box holds the keys");
     assert!(view.on_key(key(KeyCode::Char('n'))));
     assert!(view.confirm.is_none(), "n drops the discard");
+    assert!(view.running.is_none(), "n starts no write, so the file is kept");
     assert!(view.take_request().is_none());
 }
 
@@ -1026,12 +1050,20 @@ fn home_and_end_move_to_the_first_and_last_row_the_cursor_may_stand_on() {
 #[test]
 fn g_is_reserved_for_the_graph_and_no_longer_switches_branches() {
     let mut view = sample_view();
-    view.focus_tree();
+    // A clean tree, so a switch would start at once instead of asking.
+    view.status.as_mut().expect("a status").changed.clear();
+    assert!(view.on_key(ch('b')), "the branch tree has the cursor");
     view.select(Row::Branch(1));
-    assert_eq!(view.current(), Some(Row::Branch(1)));
-    assert!(view.on_key(ch('g')), "g is consumed until the graph lands");
+    assert_eq!(
+        view.current(),
+        Some(Row::Branch(1)),
+        "on a branch that is not the current one"
+    );
+    assert!(view.on_key(ch('g')), "g goes to the graph");
+    assert!(view.graph_focus);
     assert!(view.take_request().is_none());
     assert!(view.running.is_none(), "no switch started");
+    assert!(view.confirm.is_none(), "and none is asked about");
 }
 
 #[test]
@@ -1120,6 +1152,21 @@ fn the_commit_box_toggles_amend_and_signoff_and_ctrl_enter_commits_and_pushes() 
     assert_eq!(boxed.options(), (true, true));
     let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
     assert!(matches!(boxed.on_key(ctrl_enter), BoxKey::SubmitAndPush));
+
+    // In the tab the same key commits, then pushes: nothing is left ahead of origin.
+    let (_origin, dir) = cloned_repo();
+    write(dir.path(), "a.txt", "a\nB\n");
+    git(dir.path(), &["add", "-A"]);
+    let mut view = view_of(dir.path());
+    assert!(view.on_key(ch('c')), "c focuses the commit message box");
+    assert!(view.message.on_paste("commit and push"));
+    assert!(view.on_key(ctrl_enter));
+    settle(&mut view);
+    assert_eq!(view.error, None);
+    let commit = view.commit.as_ref().expect("the last commit is shown");
+    assert_eq!(commit.subject, "commit and push");
+    let status = view.status.as_ref().expect("a status");
+    assert_eq!(status.ahead, 0, "the commit was pushed");
 }
 
 /// A poll that finds the repository as it is shown draws nothing: the read lands, changes nothing, and the tab is not
@@ -1133,6 +1180,7 @@ fn a_poll_that_finds_the_same_repository_draws_nothing() {
         !view.tick(due, true),
         "the poll starts a read; a read that starts draws nothing once loaded"
     );
+    assert!(view.in_flight(), "the poll did start a read");
     let deadline = Instant::now() + Duration::from_mins(1);
     let mut drawn = false;
     while view.in_flight() {

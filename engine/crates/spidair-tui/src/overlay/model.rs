@@ -650,17 +650,25 @@ mod tests {
     /// names each source that failed.
     #[test]
     fn a_refresh_keeps_the_cursor_on_the_same_model() {
-        let mut panel = ModelPanel::new(&data(), "gpt-5");
+        // No filter: the other models stay listed, so the cursor can land elsewhere. gpt-5 is openai's second row.
+        let mut panel = ModelPanel::new(&data(), "");
         panel.state.pane = Pane::Right;
+        panel.state.group = 1;
+        panel.state.row = 1;
         let before = pane::highlighted(&panel.state).row.map(|r| rows::key(&r.value));
         assert_eq!(before.as_deref(), Some("openai/gpt-5"));
         panel.handle_key(KeyEvent::new(
             KeyCode::Char('r'),
             crossterm::event::KeyModifiers::CONTROL,
         ));
-        // The gateway answered with gpt-5 under a provider that sorts first, and a second source failed.
+        // The answer holds models that sort before gpt-5, so its row moves; a second source failed.
         panel.apply_refresh(
-            vec![model("zzz", "other", None), model("openai", "gpt-5", Some(true))],
+            vec![
+                model("aaa", "other", None),
+                model("openai", "a-first", None),
+                model("openai", "gpt-4o", None),
+                model("openai", "gpt-5", Some(true)),
+            ],
             vec!["openai: 401".into()],
         );
         assert!(!panel.refreshing());
@@ -695,6 +703,13 @@ mod tests {
         assert_eq!(panel.hint(), HINT);
         assert!(HINT.contains("ctrl+d"), "ctrl+d opens the subagent list");
         assert!(HINT.contains("ctrl+r refresh"), "the footer says ctrl+r refreshes");
+        let right = KeyEvent::new(KeyCode::Right, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(panel.state.pane, Pane::Left);
+        panel.handle_key(right);
+        assert_eq!(panel.state.pane, Pane::Right, "the group has a row");
+        let mut empty = ModelPanel::new(&CommandData::default(), "");
+        empty.handle_key(right);
+        assert_eq!(empty.state.pane, Pane::Left, "no row to go to");
         assert!(panel.take_outcome().is_none());
     }
 }

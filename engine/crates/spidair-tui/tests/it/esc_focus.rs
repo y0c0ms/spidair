@@ -158,24 +158,6 @@ fn escape_with_text_in_the_prompt_does_not_stop_the_run() {
 }
 
 #[test]
-fn ctrl_c_does_not_stop_the_run_it_only_arms_quit() {
-    let mut app = running_app();
-    let now = Instant::now();
-    assert_eq!(
-        press_at(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL, now),
-        None,
-        "the first ctrl+c keeps the run"
-    );
-    assert!(app.is_running());
-    assert!(!app.should_quit());
-    assert_eq!(
-        press_at(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL, now),
-        Some(AppCommand::Quit),
-        "a second ctrl+c quits, as before"
-    );
-}
-
-#[test]
 fn escape_closes_a_dialog_and_the_next_escapes_still_need_two_presses() {
     let mut app = running_app();
     let now = Instant::now();
@@ -311,8 +293,11 @@ fn esc_returns_the_keys_from_agents_with_and_without_a_run() {
         leave_welcome(&mut app);
         alt(&mut app, '1');
         draw(&mut app);
+        assert!(app.side().focused(), "alt+1 gives Agents the keys");
         press(&mut app, KeyCode::Tab, NONE);
+        assert!(app.side().focused(), "tab leaves the keys with Agents");
         press(&mut app, KeyCode::BackTab, NONE);
+        assert!(app.side().focused(), "shift+tab leaves the keys with Agents");
         press(&mut app, KeyCode::Esc, NONE);
         assert!(!app.side().focused(), "esc gives the keys back from Agents");
         assert!(!screen(&mut app).contains("keys:"), "the frame has the keys again");

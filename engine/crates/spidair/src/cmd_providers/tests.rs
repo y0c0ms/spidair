@@ -189,8 +189,17 @@ fn a_key_conflict_answers_keep_for_every_row_of_one_run() {
         "models.json",
         &json!({"providers": {"acme": {"baseUrl": "https://other.test/v1"}}}).to_string(),
     );
+    h.agent_file(
+        "auth.json",
+        &json!({"openai": {"type": "api_key", "key": "sk-FAKE-OLD-0009"}}).to_string(),
+    );
     let (code, out) = h.run(&opts(Some("pi"), true, &[], KEEP));
     assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("openai  kept (different one exists; --replace to replace)"),
+        "{out}"
+    );
+    assert_eq!(h.auth()["openai"]["key"], "sk-FAKE-OLD-0009");
     assert!(
         out.contains("acme  kept (different one exists; --replace to replace)"),
         "{out}"

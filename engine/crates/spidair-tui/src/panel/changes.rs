@@ -500,6 +500,13 @@ pub(crate) mod tests {
         let changes = scan(dir.path(), &baseline).expect("scan");
         assert_eq!(changes.len(), 1, "changed since: {changes:?}");
         assert_eq!(changes[0].path, "weights.bin");
+        // The same length with another modified time is a change too.
+        let baseline = capture(dir.path()).expect("capture");
+        big.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .expect("set_modified");
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        let listed: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+        assert_eq!(listed, ["weights.bin"], "written since, at the same length");
     }
 
     /// `enter` on a huge file the session made reads its diff too: one line says why there is none. The file is sparse, and

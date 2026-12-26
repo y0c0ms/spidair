@@ -712,16 +712,18 @@ mod tests {
 
     #[test]
     fn copy_without_a_reply_says_so() {
-        let mut app = App::new(Theme::default());
-        app.copy_reply(None, Instant::now());
-        app.copy_reply(Some("  "), Instant::now());
-        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let buf = term.backend().buffer();
-        let screen: String = (0..12)
-            .flat_map(|y| (0..80).map(move |x| (x, y)))
-            .map(|(x, y)| buf[(x, y)].symbol().to_owned())
-            .collect();
-        assert!(screen.contains("No agent messages to copy yet."), "{screen}");
+        // An app for each input: notices stack, so one app would still show the notice of the input before.
+        for reply in [None, Some("  ")] {
+            let mut app = App::new(Theme::default());
+            app.copy_reply(reply, Instant::now());
+            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let screen: String = (0..12)
+                .flat_map(|y| (0..80).map(move |x| (x, y)))
+                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+                .collect();
+            assert!(screen.contains("No agent messages to copy yet."), "{reply:?}: {screen}");
+        }
     }
 }

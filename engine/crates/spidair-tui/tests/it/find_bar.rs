@@ -160,7 +160,12 @@ fn the_bar_takes_the_typed_keys() {
     assert_eq!(app.editor_mut().text(), "draft");
     // Ctrl+O would expand the tools; here it is swallowed and the query keeps its text.
     key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
-    assert!(screen(&mut app).contains("1/2"));
+    let shown = screen(&mut app);
+    assert!(shown.contains("1/2"), "{shown}");
+    assert!(
+        !shown.contains("Tool output:"),
+        "ctrl+o did not reach the app:\n{shown}"
+    );
 }
 
 #[test]
@@ -296,7 +301,11 @@ fn a_match_in_a_collapsed_call_widens_it() {
     key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
     type_text(&mut app, "buried", now);
     let widened = screen(&mut app);
-    assert!(widened.contains("buried"), "the current match widened it:\n{widened}");
+    // The whole output line: the bar's own query field holds "buried" too.
+    assert!(
+        widened.contains("line 4 holds the buried word"),
+        "the current match widened it:\n{widened}"
+    );
     assert!(widened.contains("1/1"));
 }
 
@@ -338,6 +347,12 @@ fn the_buttons_take_a_click() {
     assert!(bar_row(&mut app).contains("2/2"), "v: the next match");
     press(&mut app, x("^"), now);
     assert!(bar_row(&mut app).contains("1/2"), "^: the previous match");
+    // Column 0 is the bar's icon: no button.
+    press(&mut app, 0, now);
+    assert!(
+        bar_row(&mut app).contains("1/2"),
+        "a press beside the buttons is swallowed"
+    );
     press(&mut app, x("Done"), now);
     assert!(!screen(&mut app).contains("1/2"), "Done closes the bar");
 }

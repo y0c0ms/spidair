@@ -168,12 +168,18 @@ mod tests {
 
     #[test]
     fn failed_work_keeps_the_previous_result() {
-        let slot = Slot::spawn(|job: &u32| (*job != 2).then_some(*job * 10));
-        slot.submit(1);
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let slot = Slot::spawn(move |job: &u32| {
+            let _ = started_tx.send(*job);
+            (*job == 1).then_some(10)
+        });
+        // Jobs 2 and 3 fail. A job that started means the one before it is finished, so job 1's result is left unread
+        // while job 2 runs to its end.
+        for job in 1..=3 {
+            slot.submit(job);
+            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)), Ok(job));
+        }
         assert_eq!(wait_for(&slot), Some(10));
-        slot.submit(2);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(slot.take(), None);
         slot.close();
     }
 

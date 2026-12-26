@@ -316,7 +316,8 @@ fn prompt_hint_prefers_top_down_flowcharts() {
     assert!(PROMPT_HINT.contains("flowchart TD"));
 }
 
-/// Median render time of the largest fixture. The 5 ms budget is for release builds; debug builds only print.
+/// Median render time of the largest fixture. The budget is 5 ms in release builds; debug builds get three times that,
+/// so a render that became much slower still fails the normal test run.
 #[test]
 fn largest_fixture_renders_fast() {
     let mut largest = String::new();
@@ -337,10 +338,9 @@ fn largest_fixture_renders_fast() {
         .collect();
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
-    eprintln!("largest fixture render median: {median:.3} ms (release: budget 5 ms)");
-    if !cfg!(debug_assertions) {
-        assert!(median < 5.0, "median {median:.3} ms exceeds the 5 ms budget");
-    }
+    let budget = if cfg!(debug_assertions) { 15.0 } else { 5.0 };
+    eprintln!("largest fixture render median: {median:.3} ms (budget {budget} ms)");
+    assert!(median < budget, "median {median:.3} ms exceeds the {budget} ms budget");
 }
 
 // The Diagrams tab: the view through the side panel. Newest first, Left/Right, each diagram's own scroll, the
@@ -666,6 +666,14 @@ fn horizontal_wheel_and_shift_wheel_scroll_sideways_and_the_plain_wheel_stays_ve
     assert_eq!(v.viewer().hscroll(), 0);
     assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown, none), area, Wheel::default()));
     assert_eq!(v.viewer().hscroll(), 0, "the plain wheel is vertical");
+    // The wide chart is too short to scroll down, so a tall one shows that the plain wheel moves the rows.
+    open(&mut p, "syn-06-flowchart-td-decision.mmd");
+    draw(&mut p, 40, 14);
+    let v = view(&mut p);
+    assert_eq!(v.viewer().scroll(), 0);
+    assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown, none), area, Wheel::default()));
+    assert!(v.viewer().scroll() > 0, "the plain wheel scrolls down");
+    assert_eq!(v.viewer().hscroll(), 0, "and not sideways");
 }
 
 #[test]
@@ -778,6 +786,7 @@ fn zoom_keys_are_not_scrolls_and_arrows_still_step_between_entries() {
     let a = open(&mut p, "syn-06-flowchart-td-decision.mmd");
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
     assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
+    assert_eq!(view(&mut p).meta(), "1/2 · 125%", "plus zooms in");
     assert_eq!(view(&mut p).viewer().scroll(), 0, "plus zooms, it does not scroll");
     assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
     assert_eq!(view(&mut p).current(), Some(a), "right still steps to the older entry");

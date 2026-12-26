@@ -210,6 +210,10 @@ fn an_unknown_key_on_an_extension_without_schema_fails() {
     let out = sb.run(&["ext", "settings", "away", "label", "hello"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("settings.label: unknown key"), "{}", stderr(&out));
+    assert!(
+        !sb.agent.join("settings.json").exists(),
+        "a rejected key writes nothing"
+    );
 }
 
 #[test]

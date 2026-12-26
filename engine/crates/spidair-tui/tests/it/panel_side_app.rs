@@ -26,7 +26,7 @@ use spidair_tui::panel::side::agents::AgentsView;
 use spidair_tui::panel::side::files::FilesView;
 use spidair_tui::panel::side::icons::{self, ViewIcon};
 use spidair_tui::prompt_frame::icons::IconMode;
-use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
+use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, ImageContent, Message, ToolResultMessage};
 
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 30;
@@ -303,6 +303,16 @@ fn alt_digits_pick_a_view_and_alt_arrows_stay_the_editors() {
     assert_eq!(app.side().current_id(), Some("todo"), "alt+right leaves the tab alone");
     key(&mut app, KeyCode::Left, KeyModifiers::ALT);
     assert_eq!(app.side().current_id(), Some("todo"), "alt+left too");
+
+    // With the keys back in the prompt, alt+left moves the cursor a word back.
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.side().focused());
+    for c in "aa bb".chars() {
+        key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Left, KeyModifiers::ALT);
+    key(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    assert_eq!(app.editor_mut().text(), "aa Xbb");
 }
 
 /// The divider is the panel's left edge: it stays in one column whichever tab is on show, so cycling the tabs does not
@@ -467,11 +477,7 @@ fn a_click_on_a_files_row_gives_the_column_the_keys() {
         before,
         "j moved the Files selection: the key went to the column, not the prompt"
     );
-    assert!(
-        !prompt_top(&after).contains('j'),
-        "nothing was typed into the prompt: {}",
-        prompt_top(&after)
-    );
+    assert_eq!(app.editor_mut().text(), "", "nothing was typed into the prompt");
 }
 
 /// The divider is grabbable from the column left of it too (a one-cell target is a cell nobody hits on the first try),
@@ -573,14 +579,30 @@ fn low_motion_switches_at_once_with_nothing_left_to_animate() {
 #[test]
 fn motion_on_slides_a_switch_and_asks_for_frames_until_it_ends() {
     let mut app = App::new(Theme::default());
+    // A finished run: a running one pulses a dot, which asks for frames of its own.
     app.handle_ui(
-        UiRequest::SetRuns(vec![run("scout", "map the crate", RunStatus::Running)]),
+        UiRequest::SetRuns(vec![run("scout", "map the crate", RunStatus::Done)]),
         Instant::now(),
     );
     leave_welcome(&mut app);
     draw(&mut app);
     alt(&mut app, '2');
+    let sliding = draw(&mut app);
     assert!(app.side().next_deadline(Instant::now()).is_some(), "the switch slides");
+
+    // Past the end of the slide the view is at rest and nothing asks for a frame.
+    let later = Instant::now() + Duration::from_millis(250);
+    app.tick(later);
+    let rest = draw(&mut app);
+    let text_column = |buf: &Buffer| {
+        let y = row_of(buf, "no diag").expect("the empty Diagrams view");
+        col_of(buf, y, "no diag")
+    };
+    assert!(
+        text_column(&sliding) > text_column(&rest),
+        "the new view comes in from the right"
+    );
+    assert!(app.side().next_deadline(later).is_none(), "the slide has ended");
 }
 
 /// The side column's first column on the test screen, as the app drew it (`App::draw` passes the panel's own ceiling
@@ -823,6 +845,29 @@ fn diagrams_images_get_the_terminal_caps_without_a_browser_feed() {
         caps.kitty,
         "the images of a terminal with kitty graphics are drawn, not listed as text"
     );
+
+    // An image that arrives gives the view the caps again: forget them first, so only that can bring them back.
+    app.diagrams_mut()
+        .expect("the diagrams view")
+        .set_images(ImageMode::Auto, Caps::default());
+    let image = ContentBlock::Image(ImageContent {
+        data: "AAAA".into(),
+        mime_type: "image/png".into(),
+    });
+    app.handle_agent(
+        &AgentEvent::MessageEnd {
+            message: Box::new(Message::ToolResult(ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "read".into(),
+                content: vec![image],
+                ..ToolResultMessage::default()
+            })),
+        },
+        Instant::now(),
+    );
+    app.tick(Instant::now());
+    let (_, caps) = app.diagrams().expect("the diagrams view").images();
+    assert!(caps.kitty, "the image's arrival gave the view the terminal's caps");
 }
 
 /// A conversation is open: the welcome screen's alt+1 to alt+3 are the side tabs' keys again (they resume sessions on

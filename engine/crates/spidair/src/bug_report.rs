@@ -702,6 +702,15 @@ mod tests {
         let mut decoder = flate2::read::DeflateDecoder::new(&zip[30 + files[0].name.len()..]);
         std::io::Read::read_to_end(&mut decoder, &mut inflated).unwrap();
         assert_eq!(inflated, files[0].data);
+        // Unzip tools reject an entry whose CRC-32 is wrong, in the local header or in the directory.
+        let word = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap());
+        let mut entry = word(eocd + 16) as usize;
+        for expected in [0xa053_7b49, 0] {
+            assert_eq!(word(entry), 0x0201_4b50);
+            assert_eq!(word(entry + 16), expected, "directory CRC-32");
+            assert_eq!(word(word(entry + 42) as usize + 14), expected, "local CRC-32");
+            entry += 46 + usize::from(u16::from_le_bytes([zip[entry + 28], zip[entry + 29]]));
+        }
     }
 
     #[test]

@@ -13,7 +13,6 @@ use crate::panel::files::icons;
 use crate::panel::files::render::{Edit, fit_left, sanitize};
 use crate::settings::SaveKey;
 use crate::theme::{Theme, Token};
-use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
 /// A temp folder with `files` (path, content) written under it; the folders are made as needed.
@@ -69,6 +68,16 @@ fn read_here(view: &mut FilesView) {
     let listing = walk::read(&dir, view.listing.sort_mode(), dir.parent().is_some(), &open).expect("read");
     view.apply_listing(dir, listing, None);
     view.list_gen += 1;
+}
+
+/// Ticks `view` until the folder read it started itself has landed.
+fn loaded(view: &mut FilesView) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while SideView::loading(view) {
+        assert!(Instant::now() < deadline, "the folder was read in time");
+        std::thread::sleep(Duration::from_millis(5));
+        view.tick(Instant::now(), true);
+    }
 }
 
 /// Gives the view the paths of `dir`, its project, read here, so the search never waits for its threads.
@@ -248,6 +257,8 @@ fn the_kept_hooks_keep_their_meaning() {
     assert_eq!(v.take_edited_path("c1"), None, "taken once");
     v.tool_started("c2", "bash", &serde_json::json!({"path": "a.txt"}));
     assert_eq!(v.take_edited_path("c2"), None, "only edit and write are kept");
+    // The file changes after the edit call recorded it: the recorded baselines would list it as modified.
+    fs::write(d.path().join("a.txt"), "b\n").expect("write");
     v.set_baselines(EditBaselines::default());
     // A local view rescans the files edit and write calls changed, and says whether the list moved.
     v.files_written();
@@ -316,9 +327,17 @@ fn git_is_asked_on_a_thread_and_no_scan_is_lost() {
     fs::write(d.path().join("clean.txt"), "2\n").unwrap();
     v.files_written();
     assert_eq!(v.count(), 0, "the scan runs on its thread");
-    // A second file while that scan runs: its scan follows.
+    // That scan's answer is held back, so it has looked at the folder before the second file is written.
+    let first = v
+        .scans
+        .rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("git answered in time");
+    assert_eq!(first.as_ref().map(Vec::len), Ok(1), "it saw the first file only");
+    // A second file while the view still waits for that scan: one of its own follows.
     fs::write(d.path().join("later.txt"), "2\n").unwrap();
     v.files_written();
+    v.scans.tx.send(first).expect("the view holds the receiver");
     scanned(&mut v);
     assert!(v.take_moved());
     let names: Vec<&str> = v.changes().iter().map(|c| c.path.as_str()).collect();
@@ -475,6 +494,10 @@ fn the_path_field_goes_to_a_relative_home_and_session_path() {
     );
     assert!(v.on_key(typed('.')));
     assert_eq!(v.dir, d.path(), "`.` is the session folder");
+    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    v.edit = Edit::new("~");
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(v.dir, home_dir().expect("a home folder"), "`~` is the home folder");
     assert!(v.on_key(typed('\\')));
     assert_eq!(v.dir.parent(), None, "`\\` is the root");
 }
@@ -600,8 +623,11 @@ fn h_and_backspace_go_up_and_the_root_stops_them() {
     v.go(d.path().join("one"));
     assert!(v.on_key(typed('h')));
     assert_eq!(v.dir, d.path());
+    let above = d.path().parent().expect("a temp folder has a parent");
     assert!(v.on_key(key(KeyCode::Backspace)));
+    assert_eq!(v.dir, above, "Backspace goes up");
     assert!(v.on_key(key(KeyCode::Left)));
+    assert_eq!(v.dir, above.parent().expect("and that one too"), "Left goes up");
     assert!(v.on_key(typed('\\')));
     assert!(v.on_key(typed('h')), "the root is the tab's key too");
     assert_eq!(v.dir.parent(), None);
@@ -821,7 +847,9 @@ fn x_and_a_right_click_unpin_and_alt_arrows_move_the_lit_pin() {
     v.open_root(v.roots.iter().position(|r| r.path == alpha).expect("alpha is a root"));
     let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
     assert!(v.on_key(alt_right));
-    assert_eq!(v.pins(), [bravo.clone(), alpha], "alpha moved one place later");
+    assert_eq!(v.pins(), [bravo.clone(), alpha.clone()], "alpha moved one place later");
+    assert!(v.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+    assert_eq!(v.pins(), [alpha, bravo.clone()], "alpha moved back");
     assert!(v.on_key(typed('x')));
     assert_eq!(v.pins(), std::slice::from_ref(&bravo), "x unpins the lit pin");
     render(&mut v, 60, 12);
@@ -858,10 +886,21 @@ fn a_digit_opens_its_root_and_the_row_lights_it() {
     assert!(v.on_key(typed('3')), "the third button is the pinned folder");
     assert_eq!(v.dir, d.path().join("notes"));
     assert_eq!(v.lit.as_deref(), Some(d.path().join("notes").as_path()));
+    let selected = Theme::default().color(Token::SelectedBg);
+    // Whether the button `item` of the roots row is drawn lit.
+    let lit = |v: &FilesView, buf: &Buffer, item| buf[(root_x(v, Target::Item(item)), 0)].bg == selected;
+    let buf = render(&mut v, 60, 12);
+    assert!(
+        lit(&v, &buf, 2),
+        "the pinned folder's button is lit: {:?}",
+        row(&buf, 0)
+    );
+    assert!(!lit(&v, &buf, 0), "only that one");
     assert!(v.on_key(typed('1')));
     assert_eq!(v.dir, d.path(), "1 is the session folder");
     let buf = render(&mut v, 60, 12);
-    assert!(row(&buf, 0).contains("1 "), "{:?}", row(&buf, 0));
+    assert!(lit(&v, &buf, 0), "the session's button is lit: {:?}", row(&buf, 0));
+    assert!(!lit(&v, &buf, 2), "only that one");
 }
 
 #[test]
@@ -1137,6 +1176,15 @@ fn the_wheel_moves_one_row_and_the_sort_cycles_in_place() {
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
         fs::write(dir.path().join(name), "x").expect("write");
     }
+    // Set times, so that the newest-first order is not the name order.
+    for (name, seconds) in [("a.txt", 1000), ("b.txt", 4000), ("c.txt", 2000), ("d.txt", 3000)] {
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(name))
+            .expect("open")
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .expect("set the time");
+    }
     let mut v = view_at(dir.path(), vec![]);
     render(&mut v, 44, 12);
     let area = Rect::new(0, 0, 44, 12);
@@ -1151,7 +1199,16 @@ fn the_wheel_moves_one_row_and_the_sort_cycles_in_place() {
     assert_eq!(v.selected, 4, "the `panel.wheelRows` setting is the step");
     assert!(v.on_key(typed('s')));
     assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
-    assert_eq!(v.rows.len(), 5, "the sort re-ordered, it did not re-read");
+    assert!(!SideView::loading(&v), "the sort re-ordered, it did not re-read");
+    let names: Vec<String> = v
+        .rows
+        .iter()
+        .map(|&row| match v.listing.row(row) {
+            Some(walk::Row::Entry(entry)) => entry.name.clone(),
+            _ => "..".to_owned(),
+        })
+        .collect();
+    assert_eq!(names, ["..", "b.txt", "d.txt", "c.txt", "a.txt"], "newest first");
 }
 
 #[test]
@@ -1266,14 +1323,15 @@ fn a_folders_open_state_survives_a_reload_and_a_walk() {
     read_here(&mut v);
     assert_eq!(v.len(), 4, "`..`, `docs`, `src` and its child `a.txt`");
     assert!(v.open.contains(&d.path().join("src")));
+    // From here the view's own reads are waited for: they are what has to carry the open folders.
     assert!(v.on_key(typed('r')));
-    read_here(&mut v);
+    loaded(&mut v);
     assert_eq!(v.len(), 4, "the reload kept `src` open");
     v.go(d.path().join("docs"));
-    read_here(&mut v);
+    loaded(&mut v);
     assert_eq!(v.len(), 2, "`..`, `b.txt`");
     v.go(d.path());
-    read_here(&mut v);
+    loaded(&mut v);
     assert_eq!(v.len(), 4, "`src` is still open after walking out and back");
 }
 
@@ -1346,8 +1404,27 @@ fn snapshot_the_project_matches_at_44_columns() {
 #[test]
 fn snapshot_the_overflow_menu_at_44_columns() {
     let mut v = snapshot_view(IconMode::Unicode);
-    v.menu = Some(Menu::Overflow);
-    insta::assert_snapshot!("files_menu_unicode_44", screen(&render(&mut v, 44, 10)));
+    // Made-up folders, so that the menu's rows read the same on every run; each one answers as there.
+    v.folders = folders::Folders::asking(|_| true);
+    v.set_pins(vec![
+        PathBuf::from("/work/notes/meeting-minutes"),
+        PathBuf::from("/work/design/drawings"),
+        PathBuf::from("/srv/reports/quarterly"),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while v.roots.iter().any(|root| root.there != There::Yes) {
+        assert!(Instant::now() < deadline, "the folders answered in time");
+        std::thread::sleep(Duration::from_millis(5));
+        v.tick(Instant::now(), true);
+    }
+    v.open_menu(Menu::Overflow);
+    let shown = screen(&render(&mut v, 44, 10));
+    assert_eq!(
+        (v.visible_items, v.items.len()),
+        (2, 5),
+        "the three pins did not fit the row"
+    );
+    insta::assert_snapshot!("files_menu_unicode_44", shown);
 }
 
 #[test]
@@ -1409,8 +1486,16 @@ fn a_path_wider_than_its_room_keeps_its_end_and_its_highlight() {
     let line = row(&buf, 5);
     assert!(line.ends_with("name.rs"), "the end of the path stays: {line:?}");
     assert!(line.contains('…'), "{line:?}");
-    let colored = (0..30).any(|x| buf[(x, 5)].fg == Color::Reset || buf[(x, 5)].modifier.contains(Modifier::BOLD));
-    assert!(colored, "the match is drawn in the accent");
+    // The glyph in column 0 of the selected row is in the accent too, so the path starts at column 2.
+    let accent = Theme::default().color(Token::Accent);
+    let highlighted: String = (2..30)
+        .filter(|&x| buf[(x, 5)].fg == accent)
+        .map(|x| buf[(x, 5)].symbol())
+        .collect();
+    assert_eq!(
+        highlighted, "pproval",
+        "what is left of the match is drawn in the accent"
+    );
 }
 
 #[test]
@@ -1915,6 +2000,21 @@ fn the_changes_of_the_project_are_marked_in_a_search_above_it() {
     assert_eq!(v.change_key("work/app/src/a.rs").as_deref(), Some("src/a.rs"));
     assert_eq!(v.change_key("work/other/a.rs"), None);
     assert_eq!(v.change_key("work/app2/src/a.rs"), None);
+    indexed(&mut v, d.path());
+    v.root = d.path().join("work/app");
+    v.focus_search();
+    for c in "a.rs".chars() {
+        v.on_key(typed(c));
+    }
+    let shown = screen(&render(&mut v, 44, 14));
+    let line = |path: &str| {
+        shown
+            .lines()
+            .find(|line| line.contains(path))
+            .unwrap_or_else(|| panic!("{path} is listed: {shown}"))
+    };
+    assert!(line("work/app/src/a.rs").ends_with('M'), "{shown}");
+    assert!(!line("work/other/a.rs").ends_with('M'), "{shown}");
 }
 
 /// A view hidden for ten minutes drops its project index (the largest thing it keeps); a shown one keeps it, and the
@@ -2129,7 +2229,9 @@ fn roots_sharing_a_name_get_their_parent_for_every_kind() {
     let session = tmp.path().join("session");
     let repo = tmp.path().join("repo/engine");
     let extension = tmp.path().join("ext/engine");
-    for dir in [&session, &repo, &extension] {
+    let pin = tmp.path().join("pin/engine");
+    let view_root = tmp.path().join("view/engine");
+    for dir in [&session, &repo, &extension, &pin, &view_root] {
         fs::create_dir_all(dir).expect("mkdir");
     }
     let mut view = FilesView::local(session, EditBaselines::default());
@@ -2137,7 +2239,8 @@ fn roots_sharing_a_name_get_their_parent_for_every_kind() {
     view.home = None;
     view.filesystem = Vec::new();
     view.drives = None;
-    view.pins = Vec::new();
+    view.pins = vec![pin];
+    view.view_root = Some(view_root);
     view.extensions = vec![roots::ExtensionRoot {
         label: "engine".to_owned(),
         path: extension,
@@ -2146,8 +2249,8 @@ fn roots_sharing_a_name_get_their_parent_for_every_kind() {
     let labels: Vec<&str> = view.roots.iter().map(|root| root.label.as_str()).collect();
     assert_eq!(
         labels,
-        ["session", "repo/engine", "ext/engine"],
-        "an extension root sharing a name gets its parent too"
+        ["session", "repo/engine", "pin/engine", "ext/engine", "view/engine"],
+        "every root sharing a name gets its parent, the pin, the extension and the view root too"
     );
 }
 
@@ -2371,6 +2474,10 @@ fn the_search_placeholder_is_a_whole_word_or_ends_with_an_ellipsis() {
     // 30 columns leave the field eight cells: the whole word `search` fits, `search t` does not.
     let buf = render(&mut v, 30, 12);
     assert_eq!(search_field(&buf, &v), "search", "{:?}", row(&buf, 2));
+    // Seven columns leave five cells and no mode buttons: the word is cut.
+    let buf = render(&mut v, 7, 10);
+    let field: String = (2..7).map(|x| buf[(x, 2)].symbol()).collect();
+    assert_eq!(field, "sear…", "{:?}", row(&buf, 2));
 }
 
 #[test]

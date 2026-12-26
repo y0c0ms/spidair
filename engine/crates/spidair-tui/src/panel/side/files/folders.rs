@@ -151,11 +151,17 @@ impl Folders {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// How often [`disk`] was asked about the share.
+    static SHARE_ASKS: AtomicUsize = AtomicUsize::new(0);
 
     /// `/mnt/share` never answers; `/gone` is not there.
     fn disk(path: &Path) -> bool {
         if path.starts_with("/mnt/share") {
+            SHARE_ASKS.fetch_add(1, Ordering::SeqCst);
             std::thread::park();
         }
         path != Path::new("/gone")
@@ -180,8 +186,13 @@ mod tests {
         assert_eq!(folders.is_there(share), There::Silent);
         assert!(!folders.waits(), "a view at rest does not look for it for ever");
         // Asked again: no second thread waits for the share, and it is still listed as silent.
+        while SHARE_ASKS.load(Ordering::SeqCst) == 0 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the share was asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         folders.ask([share]);
         assert_eq!(folders.is_there(share), There::Silent);
+        assert_eq!(SHARE_ASKS.load(Ordering::SeqCst), 1, "the share was asked once");
         // The share is back.
         folders.tx.send((share.to_path_buf(), true)).unwrap();
         assert!(folders.pump(now + LIMIT * 2));

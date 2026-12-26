@@ -596,18 +596,58 @@ mod tests {
             .expect("the update task")
     }
 
+    /// The source a child of [`printed_by_check`] checks; unset in the parent.
+    const CHECK_SOURCE_VAR: &str = "SPIDAIR_TEST_CHECK_SOURCE";
+
+    /// What `--check` (with `--to`) prints against `server`. A test cannot read its own `println!`, so the test `test`
+    /// runs again in a child process, where [`ran_as_check_child`] runs the command, and its output is read here.
+    async fn printed_by_check(test: &str, server: &wiremock::MockServer) -> String {
+        let module = module_path!().split_once("::").map_or("", |(_, module)| module);
+        let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        child
+            .arg(format!("{module}::{test}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(CHECK_SOURCE_VAR, server.uri());
+        let out = tokio::task::spawn_blocking(move || child.output())
+            .await
+            .expect("the wait")
+            .expect("the child runs");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("text")
+    }
+
+    /// In the child of [`printed_by_check`], runs the check of `to` and returns true.
+    async fn ran_as_check_child(to: Option<Version>) -> bool {
+        let Ok(uri) = std::env::var(CHECK_SOURCE_VAR) else {
+            return false;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let config = UpdateConfig::new(uri, "y0c0ms/spidair", None);
+        let out = run_on_thread(update_args(true, to), config, Layout::for_home(home.path())).await;
+        assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        true
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_names_the_newer_release_and_writes_nothing() {
+        if ran_as_check_child(None).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
         assert!(!home.path().join(".local").exists(), "a check installs nothing");
+        let printed = printed_by_check("a_check_names_the_newer_release_and_writes_nothing", &server).await;
+        assert!(printed.contains("latest:  9.9.9"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_of_the_running_version_or_an_older_release_is_up_to_date() {
+        if ran_as_check_child(None).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -617,6 +657,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        let printed = printed_by_check(
+            "a_check_of_the_running_version_or_an_older_release_is_up_to_date",
+            &server,
+        )
+        .await;
+        let current = spidair_update::running_version();
+        assert!(
+            printed.contains(&format!("spidair {current} is up to date")),
+            "{printed}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +688,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_version_that_is_a_release_is_the_target_of_the_check() {
+        if ran_as_check_child(Some(Version::new(0, 0, 5))).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -652,6 +705,8 @@ mod tests {
         )
         .await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        let printed = printed_by_check("a_named_version_that_is_a_release_is_the_target_of_the_check", &server).await;
+        assert!(printed.contains("target:  0.0.5"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

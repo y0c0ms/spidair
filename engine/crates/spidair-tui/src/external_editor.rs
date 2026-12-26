@@ -162,8 +162,15 @@ mod tests {
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "body\n").unwrap();
 
-        // `true` takes any arguments and exits 0: the line and the path are accepted.
-        assert!(edit_file_with("true", &path, 7).is_ok());
+        // The editor is a script that records its arguments: the line, then the file's own path.
+        let script = dir.path().join("editor.sh");
+        let log = dir.path().join("argv");
+        std::fs::write(&script, format!("printf '%s\\n' \"$@\" > '{}'\n", log.display())).unwrap();
+        assert!(edit_file_with(&format!("sh {}", script.display()), &path, 7).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("+7\n{}\n", path.display())
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "body\n",

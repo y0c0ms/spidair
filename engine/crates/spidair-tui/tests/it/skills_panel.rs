@@ -98,6 +98,17 @@ fn screen_text(app: &mut App) -> String {
         .collect()
 }
 
+/// The first row of a [`screen_text`] that holds `needle`.
+fn row_with(screen: &str, needle: &str) -> String {
+    screen
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(100)
+        .map(|row| row.iter().collect::<String>())
+        .find(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("no row with {needle:?}: {screen}"))
+}
+
 fn answer(app: &mut App, data: SkillsData) {
     app.handle_ui(UiRequest::SetSkills(Box::new(data)), Instant::now());
 }
@@ -116,10 +127,10 @@ fn skills_opens_the_popup_on_the_manage_tab_and_asks_for_the_skills() {
         "the active skills: {screen}"
     );
     assert!(screen.contains("1 on · 1 off"), "the count in the title: {screen}");
-    assert!(
-        screen.contains("at compaction") || screen.contains("[ ]"),
-        "the switches: {screen}"
-    );
+    let tdd = row_with(&screen, "  tdd ");
+    assert!(tdd.contains("[ ]"), "tdd is switched off for this session: {tdd}");
+    let pdf = row_with(&screen, "▸ pdf ");
+    assert!(pdf.contains("(on)"), "pdf has no switch set and is on: {pdf}");
 }
 
 #[test]
@@ -169,12 +180,24 @@ fn the_shop_lists_the_index_and_searches_it_by_name_and_description() {
         "{screen}"
     );
     assert!(screen.contains("installed"), "the installed one is marked: {screen}");
+    assert!(screen.contains("  pdf "), "both are listed: {screen}");
     for c in "word".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     let screen = screen_text(&mut app);
     assert!(screen.contains("docx"), "matched by description: {screen}");
-    assert!(!screen.contains("Read and write PDF"), "filtered out: {screen}");
+    assert!(!screen.contains("  pdf "), "filtered out: {screen}");
+
+    for _ in 0.."word".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    // "docx" is in the name only, not in the description or the source.
+    for c in "docx".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let screen = screen_text(&mut app);
+    assert!(screen.contains("▸ docx "), "matched by name: {screen}");
+    assert!(!screen.contains("  pdf "), "filtered out: {screen}");
 }
 
 #[test]
@@ -278,7 +301,8 @@ fn the_prompt_column_says_per_prompt_with_injection_on_and_no_for_a_user_only_sk
     let screen = screen_text(&mut app);
     assert!(screen.contains("per prompt"), "an injected skill: {screen}");
     assert!(!screen.contains("at compaction"), "no listing to wait for: {screen}");
-    assert!(screen.contains("deploy") && screen.contains("(/name only)"), "{screen}");
+    let deploy = row_with(&screen, "deploy (/name only)");
+    assert!(deploy.contains(" no ") && !deploy.contains("per prompt"), "{deploy}");
 }
 
 #[test]
@@ -300,7 +324,8 @@ fn the_prompt_column_without_injection_is_no_for_a_user_only_skill_that_is_on() 
         !screen.contains("at compaction"),
         "the listing never holds it: {screen}"
     );
-    assert!(screen.contains("no"), "{screen}");
+    let deploy = row_with(&screen, "deploy (/name only)");
+    assert!(deploy.contains(" no ") && !deploy.contains("yes"), "{deploy}");
 }
 
 #[test]

@@ -1023,13 +1023,15 @@ mod tests {
         let (ui, rx) = unbounded_channel();
         drop(rx);
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
         copy_code(
             &ui,
-            dir.path().join("auth.json"),
+            path.clone(),
             Endpoints::default(),
             fake_client(),
             Arc::new(|_| panic!("nothing is stored")),
         );
+        assert!(!path.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

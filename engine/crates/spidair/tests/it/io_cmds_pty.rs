@@ -143,6 +143,19 @@ impl Term {
             .contents()
     }
 
+    /// Whether any cell on the screen now has the text colour `colour`.
+    fn draws_in(&self, colour: vt100::Color) -> bool {
+        let parser = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
+        (0..ROWS).any(|row| {
+            (0..COLS).any(|col| {
+                parser
+                    .screen()
+                    .cell(row, col)
+                    .is_some_and(|cell| cell.fgcolor() == colour)
+            })
+        })
+    }
+
     fn raw(&self) -> Vec<u8> {
         self.raw.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -396,6 +409,15 @@ fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
     // The help wraps in the panel: it names the variable whole.
     term.wait_for("The start-up animation.");
     term.wait_for("SPIDAIR_BOOT");
+    let screen = term.screen();
+    let value = screen
+        .lines()
+        .find_map(|line| line.split_once("Boot animation").map(|(_, rest)| rest.trim()))
+        .expect("the Boot animation row");
+    assert!(
+        value.split_whitespace().any(|word| word == "off"),
+        "the row shows the saved value:\n{screen}"
+    );
     esc(&mut term);
     esc(&mut term);
     term.wait_gone("esc to prompt");
@@ -452,10 +474,21 @@ fn a_theme_moves_the_whole_screen_as_the_cursor_moves_and_esc_restores_the_saved
         drawn(&term),
         "the screen is drawn in the loud accent as the cursor moves"
     );
+    let accent = vt100::Color::Rgb(18, 52, 86);
+    assert!(term.draws_in(accent), "the accent is on the screen:\n{}", term.screen());
     // Esc restores the saved theme (dark) at once; the next Esc clears the kept filter and the one after gives the keys
     // back to the prompt.
     term.send(ESC);
     term.wait_for("‹ dark ›");
+    let deadline = Instant::now() + WAIT;
+    while term.draws_in(accent) {
+        assert!(
+            Instant::now() < deadline,
+            "the loud accent is still on the screen after Esc:\n{}",
+            term.screen()
+        );
+        thread::sleep(POLL);
+    }
     esc(&mut term);
     esc(&mut term);
     term.wait_gone("esc to prompt");
@@ -604,6 +637,30 @@ fn bug_offline_upload_says_to_export_instead() {
     term.quit();
 }
 
+/// The unpacked bytes of the deflated entry `name` of the zip archive `zip`, read at its local file header.
+fn zip_entry(zip: &[u8], name: &str) -> Vec<u8> {
+    let number = |at: usize, len: usize| {
+        zip[at..at + len]
+            .iter()
+            .rev()
+            .fold(0_usize, |n, &byte| (n << 8) | usize::from(byte))
+    };
+    let header = (0..zip.len().saturating_sub(30))
+        .find(|&at| {
+            zip[at..].starts_with(b"PK\x03\x04")
+                && number(at + 26, 2) == name.len()
+                && zip[at + 30..].starts_with(name.as_bytes())
+        })
+        .unwrap_or_else(|| panic!("no {name} entry in the archive"));
+    let start = header + 30 + name.len() + number(header + 28, 2);
+    let packed = &zip[start..start + number(header + 18, 4)];
+    let mut data = Vec::new();
+    flate2::read::DeflateDecoder::new(packed)
+        .read_to_end(&mut data)
+        .unwrap();
+    data
+}
+
 #[test]
 fn bug_export_zips_the_session_transcript_into_the_working_dir() {
     let h = Harness::new(vec![Reply::Text("Answer for the report".into())]);
@@ -630,12 +687,18 @@ fn bug_export_zips_the_session_transcript_into_the_working_dir() {
         })
         .expect("the archive is in the working dir");
     let bytes = std::fs::read(&zip).unwrap();
-    for name in ["report.json", "diagnostics.json", "session.jsonl"] {
+    for name in ["report.json", "diagnostics.json"] {
         assert!(
             bytes.windows(name.len()).any(|w| w == name.as_bytes()),
             "{name} is in the archive"
         );
     }
+    let session = find_session_file(&h.agent).expect("the session file");
+    assert_eq!(
+        String::from_utf8_lossy(&zip_entry(&bytes, "session.jsonl")),
+        String::from_utf8_lossy(&std::fs::read(&session).unwrap()),
+        "the archive holds the session file"
+    );
     term.quit();
 }
 
@@ -645,7 +708,11 @@ fn bug_export_zips_the_session_transcript_into_the_working_dir() {
 #[test]
 fn loop_runs_its_rounds_and_stops_at_the_count() {
     let h = Harness::new(vec![
-        Reply::Text("Round one done".into()),
+        // Slow, so the loop is still in its first round while the footer is read.
+        Reply::Slow {
+            text: "Round one done".into(),
+            chunk_delay: Duration::from_millis(500),
+        },
         Reply::Text("Round two done".into()),
         Reply::Text("A third round must not run".into()),
     ]);
@@ -653,6 +720,7 @@ fn loop_runs_its_rounds_and_stops_at_the_count() {
     term.wait_for(READY);
     term.type_line("/loop 2 count the rounds");
     term.wait_for("Loop mode enabled");
+    term.wait_for("\u{21bb} loop 1/2");
     term.wait_for("Round one done");
     term.wait_for("Round two done");
     term.wait_for("Loop limit reached. Loop mode disabled.");

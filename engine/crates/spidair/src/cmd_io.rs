@@ -338,7 +338,9 @@ mod tests {
             spidair_session::Session::create(dir, dir).unwrap(),
         ));
         let file = lock(&session).path().to_path_buf();
-        let line = r#"{"type":"message","id":"1","message":{"role":"user","content":"hi","timestamp":1}}"#;
+        // The text is in no style rule of the page, so finding it means the message is there.
+        let line =
+            r#"{"type":"message","id":"1","message":{"role":"user","content":"share-token-7h3q","timestamp":1}}"#;
         std::fs::write(file, format!("{line}\n")).unwrap();
         session
     }
@@ -382,7 +384,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
 if [ \"$1 $2\" = \"auth status\" ]; then exit {auth}; fi\n\
-if [ \"$1 $2\" = \"gist create\" ] && [ -f \"$4\" ] && grep -q hi \"$4\"; then echo https://gist.example/abc; exit 0; fi\n\
+if [ \"$1 $2 $3\" = \"gist create --public=false\" ] && grep -q share-token-7h3q \"$4\"; then echo https://gist.example/abc; exit 0; fi\n\
 exit 2\n"
         );
         std::fs::write(&path, script).unwrap();
@@ -562,6 +564,7 @@ exit 2\n"
         assert!(html.contains("<summary>Thinking</summary>"));
         assert!(html.contains("<code>read</code>"));
         assert!(html.contains("a.rs"));
+        assert!(html.contains("fn main() {}"), "the tool result's text: {html}");
         assert!(html.contains("msg tool error"), "an error result is marked");
         assert!(html.contains("/work/&lt;x&gt;"), "the header is escaped");
         assert!(!html.contains("<script"), "no script");
@@ -576,7 +579,11 @@ exit 2\n"
         let file = lock(&session).path().to_path_buf();
         let page = export_session(Some(&session), "unit-export.html").unwrap();
         assert_eq!(page.file_name().unwrap(), "unit-export.html");
-        assert!(std::fs::read_to_string(&page).unwrap().contains("hi"));
+        let written = std::fs::read_to_string(&page).unwrap();
+        assert!(
+            written.contains("<pre class=\"text\">share-token-7h3q</pre>"),
+            "{written}"
+        );
         let copy = export_session(Some(&session), "unit-copy.jsonl").unwrap();
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&file).unwrap());
         std::fs::remove_file(page).ok();

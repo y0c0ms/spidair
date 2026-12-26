@@ -551,14 +551,11 @@ mod tests {
             "auth.json",
             &json!({SUBSCRIPTION: {"type": "oauth", "refresh": "FAKE-OTHER-0008"}}).to_string(),
         );
-        h.agent_file(
-            "models.json",
-            &json!({"providers": {
-                "google-vertex:proj-a": {"baseUrl": "https://other.test/v1"},
-                "google-vertex:proj-b": {"baseUrl": "https://aiplatform.googleapis.com/x", "api": "google-vertex"},
-            }})
-            .to_string(),
-        );
+        // proj-b is imported as an apply writes it; proj-a then holds another endpoint.
+        run_apply(&h.agent, &h.paths, "google", &ids(&["project:proj-b"]), &[]).expect("applied");
+        let mut models = h.models();
+        models["providers"]["google-vertex:proj-a"] = json!({"baseUrl": "https://other.test/v1"});
+        h.agent_file("models.json", &models.to_string());
         let data = plan(&h.agent, &h.paths, "google").expect("a plan");
         assert_eq!(data.rows[0].what, "import omp's sign-in (conflict: keep or replace)");
         assert!(data.rows[0].conflict && data.rows[0].tickable && !data.rows[0].ticked);
@@ -567,6 +564,9 @@ mod tests {
             "run gcloud auth application-default login · conflict: keep or replace"
         );
         assert!(data.rows[1].conflict);
+        let b = &data.rows[2];
+        assert_eq!(b.what, "run gcloud auth application-default login · already imported");
+        assert!(!b.ticked && !b.tickable && !b.conflict);
     }
 
     #[test]
@@ -712,7 +712,15 @@ mod tests {
     fn an_apply_of_the_subscription_alone_asks_for_no_restart() {
         let h = Machine::new();
         h.omp(true);
-        let (done, _) = run_apply(&h.agent, &h.paths, "google", &ids(&[SUB_ID]), &[]).expect("applied");
+        let (done, changed) = run_apply(&h.agent, &h.paths, "google", &ids(&[SUB_ID]), &[]).expect("applied");
+        assert!(changed, "auth.json changed");
+        assert_eq!(
+            done.lines.first(),
+            Some(&format!("{SUBSCRIPTION}  added")),
+            "{:?}",
+            done.lines
+        );
+        assert_eq!(h.auth()[SUBSCRIPTION]["type"], "oauth");
         assert!(
             done.lines.iter().all(|l| !l.contains("restart")),
             "no endpoint changed: {:?}",

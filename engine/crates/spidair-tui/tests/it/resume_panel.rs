@@ -213,8 +213,12 @@ fn the_sesync_tab_is_hidden_when_sesync_is_absent() {
     let text = screen(&mut app);
     assert!(text.contains("all spidair"), "{text}");
     assert!(!text.contains("sesync"), "{text}");
+    let before = app.overlay_resume_tab();
     press_with(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
-    assert!(!screen(&mut app).contains("sesync"));
+    assert_eq!(app.overlay_resume_tab(), before, "there is no third tab to go to");
+    let text = screen(&mut app);
+    assert!(!text.contains("sesync"), "{text}");
+    assert!(text.contains("fix the parser"), "the rows stay listed:\n{text}");
 }
 
 #[test]
@@ -276,6 +280,14 @@ fn typing_filters_on_title_folder_and_id_and_says_n_of_m() {
     assert!(screen(&mut app).contains("probe the sesync state"));
     press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
     assert!(screen(&mut app).contains("5 of 5"), "ctrl+u clears the filter");
+    // A word that only one title has.
+    for c in "parser".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let text = screen(&mut app);
+    assert!(text.contains("fix the parser"), "{text}");
+    assert!(!text.contains("write the docs"), "{text}");
+    assert!(text.contains("1 of 5"), "the filtered count:\n{text}");
 }
 
 #[test]
@@ -347,6 +359,14 @@ fn esc_clears_then_closes_and_enter_opens() {
     assert!(!screen(&mut app).contains("⌕ p"));
     assert_eq!(press(&mut app, KeyCode::Esc), None);
     assert!(!app.overlay_open());
+
+    let mut app = self::app(data(), "");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::ResumeFile(
+            "/agent/sessions/-work-proj--/2026-11-20T10-00-00-000Z_01a2b3c4-proj.jsonl".into()
+        ))
+    );
 }
 
 #[test]
@@ -522,7 +542,7 @@ fn a_rename_the_host_refuses_says_why_and_keeps_the_title() {
     app.handle_ui(
         UiRequest::ResumeRenamed {
             path: path_of("01a2b3c4-proj", "/work/proj"),
-            name: "fix the parser".into(),
+            name: "other name".into(),
             result: Err("the session file is in use".into()),
         },
         Instant::now(),
@@ -530,6 +550,7 @@ fn a_rename_the_host_refuses_says_why_and_keeps_the_title() {
     let text = screen(&mut app);
     assert!(text.contains("Not renamed: the session file is in use"), "{text}");
     assert!(text.contains("fix the parser"), "{text}");
+    assert!(!text.contains("other name"), "the refused name is not shown:\n{text}");
 }
 
 #[test]

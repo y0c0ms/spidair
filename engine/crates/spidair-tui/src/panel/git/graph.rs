@@ -369,9 +369,18 @@ mod tests {
     fn a_log_line_is_its_hashes_parents_refs_author_time_and_subject() {
         let out = "aaa111\u{1f}aaa\u{1f}bbb222 ccc333\u{1f}HEAD -> main\u{1f}test\u{1f}1765000000\u{1f}merge x\n";
         let commits = parse(out, &[]);
-        assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].parents, vec!["bbb222", "ccc333"]);
-        assert_eq!(commits[0].refs, vec![Ref::Head, Ref::Local("main".to_owned())]);
-        assert_eq!(commits[0].subject, "merge x");
+        assert_eq!(
+            commits,
+            vec![Commit {
+                hash: "aaa111".to_owned(),
+                short: "aaa".to_owned(),
+                parents: vec!["bbb222".to_owned(), "ccc333".to_owned()],
+                refs: vec![Ref::Head, Ref::Local("main".to_owned())],
+                author: "test".to_owned(),
+                when: 1_765_000_000,
+                subject: "merge x".to_owned(),
+                lit: false,
+            }]
+        );
     }
 }

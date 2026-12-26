@@ -214,8 +214,11 @@ fn a_big_clipboard_text_is_offered_as_a_file_like_a_big_bracketed_paste() {
     assert!(shown.contains("Pasted 30 lines"), "the attach dialog is open: {shown}");
     assert!(shown.contains(ATTACH_OPTION), "{shown}");
     app.handle_terminal(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), now);
-    assert!(
-        !screen(&mut app).contains("line 1"),
+    let shown = screen(&mut app);
+    assert!(!shown.contains("[paste #"), "no paste marker in the prompt: {shown}");
+    assert_eq!(
+        app.editor_mut().text(),
+        "",
         "Esc cancels the paste: nothing is inserted"
     );
 }

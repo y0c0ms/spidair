@@ -1314,6 +1314,25 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("label of session.cacheRetention")));
         assert_eq!(tab.cursor_index(), Some(1), "the cursor moves to the first kept row");
 
+        // `view` above is a group's name; a word of a label and a section's name filter too.
+        for (query, kept) in [
+            ("bootanim", &["tui.bootAnimation"][..]),
+            ("harness", &["tui.bootAnimation", "defaultThinkingLevel"][..]),
+        ] {
+            tab.on_key(key(KeyCode::Esc));
+            tab.on_key(key(KeyCode::Char('/')));
+            type_text(&mut tab, query);
+            let lines = lines_of(&mut tab, 60, 12);
+            for id in ["session.cacheRetention", "tui.bootAnimation", "defaultThinkingLevel"] {
+                let label = format!("label of {id}");
+                assert_eq!(
+                    lines.iter().any(|l| l.contains(&label)),
+                    kept.contains(&id),
+                    "{query}: {lines:?}"
+                );
+            }
+        }
+
         tab.on_key(key(KeyCode::Esc));
         assert_eq!(tab.filter(), "");
         assert!(!tab.takes_esc());
