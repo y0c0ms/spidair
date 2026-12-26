@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "profiles": {
+    "interactive": {
+      "description": "The default. Loads the bundled extensions, and the packages the settings switch on.",
+      "extensions": "all",
+      "packages": {}
+    },
+    "headless": {
+      "description": "Runs with no UI: -p, the benchmark, scripts. Keeps command safety, output redaction, secret-guard, the model guards and the compaction guard. Drops the engine, the UI and the optional tools.",
+      "extensions": ["secret-guard", "thinking-guard", "cache-control", "compaction-guard", "workspace-brief", "lean-prompt", "effort-ladder", "auto-verify"],
+      "conditionalExtensions": { "node-guard": "local-model" },
+      "packages": {
+        "subagents": false,
+        "safety": true,
+        "redaction": true,
+        "questions": false,
+        "vision": false,
+        "compaction": false,
+        "compaction-cut": false,
+        "web": false,
+        "mcp": false,
+        "code-intel": false,
+        "permissions": false,
+        "voice": false
+      }
+    }
+  }
+}
