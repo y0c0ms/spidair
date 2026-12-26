@@ -245,7 +245,8 @@ fn compactions(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Pi's context for `path`: `Some` when node runs here, `None` (with a note) when it is not installed.
+/// Pi's context for `path`: `Some` when node and the Pi reference package (`engine/tools/pi-ref`) are here, `None`
+/// (with a note) when one is not installed.
 fn pi_context(path: &Path) -> Option<Value> {
     if Command::new("node").arg("--version").output().is_err() {
         eprintln!("skipped the Pi resume check: node is not installed");
@@ -255,11 +256,12 @@ fn pi_context(path: &Path) -> Option<Value> {
         Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
             .join("../spidair-session/tests/pi_context.mjs");
     let out = Command::new("node").arg(script).arg(path).output().unwrap();
-    assert!(
-        out.status.success(),
-        "pi_context.mjs failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && err.contains("ERR_MODULE_NOT_FOUND") {
+        eprintln!("skipped the Pi resume check: the Pi package is not installed (npm ci in engine/tools/pi-ref)");
+        return None;
+    }
+    assert!(out.status.success(), "pi_context.mjs failed: {err}");
     Some(serde_json::from_slice(&out.stdout).unwrap())
 }
 

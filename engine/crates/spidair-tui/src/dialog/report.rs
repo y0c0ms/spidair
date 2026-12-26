@@ -1,10 +1,11 @@
-//! A read-only text report (`/usage`, `/changelog`): its lines, no filter, no highlighted row. Esc, Enter and `q` close it;
-//! Page Up and Page Down scroll it when the lines do not fit.
+//! A read-only text report (`/usage`, `/changelog`): its lines, no filter, no highlighted row. A line wider than the
+//! dialog wraps. Esc, Enter and `q` close it; Up, Down, Page Up and Page Down scroll it when the rows do not fit.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::{Chrome, DialogOutcome};
 use crate::component::{Component, Handled};
@@ -13,13 +14,18 @@ use crate::theme::{Theme, Token};
 /// Rows of the text window; a longer report scrolls.
 const MAX_VISIBLE: usize = 10;
 const HINTS: &[(&str, &str)] = &[("esc", "close")];
+/// The hints of a report that does not fit: how to see the rest.
+const SCROLL_HINTS: &[(&str, &str)] = &[("↑↓ pgup/pgdn", "scroll"), ("esc", "close")];
 
-/// A report: `lines` under `title`, shown as they are. `outcome` is `Cancelled` once it is closed.
+/// A report: `lines` under `title`, wrapped to the dialog's width. `outcome` is `Cancelled` once it is closed.
 #[derive(Debug, Clone)]
 pub struct Report {
     chrome: Chrome,
     lines: Vec<String>,
-    /// Index of the first line shown.
+    /// `lines` wrapped for a dialog `width` columns wide: what is on screen.
+    rows: Vec<String>,
+    width: u16,
+    /// Index of the first row shown.
     top: usize,
     outcome: Option<DialogOutcome>,
 }
@@ -29,7 +35,9 @@ impl Report {
     pub fn new(title: impl Into<String>, lines: Vec<String>) -> Self {
         Self {
             chrome: Chrome::new(title, None, HINTS),
+            rows: lines.clone(),
             lines,
+            width: 0,
             top: 0,
             outcome: None,
         }
@@ -40,41 +48,72 @@ impl Report {
         self.outcome.clone()
     }
 
-    /// Text rows shown: the lines, up to [`MAX_VISIBLE`] (at least one, so the dialog keeps its shape when empty).
+    /// Wraps the lines again when the width changed.
+    fn lay_out(&mut self, width: u16) {
+        if width == self.width {
+            return;
+        }
+        self.width = width;
+        self.rows = self.lines.iter().flat_map(|line| fitted(line, width)).collect();
+        self.scroll_by(0);
+        self.chrome.hints = if self.scrolls() { SCROLL_HINTS } else { HINTS };
+    }
+
+    /// Text rows shown: the rows, up to [`MAX_VISIBLE`] (at least one, so the dialog keeps its shape when empty).
     fn text_rows(&self) -> usize {
-        self.lines.len().clamp(1, MAX_VISIBLE)
+        self.rows.len().clamp(1, MAX_VISIBLE)
     }
 
-    fn scrolls(&self) -> bool {
-        self.lines.len() > MAX_VISIBLE
+    /// Whether it has more rows than it shows.
+    pub(super) fn scrolls(&self) -> bool {
+        self.rows.len() > MAX_VISIBLE
     }
 
-    /// Moves the window by `delta` lines, kept within the report.
+    /// Moves the window by `delta` rows, kept within the report.
     fn scroll_by(&mut self, delta: isize) {
-        let last = self.lines.len().saturating_sub(MAX_VISIBLE);
+        let last = self.rows.len().saturating_sub(MAX_VISIBLE);
         self.top = self.top.saturating_add_signed(delta).min(last);
     }
 }
 
+/// `line` in the rows it takes in a dialog `width` columns wide. The rows after the first of a `- ` list item stand
+/// under its text.
+fn fitted(line: &str, width: u16) -> Vec<String> {
+    // A line that fits stays as it is: the columns of `/usage` are spaces.
+    if UnicodeWidthStr::width(line) <= usize::from(width.saturating_sub(2)) {
+        return vec![line.to_owned()];
+    }
+    let (mark, text, indent, columns) = match line.strip_prefix("- ") {
+        Some(text) => ("- ", text, "  ", width.saturating_sub(2)),
+        None => ("", line, "", width),
+    };
+    super::wrapped(text, columns)
+        .enumerate()
+        .map(|(i, row)| format!("{}{row}", if i == 0 { mark } else { indent }))
+        .collect()
+}
+
 impl Component for Report {
     fn height(&mut self, width: u16) -> u16 {
+        self.lay_out(width);
         self.chrome
             .height(u16::try_from(self.text_rows()).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        self.lay_out(area.width);
         // The gap line tells where the window is, when there is more than fits.
         let gap = if self.scrolls() {
-            let end = (self.top + MAX_VISIBLE).min(self.lines.len());
+            let end = (self.top + MAX_VISIBLE).min(self.rows.len());
             Line::styled(
-                format!("  ({}-{}/{})", self.top + 1, end, self.lines.len()),
+                format!("  ({}-{}/{})", self.top + 1, end, self.rows.len()),
                 theme.fg(Token::Muted),
             )
         } else {
             Line::default()
         };
         let mut body: Vec<Line<'static>> = self
-            .lines
+            .rows
             .iter()
             .skip(self.top)
             .take(MAX_VISIBLE)
@@ -89,6 +128,8 @@ impl Component for Report {
         match key.code {
             KeyCode::Esc | KeyCode::Enter => self.outcome = Some(DialogOutcome::Cancelled),
             KeyCode::Char('q') if key.modifiers == KeyModifiers::NONE => self.outcome = Some(DialogOutcome::Cancelled),
+            KeyCode::Up => self.scroll_by(-1),
+            KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-page),
             KeyCode::PageDown => self.scroll_by(page),
             // Control shortcuts (Ctrl+C) stay the app's; every other key is swallowed, so nothing reaches the editor.
@@ -105,6 +146,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::*;
+    use crate::dialog::Dialog;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -146,6 +188,48 @@ mod tests {
             rows.iter().any(|r| r.contains("esc") && r.contains("close")),
             "{rows:?}"
         );
+    }
+
+    /// The changelog's lines are paragraphs: nothing is cut off at the right edge, at a wide and a narrow size.
+    #[test]
+    fn a_long_line_wraps_and_is_read_to_its_end() {
+        let long = format!("- {} the end", "word ".repeat(30));
+        let mut report = Report::new("What's New", vec!["## day".into(), long, String::new(), "after".into()]);
+        for width in [110, 40] {
+            let height = report.height(width);
+            let rows = rendered(&mut report, width, height);
+            let shown = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+            assert_eq!(shown.matches("word").count(), 30, "{width}: {rows:?}");
+            assert!(
+                shown.contains("the end") && shown.contains("after"),
+                "{width}: {rows:?}"
+            );
+            // The rows of a list item after its first stand under its text.
+            let first = rows.iter().position(|r| r.trim_start().starts_with("- word")).unwrap();
+            assert!(rows[first + 1].starts_with("   word"), "{width}: {rows:?}");
+        }
+    }
+
+    /// Only a report with more rows than it shows says how to scroll and takes Page Up and Down from the transcript
+    /// behind it; Up and Down move it one row.
+    #[test]
+    fn only_a_report_that_does_not_fit_scrolls_and_says_so() {
+        for (lines, scrolls) in [(3, false), (MAX_VISIBLE, false), (MAX_VISIBLE + 1, true)] {
+            let mut report = Report::new("Provider Usage", numbered(lines));
+            let height = report.height(40);
+            let rows = rendered(&mut report, 40, height);
+            assert_eq!(rows.iter().any(|r| r.contains("scroll")), scrolls, "{lines}: {rows:?}");
+            assert_eq!(Dialog::Report(report).is_cut(), scrolls, "{lines}");
+        }
+        let mut report = Report::new("Provider Usage", numbered(MAX_VISIBLE + 5));
+        report.height(40);
+        report.handle_key(key(KeyCode::Down));
+        report.handle_key(key(KeyCode::Down));
+        let down = rendered(&mut report, 40, 16);
+        assert!(down.iter().any(|r| r.contains("(3-12/15)")), "{down:?}");
+        report.handle_key(key(KeyCode::Up));
+        let up = rendered(&mut report, 40, 16);
+        assert!(up.iter().any(|r| r.contains("(2-11/15)")), "{up:?}");
     }
 
     #[test]

@@ -49,7 +49,7 @@ changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.
 }
 
 knowledge() {  # the OKF bundle (knowledge/): format and links, then one Crate concept per crate (fails)
-  [ -d ../knowledge ] || return 0  # not in the public copy (public-export ships engine/, config/, extensions/ and .github/)
+  [ -d ../knowledge ] || return 0  # not in the public copy (public-export ships engine/, config/ and .github/)
   python3 ../knowledge/tools/okf_lint.py && python3 ../knowledge/tools/coverage_check.py
 }
 decisions() {  # DECISIONS.md (repo root): the Port gaps table is current (SKIPPED without the Pi bundle; a failure under CI=true or PORT_GAPS_REQUIRE=1), the Design index lints
@@ -400,6 +400,7 @@ if part tests; then
   step knowledge knowledge
   step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
   step ext-port-unit python3 -m unittest discover -v -s tools -p test_ext_port.py
+  step term-shot-unit python3 -m unittest discover -v -s tools -p test_term_shot.py
   step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
   step dep-update-unit python3 -m unittest discover -v -s tools -p test_dep_update.py
   step mutants-unit python3 -m unittest discover -v -s tools -p test_mutants.py

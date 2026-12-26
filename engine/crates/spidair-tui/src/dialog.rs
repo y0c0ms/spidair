@@ -95,9 +95,11 @@ impl Dialog {
         matches!(self, Dialog::Plan(plan) if plan.uses_editor())
     }
 
-    /// Whether the last draw could not show all of the description: Page Up and Page Down are then the dialog's.
+    /// Whether the last draw could not show all of the description (of a report: all of its rows): Page Up and Page
+    /// Down are then the dialog's.
     pub(crate) fn is_cut(&self) -> bool {
         let chrome = match self {
+            Dialog::Report(d) => return d.scrolls(),
             Dialog::Approval(d) => &d.chrome,
             Dialog::Confirm(d) => &d.chrome,
             Dialog::Input(d) => &d.chrome,

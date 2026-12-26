@@ -14,7 +14,6 @@
 #   ~/.local/lib/spidair/current -> versions/<version> the active one (swapped by rename)
 #   ~/.local/lib/spidair/previous -> versions/<version> the rollback target, kept for `spidair update --rollback`
 #   ~/.local/bin/spidair -> ../lib/spidair/current/spidair
-#   ~/.local/bin/spidair-node -> <this checkout>/bin/spidair.mjs (the Node launcher, if it is there)
 #
 # A dev build (its `--version` says `(dev, <commit>, built <date>)`) is named `<version>-<commit>`, so a later dev build
 # of the same version does not overwrite it. The prune keeps the newest versions by modification time, plus whatever
@@ -48,8 +47,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../.." && pwd)
 home=${HOME:?HOME is not set}
 lib="$home/.local/lib/spidair"
 bin="$home/.local/bin"
@@ -131,9 +128,6 @@ place() {
     mv -T "$prev_link" "$lib/previous"
   fi
   ln -sfn ../lib/spidair/current/spidair "$bin/spidair"
-  if [ -f "$repo/bin/spidair.mjs" ]; then
-    ln -sfn "$repo/bin/spidair.mjs" "$bin/spidair-node"
-  fi
   if [ "$old" = "$dirname" ]; then
     echo "reinstalled spidair $dirname"
   else
@@ -145,7 +139,7 @@ place() {
   echo "  $bin/spidair -> current"
   case ":$PATH:" in
     *":$bin:"*) ;;
-    *) echo "note: $bin is not on PATH; add it to use \`spidair\` and \`spidair-node\`" ;;
+    *) echo "note: $bin is not on PATH; add it to use \`spidair\`" ;;
   esac
 }
 
