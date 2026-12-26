@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- files: a session, its search index and a Board card keep who may read them when spidair replaces the file, as the settings already do (engine/hole-ext-mode)
 - files and history: `edit` and `write` no longer empty a file before they write it; `/rewind` keeps working when an edited path became a folder; a session message that misses a field reaches the model again; a `null` a tool means (an MCP tool clearing a value) is passed on; three faults of saving and drawing in the PDF tab (engine/fix-m-files)
 - subagents: a key set under `subagents` in the agent dir settings takes effect (engine/rescue-subagent-settings, #63)
 - `/share` shows what it uploads and asks first; the page (also of `/export`) and the transcript of `/bug` hold the conversation on screen, without prompts and answers you went back from with `/tree` or `/revert` (engine/hole-share)

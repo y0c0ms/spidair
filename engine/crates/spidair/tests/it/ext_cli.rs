@@ -82,6 +82,57 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// The permissions of `path`, and a way to set them.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    ok(fs::metadata(path)).permissions().mode() & 0o777
+}
+
+/// `settings.json` can hold a token: no command that changes it lets others read a file that was the owner's alone, a new file is
+/// the owner's alone, and a file the user opened to a group stays as it was. A link stays a link.
+#[cfg(unix)]
+#[test]
+fn every_command_that_changes_the_settings_keeps_who_may_read_them() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let commands: [&[&str]; 4] = [
+        &["ext", "disable", "herdr"],
+        &["ext", "enable", "herdr"],
+        &["ext", "settings", "loop-guard", "observeAt", "3"],
+        &["ext", "disable", "pdf"],
+    ];
+    let sandbox = Sandbox::new();
+    let settings = sandbox.agent.join("settings.json");
+    let out = sandbox.run(commands[0]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(mode(&settings), 0o600, "a new settings file");
+    for bits in [0o600, 0o640] {
+        for command in commands {
+            sandbox.write_settings(&serde_json::json!({"update": {"token": "not-a-real-token"},
+                "packs": ["pdf"], "nativeExtensions": {"disabled": if command[1] == "enable" { vec!["herdr"] } else { vec![] }}}));
+            ok(fs::set_permissions(&settings, fs::Permissions::from_mode(bits)));
+            let before = ok(fs::read_to_string(&settings));
+            let out = sandbox.run(command);
+            assert!(out.status.success(), "{command:?}: {}", stderr(&out));
+            assert_ne!(
+                ok(fs::read_to_string(&settings)),
+                before,
+                "{command:?} changed the file"
+            );
+            assert_eq!(mode(&settings), bits, "{command:?}");
+            assert_eq!(sandbox.settings()["update"]["token"], "not-a-real-token", "{command:?}");
+        }
+    }
+    let real = sandbox.home.join("dotfiles-settings.json");
+    ok(fs::rename(&settings, &real));
+    ok(fs::set_permissions(&real, fs::Permissions::from_mode(0o600)));
+    ok(std::os::unix::fs::symlink(&real, &settings));
+    let out = sandbox.run(commands[0]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(ok(fs::symlink_metadata(&settings)).is_symlink());
+    assert_eq!(mode(&real), 0o600, "the file behind the link");
+}
+
 /// The state column of `id` in the `ext list` table.
 fn state_of(list: &str, id: &str) -> String {
     let line = list

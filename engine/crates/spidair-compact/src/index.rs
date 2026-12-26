@@ -317,7 +317,8 @@ impl RecallIndex {
         let path = index_path(&self.session);
         // A name no other writer uses: two spidairs on one session save the same index.
         let tmp = spidair_types::temp_beside(&path);
-        fs::write(&tmp, self.encode())?;
+        // It holds the words of the conversation: who may not read the session may not read them here.
+        io::Write::write_all(&mut spidair_types::create_like(&tmp, &self.session)?, &self.encode())?;
         fs::rename(&tmp, &path)?;
         self.saved = self.covered;
         Ok(())
@@ -760,6 +761,21 @@ pub(crate) mod tests {
     /// The `#N` refs of the hits, best first (`None` for an entry outside the ref space).
     fn ns(index: &RecallIndex, q: &str) -> Vec<Option<u64>> {
         index.search(q, 10).iter().map(|h| h.n).collect()
+    }
+
+    /// The index holds the words of the conversation: a private session has a private index, also when an open one was there.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_is_open_to_those_who_may_read_the_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = sample(&temp_dir("mode"));
+        let index = index_path(&path);
+        for bits in [0o644, 0o600, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+            append(&path, &format!("{}\n", user(&format!("one more {bits}"))));
+            drop(RecallIndex::open(&path).unwrap());
+            assert_eq!(fs::metadata(&index).unwrap().permissions().mode() & 0o777, bits);
+        }
     }
 
     #[test]
