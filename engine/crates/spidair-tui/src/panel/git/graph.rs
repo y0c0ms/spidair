@@ -123,6 +123,8 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
     let mut args: Vec<String> = vec!["log".to_owned(), "--topo-order".to_owned()];
     // Every branch: local and remote branches, tags and HEAD (a detached HEAD too), but not `refs/stash`: `--all`
     // listed each stash and its "index on ..." commit as history (2026-12-09, ~100 of them in this repo).
+    // On a branch without a commit `HEAD` names nothing: the other branches' history is shown all the same.
+    args.push("--ignore-missing".to_owned());
     match &query.filter {
         Filter::All | Filter::Mine => args.extend(["--branches", "--remotes", "--tags", "HEAD"].map(str::to_owned)),
         Filter::Current => args.push("HEAD".to_owned()),
