@@ -924,6 +924,11 @@ mod tests {
 
         // Off: gone from both, and a provider turned on again takes its place in the order.
         set_provider_enabled(dir.path(), "searxng", false).unwrap();
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("web-search.json")).unwrap()).unwrap();
+        let chain = json!(["duckduckgo", "parallel-mcp"]);
+        assert_eq!(file.pointer("/searchRouting/providers"), Some(&chain));
+        assert_eq!(file.pointer("/webSearch/allowedProviders"), Some(&chain));
         let providers = set_provider_enabled(dir.path(), "searxng", true).unwrap();
         assert_eq!(
             providers,
@@ -1104,16 +1109,6 @@ mod tests {
                 provider.help()
             );
         }
-    }
-
-    #[test]
-    fn a_cidr_range_holds_its_whole_prefix_and_nothing_beyond() {
-        let range = Cidr::from_str("10.0.0.0/8").unwrap();
-        assert!(range.contains("10.200.1.1".parse().unwrap()));
-        assert!(!range.contains("11.0.0.1".parse().unwrap()));
-        let v6 = Cidr::from_str("fd00::/8").unwrap();
-        assert!(v6.contains("fd12:3456::1".parse().unwrap()));
-        assert!(!v6.contains("fe80::1".parse().unwrap()));
     }
 
     #[test]

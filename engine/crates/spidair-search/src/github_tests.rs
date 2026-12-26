@@ -306,6 +306,18 @@ async fn api_404_and_rate_limit_are_errors_without_retry() {
             !text.contains("rate limit exceeded"),
             "the reply body is not echoed: {text}"
         );
+
+        // An issue asks for one endpoint first: exactly one request shows that the refusal is not retried.
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/tool/issues/10"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = run(&server, "https://github.com/acme/tool/issues/10")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SearchError::Blocked(_)), "{err}");
     }
 }
 

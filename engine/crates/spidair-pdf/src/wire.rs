@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn an_unknown_op_is_a_parse_error_that_names_the_line() {
         let err = parse_request(r#"{"id":1,"op":"explode"}"#).expect_err("an unknown op is refused");
-        assert!(err.starts_with("bad request:"), "{err}");
+        assert!(err.starts_with("bad request:") && err.contains("explode"), "{err}");
     }
 
     #[test]

@@ -454,10 +454,14 @@ mod tests {
     #[test]
     fn the_best_passage_is_the_one_sharing_most_words() {
         let text = "The cgi module was discussed in a mailing list thread last year.\n\
-                    Python 3.13 removes the deprecated cgi module from the standard library.";
+                    Python 3.13 removes the deprecated cgi module from the standard library.\n\
+                    A later note on the cgi module says nothing else.";
         let found = check(CLAIM, text);
         assert_eq!(found.verdict, Verdict::Supported);
-        assert!(found.quote.contains("3.13"), "{}", found.quote);
+        assert_eq!(
+            found.quote,
+            "Python 3.13 removes the deprecated cgi module from the standard library."
+        );
     }
 
     #[test]
@@ -474,6 +478,7 @@ mod tests {
             urls: (0..urls).map(|i| format!("https://a.test/{i}")).collect(),
         };
         assert!(args(CLAIM, 1).check().is_ok());
+        assert!(args(CLAIM, 5).check().is_ok());
         assert!(args(" ", 1).check().unwrap_err().contains("claim is empty"));
         assert!(args(CLAIM, 0).check().unwrap_err().contains("1 to 5"));
         assert!(args(CLAIM, 6).check().unwrap_err().contains("1 to 5"));

@@ -200,6 +200,9 @@ fn another_programs_annotation_is_not_a_mark_of_this_one() {
     change_first(&path, |dict| dict.set("NM", text_string("someone-else")));
     let bytes = fs::read(&path).expect("reads");
     assert!(!has_marks(&open(&bytes).expect("a PDF")));
+    let (marks, plain) = split_file(&path);
+    assert!(marks.is_empty(), "{marks:?}");
+    assert_eq!(entries(&plain, 1).len(), 1, "it stays in the page's picture");
 }
 
 #[test]
