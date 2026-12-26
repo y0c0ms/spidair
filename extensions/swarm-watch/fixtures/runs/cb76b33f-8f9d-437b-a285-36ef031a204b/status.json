@@ -1,0 +1,275 @@
+{
+  "lifecycleArtifactVersion": 3,
+  "runId": "cb76b33f-8f9d-437b-a285-36ef031a204b",
+  "toolCallId": "ea5cb121-cf7f-4cd0-afe4-a7cd1cbce3a2",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21.jsonl",
+  "completionOwnerId": "180f65ac-d51a-45f3-963e-94a1d1c8278e",
+  "completionOwnerProcess": {
+    "pid": 3860315,
+    "pidNamespaceScope": "pid:[4026531836]",
+    "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012"
+  },
+  "mode": "single",
+  "state": "failed",
+  "steering": {
+    "requested": 0,
+    "scheduled": 0,
+    "pending": 0,
+    "delivered": 0,
+    "failed": 0,
+    "recovered": 0,
+    "recent": []
+  },
+  "lastActivityAt": 1795898953910,
+  "startedAt": 1795898665820,
+  "lastUpdate": 1795900051876,
+  "timeoutMs": 2147483647,
+  "deadlineAt": 1798046147794,
+  "pid": 1245075,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "cwd": "/home/user/projects/demo-repo",
+  "currentStep": 0,
+  "chainStepCount": 1,
+  "parallelGroups": [],
+  "launchContractDigest": "666b98ef68558a9c4127389b3629c90fc17634d58690d6366929bfe70db686b4",
+  "runFanoutBudget": {
+    "used": 5,
+    "limit": 1000,
+    "remaining": 995
+  },
+  "parentWorkflowRunId": "ffe68618-6104-4dc2-8a50-2fc59772d6e4",
+  "workflowKey": "task-2",
+  "processTerminal": {
+    "version": 1,
+    "state": "unknown",
+    "runId": "cb76b33f-8f9d-437b-a285-36ef031a204b",
+    "runnerProcessInstanceId": "observer-unavailable",
+    "reason": "stale-repair"
+  },
+  "steps": [
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/demo-repo/docs/engine/SWARM-BRIEF.md an...",
+      "description": "[prompt redacted]",
+      "context": "fresh",
+      "launchContractDigest": "666b98ef68558a9c4127389b3629c90fc17634d58690d6366929bfe70db686b4",
+      "status": "failed",
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/cb76b33f-8f9d-437b-a285-36ef031a204b/run-0/session.jsonl",
+      "transcriptPath": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts/cb76b33f-8f9d-437b-a285-36ef031a204b_spidair-lead_transcript.jsonl",
+      "skills": [],
+      "model": "anthropic/claude-haiku-5-5",
+      "contextLimit": 1000000,
+      "thinking": "high",
+      "requestedModel": "anthropic/claude-haiku-5-5",
+      "recentTools": [
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/EXT-TRIAGE.md",
+          "endMs": 1795898669615
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/SWARM-BRIEF.md",
+          "endMs": 1795898669618
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/LEAN-CORE.md",
+          "endMs": 1795898671605
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/gates/README.md",
+          "endMs": 1795898671606
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo",
+          "endMs": 1795898671612
+        },
+        {
+          "tool": "Bash",
+          "args": "cd ~/projects/demo-repo && git status --short | head -5...",
+          "endMs": 1795898674686
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine",
+          "endMs": 1795898674694
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo",
+          "endMs": 1795898674704
+        },
+        {
+          "tool": "ls",
+          "args": "~/projects/demo-repo/engine",
+          "endMs": 1795898678362
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev",
+          "endMs": 1795898678371
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/engine/crates",
+          "endMs": 1795898678382
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/spidair-agent/sr...",
+          "endMs": 1795898682592
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/extensions/usage-wait",
+          "endMs": 1795898682600
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/extensions/cache-control",
+          "endMs": 1795898682601
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/extensions/lazy-tools",
+          "endMs": 1795898682603
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-a...",
+          "endMs": 1795898685307
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/usage-wait/l...",
+          "endMs": 1795898685308
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-a...",
+          "endMs": 1795898685309
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/extensions",
+          "endMs": 1795898688145
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/engine/crates",
+          "endMs": 1795898690880
+        },
+        {
+          "tool": "reuse_scout",
+          "args": "goal=Engine agent-core area in a Rust workspace (spi...",
+          "endMs": 1795898735286
+        },
+        {
+          "tool": "subagent",
+          "args": "You are setting up the branch and worktree for the engine...",
+          "endMs": 1795898884517
+        }
+      ],
+      "recentOutput": [
+        "            context_hook: None,",
+        "            job_tool: true,",
+        "        }",
+        "    }",
+        "}",
+        "  assert.equal(probe(5).at, NOW + PROBE_MAX_MS, \"capped at 60 minutes\");",
+        "});",
+        "test(\"the status line names the resume time and the minutes left, rounded up\", () => {",
+        "  assert.equal(resumeStatus(NOW + 2 * HOUR + 13 * MIN, NOW), `usage limit · resuming ${clockTime(NOW + 2 * HOUR + 13 * MIN)} (in 2h13m)`);",
+        "  assert.match(resumeStatus(NOW + 5 * MIN, NOW), / \\(in 5m\\)$/);",
+        "  assert.match(resumeStatus(NOW + MIN + 1_000, NOW), / \\(in 2m\\)$/, \"a second left still counts as a minute\");",
+        "  assert.match(resumeStatus(NOW + 1, NOW), /resuming \\d\\d:\\d\\d \\(in 1m\\)$/);",
+        "});",
+        "cache-control/prefix.test.ts:117: test(\"the report shows the empty state\", () => {",
+        "cache-control/prefix.test.ts:121: test(\"the report shows hit rate, totals and busts\", () => {",
+        "cache-control/prefix.test.ts:141: test(\"a thinking or effort change is not a bust, a model change is\", () => {",
+        "cache-control/prefix.test.ts:151: test(\"a payload that keeps its conversation in `contents` is not a settings bust when it grows\", () => {",
+        "cache-control/prefix.test.ts:159: test(\"max_tokens and sampling settings never count as a bust: they are not part of the cached prefix\", () => {",
+        "cache-control/prefix.test.ts:167: test(\"the last user message as one text block and the same message as a plain string are not a bust\", () => {",
+        "cache-control/prefix.test.ts:176: test(\"a changed text in a single-block message is still a bust\", () => {",
+        "cache-control/prefix.test.ts:182: test(\"multi-block content, images and tool results do not normalize to a string\", () => {",
+        "cache-control/expiry.test.ts:5: test(\"asks only when the cache has expired and the context is large\", () => {",
+        "cache-control/expiry.test.ts:34: test(\"Yes compacts, then sends the same prompt; No and a fresh cache send it untouched\", async () => {",
+        "spidair-search/src/fetch_tool.rs:396:         assert!(out.text.contains(\"unauthenticated rate limit\"), \"{}\", out.text);",
+        "spidair-provider/src/http.rs:1: //! The request driver shared by the wire APIs: send with retries (Pi's `provider-retry.js`), decode SSE, hand the",
+        "spidair-provider/src/http.rs:15: /// Retries of a failed request before any content arrived (429, 5xx, overload, network).",
+        "spidair-provider/src/http.rs:17: /// Longest server requested retry delay that is waited for (Pi's default); longer ones fail at once.",
+        "spidair-provider/src/http.rs:126:     retryable: bool,",
+        "spidair-provider/src/http.rs:127:     retry_after: Option<Duration>,",
+        "spidair-provider/src/http.rs:132:     fn new(message: String, retryable: bool) -> Self {",
+        "spidair-provider/src/http.rs:135:             retryable,",
+        "[80 matches limit reached. Use limit=160 for more, or refine pattern]",
+        "### Canonical JSON with sorted keys: BORROW",
+        "- borrow serde_json_canonicalizer",
+        "- best: serde_json_canonicalizer, fit 0.38, score 0.721, maintained",
+        "- [serde_json_canonicalizer](https://crates.io/crates/serde_json_canonicalizer) · MIT · last release 2026-10-13 · 21488230 downloads · fit 0.38, maintained",
+        "- [serde_jcs](https://crates.io/crates/serde_jcs) · MIT OR Apache-2.0 · last release 2026-11-22 · 7232742 downloads · fit 0.38, maintained",
+        "- [serde_json](https://crates.io/crates/serde_json) · MIT OR Apache-2.0 · last release 2026-10-11 · 1709451728 downloads · fit 0.24, maintained",
+        "### integration glue: WRITE",
+        "- our code: the wiring of the parts above into this goal (the WRITE that is always ours)",
+        "- **Worktree:** `~/src/dev/engine_agent-core`, branch `engine/agent-core`, HEAD `c283fdf9541e72a18eca162ab2e61d85046fae3f`.",
+        "- **Push:** `git push -u origin engine/agent-core` succeeded (new branch, tracking set). Nothing else was pushed, and `main` was not touched.",
+        "- **Baseline gate:** `eb tools/gate.sh fast` from `engine/` exits 0: fmt ok, clippy ok (39s), typos ok, budgets ok, git-env ok, test ok (66s). Full log is at `/tmp/agent-core-gate-fast.log`.",
+        "- **`engine/Cargo.toml` `[workspace]`:** `members = [\"crates/*\"]`, `resolver = \"3\"`.",
+        "- **`[workspace.dependencies]`:**",
+        "  - Path crates: spidair-types, spidair-session, spidair-provider, spidair-agent, spidair-tools, spidair-anim, spidair-subagents, spidair-rpc, spidair-search, spidair-compact, spidair-guard.",
+        "  - External: serde 1.0.219 (derive), serde_json 1.0.140, thiserror 2.0.12, tokio 1.47 (sync only), futures-core 0.3.31, tokio-util 0.7.16, unicode-normalization 0.1.25, tempfile 3.27.0, clap 4.6 (std, derive, help, usage, error-context), ratatui 0.30.2 (crossterm), crossterm 0.29.0 (event-stream), unicode-width 0.2.3, unicode-segmentation 1.13.3, pulldown-cmark 0.13.6, insta 1.49.0, ignore 0.4.25, globset 0.4.18, grep-regex 0.1.15, grep-searcher 0.1.18, nix 0.31, vte 0.15.0, base64 0.22.1, similar 2.7.0, regex 1.12, aho-corasick 1.1.5, shlex 1.3.0, strsim 0.11.1, reqwest 0.13.5 (rustls, http2, charset, json, gzip, query, form; no default features), dom_smoothie 0.20.0, dom_query 0.30.0, htmd 0.6.1, chromiumoxide 0.9.1, futures 0.3.31 (std), wiremock 0.6.5, lopdf 0.47.0.",
+        "…",
+        "Full output: /home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/cb76b33f-8f9d-437b-a285-36ef031a204b/run-0/subagent-artifacts/3c5a2aac-f596-4086-8266-b12101ce0b89_spidair-worker_0_output.md (2.3 KB, 15 lines). Read it if needed.",
+        "Mission: b45f4922-358c-45a3-899e-8889513cd711 (completed)"
+      ],
+      "processTerminal": {
+        "version": 1,
+        "state": "pending",
+        "runId": "cb76b33f-8f9d-437b-a285-36ef031a204b",
+        "runnerProcessInstanceId": "6631ee71-52b1-43f0-882d-bea57ade6e6e"
+      },
+      "startedAt": 1795898665839,
+      "lastActivityAt": 1795898953910,
+      "turnCount": 11,
+      "launchModel": "anthropic/claude-haiku-5-5:high",
+      "resolvedModel": {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5"
+      },
+      "tokens": {
+        "input": 24,
+        "output": 24770,
+        "total": 24794,
+        "window": 50195,
+        "windowPeak": 50195
+      },
+      "toolCount": 23,
+      "currentTool": "subagent",
+      "currentToolArgs": "cd ~/src/dev/demo-area-w1/engine && date && timeout 2400 eb tools/gate.sh fast",
+      "currentToolStartedAt": 1795898953577,
+      "endedAt": 1795900051876,
+      "durationMs": 1386037,
+      "exitCode": 1,
+      "error": "Async runner process 1245075 exited or disappeared before writing a result. Marked run failed by stale-run reconciliation."
+    }
+  ],
+  "artifactsDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts",
+  "sessionDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/cb76b33f-8f9d-437b-a285-36ef031a204b/async-cb76b33f-8f9d-437b-a285-36ef031a204b",
+  "outputFile": "/home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/cb76b33f-8f9d-437b-a285-36ef031a204b/output-0.log",
+  "totalTokens": {
+    "input": 24,
+    "output": 24770,
+    "total": 24794,
+    "window": 50195,
+    "windowPeak": 50195
+  },
+  "turnCount": 11,
+  "toolCount": 23,
+  "currentTool": "subagent",
+  "currentToolStartedAt": 1795898953577,
+  "endedAt": 1795900051876
+}

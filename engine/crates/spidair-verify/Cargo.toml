@@ -1,0 +1,28 @@
+[package]
+name = "spidair-verify"
+description = "Auto-verify (test command after successful edits, shaped test output) and the effort ladder (low, then medium after a failed verify)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde_json.workspace = true
+spidair-agent.workspace = true
+spidair-guard.workspace = true
+spidair-proctree.workspace = true
+spidair-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+# The verify run's process group, killed as a whole at the time limit or on abort (as the bash tool does).
+nix = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
