@@ -50,7 +50,6 @@ pub mod jobs;
 mod jobs_usage;
 pub mod live_browser;
 mod mouse;
-pub mod notes;
 mod panel_terminal;
 pub mod settings;
 mod slide;
@@ -223,14 +222,6 @@ pub enum ViewRequest {
         path: PathBuf,
         /// The line to put the cursor on, `None` for the top of the file.
         line: Option<u32>,
-    },
-    /// Open one of the Notes tab's notes in the edit pane, in File mode and ready to edit, titled `title`. The side
-    /// tab stays on Notes (the note is not a changed file, so the Files tab must not take the column).
-    OpenNote {
-        /// The note's markdown file.
-        path: PathBuf,
-        /// The note's title, shown as the pane's title.
-        title: String,
     },
     /// Open a commit's diff in the main area, in a tab of its own: the graph's `enter` or click on a commit.
     OpenCommit {
@@ -465,6 +456,11 @@ pub trait SideView: Any {
     fn key_help(&self) -> &'static [KeyHelp] {
         &[]
     }
+    /// The foot's words while the column has the keys, for a view whose key list is too long for the foot: the `?` list
+    /// still gives [`SideView::key_help`] whole. `None` by default: the foot names the keys of `key_help`.
+    fn foot_hint(&self) -> Option<&'static str> {
+        None
+    }
     /// Whether the panel's foot draws this view's keys: the column has the focus and no takeover is up. Called before
     /// each draw. A view whose foot does not show them draws one key line of its own, so the keys show once. Nothing by
     /// default.
@@ -513,7 +509,7 @@ pub trait SideView: Any {
     fn grabs_press(&self, _ev: MouseEvent, _area: Rect) -> bool {
         false
     }
-    /// Whether a `/` while the view's list has the keys opens its filter (the Git, Files and Notes tabs). `false` by
+    /// Whether a `/` while the view's list has the keys opens its filter (the Git and Files tabs). `false` by
     /// default: the `/` then goes to the prompt.
     fn slash_filters(&self) -> bool {
         false
@@ -1264,6 +1260,9 @@ impl SidePanel {
     /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
     /// [`SideView::key_help`]), else the panel's own. The keys come after `esc back to prompt`, which is the way out.
     fn focused_hint(&self) -> String {
+        if let Some(hint) = self.active().and_then(SideView::foot_hint) {
+            return hint.to_owned();
+        }
         if self.view_takes_esc() {
             return HINT_INNER_ESC.to_owned();
         }

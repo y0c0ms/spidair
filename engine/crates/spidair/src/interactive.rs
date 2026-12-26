@@ -706,6 +706,7 @@ fn ui_app(
     let restart_draft_file = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV);
     let app = App::new(theme)
         .with_themes_dir(themes)
+        .with_reminders(spidair_todo::RemindersFile::in_dir(config.dir().path()))
         .with_plan_mode(plan, link)
         .with_voice_configured(voice)
         .with_restart_draft(restart_draft)

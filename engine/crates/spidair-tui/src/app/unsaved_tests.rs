@@ -179,42 +179,6 @@ fn a_discard_confirm_drops_the_file_it_named_whatever_tab_is_on_show() {
 }
 
 #[test]
-fn the_note_question_drops_the_file_it_named_too() {
-    let (dir, mut app, a, b) = two_dirty_tabs();
-    let note = dir.path().join("note.md");
-    write(&note, "note\n");
-    app.open_note(note.clone(), "Shopping".to_owned(), Instant::now());
-    assert_eq!(app.dialogs.len(), 1);
-    next_tab(&mut app);
-    press(&mut app, KeyCode::Char('y'));
-
-    assert!(!app.edit.has(&a));
-    assert_eq!(text_of(&mut app, &b), "+b changed\n");
-    assert_eq!(app.edit.path(), Some(note.as_path()));
-}
-
-#[test]
-fn a_note_asks_nothing_about_its_own_text_and_a_missing_one_discards_nothing() {
-    let dir = repo(&["a.txt"]);
-    let (a, note) = (dir.path().join("a.txt"), dir.path().join("note.md"));
-    write(&note, "note\n");
-    let mut app = app_in(dir.path());
-    open(&mut app, &a);
-    app.open_note(note.clone(), "Shopping".to_owned(), Instant::now());
-    wait(&mut app, |app| app.edit.is_loaded());
-    press(&mut app, KeyCode::Char('!'));
-    app.open_note(note.clone(), "Shopping".to_owned(), Instant::now());
-    assert!(app.dialogs.is_empty(), "the same note is no question");
-    assert_eq!(text_of(&mut app, &note), "!note\n");
-
-    app.show_main(Current::File(a.clone()));
-    type_into(&mut app, "+");
-    app.open_note(dir.path().join("gone.md"), "Gone".to_owned(), Instant::now());
-    assert!(app.dialogs.is_empty(), "nothing to open, so nothing to discard for");
-    assert_eq!(text_of(&mut app, &a), "+a.txt\n");
-}
-
-#[test]
 fn a_walk_onto_a_tab_with_unsaved_text_shows_that_text() {
     let (_dir, mut app, a, b) = two_dirty_tabs();
     press(&mut app, KeyCode::Char(']'));

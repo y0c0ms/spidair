@@ -350,12 +350,12 @@ fn shift_tab_on_a_focused_side_tab_does_not_cycle_the_thinking_level() {
     );
 }
 
-/// Esc returns the keys to the prompt from every tab (alt+1 to alt+8; the Browser tab is opt-in and has its own keys).
+/// Esc returns the keys to the prompt from every tab (alt+1 to alt+7; the Browser tab is opt-in and has its own keys).
 #[test]
 fn esc_returns_the_keys_to_the_prompt_from_every_tab() {
     let mut app = App::new(Theme::default());
     leave_welcome(&mut app);
-    for digit in '1'..='8' {
+    for digit in '1'..='7' {
         alt(&mut app, digit);
         assert!(app.side().focused(), "alt+{digit} gives the tab the keys");
         press(&mut app, KeyCode::Esc, NONE);
@@ -377,10 +377,9 @@ fn the_frame_names_each_tabs_pane() {
         ('2', "keys: side panel · Diagrams"),
         ('3', "keys: side panel · Files · list"),
         ('4', "keys: side panel · Git · changes"),
-        ('5', "keys: side panel · Notes · list"),
-        ('6', "keys: side panel · Todo"),
-        ('7', "keys: side panel · Jobs · list"),
-        ('8', "keys: side panel · Board"),
+        ('5', "keys: side panel · Todo"),
+        ('6', "keys: side panel · Jobs · list"),
+        ('7', "keys: side panel · Board"),
     ] {
         alt(&mut app, digit);
         assert!(
@@ -426,7 +425,7 @@ fn tab_and_shift_tab_cycle_the_files_panes() {
 fn tab_and_shift_tab_cycle_the_jobs_filter() {
     let mut app = App::new(Theme::default());
     leave_welcome(&mut app);
-    alt(&mut app, '7');
+    alt(&mut app, '6');
     press(&mut app, KeyCode::Tab, NONE);
     assert!(
         screen(&mut app).contains("· Jobs · filter"),
@@ -445,7 +444,8 @@ fn tab_and_shift_tab_cycle_the_jobs_filter() {
 fn tab_on_a_one_pane_tab_still_goes_to_the_prompt() {
     let mut app = App::new(Theme::default());
     leave_welcome(&mut app);
-    alt(&mut app, '6');
+    // The Todo tab without a reminders file is one pane.
+    alt(&mut app, '5');
     press(&mut app, KeyCode::Tab, NONE);
     assert!(
         screen(&mut app).contains("keys: side panel · Todo"),

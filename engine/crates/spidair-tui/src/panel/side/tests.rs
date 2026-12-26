@@ -223,7 +223,7 @@ fn alt_digits_select_and_out_of_range_is_not_used() {
     assert_eq!(p.current_id(), Some("a"));
     assert!(!p.handle_key(alt(KeyCode::Char('9'))), "no ninth view");
     assert_eq!(p.current_id(), Some("a"));
-    // Choosing a tab hands it the keys (the Notes tab needs `n`, Files `/`), so a plain digit belongs to the view
+    // Choosing a tab hands it the keys (the Todo tab needs `a`, Files `/`), so a plain digit belongs to the view
     // until Esc gives the keys back.
     assert!(p.focused(), "alt+1 focused the chosen tab");
     assert!(
@@ -1142,7 +1142,7 @@ impl SideView for Modal {
         self.id
     }
     fn icon(&self) -> ViewIcon {
-        ViewIcon::Notes
+        ViewIcon::Todo
     }
     fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {}
     fn on_key(&mut self, key: KeyEvent) -> bool {

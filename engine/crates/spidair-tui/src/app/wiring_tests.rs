@@ -1,6 +1,6 @@
 //! The edit pane's wiring into the app shell: the toggle keys, the keys and pastes the pane takes while it has them, Esc
 //! back to the prompt, `/edit`'s path resolution, the `OpenEditView` command that never leaves for the host, and the
-//! side strip's new tabs (Git `alt+4`, Notes `alt+5`, Todo `alt+6`).
+//! side strip's new tabs (Git `alt+4`, Todo `alt+5`, Jobs `alt+6`).
 //!
 //! Everything goes through [`App::handle_terminal`], as the UI loop does, on an explicit clock and a `TestBackend`
 //! screen, so the assertions are the ones the operator would see.
@@ -160,14 +160,14 @@ fn the_open_edit_view_command_never_leaves_for_the_host() {
 }
 
 #[test]
-fn alt_four_five_and_six_are_git_notes_and_todo() {
+fn alt_four_five_and_six_are_git_todo_and_jobs() {
     let (_dir, file, mut app, now) = file_in_a_folder("alpha\n");
     // The pane shows, which puts the side column on screen (Files first); the keys need a drawn column.
     open_with_edit(&mut app, &file, now);
     screen_with(&mut app, "alpha");
     assert_eq!(app.side.current_id(), Some("files"), "entering selects Files");
 
-    for (digit, id) in [('4', "git"), ('5', "notes"), ('6', "todo")] {
+    for (digit, id) in [('4', "git"), ('5', "todo"), ('6', "jobs")] {
         assert_eq!(press(&mut app, KeyCode::Char(digit), ALT, now), None);
         assert_eq!(app.side.current_id(), Some(id), "alt+{digit}");
     }

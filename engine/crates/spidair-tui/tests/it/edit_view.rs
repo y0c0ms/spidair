@@ -1,7 +1,6 @@
 //! The edit view in the app, whole screens: the pane in the transcript's rect on a changed file (diff mode), the same
 //! file after `t` (file mode) and back in the transcript at the scroll it had after `ctrl+alt+e`, `enter` on a row of
-//! the Git tab and of the Files tab landing in the pane, the Notes tab's modeline and one item, and `/edit <path>`
-//! typed into the prompt.
+//! the Git tab and of the Files tab landing in the pane, and `/edit <path>` typed into the prompt.
 //!
 //! The fixtures are small `git init` repositories in a tempdir: the local user, the commit signature and git's own
 //! environment are set, so the calls work anywhere and never reach the live repository. A file only becomes a change of
@@ -38,8 +37,6 @@ use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
 /// The screen of the small frames.
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 30;
-/// The screen of the Notes tab.
-const WIDE: (u16, u16) = (136, 32);
 /// The panel's own ceiling, as the app draws it (`App::draw` passes `panel.max_width_pct`).
 const MAX_PCT: u16 = 60;
 
@@ -137,8 +134,7 @@ fn run() -> RunNode {
     }
 }
 
-/// An app on `dir`: the session's folder is the repository, so the Files tab reads its changes, the Git tab its status
-/// and the Notes tab `<dir>/.spidair/notes.md`.
+/// An app on `dir`: the session's folder is the repository, so the Files tab reads its changes, the Git tab its status.
 fn app_in(dir: &Path) -> App {
     let mut app = App::new(Theme::default())
         .with_panel_settings(settings())
@@ -193,7 +189,7 @@ fn left_of(buf: &Buffer, x1: u16) -> Vec<String> {
     rows(buf, 0, x1)
 }
 
-/// A frame with the background jobs drained, until the screen shows `text`: the Files, Git and Notes views and the
+/// A frame with the background jobs drained, until the screen shows `text`: the Files and Git views and the
 /// pane read the disk on threads of their own, so a row can take a frame or two to arrive.
 fn wait_for(app: &mut App, width: u16, height: u16, text: &str) -> String {
     wait_for_all(app, width, height, &[text])
@@ -641,60 +637,6 @@ fn enter_in_the_files_tab_opens_a_plain_file_in_the_pane() {
 }
 
 #[test]
-fn the_notes_tab_shows_its_folder_and_one_note() {
-    let dir = repo();
-    let notes = dir.path().join(".spidair/notes");
-    write(
-        dir.path(),
-        ".spidair/notes/ship-the-edit-view.md",
-        "# ship the edit view\n- [ ] ship the edit view\n",
-    );
-    let mut app = app_in(dir.path());
-    app.handle_ui(transcript(&["the conversation beside the notes"]), Instant::now());
-    let (width, height) = WIDE;
-    alt(&mut app, '5');
-    let shown = wait_for(&mut app, width, height, "ship the edit view");
-
-    let side = column(&mut app, width, height);
-    assert!(side[0].contains("Notes"), "the Notes tab is current: {:?}", side[0]);
-    assert!(
-        side.iter().any(|row| row.contains("ship the edit view")),
-        "the note's title is in the list: {side:?}"
-    );
-    // The modeline is the notes folder's absolute path (under the home directory it is shown with `~`), cut to the
-    // column with an ellipsis when it does not fit: the agent can be pointed at the folder itself.
-    let absolute = notes.display().to_string();
-    // The column's header, its rule, then the modeline.
-    let shown_path = side[2]
-        .trim_start_matches(['┃'])
-        .trim()
-        .trim_end_matches('…')
-        .to_owned();
-    let tilde = std::env::var_os("HOME").and_then(|home| {
-        notes
-            .strip_prefix(&home)
-            .ok()
-            .map(|rest| format!("~/{}", rest.display()))
-    });
-    assert!(
-        absolute.starts_with(&shown_path) || tilde.is_some_and(|path| path.starts_with(&shown_path)),
-        "the modeline shows the folder: {shown_path:?} of {absolute:?}"
-    );
-    assert!(shown_path.len() > 1, "the modeline is not empty: {side:?}");
-    assert!(
-        shown.contains("the conversation beside the notes"),
-        "the transcript is beside it"
-    );
-    // That path is this machine's temp folder: the snapshot shows it redacted (the assertion above is the path itself),
-    // with the ellipsis of a cut path dropped too, so the frame is the same where the path fits.
-    let redacted = shown
-        .replace(&format!("{shown_path}…"), "<the notes file>")
-        .replace(&shown_path, "<the notes file>");
-    assert_ne!(redacted, shown, "the modeline was in the snapshot");
-    assert_snapshot!("notes_tab_136x32", redacted);
-}
-
-#[test]
 fn slash_edit_opens_the_path_it_names() {
     let dir = repo();
     let mut app = app_in(dir.path());
@@ -807,125 +749,6 @@ fn the_pane_stays_out_of_the_side_column_at_100_and_80_columns() {
             "the pane took the transcript's place:\n{shown}"
         );
     }
-}
-
-/// The Notes tab's one note, on disk: its title line, an unchecked item (the list's hint) and a body line only the
-/// pane shows.
-const NOTE_TITLE: &str = "the side keys";
-const NOTE_BODY: &str = "a body line only the pane draws";
-
-fn one_note(dir: &Path) {
-    write(
-        dir,
-        ".spidair/notes/the-side-keys.md",
-        &format!("# {NOTE_TITLE}\n- [ ] a note to open\n{NOTE_BODY}\n"),
-    );
-}
-
-/// A note in the pane: its title on the pane's title row and its markdown in the body. The argument is the frame left
-/// of the column (the pane's own cells); the side column keeps the Notes tab.
-fn the_note_is_open(app: &mut App, width: u16, height: u16) {
-    wait_for(app, width, height, NOTE_BODY);
-    let pane = left_of(&buffer(app, width, height), column_x(app, width));
-    assert!(
-        title_row(&pane).contains(NOTE_TITLE),
-        "the pane's title is the note's: {:?}",
-        title_row(&pane)
-    );
-    assert!(
-        pane.iter().any(|row| row.contains("- [ ] a note to open")),
-        "the note's markdown is the pane: {pane:?}"
-    );
-    let side = column(app, width, height);
-    assert!(side[0].contains("Notes"), "the column stays on Notes: {:?}", side[0]);
-}
-
-/// The pane opens on the session's changed file, in File mode and editing, with one character typed into the buffer:
-/// unsaved edits the next open would throw away.
-fn dirty_pane(app: &mut App, dir: &Path, width: u16, height: u16) {
-    changed(dir);
-    toggle(app);
-    wait_for(app, width, height, "+two changed");
-    plain(app, KeyCode::Char('t'));
-    plain(app, KeyCode::Char('i'));
-    type_text(app, "x");
-    let pane = left_of(&buffer(app, width, height), column_x(app, width));
-    assert!(
-        title_row(&pane).contains("a.txt"),
-        "the pane is the file: {:?}",
-        title_row(&pane)
-    );
-    assert!(pane.iter().any(|row| row.contains("xone")), "the edit landed: {pane:?}");
-}
-
-#[test]
-fn enter_on_a_note_switches_the_pane_from_the_file_it_shows() {
-    let dir = repo();
-    one_note(dir.path());
-    let mut app = app_in(dir.path());
-    changed(dir.path());
-    toggle(&mut app);
-    wait_for(&mut app, WIDTH, HEIGHT, "+two changed");
-    // The pane shows a.txt; the Notes tab has the keys (alt+5 hands them over), and `enter` is the note's.
-    alt(&mut app, '5');
-    wait_for(&mut app, WIDE.0, WIDE.1, "a note to open");
-    plain(&mut app, KeyCode::Enter);
-    the_note_is_open(&mut app, WIDE.0, WIDE.1);
-}
-
-#[test]
-fn enter_on_a_note_with_the_pane_closed_still_opens_it() {
-    let dir = repo();
-    one_note(dir.path());
-    let mut app = app_in(dir.path());
-    alt(&mut app, '5');
-    wait_for(&mut app, WIDE.0, WIDE.1, "a note to open");
-    plain(&mut app, KeyCode::Enter);
-    the_note_is_open(&mut app, WIDE.0, WIDE.1);
-}
-
-#[test]
-fn enter_on_a_note_with_unsaved_edits_asks_before_discarding_them() {
-    let dir = repo();
-    one_note(dir.path());
-    let mut app = app_in(dir.path());
-    dirty_pane(&mut app, dir.path(), WIDTH, HEIGHT);
-    alt(&mut app, '5');
-    wait_for(&mut app, WIDE.0, WIDE.1, "a note to open");
-
-    plain(&mut app, KeyCode::Enter);
-    let asked = wait_for(
-        &mut app,
-        WIDE.0,
-        WIDE.1,
-        "Discard the changes to a.txt and open the side keys?",
-    );
-    assert!(asked.contains("Yes"), "the confirm dialog:\n{asked}");
-    // `n`: the buffer stays, untouched, and the pane is still the file.
-    plain(&mut app, KeyCode::Char('n'));
-    let after = screen(&buffer(&mut app, WIDTH, HEIGHT));
-    let pane = left_of(&buffer(&mut app, WIDTH, HEIGHT), column_x(&app, WIDTH));
-    assert!(
-        title_row(&pane).contains("a.txt"),
-        "still the file: {:?}",
-        title_row(&pane)
-    );
-    assert!(
-        after.contains("xone"),
-        "the unsaved edit is still in the buffer:\n{after}"
-    );
-    assert!(!after.contains(NOTE_BODY), "the note did not open:\n{after}");
-
-    // `y` the next time: the note opens, and the file is gone.
-    plain(&mut app, KeyCode::Enter);
-    wait_for(
-        &mut app,
-        WIDE.0,
-        WIDE.1,
-        "Discard the changes to a.txt and open the side keys?",
-    );
-    plain(&mut app, KeyCode::Char('y'));
-    the_note_is_open(&mut app, WIDE.0, WIDE.1);
 }
 
 /// The end column (exclusive) of the first `needle` on `row`: where it starts plus how many cells it takes.

@@ -654,52 +654,6 @@ fn an_empty_file_draws_empty_file_instead_of_a_blank_body() {
     );
 }
 
-#[test]
-fn a_space_on_a_checkbox_line_flips_the_box_and_on_prose_it_types() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("note.md");
-    write(&path, "# Note\n- [ ] milk\n  - [X] done\nplain prose\n");
-    let mut view = EditView::new();
-    view.open(path, None);
-    view.set_mode(Mode::File);
-    view.set_title(Some("Note".to_owned()));
-    view.begin_edit();
-    settle(&mut view, |view| view.loaded);
-
-    // The cursor is on the heading: a space there is text, not a box.
-    assert!(view.on_key(key(KeyCode::Char(' ')), Instant::now()));
-    assert_eq!(view.text(), " # Note\n- [ ] milk\n  - [X] done\nplain prose\n");
-
-    // Down onto the first box: space ticks it.
-    assert_eq!(view.focus, Focus::Edit, "the pane opens ready to edit a note");
-    // The cursor moves by screen rows, so the area has to have been laid out once (the app renders every frame).
-    let _ = render_at(&mut view, 40, 12);
-    let _ = view.on_key(key(KeyCode::Down), Instant::now());
-    assert_eq!(
-        view.area.as_ref().expect("loaded").cursor_line(),
-        1,
-        "the cursor is on the first box"
-    );
-    assert!(view.on_key(key(KeyCode::Char(' ')), Instant::now()));
-    assert!(view.dirty());
-    assert_eq!(view.text(), " # Note\n- [x] milk\n  - [X] done\nplain prose\n");
-
-    // And on the indented `[X]` it untick, keeping the indentation.
-    assert!(view.on_key(key(KeyCode::Down), Instant::now()));
-    assert!(view.on_key(key(KeyCode::Char(' ')), Instant::now()));
-    assert_eq!(view.text(), " # Note\n- [x] milk\n  - [ ] done\nplain prose\n");
-}
-
-#[test]
-fn toggle_box_keeps_indentation_and_declines_a_line_without_one() {
-    assert_eq!(toggle_box("- [ ] one"), Some("- [x] one".to_owned()));
-    assert_eq!(toggle_box("  - [x] two"), Some("  - [ ] two".to_owned()));
-    assert_eq!(toggle_box("\t- [X] three"), Some("\t- [ ] three".to_owned()));
-    assert_eq!(toggle_box("- [x]  trailing  "), Some("- [ ]  trailing  ".to_owned()));
-    assert_eq!(toggle_box("plain"), None);
-    assert_eq!(toggle_box("- [y] other"), None);
-}
-
 /// The pane's title row and foot at the current stage, as text: the badge, the path, the state and the keys.
 fn stage_screen(view: &mut EditView) -> String {
     let buf = render_at(view, 70, 6);

@@ -261,7 +261,8 @@ impl App {
     /// `?` on an empty prompt names the frame's glyphs in the notice line instead of being typed.
     fn legend_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let question = key.code == KeyCode::Char('?') && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        if !question || !self.dialogs.is_empty() || !self.editor.is_empty() {
+        // With the side column focused the key is its tab's: the panel lists the tab's keys.
+        if !question || !self.dialogs.is_empty() || !self.editor.is_empty() || self.side.focused() {
             return false;
         }
         let legend = crate::prompt_frame::legend(self.prompt.glyphs());
@@ -584,14 +585,6 @@ impl App {
             self.answer_save_conflict(&path, &outcome, now);
             return None;
         }
-        if let Reply::OpenNote { path, title, discard } = reply {
-            // The answer to "Discard the changes to <file> and open <note>?": a yes opens the note, anything else
-            // (no, Esc) keeps the buffer as it is.
-            if outcome == DialogOutcome::Confirmed(true) {
-                self.open_note_discarding(path, title, &discard, now);
-            }
-            return None;
-        }
         if let Reply::OpenEditView { open, discard } = reply {
             // The answer to "Discard the changes to <file> and open <file>?": a yes opens the file as the clean path
             // would, anything else keeps the buffer.
@@ -711,10 +704,8 @@ impl App {
     /// keys), the browser's keys (Ctrl+X stops or resumes the agent, F6 focuses the URL line, and with the view or the URL
     /// line focused every key but Ctrl+C and Ctrl+L, which stay the app's), and the run panel's keys. Three exceptions:
     /// with the browser view focused, Alt+Left and Alt+Right are its history (back, forward) and not the side panel's tab
-    /// steps; the edit pane only takes keys without Alt, so alt+5 still shows the Git tab while a file is being edited;
-    /// and `enter` on the Notes tab is the note's to open even while the pane has the keys, because the pane's own
-    /// `enter` would enter Edit on the file it shows instead of opening the note the operator asked for. True when `key`
-    /// was one.
+    /// steps; and the edit pane only takes keys without Alt, so alt+4 still shows the Git tab while a file is being edited.
+    /// True when `key` was one.
     pub(super) fn app_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         // A focused shell keeps every key: Ctrl+P is its previous command and Ctrl+F its cursor's way right.
         if self.side.takes_quit_keys() && self.dialogs.is_empty() {
@@ -769,22 +760,16 @@ impl App {
         if self.legend_key(key, now) {
             return true;
         }
-        // Ctrl+N starts a note from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
+        // Ctrl+N starts a reminder from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
         // buffer owns every key it understands, and a file being edited must not lose a character to the tab).
         if key.code == KeyCode::Char('n') && key.modifiers == KeyModifiers::CONTROL && !self.edit.is_focused() {
-            self.new_note(now);
+            self.new_reminder(now);
             return true;
         }
         // The edit pane in the main area, while it has the keys. Alt-prefixed keys are the app's (and the panel's), so
         // alt+5 and alt+0 keep working with the pane focused. A dialog in front keeps them instead: the pane must not
         // type the `y` or `n` of its answer into the buffer (an unsaved buffer is exactly when one is asked).
         if self.edit.is_focused() && self.dialogs.is_empty() && !key.modifiers.contains(KeyModifiers::ALT) {
-            // `enter` on the Notes tab opens the note, whether or not the pane has a file open: the tab was chosen (its
-            // keys are the panel's) and the pane's own `enter` (enter Edit) would otherwise take the key. Files, Git
-            // and the rest keep the pane's keys, as they always have.
-            if key.code == KeyCode::Enter && self.side.current_id() == Some("notes") && self.side_key(key, now) {
-                return true;
-            }
             if self.edit_key(key, now) {
                 return true;
             }

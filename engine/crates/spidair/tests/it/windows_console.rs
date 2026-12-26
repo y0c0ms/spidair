@@ -40,11 +40,11 @@ const RESTART_TYPE_DELAY: Duration = Duration::from_millis(50);
 /// How long a shell answer may take once its job is interrupted: the job runs 30 s, so an answer after 20 s is no interrupt.
 const LINE_WAIT: Duration = Duration::from_secs(20);
 /// The console's virtual key of the arrow up, of `C` and of `7`, and its control-key masks (`LEFT_ALT_PRESSED`,
-/// `LEFT_CTRL_PRESSED`): the keys that reach the Jobs tab (`alt+7`, the seventh view), its shell (`↑`, `enter`) and its
+/// `LEFT_CTRL_PRESSED`): the keys that reach the Jobs tab (`alt+6`, the sixth view), its shell (`↑`, `enter`) and its
 /// `ctrl+c`.
 const VK_UP: u16 = 0x26;
 const VK_C: u16 = 0x43;
-const VK_7: u16 = 0x37;
+const VK_6: u16 = 0x36;
 const LEFT_ALT_PRESSED: u32 = 0x0002;
 const LEFT_CTRL_PRESSED: u32 = 0x0008;
 /// How long the screen must stay the same before a line is typed into the shell after a Ctrl+C: the console drops the
@@ -772,7 +772,7 @@ fn restart_leaves_one_engine_under_the_launcher() {
 }
 
 /// The Jobs tab's shell, under the launcher: `ctrl+c` in the focused shell interrupts its running job, and the next line
-/// answers at once. The keys are the operator's: `alt+7` (the Jobs tab), `↑` and `enter` (the shell), and the console's
+/// answers at once. The keys are the operator's: `alt+6` (the Jobs tab), `↑` and `enter` (the shell), and the console's
 /// Ctrl+C. The launcher must not leave a Ctrl+C ignore for the engine, or the shell's `^C` would never reach its job.
 #[test]
 fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
@@ -781,7 +781,7 @@ fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
     let console = &engine.console;
 
     let start = console.screen_text();
-    console.press_key(VK_7, '7', LEFT_ALT_PRESSED).unwrap();
+    console.press_key(VK_6, '6', LEFT_ALT_PRESSED).unwrap();
     wait_for_screen_to_settle(&engine, &start);
     console.press_key(VK_UP, '\0', 0).unwrap();
     console.write_keys("\r").unwrap();

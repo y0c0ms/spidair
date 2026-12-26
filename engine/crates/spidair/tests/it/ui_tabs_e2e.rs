@@ -1,4 +1,4 @@
-//! The side panel's tabs, buttons and clicks through the binary in a terminal: `alt+1`..`alt+9` and `alt+0` show each tab with
+//! The side panel's tabs, buttons and clicks through the binary in a terminal: `alt+1`..`alt+8` and `alt+0` show each tab with
 //! its title and what it draws, a click on a tab icon shows it, the Files search field takes the keys and opens a file, the
 //! Git tab shows its groups, and the Settings tab saves a toggle to settings.json. The bytes sent are the keys and SGR mouse
 //! reports a terminal sends; the screen is read through the terminal parser. Unix (a pty) and Windows (ConPTY): the same test
@@ -33,7 +33,7 @@ struct Tab {
 }
 
 /// The tabs in strip order at 200 columns (the Browser tab on, as the session turns it on).
-const TABS: [Tab; 9] = [
+const TABS: [Tab; 8] = [
     Tab {
         digit: b'1',
         icon: ViewIcon::Agents,
@@ -60,30 +60,24 @@ const TABS: [Tab; 9] = [
     },
     Tab {
         digit: b'5',
-        icon: ViewIcon::Notes,
-        title: "Notes",
-        content: "no notes yet",
+        icon: ViewIcon::Todo,
+        title: "Todo",
+        content: "+ add a reminder",
     },
     Tab {
         digit: b'6',
-        icon: ViewIcon::Todo,
-        title: "Todo",
-        content: "no items",
-    },
-    Tab {
-        digit: b'7',
         icon: ViewIcon::Jobs,
         title: "Jobs",
         content: "no jobs or subagent runs yet",
     },
     Tab {
-        digit: b'8',
+        digit: b'7',
         icon: ViewIcon::Board,
         title: "Board",
         content: "Needs you",
     },
     Tab {
-        digit: b'9',
+        digit: b'8',
         icon: ViewIcon::Browser,
         title: "Browser",
         // The pty shows no pictures; off Linux the tab says first that there is no live browser.
@@ -181,7 +175,7 @@ fn session(files: &[(&str, &[u8])], cols: u16, settings: &Value) -> (Harness, Te
     (h, term)
 }
 
-/// `alt+1`..`alt+9` each show their tab: the header names it and the tab draws its content.
+/// `alt+1`..`alt+8` each show their tab: the header names it and the tab draws its content.
 #[test]
 fn each_tab_key_shows_its_tab_with_its_title_and_content() {
     let (_h, mut term) = session(&[], 200, &json!({}));

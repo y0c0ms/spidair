@@ -17,6 +17,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - `/changelog` shows what changed in spidair itself, newest day first, also on an installed release; it showed Pi's changelog, or nothing (engine/retire-node).
 - `/changelog` and `/usage`: a long line wraps instead of being cut at the right edge, and ↑↓ and Page Up/Down scroll the report (the keys scrolled the transcript behind it) (engine/retire-node).
 - local core provider: its script moved to `engine/adapters/gemini-direct/`; `/import-providers` (or `--install`) repairs a declaration that names the old place (engine/retire-node).
+- reminders: the Todo tab is split: your reminders above (one list for every project and session; add with `a` or ctrl+n, check off with space, edit in place, delete with `d d`, mouse too) and the agent's list below. The agent can list, add, check off and edit them (`reminders`, loaded when you speak of reminders, so no cached prompt is re-read). The Notes tab is gone (the files in `.spidair/notes/` stay); Todo is now alt+5, Jobs alt+6, Board alt+7 (engine/reminders).
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 - chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
 

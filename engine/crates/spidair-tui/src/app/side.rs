@@ -29,7 +29,6 @@ use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{MouseOutcome, SidePanel, SideView, SlashRoute};
@@ -60,8 +59,8 @@ pub(super) enum SideMouse {
     Ended(AppCommand),
 }
 
-/// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Notes, Todo, Jobs,
-/// Board, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
+/// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Todo, Jobs,
+/// Board, Settings. The Files and Git views have no repository or folder until [`App::with_session_cwd`]. Jobs
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
 /// [`App::with_panel_settings`]).
@@ -71,7 +70,6 @@ pub(super) fn side_panel() -> SidePanel {
         Box::new(DiagramsView::with_config(ViewerConfig::default())),
         Box::new(FilesView::new(PathBuf::new(), Baseline::default())),
         Box::new(GitView::new()),
-        Box::new(NotesView::new()),
         Box::new(TodoView::default()),
         Box::new(JobsView::new()),
         Box::new(BoardView::new()),
@@ -193,7 +191,7 @@ impl App {
     }
 
     /// The session's folder: the Files tab lists the changes made in it since this call (the baseline is captured
-    /// here), the Git tab reads the repository it sits in, and the Notes tab its `.spidair/notes/` folder. Outside a git
+    /// here) and the Git tab reads the repository it sits in. Outside a git
     /// repository the Files tab lists the files edit and write calls changed (see [`App::with_edit_baselines`]).
     #[must_use]
     pub fn with_session_cwd(self, cwd: PathBuf) -> Self {
@@ -240,10 +238,6 @@ impl App {
         if let Some(files) = self.side.view_mut::<FilesView>() {
             *files = view;
             files.set_icon_mode(icons);
-        }
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_cwd(cwd.clone());
-            notes.set_icon_mode(icons);
         }
         if let Some(board) = self.side.view_mut::<BoardView>() {
             board.set_cwd(cwd.clone());
@@ -359,7 +353,7 @@ impl App {
     }
 
     /// Whether the side column has something to show: a run, an opened diagram or a mermaid fence being drawn, a shown
-    /// browser stream, a changed file, the Files, Git or Notes tab (content the operator asked for by selecting it), the
+    /// browser stream, a changed file, the Files or Git tab or the reminders (content the operator asked for by selecting it), the
     /// panel holding the keys (a click on a tab, `alt+1`..`alt+9`) — a column that takes keys must be on screen, or what
     /// the operator types goes nowhere they can see — or the operator having asked for the column (see
     /// [`SidePanel::asked`]: a tab key or a click keeps it on screen, its empty state included, until it is collapsed).
@@ -378,7 +372,10 @@ impl App {
         let browser = self.side.current_id() == Some("browser")
             && self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
         let files = self.side.view::<FilesView>().is_some_and(|f| f.count() > 0);
-        let content_tab = matches!(self.side.current_id(), Some("files" | "git" | "notes"));
+        let content_tab = matches!(self.side.current_id(), Some("files" | "git"))
+            // The reminders are content too; a Todo tab without their file has nothing of its own.
+            || (self.side.current_id() == Some("todo")
+                && self.side.view::<TodoView>().is_some_and(TodoView::has_reminders));
         agents || jobs || diagrams || browser || files || content_tab || self.side.focused() || self.side.asked()
     }
 
@@ -404,7 +401,7 @@ impl App {
         }
     }
 
-    /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for Notes).
+    /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for the reminders).
     pub(super) fn open_settings_tab(&mut self) {
         self.side.set_collapsed(false);
         self.select_view("settings");
@@ -694,9 +691,9 @@ impl App {
     }
 
     /// Advances the side panel to `now`: a diagram the cache rendered for the first time opens in the Diagrams view,
-    /// and the Agents, Git, Notes and Files views and the panel move on. Each view's name with whether the screen must be
+    /// and the Agents, Git and Files views and the panel move on. Each view's name with whether the screen must be
     /// drawn again for it.
-    pub(super) fn tick_side(&mut self, now: Instant) -> [(&'static str, bool); 8] {
+    pub(super) fn tick_side(&mut self, now: Instant) -> [(&'static str, bool); 7] {
         let mut opened = false;
         for id in viewer::take_new() {
             if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
@@ -720,12 +717,7 @@ impl App {
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
-        let notes_shown = self.view_shown("notes");
         let files_shown = self.view_shown("files");
-        let notes = self
-            .side
-            .view_mut::<NotesView>()
-            .is_some_and(|n| n.tick(now, notes_shown));
         // Files takes its workers' results here too, so a listing that lands while the column is collapsed (or on
         // another tab) ends the loading shimmer under its rail icon without a click.
         let files = self
@@ -742,7 +734,6 @@ impl App {
             ("jobs", jobs),
             ("views", views),
             ("git", git),
-            ("notes", notes),
             ("files", files),
             ("side-panel", panel),
         ]
@@ -763,9 +754,9 @@ impl App {
         self.shown_tab() == Some(id)
     }
 
-    /// Each side view's next deadline with its name (see [`App::next_wake`]): the Agents, Git, Notes and Files views' next
+    /// Each side view's next deadline with its name (see [`App::next_wake`]): the Agents, Git and Files views' next
     /// step or the panel's, or now when a diagram the transcript drew since the last tick waits to open its tab.
-    pub(super) fn side_deadlines(&self, now: Instant) -> [(&'static str, Option<Instant>); 7] {
+    pub(super) fn side_deadlines(&self, now: Instant) -> [(&'static str, Option<Instant>); 6] {
         if viewer::has_new() {
             return [
                 ("diagrams", Some(now)),
@@ -773,7 +764,6 @@ impl App {
                 ("jobs", None),
                 ("views", None),
                 ("git", None),
-                ("notes", None),
                 ("files", None),
             ];
         }
@@ -790,10 +780,6 @@ impl App {
             .side
             .view::<GitView>()
             .and_then(|g| g.next_deadline(now, self.view_shown("git")));
-        let notes = self
-            .side
-            .view::<NotesView>()
-            .and_then(|n| n.next_deadline(now, self.view_shown("notes")));
         let files = self
             .side
             .view::<FilesView>()
@@ -803,7 +789,6 @@ impl App {
             ("jobs", jobs),
             ("views", views),
             ("git", git),
-            ("notes", notes),
             ("files", files),
             ("side-panel", self.side.next_deadline(now)),
         ]

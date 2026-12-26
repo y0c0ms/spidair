@@ -19,14 +19,13 @@ use spidair_tui::prompt_frame::icons::IconMode;
 use crate::side_focus_pty::{click, session_at, tab_cell};
 use crate::side_focus_pty::{divider, ruler};
 
-/// The tabs in strip order, with the title the header shows for each. The first nine have an `alt+N` key; the Browser
-/// tab (opt-in, on in these sessions) is the ninth.
-const TABS: [(ViewIcon, &str); 9] = [
+/// The tabs in strip order, with the title the header shows for each. Each has an `alt+N` key; the Browser tab (opt-in,
+/// on in these sessions) is the eighth.
+const TABS: [(ViewIcon, &str); 8] = [
     (ViewIcon::Agents, "Agents"),
     (ViewIcon::Diagram, "Diagrams"),
     (ViewIcon::Files, "Files"),
     (ViewIcon::Git, "Git"),
-    (ViewIcon::Notes, "Notes"),
     (ViewIcon::Todo, "Todo"),
     (ViewIcon::Jobs, "Jobs"),
     (ViewIcon::Board, "Board"),
@@ -74,7 +73,7 @@ fn collapse_column(screen: &str) -> u16 {
 }
 
 /// Every header icon takes one left click, and the click shows its tab. At 200 columns the column is wide enough for
-/// all nine strip cells, so every icon has its own cell on the header row.
+/// all the strip cells, so every icon has its own cell on the header row.
 #[cfg(unix)]
 #[test]
 fn each_header_icon_takes_one_left_click_and_its_tab_shows() {
@@ -99,7 +98,7 @@ fn each_header_icon_takes_one_left_click_and_its_tab_shows() {
 #[test]
 fn each_tab_key_alt_n_shows_its_tab() {
     let (_h, mut term) = session_at(Some(200));
-    for (n, (icon, title)) in TABS.into_iter().take(9).enumerate() {
+    for (n, (icon, title)) in TABS.into_iter().take(8).enumerate() {
         let digit = b'1' + u8::try_from(n).unwrap();
         term.send(&[0x1b, digit]);
         term.wait_settled(Duration::from_millis(400));

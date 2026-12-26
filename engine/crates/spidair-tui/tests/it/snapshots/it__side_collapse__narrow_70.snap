@@ -7,11 +7,11 @@ expression: "region(&buf, 70 - app.side().rail_width())"
 ┃D
 ┃F
 ┃G
-┃N
 ┃T
 ┃J2
 ┃K
 ┃C
+┃
 ┃
 ┃
 ┃

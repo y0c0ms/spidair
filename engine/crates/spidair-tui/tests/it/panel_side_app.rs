@@ -294,9 +294,7 @@ fn alt_digits_pick_a_view_and_alt_arrows_stay_the_editors() {
     alt(&mut app, '4');
     assert_eq!(app.side().current_id(), Some("git"), "alt+4 is Git");
     alt(&mut app, '5');
-    assert_eq!(app.side().current_id(), Some("notes"), "alt+5 is Notes");
-    alt(&mut app, '6');
-    assert_eq!(app.side().current_id(), Some("todo"), "alt+6 is Todo");
+    assert_eq!(app.side().current_id(), Some("todo"), "alt+5 is Todo");
     // Alt+Left/Right are the editor's word movement (the operator's daily keys), not a tab step.
     key(&mut app, KeyCode::Right, KeyModifiers::ALT);
     draw(&mut app);

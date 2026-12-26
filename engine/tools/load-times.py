@@ -9,7 +9,7 @@ What is timed (--only takes a comma list; default all):
            session's text on screen, and to a quiet process; with a cold and with a warm file cache, boot animation on and off
   restart  /restart from Enter to a prompt that takes a letter: the old engine's part (the check of the candidate, the stop),
            then the new engine's start; two copies of the binary, so the candidate is another build
-  tabs     each side tab (alt+1 to alt+9, alt+0) from the key to its first frame and to its complete content, opened twice
+  tabs     each side tab (alt+1 to alt+7, alt+0) from the key to its first frame and to its complete content, opened twice
   lists    /resume, /tree, /model, the search of the transcript, /compact: from Enter to the first frame and to the last change
   keys     40 letters typed one at a time: write() to the frame that shows the letter
   prompt   Enter on a prompt to its request at the provider, three prompts in a row; and Shift+Tab to the new thinking level
@@ -55,7 +55,7 @@ LEVEL = re.compile(r"╭─ \S+ \S+ (off|minimal|low|medium|high|xhigh|max)\b") 
 CACHE_QUESTIONS = ("Go ahead", "Send as is")  # the first answers of the questions a prompt can meet
 SETTLE = 2.5  # a tab or list is complete when nothing but digits changed for this long
 CLK = os.sysconf("SC_CLK_TCK")
-TABS = {"1": "Agents", "2": "Diagrams", "3": "Files", "4": "Git", "5": "Notes", "6": "Todo", "7": "Jobs", "8": "Board", "0": "Settings"}
+TABS = {"1": "Agents", "2": "Diagrams", "3": "Files", "4": "Git", "5": "Todo", "6": "Jobs", "7": "Board", "0": "Settings"}
 MODEL = {"provider": "anthropic", "id": "claude-opus-5-5", "api": "anthropic-messages"}
 
 

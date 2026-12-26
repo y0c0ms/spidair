@@ -1,9 +1,8 @@
 ---
 source: crates/spidair-tui/tests/it/edit_view.rs
-assertion_line: 366
 expression: "steady(&masked(&shown, dir.path()))"
 ---
- A Agent F a.txt ×                                               ┃  4·G Git     A1 D  F  G  N  +4 »
+ A Agent F a.txt ×                                               ┃  4·G Git     A1 D  F  G  T  +3 »
  DIFF a.txt    diff  file    +2 -1                reloaded Ns ago┃ ─────────────────────────────────
 ─────────────────────────────────────────────────────────────────┃ G <repo> · main v
   diff --git a/a.txt b/a.txt                                     ┃ CHANGES · 1 file

@@ -71,7 +71,6 @@ impl App {
             path,
             line,
             side: EditSide::Files,
-            title: None,
             marked: false,
             marks_base: None,
         };
@@ -85,7 +84,6 @@ impl App {
             path: Some(path),
             line: None,
             side: EditSide::Keep,
-            title: None,
             marked: true,
             marks_base: None,
         };
@@ -112,7 +110,6 @@ impl App {
             path: Some(path),
             line: None,
             side: EditSide::Keep,
-            title: None,
             marked: true,
             marks_base: Some(branch),
         };
@@ -128,54 +125,6 @@ impl App {
         self.show_main(Current::File(opened));
     }
 
-    /// Opens the edit pane on `path` (or its last file), with the side column's tab left as it is and, when `title`
-    /// is given, in File mode and Edit focus under that title: what the Notes tab's `enter` asks for.
-    ///
-    /// A buffer with unsaved edits is not thrown away silently: the confirm dialog asks once ("Discard the changes to
-    /// `<file>` and open `<note>`?") and only a yes opens the note ([`Reply::OpenNote`]). Clean, it opens at once, as it
-    /// did before.
-    pub(super) fn open_note(&mut self, path: PathBuf, title: String, now: Instant) {
-        // The note's own unsaved text is no question: its tab is shown as it is.
-        if self.edit.is_open()
-            && self.edit.dirty()
-            && path.exists()
-            && let Some(discard) = self.edit.path().map(Path::to_path_buf)
-            && discard != path
-        {
-            let reply = Reply::OpenNote {
-                path,
-                title: title.clone(),
-                discard,
-            };
-            self.ask_discard(&title, reply);
-            return;
-        }
-        let open = EditOpen {
-            path: Some(path),
-            line: None,
-            side: EditSide::Keep,
-            title: Some(title),
-            marked: false,
-            marks_base: None,
-        };
-        self.open_edit_path(open, true, now);
-    }
-
-    /// The note the operator agreed to open after the confirm dialog (see [`App::open_note`]): the same open the clean
-    /// path takes, with the answer behind it.
-    pub(super) fn open_note_discarding(&mut self, path: PathBuf, title: String, discard: &Path, now: Instant) {
-        self.discard_tab(discard, Some(&path));
-        let open = EditOpen {
-            path: Some(path),
-            line: None,
-            side: EditSide::Keep,
-            title: Some(title),
-            marked: false,
-            marks_base: None,
-        };
-        self.open_edit_path(open, false, now);
-    }
-
     /// The open the operator agreed to after the confirm dialog (see [`App::open_edit_view`]): the same open the clean
     /// path takes, with the answer behind it. The yes was about the dirty buffer the question named, so that tab goes
     /// with it — its text was just discarded, and an empty pane left open would say the opposite.
@@ -184,14 +133,13 @@ impl App {
         self.open_edit_path(open, false, now);
     }
 
-    /// The body of [`App::open_edit_view`] and [`App::open_note`]: `guard` says whether a dirty buffer of another file
+    /// The body of [`App::open_edit_view`] and the other opens: `guard` says whether a dirty buffer of another file
     /// is asked about instead of thrown away.
     fn open_edit_path(&mut self, open: EditOpen, guard: bool, now: Instant) {
         let EditOpen {
             path,
             line,
             side,
-            title,
             marked,
             marks_base,
         } = open;
@@ -254,7 +202,6 @@ impl App {
                 path: Some(target),
                 line,
                 side,
-                title,
                 marked,
                 marks_base,
             };
@@ -267,11 +214,6 @@ impl App {
         self.edit.set_marks_base(marks_base);
         if marked {
             self.edit.set_mode(Mode::Marked);
-        }
-        if let Some(title) = title {
-            self.edit.set_mode(Mode::File);
-            self.edit.set_title(Some(title));
-            self.edit.begin_edit();
         }
         self.show_main(Current::File(opened));
         self.reveal_edit_side(files);
@@ -361,7 +303,6 @@ impl App {
             ViewRequest::OpenMarked { path } => self.open_marked(path, now),
             ViewRequest::OpenCompare { repo, branch, current } => self.open_compare(repo, branch, current),
             ViewRequest::OpenCommit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
-            ViewRequest::OpenNote { path, title } => self.open_note(path, title, now),
             ViewRequest::InsertPrompt(text) => self.insert_picked(&text, now),
             ViewRequest::CopyText(text) => self.copy_text(&text, now),
             ViewRequest::CopyQuietly(text) => {
@@ -495,8 +436,8 @@ impl App {
     }
 }
 
-/// What an open of the edit pane is: the file to show, where the cursor goes, the side tab the open may reveal, and the
-/// title when the file is a note. It survives the discard confirm, which redoes exactly the open it asked about.
+/// What an open of the edit pane is: the file to show, where the cursor goes and the side tab the open may reveal. It
+/// survives the discard confirm, which redoes exactly the open it asked about.
 #[derive(Debug, Clone)]
 pub(super) struct EditOpen {
     /// The file asked for, `None` for the pane's last file (else the session's first changed one).
@@ -505,8 +446,6 @@ pub(super) struct EditOpen {
     pub(super) line: Option<u32>,
     /// The side tab the open may change.
     pub(super) side: EditSide,
-    /// The note's title, when the file is a note (File mode, Edit focus under it).
-    pub(super) title: Option<String>,
     /// The file opens in the marked view (the whole file, its changes marked), not as its diff.
     pub(super) marked: bool,
     /// The branch the marked view marks the file against (the compare view's `enter`), read-only.
@@ -518,7 +457,7 @@ pub(super) struct EditOpen {
 pub(super) enum EditSide {
     /// The operator asked for a file: a column that showed nothing moves to the Files tab.
     Files,
-    /// The operator opened a note: the column stays on Notes.
+    /// The column keeps its tab.
     Keep,
 }
 

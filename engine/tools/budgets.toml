@@ -87,7 +87,6 @@ diagrams = 150.0    # measured 57
 browser = 100.0     # measured 23 (no stream fixture: the browser view is empty)
 files = 150.0       # measured 67 (5000-file folder)
 git = 150.0         # measured 69 (500 commits, 200 changed files)
-notes = 150.0       # measured 52 (500 notes)
 todo = 110.0        # measured 52 after the rows cache (was 1145 when every frame re-wrapped the 300 items)
 jobs = 300.0        # measured 123 (50 running jobs with usage)
 board = 120.0       # measured 58 (2026-12-22, load 1; the Board replaced the Inbox tab)
@@ -100,7 +99,6 @@ diagrams = 100.0    # measured 42
 browser = 60.0      # measured 16
 files = 80.0        # measured 32
 git = 150.0         # measured 62
-notes = 100.0       # measured 41
 todo = 100.0        # measured 46 (after the rows cache)
 jobs = 200.0        # measured 72
 board = 100.0       # measured 49 (2026-12-22, load 1)
@@ -114,7 +112,6 @@ diagrams = 500.0    # measured 207
 browser = 600.0     # measured 317
 files = 500.0       # measured 250
 git = 500.0         # measured 252
-notes = 500.0       # measured 219
 todo = 410.0        # measured 203 (after the rows cache)
 jobs = 600.0        # measured 333
 board = 1000.0      # measured 493 (2026-12-22, load 1)
@@ -125,7 +122,7 @@ settings = 920.0    # measured 460 (2026-12-22, load 1)
 # tab drew ~2.0 frames/s with nothing changing; after it, every tab reads 0.03 frames/s (the one draw of the window).
 # The gate's window is 10 s, where one stray draw reads 0.1 frames/s: the cap is 2 x that.
 [perf.idle]
-tabs = ["agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings"]
+tabs = ["agents", "diagrams", "files", "git", "todo", "jobs", "board", "settings"]
 gate_tabs = ["agents", "jobs", "git"]
 gate_seconds = 10
 cpu_percent_max = 0.4      # 2 x the worst tab's 0.20 % before the fix (the fix measured 0.03 %; kept)

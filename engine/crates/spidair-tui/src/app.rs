@@ -41,7 +41,6 @@ mod mcp_tests;
 mod messages;
 #[cfg(test)]
 mod narrow_open_tests;
-mod notes;
 mod opening;
 mod overlay;
 mod paste;
@@ -54,6 +53,7 @@ mod prompt;
 mod queue;
 #[cfg(test)]
 mod refused_prompt_tests;
+mod reminders;
 mod resize;
 mod restart_draft;
 mod run;
@@ -135,7 +135,6 @@ use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
 use crate::paste_file::PasteFileConfig;
@@ -221,7 +220,7 @@ pub struct App {
     /// read is dropped, since two of them may land in either order.
     models_generation: u64,
     completion: Completion,
-    /// The side panel: the Agents, Diagrams, Files, Git, Notes and Todo views, one shown at a time (see
+    /// The side panel: the Agents, Diagrams, Files, Git and Todo views, one shown at a time (see
     /// [`side`]).
     side: SidePanel,
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
@@ -528,9 +527,6 @@ impl App {
         }
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.set_icon_mode(mode);
-        }
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_icon_mode(mode);
         }
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_icon_mode(mode);

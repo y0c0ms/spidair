@@ -7,11 +7,11 @@ expression: "screen(&mut app, 50, 20)"
    (messages, events)                         ░┃D
  - spidair-tui: this terminal UI              ░┃F
  - spidair-agent, spidair-provider,           ░┃G
-   spidair-tools: still stubs                 ░┃N
-                                              ░┃T
- The logo is a single pixel. All 42 tests     ░┃J•
- passed in the background job:                ░┃K
-                                              ░┃C
+   spidair-tools: still stubs                 ░┃T
+                                              ░┃J•
+ The logo is a single pixel. All 42 tests     ░┃K
+ passed in the background job:                ░┃C
+                                              ░┃
    cargo nextest run                          ░┃
    # Summary: 42 tests run: 42 passed         ░┃
  ────────────────────────────────────         █┃

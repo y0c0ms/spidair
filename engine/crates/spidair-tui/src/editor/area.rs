@@ -25,7 +25,7 @@
 //!
 //! **Syntax colours** ([`Area::set_language`]) come from the same engine as the transcript's code blocks
 //! (`crate::highlight`). The buffer owns the parse tree and keeps it current from one edit to the next (`set_text`,
-//! `handle_key`, `handle_paste`, `undo`/`redo`, `edit_line` all mark the text stale), and a frame colours only the rows
+//! `handle_key`, `handle_paste` and `undo`/`redo` all mark the text stale), and a frame colours only the rows
 //! it draws: [`Area::render`] asks the syntax for the byte range of the visible rows, hands rat-text one style range
 //! per coloured run (`TextAreaState::set_styles`) and the widget patches those styles onto the text's own, so the
 //! selection and the cursor keep the styles they have.
@@ -218,39 +218,6 @@ impl Area {
             .set_selection(TextPosition::new(to, row), TextPosition::new(from, row))
     }
 
-    /// Replaces line `line` with what `edit` returns for its text, keeping the cursor where it was and one undo step;
-    /// false when the area is read-only, the line is not there, or `edit` declines (or returns the text unchanged).
-    /// The line's text — indentation included, its line break not — is what `edit` sees, and its result takes the
-    /// line's place with the line break kept.
-    pub fn edit_line(&mut self, line: usize, edit: impl FnOnce(&str) -> Option<String>) -> bool {
-        if self.read_only {
-            return false;
-        }
-        let row = u32::try_from(line).unwrap_or(u32::MAX);
-        if row >= self.state.len_lines() {
-            return false;
-        }
-        // `line_at` keeps the line break at the end; the caller edits the text the operator sees, and the selection
-        // below covers that text alone, so the break stays where it is.
-        let raw = self.state.line_at(row).into_owned();
-        let body = raw.strip_suffix('\n').unwrap_or(&raw);
-        let Some(new) = edit(body) else {
-            return false;
-        };
-        if new == body {
-            return false;
-        }
-        let cursor = self.state.cursor();
-        let width = self.state.line_width(row);
-        self.state.set_selection((0, row), (width, row));
-        let changed = self.state.insert_str(new);
-        self.state.set_cursor(cursor, false);
-        if changed {
-            self.changed();
-        }
-        changed
-    }
-
     /// The number of lines of the rope, in O(1): a trailing `\n` ends the last line and also starts an empty one, so
     /// text with a final newline counts one more here than the lines the operator sees ([`Area::text_lines`]).
     ///
@@ -414,6 +381,13 @@ impl Area {
     pub fn set_scroll_top(&mut self, top: usize) {
         let top = u32::try_from(top.min(self.line_count().saturating_sub(1))).unwrap_or(u32::MAX);
         self.state.set_offset((0, top));
+    }
+
+    /// The next render starts at the first row of the text, for a box tall enough to hold all of it: the scroll left
+    /// from a shorter box would hide the first rows.
+    pub fn show_start(&mut self) {
+        self.state.set_offset((0, 0));
+        self.state.set_sub_row_offset(0);
     }
 
     /// Where the cursor is on screen, given the rect the area was last rendered into.

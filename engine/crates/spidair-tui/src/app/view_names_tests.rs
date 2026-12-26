@@ -6,8 +6,8 @@ use super::view_names::{VIEW_NAMES, resolve_view};
 use crate::panel::settings::PanelSettings;
 use crate::theme::Theme;
 
-const DEFAULT_IDS: [&str; 9] = [
-    "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings",
+const DEFAULT_IDS: [&str; 8] = [
+    "agents", "diagrams", "files", "git", "todo", "jobs", "board", "settings",
 ];
 
 #[test]
@@ -16,7 +16,7 @@ fn vm67_the_built_in_view_names_are_the_side_bar_names() {
     assert_eq!(
         names,
         [
-            "Agents", "Diagrams", "Files", "Git", "Notes", "Todo", "Jobs", "Board", "Settings", "Browser"
+            "Agents", "Diagrams", "Files", "Git", "Todo", "Jobs", "Board", "Settings", "Browser"
         ],
         "Board replaced the Inbox tab"
     );
@@ -33,7 +33,7 @@ fn vm67_a_name_resolves_to_its_view_id_case_free() {
 fn vm67_an_unknown_name_gives_the_list_of_names() {
     let message = resolve_view("calendar", &DEFAULT_IDS).unwrap_err();
     for name in [
-        "Agents", "Diagrams", "Files", "Git", "Notes", "Todo", "Jobs", "Board", "Settings",
+        "Agents", "Diagrams", "Files", "Git", "Todo", "Jobs", "Board", "Settings",
     ] {
         assert!(message.contains(name), "{message}");
     }
@@ -41,6 +41,12 @@ fn vm67_an_unknown_name_gives_the_list_of_names() {
         !message.contains("Browser"),
         "no Browser while its tab is off: {message}"
     );
+}
+
+#[test]
+fn the_reminders_and_the_old_notes_name_open_the_todo_tab() {
+    assert_eq!(resolve_view("reminders", &DEFAULT_IDS), Ok("todo"));
+    assert_eq!(resolve_view("Notes", &DEFAULT_IDS), Ok("todo"));
 }
 
 #[test]

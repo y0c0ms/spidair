@@ -37,7 +37,7 @@ fn listing() -> String {
             PanelContext::Focused => "side panel focused",
             PanelContext::Diagrams => "Diagrams tab focused",
             PanelContext::Git => "Git tab focused",
-            PanelContext::Notes => "Notes tab focused",
+            PanelContext::Todo => "Todo tab focused",
             PanelContext::Browser => "browser tab shown",
             PanelContext::Agents => "Agents tab focused",
         };

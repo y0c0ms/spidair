@@ -86,6 +86,7 @@ mod providers_import;
 mod pty_commands_e2e;
 mod pty_e2e;
 mod queue_side_pty;
+mod reminders_pty;
 mod responses_level_e2e;
 mod restart_away_pty;
 mod restart_pty;

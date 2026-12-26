@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/side_collapse.rs
 expression: taken
 ---
- 2·D Diagrams                  A2 D  F  G  N  T  J2 K  C  »
+ 2·D Diagrams                     A2 D  F  G  T  J2 K  C  »
 ────────────────────────────────────────────────────────────
 no diagrams yet · a mermaid fence in an answer opens here
 

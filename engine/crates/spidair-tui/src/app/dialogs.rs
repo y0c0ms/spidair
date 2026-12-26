@@ -52,14 +52,6 @@ pub(super) enum Reply {
     /// A big paste just pasted, not inserted yet: the answer inserts it (Attach saves it and inserts its reference line,
     /// Send inline inserts it) or, on Esc, nothing (see [`App::answer_paste`]).
     AttachPaste(String),
-    /// The Notes tab's note, asked about because the open file had unsaved edits: a yes opens it (see
-    /// [`App::open_note`](App)).
-    OpenNote {
-        path: PathBuf,
-        title: String,
-        /// The file the question named: the one a yes discards.
-        discard: PathBuf,
-    },
     /// A file asked for while the pane's buffer had unsaved edits ([`App::open_edit_view`](App)): a yes opens it as the
     /// clean path would, anything else keeps the buffer.
     OpenEditView {
@@ -121,7 +113,6 @@ impl Reply {
                 | Self::Ask(_)
                 | Self::Attach(_)
                 | Self::AttachPaste(..)
-                | Self::OpenNote { .. }
                 | Self::OpenEditView { .. }
                 | Self::SwitchEdit { .. }
                 | Self::CloseTab(_)

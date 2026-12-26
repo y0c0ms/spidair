@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 100, 30)"
 ---
- • job job-1 finished                                                 ░┃  D D…  100%  A  D  F  +6 »
+ • job job-1 finished                                                 ░┃  D D…  100%  A  D  F  +5 »
    Summary: 42 tests run: 42 passed, 0 skipped                        ░┃ ───────────────────────────
                                                                       ░┃ [image: image/png, 70 B] ·
  Workspace overview                                                   ░┃

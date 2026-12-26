@@ -224,15 +224,14 @@ fn alt_backslash_toggles_from_the_prompt() {
     assert!(!app.side().collapsed());
 }
 
-/// Jobs is the seventh tab (the Browser tab is opt-in), and alt+8 is Board: no key of the tabs collapses the panel,
-/// `alt+\` does.
+/// Jobs is the sixth tab (the Browser tab is opt-in): no key of the tabs collapses the panel, `alt+\` does.
 #[test]
-fn alt_seven_is_the_jobs_tab_and_alt_backslash_collapses() {
+fn alt_six_is_the_jobs_tab_and_alt_backslash_collapses() {
     let mut app = with_runs();
     buffer(&mut app, 120, 40);
-    alt(&mut app, '7');
-    assert_eq!(app.side().current_id(), Some("jobs"), "alt+7 selects the seventh tab");
-    assert!(!app.side().collapsed(), "alt+7 does not collapse");
+    alt(&mut app, '6');
+    assert_eq!(app.side().current_id(), Some("jobs"), "alt+6 selects the sixth tab");
+    assert!(!app.side().collapsed(), "alt+6 does not collapse");
     alt(&mut app, '\\');
     assert!(app.side().collapsed(), "alt+\\ collapses");
 }
@@ -738,7 +737,7 @@ fn the_toggle_says_what_it_did_and_how_to_undo_it() {
     toggle(&mut app);
     let said = screen(&mut app, 120, 30);
     assert!(
-        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Notes · 6 Todo · 7 Jobs · 8 Board"),
+        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Todo · 6 Jobs · 7 Board"),
         "the tab order is said once: {said}"
     );
     // Said once: a second collapse and expand queues no second copy of it (the first is still on screen).
@@ -790,14 +789,14 @@ fn another_glyph_while_open_switches_and_the_column_stays() {
     leave_welcome(&mut app);
     buffer(&mut app, w, h);
     alt(&mut app, '3');
-    let (x, y) = header_icon_at(&mut app, w, h, ViewIcon::Notes);
+    let (x, y) = header_icon_at(&mut app, w, h, ViewIcon::Todo);
     click(&mut app, x, y);
     assert!(
         !app.side().collapsed(),
         "a click on another tab does not close the column"
     );
-    assert_eq!(app.side().current_id(), Some("notes"), "it switches to that tab");
-    assert!(app.side().focused(), "and hands it the keys, as alt+6 does");
+    assert_eq!(app.side().current_id(), Some("todo"), "it switches to that tab");
+    assert!(app.side().focused(), "and hands it the keys, as alt+5 does");
 }
 
 #[test]
@@ -895,7 +894,7 @@ fn the_rail_takeover_and_tabs_at(animated: bool, w: u16, h: u16) {
     let _ = screen(&mut app, w, h);
     alt(&mut app, '\\');
     let _ = screen(&mut app, w, h);
-    for digit in ['1', '2', '3', '4', '5', '6', '7', '8'] {
+    for digit in ['1', '2', '3', '4', '5', '6', '7'] {
         alt(&mut app, digit);
         let _ = screen(&mut app, w, h);
     }

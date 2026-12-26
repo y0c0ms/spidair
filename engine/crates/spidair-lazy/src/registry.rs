@@ -29,6 +29,7 @@ pub struct Bundle {
     phrases: Vec<String>,
     tools: Vec<Arc<dyn Tool>>,
     reserved: bool,
+    unlisted: bool,
 }
 
 impl Bundle {
@@ -46,6 +47,17 @@ impl Bundle {
             phrases: all,
             tools,
             reserved: false,
+            unlisted: false,
+        }
+    }
+
+    /// A bundle like [`Bundle::new`] that `enable_tools` does not name, so that adding it changes no declaration a session
+    /// has already sent (the menu is part of the cached prompt): a prompt that says one of its phrases loads it, and so does
+    /// `tool_search`.
+    pub fn unlisted(id: impl Into<String>, phrases: &[&str], tools: Vec<Arc<dyn Tool>>) -> Self {
+        Self {
+            unlisted: true,
+            ..Self::new(id, phrases, tools)
         }
     }
 
@@ -64,6 +76,7 @@ impl Bundle {
             phrases,
             tools,
             reserved: false,
+            unlisted: false,
         })
     }
 
@@ -103,12 +116,14 @@ pub(crate) struct BundleEntry {
     pub(crate) tools: Vec<String>,
     /// Its tools are still being asked for (see [`Bundle::reserved`]).
     pub(crate) reserved: bool,
+    /// The menu never names it (see [`Bundle::unlisted`]).
+    pub(crate) unlisted: bool,
 }
 
 impl BundleEntry {
-    /// Whether the menu names it: not a place whose tools have not come.
+    /// Whether the menu names it: not an unlisted bundle, and not a place whose tools have not come.
     fn on_menu(&self) -> bool {
-        !(self.reserved && self.tools.is_empty())
+        !(self.unlisted || (self.reserved && self.tools.is_empty()))
     }
 }
 
@@ -154,6 +169,7 @@ impl Table {
             phrases: bundle.phrases,
             tools: names,
             reserved: bundle.reserved,
+            unlisted: bundle.unlisted,
         });
     }
 
@@ -379,12 +395,13 @@ impl Shared {
             .collect()
     }
 
-    /// The ids of all bundles, in table order.
+    /// The ids of the listed bundles, in table order.
     pub(crate) fn bundle_ids(&self) -> Vec<String> {
         self.lock()
             .table
             .bundles
             .iter()
+            .filter(|bundle| !bundle.unlisted)
             .map(|bundle| bundle.id.clone())
             .collect()
     }

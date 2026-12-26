@@ -1,5 +1,5 @@
 //! The `/` key in the side column. A `/` typed while the column's list has the keys opens that view's filter (the Git tab's,
-//! the Files tab's search, the Notes tab's filter), unless the word typed after it is a slash command's name: then the
+//! the Files tab's search, the Git tab's filter), unless the word typed after it is a slash command's name: then the
 //! text goes to the prompt, as it does when the view has no filter at all. A `/` in a text field of the view is typed
 //! there. The keys held while the word is decided are replayed to the view unchanged when it is not a command name, so
 //! the filter gets exactly what was typed.

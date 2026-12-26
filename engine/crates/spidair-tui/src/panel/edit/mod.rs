@@ -69,7 +69,6 @@ use ratatui::layout::Rect;
 
 pub(crate) use self::chrome::fit_left;
 use self::jobs::{DiffRow, Reply, Stamp, Write};
-use crate::text::slice_or_empty;
 
 pub use self::views::EditViews;
 use crate::editor::Area;
@@ -290,7 +289,7 @@ pub struct EditView {
     copy: Option<String>,
     /// A line for `widgets.notify`, until taken.
     notice: Option<(String, Level)>,
-    /// The title the pane shows instead of the path: a note's title. `None` for every other file.
+    /// The title the pane shows instead of the path (a compare view, a commit). `None` for every file.
     title_override: Option<String>,
     /// The find bar's search of the buffer, while one searches this file (see [`EditView::find`]).
     find: Option<find::Searching>,
@@ -482,19 +481,7 @@ impl EditView {
         self.focused = false;
     }
 
-    /// Shows `title` in the title row instead of the path: a note opened from the Notes tab. Cleared by the next
-    /// [`EditView::open`] of another file.
-    pub fn set_title(&mut self, title: Option<String>) {
-        self.title_override = title;
-    }
-
-    /// Whether the pane is editing a note (a title was given instead of a path).
-    pub fn titled(&self) -> bool {
-        self.title_override.is_some()
-    }
-
-    /// Enters Edit on a File-mode buffer, as if `i` was pressed: what a note opens in, so `space` ticks its boxes at
-    /// once. Does nothing in Diff mode. It may run before the bytes arrive, and is meant to: the read that lands
+    /// Enters Edit on a File-mode buffer, as if `i` was pressed. Does nothing in Diff mode. It may run before the bytes arrive, and is meant to: the read that lands
     /// builds the buffer editable because the focus is already Edit.
     pub fn begin_edit(&mut self) {
         if !self.open || self.mode != Mode::File {
@@ -504,23 +491,6 @@ impl EditView {
         if let Some(area) = &mut self.area {
             area.set_read_only(false);
         }
-    }
-
-    /// `space` while editing a note: flips `- [ ]` and `- [x]` on the line the cursor is on. False when the line is
-    /// no checkbox (the buffer then takes the space as text).
-    pub fn toggle_checkbox(&mut self) -> bool {
-        if !self.open || self.mode != Mode::File || self.focus != Focus::Edit {
-            return false;
-        }
-        let Some(area) = &mut self.area else {
-            return false;
-        };
-        let line = area.cursor_line();
-        let toggled = area.edit_line(line, toggle_box);
-        if toggled {
-            self.refresh_dirty();
-        }
-        toggled
     }
 
     /// Whether the pane has the keys.
@@ -757,19 +727,4 @@ impl EditView {
             format!("discard change {}/{}", self.change + 1, marks.changes.len())
         })
     }
-}
-
-/// The line's task box flipped: `- [ ]` becomes `- [x]`, `- [x]` and `- [X]` become `- [ ]`, and the rest of the
-/// line (title, trailing spaces) and its indentation are kept. `None` for a line that carries no box.
-fn toggle_box(line: &str) -> Option<String> {
-    let indent = line.len() - line.trim_start().len();
-    let rest = line.trim_start().strip_prefix("- [")?;
-    let mut chars = rest.chars();
-    let boxed = match chars.next()? {
-        ' ' => "- [x]",
-        'x' | 'X' => "- [ ]",
-        _ => return None,
-    };
-    let tail = chars.as_str().strip_prefix(']')?;
-    Some(format!("{}{boxed}{tail}", slice_or_empty(line, ..indent)))
 }

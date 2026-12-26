@@ -8,7 +8,6 @@ pub const VIEW_NAMES: &[(&str, &str)] = &[
     ("Diagrams", "diagrams"),
     ("Files", "files"),
     ("Git", "git"),
-    ("Notes", "notes"),
     ("Todo", "todo"),
     ("Jobs", "jobs"),
     ("Board", "board"),
@@ -16,12 +15,20 @@ pub const VIEW_NAMES: &[(&str, &str)] = &[
     ("Browser", "browser"),
 ];
 
+/// Other names of a view. "Notes" is the tab the reminders replaced: the `open_view` tool's description still names it,
+/// and changing that text would re-read the cached prompt of a session that has loaded the tool.
+const ALIASES: &[(&str, &str)] = &[("notes", "todo"), ("reminders", "todo")];
+
 /// The view id that the name `name` opens, among the views on screen (`available`, the side view ids). The name is
 /// matched case-free, with a leading "the" ignored. An unknown name (or a view not on screen) is an error whose text
 /// lists the names of the views on screen; nothing else changes.
 pub fn resolve_view(name: &str, available: &[&str]) -> Result<&'static str, String> {
     let lowered = name.trim().to_lowercase();
     let wanted = lowered.strip_prefix("the ").unwrap_or(&lowered).trim();
+    let wanted = ALIASES
+        .iter()
+        .find(|(alias, id)| *alias == wanted && available.contains(id))
+        .map_or(wanted, |(_, id)| id);
     VIEW_NAMES
         .iter()
         .find(|(display, id)| display.to_lowercase() == wanted && available.contains(id))
