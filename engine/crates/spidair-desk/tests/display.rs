@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -112,9 +113,12 @@ fn a_display_ends_with_its_owner() {
     let (_, name) = desk.browser_env().swap_remove(0);
     assert!(format!("{desk:?}").starts_with("Desk {"));
     let socket = format!("/tmp/.X11-unix/X{}", name.trim_start_matches(':'));
-    assert!(Path::new(&socket).exists());
+    let inode = || std::fs::metadata(&socket).map(|file| file.ino()).ok();
+    let own = inode();
+    assert!(own.is_some());
     drop(desk);
-    assert!(!Path::new(&socket).exists(), "nothing of it stays behind");
+    // The number is free now: a display that starts beside this test may take it at once, with a socket of its own.
+    assert_ne!(inode(), own, "nothing of it stays behind");
 }
 
 #[test]
