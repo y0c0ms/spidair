@@ -624,7 +624,7 @@ fn a_redirection_is_known_by_its_place_and_not_by_its_spaces() {
         ("find . -delete>log", Some("find.delete")),
         ("git stash clear>/dev/null", Some("git.stash-clear")),
         ("rm -rf ~>/dev/null", Some("rm.recursive-force-root-or-home")),
-        ("cat<~/.ssh/config", Some("secret.file")),
+        ("cat<~/.ssh/id_rsa", Some("secret.file")),
         ("grep '>' .env", Some("secret.file")),
         ("echo a 2>&1 | cat", None),
         ("cmd >&2 2>/dev/null; echo \"a > .env\"", None),
@@ -838,7 +838,7 @@ fn secret_rules() {
         ("sort < secrets.env", Some("secret.file")),
         ("docker run --env-file=.env app", Some("secret.file")),
         ("cat ~/.ssh/id_rsa", Some("secret.file")),
-        ("cat ~/.ssh/config", Some("secret.file")),
+        ("cat ~/.ssh/known_hosts", Some("secret.file")),
         ("cat keys/id_ed25519_work", Some("secret.file")),
         ("cat server.pem", Some("secret.file")),
         ("cat ~/.aws/credentials", Some("secret.file")),
@@ -1056,8 +1056,8 @@ fn a_file_tool_is_checked_on_the_file_it_opens() {
     let c = cx();
     let path = |tool: &str, p: &str| rule_of(tool, &json!({ "path": p }), &c);
     for spelled in [
-        "@~/.ssh/config",
-        "file:///home/u/.ssh/config",
+        "@~/.ssh/id_rsa",
+        "file:///home/u/.ssh/id_rsa",
         "file://localhost/home/u/.kube/config",
         "@.netrc",
         "file:///p/x%2Eenv",

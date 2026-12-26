@@ -6,6 +6,8 @@ use std::path::{Component, Path};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
+/// The names `PowerShell` has for `Remove-Item`.
+const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
 const FORMATTERS: [&str; 4] = ["newfs", "wipefs", "sgdisk", "mkswap"];
 /// Stands for the folder `mktemp -d` makes: a new one, so its removal loses nothing.
 const MKTEMP: &str = "/tmp/__mktemp__";
@@ -72,6 +74,26 @@ pub(super) fn is_device(t: &str) -> bool {
 fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     let (opts, _) = cmd.split_opts();
     cmd.head == "rm" && (long(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
+}
+
+/// `powershell` and `pwsh`: a recursive `Remove-Item` in one statement of the script, or a script given encoded.
+pub(super) fn powershell(args: &[String]) -> Check {
+    let script = args.join(" ").to_ascii_lowercase();
+    let encoded = args.iter().any(|a| {
+        let a = a.to_ascii_lowercase();
+        a == "-ec" || (a.len() > 1 && "-encodedcommand".starts_with(&a))
+    });
+    let removes = script.split([';', '\n']).any(|statement| {
+        let words: Vec<&str> = statement
+            .split(|c: char| c.is_whitespace() || "|&{}()\"'".contains(c))
+            .collect();
+        let recurse = |w: &&str| {
+            let name = w.split(':').next().unwrap_or_default();
+            name.len() > 1 && "-recurse".starts_with(name)
+        };
+        words.iter().any(|w| PS_REMOVERS.contains(w)) && words.iter().any(recurse)
+    });
+    when(encoded || removes, "rm.powershell-recursive")
 }
 
 /// Rules for a command that is not a wrapper, shell or child runner.

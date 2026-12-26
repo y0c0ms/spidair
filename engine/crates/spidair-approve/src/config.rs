@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use spidair_guard::NamedPath;
 
+use crate::bash::is_read_only_after_cd;
 use crate::risk::{Risk, normalize};
 
 /// The rule id the question names.
@@ -60,7 +61,7 @@ pub(crate) fn changes_file(files: &AgentFiles, cwd: &Path, risk: &Risk) -> bool 
         Risk::Bash {
             read_only: false,
             command,
-        } => {
+        } if !is_read_only_after_cd(command) => {
             let words =
                 shlex::split(command).unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
             let home = files.home.clone().unwrap_or_default();
@@ -68,7 +69,7 @@ pub(crate) fn changes_file(files: &AgentFiles, cwd: &Path, risk: &Risk) -> bool 
             let named = spidair_guard::named_paths(command, cwd, &home).unwrap_or_default();
             words.iter().any(|word| files.is_in_text(word)) || named.iter().any(|path| files.hit_by(path))
         }
-        Risk::Edit { path: None } | Risk::Read | Risk::Bash { read_only: true, .. } | Risk::Other => false,
+        Risk::Edit { path: None } | Risk::Read | Risk::Bash { .. } | Risk::Other => false,
     }
 }
 
@@ -131,9 +132,16 @@ pub(crate) fn summary(base: &str) -> String {
     )
 }
 
-/// The refusal for such a call when nobody can answer: the question's summary and what the model does instead.
+/// The refusal for such a call when nobody can answer: the question's summary and what the model does instead. A shell
+/// command can only be judged by what it mentions, so one that writes other files gets the way past that.
 pub(crate) fn refusal(summary: &str) -> String {
-    format!("Blocked: {summary}. Nobody can answer here: ask the operator to make this change.")
+    let other = if summary.starts_with("bash ") {
+        " A shell command or script that only mentions such a file cannot be told from one that writes it: change other \
+         files with edit or write, which are judged by their path."
+    } else {
+        ""
+    };
+    format!("Blocked: {summary}. Nobody can answer here: ask the operator to make this change.{other}")
 }
 
 #[cfg(test)]
@@ -308,6 +316,41 @@ mod tests {
         }
     }
 
+    /// The call of 25 December: it only reads, behind a `cd`.
+    #[test]
+    fn reading_the_agent_files_behind_a_cd_is_not_a_change() {
+        for command in [
+            "cd /w; cat job.sh | head -60; grep -n -A3 -i '\"subagent' ~/.config/spidair/agent/settings.json | head; \
+             grep -o '\"id\": *\"[^\"]*-free\"' ~/.config/spidair/agent/models.json | sort -u | head -20; \
+             cat ~/.local/bin/cargo | head -40",
+            "cd ~/.config/spidair/agent && cat models.json",
+            "cd /w && ls ~/.config/spidair/agent/auth.json",
+        ] {
+            assert!(!touches("bash", &json!({"command": command}), "/w"), "{command}");
+        }
+        for command in [
+            "cd /w; tee ~/.config/spidair/agent/settings.json",
+            "cd /w; cat a > ~/.config/spidair/agent/models.json",
+            "cd /w; sort -o ~/.config/spidair/agent/models.json x",
+            "cd /w && sed -i s/a/b/ ~/.config/spidair/agent/settings.json",
+            "cd /w && cp x ~/.config/spidair/agent/settings.json",
+            "cd /w && mv x ~/.config/spidair/agent/auth.json",
+            "cd /w && python3 -c \"open('/home/u/.config/spidair/agent/auth.json','w')\"",
+            "cd ~/.config/spidair/agent && sed -i s/a/b/ models.json",
+        ] {
+            assert!(touches("bash", &json!({"command": command}), "/w"), "{command}");
+        }
+    }
+
+    /// A script that writes another file and only mentions an agent file cannot be told from one that writes it (the
+    /// path may be built, split or passed on): it is still asked about.
+    #[test]
+    fn a_script_that_mentions_an_agent_file_is_still_asked_about() {
+        let command =
+            "cd /w; python3 - <<'E'\np = '~/.config/spidair/agent/settings.json'\nopen('a.rs','w').write(p)\nE";
+        assert!(touches("bash", &json!({"command": command}), "/w"));
+    }
+
     #[test]
     fn the_question_names_the_rule_and_the_refusal_says_what_to_do() {
         let summary = summary("edit `models.json`");
@@ -318,6 +361,15 @@ mod tests {
         assert_eq!(
             refusal(&summary),
             format!("Blocked: {summary}. Nobody can answer here: ask the operator to make this change.")
+        );
+        let shell = super::summary("bash `x`");
+        assert_eq!(
+            refusal(&shell),
+            format!(
+                "Blocked: {shell}. Nobody can answer here: ask the operator to make this change. A shell command or \
+                 script that only mentions such a file cannot be told from one that writes it: change other files with \
+                 edit or write, which are judged by their path."
+            )
         );
     }
 }

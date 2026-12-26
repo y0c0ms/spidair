@@ -31,14 +31,25 @@ fn segments(command: &str) -> Vec<&str> {
 
 /// Whether `command` only reads: every simple command is allowlisted and none redirects or substitutes.
 pub fn is_read_only(command: &str) -> bool {
+    reads_only(command, false)
+}
+
+/// [`is_read_only`], where a `cd` may stand between the commands: it writes nothing. For the question about the agent's
+/// own files only. Approval mode "ask" keeps asking, since `git` in another repository runs what that one configures.
+pub(crate) fn is_read_only_after_cd(command: &str) -> bool {
+    reads_only(command, true)
+}
+
+fn reads_only(command: &str, cd: bool) -> bool {
     if command.contains(['`', '<', '>']) || command.contains("$(") || expands(command) {
         return false;
     }
     let segs = segments(command);
     !segs.is_empty()
-        && segs
-            .iter()
-            .all(|s| shlex::split(s).is_some_and(|tokens| simple_read_only(&tokens)))
+        && segs.iter().all(|s| {
+            let moves = |tokens: &[String]| cd && tokens.first().is_some_and(|program| program == "cd");
+            shlex::split(s).is_some_and(|tokens| moves(&tokens) || simple_read_only(&tokens))
+        })
 }
 
 /// Whether the shell rewrites a word of `command` into something else before it runs: a variable, an ANSI-C string or a
@@ -195,6 +206,17 @@ mod tests {
             ["a", "b", "c", "d", "e", "f", "g"]
         );
         assert_eq!(segments("  "), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_cd_is_read_only_only_where_asked_for() {
+        assert!(!is_read_only("cd x && ls"));
+        assert!(is_read_only_after_cd("cd x && ls"));
+        assert!(is_read_only_after_cd("ls; cd x; cat a | head"));
+        assert!(!is_read_only_after_cd("cd x && rm a"));
+        assert!(!is_read_only_after_cd("cd x > a"));
+        assert!(!is_read_only_after_cd("cdx a"));
+        assert!(!is_read_only_after_cd(""));
     }
 
     #[test]

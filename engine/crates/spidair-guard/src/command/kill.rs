@@ -3,7 +3,7 @@
 //! the text the model wrote), the harness that runs the guard, and the background jobs of this session (the harness's
 //! descendants). A bracketed pattern (`[r]sync`) does not match its own text, so it passes.
 
-use super::{Blocked, Check, Cmd, strs};
+use super::{Blocked, Check, Cmd, strs, when};
 use regex::Regex;
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
@@ -98,6 +98,26 @@ fn group(letters: &str, pk: bool, valued: &str, full: &mut bool, regex: &mut boo
 /// `pkill` and `killall` (see [`target`]) and the rule for their pattern.
 pub(super) fn check(cmd: &Cmd<'_>, typed: &str) -> Check {
     target(cmd).map_or(Ok(()), |t| matches(&t, typed))
+}
+
+/// `kill -9 -1`: the process id -1 stands for every process of the user. The first `-1` can also be the signal
+/// (`kill -1 PID`).
+pub(super) fn everyone(args: &[String]) -> Check {
+    let (mut signalled, mut all) = (false, false);
+    let mut words = strs(args);
+    while let Some(w) = words.next() {
+        if w == "--" {
+            all |= words.any(|w| w == "-1");
+            break;
+        }
+        // `-s KILL` too: the name after it is no process.
+        if !signalled && w.starts_with('-') {
+            signalled = true;
+        } else {
+            all |= w == "-1";
+        }
+    }
+    when(all, "kill.all-processes")
 }
 
 /// `pgrep PATTERN | xargs kill`: the pgrep pattern is a kill pattern.

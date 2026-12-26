@@ -124,7 +124,8 @@ impl GuardHook {
         let offers_session = !is(RuleClass::Secret) && rules().all(|rule| rule != ROOT_OR_HOME);
         let key = Key {
             tool: GRANT_TOOL.to_owned(),
-            pattern: format!("{rule} {attempt}"),
+            // The text as written: a line break where the granted command had a space (after a `#`, say) is another command.
+            pattern: format!("{rule} {tool} {subject}"),
         };
         let req = AskRequest {
             tool: tool.to_owned(),
@@ -380,7 +381,7 @@ struct BlockedCall<'a> {
     also: &'a [(&'static str, Cow<'static, str>)],
 }
 
-/// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <attempt>")` in the approver's grants.
+/// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <tool> <text>")` in the approver's grants.
 const GRANT_TOOL: &str = "guard";
 
 /// The refusal the model gets for a blocked call.
@@ -668,22 +669,24 @@ mod tests {
         assert!(!err.contains("Denied by the user"), "{err}");
     }
 
-    /// "Allow for this session" keeps the rule and the normalised command: the same command with other spacing runs
-    /// without a question, another command asks again.
+    /// "Allow for this session" keeps the rule and the command as written: the same text runs without a question, any
+    /// other text asks again, also one that differs only in a line break (which can end a comment).
     #[tokio::test]
-    async fn allow_for_this_session_keeps_the_rule_and_the_normalised_command() {
+    async fn allow_for_this_session_keeps_the_rule_and_the_command_as_written() {
         let (hook, questions) = questioned(Answer::AllowSession, Mode::Ask, None);
-        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+        let granted = bash_call("git reset --hard # then rm -rf ~/data");
+        run_call(hook.as_ref(), "call-1", "bash", &granted)
             .await
             .expect("allowed");
-        run_call(hook.as_ref(), "call-2", "bash", &bash_call("git  reset   --hard"))
+        run_call(hook.as_ref(), "call-2", "bash", &granted)
             .await
             .expect("the same command runs under the session grant");
         assert_eq!(questions.asked(), 1);
-        run_call(hook.as_ref(), "call-3", "bash", &bash_call("git reset --hard HEAD~1"))
+        let broken = bash_call("git reset --hard #\nthen rm -rf ~/data");
+        run_call(hook.as_ref(), "call-3", "bash", &broken)
             .await
             .expect("allowed again");
-        assert_eq!(questions.asked(), 2, "another command is another question");
+        assert_eq!(questions.asked(), 2, "the line break makes another command");
     }
 
     /// The home folder and the filesystem root are asked with what they delete, the question starts on Deny, and no

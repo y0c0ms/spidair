@@ -85,11 +85,11 @@ pub fn check_noting(tool: &str, input: &Value, cx: &Context) -> (Verdict, Vec<Pa
     let res: Check = match (tool, field("command"), field("path")) {
         ("bash", Some(Some(cmd)), _) => Shell::new(cmd, cx, &seen).whole(cmd),
         ("write", _, _) if writes_marker(input) => Err("input.redaction-marker".into()),
-        ("edit", _, Some(Some(p))) => secret::tool_path(p, cx, &seen).and_then(|()| {
+        ("edit", _, Some(Some(p))) => secret::tool_path(p, cx, false, &seen).and_then(|()| {
             let marked = writes_marker(input);
             when(marked, "input.redaction-marker")
         }),
-        ("read" | "grep", _, Some(Some(p))) => secret::tool_path(p, cx, &seen),
+        ("read" | "grep", _, Some(Some(p))) => secret::tool_path(p, cx, true, &seen),
         ("bash", ..) | ("read" | "edit", _, None) | ("read" | "grep" | "edit", _, Some(None)) => {
             Err("input.malformed".into())
         }
@@ -229,9 +229,14 @@ fn is_assign(w: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The name of a command without its directory: `/usr/bin/sudo` is `sudo`.
+/// The name of a command without its directory: `/usr/bin/sudo` is `sudo`. A Windows program is its name without
+/// `.exe`, whichever way its folder is written.
 fn base_name(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or_default()
+    let name = word.rsplit('/').next().unwrap_or_default();
+    match name.rsplit_once('.') {
+        Some((stem, exe)) if exe.eq_ignore_ascii_case("exe") => stem.rsplit('\\').next().unwrap_or_default(),
+        _ => name,
+    }
 }
 
 /// The options of a command that take a value: the short letters, and the long names without their dashes.
@@ -445,8 +450,11 @@ struct Shell<'a> {
     found: Vec<Blocked>,
     /// The words read so far (see [`named_paths`]).
     named: Vec<NamedPath>,
+    /// The commands in hand give their output to another command (a substitution, a string of code).
+    captured: bool,
 }
 
+#[derive(Clone, Copy)]
 /// What every stage of one command line shares: the simple assignments it makes (see [`secret::assignments`]), and
 /// whether the line is a quoted string of interpreter code, whose words are values rather than commands.
 struct Line<'a> {
@@ -455,6 +463,10 @@ struct Line<'a> {
     certain: &'a secret::Vars,
     literal: bool,
     seen: &'a secret::Seen,
+    /// What the pipeline shows of the names it finds (see [`secret::names_are_shown`]).
+    shown: bool,
+    /// The arguments of the stage in hand that name no file (see [`secret::not_files`]).
+    skip: &'a [usize],
 }
 
 impl<'a> Shell<'a> {
@@ -466,6 +478,7 @@ impl<'a> Shell<'a> {
             seen,
             found: Vec::new(),
             named: Vec::new(),
+            captured: false,
         }
     }
 
@@ -517,6 +530,14 @@ impl<'a> Shell<'a> {
         checked
     }
 
+    /// [`Shell::child`] for a command line whose output another command takes.
+    fn captured_child(&mut self, src: &str, depth: usize, literal: bool) -> Check {
+        let before = std::mem::replace(&mut self.captured, true);
+        let checked = self.child(src, depth, literal);
+        self.captured = before;
+        checked
+    }
+
     /// Checks a command line. `literal`: this line is a quoted string of interpreter code (see [`Shell::interpreter`]).
     /// A broken rule is collected and the rest is checked too; `Err` is a line that cannot be checked at all.
     fn command(&mut self, src: &str, depth: usize, literal: bool) -> Check {
@@ -529,6 +550,8 @@ impl<'a> Shell<'a> {
             certain: &certain,
             literal,
             seen: self.seen,
+            shown: false,
+            skip: &[],
         };
         // The folder at each open parenthesis: a `cd` inside it ends there.
         let mut outside: Vec<(usize, Dirs)> = Vec::new();
@@ -547,6 +570,10 @@ impl<'a> Shell<'a> {
             }
             let before = (pipe.len() > 1).then(|| self.dirs.clone());
             let cmds: Vec<Option<Cmd<'_>>> = pipe.iter().map(|s| Cmd::of(&s.words)).collect();
+            let line = Line {
+                shown: !self.captured && secret::names_are_shown(pipe, &parsed),
+                ..line
+            };
             for (i, stage) in pipe.iter().enumerate() {
                 self.stage(stage, cmds[i], cmds.get(i + 1).copied().flatten(), (i, depth), &line)?;
             }
@@ -561,10 +588,10 @@ impl<'a> Shell<'a> {
         let stages = parsed.pipelines.iter().flatten();
         let shell_in = stages.filter_map(|s| Cmd::of(&s.words)).any(|c| reads_stdin(&c));
         let bodies = if shell_in { &parsed.heredocs[..] } else { &[] };
-        bodies
-            .iter()
-            .chain(&parsed.heredoc_subs)
-            .try_for_each(|b| self.child(b, depth, false))
+        bodies.iter().try_for_each(|b| self.child(b, depth, false))?;
+        let subs = parsed.heredoc_subs.iter();
+        subs.into_iter()
+            .try_for_each(|sub| self.captured_child(sub, depth, false))
     }
 
     /// Keeps a broken rule and goes on; a text that cannot be checked ends the walk.
@@ -606,6 +633,11 @@ impl<'a> Shell<'a> {
                 stage.strings.iter().try_for_each(|s| self.child(s, at.1, false))?;
             }
         }
+        let skip = cmd.map_or_else(Vec::new, |cmd| {
+            // Only the first stage of a pipe prints what it found itself.
+            secret::not_files(&cmd, line.shown && at.0 == 0, dirs.known(), line.certain)
+        });
+        let line = &Line { skip: &skip, ..*line };
         for base in &bases {
             let read = secret::stage(stage, cmd.as_ref(), next.as_ref(), (base, &self.cx.home), line);
             self.note(read)?;
@@ -613,7 +645,7 @@ impl<'a> Shell<'a> {
         stage
             .subs
             .iter()
-            .try_for_each(|sub| self.child(sub, at.1, line.literal))
+            .try_for_each(|sub| self.captured_child(sub, at.1, line.literal))
     }
 
     /// Checks one simple command and the commands it runs.
@@ -641,6 +673,20 @@ impl<'a> Shell<'a> {
             }
             return Ok(());
         }
+        if ["powershell", "pwsh"]
+            .iter()
+            .any(|ps| cmd.head.eq_ignore_ascii_case(ps))
+        {
+            let checked = fs::powershell(cmd.args);
+            self.note(checked)?;
+            // The programs the script calls are checked as a shell would run them. It is not one, so a script that does
+            // not read as one is left to the rule above.
+            let script: Vec<&str> = strs(cmd.args).skip_while(|a| a.starts_with('-')).collect();
+            return match self.child(&script.join(" "), depth, false) {
+                Err(blocked) if blocked.rule == "shell.unparsed" => Ok(()),
+                other => other,
+            };
+        }
         match cmd.head {
             "cd" | "pushd" | "popd" => self
                 .dirs
@@ -657,11 +703,25 @@ impl<'a> Shell<'a> {
                     return self.child(&secret::expand(script, line.certain), depth, false);
                 }
             }
-            "git" => git::check(cmd.args)?,
+            "git" => {
+                let at = git::At {
+                    bases: self.dirs.known(),
+                    vars: line.certain,
+                };
+                git::check(cmd.args, &at)?;
+                for script in git::exec_scripts(cmd.args) {
+                    self.child(script, depth, false)?;
+                }
+            }
+            "kill" => kill::everyone(cmd.args)?,
             "pkill" | "killall" => kill::check(cmd, self.typed)?,
             "xargs" | "parallel" | "find" => {
                 for child in fs::children(cmd)? {
-                    self.run(&child, depth + 1, line)?;
+                    // What `xargs` reads becomes more words of a `git checkout`: paths, for all the guard knows.
+                    let fed = cmd.head != "find" && child.head == "git";
+                    let mut args = child.args.to_vec();
+                    args.extend(fed.then(|| split::DYNAMIC.to_owned()));
+                    self.run(&Cmd { args: &args, ..child }, depth + 1, line)?;
                 }
                 if let Some(script) = fs::parallel_script(cmd) {
                     return self.child(&script, depth, false);
@@ -692,7 +752,7 @@ impl<'a> Shell<'a> {
             let Some(len) = end else { return Ok(()) };
             let before = &code[..code.len() - rest.len() + start];
             let literal = !runs_command(before);
-            match self.child(&rest[start + 1..start + 1 + len], depth, literal) {
+            match self.captured_child(&rest[start + 1..start + 1 + len], depth, literal) {
                 Err(blocked) if blocked.rule != "shell.unparsed" => return Err(blocked),
                 _ => rest = &rest[start + 2 + len..],
             }
