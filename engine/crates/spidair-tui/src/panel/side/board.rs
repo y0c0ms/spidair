@@ -168,6 +168,25 @@ pub struct BoardView {
     drag: Option<Drag>,
     /// What the last move did, on the bottom line until the next key, press or wheel.
     notice: Option<Notice>,
+    /// Which Done cards are old, and whether they show.
+    old: OldCards,
+}
+
+/// Done cards older than [`DONE_DAYS`] are hidden until `a`; their files stay where they are.
+#[derive(Debug)]
+struct OldCards {
+    shown: bool,
+    /// The last day (`YYYY-MM-DD`) a Done card can have and be old, as of the last scan.
+    cutoff: String,
+}
+
+/// Days a Done card stays in its row after it last changed.
+const DONE_DAYS: i64 = 7;
+
+/// The day before the first one a Done card dated then still shows, `DONE_DAYS` before now (UTC).
+fn cutoff_day() -> String {
+    let day = (time::OffsetDateTime::now_utc() - time::Duration::days(DONE_DAYS + 1)).date();
+    format!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day())
 }
 
 impl Default for BoardView {
@@ -200,6 +219,10 @@ impl BoardView {
             bar: None,
             drag: None,
             notice: None,
+            old: OldCards {
+                shown: false,
+                cutoff: cutoff_day(),
+            },
             full: false,
             shown: false,
             scanned: None,
@@ -259,15 +282,27 @@ impl BoardView {
         self.row_items(Row::NeedsYou).len()
     }
 
-    /// The cards of `row`, as indices into [`Self::cards`].
+    /// The cards of `row` that show, as indices into [`Self::cards`].
     #[must_use]
     pub fn row_items(&self, row: Row) -> Vec<usize> {
         self.cards
             .iter()
             .enumerate()
-            .filter(|(_, card)| card.row == row)
+            .filter(|(_, card)| card.row == row && (self.old.shown || !self.is_old(card)))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Whether `card` is done and last changed more than [`DONE_DAYS`] ago. A card with no date is never old.
+    fn is_old(&self, card: &Card) -> bool {
+        card.row == Row::Done && card.dated.as_ref().is_some_and(|day| *day <= self.old.cutoff)
+    }
+
+    /// How many Done cards are old, and whether they show.
+    #[must_use]
+    pub fn older(&self) -> (usize, bool) {
+        let old = self.cards.iter().filter(|card| self.is_old(card)).count();
+        (old, self.old.shown)
     }
 
     /// The index of the card at the cursor, `None` when the row is empty.
@@ -658,6 +693,11 @@ impl SideView for BoardView {
             KeyCode::Up => self.move_row(false),
             KeyCode::Down => self.move_row(true),
             KeyCode::Enter => self.open_selected(),
+            KeyCode::Char('a') if key.modifiers.is_empty() && self.older().0 > 0 => {
+                self.old.shown = !self.old.shown;
+                self.follow = true;
+                self.keep_selection();
+            }
             _ => return false,
         }
         true
@@ -718,6 +758,10 @@ impl SideView for BoardView {
             KeyHelp {
                 key: "shift+←→",
                 action: "reorder",
+            },
+            KeyHelp {
+                key: "a",
+                action: "older done",
             },
         ];
         LIST

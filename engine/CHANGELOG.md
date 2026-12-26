@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- board: Done cards older than 7 days leave the row; `a` shows them; no file is moved (engine/rescue-board-archive)
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 
 ## 2026-12-25
