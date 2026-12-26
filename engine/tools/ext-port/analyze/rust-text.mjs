@@ -16,6 +16,18 @@ export const notCode = (c) => {
 /** Four-space indentation of every line. */
 export const indent = (lines) => lines.map((l) => `    ${l}`);
 
+/** The Rust text of js_length (see calls.mjs): JavaScript's `.length` of a payload value. */
+export const LENGTH_FN = [
+  "/// JavaScript's `x.length` of a payload value: UTF-16 units of a string, items of an array, else the member `length`.",
+  "fn js_length(value: &Value) -> Value {",
+  "    match value {",
+  "        Value::String(text) => serde_json::json!(text.encode_utf16().count()),",
+  "        Value::Array(items) => serde_json::json!(items.len()),",
+  "        other => other[\"length\"].clone(),",
+  "    }",
+  "}",
+];
+
 /** A JSON value (from a literal) as a serde_json::json! / Value expression. */
 export const rsJson = (v) => {
   if (v === null) return "null";
@@ -50,7 +62,7 @@ export const concatCode = (vals) => {
   let fmt = "";
   const args = [];
   for (const v of vals) {
-    if (v.lit !== undefined) fmt += v.lit.replace(/[{}]/g, (c) => c + c);
+    if (v.lit !== undefined) fmt += String(v.lit).replace(/[{}]/g, (c) => c + c);
     else if (/^[a-z_][a-z0-9_]*$/.test(v.code)) fmt += `{${v.code}}`;
     else {
       fmt += "{}";

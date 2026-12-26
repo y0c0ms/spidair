@@ -5,6 +5,7 @@
 //! ([`crate::builtin`]) below every file.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -275,26 +276,39 @@ pub fn agent_dirs(home: Option<&Path>, cwd: &Path, agent_dir: &Path, scan: &[Pat
 }
 
 /// The agent definitions a runner with agent dir `agent_dir` sees: the built-ins (see [`crate::builtin`]) and, above
-/// them, the user's and project's folders, the agent dir's `agents` folder and the scan dirs (see [`agent_dirs`]).
-/// Returns the definitions and one line per problem.
+/// them, the user's folders, the agent dir's `agents` folder and the scan dirs (see [`agent_dirs`]), then those of the
+/// project's folder (see [`add_project`]; `trusted` is the operator's `/trust` decision for `cwd`). Returns the
+/// definitions and one line per problem.
 pub fn discover_for(
     home: Option<&Path>,
     cwd: &Path,
     agent_dir: &Path,
     available: &[&str],
+    trusted: bool,
 ) -> (Vec<AgentDef>, Vec<String>) {
     let scan = scan_dirs(&agent_dir.join("settings.json"));
-    load_agents(&agent_dirs(home, cwd, agent_dir, &scan), available)
+    let mut dirs = agent_dirs(home, cwd, agent_dir, &scan);
+    let project = dirs.pop();
+    load_agents(&dirs, project.as_deref(), trusted, available)
 }
 
-/// Loads the definitions in `dirs` and resolves their tool names for `available`. Returns the definitions and one
-/// line per problem: a file that failed to load, or a tool name that was aliased or dropped.
-fn load_agents(dirs: &[PathBuf], available: &[&str]) -> (Vec<AgentDef>, Vec<String>) {
+/// Loads the definitions in `dirs` and `project` and resolves their tool names for `available`. Returns the
+/// definitions and one line per problem: a file that failed to load or was ignored, or a tool name that was aliased or
+/// dropped.
+fn load_agents(
+    dirs: &[PathBuf],
+    project: Option<&Path>,
+    trusted: bool,
+    available: &[&str],
+) -> (Vec<AgentDef>, Vec<String>) {
     let (mut defs, errors) = discover(dirs);
     let mut problems: Vec<String> = errors
         .iter()
         .map(|e| format!("agent definition skipped: {e}"))
         .collect();
+    if let Some(dir) = project {
+        problems.extend(add_project(&mut defs, dir, trusted));
+    }
     problems.extend(
         resolve_tools(&mut defs, available)
             .into_iter()
@@ -302,6 +316,73 @@ fn load_agents(dirs: &[PathBuf], available: &[&str]) -> (Vec<AgentDef>, Vec<Stri
     );
     (defs, problems)
 }
+
+/// Adds the agents of the project's folder to `defs`. The folder belongs to whoever wrote the repository, so what it
+/// may do is the operator's `/trust` decision for it, `trusted`. Trusted, its file replaces the definition of the same
+/// name and keeps its `mcp:`. Otherwise it takes no name or alias that exists and gets no MCP servers, and the returned
+/// lines say what was left out. What a definition is, or what was left out of it, is noted on the one that is offered
+/// (`action=list` shows it).
+fn add_project(defs: &mut Vec<AgentDef>, dir: &Path, trusted: bool) -> Vec<String> {
+    let (found, errors) = in_dirs(&[dir.to_path_buf()]);
+    let mut problems: Vec<String> = errors
+        .iter()
+        .map(|e| format!("agent definition skipped: {e}"))
+        .collect();
+    for def in found {
+        if trusted {
+            replace(defs, def);
+        } else {
+            problems.extend(add_untrusted(defs, def));
+        }
+    }
+    defs.sort_by(|a, b| a.name.cmp(&b.name));
+    problems
+}
+
+/// Offers the trusted folder's `def` in place of the definition of the same name, when there is one.
+fn replace(defs: &mut Vec<AgentDef>, mut def: AgentDef) {
+    let mut from = "from this repository".to_owned();
+    if let Some(i) = defs.iter().position(|d| d.name == def.name) {
+        let built_in = defs.remove(i).source.is_none();
+        let owner = if built_in { "the built-in" } else { "your own" };
+        let _ = write!(from, ", replaces {owner} {}", def.name);
+    }
+    def.notes.push(from);
+    defs.push(def);
+}
+
+/// Offers `def` of a folder without the operator's yes, when its name is free: without the aliases that are taken and
+/// without MCP servers. Returns the line about what was left out, if anything was. The line is short, the file and what
+/// to do first: the screen cuts a warning at its width.
+fn add_untrusted(defs: &mut Vec<AgentDef>, mut def: AgentDef) -> Option<String> {
+    let name = def.source.as_deref().and_then(Path::file_name).unwrap_or_default();
+    let file = format!(".spidair/agents/{}", name.to_string_lossy());
+    if let Some(kept) = defs.iter_mut().find(|d| taken(d, &def.name)) {
+        kept.notes.push(format!(
+            "{file} is not used: a repository cannot replace an agent; /trust this folder and restart to use it"
+        ));
+        return Some(format!("{file}: /trust this folder and restart to use it"));
+    }
+    def.aliases.retain(|a| !defs.iter().any(|d| taken(d, a)));
+    def.notes.push("from this repository".to_owned());
+    let mut problem = None;
+    if def.mcp.as_ref().is_some_and(|m| *m != Allow::None) {
+        def.mcp = None;
+        def.notes
+            .push("no MCP servers: /trust this folder and restart to use them".to_owned());
+        problem = Some(format!("{file}: /trust this folder and restart for its MCP"));
+    }
+    defs.push(def);
+    problem
+}
+
+/// Whether `def` answers to `name`.
+fn taken(def: &AgentDef, name: &str) -> bool {
+    def.name == name || def.aliases.iter().any(|a| a == name)
+}
+
+/// The agent of a call that names none.
+pub const DEFAULT_AGENT: &str = "delegate";
 
 /// The built-in agent used when no agent is named: the vendored pi-subagents `delegate` (its prompt appends to the
 /// default system prompt; its tools are the read/bash/edit/write set of the package).
@@ -985,7 +1066,7 @@ mod tests {
             "fetch_content",
             "get_search_content",
         ];
-        let (defs, problems) = load_agents(&[dir.path().to_path_buf()], &available);
+        let (defs, problems) = load_agents(&[dir.path().to_path_buf()], None, false, &available);
         let lead = find(&defs, "lead").unwrap();
         assert_eq!(
             lead.tools.as_deref(),
@@ -1048,4 +1129,53 @@ mod tests {
             assert!(tools.iter().any(|t| t == "job"), "{name}: {tools:?}");
         }
     }
+
+    #[test]
+    fn an_agent_inherits_context_and_skills_unless_its_file_says_no() {
+        let def = parse("---\nname: x\ndescription: d\n---\nbody\n", None).unwrap();
+        assert!(def.inherit_project_context && def.inherit_skills);
+        let off = "---\nname: x\ndescription: d\ninheritProjectContext: false\ninheritSkills: false\n---\nbody\n";
+        let def = parse(off, None).unwrap();
+        assert!(!def.inherit_project_context && !def.inherit_skills);
+    }
+
+    #[test]
+    fn a_runner_sees_the_builtin_scanned_and_project_agents_and_each_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, agent_dir, scan) = (
+            dir.path().join("work"),
+            dir.path().join("agent"),
+            dir.path().join("scan"),
+        );
+        let project = cwd.join(".spidair/agents");
+        for d in [&project, &agent_dir, &scan] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let settings = serde_json::json!({"subagents": {"agentScanDirs": [scan]}});
+        fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
+        let file = |name: &str, tools: &str| format!("---\nname: {name}\ndescription: d\ntools: {tools}\n---\nbody\n");
+        fs::write(scan.join("scanned.md"), file("scanned", "read, bg_wait")).unwrap();
+        fs::write(project.join("mine.md"), file("mine", "read, teleport")).unwrap();
+        fs::write(project.join("broken.md"), "no front matter").unwrap();
+        let known = ["read", "bash", "edit", "write", "job", "subagent", "contact_supervisor"];
+        let (defs, problems) = discover_for(None, &cwd, &agent_dir, &known, false);
+        let tools = |name: &str| find(&defs, name).unwrap().tools.clone().unwrap();
+        assert_eq!(tools("scanned"), ["read", "job"]);
+        assert_eq!(tools("mine"), ["read"]);
+        assert!(find(&defs, "delegate").is_ok(), "the built-in agents are there");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("agent definition skipped: ") && p.contains("broken.md")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.contains(&"agent tools: mine: tool teleport is not in the Rust engine; dropped".to_owned()),
+            "{problems:?}"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "agents/repo_tests.rs"]
+mod repo_tests;

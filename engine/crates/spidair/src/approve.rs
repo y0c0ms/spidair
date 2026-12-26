@@ -135,7 +135,7 @@ pub(crate) fn start_mode(args: &Args, agent_dir: &Path, env: &Env) -> Result<Mod
 
 /// `approval.mode` of the agent dir's `settings.json`; a missing file or key gives none. A file that is not valid
 /// JSON gives `ask`, the strictest mode, until it is fixed: a broken file must not leave the run yolo. The startup
-/// notice says so.
+/// notice says so. An `approval` that is not an object (`"approval": "ask"`) is an error: it read as "not set", which is yolo.
 fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
     let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
         Ok(text) => text,
@@ -149,7 +149,16 @@ fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
         ));
         return Ok(Some(Mode::Ask.as_str().to_owned()));
     };
-    match settings.get("approval").and_then(|a| a.get("mode")) {
+    let approval = match settings.get("approval") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(approval)) => approval,
+        Some(other) => {
+            return Err(Error::Config(format!(
+                "approval in settings.json must be an object like {{\"mode\": \"ask\"}} (got {other})"
+            )));
+        }
+    };
+    match approval.get("mode") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => Ok(Some(name.clone())),
         Some(other) => Err(Error::Config(format!(
@@ -369,6 +378,29 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("use ask, cached, write or yolo"), "{err}");
+        for wrong in [r#""ask""#, r#"["ask"]"#, "true"] {
+            settings_file(dir.path(), &format!(r#"{{"approval": {wrong}}}"#));
+            let err = start_mode(&argv(&[]), dir.path(), &none).unwrap_err().to_string();
+            assert!(
+                err.contains("must be an object") && err.contains(wrong),
+                "{wrong}: {err}"
+            );
+            let flag = start_mode(&argv(&["--approve", "write"]), dir.path(), &none).unwrap();
+            assert_eq!(flag, Mode::Write, "a flag still wins");
+        }
+        for unset in [
+            "{}",
+            r#"{"approval": null}"#,
+            r#"{"approval": {}}"#,
+            r#"{"approval": {"mode": null}}"#,
+        ] {
+            settings_file(dir.path(), unset);
+            assert_eq!(
+                start_mode(&argv(&[]), dir.path(), &none).unwrap(),
+                Mode::Yolo,
+                "{unset}"
+            );
+        }
         settings_file(dir.path(), r#"{"approval": {"mode": 3}}"#);
         let err = start_mode(&argv(&[]), dir.path(), &none).unwrap_err().to_string();
         assert!(

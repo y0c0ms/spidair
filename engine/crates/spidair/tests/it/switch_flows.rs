@@ -459,8 +459,12 @@ async fn an_async_child_that_finishes_after_the_turn_wakes_the_parent() {
         "the call was answered inline: {}",
         user_text(parent_turns[1])
     );
+    // The report comes in a later turn: the first two requests (the call and its receipt) come before the child ends.
     assert!(
-        parent_turns.iter().all(|b| !user_text(b).contains("CHILD-REPORT-LATE")),
+        parent_turns
+            .iter()
+            .take(2)
+            .all(|b| !user_text(b).contains("CHILD-REPORT-LATE")),
         "the report was already in the first turn"
     );
 
@@ -512,7 +516,7 @@ fn supervisor_route(body: &Value) -> Reply {
             let seen = user_text(body);
             if seen.contains("CHILD-DONE-WITH-ANSWER") {
                 text("PARENT-SAW-CHILD-DONE")
-            } else if seen.contains("asks: CHILD-QUESTION") {
+            } else if seen.contains("asks: CHILD-QUESTION") && launched_ids(body).len() == 1 {
                 let id = run_ids(&seen).into_iter().next().unwrap_or_default();
                 call(
                     "subagent",
@@ -575,7 +579,7 @@ async fn an_async_child_asks_its_supervisor_and_continues_with_the_answer() {
     })
     .await;
     env.until_request("the child's report reached the parent", |b| {
-        role(b) == "parent" && tool_results(b).iter().any(|r| r.contains("CHILD-DONE-WITH-ANSWER"))
+        role(b) == "parent" && user_text(b).contains("CHILD-DONE-WITH-ANSWER")
     })
     .await;
     rpc.until("the parent's final answer", |e| {
@@ -681,6 +685,12 @@ async fn a_running_async_child_is_statused_steered_interrupted_and_stopped() {
     rpc.prompt("parent interrupt now").await;
     env.until_request("the interrupt's answer", |b| {
         role(b) == "parent" && tool_results(b).iter().any(|r| r.starts_with("Interrupted run-"))
+    })
+    .await;
+    // That answer comes when the abort is sent. The run is interrupted once its child says so, and its report then wakes the
+    // parent: a stop before that is the run's only end, and one during the parent's turn is refused.
+    env.until_request("the interrupted child's report", |b| {
+        role(b) == "parent" && user_text(b).contains("interrupted")
     })
     .await;
     rpc.prompt("parent stop now").await;
@@ -846,6 +856,10 @@ fn builtin_worker_route(body: &Value) -> Reply {
                     {"agent": "developer", "model": "anthropic/claude-haiku-5-5", "thinking": "off", "task": "builtin-alias report on the second half"}
                 ]}),
             ),
+            // Both reports come back as job results; the parent answers only then.
+            _ if !(user_text(body).contains("BUILTIN-REPORT") && user_text(body).contains("ALIAS-REPORT")) => {
+                text("PARENT-WAITING: the workers are still running")
+            }
             _ => text("PARENT-SAW-BOTH-BUILTINS"),
         },
         "builtin-worker" => text("BUILTIN-REPORT: the worker named directly ran"),

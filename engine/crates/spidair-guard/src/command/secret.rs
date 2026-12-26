@@ -42,6 +42,53 @@ const KEY_PREFIXES: [&str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
 const KEY_EXTENSIONS: [&str; 7] = [".pem", ".p12", ".pfx", ".key", ".keystore", ".jks", ".kdbx"];
 const BASENAMES: &str = ".env .npmrc .pypirc .netrc .git-credentials credentials credentials.json";
 const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+/// Host names and options, no keys: it may be read, not written or sent.
+const SSH_CONFIG: &str = ".ssh/config";
+/// Commands that only print what they read, unless an option says otherwise (see [`only_reads`]).
+const READERS: [&str; 11] = [
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "less", "more", "wc", "sed",
+];
+/// What a `find` pattern follows.
+const FIND_PATTERNS: [&str; 8] = [
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+];
+/// Commands that pass the names a `find` prints on as text.
+const LISTERS: [&str; 5] = ["head", "tail", "sort", "wc", "grep"];
+/// The long options of `grep` and `rg` whose value is the next word, written in full.
+const SEARCH_VALUES: [&str; 23] = [
+    "file",
+    "max-count",
+    "after-context",
+    "before-context",
+    "context",
+    "directories",
+    "devices",
+    "label",
+    "binary-files",
+    "exclude-from",
+    "group-separator",
+    "glob",
+    "iglob",
+    "type",
+    "type-not",
+    "max-depth",
+    "ignore-file",
+    "replace",
+    "encoding",
+    "threads",
+    "max-columns",
+    "max-filesize",
+    "sort",
+];
+/// Words of a command line that hold other commands: what comes out of them may be read further on.
+const COMPOUND: [&str; 6] = ["{", "}", "do", "then", "esac", "exec"];
 
 /// The files the secret rules evaluated and found to be secret (see [`super::check_noting`]).
 pub(super) type Seen = RefCell<Vec<PathBuf>>;
@@ -74,9 +121,15 @@ fn secret_hit(word: &str, cwd: &Path, home: &Path, seen: &Seen) -> bool {
     })
 }
 
-/// The `read`, `grep` and `edit` tools on a secret path.
-pub(super) fn tool_path(path: &str, cx: &Context, seen: &Seen) -> Check {
-    when(secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
+/// The `read`, `grep` and `edit` tools on a secret path; `reads`: the tool only reads.
+pub(super) fn tool_path(path: &str, cx: &Context, reads: bool, seen: &Seen) -> Check {
+    // The file as the tool will open it (`@~/x`, `file:///x%2Eenv`), and the text as a command would name it.
+    let opened = spidair_types::path::expand(path, &cx.home);
+    if reads && is_ssh_config(&opened.to_string_lossy(), &cx.cwd, &cx.home) {
+        return Ok(());
+    }
+    let hit = secret_hit(&opened.to_string_lossy(), &cx.cwd, &cx.home, seen);
+    when(hit || secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
 }
 
 /// Simple `NAME=value` assignments of one command line, so `F=~/x/cloudflare.env; cat $F` is caught.
@@ -100,7 +153,7 @@ pub(super) fn assignments(line: &split::Line) -> Vars {
 }
 
 /// `$NAME` and `${NAME}` replaced by the value of a simple assignment on the same command line.
-fn expand(word: &str, vars: &Vars) -> String {
+pub(super) fn expand(word: &str, vars: &Vars) -> String {
     if vars.is_empty() || !word.contains('$') {
         return word.to_owned();
     }
@@ -130,10 +183,228 @@ fn expand(word: &str, vars: &Vars) -> String {
     out
 }
 
-/// The words of a stage that can name a file it reads: the targets of `<`, and the arguments, minus a searcher's
-/// pattern and the value of a message option. A printer of text has no file arguments at all, and a heredoc body is
+fn is_ssh_config(word: &str, cwd: &Path, home: &Path) -> bool {
+    secret_file(word, cwd, home).is_some_and(|file| file == home.join(SSH_CONFIG))
+}
+
+/// Whether the command only reads the files it names.
+fn only_reads(cmd: &Cmd<'_>) -> bool {
+    // `sed -i` edits the file, `less -o` writes a log over it. Long options count by any beginning of their name.
+    let writes = |a: &String| match cmd.head {
+        "sed" => short(&[a], 'i') || a.starts_with("--i"),
+        "less" => short(&[a], 'o') || short(&[a], 'O') || a.to_ascii_lowercase().starts_with("--lo"),
+        _ => false,
+    };
+    READERS.contains(&cmd.head) && !cmd.args.iter().any(writes)
+}
+
+/// Whether the names a `find` at the start of `pipe` prints are only shown: it runs nothing and writes no file, and what
+/// follows it in the pipe passes the names on as text. `line`: the whole command line, for a command that holds it.
+pub(super) fn names_are_shown(pipe: &[Stage], line: &split::Line) -> bool {
+    let holds = line.places.iter().any(|place| !place.groups.is_empty())
+        || line
+            .pipelines
+            .iter()
+            .flatten()
+            .flat_map(|stage| &stage.words)
+            .any(|word| COMPOUND.contains(&word.as_str()));
+    let shown = |stage: &Stage| stage.outputs.iter().all(|out| out == "/dev/null");
+    let lists = |stage: &Stage| {
+        // `sort -o` writes the names to a file, and `sort --files0-from=-` reads the files they name.
+        let more = |a: &String| short(&[a], 'o') || a.starts_with("--");
+        Cmd::of(&stage.words)
+            .is_some_and(|cmd| LISTERS.contains(&cmd.head) && !(cmd.head == "sort" && cmd.args.iter().any(more)))
+    };
+    !holds && pipe.iter().all(shown) && pipe.iter().skip(1).all(lists)
+}
+
+/// The arguments of `cmd` that name no file it reads: a pattern, a message, a test filter, the destination a template is
+/// copied to. `shown`: see [`names_are_shown`]. `folders`: where the command runs, when known.
+pub(super) fn not_files(cmd: &Cmd<'_>, shown: bool, folders: Option<&[PathBuf]>, vars: &Vars) -> Vec<usize> {
+    let args = cmd.args;
+    let all = || args.iter().enumerate();
+    match cmd.head {
+        head if SEARCHERS.contains(&head) => searched(args, 0, head),
+        "git" => {
+            let sub = super::git::subcommand(args);
+            match args.get(sub).map(String::as_str) {
+                Some("grep") => searched(args, sub + 1, "grep"),
+                Some("commit") => all()
+                    .skip(sub)
+                    .take_while(|&(_, a)| a != "--")
+                    .filter(|&(_, a)| message_follows(a))
+                    .map(|(at, _)| at + 1)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        "jq" => jq_filter(args).into_iter().collect(),
+        "cargo" if args.first().is_some_and(|sub| sub == "test" || sub == "nextest") => {
+            // A word with no folder and no dot is the name of a test, unless an option before it wants a file.
+            let file_next = |a: &str| a.starts_with("--config") || a.ends_with("-path") || a.ends_with("-file");
+            all()
+                .filter(|&(at, a)| !(a.contains(['.', '/']) || (at > 0 && file_next(&args[at - 1]))))
+                .map(|(at, _)| at)
+                .collect()
+        }
+        "find" if shown => {
+            let acts = |a: &String| a.starts_with("-exec") || a.starts_with("-ok") || a.starts_with("-f");
+            let acts = args.iter().any(|a| acts(a) && a != "-follow" && a != "-false");
+            let patterns = args
+                .windows(2)
+                .enumerate()
+                .filter(|(_, pair)| FIND_PATTERNS.contains(&pair[0].as_str()));
+            patterns.filter(|_| !acts).map(|(at, _)| at + 1).collect()
+        }
+        "cp" => template_destination(args, folders, vars).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the word after `arg` is the message of `git commit`: `m` is the first letter of its group that takes a value,
+/// and nothing is attached to it (`-am`, not `-aF` or `-Fm`).
+fn message_follows(arg: &str) -> bool {
+    let letters = arg.strip_prefix('-').filter(|letters| !letters.starts_with('-'));
+    letters.is_some_and(|l| {
+        l.find(['m', 'F', 'C', 'c', 'S', 't', 'u'])
+            .is_some_and(|at| &l[at..] == "m")
+    })
+}
+
+/// The words of a search from `args[from..]` that name no file: its patterns, and the globs that leave files out. With
+/// no `-e` or `-f` the first word that is no option is the pattern; with one, every such word is a file.
+fn searched(args: &[String], from: usize, program: &str) -> Vec<usize> {
+    let (mut found, mut named, mut operand) = (Vec::new(), false, None);
+    let mut i = from;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            operand = operand.or(Some(i + 1));
+            break;
+        }
+        let excludes = args.get(i + 1).is_some_and(|glob| glob.starts_with('!'));
+        let option = if let Some(long) = a.strip_prefix("--") {
+            long_option(long, program, excludes)
+        } else if let Some(letters) = a.strip_prefix('-') {
+            short_group(letters, program, excludes)
+        } else {
+            operand = operand.or(Some(i));
+            SearchOption::default()
+        };
+        named |= option.gives_pattern;
+        if option.no_file {
+            found.push(i);
+        }
+        if let Some(value_no_file) = option.value {
+            i += 1;
+            found.extend(value_no_file.then_some(i));
+        }
+        i += 1;
+    }
+    found.extend(operand.filter(|_| !named));
+    found
+}
+
+/// One option word of a search.
+#[derive(Default)]
+struct SearchOption {
+    /// It gives a pattern, or the file of patterns.
+    gives_pattern: bool,
+    /// The word itself names no file.
+    no_file: bool,
+    /// The next word is its value: `Some(true)` when that one names no file.
+    value: Option<bool>,
+}
+
+/// A long option, without its dashes. `excludes`: the next word starts with `!`.
+fn long_option(long: &str, program: &str, excludes: bool) -> SearchOption {
+    let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
+    // GNU takes a long option by any beginning that names only it.
+    let regexp = "regexp".starts_with(name);
+    let glob = program == "rg" && matches!(name, "glob" | "iglob");
+    let leaves_out = matches!(name, "exclude" | "exclude-dir") || glob;
+    let takes_next = value.is_none() && (regexp || SEARCH_VALUES.contains(&name));
+    SearchOption {
+        gives_pattern: regexp || "file".starts_with(name),
+        no_file: value.is_some_and(|v| leaves_out && (!glob || v.starts_with('!'))),
+        value: takes_next.then_some(regexp || (glob && excludes)),
+    }
+}
+
+/// A group of short options, without its dash.
+fn short_group(letters: &str, program: &str, excludes: bool) -> SearchOption {
+    // The letters that take a value: the rest of their group, or the next word, is it.
+    let valued = match program {
+        "rg" => "efmABCEdgjMrtT",
+        "ag" | "ack" => "ABCmgG",
+        _ => "efmABCDd",
+    };
+    let Some(at) = letters.find(|c| valued.contains(c)) else {
+        return SearchOption::default();
+    };
+    let (letter, attached) = letters[at..].split_at(1);
+    let no_file = letter == "e" || (program == "rg" && letter == "g" && excludes);
+    SearchOption {
+        gives_pattern: letter == "e" || letter == "f",
+        no_file: false,
+        value: attached.is_empty().then_some(no_file),
+    }
+}
+
+/// The filter of a `jq` call: its first operand, unless the filter comes from a file. A word with `*` may be several
+/// files to the shell, so it is kept.
+fn jq_filter(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(String::as_str) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        let short_f = a.starts_with('-') && !a.starts_with("--") && a.contains('f');
+        if short_f || a == "--from-file" || a == "--run-tests" {
+            return None;
+        }
+        i += match a {
+            // The option, a name, and a value or a file: the file is checked.
+            "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--argfile" => 3,
+            "--indent" | "-L" => 2,
+            _ if a.starts_with('-') && a.len() > 1 => 1,
+            _ => break,
+        };
+    }
+    args.get(i).filter(|filter| !filter.contains('*')).map(|_| i)
+}
+
+/// The destination of `cp TEMPLATE ENV-FILE` when nothing is lost by it: the file is not there, or `cp` may not replace
+/// it. Only an environment file: a template copied to a new `~/.ssh/authorized_keys` would be a way in.
+fn template_destination(args: &[String], folders: Option<&[PathBuf]>, vars: &Vars) -> Option<usize> {
+    let keeps = |a: &str| a == "-n" || a == "--no-clobber";
+    let operands: Vec<(usize, String)> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !(keeps(a) || matches!(a.as_str(), "-v" | "--verbose" | "-p")))
+        .map(|(at, a)| (at, expand(a, vars)))
+        .collect();
+    let [(_, source), (at, dest)] = &operands[..] else {
+        return None;
+    };
+    // Any other option (`-t DIR`, `--target-directory=DIR`) changes what the words mean.
+    if operands.iter().any(|(_, word)| word.starts_with('-')) {
+        return None;
+    }
+    let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let target = name(dest);
+    let env_suffix = Path::new(&target).extension().is_some_and(|e| e == "env");
+    let env_file = target == ".env" || target.starts_with(".env.") || env_suffix;
+    let free = |dir: &PathBuf| dir.join(dest).symlink_metadata().is_err();
+    let known = !dest.contains(['$', '`', '~']) && folders.is_some_and(|folders| folders.iter().all(free));
+    let safe = args.iter().any(|a| keeps(a)) || known;
+    (env_file && TEMPLATES.contains(&name(source).as_str()) && safe).then_some(*at)
+}
+
+/// The words of a stage that can name a file it reads: the targets of `<`, and the arguments, minus those of `skip` (see
+/// [`not_files`]) and the value of a message option. A printer of text has no file arguments at all, and a heredoc body is
 /// never a word of the stage that started it (the splitter cuts it out).
-fn file_words(st: &Stage, cmd: Option<&Cmd<'_>>, pattern: Option<&str>, vars: &Vars) -> Vec<String> {
+fn file_words(st: &Stage, cmd: Option<&Cmd<'_>>, skip: &[usize], vars: &Vars) -> Vec<String> {
     let head = cmd.map_or("", |c| c.head);
     let mut out: Vec<String> = st.inputs.iter().map(|w| expand(w, vars)).collect();
     if METADATA.contains(&head) || PRINTERS.contains(&head) {
@@ -142,16 +413,17 @@ fn file_words(st: &Stage, cmd: Option<&Cmd<'_>>, pattern: Option<&str>, vars: &V
     let Some(cmd) = cmd else { return out };
     // The command word itself: `python -c` is checked as the command its quoted code names, and that word is a path
     // there (`.env`), not a program that runs.
-    if let Some(word) = super::locate(&st.words).and_then(|at| st.words.get(at)) {
+    if let Some(word) = super::locate(&st.words).and_then(|found| st.words.get(found.at)) {
         out.push(expand(word, vars));
     }
-    let mut it = cmd.args.iter();
-    while let Some(word) = it.next() {
-        if MESSAGES.contains(&word.as_str()) {
+    let mut it = cmd.args.iter().enumerate();
+    while let Some((at, word)) = it.next() {
+        // For a pager `-m` takes no value: the word after it is a file.
+        if MESSAGES.contains(&word.as_str()) && !matches!(head, "less" | "more") {
             it.next();
             continue;
         }
-        if Some(word.as_str()) != pattern {
+        if !skip.contains(&at) {
             out.push(expand(word, vars));
         }
     }
@@ -172,10 +444,11 @@ pub(super) fn stage(
     if let Some(cmd) = cmd {
         sends(st, cmd, vars, base.0, base.1, line.seen)?;
     }
-    let searcher = cmd.filter(|c| SEARCHERS.contains(&c.head));
-    let pattern = searcher.and_then(|c| c.args.iter().find(|a| !a.starts_with('-')));
-    let reads = file_words(st, cmd, pattern.map(String::as_str), vars)
+    // A redirection alone and a reader may look at the SSH config.
+    let reading = cmd.is_none_or(only_reads);
+    let reads = file_words(st, cmd, line.skip, vars)
         .iter()
+        .filter(|w| !(reading && is_ssh_config(w, base.0, base.1)))
         .any(|w| secret_hit(w, base.0, base.1, line.seen));
     when(reads, "secret.file")?;
     // A literal in code is a value, not a command: `print('set')` and `print({'env': 1})` print a string and a dict.

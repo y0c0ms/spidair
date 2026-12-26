@@ -49,7 +49,7 @@ pub(crate) struct OpenAi {
 impl Provider for OpenAi {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
         let built = build(&req, &self.auth, self.long_cache, &self.cache);
-        crate::http::start(&self.client, built, req.model, cancel)
+        crate::http::start(&self.client, built, req.model, req.longest_wait, cancel)
     }
 }
 
@@ -764,6 +764,8 @@ mod tests {
                 anchor: None,
                 names: vec!["find".into()],
             }],
+            generation: 0,
+            part_of: Vec::new(),
         });
         assert_eq!(body(&req).0, plain, "the body is the same with the loads");
     }

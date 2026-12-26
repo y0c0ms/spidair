@@ -158,6 +158,17 @@ async fn the_gate_can_refuse_a_call_before_it_runs() {
     assert_eq!(text, "web_search is refused by the hook");
 }
 
+/// The gate judged the name the model wrote: a hook that watches `recall` did not see a call made with Node's name for it.
+#[tokio::test]
+async fn the_gate_gets_the_name_of_the_tool_that_runs() {
+    let recall = Bundle::standard("vcc_recall", vec![Fake::arc("recall", "Search this session.")]).expect("standard");
+    let reg = Registry::new(Vec::new(), vec![recall], Some(Arc::new(Refuse)));
+    reg.restore(&["vcc_recall"]);
+    let args = json!({"name": "vcc_recall", "arguments": {"query": "a"}});
+    let (_, text) = call(&reg.declared_tools(false), "use_tool", args).await;
+    assert_eq!(text, "recall is refused by the hook");
+}
+
 #[tokio::test]
 async fn enable_tools_loads_a_bundle_and_announces_its_tools() {
     let reg = registry(None);

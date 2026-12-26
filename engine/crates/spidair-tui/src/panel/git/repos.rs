@@ -39,13 +39,28 @@ impl Sources {
 /// The repository the tab shows. The open file's folder and then the Files folder win (follow): the repository of the
 /// first of them inside one. Otherwise the picked repository, then the session's folder's. `None` outside any
 /// repository.
-pub(crate) fn resolve(sources: &Sources, picked: Option<&Path>) -> Option<PathBuf> {
-    [sources.file_dir.as_deref(), sources.files_dir.as_deref()]
+///
+/// # Errors
+///
+/// When git cannot say (see [`status::toplevel`]) about a folder that is there.
+pub(crate) fn resolve(sources: &Sources, picked: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    // A folder that was deleted under the tab is in no repository.
+    let top = |dir: &Path| match status::toplevel(dir) {
+        Err(_) if !dir.is_dir() => Ok(None),
+        answer => answer,
+    };
+    for dir in [sources.file_dir.as_deref(), sources.files_dir.as_deref()]
         .into_iter()
         .flatten()
-        .find_map(status::toplevel)
-        .or_else(|| picked.map(Path::to_path_buf))
-        .or_else(|| status::toplevel(&sources.session))
+    {
+        if let Some(repo) = top(dir)? {
+            return Ok(Some(repo));
+        }
+    }
+    match picked {
+        Some(repo) => Ok(Some(repo.to_path_buf())),
+        None => top(&sources.session),
+    }
 }
 
 /// The repositories one or two levels below `dir` (the session's folder), sorted: a child that is a repository is listed and not searched

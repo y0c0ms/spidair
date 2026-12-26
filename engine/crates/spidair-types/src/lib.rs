@@ -17,13 +17,22 @@ mod log_file;
 mod log_hook;
 mod message;
 mod model;
+#[cfg(test)]
+mod own_process;
+pub mod path;
+mod path_dirs;
 mod provider;
+mod repair;
 mod replace;
 mod startup_notice;
+pub mod startup_steps;
 mod startup_trace;
 mod stream;
+mod surrogates;
 mod tool;
 mod usage;
+mod voice;
+mod wait;
 
 pub use canonical::canonical_path;
 pub use content::{ContentBlock, ImageContent, TextContent, ThinkingContent, ToolCall, blocks_text, without_nulls};
@@ -42,13 +51,21 @@ pub use model::{
     ModelsConfig, ProviderConfig, Secret, SubagentModel, ThinkingLevel, reference_names, subagent_capable,
     subagent_may_run, supported_thinking_levels,
 };
+pub use path_dirs::{path_dirs, path_dirs_of};
 pub use provider::{CancelToken, Provider, StreamRequest, ToolAnchor, ToolLoad, ToolLoads};
+pub use repair::{
+    LOCAL_SUMMARY, NOTE_MARK, REFUSAL_KEY, REFUSED_PROMPT_KEY, Refusal, RepairSpec, block_of, is_content_refusal,
+    is_note, note, replace_block,
+};
 pub use replace::{WriteLock, lock_for_write, open_shared, replace_file, temp_beside};
 pub use startup_notice::{startup_notice, take_startup_notices};
-pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
+pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first, watch as watch_startup_marks};
 pub use stream::{AssistantAccumulator, AssistantEvent};
+pub use surrogates::mend_surrogates;
 pub use tool::{
-    BoxFuture, ConstrainedSampling, Job, JobCompleter, JobProgress, Preempt, StrictMode, Tool, ToolContext, ToolDef,
-    ToolOutcome, ToolOutput, ToolUpdates,
+    Arrival, BoxFuture, ConstrainedSampling, Job, JobCompleter, JobProgress, Preempt, StrictMode, Tool, ToolContext,
+    ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
 };
 pub use usage::{Cost, StopReason, Usage};
+pub use voice::{VOICE_NOTE, VOICE_TAG, is_spoken, without_voice_note};
+pub use wait::{LONGEST_WAIT_HOURS, RequestWait, WAIT_TOO_LONG_KEY, WaitReason};

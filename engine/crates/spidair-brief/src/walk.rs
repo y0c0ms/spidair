@@ -51,6 +51,7 @@ pub(crate) struct FileEntry {
 pub(crate) fn list_files(root: &Path, limit: usize, max_entries: usize) -> Vec<FileEntry> {
     let mut out = Vec::new();
     let mut visited = 0;
+    let real_root = fs::canonicalize(root).ok();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .parents(true)
@@ -59,7 +60,7 @@ pub(crate) fn list_files(root: &Path, limit: usize, max_entries: usize) -> Vec<F
         .git_exclude(true)
         .git_global(true)
         .require_git(true)
-        .follow_links(true)
+        .follow_links(false)
         .sort_by_file_name(Ord::cmp)
         .filter_entry(|e| e.depth() == 0 || !e.path().is_dir() || !is_skipped_dir(e.path()))
         .build();
@@ -74,7 +75,17 @@ pub(crate) fn list_files(root: &Path, limit: usize, max_entries: usize) -> Vec<F
         }
         visited += 1;
         let abs = entry.path();
-        // fs::metadata follows symlinks, as Node's statSync does.
+        // A repository's link may name any file of the machine, and what is listed goes to the model with the first prompt: a
+        // link counts only when the file it names is in the workspace too, and is no secret there. A linked folder is not
+        // walked (inside the workspace it is listed under its own name).
+        if entry.path_is_symlink() {
+            let target = fs::canonicalize(abs).ok();
+            let inside =
+                |file: &PathBuf| real_root.as_ref().is_some_and(|root| file.starts_with(root)) && !is_secret_path(file);
+            if !target.as_ref().is_some_and(inside) {
+                continue;
+            }
+        }
         let Ok(meta) = fs::metadata(abs) else { continue };
         if !meta.is_file() || is_secret_path(abs) || is_binary(abs) {
             continue;

@@ -388,7 +388,7 @@ impl Component for AskDialog {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let built = self.build(view::inner(area.width), theme);
-        paint(area, buf, &built.lines);
+        paint(area, buf, &built.lines, &[]);
         self.area = area;
         self.hits = built.hits.into_iter().map(|(y, hit)| (area.y + y, hit)).collect();
         // One column of padding, as `paint` gives every body line.

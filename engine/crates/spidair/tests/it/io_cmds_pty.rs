@@ -393,8 +393,9 @@ fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
     term.send(b"/");
     term.send(b"boot");
     term.send(ENTER);
-    // The help line is cut at this width after `SPIDAIR_`.
-    term.wait_for("The start-up animation. SPIDAIR_");
+    // The help wraps in the panel: it names the variable whole.
+    term.wait_for("The start-up animation.");
+    term.wait_for("SPIDAIR_BOOT");
     esc(&mut term);
     esc(&mut term);
     term.wait_gone("esc to prompt");
@@ -514,7 +515,7 @@ fn trust_saves_the_decision_to_the_trust_store_and_shows_it_next_time() {
     term.wait_for("Project trust · saved decision: none");
     // Typing filters the choices: "Do not trust" is the only one with "do not" in it.
     term.type_line("do not");
-    term.wait_for("Saved trust decision: untrusted. Restart spidair for this to take effect.");
+    term.wait_for("Saved. It decides about project agents, at the next start.");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("trust.json")).unwrap()).unwrap();
     assert_eq!(
         saved[h.cwd.to_str().unwrap()],

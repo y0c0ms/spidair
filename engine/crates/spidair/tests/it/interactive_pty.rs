@@ -2,9 +2,9 @@
 //! read through a terminal parser (`vt100`), so the tests see what a user sees: the footer, the streamed reply, the
 //! tool card, the abort label. Keys are bytes written to the pty; the mock records the requests the agent sends.
 //!
-//! Unix only (pseudo-terminals). Each test has its own temp dirs; the child's environment has no credentials of the
+//! Unix (pseudo-terminals) and Windows (`ConPTY`). Each test has its own temp dirs; the child's environment has no credentials of the
 //! operator: the mock's models.json carries a dummy key, as the other e2e tests do.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
 use crate::support::IsolateState;
@@ -26,14 +26,16 @@ pub(crate) const COLS: u16 = 120;
 pub(crate) const ROWS: u16 = 36;
 /// How long any single step may take before the test fails.
 pub(crate) const WAIT: Duration = Duration::from_secs(15);
+/// The gap between typed text and the Enter that submits it (longer than a Windows console's paste window).
+pub(crate) const ENTER_GAP: Duration = Duration::from_millis(150);
 /// How often the screen is read while waiting.
-const POLL: Duration = Duration::from_millis(20);
+pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// The built-in Anthropic model the footer shows.
 pub(crate) const MODEL: &str = "claude-sonnet-4-5";
 /// A second model of the same provider, refused for subagents by [`Harness::refuse_one_model`].
 const REFUSED: &str = "claude-haiku-4-5";
 /// The branch of the temp repository the footer shows.
-const BRANCH: &str = "pty-test";
+pub(crate) const BRANCH: &str = "pty-test";
 /// Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
 pub(crate) const ESC: &[u8] = b"\x1b";
@@ -72,7 +74,7 @@ impl Harness {
         for dir in [&home, &agent, &cwd] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let cwd = cwd.canonicalize().unwrap();
+        let cwd = canonical(&cwd);
         let models = json!({"providers": {"anthropic": {"baseUrl": mock.base_url(), "apiKey": DUMMY_KEY,
             "modelOverrides": {MODEL: {"subagent": true}}}}});
         std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
@@ -178,6 +180,19 @@ impl Harness {
             ROWS,
         )
     }
+
+    /// `spidair` in a pty that nobody reads or answers but the caller, who can close it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_bare(&self) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
+        let home = self.root.path().join("home");
+        let dirs = Dirs {
+            home: &home,
+            agent: &self.agent,
+            cwd: &self.cwd,
+        };
+        start(&binary(), &dirs, &[], &[], COLS, ROWS)
+    }
+
     /// [`Harness::spawn_with`] in a `cols` by `rows` terminal.
     pub(crate) fn spawn_sized(&self, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
         let home = self.root.path().join("home");
@@ -217,46 +232,14 @@ pub(crate) fn spawn_program(
     cols: u16,
     rows: u16,
 ) -> Term {
-    let (home, agent, cwd) = (dirs.home, dirs.agent, dirs.cwd);
-    let size = PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-    let pair = native_pty_system().openpty(size).unwrap();
-    let mut cmd = CommandBuilder::new(program);
-    cmd.args(args);
-    cmd.cwd(cwd);
-    cmd.env("HOME", home);
-    cmd.isolate_state(home);
-    cmd.env("SPIDAIR_AGENT_DIR", agent);
-    cmd.env("TERM", "xterm-256color");
-    // The boot animation is for people at a terminal; these tests script the first screen.
-    cmd.env("SPIDAIR_BOOT", "0");
-    for var in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_OAUTH_TOKEN",
-        "SPIDAIR_CONFIG",
-        "SPIDAIR_SUBAGENT_DEPTH",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-    ] {
-        cmd.env_remove(var);
-    }
-    for (key, value) in extra {
-        cmd.env(key, value);
-    }
-    let child = pair.slave.spawn_command(cmd).unwrap();
-    drop(pair.slave);
+    let (child, master) = start(program, dirs, args, extra, cols, rows);
     let screen = Arc::new(Mutex::new(vt100::Parser::new(
         NonZeroU16::new(rows).unwrap(),
         NonZeroU16::new(cols).unwrap(),
         0,
     )));
-    let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-    let output = pair.master.try_clone_reader().unwrap();
+    let input = Arc::new(Mutex::new(master.take_writer().unwrap()));
+    let output = master.try_clone_reader().unwrap();
     let raw = Arc::new(Mutex::new(Vec::new()));
     // The answers to the app's queries go through their own writer: the pump keeps reading the output while a test's
     // write blocks on a full input queue, which the app cannot drain while its output is backed up (a deadlock).
@@ -273,15 +256,89 @@ pub(crate) fn spawn_program(
     Term {
         child,
         input,
-        master: pair.master,
+        master,
         screen,
         raw,
+        log: dirs.agent.join("spidair.log"),
     }
+}
+
+/// The program in a new pty: the child, and the terminal's end of it.
+fn start(
+    program: &str,
+    dirs: &Dirs<'_>,
+    args: &[&str],
+    extra: &[(&str, &str)],
+    cols: u16,
+    rows: u16,
+) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
+    let (home, agent, cwd) = (dirs.home, dirs.agent, dirs.cwd);
+    let size = PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let pair = native_pty_system().openpty(size).unwrap();
+    let mut cmd = CommandBuilder::new(program);
+    cmd.args(args);
+    cmd.cwd(cwd);
+    cmd.env("HOME", home);
+    cmd.isolate_state(home);
+    #[cfg(windows)]
+    {
+        // The engine's home is the profile and the app data dirs on Windows (as `windows_conpty` sets them).
+        for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            cmd.env(var, home);
+        }
+    }
+    cmd.env("SPIDAIR_AGENT_DIR", agent);
+    cmd.env("TERM", "xterm-256color");
+    #[cfg(windows)]
+    {
+        // The engine's input trace (the key records it read) goes to spidair.log, which a failing wait shows.
+        cmd.env("SPIDAIR_INPUT_TRACE", "1");
+    }
+    // The boot animation is for people at a terminal; these tests script the first screen.
+    cmd.env("SPIDAIR_BOOT", "0");
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "SPIDAIR_CONFIG",
+        "SPIDAIR_SUBAGENT_DEPTH",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        // The terminal the developer runs the tests in (herdr, kitty, WezTerm, Windows Terminal) is not the test's: the
+        // image probe asks a terminal the environment says answers, and the test's pty never does.
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "HERDR_ENV",
+        "WT_SESSION",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    let child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    (child, pair.master)
 }
 
 /// The built `spidair` binary the pty tests run (nextest's copy, else cargo's).
 pub(crate) fn binary() -> String {
     std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned())
+}
+
+/// The canonical form of `dir`. On Windows `canonicalize` gives the verbatim form (`\\?\C:\...`), which the engine does not
+/// print, so a test that looks for its working dir on the screen gets the plain form.
+fn canonical(dir: &Path) -> PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    match canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+        Some(plain) if cfg!(windows) => PathBuf::from(plain),
+        _ => canonical,
+    }
 }
 
 /// `git init` on [`BRANCH`] with one commit (an unborn branch has no name to show). The git environment of the test
@@ -321,9 +378,16 @@ pub(crate) struct Term {
     /// Every byte the app wrote, in order (the screen parser drops what it does not draw: an OSC 52 copy, the
     /// keyboard flags), so a test can read a sequence the screen does not show.
     raw: Arc<Mutex<Vec<u8>>>,
+    /// The engine's log in its agent dir (`spidair.log`): a failing wait shows it, with the input the engine read.
+    log: PathBuf,
 }
 
 impl Term {
+    /// The engine's log so far (empty before it writes one).
+    pub(crate) fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
     pub(crate) fn screen(&self) -> String {
         let parser = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
         parser.screen().contents()
@@ -387,6 +451,12 @@ impl Term {
     /// Types `text` and presses Enter.
     pub(crate) fn type_line(&mut self, text: &str) {
         self.send(text.as_bytes());
+        #[cfg(windows)]
+        {
+            // Enter comes after the text has been read: sent with it, a Windows console reads both as one paste (its paste
+            // window is 100 ms), and the line is not submitted.
+            thread::sleep(ENTER_GAP);
+        }
         self.send(ENTER);
     }
 
@@ -410,7 +480,12 @@ impl Term {
 
     /// Waits until the screen shows `text`; panics with the screen when it does not within [`WAIT`].
     pub(crate) fn wait_for(&self, text: &str) {
-        let deadline = Instant::now() + WAIT;
+        self.wait_within(text, WAIT);
+    }
+
+    /// [`Term::wait_for`] for `within` instead of [`WAIT`] (what comes after a pause of the engine).
+    pub(crate) fn wait_within(&self, text: &str, within: Duration) {
+        let deadline = Instant::now() + within;
         loop {
             let screen = self.screen();
             if screen.contains(text) {
@@ -418,7 +493,8 @@ impl Term {
             }
             assert!(
                 Instant::now() < deadline,
-                "{text:?} not on the screen within {WAIT:?}:\n{screen}"
+                "{text:?} not on the screen within {within:?}:\n{screen}\nspidair.log:\n{}",
+                self.log_text()
             );
             thread::sleep(POLL);
         }
@@ -583,6 +659,7 @@ pub(crate) fn wait_for_requests(mock: &MockAnthropic, count: usize) -> Vec<Value
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_shows_the_model_the_cwd_and_the_branch_in_the_footer() {
     let h = Harness::new(vec![]);
@@ -593,6 +670,7 @@ fn startup_shows_the_model_the_cwd_and_the_branch_in_the_footer() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_typed_prompt_streams_the_reply_and_reaches_the_mock() {
     let h = Harness::new(vec![Reply::Text("Hi there, the mock answers.".into())]);
@@ -607,6 +685,7 @@ fn a_typed_prompt_streams_the_reply_and_reaches_the_mock() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_read_tool_call_shows_its_card_and_the_final_answer() {
     let h = Harness::new(vec![Reply::ToolUse {
@@ -641,6 +720,7 @@ fn a_read_tool_call_shows_its_card_and_the_final_answer() {
 
 /// A device write the command guard blocks is put to the operator on screen: the question names the command and the rule,
 /// and Deny returns the guard's refusal to the model. Only Deny is driven: nothing may write to a device here.
+#[cfg(unix)]
 #[test]
 fn a_device_write_asks_on_screen_and_deny_returns_the_refusal() {
     let h = Harness::new(vec![Reply::ToolUse {
@@ -674,6 +754,7 @@ fn a_device_write_asks_on_screen_and_deny_returns_the_refusal() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn escape_aborts_a_streaming_reply_and_the_text_stops() {
     let text = format!(
@@ -706,6 +787,7 @@ fn escape_aborts_a_streaming_reply_and_the_text_stops() {
 }
 
 // One Esc arms the stop: the run goes on, the hint says the next Esc stops it, and the hint goes after its window.
+#[cfg(unix)]
 #[test]
 fn one_escape_during_a_reply_says_esc_again_to_stop_and_the_hint_reverts() {
     let text = format!(
@@ -728,6 +810,7 @@ fn one_escape_during_a_reply_says_esc_again_to_stop_and_the_hint_reverts() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn enter_while_a_reply_streams_steers_the_agent() {
     let slow = Reply::Slow {
@@ -788,6 +871,7 @@ fn loop_repo(h: &Harness) {
 
 /// The operator's message during a `job wait` ends the wait at once: the agent answers within a second, and the
 /// message reaches the model in the request that follows the wait's result.
+#[cfg(unix)]
 #[test]
 fn an_operator_message_during_a_job_wait_gets_an_answer_within_a_second() {
     let h = Harness::new(vec![]);
@@ -821,6 +905,7 @@ fn an_operator_message_during_a_job_wait_gets_an_answer_within_a_second() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_loop_guard_refusal_reaches_the_screen_and_the_model() {
     let h = Harness::new(vec![]);
@@ -843,6 +928,7 @@ fn the_loop_guard_refusal_reaches_the_screen_and_the_model() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn with_loop_guard_disabled_nothing_is_refused_or_noted() {
     let h = Harness::new(vec![]);
@@ -868,6 +954,7 @@ fn with_loop_guard_disabled_nothing_is_refused_or_noted() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_system_prompt_edit_between_two_prompts_warns_that_the_cache_will_be_busted() {
     // Plan mode is a section of the system prompt, so Shift+Tab between two prompts edits it: the second request
@@ -893,6 +980,7 @@ fn a_system_prompt_edit_between_two_prompts_warns_that_the_cache_will_be_busted(
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn cache_control_warn_false_in_the_user_settings_shows_no_warning() {
     let h = Harness::new(vec![
@@ -926,6 +1014,7 @@ fn cache_control_warn_false_in_the_user_settings_shows_no_warning() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn ctrl_c_twice_quits_with_status_zero() {
     let h = Harness::new(vec![]);
@@ -934,6 +1023,7 @@ fn ctrl_c_twice_quits_with_status_zero() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn continue_shows_the_earlier_conversation_and_sends_it_to_the_model() {
     let h = Harness::new(vec![
@@ -975,6 +1065,7 @@ fn flat(term: &Term) -> String {
 /// own.
 const NO_SUBAGENT: &str = "is not marked [sub], so it cannot run a subagent";
 
+#[cfg(unix)]
 #[test]
 fn a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can() {
     // The model of this fixture is a catalog one, so it calls a dormant tool through `use_tool` (the bundle is loaded
@@ -1019,29 +1110,36 @@ fn a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can(
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_capable_model_spawns_exactly_one_child_run() {
-    // The mock answers in arrival order, so the tool call's `then_text` goes to the request that comes next: the
-    // child's own first turn. The scripted text after it is the parent's answer to the tool result.
-    let h = Harness::new(vec![
-        Reply::ToolUse {
-            id: "toolu_sub_1".into(),
-            name: "use_tool".into(),
-            input: json!({"name": "subagent", "arguments": {
-                "task": "say hi", "thinking": "off", "model": format!("anthropic/{MODEL}")}}),
-            then_text: "child reports in".into(),
-        },
-        Reply::Text("the parent is done".into()),
-    ]);
-    h.refuse_one_model();
+    // The parent asks for the child; its receipt ends its turn; the child's report comes back as a job result, and the
+    // parent answers that. The child's own requests are the ones that do not declare `use_tool` (the parent's do).
+    let h = Harness::new(vec![]);
+    let route = |body: &Value| {
+        // The child's own request carries its task; the parent's carries its prompt (both may offer `use_tool`).
+        let child = user_texts(body).iter().any(|t| t.contains("say hi"));
+        let sent = body.to_string();
+        if child {
+            loop_mock::Reply::Text("child reports in".into())
+        } else if sent.contains("child reports in") {
+            loop_mock::Reply::Text("the parent is done".into())
+        } else if sent.contains("Started run") {
+            loop_mock::Reply::Text("the parent waits for the child".into())
+        } else {
+            loop_mock::Reply::ToolUse {
+                name: "use_tool".into(),
+                input: json!({"name": "subagent", "arguments": {
+                    "task": "say hi", "thinking": "off", "model": format!("anthropic/{MODEL}")}}),
+            }
+        }
+    };
+    let mock = h.route(route);
+    h.refuse_one_model_at(&mock.base_url());
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
-    // Two boundaries, declared in order before the prompt: the child process's first request starts a new conversation,
-    // and the parent's answer after the child is the parent's again (not a continuation of the child's conversation).
-    h.mock.new_session();
-    h.mock.new_session();
     term.type_line(DELEGATE);
-    // The parent's answer comes after the tool result, so the run has ended by the time it is on the screen.
+    // The parent's answer comes once the child's report is its job result, so the child has finished.
     term.wait_for("the parent is done");
     // One run, started by the call: its output file holds the child's report.
     let runs = h.runs();
@@ -1049,13 +1147,15 @@ fn a_capable_model_spawns_exactly_one_child_run() {
     let dir = h.agent.join("subagents/runs").join(&runs[0]);
     let output = std::fs::read_to_string(dir.join("output.md")).unwrap_or_else(|e| panic!("{e}\n{}", flat(&term)));
     assert!(output.contains("child reports in"), "{output}");
-    // The child spoke to the mock itself: the call, the child's turn, then the parent's answer.
-    let requests = h.mock.requests();
-    let texts: Vec<Vec<String>> = requests.iter().map(user_texts).collect();
-    assert_eq!(requests.len(), 3, "the child's own request is the second: {texts:?}");
-    assert!(
-        texts[1].iter().any(|t| t.contains("say hi")),
-        "the second request is the child's, on the model the call named: {texts:?}"
+    // The child spoke to the mock itself, on the model the call named: its request carries the task.
+    let requests = mock.requests();
+    let children = requests
+        .iter()
+        .filter(|b| user_texts(b).iter().any(|t| t.contains("say hi")))
+        .count();
+    assert_eq!(
+        children, 1,
+        "the child's own request is the only one that carries its task"
     );
     term.quit();
 }
@@ -1075,6 +1175,7 @@ const LEAD_MD: &str = "---\nname: spidair-lead\ndescription: Leads one area\n---
 /// and the mock routes on the request: the parent (dispatcher mode, `use_tool` declared) asks for the lead; the lead
 /// (a depth-1 rpc child, every tool declared) calls `subagent` on the refused model and then answers with the
 /// refusal in hand.
+#[cfg(unix)]
 #[test]
 fn a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild() {
     let h = Harness::new(vec![]);
@@ -1086,9 +1187,12 @@ fn a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild() {
         };
         let sent = body.to_string();
         if declares("use_tool") {
-            // The parent: it asks for a lead, once; then it answers with the lead's report.
+            // The parent: it asks for a lead, once; the lead's report (a job result) is its answer. Its receipt ends its
+            // turn: the job is the only report it waits for.
             if sent.contains("the lead did not start a worker") {
                 loop_mock::Reply::Text("the parent is done".into())
+            } else if sent.contains("Started run") {
+                loop_mock::Reply::Text("the parent waits for the lead".into())
             } else {
                 loop_mock::Reply::ToolUse {
                     name: "use_tool".into(),
@@ -1134,17 +1238,29 @@ fn a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild() {
             .as_array()
             .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
     };
+    // The parent is in dispatcher mode (it declares `use_tool`, not `subagent`); the lead declares `subagent`.
+    let parent = requests
+        .iter()
+        .find(|r| declares(r, "use_tool"))
+        .expect("the parent's request");
+    let lead = requests
+        .iter()
+        .find(|r| !declares(r, "use_tool"))
+        .expect("the lead's request");
     assert!(
-        !declares(&requests[0], "subagent") && declares(&requests[1], "subagent"),
+        !declares(parent, "subagent") && declares(lead, "subagent"),
         "the parent is the dispatcher-mode one, the lead the eager one"
     );
     assert!(
-        requests[2].to_string().contains(NO_SUBAGENT),
+        requests
+            .iter()
+            .any(|r| !declares(r, "use_tool") && r.to_string().contains(NO_SUBAGENT)),
         "the lead is sent the refusal"
     );
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unnamed_call_is_refused_because_a_spawn_names_its_model() {
     // The call names no `model:`: a spawn names its model and its thinking level, so nothing starts, and the refusal
@@ -1172,6 +1288,7 @@ fn an_unnamed_call_is_refused_because_a_spawn_names_its_model() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_agents_subagent_models_refuses_a_capable_model_and_names_the_agent() {
     // `subagentModels:` in the front matter narrows what is already capable: the model is fine for subagents in
@@ -1217,6 +1334,7 @@ fn an_agents_subagent_models_refuses_a_capable_model_and_names_the_agent() {
 
 /// Keys typed while the boot animation plays (the splash, "Starting spidair…") do not crash the UI and land in the
 /// editor once the first screen is up.
+#[cfg(unix)]
 #[test]
 fn keys_typed_during_the_boot_animation_land_in_the_editor() {
     let h = Harness::new(vec![]);
@@ -1232,6 +1350,7 @@ fn keys_typed_during_the_boot_animation_land_in_the_editor() {
 /// chaos storm sends such resizes). The reader must keep draining the output past that: a reader that stopped backs the
 /// app's output up, the app then stops reading its input, and the chaos run blames the app for a write that never
 /// finished.
+#[cfg(unix)]
 #[test]
 fn pump_keeps_reading_after_the_emulator_panics() {
     let screen = Mutex::new(vt100::Parser::new(

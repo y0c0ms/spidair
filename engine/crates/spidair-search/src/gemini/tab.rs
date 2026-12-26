@@ -22,12 +22,14 @@ const STEP: Duration = Duration::from_millis(100);
 const SEND_WAIT: Duration = Duration::from_millis(1500);
 /// Failed evaluations in a row (one per step) after which the tab counts as dead.
 const MAX_ERRORS: u32 = 30;
-/// Phrases Gemini shows when it refuses more questions.
-const LIMIT_PHRASES: [&str; 5] = [
+/// Sentences Gemini shows when it refuses more questions.
+const LIMIT_PHRASES: [&str; 7] = [
+    "you've reached your limit",
     "reached your limit",
     "limit for now",
     "try again later",
     "something went wrong",
+    "our systems have detected unusual traffic",
     "unusual traffic",
 ];
 
@@ -95,7 +97,7 @@ pub(crate) async fn ask(
     // The sources are read first: reading the answer's text takes the citation chips out of it.
     let sources = sources(page).await?;
     let text = extract(page, deadline, cancel).await?;
-    if text.len() < 300 && is_limit(&text) {
+    if sources.is_empty() && text.len() < 300 && is_limit(&text) {
         return Err(TabError::Blocked(text));
     }
     Ok(Outcome {
@@ -106,10 +108,11 @@ pub(crate) async fn ask(
     })
 }
 
-/// True when `text` reads like Gemini's limit or unusual-traffic message.
+/// True when `text` starts with Gemini's limit or unusual-traffic message.
 fn is_limit(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    LIMIT_PHRASES.iter().any(|p| lower.contains(p))
+    let lower = text.trim().to_lowercase().replace('\u{2019}', "'");
+    let lower = lower.strip_prefix("sorry, ").unwrap_or(&lower);
+    LIMIT_PHRASES.iter().any(|p| lower.starts_with(p))
 }
 
 /// Inserts `question` and sends it; falls back to CDP text input when the page ignored the first insert.
@@ -380,11 +383,14 @@ const SENT: &str = r#"(() => {
 
 /// "limit:<text>" when a limit message shows outside the answers, "ok" once the answer has its Copy button.
 const POLL: &str = r#"(() => {
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
   let t = document.body ? document.body.innerText : "";
-  for (const e of document.querySelectorAll("message-content, .model-response-text")) {
+  for (const e of document.querySelectorAll("user-query, .user-query, message-content, .model-response-text")) {
     if (e.innerText) t = t.split(e.innerText).join(" ");
   }
   t = t.split(QUESTION).join(" ");
+  t = norm(t);
+  t = t.split(norm(QUESTION)).join(" ");
   const m = t.match(/.{0,60}(reached your limit|limit for now|try again later|something went wrong|unusual traffic).{0,60}/i);
   if (m) return "limit:" + m[0];
   return document.querySelector('button[aria-label="Copy"]') ? "ok" : "";
@@ -439,6 +445,13 @@ const SOURCES: &str = r#"(() => {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_limit_message_is_known_with_a_curly_apostrophe_and_an_apology() {
+        assert!(is_limit("You\u{2019}ve reached your limit. Come back later."));
+        assert!(is_limit("Sorry, something went wrong."));
+        assert!(!is_limit("HTTP 503 means the server is overloaded; try again later."));
+    }
+
     use super::*;
 
     #[test]

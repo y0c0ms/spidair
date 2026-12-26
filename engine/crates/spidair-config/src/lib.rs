@@ -22,14 +22,16 @@ mod resolve;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 use spidair_budget::Limits;
-use spidair_hooks::HooksConfig;
+use spidair_hooks::{Group, HookCommand, HooksConfig};
 use spidair_models::discovery::{Discovery, catalog_providers};
 use spidair_models::llama_swap::{PROBE_TIMEOUT, SavedLlamaSwap, connection_test, load_saved, models_config};
 use spidair_models::models_dev::{self, Origin, Remote};
-use spidair_types::{Error, Model, Result, ThinkingLevel};
+use spidair_types::{Error, LONGEST_WAIT_HOURS, Model, Result, ThinkingLevel};
 
 pub use auth::AuthSource;
 pub use compaction::{
@@ -181,6 +183,8 @@ pub struct Settings {
     pub enabled_models: Vec<String>,
     /// Session directory override.
     pub session_dir: Option<String>,
+    /// The `retry` block, raw (Pi keeps other keys in it): see [`Settings::longest_wait`]. Null when absent.
+    pub retry: Value,
     /// Auto-compaction (`compaction`); a missing or malformed block gives the defaults.
     #[serde(deserialize_with = "compaction::deserialize")]
     pub compaction: CompactionSettings,
@@ -192,18 +196,21 @@ pub struct Settings {
     pub budget: BudgetSettings,
     /// The side panel's `panel` block, raw: `spidair_tui::panel::settings::PanelSettings::from_json` reads it (see
     /// `panel_host`). Null when absent.
-    pub panel: serde_json::Value,
+    pub panel: Value,
     /// The `paste-file` block, raw: `spidair_tui::paste_file::PasteFileConfig::from_json` reads it. Null when absent.
     #[serde(rename = "paste-file")]
-    pub paste_file: serde_json::Value,
+    pub paste_file: Value,
+    /// The `voice` block, raw: the endpoints (`sttUrl`, `ttsUrl`) decide whether the prompt line shows the mic with voice
+    /// off (`spidair/src/settings_voice.rs`, `configured`). Null when absent.
+    pub voice: Value,
     /// The `/loop` block (`loop.mode`, `loop.conditionTimeoutMs`), raw: `spidair_loop::Settings::from_json` reads it.
     /// Null when absent.
     #[serde(rename = "loop", default)]
-    pub loop_settings: serde_json::Value,
+    pub loop_settings: Value,
     /// The `update` block (`update.baseUrl`, `update.token`), raw: `spidair_update::UpdateConfig::from_settings` reads
     /// it. Null when absent.
     #[serde(rename = "update", default)]
-    pub update: serde_json::Value,
+    pub update: Value,
 }
 
 impl Settings {
@@ -216,10 +223,101 @@ impl Settings {
         }
     }
 
+    /// Reads `settings.json` key by key when it does not read as a whole: a value of the wrong type costs that key only, and
+    /// of `hooks` and `budget`, which hold the agent back, only the hook or the limit it is in. An unreadable `planMode` counts
+    /// as on. The second value names each key that was not read as written, and why.
+    ///
+    /// # Errors
+    /// The file cannot be read, or is not JSON.
+    pub fn load_lenient(path: &Path) -> Result<(Self, Vec<BadSetting>)> {
+        let error = match Self::load(path) {
+            Ok(settings) => return Ok((settings, Vec::new())),
+            Err(error @ Error::Json(_)) => error,
+            Err(error) => return Err(error),
+        };
+        let text = std::fs::read_to_string(path)?;
+        let Ok(Value::Object(keys)) = serde_json::from_str(text.trim_start_matches('\u{feff}')) else {
+            return Err(error);
+        };
+        let mut good = serde_json::Map::new();
+        let mut bad = Vec::new();
+        for (key, value) in keys {
+            let alone = json!({ key.as_str(): value });
+            let Err(why) = Self::deserialize(&alone) else {
+                good.insert(key, value);
+                continue;
+            };
+            let kept = match key.as_str() {
+                "hooks" => Some(readable_hooks(value)),
+                "budget" => Some(readable_limits(value)),
+                "planMode" => Some(Value::Bool(true)),
+                _ => None,
+            };
+            good.extend(kept.map(|kept| (key.clone(), kept)));
+            bad.push(BadSetting {
+                key,
+                why: why.to_string(),
+            });
+        }
+        Ok((Self::deserialize(&Value::Object(good))?, bad))
+    }
+
+    /// The longest time a model request may wait for a usage window to reset, or for a refusal (403) to pass
+    /// (`retry.waitForUsageReset`, on unless it is `false`; `retry.maxWaitHours`, 1 to [`LONGEST_WAIT_HOURS`], which is
+    /// also the default and what a value out of range means). `None`: a request does not wait.
+    pub fn longest_wait(&self) -> Option<Duration> {
+        if self.retry["waitForUsageReset"] == false {
+            return None;
+        }
+        let hours = self.retry["maxWaitHours"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok())
+            .filter(|h| (1..=LONGEST_WAIT_HOURS).contains(h))
+            .unwrap_or(LONGEST_WAIT_HOURS);
+        Some(Duration::from_hours(hours.into()))
+    }
+
     /// The saved thinking level, when valid.
     pub fn thinking_level(&self) -> Option<ThinkingLevel> {
         self.default_thinking_level.as_deref()?.parse().ok()
     }
+}
+
+/// A key of `settings.json` that was not read as it is written (see [`Settings::load_lenient`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadSetting {
+    /// The top-level key.
+    pub key: String,
+    /// What is wrong with it.
+    pub why: String,
+}
+
+/// The hooks of `hooks` that can be read: one that cannot takes no other with it.
+fn readable_hooks(mut hooks: Value) -> Value {
+    for groups in hooks.as_object_mut().into_iter().flat_map(serde_json::Map::values_mut) {
+        let Some(list) = groups.as_array_mut() else {
+            *groups = json!([]);
+            continue;
+        };
+        for group in list.iter_mut() {
+            if let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                commands.retain(|command| HookCommand::deserialize(command).is_ok());
+            }
+        }
+        list.retain(|group| Group::deserialize(group).is_ok());
+    }
+    if hooks.is_object() { hooks } else { json!({}) }
+}
+
+/// The limits of `budget` that can be read.
+fn readable_limits(mut budget: Value) -> Value {
+    for limits in budget.as_object_mut().into_iter().flat_map(serde_json::Map::values_mut) {
+        match limits.as_object_mut() {
+            Some(limits) => limits.retain(|name, value| Limits::deserialize(json!({ name.as_str(): value })).is_ok()),
+            None => *limits = json!({}),
+        }
+    }
+    if budget.is_object() { budget } else { json!({}) }
 }
 
 /// How a failed model source is named in [`Config::refresh_models`]: `401` when the gateway answered a status,
@@ -269,7 +367,11 @@ pub struct Config {
     dir: AgentDir,
     env: Env,
     settings: Settings,
+    /// The keys of `settings.json` that were not read as written.
+    bad_settings: Vec<BadSetting>,
     registry: registry::Registry,
+    /// The external providers that listed their models after the start, by name (see [`Config::external_answered`]).
+    late: std::sync::RwLock<std::collections::BTreeMap<String, Vec<Model>>>,
     /// `auth.json`; re-read by [`Config::reload_auth`] after a `/login`.
     auth: std::sync::RwLock<auth::AuthFile>,
     /// The resolved profile of the launch (see [`Config::set_profile`]).
@@ -302,23 +404,34 @@ impl Config {
         // A settings.json that is not valid JSON (a power cut while it was written) must not stop the engine from starting:
         // the defaults are used, the file is left as it is, and the reason is a startup notice (shown on the screen, and
         // logged). A file that cannot be read at all still fails the load.
-        let settings = match Settings::load(&dir.file("settings.json")) {
-            Ok(settings) => settings,
+        let (settings, bad_settings) = match Settings::load_lenient(&dir.file("settings.json")) {
+            Ok(read) => read,
             Err(e @ Error::Json(_)) => {
                 spidair_types::startup_notice(&format!(
                     "ignoring settings.json, using defaults ({e}); the file is left as it is"
                 ));
-                Settings::default()
+                (Settings::default(), Vec::new())
             }
             Err(e) => return Err(e),
         };
+        for BadSetting { key, why } in &bad_settings {
+            // The effect first: a narrow screen cuts the end.
+            let effect = match key.as_str() {
+                "planMode" => "plan mode is on, `planMode` cannot be read".to_owned(),
+                "hooks" | "budget" => format!("a part of `{key}` is left out"),
+                _ => format!("`{key}` is left out"),
+            };
+            spidair_types::startup_notice(&format!("settings.json: {effect}: {why}"));
+        }
         let registry = registry::Registry::load(&dir.file(MODELS_JSON), &dir.file("models-store.json"))?;
         let auth = auth::AuthFile::load(&dir.file("auth.json"))?;
         Ok(Self {
             dir,
             env,
             settings,
+            bad_settings,
             registry,
+            late: std::sync::RwLock::default(),
             auth: std::sync::RwLock::new(auth),
             profile: None,
             discovery: std::sync::RwLock::new(None),
@@ -335,6 +448,14 @@ impl Config {
     /// The settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The first setting that holds the agent back (`hooks`, `budget`) and could not be read whole: a run that nobody watches
+    /// does not start without it.
+    pub fn unreadable_limit(&self) -> Option<&BadSetting> {
+        self.bad_settings
+            .iter()
+            .find(|bad| matches!(bad.key.as_str(), "hooks" | "budget"))
     }
 
     /// The run's resolved profile: `interactive` or `headless` for a launched run. `None` until [`Config::set_profile`]
@@ -464,9 +585,7 @@ impl Config {
                         .filter(|m| !self.registry.is_runtime(&m.provider))
                         .cloned()
                         .collect();
-                    for (_, _, kept) in self.registry.runtime() {
-                        models.extend(kept);
-                    }
+                    self.add_runtime(&mut models);
                     (models, fresh.config().clone())
                 }
                 Err(e) => {
@@ -507,9 +626,7 @@ impl Config {
             .filter(|m| !self.registry.is_runtime(&m.provider))
             .cloned()
             .collect();
-        for (_, _, kept) in self.registry.runtime() {
-            models.extend(kept);
-        }
+        self.add_runtime(&mut models);
         let remote = self
             .models_dev
             .read()
@@ -619,9 +736,34 @@ impl Config {
         self.registry.set_external(provider, models);
     }
 
-    /// True when `provider` was registered with [`Config::register_external`].
+    /// [`Config::register_external`] for a provider that listed its models after the start, when this config is shared
+    /// already. The next read of the models has them ([`Config::reread_models`], [`Config::refresh_models`]).
+    pub fn external_answered(&self, provider: &str, models: Vec<Model>) {
+        let mut late = self.late.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        late.insert(provider.to_owned(), models);
+    }
+
+    /// Adds the models of the providers registered at run time, which no file has.
+    fn add_runtime(&self, models: &mut Vec<Model>) {
+        let late = self.late.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let early = self.registry.runtime().into_iter();
+        // A provider that answered again is listed as it answered last.
+        models.extend(
+            early
+                .filter(|(name, ..)| !late.contains_key(name))
+                .flat_map(|(.., kept)| kept),
+        );
+        models.extend(late.values().flatten().cloned());
+    }
+
+    /// True when `provider` was registered with [`Config::register_external`] or [`Config::external_answered`].
     pub fn is_external(&self, provider: &str) -> bool {
         self.registry.is_external(provider)
+            || self
+                .late
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(provider)
     }
 
     /// True when `provider` has credentials configured (checked without running `!command`s).

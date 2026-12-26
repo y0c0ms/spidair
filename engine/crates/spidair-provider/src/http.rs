@@ -8,20 +8,26 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response};
-use spidair_types::{AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, StopReason, Usage};
+use spidair_types::{
+    AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, Refusal, StopReason, Usage,
+    WAIT_TOO_LONG_KEY, ids,
+};
 use tokio::sync::mpsc;
 
 use crate::BearerToken;
 use crate::convert::{calculate_cost, compat_secs};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::stats::{CacheTicket, CacheUsage};
+use crate::wait::{self, Failed, Hold, Next, SHORT_DELAY, Waits};
 
 /// Retries of a failed request before any content arrived (429, 5xx, overload, network).
 pub const MAX_RETRIES: u32 = 3;
-/// Longest server requested retry delay that is waited for (Pi's default); longer ones fail at once.
-const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
+/// Most bytes of a failed response's body that are read: the API's errors are a few hundred bytes.
+const MAX_ERROR_READ: usize = 1 << 20;
+/// Longest wait for the body of a failed response. Its status is known by then, so what has arrived is enough.
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest silence within a model response's body (no event for this long) before the request fails as stalled, for every
 /// provider; a retryable failure, as a dropped connection. `idleTimeoutSecs` in the provider's `compat` sets it.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -95,6 +101,10 @@ pub(crate) struct HttpRequest {
     pub(crate) on_reject: Option<OnReject>,
     /// The bearer token the `authorization` header carries: a 401 renews it, and the request is sent once more.
     pub(crate) bearer: Option<BearerToken>,
+    /// The longest time the request may wait for a usage window or a refusal (see [`crate::wait`]); `None`: it does not.
+    pub(crate) longest_wait: Option<Duration>,
+    /// Where each body message's elements came from, when the provider can say (see `refusal::locate`); empty otherwise.
+    pub(crate) origins: crate::refusal::Origins,
 }
 
 impl HttpRequest {
@@ -128,6 +138,8 @@ impl HttpRequest {
             cache: None,
             on_reject: None,
             bearer: None,
+            longest_wait: None,
+            origins: Vec::new(),
         })
     }
 }
@@ -220,7 +232,15 @@ struct Fail {
     message: String,
     retryable: bool,
     retry_after: Option<Duration>,
+    /// The HTTP status, when there was a response.
+    status: Option<u16>,
+    /// When the response says the request may pass, for a request that may wait that long.
+    hold: Option<Hold>,
+    /// The reset is past the longest wait: the request did not wait, and nothing waits after it.
+    too_long: bool,
     aborted: bool,
+    /// Where the provider refused the request, when the API's error names an element of its body.
+    refusal: Option<Refusal>,
 }
 
 impl Fail {
@@ -229,7 +249,11 @@ impl Fail {
             message,
             retryable,
             retry_after: None,
+            status: None,
+            hold: None,
+            too_long: false,
             aborted: false,
+            refusal: None,
         }
     }
 
@@ -275,11 +299,13 @@ pub(crate) fn start<H: Handler + Clone + 'static>(
     client: &Client,
     built: spidair_types::Result<(HttpRequest, H)>,
     model: Model,
+    longest_wait: Option<Duration>,
     cancel: CancelToken,
 ) -> mpsc::Receiver<AssistantEvent> {
     let (tx, rx) = mpsc::channel(64);
     match built {
-        Ok((req, handler)) => {
+        Ok((mut req, handler)) => {
+            req.longest_wait = longest_wait;
             let limits = StreamLimits::for_request(&model, &req.url);
             tokio::spawn(run(client.clone(), req, handler, model, cancel, tx, limits));
         }
@@ -344,6 +370,12 @@ pub(crate) async fn run<H: Handler + Clone>(
             };
             let mut message = cx.acc.message().clone();
             message.stop_reason = reason;
+            if let Some(refusal) = &fail.refusal {
+                message.set_refusal(refusal);
+            }
+            if fail.too_long {
+                message.extra.insert(WAIT_TOO_LONG_KEY.to_owned(), true.into());
+            }
             message.error_message = Some(fail.message);
             AssistantEvent::Error {
                 reason,
@@ -366,15 +398,25 @@ async fn stream<H: Handler + Clone>(
     tx: &mpsc::Sender<AssistantEvent>,
     limits: StreamLimits,
 ) -> Result<(), Option<Fail>> {
-    let mut attempt = 0;
+    let mut tries = Tries {
+        attempt: 0,
+        waits: Waits::new(req.longest_wait),
+        waited: false,
+    };
     loop {
-        let mut resp = send(client, req, limits, &mut attempt).await?;
+        let mut resp = send(client, req, limits, &mut tries, tx).await?;
+        // The answer's time is the time it was asked for: one that waited for hours was asked for after them, and its age
+        // (how long the prompt cache has been idle) counts from there.
+        if tries.waited {
+            cx.msg().timestamp = ids::now_ms();
+        }
         cx.emit(AssistantEvent::Start);
         flush(cx, tx).await?;
         match read_body(&mut resp, handler.clone(), cx, tx, limits).await {
             Err(Some(fail)) if !cx.has_content() => {
-                wait_to_retry(fail, attempt).await.map_err(Some)?;
-                attempt += 1;
+                if tries.pause(fail, tx).await? {
+                    current_bearer(req);
+                }
                 cx.reset();
             }
             done => return done,
@@ -425,8 +467,60 @@ async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Opt
     Ok(())
 }
 
-/// Sends `req`, retrying retryable failures while `attempt` is below [`MAX_RETRIES`], with backoff (or the server's
-/// `retry-after`). `attempt` counts the retries of the whole request, the body's included (see [`stream`]). A failed
+/// The attempts of one request, the body's included (see [`stream`]).
+struct Tries {
+    /// The short retries since the start, or since the last wait.
+    attempt: u32,
+    waits: Waits,
+    /// Whether the request has waited (see [`crate::wait`]).
+    waited: bool,
+}
+
+impl Tries {
+    /// The pause between the failed attempt and the next one: a wait for a usage window or a refusal, which the consumer
+    /// is told of (true), or the short backoff (false). Returns the failure when it is final; `Err(None)`: the receiver is
+    /// gone.
+    async fn pause(&mut self, fail: Fail, tx: &mpsc::Sender<AssistantEvent>) -> Result<bool, Option<Fail>> {
+        let spent = self.attempt >= MAX_RETRIES;
+        let failed = Failed {
+            hold: fail.hold.as_ref(),
+            status: fail.status,
+            message: &fail.message,
+            retryable: fail.retryable,
+            spent,
+        };
+        match self.waits.next(failed, ids::now_ms()) {
+            Next::Backoff => {
+                wait_to_retry(fail, self.attempt).await.map_err(Some)?;
+                self.attempt += 1;
+                Ok(false)
+            }
+            Next::TooLong(why) => Err(Some(Fail {
+                message: format!("{why} {}", fail.message),
+                too_long: true,
+                ..fail
+            })),
+            Next::Wait(wait) => {
+                let at = wait.next_try;
+                tx.send(AssistantEvent::Waiting { wait }).await.map_err(|_| None)?;
+                tokio::select! {
+                    () = tx.closed() => return Err(None),
+                    () = wait::sleep_until(at, ids::now_ms) => {}
+                }
+                self.waited = true;
+                // The short retries start again after a wait for a window or a refusal, not between the slow tries of a
+                // provider that is not back yet.
+                if fail.hold.is_some() {
+                    self.attempt = 0;
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Sends `req`, retrying retryable failures while `tries` has short retries left, with backoff (or the server's
+/// `retry-after`), and waiting for a usage window or a refusal when the request may (see [`crate::wait`]). A failed
 /// response first goes to the request's [`OnReject`] hook, which may replace `req`; that is not a retry. A 401 on a bearer
 /// request renews its token once and sends it again. `limits.head` is the longest wait for the response head of each
 /// attempt.
@@ -434,8 +528,9 @@ async fn send(
     client: &Client,
     req: &mut HttpRequest,
     limits: StreamLimits,
-    attempt: &mut u32,
-) -> Result<Response, Fail> {
+    tries: &mut Tries,
+    tx: &mpsc::Sender<AssistantEvent>,
+) -> Result<Response, Option<Fail>> {
     let mut renewed = false;
     loop {
         let sent = tokio::time::timeout(
@@ -455,12 +550,13 @@ async fn send(
             },
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
             Ok(Ok(resp)) => {
-                let (status, body, fail) = http_failure(resp).await;
+                let (status, body, mut fail) = http_failure(resp, limits.idle.min(ERROR_BODY_TIMEOUT)).await;
                 if status == 401 && renew_after_401(req, &mut renewed).await {
                     continue;
                 }
                 if status == 400 {
                     crate::refusal::log_refused(&req.body, status, &body);
+                    fail.refusal = crate::refusal::locate(&req.origins, &body);
                 }
                 if replace_rejected(req, status, &body) {
                     continue;
@@ -469,23 +565,27 @@ async fn send(
             }
             Ok(Err(e)) => Fail::network(&e),
         };
-        wait_to_retry(fail, *attempt).await?;
-        *attempt += 1;
+        if tries.pause(fail, tx).await? {
+            // A long wait outlives an access token: the next 401 may renew it again.
+            renewed = false;
+            current_bearer(req);
+        }
     }
 }
 
 /// Waits before the retry that follows the failed attempt number `attempt`. Returns `fail` when it is final, or when the
-/// retries are spent; a server's `retry-after` longer than [`MAX_RETRY_DELAY`] is refused at once.
+/// retries are spent; a server's `retry-after` longer than [`SHORT_DELAY`] is refused at once (a request that may wait
+/// that long has done so: see [`Tries::pause`]).
 async fn wait_to_retry(fail: Fail, attempt: u32) -> Result<(), Fail> {
     if attempt >= MAX_RETRIES || !fail.retryable {
         return Err(fail);
     }
     let delay = match fail.retry_after {
-        Some(d) if d > MAX_RETRY_DELAY => {
+        Some(d) if d > SHORT_DELAY => {
             let message = format!(
                 "Server requested {}s retry delay (max: {}s). {}",
                 d.as_secs_f64().ceil(),
-                MAX_RETRY_DELAY.as_secs(),
+                SHORT_DELAY.as_secs(),
                 fail.message
             );
             return Err(Fail::new(message, true));
@@ -511,6 +611,16 @@ async fn renew_after_401(req: &mut HttpRequest, renewed: &mut bool) -> bool {
         return false;
     };
     set_bearer(req, &fresh)
+}
+
+/// Puts the bearer token held now in `req`: the host may have refreshed it while the request waited.
+fn current_bearer(req: &mut HttpRequest) {
+    if let Some(bearer) = &req.bearer {
+        let token = bearer.get();
+        if token.0 != sent_bearer(req) {
+            set_bearer(req, &token);
+        }
+    }
 }
 
 /// The token the `authorization` header of `req` carries (empty when it has none).
@@ -539,9 +649,10 @@ fn replace_rejected(req: &mut HttpRequest, status: u16, body: &str) -> bool {
     let Some(OnReject(hook)) = req.on_reject.as_mut() else {
         return false;
     };
-    let Some(next) = hook(status, body) else {
+    let Some(mut next) = hook(status, body) else {
         return false;
     };
+    next.longest_wait = req.longest_wait;
     let rejected = std::mem::replace(req, next);
     if let Some(ticket) = rejected.cache {
         ticket.withdraw();
@@ -557,11 +668,26 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(base * (1.0 - jitter * 0.25))
 }
 
-/// A failed response: its status, its trimmed body text, and the failure it makes.
-async fn http_failure(resp: Response) -> (u16, String, Fail) {
+/// The body text of a failed response: what arrives within `limit`, at most [`MAX_ERROR_READ`] bytes. A server that sends
+/// the head and then stalls, breaks off or never stops sending still leaves the status and the text so far.
+async fn error_body(mut resp: Response, limit: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut raw = Vec::new();
+    while raw.len() < MAX_ERROR_READ
+        && let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, resp.chunk()).await
+    {
+        raw.extend_from_slice(&chunk);
+    }
+    raw.truncate(MAX_ERROR_READ);
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// A failed response: its status, its trimmed body text (read for at most `limit`, see [`error_body`]), and the failure
+/// it makes.
+async fn http_failure(resp: Response, limit: Duration) -> (u16, String, Fail) {
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
-    let raw = resp.text().await.unwrap_or_default();
+    let raw = error_body(resp, limit).await;
     let body = raw.trim();
     let message = if body.is_empty() {
         format!("{status} status code (no body)")
@@ -570,24 +696,33 @@ async fn http_failure(resp: Response) -> (u16, String, Fail) {
         format!("{status} {}", &body[..cut])
     };
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let google_delay = google_retry_delay(body);
+    // Gemini words a per-minute limit like a used-up quota ("exceeded your current quota, please check your plan and billing
+    // details"), so a short delay is waited for whatever the text says. The delay alone does not tell them apart: a used-up
+    // day names a short one too.
+    let clears_soon = google_delay.is_some_and(|d| d <= SHORT_DELAY) && !google_quota_spent(body);
     let retryable = match header("x-should-retry") {
         Some("true") => true,
         Some("false") => false,
         _ => matches!(status, 408 | 409 | 429) || status >= 500,
-    } && !is_limit_message(&message);
+    } && (clears_soon || !is_limit_message(&message));
+    let delay = retry_after(header("retry-after-ms"), header("retry-after")).or(google_delay);
     let fail = Fail {
-        retry_after: retry_after(header("retry-after-ms"), header("retry-after")).or_else(|| google_retry_delay(body)),
+        retry_after: delay,
+        status: Some(status),
+        hold: wait::hold(status, header, delay, retryable, ids::now_ms()),
         ..Fail::new(message, retryable)
     };
     (status, body.to_owned(), fail)
 }
 
-/// The server's requested delay: `retry-after-ms`, or `retry-after` in seconds.
+/// The server's requested delay: `retry-after-ms`, or `retry-after` in seconds. A number past what a duration holds is the
+/// longest one, which is refused as too long like any other.
 fn retry_after(ms: Option<&str>, secs: Option<&str>) -> Option<Duration> {
     let parse = |v: Option<&str>, scale: f64| {
         v.and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| Duration::from_secs_f64(v * scale))
+            .map(|v| Duration::try_from_secs_f64(v * scale).unwrap_or(Duration::MAX))
     };
     parse(ms, 0.001).or_else(|| parse(secs, 1.0))
 }
@@ -600,6 +735,28 @@ fn google_retry_delay(body: &str) -> Option<Duration> {
         .iter()
         .find_map(|d| d["retryDelay"].as_str())?;
     retry_after(None, delay.trim().strip_suffix('s'))
+}
+
+/// Whether a Google error body names a quota that a short wait does not refill: one counted per day (the `quotaId` of a
+/// violation, `GenerateRequestsPerDayPerProjectPerModel-FreeTier`), or one the project does not have at all (`limit: 0`).
+fn google_quota_spent(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = &v["error"];
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let per_day = list(&error["details"])
+        .iter()
+        .flat_map(|d| list(&d["violations"]))
+        .filter_map(|v| v["quotaId"].as_str().map(str::to_owned))
+        .any(|id| id.contains("PerDay") || id.contains("Daily"));
+    let none_at_all = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .split("limit: 0")
+        .skip(1)
+        .any(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'));
+    per_day || none_at_all
 }
 
 /// Account limits that do not clear in seconds (Pi's `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`, shortened).
@@ -666,9 +823,43 @@ pub(crate) fn is_retryable_message(message: &str) -> bool {
         return false;
     }
     let m = message.to_lowercase();
-    PATTERNS.iter().any(|p| m.contains(p))
-        || m.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|t| matches!(t, "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529"))
+    PATTERNS.iter().any(|p| m.contains(p)) || names_a_retryable_status(&m)
+}
+
+/// Whether the lower-case text `m` holds the number of a status worth a retry. A number that counts something ("at least 500",
+/// "line 503", "500 tokens") is no status: such a refusal comes back the same on every try.
+fn names_a_retryable_status(m: &str) -> bool {
+    const COUNTS_BEFORE: [&str; 17] = [
+        "least", "most", "than", "line", "column", "row", "index", "maximum", "minimum", "max", "min", "limit",
+        "exceed", "exceeds", "be", "between", "to",
+    ];
+    const COUNTS_AFTER: [&str; 14] = [
+        "token",
+        "tokens",
+        "character",
+        "characters",
+        "chars",
+        "bytes",
+        "items",
+        "lines",
+        "elements",
+        "messages",
+        "images",
+        "tools",
+        "of",
+        "px",
+    ];
+    let words: Vec<&str> = m
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        matches!(
+            *word,
+            "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529"
+        ) && !(i > 0 && COUNTS_BEFORE.contains(&words[i - 1]))
+            && !words.get(i + 1).is_some_and(|next| COUNTS_AFTER.contains(next))
+    })
 }
 
 #[cfg(test)]
@@ -684,6 +875,27 @@ mod tests {
     use super::stall_tests::Quiet;
     use super::*;
     use crate::Renew;
+
+    #[test]
+    fn a_number_that_counts_something_is_no_status() {
+        for status in [
+            "500",
+            "HTTP/1.1 502 from upstream",
+            "{\"code\":504}",
+            "status code: 529",
+            "error 429",
+        ] {
+            assert!(is_retryable_message(status), "{status}");
+        }
+        for count in [
+            "max_tokens must be at least 500",
+            "invalid schema at line 503 of the schema",
+            "the prompt has 500 tokens, the model takes fewer",
+            "max_tokens: 500 characters at most",
+        ] {
+            assert!(!is_retryable_message(count), "{count}");
+        }
+    }
 
     #[test]
     fn retry_classification() {
@@ -783,6 +995,34 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_after_too_large_for_a_duration_is_the_longest_wait_not_a_panic() {
+        for huge in ["1e30", "18446744073709551616", "1.7e308"] {
+            assert_eq!(retry_after(None, Some(huge)), Some(Duration::MAX), "{huge} s");
+        }
+        assert_eq!(retry_after(Some("1e300"), None), Some(Duration::MAX));
+        let google = r#"{"error":{"code":429,"details":[{"retryDelay":"1e30s"}]}}"#;
+        assert_eq!(google_retry_delay(google), Some(Duration::MAX));
+    }
+
+    #[tokio::test]
+    async fn a_huge_retry_after_ends_the_request_with_its_error() {
+        let (url, count) = answering(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1e30\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy",
+        )
+        .await;
+        let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
+        let events = run_request(req, Quiet, CancelToken::new()).await;
+        match events.last() {
+            Some(AssistantEvent::Error { message, .. }) => {
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.contains("429 busy"), "the server's error is kept: {text}");
+            }
+            other => panic!("the stream must end with one Error, got {other:?}"),
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1, "a delay that long is not waited for");
+    }
+
+    #[test]
     fn backoff_doubles_from_half_a_second_to_eight_seconds_with_at_most_a_quarter_jitter() {
         for (attempt, base) in [(0u32, 0.5f64), (1, 1.0), (2, 2.0), (3, 4.0), (4, 8.0), (20, 8.0)] {
             let wait = backoff(attempt).as_secs_f64();
@@ -873,12 +1113,12 @@ mod tests {
         )
         .await;
         let resp = Client::new().post(url).send().await.expect("response");
-        let (status, body, fail) = http_failure(resp).await;
+        let (status, body, fail) = http_failure(resp, Duration::from_secs(5)).await;
         assert_eq!((status, body.as_str()), (400, "bad"));
         assert!(fail.retryable, "x-should-retry: true makes a 400 retryable");
         let (url, _) = answering("HTTP/1.1 500 Internal Server Error\r\nx-should-retry: false\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad").await;
         let resp = Client::new().post(url).send().await.expect("response");
-        let (_, _, fail) = http_failure(resp).await;
+        let (_, _, fail) = http_failure(resp, Duration::from_secs(5)).await;
         assert!(!fail.retryable, "x-should-retry: false makes a 500 final");
     }
 
@@ -1031,7 +1271,7 @@ mod stall_tests {
 
     /// A local server that answers each request with an SSE head, then `events` `gap` apart, then keeps the socket open
     /// for `hold` (a stall) before it closes. Returns the request URL.
-    async fn sse_server(events: Vec<&'static str>, gap: Duration, hold: Duration) -> String {
+    pub(super) async fn sse_server(events: Vec<&'static str>, gap: Duration, hold: Duration) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
         tokio::spawn(async move {
@@ -1241,6 +1481,65 @@ mod stall_tests {
             both(Duration::from_mins(5)),
             "zero and non-numbers are not limits"
         );
+    }
+
+    /// A local server that answers each request with `head` and then sends `chunk` again and again, or holds the socket
+    /// open without another byte when `chunk` is empty.
+    async fn failing_server(head: &'static str, chunk: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(fail_with(sock, head, chunk));
+            }
+        });
+        url
+    }
+
+    async fn fail_with(mut sock: TcpStream, head: &'static str, chunk: &'static [u8]) {
+        let mut buf = [0u8; 8192];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock.write_all(head.as_bytes()).await;
+        if chunk.is_empty() {
+            tokio::time::sleep(Duration::from_mins(10)).await;
+        }
+        while sock.write_all(chunk).await.is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn an_error_reply_whose_body_stalls_ends_with_its_status_and_the_text_so_far() {
+        let url = failing_server(
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 500\r\n\r\nmax_tokens is wrong",
+            b"",
+        )
+        .await;
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_to_end(url, both(Duration::from_millis(300))),
+        )
+        .await
+        .expect("a stalled error body must not hold the request");
+        match events.last() {
+            Some(AssistantEvent::Error { message, .. }) => {
+                assert_eq!(message.error_message.as_deref(), Some("400 max_tokens is wrong"));
+            }
+            other => panic!("expected the 400, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_reply_that_never_stops_sending_is_cut() {
+        let url = failing_server("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n", &[b'x'; 8192]).await;
+        let events = tokio::time::timeout(Duration::from_secs(8), run_to_end(url, both(Duration::from_mins(5))))
+            .await
+            .expect("an endless error body must not hold the request");
+        match events.last() {
+            Some(AssistantEvent::Error { message, .. }) => {
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.starts_with("400 xxx"), "{}", &text[..20.min(text.len())]);
+            }
+            other => panic!("expected the 400, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1453,6 +1752,7 @@ mod retry_tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
+    use super::stall_tests::sse_server;
     use super::{HttpRequest, StreamLimits, run};
     use crate::anthropic::Stream as AnthropicStream;
 
@@ -1541,6 +1841,91 @@ mod retry_tests {
             2,
             "the overloaded request is sent exactly twice"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_longer_than_the_idle_limit_goes_on_while_its_text_arrives() {
+        // Two seconds of text, 100 ms apart, under limits of one second.
+        let mut events = vec![MESSAGE_START, TEXT_START];
+        events.extend([HALF_TEXT; 20]);
+        events.push(WHOLE_ANSWER);
+        let url = sse_server(events, Duration::from_millis(100), Duration::ZERO).await;
+        let one_second = StreamLimits {
+            idle: Duration::from_secs(1),
+            ..limits(Duration::from_secs(1), false)
+        };
+        let events = run_anthropic(url, one_second).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { message, .. }) if message.text().ends_with("halfFour.")),
+            "{:?}",
+            events.last()
+        );
+    }
+
+    /// Gemini's 429 with the `delay` its `RetryInfo` names, for a quota `id` of `limit` requests (the text and the shape are
+    /// the API's own).
+    fn gemini_limit(delay: &str, id: &str, limit: u32) -> String {
+        let body = json!({"error": {
+            "code": 429,
+            "message": format!("You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: {limit}, model: gemini-3-pro\nPlease retry in 30.5s."),
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.Help", "links": []},
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": id}]},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay},
+            ],
+        }})
+        .to_string();
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const PER_MINUTE: &str = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+    const PER_DAY: &str = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+
+    #[tokio::test]
+    async fn a_gemini_per_minute_limit_waits_the_delay_it_names_and_is_sent_again() {
+        let answer = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{WHOLE_ANSWER}");
+        let (url, count) = answering_in_turn(vec![gemini_limit("0.2s", PER_MINUTE, 10), answer]).await;
+        let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { message, .. }) if message.text() == "Four."),
+            "the limit clears after the delay: {:?}",
+            events.last()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_gemini_quota_that_does_not_clear_in_a_minute_is_not_sent_again() {
+        ends_after_one_request(&gemini_limit("3600s", PER_MINUTE, 10)).await;
+    }
+
+    #[tokio::test]
+    async fn a_used_up_gemini_day_is_not_sent_again_though_it_names_a_short_delay() {
+        ends_after_one_request(&gemini_limit("0.2s", PER_DAY, 250)).await;
+        ends_after_one_request(&gemini_limit("0.2s", "DailyRequestsPerProject", 250)).await;
+    }
+
+    #[tokio::test]
+    async fn a_gemini_model_without_a_quota_is_not_sent_again() {
+        ends_after_one_request(&gemini_limit("0.2s", PER_MINUTE, 0)).await;
+    }
+
+    /// The first answer is final: the consumer gets it as an error that is not retryable. A second request would be
+    /// answered with text.
+    async fn ends_after_one_request(first: &str) {
+        let answer = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{WHOLE_ANSWER}");
+        let (url, count) = answering_in_turn(vec![first.to_owned(), answer]).await;
+        let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { retryable: false, .. })),
+            "{first}: {:?}",
+            events.last()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1, "{first}");
     }
 
     #[tokio::test]

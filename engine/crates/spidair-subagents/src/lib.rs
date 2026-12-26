@@ -8,6 +8,7 @@ pub mod agents;
 pub mod builtin;
 pub mod child;
 pub mod discovery;
+mod job_progress;
 pub mod model;
 mod platform;
 pub mod prune;

@@ -69,7 +69,7 @@ pub(crate) struct BudgetFlags {
 /// spidair: a coding agent.
 ///
 /// Without a subcommand the words are the prompt, as before (`spidair fix the bug`). A prompt whose first word is
-/// `ext` or `mcp` is read as that subcommand: start it with a flag instead (`spidair -p ext ...`).
+/// `ext`, `mcp` or `send` is read as that subcommand: start it with a flag instead (`spidair -p ext ...`).
 #[derive(Debug, Parser)]
 #[command(name = "spidair", version = crate::version_string(), about, args_conflicts_with_subcommands = true)]
 #[expect(clippy::struct_excessive_bools, reason = "one bool per switch on the command line")]
@@ -99,6 +99,10 @@ pub(crate) struct Args {
     /// Open the session and exit: the write-ahead check a restart candidate runs (hidden; `restart_engine` starts it).
     #[arg(long, hide = true)]
     pub(crate) restart_preflight: bool,
+    /// The launcher's hand-over file, from `SPIDAIR_LAUNCHER_HANDOVER` (set by `lib.rs` at start, not a flag): where a
+    /// Windows restart is written (see `launcher`).
+    #[arg(skip)]
+    pub(crate) launcher_handover: Option<PathBuf>,
     /// Do not write a session file.
     #[arg(long, conflicts_with_all = ["resume", "session"])]
     pub(crate) no_session: bool,
@@ -170,6 +174,34 @@ pub(crate) enum Command {
     /// The choices of a picker command (`/model`, `/thinking`, `/swarm`) as JSON, for a client that shows them instead
     /// of the picker. `--list` names the commands that need a choice when sent bare.
     Choices(ChoicesArgs),
+    /// Send a program's message (an alarm, a bridge, a script) to a session that runs in a terminal. It reaches the agent like
+    /// a typed prompt, but it is not taken for the operator: it does not end away mode, and it cannot answer a question that is
+    /// open. Exit 1: no such session runs (the running ones are listed).
+    Send(SendArgs),
+}
+
+/// `spidair send`: the session, who sends, and the message.
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct SendArgs {
+    /// The session: its id (or the first six characters or more), its file, or its herdr pane (`w5:p3K`).
+    #[arg(long, value_name = "SESSION|PANE")]
+    pub(crate) to: String,
+    /// The program's name, which the agent sees before the message.
+    #[arg(long, value_name = "NAME", default_value = "script", value_parser = program_name)]
+    pub(crate) from: String,
+    /// The message; stdin when absent.
+    #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+    pub(crate) text: Vec<String>,
+}
+
+/// A `--from` name: one short word, so it stays a label in front of the message.
+fn program_name(text: &str) -> Result<String, String> {
+    let word = text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if word && (1..=32).contains(&text.len()) {
+        Ok(text.to_owned())
+    } else {
+        Err("a name is 1 to 32 letters, digits, `-`, `_` or `.`".to_owned())
+    }
 }
 
 /// `spidair choices`: the choices of one picker command, or the list of picker commands.
@@ -561,5 +593,23 @@ mod tests {
         // a prompt cannot be mixed into a subcommand
         assert!(Args::try_parse_from(["spidair", "ext", "port", "d", "extra"]).is_err());
         assert!(Args::try_parse_from(["spidair", "ext", "port"]).is_err());
+    }
+
+    #[test]
+    fn a_message_names_its_session_and_its_program() {
+        let from = |name: &str| Args::try_parse_from(["spidair", "send", "--to", "w1:p1", "--from", name, "a", "-b"]);
+        let Some(Command::Send(message)) = from("gh-bridge_2.0").unwrap().command else {
+            panic!("the send subcommand");
+        };
+        assert_eq!((message.to.as_str(), message.from.as_str()), ("w1:p1", "gh-bridge_2.0"));
+        assert_eq!(message.text, ["a", "-b"]);
+        for bad in ["", "two words", "a]", &"x".repeat(33)] {
+            assert!(from(bad).is_err(), "{bad:?}");
+        }
+        assert!(from(&"x".repeat(32)).is_ok());
+        assert!(
+            Args::try_parse_from(["spidair", "send", "a", "report"]).is_err(),
+            "a prompt that starts with the word is not sent to a session"
+        );
     }
 }

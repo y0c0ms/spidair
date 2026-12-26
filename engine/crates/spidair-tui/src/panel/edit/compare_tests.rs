@@ -72,7 +72,12 @@ fn settled(view: &mut EditView) {
 fn compare_view(dir: &Path) -> EditView {
     let mut view = EditView::new();
     view.set_repo(dir.to_path_buf());
-    view.open_compare_view(dir.join("compare feat"), "feat".to_owned(), "main".to_owned());
+    view.open_compare_view(
+        dir.join("compare feat"),
+        dir.to_path_buf(),
+        "feat".to_owned(),
+        "main".to_owned(),
+    );
     settled(&mut view);
     view
 }
@@ -169,7 +174,12 @@ fn a_commit_opened_as_a_patch_is_read_only_and_titled_with_the_commit() {
             .expect("git runs");
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
-    view.open_patch_view(dir.path().join(format!("commit {hash}")), &hash, "feat changes a");
+    view.open_patch_view(
+        dir.path().join(format!("commit {hash}")),
+        dir.path().to_path_buf(),
+        &hash,
+        "feat changes a",
+    );
     assert_eq!(view.mode(), Mode::Patch);
     assert_eq!(view.title_text(), format!("commit {hash} feat changes a"));
     let deadline = Instant::now() + Duration::from_mins(1);

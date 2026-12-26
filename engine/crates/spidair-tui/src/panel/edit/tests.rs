@@ -12,11 +12,11 @@ use crate::panel::changes::Baseline;
 use crate::panel::wheel::Wheel;
 use crate::theme::{Theme, Token};
 
-fn key(code: KeyCode) -> KeyEvent {
+pub(super) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn ctrl(code: char) -> KeyEvent {
+pub(super) fn ctrl(code: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL)
 }
 
@@ -36,14 +36,14 @@ pub(super) fn settle(view: &mut EditView, done: impl Fn(&EditView) -> bool) {
     }
 }
 
-fn render_at(view: &mut EditView, width: u16, height: u16) -> Buffer {
+pub(super) fn render_at(view: &mut EditView, width: u16, height: u16) -> Buffer {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     view.render(area, &mut buf, &Theme::default(), Instant::now());
     buf
 }
 
-fn row(buf: &Buffer, y: u16) -> String {
+pub(super) fn row(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width)
         .map(|x| buf.cell((x, y)).map_or(" ", |c| c.symbol()))
         .collect::<String>()
@@ -51,7 +51,7 @@ fn row(buf: &Buffer, y: u16) -> String {
         .to_owned()
 }
 
-fn change(path: &str, added: u32, removed: u32) -> Change {
+pub(super) fn change(path: &str, added: u32, removed: u32) -> Change {
     Change {
         path: path.to_owned(),
         kind: changes::ChangeKind::Modified,
@@ -60,7 +60,7 @@ fn change(path: &str, added: u32, removed: u32) -> Change {
     }
 }
 
-fn write(path: &Path, body: &str) {
+pub(super) fn write(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir");
     }
@@ -68,7 +68,7 @@ fn write(path: &Path, body: &str) {
 }
 
 /// `git args` in `dir`, with git's environment dropped (a hook's `GIT_DIR` must not point at another repository).
-fn git(dir: &Path, args: &[&str]) {
+pub(super) fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .current_dir(dir)
         .env_remove("GIT_DIR")
@@ -92,7 +92,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// A repository with `a.txt` committed as `a`, `b`, `c`.
-fn repo() -> tempfile::TempDir {
+pub(super) fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q"]);
     // The fixture's text is LF whatever the machine's git config says (a Windows runner has core.autocrlf=true).
@@ -136,6 +136,34 @@ fn opening_a_plain_file_loads_it_in_file_mode() {
     view.close();
     assert!(!view.is_open());
     assert_eq!(view.last(), Some(path.as_path()), "a close keeps the file");
+}
+
+/// `enter` on such a row of the Files tab: the pane says why it shows nothing, instead of `reading the file…` for ever
+/// (a pipe) or the machine's memory (a disk image; this one is sparse).
+#[test]
+fn a_pipe_and_a_file_too_large_to_open_say_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disk = dir.path().join("disk.img");
+    let file = fs::File::create(&disk).expect("create");
+    file.set_len(jobs::MAX_OPEN + 1).expect("set_len");
+    let mut view = EditView::new();
+    view.open(disk, None);
+    settle(&mut view, |view| view.error.is_some());
+    let error = view.error.clone().expect("an error");
+    assert!(
+        error == "disk.img: too large to open (256 MiB, limit 256 MiB)",
+        "{error}"
+    );
+
+    #[cfg(unix)]
+    {
+        let pipe = dir.path().join("pipe.txt");
+        changes::tests::mkfifo(&pipe);
+        view.open(pipe, None);
+        settle(&mut view, |view| !view.loading);
+        let error = view.error.clone().expect("an error");
+        assert!(error == "pipe.txt: a pipe or a device, not a file", "{error}");
+    }
 }
 
 #[test]
@@ -208,15 +236,17 @@ fn brackets_walk_the_changed_files() {
     let now = Instant::now();
     assert_eq!(view.path(), Some(first.as_path()));
 
+    // The app opens what a walk asks for: it owns the tabs.
     assert!(view.on_key(key(KeyCode::Char(']')), now), "] is the pane's");
-    assert_eq!(view.path(), Some(second.as_path()));
+    assert_eq!(view.take_switch().as_ref(), Some(&second));
+    view.open(second, None);
     assert!(
         view.on_key(key(KeyCode::Char(']')), now),
         "the last one is the end of the walk"
     );
-    assert_eq!(view.path(), Some(second.as_path()));
+    assert_eq!(view.take_switch(), None, "there is no file past the last one");
     assert!(view.on_key(key(KeyCode::Char('[')), now));
-    assert_eq!(view.path(), Some(first.as_path()));
+    assert_eq!(view.take_switch().as_ref(), Some(&first));
 
     view.set_changes(Vec::new());
     assert!(!view.on_key(key(KeyCode::Char(']')), now), "nothing to walk");
@@ -945,7 +975,7 @@ fn the_diff_keeps_its_own_colours() {
 }
 
 /// Opens `path` in the marked view and waits for its marks.
-fn opened_marked(dir: &Path, path: &str) -> EditView {
+pub(super) fn opened_marked(dir: &Path, path: &str) -> EditView {
     let mut view = EditView::new();
     view.set_repo(dir.to_path_buf());
     view.open(dir.join(path), None);

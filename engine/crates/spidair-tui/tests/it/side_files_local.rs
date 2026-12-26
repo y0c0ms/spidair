@@ -320,7 +320,8 @@ fn a_change_in_a_subfolder_marks_the_folder_and_shows_inside_it() {
 
     // Inside the folder, the changed file is the row that carries the mark (and, at the right edge, the letter).
     let mut view = FilesView::local(dir.path().to_path_buf(), baselines);
-    assert_eq!(view.refresh(), Ok(true), "the edit shows in the baseline scan");
+    view.refresh();
+    assert!(view.take_moved(), "the edit shows in the baseline scan");
     assert!(view.go(nested.join("src")));
     let screen = view_screen(&mut view, "a.rs");
     assert!(screen.contains(&row_text("~", "a.rs")), "{screen}");

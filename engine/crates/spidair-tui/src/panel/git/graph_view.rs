@@ -199,7 +199,11 @@ impl GitView {
         let Some(node) = shown.get(index).and_then(|&at| self.graph.get(at)) else {
             return false;
         };
+        let Some(repo) = self.status.as_ref().map(|status| status.repo.clone()) else {
+            return false;
+        };
         self.request = Some(ViewRequest::OpenCommit {
+            repo,
             hash: node.commit.hash.clone(),
             subject: node.commit.subject.clone(),
         });
@@ -318,6 +322,7 @@ impl GitView {
             theme.fg(Token::Dim),
         );
         if area.height < 2 {
+            self.hide_graph_image();
             return;
         }
         let header = self.graph_header();
@@ -371,7 +376,9 @@ impl GitView {
         let Some(view) = self.graph_image.as_mut() else {
             return;
         };
+        // A search that matches nothing leaves no picture behind.
         if drawn.is_empty() {
+            view.hide();
             return;
         }
         let rows: Vec<&Node> = drawn.iter().filter_map(|&at| self.graph.get(at)).collect();

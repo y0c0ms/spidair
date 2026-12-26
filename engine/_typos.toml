@@ -1,6 +1,14 @@
 [files]
 extend-exclude = ["Cargo.lock", "target", "vendor/**", "mutants.out*", "tools/scip/scip.proto", "crates/spidair-tui/tests/golden/**", "crates/spidair-tui/tests/it/snapshots/it__login_panel__login_panel_80x24.snap", "crates/spidair-tui/src/panel/side/snapshots/spidair_tui__panel__side__agents__tests__agents_empty_60.snap", "crates/spidair-tui/src/panel/side/snapshots/spidair_tui__panel__side__inbox__tests__*.snap", "crates/spidair-provider/tests/fixtures/bench-anthropic-stream.sse", "crates/spidair-search/tests/fixtures/web/**", "crates/spidair-guard/src/gitleaks.toml", "crates/spidair-guard/src/gitleaks-false-positives.txt"]
 
+[default]
+# Test strings that are not words: bytes of a cut "café" (0xE9 as \351, or its replacement character), the typed start of a
+# name ("Mak" for "Make"), a string of keys to press. Each pattern matches that text only, so the same letters elsewhere are
+# still checked. A train of 12 branches went red on these (2026-12-23).
+extend-ignore-re = ['caf\\351', 'caf\\(xe9|xc3|u\{e9\})', 'caf\\u\{FFFD\}', '"(Mak|MAK)"', 'jkgGlh \[\]\.1cs\+x@e/ned']
+
 [default.extend-words]
 ratatui = "ratatui"
 FO = "FO"  # tasklist's output-format switch (/FO CSV), in the Windows process lookup
+formant = "formant"  # a vowel formant (the synthetic speech of the voice rig, synth.rs; not a typo of "format")
+Formant = "Formant"

@@ -67,6 +67,11 @@ fn ends_token(after: &str) -> bool {
     }
 }
 
+/// Whether `text` holds a token of the command `name`.
+pub(super) fn holds(text: &str, name: &str) -> bool {
+    tokens(text).any(|t| t.command.name == name)
+}
+
 /// The first token of `text` whose command runs inline.
 pub(super) fn inline_token(text: &str) -> Option<Token> {
     tokens(text).find(|t| t.command.inline)
@@ -244,7 +249,11 @@ mod tests {
     fn the_highlight_is_the_command_that_runs() {
         assert_eq!(runnable_range("use /loop x"), Some(4..9));
         assert_eq!(runnable_range("/afk"), Some(0..4));
-        assert_eq!(runnable_range("/new x"), Some(0..4));
+        assert_eq!(
+            runnable_range("/new x"),
+            None,
+            "a sentence that starts with a name is a prompt"
+        );
         assert_eq!(runnable_range("hi /new"), None);
         assert_eq!(runnable_range("\\/loop x"), None);
         assert_eq!(runnable_range("/nope /loop x"), Some(6..11));

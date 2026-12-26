@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use spidair_proctree::ProcessTree;
 use spidair_types::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::log::ProgramLog;
 use super::wire::{expand_home, expand_path, str_of, ui_response};
 use super::{ExternalSpec, LoginUi, NotifyLevel, platform};
 
@@ -48,10 +49,12 @@ struct Tables {
     exit: Option<String>,
 }
 
+/// How long the end of a program waits for the rest of its stderr. Only a helper that keeps the pipe open takes all of it.
+const LAST_WORDS: Duration = Duration::from_secs(3);
+
 /// The shared side of a running program.
 pub(super) struct Shared {
-    name: String,
-    log_file: Option<std::path::PathBuf>,
+    pub(super) log: ProgramLog,
     tables: Mutex<Tables>,
     tx: mpsc::UnboundedSender<String>,
     stop: watch::Sender<bool>,
@@ -64,13 +67,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Appends `external <name>: <text>` to the log file (and the tracing log).
-    pub(super) fn log(&self, text: &str) {
-        tracing::debug!("external {}: {text}", self.name);
-        let Some(path) = &self.log_file else { return };
-        spidair_types::append_log_line(path, &format!("external {}: {text}", self.name)).ok();
-    }
-
     /// A fresh request id with `prefix`.
     pub(super) fn next_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.ids.fetch_add(1, Ordering::Relaxed) + 1)
@@ -99,7 +95,7 @@ impl Shared {
     pub(super) fn exited_error(&self, retryable: bool) -> Error {
         Error::provider(
             None,
-            format!("external provider {} {}", self.name, self.exit_text()),
+            format!("external provider {} {}", self.log.name, self.exit_text()),
             retryable,
         )
     }
@@ -181,7 +177,7 @@ impl Shared {
                     let secs = limit.as_secs();
                     let msg = format!(
                         "external provider {} gave no answer to {kind} within {secs} s",
-                        self.name
+                        self.log.name
                     );
                     return Err(Error::provider(None, msg, false).into());
                 };
@@ -198,7 +194,7 @@ impl Shared {
         if t.login_ui.is_some() {
             return Err(Error::provider(
                 None,
-                format!("{} already has a login in progress", self.name),
+                format!("{} already has a login in progress", self.log.name),
                 false,
             ));
         }
@@ -311,10 +307,17 @@ pub(super) fn spawn(spec: &ExternalSpec, crashes: Crashes) -> Result<Arc<Shared>
     };
     // Right after the spawn, with no await between them: the tree owns the child.
     let tree = ProcessTree::assign(child.id());
+    // The host's redactor compiles its rules at its first text: beside the start of the program, not at its first line.
+    let redact = spec.redact;
+    tokio::task::spawn_blocking(move || drop(redact("")));
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
-        name: spec.name.clone(),
-        log_file: spec.log_file.as_deref().map(expand_path),
+        log: ProgramLog {
+            name: spec.name.clone(),
+            file: spec.log_file.as_deref().map(expand_path),
+            redact: spec.redact,
+            minute: Mutex::default(),
+        },
         tables: Mutex::new(Tables::default()),
         tx,
         stop: watch::channel(false).0,
@@ -344,17 +347,26 @@ async fn write_stdin(mut rx: mpsc::UnboundedReceiver<String>, mut stdin: ChildSt
 }
 
 async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(stdout);
+    while let Some(line) = next_line(&mut reader).await {
         dispatch(&shared, line.trim());
     }
 }
 
 async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        shared.log(&line);
+    let mut reader = BufReader::new(stderr);
+    while let Some(line) = next_line(&mut reader).await {
+        shared.log.output(&line);
     }
+}
+
+/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 (a
+/// message in the system's code page) become replacement characters: `AsyncBufReadExt::lines` fails on them, which ended the
+/// reading for good while the program ran on.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line).await.ok()?;
+    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn dispatch(shared: &Arc<Shared>, line: &str) {
@@ -362,7 +374,7 @@ fn dispatch(shared: &Arc<Shared>, line: &str) {
         return;
     }
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
-        shared.log(&format!("stdout is not protocol: {line}"));
+        shared.log.output(&format!("stdout is not protocol: {line}"));
         return;
     };
     let id = |key: &str| obj.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -378,7 +390,7 @@ fn dispatch(shared: &Arc<Shared>, line: &str) {
             Some(rid) => {
                 shared.route(&rid, Value::Object(obj));
             }
-            None => shared.log(&format!("stdout is not protocol: {line}")),
+            None => shared.log.output(&format!("stdout is not protocol: {line}")),
         },
     }
 }
@@ -386,7 +398,7 @@ fn dispatch(shared: &Arc<Shared>, line: &str) {
 /// Answers or forwards one `extension_ui_request`.
 fn ui_request(shared: &Arc<Shared>, req: &Map<String, Value>) {
     let (Some(id), Some(method)) = (str_of(req, "id"), str_of(req, "method")) else {
-        shared.log("extension_ui_request without id or method");
+        shared.log.say("extension_ui_request without id or method");
         return;
     };
     let ui = lock(&shared.tables).login_ui.clone();
@@ -426,7 +438,7 @@ fn ui_request(shared: &Arc<Shared>, req: &Map<String, Value>) {
             };
             ui.notify(str_of(req, "message").unwrap_or_default(), level);
         }
-        other => shared.log(&format!("unknown ui method {other}")),
+        other => shared.log.say(&format!("unknown ui method {other}")),
     }
 }
 
@@ -478,7 +490,8 @@ async fn wait_exit(
         }
         reader.abort();
     }
-    let _ = tokio::time::timeout(Duration::from_millis(500), errors).await;
+    // Its last words say why it ended. The first line of a run waits for the redactor to be ready.
+    let _ = tokio::time::timeout(LAST_WORDS, errors).await;
     if lock(&shared.tables).stopping {
         shared.finish("was stopped".into());
         return;
@@ -488,7 +501,7 @@ async fn wait_exit(
     c.push_back(now);
     c.retain(|t| now.duration_since(*t) < Duration::from_mins(1));
     drop(c);
-    shared.log(&format!("exited unexpectedly ({status})"));
+    shared.log.say(&format!("exited unexpectedly ({status})"));
     shared.finish(format!("exited unexpectedly ({status})"));
 }
 
@@ -521,8 +534,12 @@ mod tests {
     fn shared() -> Arc<Shared> {
         let (tx, _rx) = mpsc::unbounded_channel();
         Arc::new(Shared {
-            name: "test".into(),
-            log_file: None,
+            log: ProgramLog {
+                name: "test".into(),
+                file: None,
+                redact: str::to_owned,
+                minute: Mutex::default(),
+            },
             tables: Mutex::new(Tables::default()),
             tx,
             stop: watch::channel(false).0,
@@ -534,9 +551,17 @@ mod tests {
     #[test]
     fn an_idle_check_asks_nothing_of_a_program_that_is_closed() {
         let sh = shared();
+        let stop = sh.stop.subscribe();
         lock(&sh.tables).closed = true;
         assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow(), "a closed program is not asked to stop");
+        assert!(!*stop.borrow(), "a closed program is not asked to stop");
+    }
+
+    #[test]
+    fn an_idle_check_does_not_wait_on_for_a_program_that_is_stopping() {
+        let sh = shared();
+        lock(&sh.tables).stopping = true;
+        assert_eq!(sh.idle_check(Duration::from_mins(1)), None);
     }
 
     #[test]
@@ -590,7 +615,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             "a request in flight does not count as idle"
         );
-        assert!(!*sh.stop.borrow());
+        assert!(!*stop.borrow());
         drop(guard);
 
         lock(&sh.tables).last = Some(ten_seconds_ago());
@@ -606,14 +631,6 @@ mod tests {
         };
         lock(&sh.tables).last = Some(ten_seconds_ago());
         assert_eq!(sh.idle_check(Duration::from_secs(5)), Some(Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn a_closed_program_is_never_stopped_by_the_idle_check() {
-        let sh = shared();
-        lock(&sh.tables).closed = true;
-        assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow());
     }
 
     #[tokio::test]

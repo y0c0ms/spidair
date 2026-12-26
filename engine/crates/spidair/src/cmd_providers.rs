@@ -231,6 +231,17 @@ fn google(
     };
     let done = apply::apply_google(agent, paths, found, &choice)?;
     print_google(&done, crate::google_oauth::missing_note(paths).as_ref(), out);
+    for n in &found.notes {
+        let _ = writeln!(out, "note: {n}");
+    }
+    for only in &opts.only {
+        if matches!(only.as_str(), "subscription" | "core" | "vertex") {
+            continue;
+        }
+        if !found.projects.iter().any(|p| p.project == *only) {
+            let _ = writeln!(out, "note: project {only} was not found");
+        }
+    }
     Ok(())
 }
 

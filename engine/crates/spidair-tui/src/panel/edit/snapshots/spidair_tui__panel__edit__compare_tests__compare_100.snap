@@ -2,7 +2,7 @@
 source: crates/spidair-tui/src/panel/edit/compare_tests.rs
 expression: "pane_at(&mut view, 100, 14)"
 ---
- COMPARE compare feat with main    diff  file
+ COMPARE compare feat with main
 ────────────────────────────────────────────────────────────────────────────────────────────────────
 ahead of current (1)
   31fc61f  feat changes a                                                                       now

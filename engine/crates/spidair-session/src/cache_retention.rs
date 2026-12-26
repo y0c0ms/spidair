@@ -16,7 +16,7 @@ impl Session {
     /// The cache lifetime stored last on the current branch: `Some(true)` for long (1 h), `Some(false)` for short
     /// (5 min), `None` when the session has no choice of its own (the harness value applies).
     pub fn cache_retention(&self) -> Option<bool> {
-        let entries = self.path_entries().ok()?;
+        let entries = self.path_named(&[], &[RETENTION_ENTRY], false).ok()?;
         entries.iter().rev().find_map(|entry| match entry {
             Entry::Custom(c) if c.custom_type == RETENTION_ENTRY => {
                 match c.data.as_ref()?.get("retention")?.as_str()? {
@@ -50,6 +50,27 @@ mod tests {
         assert_eq!(session.cache_retention(), Some(false));
         session.set_cache_retention(true).unwrap();
         assert_eq!(session.cache_retention(), Some(true));
+    }
+
+    /// The host asks this after every setting change, a thinking level's too: on a long session it must not read the
+    /// conversation again (issue #87: 0.8 s per key press on a 287 MB file).
+    #[test]
+    fn the_choice_is_read_without_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.set_cache_retention(false).unwrap();
+        for n in 0..50 {
+            session
+                .append_message(Message::User(UserMessage::new(format!("message {n}"))))
+                .unwrap();
+        }
+        let before = crate::entries_loaded_on_this_thread();
+        assert_eq!(session.cache_retention(), Some(false));
+        assert_eq!(
+            crate::entries_loaded_on_this_thread() - before,
+            1,
+            "only the choice is read"
+        );
     }
 
     #[test]

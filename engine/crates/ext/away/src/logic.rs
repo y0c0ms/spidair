@@ -455,6 +455,17 @@ pub(crate) fn with_running_jobs(body: String, jobs: &[String]) -> String {
     format!("Running background jobs ({}):\n{}\n{body}", jobs.len(), jobs.join("\n"))
 }
 
+/// The nudge `body` with the running background jobs below it, so an item that waits for one is left to it.
+pub(crate) fn with_waiting_jobs(body: String, jobs: &[String]) -> String {
+    if jobs.is_empty() {
+        return body;
+    }
+    format!(
+        "{body}\nStill running in the background:\n{}\nIf all that is left waits for these, end your turn: a result wakes you.",
+        jobs.join("\n")
+    )
+}
+
 /// Drops the signals of background jobs that are no longer running (`running` is the snapshot of this look): a finished
 /// job's files stop growing, and its signal must not stay in the notice.
 pub(crate) fn forget_finished_jobs(wd: &mut Watchdog, running: &[(String, String)]) {

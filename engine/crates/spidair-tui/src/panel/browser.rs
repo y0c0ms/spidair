@@ -215,6 +215,8 @@ pub struct BrowserView {
     body: Rect,
     /// The button of the press in the picture, until its release.
     pressed: Option<MouseButton>,
+    /// Where on the page that press was last, for the release of one whose `Up` never came.
+    pressed_at: (f64, f64),
     /// Pick mode is on (see the module docs).
     picking: bool,
     /// The spinner's clock starts here.
@@ -300,6 +302,7 @@ impl BrowserView {
             area: Rect::default(),
             body: Rect::default(),
             pressed: None,
+            pressed_at: (0.0, 0.0),
             picking: false,
             epoch: Instant::now(),
             search_url: DEFAULT_SEARCH_URL.to_owned(),
@@ -780,6 +783,30 @@ impl BrowserView {
         self.pressed.is_some() || self.area.contains(Position::new(column, row))
     }
 
+    /// Whether `kind` is the drag or release of a press that began in the picture. Those are the page's wherever the
+    /// pointer went, the header row included: a release the header took would leave the button held for good.
+    fn holds(&self, kind: MouseEventKind) -> bool {
+        matches!(kind, MouseEventKind::Drag(button) | MouseEventKind::Up(button) if self.pressed == Some(keys::button(button)))
+    }
+
+    /// Releases a press whose `Up` never came (a dialog that opened in between took it): called for a new press, or the
+    /// view would take every later mouse event.
+    pub fn release_lost_press(&mut self, now: Instant) -> Option<(u64, ViewInput)> {
+        let button = self.pressed.take()?;
+        let (x, y) = self.pressed_at;
+        Some(self.send(
+            ViewInput::Mouse {
+                action: MouseAction::Up,
+                x,
+                y,
+                button,
+                click_count: 1,
+                modifiers: 0,
+            },
+            now,
+        ))
+    }
+
     /// A mouse event over the column (see [`BrowserView::takes_mouse`]). A left press in the picture focuses the view and
     /// sends a press; a drag or release of that press sends its move or release, clamped to the picture; the wheel in
     /// the picture sends a wheel step (100 CSS pixels per notch). A press on the header's `<`, `>` or `r` sends history
@@ -788,7 +815,7 @@ impl BrowserView {
     pub fn mouse(&mut self, event: MouseEvent, now: Instant, wheel: Wheel) -> Option<(u64, ViewInput)> {
         let cell = (event.column, event.row);
         let modifiers = keys::modifier_bits(event.modifiers);
-        if self.in_header(cell) {
+        if !self.holds(event.kind) && self.in_header(cell) {
             return self.header_mouse(event.kind, cell.0, now);
         }
         self.clear_hover();
@@ -803,6 +830,7 @@ impl BrowserView {
                 let button = keys::button(button);
                 self.focus = Focus::View;
                 self.pressed = Some(button);
+                self.pressed_at = (x, y);
                 Some(self.send(
                     ViewInput::Mouse {
                         action: MouseAction::Down,
@@ -818,6 +846,7 @@ impl BrowserView {
             MouseEventKind::Drag(button) if self.pressed == Some(keys::button(button)) => {
                 let (drawn, page) = self.drawn()?;
                 let (x, y) = cell_to_css(clamp_to(cell, drawn), drawn, page)?;
+                self.pressed_at = (x, y);
                 Some(self.send(
                     ViewInput::Mouse {
                         action: MouseAction::Move,

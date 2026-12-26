@@ -376,6 +376,29 @@ fn want_providers(v: Option<&Value>) -> Vec<Provider> {
     providers
 }
 
+/// Replaces `file` (which may hold search server tokens) by `text` in one rename. A symlink keeps pointing at the file
+/// that is written; an existing file keeps its permissions, a new one is the owner's alone.
+fn replace_private(file: &Path, text: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let tmp = spidair_types::temp_beside(&target);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(&tmp).and_then(|mut out| {
+        std::io::Write::write_all(&mut out, text.as_bytes())?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            out.set_permissions(meta.permissions())?;
+        }
+        drop(out);
+        spidair_types::replace_file(&tmp, &target)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Turns `id` on or off for both engines, in `agent_dir/web-search.json`: `searchRouting.providers` (the chain) and
 /// `webSearch.allowedProviders` (what the Node engine's chain may name) get the same list, the other keys are kept.
 /// A provider turned back on takes the place [`Provider::ALL`] gives it among the enabled ones; ids the Node engine
@@ -384,6 +407,9 @@ fn want_providers(v: Option<&Value>) -> Vec<Provider> {
 pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result<Vec<Provider>, String> {
     let id = id.trim().to_ascii_lowercase();
     let file = agent_dir.join(WEB_SEARCH_FILE);
+    std::fs::create_dir_all(agent_dir).map_err(|e| e.to_string())?;
+    let _lock =
+        spidair_types::lock_for_write(&file).map_err(|e| format!("web-search.json: cannot lock ({:?})", e.kind()))?;
     let mut config = match std::fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
             .ok()
@@ -392,8 +418,18 @@ pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(serde_json::Map::new()),
         Err(e) => return Err(format!("web-search.json: cannot read ({:?})", e.kind())),
     };
-    let mut named = names_at(&config, &PROVIDERS_KEY)
-        .unwrap_or_else(|| DEFAULT_PROVIDERS.iter().map(|p| p.id().to_owned()).collect());
+    let stored = names_at(&config, &PROVIDERS_KEY).unwrap_or_default();
+    let mut named: Vec<String> = if stored.iter().any(|name| Provider::from_id(name).is_some()) {
+        stored
+    } else {
+        let mut base: Vec<String> = DEFAULT_PROVIDERS.iter().map(|p| p.id().to_owned()).collect();
+        for name in stored {
+            if !base.contains(&name) {
+                base.push(name);
+            }
+        }
+        base
+    };
     named.retain(|name| *name != id);
     if enabled {
         let rank = Provider::from_id(&id).map_or(usize::MAX, rank_of);
@@ -403,7 +439,7 @@ pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result
             .unwrap_or(named.len());
         named.insert(at, id);
     }
-    if named.is_empty() {
+    if !named.iter().any(|name| Provider::from_id(name).is_some()) {
         return Err("at least one web search provider must stay on".to_owned());
     }
     let list = Value::Array(named.iter().cloned().map(Value::String).collect());
@@ -411,8 +447,7 @@ pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result
     set_path(&mut config, &ALLOWED_KEY, list);
     let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
     text.push('\n');
-    std::fs::create_dir_all(agent_dir).map_err(|e| e.to_string())?;
-    std::fs::write(&file, text).map_err(|e| e.to_string())?;
+    replace_private(&file, &text).map_err(|e| e.to_string())?;
     Ok(named
         .iter()
         .filter_map(|name| Provider::from_id(name))
@@ -917,6 +952,89 @@ mod tests {
         // And off again from the default list leaves the two.
         let providers = set_provider_enabled(dir.path(), "parallel-mcp", false).unwrap();
         assert_eq!(providers, vec![Provider::Searxng, Provider::DuckDuckGo]);
+    }
+
+    #[test]
+    fn turning_off_the_only_known_provider_in_an_unknown_list_is_refused() {
+        let dir = with_web_search(r#"{"searchRouting":{"providers":["brave","searxng"]}}"#);
+        assert_eq!(WebSearchSettings::load(dir.path()).providers, vec![Provider::Searxng]);
+        let err = set_provider_enabled(dir.path(), "searxng", false).unwrap_err();
+        assert!(err.contains("at least one web search provider"), "{err}");
+        assert_eq!(
+            WebSearchSettings::load(dir.path()).providers,
+            vec![Provider::Searxng],
+            "SearXNG stays on and DuckDuckGo is not switched on behind the user's back"
+        );
+    }
+
+    #[test]
+    fn turning_on_a_provider_keeps_the_defaults_shown_for_an_unknown_list() {
+        for text in [
+            r#"{"searchRouting":{"providers":["brave"]}}"#,
+            r#"{"searchRouting":{"providers":[]}}"#,
+        ] {
+            let dir = with_web_search(text);
+            assert_eq!(
+                WebSearchSettings::load(dir.path()).providers,
+                vec![Provider::Searxng, Provider::DuckDuckGo],
+                "{text}"
+            );
+            set_provider_enabled(dir.path(), "parallel-mcp", true).unwrap();
+            assert_eq!(
+                WebSearchSettings::load(dir.path()).providers,
+                vec![Provider::Searxng, Provider::DuckDuckGo, Provider::Parallel],
+                "{text}: the providers shown as on stay on"
+            );
+        }
+        // An id only the Node engine routes through stays in the file, once.
+        let dir = with_web_search(r#"{"searchRouting":{"providers":["brave"]}}"#);
+        set_provider_enabled(dir.path(), "parallel-mcp", true).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("web-search.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["searchRouting"]["providers"],
+            serde_json::json!(["searxng", "duckduckgo", "brave", "parallel-mcp"])
+        );
+    }
+
+    fn keep_parsing(path: &Path, done: &std::sync::atomic::AtomicBool) {
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            // Windows may refuse a read while the rename runs; only what was read is judged.
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            assert!(
+                serde_json::from_str::<Value>(&text).is_ok(),
+                "a partial or empty file: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_partial_web_search_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = with_web_search(r#"{"searchRouting":{"providers":["searxng","duckduckgo"]}}"#);
+        let path = dir.path().join("web-search.json");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| keep_parsing(&path, &done));
+            for i in 0..500 {
+                let _ = set_provider_enabled(dir.path(), "duckduckgo", i % 2 == 0);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_web_search_file_stays_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles.json");
+        std::fs::write(&real, "{}").unwrap();
+        let link = dir.path().join("web-search.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_provider_enabled(dir.path(), "parallel-mcp", true).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("parallel-mcp"));
     }
 
     #[test]

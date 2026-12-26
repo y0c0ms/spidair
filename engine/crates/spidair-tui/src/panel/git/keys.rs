@@ -49,12 +49,19 @@ impl GitView {
         }
     }
 
-    /// The paths of a group's entries: what `space` on its header acts on.
+    /// The paths of a group's entries: what `space` on its header acts on (both names of a renamed file).
     pub(super) fn paths(&self, group: Group) -> Vec<String> {
         self.shown(group)
             .into_iter()
-            .filter_map(|index| self.entry(group, index).map(|entry| entry.path.clone()))
+            .flat_map(|index| self.entry_paths(group, index))
             .collect()
+    }
+
+    /// The paths a stage or an unstage of one row takes: the file, and the name it had before a rename.
+    fn entry_paths(&self, group: Group, index: usize) -> Vec<String> {
+        self.entry(group, index)
+            .map(|entry| std::iter::once(&entry.path).chain(&entry.from).cloned().collect())
+            .unwrap_or_default()
     }
 
     /// `space`: stage an untracked or changed row, unstage a staged one, and take a whole group from its header.
@@ -64,11 +71,10 @@ impl GitView {
             Some(Row::Header(group)) => self.stage(self.paths(group)),
             Some(Row::Stashes) => self.start(Some(act::Act::StashPush)),
             Some(Row::File { group, index }) => {
-                let path = self.entry(group, index).map(|entry| entry.path.clone());
-                match (group, path) {
-                    (Group::Staged, Some(path)) => self.unstage(vec![path]),
-                    (_, Some(path)) => self.stage(vec![path]),
-                    _ => false,
+                let paths = self.entry_paths(group, index);
+                match group {
+                    Group::Staged => self.unstage(paths),
+                    Group::Changed | Group::Untracked => self.stage(paths),
                 }
             }
             _ => false,
@@ -97,7 +103,7 @@ impl GitView {
             return false;
         };
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         // `git init` runs in the folder the empty state names; every other write in the repository the status read.
         let repo = match act {
@@ -108,6 +114,22 @@ impl GitView {
             self.error = Some("nothing is read yet: no repository to write to".to_owned());
             return true;
         };
+        self.start_in(repo, act)
+    }
+
+    /// Says which write is in the way, so a key or a confirmed question is not dropped without a word.
+    pub(super) fn say_busy(&mut self) -> bool {
+        if let Some(running) = &self.running {
+            self.warning = Some(format!(
+                "git {} is still running: try again when it is done",
+                running.name()
+            ));
+        }
+        true
+    }
+
+    /// Starts `act` in `repo`. Only for a caller that knows no write runs.
+    pub(super) fn start_in(&mut self, repo: std::path::PathBuf, act: act::Act) -> bool {
         self.error = None;
         self.warning = None;
         self.commit = None;
@@ -151,8 +173,7 @@ impl GitView {
         let remote = self
             .branches
             .as_ref()
-            .and_then(branches::Branches::first_remote)
-            .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+            .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&status.branch));
         let target = BoxTarget {
             from: status.branch.clone(),
             to: status
@@ -193,12 +214,14 @@ impl GitView {
         }
     }
 
-    /// `l`/`enter` on a remote group row: expands or collapses it.
+    /// `l`/`enter` on a remote group row: expands or collapses that remote.
     pub(super) fn toggle_remote(&mut self) -> bool {
-        if !matches!(self.current(), Some(Row::Origin { .. })) {
+        let Some(Row::Origin { remote }) = self.current() else {
             return false;
+        };
+        if !self.remote_open.remove(&remote) {
+            self.remote_open.insert(remote);
         }
-        self.remote_open = !self.remote_open;
         true
     }
 
@@ -238,6 +261,7 @@ impl GitView {
 
     /// `R`: the list of repositories below the active folder, with the cursor on its first row.
     pub(super) fn open_repo_list(&mut self) -> bool {
+        self.leave_panes();
         self.repo_list_open = true;
         self.rescan = true;
         self.cursor = 0;
@@ -352,6 +376,7 @@ impl GitView {
                         act::Act::Discard(vec![path.clone()]),
                         format!("discard the changes to {path}"),
                     ),
+                    Group::Untracked if nested_repo(&path) => return self.refuse_nested(&path),
                     Group::Untracked => (act::Act::Clean(vec![path.clone()]), format!("delete untracked {path}")),
                     Group::Staged => return false,
                 }
@@ -365,10 +390,13 @@ impl GitView {
                 (act::Act::Discard(paths), question)
             }
             Some(Row::Header(Group::Untracked)) => {
-                let paths = self.paths(Group::Untracked);
+                let (nested, paths): (Vec<_>, Vec<_>) = self
+                    .paths(Group::Untracked)
+                    .into_iter()
+                    .partition(|path| nested_repo(path));
                 let question = format!("delete all {} untracked files", paths.len());
                 if paths.is_empty() {
-                    return false;
+                    return nested.first().is_some_and(|path| self.refuse_nested(path));
                 }
                 (act::Act::Clean(paths), question)
             }
@@ -382,6 +410,12 @@ impl GitView {
                 act,
             }],
         });
+        true
+    }
+
+    /// `git clean -f` leaves a repository inside this one alone and says nothing: the red row does.
+    fn refuse_nested(&mut self, path: &str) -> bool {
+        self.error = Some(format!("{path} is a git repository of its own: not deleted from here"));
         true
     }
 
@@ -403,6 +437,10 @@ impl GitView {
             },
             _ => return true,
         };
+        // The question stays up: its answer cannot run yet.
+        if self.running.is_some() {
+            return self.say_busy();
+        }
         let Some(mut confirm) = self.confirm.take() else {
             return true;
         };
@@ -450,9 +488,11 @@ impl GitView {
                 self.message_focus = false;
                 true
             }
-            BoxKey::Submit => self.submit_commit(),
-            BoxKey::SubmitAndPush => {
-                self.push_after_commit = true;
+            // While another write runs neither key starts anything, so neither may leave a push for a later commit.
+            verb @ (BoxKey::Submit | BoxKey::SubmitAndPush) => {
+                if self.running.is_none() {
+                    self.push_after_commit = verb == BoxKey::SubmitAndPush;
+                }
                 self.submit_commit()
             }
             BoxKey::Used | BoxKey::Ignored => true,
@@ -462,7 +502,7 @@ impl GitView {
     /// The commit message's write, started as the one write in flight; a commit needs a message (or an amend).
     pub(super) fn submit_commit(&mut self) -> bool {
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let message = self.message.message().trim().to_owned();
         let (amend, signoff) = self.message.options();
@@ -484,7 +524,7 @@ impl GitView {
     /// The push or pull box's verb, started as the one write in flight.
     pub(super) fn submit_transfer(&mut self) -> bool {
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let Some(boxed) = &self.boxed else {
             return false;
@@ -517,6 +557,11 @@ impl GitView {
     pub(super) fn unstage_all(&mut self) -> bool {
         self.start(Some(act::Act::UnstageAll))
     }
+}
+
+/// Whether an untracked path is a repository of its own: git lists it as one folder (`vendor/lib/`), not by its files.
+fn nested_repo(path: &str) -> bool {
+    path.ends_with('/')
 }
 
 impl GitView {

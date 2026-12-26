@@ -206,6 +206,69 @@ fn config_broken_settings_fall_back_to_defaults() {
     );
 }
 
+/// One value of the wrong type turned the hooks, the budget and plan mode off with everything else.
+#[test]
+fn a_bad_setting_costs_that_setting_only() {
+    let dir = Dir::new();
+    let hook = |command: &str| json!({"type": "command", "command": command});
+    dir.write(
+        "settings.json",
+        &json!({
+            "defaultProvider": "anthropic",
+            "enabledModels": null,
+            "planMode": "yes",
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "bash", "hooks": [hook("first"), {"command": "slow", "timeout": 1.5}, hook("last")]},
+                    {"matcher": 7, "hooks": [hook("lost")]},
+                ],
+                "Stop": null,
+            },
+            "budget": {"run": {"maxTurn": 3, "maxCost": 2.5}, "session": {"maxTurns": 9}},
+        }),
+    );
+    let cfg = dir.config(&[]);
+    let settings = cfg.settings();
+    assert_eq!(settings.default_provider.as_deref(), Some("anthropic"));
+    assert!(settings.plan_mode, "what cannot be read does not turn plan mode off");
+    let commands: Vec<_> = settings
+        .hooks
+        .pre_tool_use
+        .iter()
+        .flat_map(|g| &g.hooks)
+        .map(|h| h.command.as_str())
+        .collect();
+    assert_eq!(commands, ["first", "last"]);
+    assert_eq!(settings.budget.run.max_cost_usd, Some(2.5));
+    assert_eq!(settings.budget.session.max_turns, Some(9));
+    assert!(cfg.unreadable_limit().is_some());
+    let notices = spidair_types::take_startup_notices();
+    for effect in [
+        "`enabledModels` is left out",
+        "plan mode is on",
+        "a part of `hooks` is left out",
+        "a part of `budget` is left out",
+    ] {
+        let named = notices
+            .iter()
+            .filter(|n| n.starts_with(&format!("settings.json: {effect}")));
+        assert_eq!(named.count(), 1, "{effect}: {notices:?}");
+    }
+}
+
+/// A hook of another type has no `command`: it is skipped when it would run, and is no fault of the file.
+#[test]
+fn a_hook_of_another_type_keeps_the_settings() {
+    let dir = Dir::new();
+    dir.write(
+        "settings.json",
+        &json!({"planMode": true, "hooks": {"PreToolUse": [{"hooks": [{"type": "prompt", "prompt": "x"}]}]}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(cfg.settings().plan_mode && cfg.unreadable_limit().is_none());
+    assert_eq!(cfg.settings().hooks.pre_tool_use[0].hooks[0].kind, "prompt");
+}
+
 #[test]
 fn credential_order_auth_json_then_models_json_then_env() {
     let dir = Dir::new();
@@ -271,6 +334,18 @@ fn literal_command_and_escapes() {
     m["providers"]["local"]["authHeader"] = json!(true);
     dir.write("models.json", &m);
     assert!(dir.config(&[]).resolve(Some("tiny")).unwrap().auth_header);
+}
+
+/// Text around the variables stays in its place, a name may start with `_`, and `${...}` that is not a name is kept whole.
+#[test]
+fn a_key_template_keeps_the_text_around_its_variables() {
+    let dir = Dir::new();
+    dir.write("models.json", &local(Some("pre-${A_KEY}-mid-$_B-${not $A_KEY}$9")));
+    let r = dir
+        .config(&[("A_KEY", "aa"), ("_B", "bb")])
+        .resolve(Some("local/tiny"))
+        .unwrap();
+    assert_eq!(key(r.auth.as_ref()), "pre-aa-mid-bb-${not $A_KEY}$9");
 }
 
 #[test]
@@ -362,7 +437,7 @@ fn every_builtin_provider_reads_its_env_key() {
 
 #[test]
 fn unreadable_credential_and_settings_files_are_errors() {
-    for name in ["auth.json", "models.json"] {
+    for name in ["auth.json", "models.json", "models-store.json"] {
         let dir = Dir::new();
         std::fs::create_dir(dir.0.join(name)).unwrap();
         assert!(
@@ -390,6 +465,14 @@ fn opencode_zen_and_go_share_one_stored_key() {
     assert!(cfg.has_auth("opencode") && cfg.has_auth("opencode-go"));
     assert_eq!(key(cfg.auth_for("opencode").unwrap().as_ref()), "console-key");
     assert_eq!(key(cfg.auth_for("opencode-go").unwrap().as_ref()), "console-key");
+    // And the reverse: a Zen login reaches Go.
+    dir.write(
+        "auth.json",
+        &json!({"opencode": {"type": "api_key", "key": "zen-console-key"}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(cfg.has_auth("opencode-go"));
+    assert_eq!(key(cfg.auth_for("opencode-go").unwrap().as_ref()), "zen-console-key");
     // A provider's own key wins over its sibling's.
     dir.write(
         "auth.json",
@@ -501,7 +584,7 @@ fn matching_exact_fuzzy_prefix_and_thinking() {
     );
     // fuzzy: aliases before dated ids, then the highest id
     assert_eq!(id("sonnet-4-5").0, "anthropic/claude-sonnet-4-5");
-    assert_eq!(id("opus").0, "anthropic/claude-opus-5-5");
+    assert_eq!(id("opus").0, "anthropic/claude-opus-5-6");
     assert_eq!(id("anthropic/haiku").0, "anthropic/claude-haiku-5-5");
     assert_eq!(id("Tiny Local").0, "local/tiny");
     // thinking suffix; settings default; non-reasoning models are off
@@ -540,6 +623,68 @@ fn same_id_on_two_providers() {
             .to_string()
             .contains("LOCAL_KEY")
     );
+}
+
+/// The gateway `router` lists a model under the name `team/chat`, which is also how the model `chat` of provider `team` is
+/// written.
+#[test]
+fn a_provider_and_model_name_goes_to_the_gateway_with_that_id_only_when_the_provider_has_no_key() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {
+            "team": {"baseUrl": "http://t/v1", "api": "openai-completions", "apiKey": "$TEAM_KEY",
+                     "models": [{"id": "chat"}]},
+            "router": {"baseUrl": "http://r/v1", "api": "openai-completions", "apiKey": "$ROUTER_KEY",
+                       "models": [{"id": "team/chat"}]}}}),
+    );
+    let id = |env: &[(&str, &str)]| {
+        let r = dir.config(env).resolve(Some("team/chat")).unwrap();
+        (r.model.provider, r.model.id)
+    };
+    assert_eq!(
+        id(&[("TEAM_KEY", "t"), ("ROUTER_KEY", "r")]),
+        ("team".into(), "chat".into())
+    );
+    assert_eq!(id(&[("ROUTER_KEY", "r")]), ("router".into(), "team/chat".into()));
+    // With no key at all the provider that was named is the one the error is about.
+    let err = dir.config(&[]).resolve(Some("team/chat")).unwrap_err().to_string();
+    assert!(err.contains("TEAM_KEY"), "{err}");
+}
+
+/// Openrouter's own `openrouter/auto`: its id starts with the provider's name, and another id also contains `auto`.
+#[test]
+fn an_id_that_starts_with_its_providers_name_is_matched_whole_before_a_part_of_another() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"openrouter": {"baseUrl": "http://o/v1", "api": "openai-completions", "apiKey": "k",
+            "models": [{"id": "openrouter/auto"}, {"id": "switchpoint/auto-router"}]}}}),
+    );
+    let r = dir.config(&[]).resolve(Some("openrouter/auto")).unwrap();
+    assert_eq!(r.model.id, "openrouter/auto");
+}
+
+/// Of the providers `acme` and `acme/eu`, `acme/eu/m1` names the second, whichever was registered first.
+#[test]
+fn the_longest_provider_name_that_fits_is_the_one_meant() {
+    let provider =
+        json!({"baseUrl": "http://a/v1", "api": "openai-completions", "apiKey": "k", "models": [{"id": "m1"}]});
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"acme": provider, "acme/eu": provider}}),
+    );
+    let r = dir.config(&[]).resolve(Some("acme/eu/m1")).unwrap();
+    assert_eq!(r.model.provider, "acme/eu");
+
+    let dir = Dir::new();
+    dir.write("models.json", &json!({"providers": {"acme/eu": provider}}));
+    let mut cfg = dir.config(&[]);
+    let short = spidair_config::external_model("acme", &json!({"id": "m1"})).unwrap();
+    cfg.register_external("acme", vec![short]);
+    assert_eq!(cfg.resolve(Some("acme/eu/m1")).unwrap().model.provider, "acme/eu");
+    assert_eq!(cfg.resolve(Some("acme/m1")).unwrap().model.provider, "acme");
 }
 
 #[test]
@@ -635,6 +780,49 @@ fn models_store_overlay_and_overrides() {
 
     dir.write("models.json", &json!({"providers": {"bad": {"models": [{"id": "m"}]}}}));
     assert!(Config::load(AgentDir::new(&dir.0), Env::fixed::<&str, &str>([])).is_err());
+}
+
+/// A model added to a built-in provider that speaks several APIs is called where its kind is served: the API of the
+/// built-in model it replaces, else the address of the API it names, else chat completions.
+#[test]
+fn a_model_added_to_a_builtin_provider_takes_the_address_of_its_api() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"opencode-go": {"models": [
+            {"id": "glm-5.3"}, {"id": "team-claude", "api": "anthropic-messages"}, {"id": "team-chat"}]}}}),
+    );
+    let cfg = dir.config(&[]);
+    let wire = |id: &str| {
+        let model = cfg.resolve(Some(&format!("opencode-go/{id}"))).unwrap().model;
+        (model.api, model.base_url)
+    };
+    let chat = (
+        "openai-completions".to_owned(),
+        "https://opencode.ai/inference/go/openai/v1".to_owned(),
+    );
+    let claude = (
+        "anthropic-messages".to_owned(),
+        "https://opencode.ai/inference/go/anthropic".to_owned(),
+    );
+    assert_eq!(wire("glm-5.3"), chat);
+    assert_eq!(wire("team-claude"), claude);
+    assert_eq!(wire("team-chat"), chat);
+}
+
+/// `anthropic-api` is the Anthropic catalog a second time, for a key billed to the API balance.
+#[test]
+fn anthropic_api_offers_the_anthropic_models_and_no_others() {
+    let cfg = Dir::new().config(&[]);
+    let ids = |provider: &str| -> Vec<String> {
+        let of = cfg.models().iter().filter(|m| m.provider == provider);
+        of.map(|m| m.id.clone()).collect()
+    };
+    let api = ids("anthropic-api");
+    assert!(api.iter().any(|id| id == "claude-haiku-5-5"), "{api:?}");
+    assert_eq!(api, ids("anthropic"));
+    let haiku = cfg.resolve(Some("anthropic-api/claude-haiku-5-5")).unwrap().model;
+    assert_eq!(haiku.base_url, "https://api.anthropic.com");
 }
 
 /// The `subagent` capability of the models `models_store_overlay_and_overrides` wrote: `false` on the model whose own
@@ -793,6 +981,29 @@ fn reread_models_reads_the_file_a_subagent_write_changed() {
     );
 }
 
+/// A discovered provider that also has an entry in `models.json`: its list is the discovered one, once.
+#[tokio::test]
+async fn a_provider_registered_at_run_time_is_not_listed_again_from_the_file() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"acme": {"api": "openai-completions", "baseUrl": "http://acme", "apiKey": "k",
+                                        "models": [{"id": "one"}, {"id": "gone"}]}}}),
+    );
+    let mut config = dir.config(&[]);
+    let mut found = config.resolve(Some("acme/one")).unwrap().model;
+    found.name = "One, as the server lists it".into();
+    config.set_discovered("acme", vec![found.clone()]);
+
+    let of_acme = |models: Vec<spidair_types::Model>| -> Vec<spidair_types::Model> {
+        models.into_iter().filter(|m| m.provider == "acme").collect()
+    };
+    assert_eq!(of_acme(config.reread_models().unwrap()), [found.clone()]);
+    let (models, errors) = config.refresh_models(&[]).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(of_acme(models), [found]);
+}
+
 /// The `/model` panel's refresh re-reads `models.json`: a model the operator added while the session runs shows up,
 /// one they removed goes, and a file that no longer parses is named in the errors while the list stays as it was.
 #[tokio::test]
@@ -909,6 +1120,33 @@ async fn refresh_models_names_each_source_that_failed() {
     assert!(models.iter().all(|m| m.provider != "openai"));
 }
 
+/// One bad answer does not empty a provider: the refresh names the failure and keeps the models the panel shows for it.
+#[tokio::test]
+async fn a_provider_that_fails_on_a_refresh_keeps_the_models_it_had() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let models = || Mock::given(method("GET")).and(path("/v1/models"));
+    models()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "opus-latest"}]})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    models().respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    let dir = Dir::new();
+    dir.write("models.json", &local(Some("k")));
+    let mut config = dir.with_discovery(&server.uri(), "omniroute");
+    config.discover_models().await;
+    let before: Vec<spidair_types::Model> = config.available().into_iter().cloned().collect();
+
+    let (models, errors) = config.refresh_models(&before).await;
+    assert_eq!(errors, ["omniroute: 401"]);
+    let mut ids: Vec<String> = models.iter().map(|m| format!("{}/{}", m.provider, m.id)).collect();
+    ids.sort();
+    assert_eq!(ids, ["local/qwen-big", "local/tiny", "omniroute/opus-latest"]);
+}
+
 #[tokio::test]
 async fn discovery_is_off_without_the_catalog_variable() {
     let dir = Dir::new();
@@ -947,6 +1185,23 @@ fn enabled_ids_globs_match_provider_slash_id_or_the_id_alone() {
     assert_eq!(ids("*b?g"), ["local/qwen-big"]);
     assert_eq!(ids("qwen*"), ["local/qwen-big"]);
     assert_eq!(ids("*x*"), ["*x*"], "no model matches: the pattern is kept as written");
+}
+
+/// A gateway may list a route such as `openai/*` as a model id: `*` in an id is a character like any other for `?`.
+#[test]
+fn a_glob_matches_an_id_that_ends_in_a_star() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"gateway": {"baseUrl": "http://g/v1", "api": "openai-completions", "apiKey": "k",
+                                           "models": [{"id": "openai/*"}, {"id": "qwen"}]}}}),
+    );
+    let cfg = dir.config(&[]);
+    let models: Vec<&spidair_types::Model> = cfg.models().iter().filter(|m| m.provider == "gateway").collect();
+    assert_eq!(
+        spidair_config::enabled_ids(&["open*?".to_owned()], &models),
+        ["gateway/openai/*"]
+    );
 }
 
 /// The built-in catalog lists its providers (Anthropic among them) and no empty id.

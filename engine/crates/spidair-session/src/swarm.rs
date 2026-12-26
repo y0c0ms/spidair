@@ -14,7 +14,8 @@ const SWARM_ENTRY: &str = "subagents-tree.mode";
 impl Session {
     /// The swarm mode stored last on the current branch: `true` for Leads. Simple (`false`) when none is stored.
     pub fn leads_mode(&self) -> bool {
-        let Ok(entries) = self.path_entries() else {
+        // By name through the index: a resume asks this, and parsing the whole path for it held the file in memory.
+        let Ok(entries) = self.path_named(&[], &[SWARM_ENTRY], false) else {
             return false;
         };
         entries

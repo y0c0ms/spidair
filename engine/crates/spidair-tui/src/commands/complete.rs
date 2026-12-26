@@ -55,6 +55,8 @@ pub struct Completion {
     matches: Vec<&'static Command>,
     /// Highlighted position in `matches`.
     selected: usize,
+    /// Up or Down moved the highlight: the operator chose the name.
+    chosen: bool,
     /// Esc closed the list for this text.
     hidden: bool,
     /// Tab or Enter waiting for the app.
@@ -73,6 +75,7 @@ impl Completion {
         text.clone_into(&mut self.text);
         self.cursor = cursor;
         self.selected = 0;
+        self.chosen = false;
         (self.token, self.matches) = match name_token(text, cursor) {
             Some((token, typed)) => {
                 let at_start = token.start == 0;
@@ -80,6 +83,11 @@ impl Completion {
             }
             None => (0..0, Vec::new()),
         };
+    }
+
+    /// Closes the list until the text changes, as Esc does.
+    pub fn hide(&mut self) {
+        self.hidden = true;
     }
 
     /// True while the list is shown.
@@ -160,16 +168,28 @@ impl Component for Completion {
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let len = self.matches.len();
         let name = self.matches[self.selected].name;
+        // Mid-line a `/` is often only a slash (`df -h /`): there Enter takes a name that was typed whole or chosen with
+        // the arrows, and otherwise sends the line as it is.
+        let meant = self.token.start == 0
+            || self.chosen
+            || slice_or_empty(&self.text, self.token.start + 1..self.token.end) == name;
         match key.code {
-            KeyCode::Up => self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 },
-            KeyCode::Down => self.selected = (self.selected + 1) % len,
+            KeyCode::Up => {
+                self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 };
+                self.chosen = true;
+            }
+            KeyCode::Down => {
+                self.selected = (self.selected + 1) % len;
+                self.chosen = true;
+            }
             KeyCode::Tab if plain => {
                 self.accept = Some(Accept::Fill {
                     name,
                     token: self.token.clone(),
                 });
             }
-            KeyCode::Enter if plain => {
+            // Enter alone: Shift+Enter is the editor's newline, with the list open too.
+            KeyCode::Enter if key.modifiers.is_empty() && meant => {
                 self.accept = Some(Accept::Submit {
                     name,
                     token: self.token.clone(),
@@ -397,6 +417,7 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
+                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -418,6 +439,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
+                "skills",
                 "tree",
                 "revert",
                 "compact",
@@ -449,6 +471,7 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
+                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -470,6 +493,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
+                "skills",
                 "tree",
                 "revert",
                 "compact",
@@ -628,6 +652,23 @@ mod tests {
     }
 
     #[test]
+    fn up_moves_the_highlight_back_by_one() {
+        let mut c = Completion::default();
+        c.set_text("/", 1);
+        let second = names(&c)[1];
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+            c.handle_key(key(code));
+        }
+        assert_eq!(
+            c.take_accept(),
+            Some(Accept::Submit {
+                name: second,
+                token: 0..1
+            })
+        );
+    }
+
+    #[test]
     fn a_mid_line_token_is_completed_in_place() {
         let mut c = Completion::default();
         c.set_text("use /lo until", 7);
@@ -640,13 +681,16 @@ mod tests {
                 token: 4..7
             })
         );
+        // Enter takes a name typed whole; half a name mid-line is the sentence's, and Enter is the editor's.
         c.set_text("use /lo until", 7);
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Handled::Ignored);
+        c.set_text("use /loop until", 9);
         c.handle_key(key(KeyCode::Enter));
         assert_eq!(
             c.take_accept(),
             Some(Accept::Submit {
                 name: "loop",
-                token: 4..7
+                token: 4..9
             })
         );
     }

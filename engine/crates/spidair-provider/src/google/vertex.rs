@@ -28,7 +28,7 @@ impl Provider for Vertex {
         let model = req.model.clone();
         let body = match wire::request_body(&req, &model) {
             Ok(b) => b,
-            Err(e) => return crate::http::start::<super::Chunks>(&self.client, Err(e), model, cancel),
+            Err(e) => return crate::http::start::<super::Chunks>(&self.client, Err(e), model, None, cancel),
         };
         let (secret, _) = self.auth.parts();
         let value = format!("Bearer {secret}");
@@ -44,6 +44,7 @@ impl Provider for Vertex {
             body: &body,
             unwrap: unwrapped,
             fallback_url: None,
+            longest_wait: req.longest_wait,
         };
         reword_unauthorized(
             stream_gemini(&self.client, &call, req.model.clone(), cancel),

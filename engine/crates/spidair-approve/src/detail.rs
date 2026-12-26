@@ -10,8 +10,9 @@ use similar::TextDiff;
 
 /// Files over this size are not read for the diff.
 const MAX_FILE: u64 = 1 << 20;
-/// Lines the question shows; the rest are counted in a last line.
-const MAX_LINES: usize = 24;
+/// Lines of a diff that the question shows; the rest are counted in a last line. The dialog pages through them. A command has
+/// no limit: whoever says yes to it must be able to read its end.
+const MAX_DIFF_LINES: usize = 2000;
 /// Unchanged lines kept around each change.
 const CONTEXT: usize = 2;
 
@@ -20,8 +21,8 @@ const CONTEXT: usize = 2;
 pub(crate) fn detail(cwd: &Path, summary: &str, tool: &str, args: &Value) -> String {
     let lines: Vec<String> = match tool {
         "bash" => text_of(args, "command").lines().map(str::to_owned).collect(),
-        "edit" => edit_lines(cwd, args),
-        "write" => write_lines(cwd, args),
+        "edit" => cap(edit_lines(cwd, args)),
+        "write" => cap(write_lines(cwd, args)),
         _ => vec![summary.to_owned()],
     };
     let lines = if lines.is_empty() {
@@ -29,7 +30,7 @@ pub(crate) fn detail(cwd: &Path, summary: &str, tool: &str, args: &Value) -> Str
     } else {
         lines
     };
-    cap(lines).join("\n")
+    lines.join("\n")
 }
 
 /// The file as it is now.
@@ -141,12 +142,12 @@ fn path_of(args: &Value) -> String {
     args.get("path").and_then(Value::as_str).unwrap_or("?").to_owned()
 }
 
-/// The first [`MAX_LINES`] lines, and a line counting the rest.
+/// The first [`MAX_DIFF_LINES`] lines, and a line counting the rest.
 fn cap(mut lines: Vec<String>) -> Vec<String> {
-    if lines.len() > MAX_LINES {
-        let more = lines.len() - MAX_LINES;
-        lines.truncate(MAX_LINES);
-        lines.push(format!("… {more} more lines"));
+    if lines.len() > MAX_DIFF_LINES {
+        let more = lines.len() - MAX_DIFF_LINES;
+        lines.truncate(MAX_DIFF_LINES);
+        lines.push(format!("… {more} more lines, not shown here"));
     }
     lines
 }
@@ -250,15 +251,100 @@ mod tests {
     }
 
     #[test]
-    fn other_tools_show_the_summary_and_long_details_are_counted() {
+    fn other_tools_show_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             detail(dir.path(), "tool `subagent`", "subagent", &json!({"secret": "x"})),
             "tool `subagent`"
         );
-        let long = json!({"command": (0..40).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n")});
-        let text = detail(dir.path(), "bash `…`", "bash", &long);
-        assert_eq!(text.lines().count(), MAX_LINES + 1);
-        assert!(text.ends_with("… 16 more lines"), "{text}");
+    }
+
+    /// A path below a file is no new file: the write fails, and the operator is not told that a file is created.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_below_a_file_is_not_shown_as_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        file(&dir, "a.rs", "x\n");
+        let write = json!({"path": "a.rs/b.rs", "content": "y"});
+        let text = detail(dir.path(), "s", "write", &write);
+        assert!(
+            text.contains("the current text is not shown (Not a directory"),
+            "{text}"
+        );
+        let edit = json!({"path": "a.rs/b.rs", "oldText": "x", "newText": "y"});
+        let text = detail(dir.path(), "s", "edit", &edit);
+        assert!(
+            text.starts_with("edit `a.rs/b.rs`: the file cannot be read (Not a directory"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_file_of_one_mebibyte_is_compared_and_a_larger_one_is_said_to_be_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut content = "x".repeat(1_048_576);
+        file(&dir, "big.txt", &content);
+        let args = json!({"path": "big.txt", "content": content});
+        assert_eq!(
+            detail(dir.path(), "s", "write", &args),
+            "write `big.txt` (1 lines):\nno change"
+        );
+        content.push('x');
+        file(&dir, "big.txt", &content);
+        let text = detail(dir.path(), "s", "write", &json!({"path": "big.txt", "content": "y"}));
+        assert!(text.contains("the current text is not shown (over 1 MiB)"), "{text}");
+    }
+
+    /// The edit tool refuses an empty `oldText`: the preview must not show its new text as added.
+    #[test]
+    fn an_empty_old_text_would_fail_and_adds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        file(&dir, "a.rs", "x\n");
+        let args = json!({"path": "a.rs", "edits": [{"oldText": "", "newText": "y"}]});
+        assert_eq!(
+            detail(dir.path(), "s", "edit", &args),
+            "edit `a.rs`:\n1 oldText not found in the file: the edit would fail\nno change"
+        );
+    }
+
+    #[test]
+    fn the_top_level_pair_is_an_edit_and_no_edits_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        file(&dir, "a.rs", "x\n");
+        let shown = |args: Value| detail(dir.path(), "s", "edit", &args);
+        assert_eq!(
+            shown(json!({"path": "a.rs", "oldText": "x", "newText": "y"})),
+            "edit `a.rs`:\n@@ -1 +1 @@\n-x\n+y"
+        );
+        assert_eq!(
+            shown(json!({"path": "a.rs", "newText": "y"})),
+            "edit `a.rs`:\n1 oldText not found in the file: the edit would fail\nno change",
+            "half a pair is an edit that fails"
+        );
+        assert_eq!(shown(json!({"path": "a.rs"})), "edit `a.rs`:\nno change");
+    }
+
+    /// It was cut after 24 lines, and the last one is the one that matters here.
+    #[test]
+    fn a_long_command_is_shown_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!("{}\nrm -rf ~/data", vec!["echo ok"; 3000].join("\n"));
+        assert_eq!(detail(dir.path(), "s", "bash", &json!({"command": command})), command);
+    }
+
+    #[test]
+    fn a_diff_of_thousands_of_lines_is_cut_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |lines: usize| {
+            let content = vec!["l"; lines].join("\n");
+            detail(dir.path(), "s", "write", &json!({"path": "new.md", "content": content}))
+        };
+        // The header, the hunk line and git's note about the end of the file are lines, too.
+        let fits = write(MAX_DIFF_LINES - 3);
+        assert_eq!(fits.lines().count(), MAX_DIFF_LINES);
+        assert!(!fits.contains("not shown"), "{fits}");
+        let cut = write(MAX_DIFF_LINES);
+        assert_eq!(cut.lines().count(), MAX_DIFF_LINES + 1);
+        assert!(cut.ends_with("\n… 3 more lines, not shown here"), "{cut}");
     }
 }

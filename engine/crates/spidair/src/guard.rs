@@ -30,7 +30,7 @@ const ROOT_OR_HOME: &str = "rm.recursive-force-root-or-home";
 /// A secret rule refuses the attempts of one call below this count, and asks from it on.
 const SECRET_ASKS_FROM: u32 = 3;
 
-/// Files a question nobody can answer (away mode) into the session's Inbox. A failure to file is logged; the call is
+/// Files a question nobody can answer (away mode) into the session's inbox (the Todo tab's Needs you). A failure to file is logged; the call is
 /// refused either way.
 pub type InboxSink = Arc<dyn Fn(String) -> spidair_types::Result<()> + Send + Sync>;
 
@@ -74,7 +74,7 @@ impl GuardHook {
     fn guard(&self, tool: &str, args: &Value) -> Result<(), String> {
         match self.verdict(tool, args) {
             Verdict::Allow => Ok(()),
-            Verdict::Block { rule, reason, .. } => Err(refusal(rule, &reason)),
+            Verdict::Block { rule, reason, also, .. } => Err(refusal(rule, &reason, &also)),
         }
     }
 
@@ -92,15 +92,21 @@ impl GuardHook {
             args,
             rule,
             reason,
-            target,
+            also,
+            ..
         } = *call;
-        let refused = refusal(rule, reason);
+        let rules = || std::iter::once(rule).chain(also.iter().map(|(rule, _)| *rule));
+        let is = |class: RuleClass| rules().any(|rule| rule_class(rule) == class);
+        let refused = refusal(rule, reason, also);
         let subject = subject(args);
         let attempt = format!("{tool} {}", normalised(&subject));
-        let asks = match rule_class(rule) {
-            RuleClass::Refuse => false,
-            RuleClass::Destructive => true,
-            RuleClass::Secret => self.approver.count_attempt(&attempt) >= SECRET_ASKS_FROM,
+        // One answer is for the whole command, so the strictest of its rules decides how it is asked.
+        let asks = if is(RuleClass::Refuse) {
+            false
+        } else if is(RuleClass::Secret) {
+            self.approver.count_attempt(&attempt) >= SECRET_ASKS_FROM
+        } else {
+            true
         };
         if !asks {
             return Err(refused);
@@ -115,18 +121,19 @@ impl GuardHook {
             return Err(refused);
         };
         let home = self.cx.read().unwrap_or_else(PoisonError::into_inner).home.clone();
-        let offers_session = rule_class(rule) == RuleClass::Destructive && rule != ROOT_OR_HOME;
+        let offers_session = !is(RuleClass::Secret) && rules().all(|rule| rule != ROOT_OR_HOME);
         let key = Key {
             tool: GRANT_TOOL.to_owned(),
-            pattern: format!("{rule} {attempt}"),
+            // The text as written: a line break where the granted command had a space (after a `#`, say) is another command.
+            pattern: format!("{rule} {tool} {subject}"),
         };
         let req = AskRequest {
             tool: tool.to_owned(),
             pattern: key.pattern.clone(),
             summary: format!("{tool} `{subject}` ({rule})"),
-            detail: question_detail(rule, reason, &subject, target, &home),
+            detail: question_detail(call, &subject, &home),
             offers_session,
-            deny_focused: rule == ROOT_OR_HOME,
+            deny_focused: rules().any(|rule| rule == ROOT_OR_HOME),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -180,6 +187,17 @@ impl GuardHook {
         self.extra.iter().fold(out, |out, member| member.after(tool, out))
     }
 
+    /// Redacts `text` with the known values as they are now, re-reading the working directory's and home's
+    /// credential files first (so a `.env` written during the session is hidden).
+    pub fn redact(&self, text: &str) -> String {
+        self.learn_credentials();
+        self.secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redact(text)
+            .into_owned()
+    }
+
     /// Learns the values of the credential files in the working directory and home as they are now.
     fn learn_credentials(&self) {
         let files = {
@@ -199,7 +217,12 @@ impl ToolHook for GuardHook {
         Box::pin(async move {
             let asked = match self.verdict(&tool, &args) {
                 Verdict::Allow => false,
-                Verdict::Block { rule, reason, target } => {
+                Verdict::Block {
+                    rule,
+                    reason,
+                    target,
+                    also,
+                } => {
                     let call = BlockedCall {
                         id: &id,
                         tool: &tool,
@@ -207,13 +230,15 @@ impl ToolHook for GuardHook {
                         rule,
                         reason: &reason,
                         target: target.as_deref(),
+                        also: &also,
                     };
                     self.ask_operator(&call).await?;
                     true
                 }
             };
-            // A call the operator allowed in a guard question is the operator's answer: no second question for it.
-            if !asked {
+            // A call the operator allowed in a guard question is the operator's answer: no second question for it. Only a
+            // change of the agent's own files is a question of its own, which the guard's does not mention.
+            if !asked || self.approver.changes_agent_file(&tool, &args) {
                 self.approver.check(&tool, &args, self.bridge.as_deref()).await?;
             }
             for member in &self.extra {
@@ -352,14 +377,20 @@ struct BlockedCall<'a> {
     rule: &'static str,
     reason: &'a str,
     target: Option<&'a Path>,
+    /// The other rules the call breaks, with their messages.
+    also: &'a [(&'static str, Cow<'static, str>)],
 }
 
-/// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <attempt>")` in the approver's grants.
+/// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <tool> <text>")` in the approver's grants.
 const GRANT_TOOL: &str = "guard";
 
 /// The refusal the model gets for a blocked call.
-fn refusal(rule: &str, reason: &str) -> String {
-    format!("Blocked by the command guard ({rule}): {reason}")
+fn refusal(rule: &str, reason: &str, also: &[(&str, Cow<'_, str>)]) -> String {
+    let mut text = format!("Blocked by the command guard ({rule}): {reason}");
+    for (rule, reason) in also {
+        let _ = write!(text, " Also ({rule}): {reason}");
+    }
+    text
 }
 
 /// What the call acts on: its command, or its path.
@@ -376,10 +407,10 @@ fn normalised(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The dialog's detail: the command, the rule and its reason, and for a root-or-home delete what it removes.
-fn question_detail(rule: &str, reason: &str, subject: &str, target: Option<&Path>, home: &Path) -> String {
-    let mut lines = vec![subject.to_owned(), format!("Rule {rule}: {reason}")];
-    if let Some(target) = target {
+/// The dialog's detail: the command, each rule it breaks with its reason, and for a root-or-home delete what it removes.
+fn question_detail(call: &BlockedCall<'_>, subject: &str, home: &Path) -> String {
+    let mut lines = vec![subject.to_owned(), format!("Rule {}: {}", call.rule, call.reason)];
+    if let Some(target) = call.target {
         let what = if target == Path::new("/") {
             "the filesystem root"
         } else if target == home {
@@ -389,6 +420,8 @@ fn question_detail(rule: &str, reason: &str, subject: &str, target: Option<&Path
         };
         lines.push(format!("It deletes everything under {}: {what}.", target.display()));
     }
+    let also = call.also.iter();
+    lines.extend(also.map(|(rule, reason)| format!("Also in this command, rule {rule}: {reason}")));
     lines.join("\n")
 }
 
@@ -575,6 +608,39 @@ mod tests {
         assert_eq!(questions.asked(), 2, "allow once is for one call");
     }
 
+    /// One answer allows the whole command, so the question is about the worst of it and lists the rest.
+    #[tokio::test]
+    async fn a_question_about_several_rules_is_about_the_worst_and_names_all() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git stash drop; rm -rf ~"))
+            .await
+            .expect("allowed");
+        let shown = questions.last();
+        assert!(shown.deny_focused && !shown.offers_session, "{shown:?}");
+        assert!(
+            shown.summary.ends_with("(rm.recursive-force-root-or-home)"),
+            "{}",
+            shown.summary
+        );
+        for part in [": your home folder.", "Also in this command, rule git.stash-drop: "] {
+            assert!(shown.detail.contains(part), "{}", shown.detail);
+        }
+        // A secret in it keeps its two refusals.
+        let err = run_call(
+            hook.as_ref(),
+            "call-2",
+            "bash",
+            &bash_call("git reset --hard; cat .env"),
+        )
+        .await
+        .expect_err("refused");
+        assert!(
+            err.contains("(secret.file)") && err.contains("Also (git.reset-hard)"),
+            "{err}"
+        );
+        assert_eq!(questions.asked(), 1);
+    }
+
     /// Deny refuses the call with the guard's refusal text, as the refusal was before the question.
     #[tokio::test]
     async fn deny_returns_the_guards_refusal_as_today() {
@@ -603,22 +669,24 @@ mod tests {
         assert!(!err.contains("Denied by the user"), "{err}");
     }
 
-    /// "Allow for this session" keeps the rule and the normalised command: the same command with other spacing runs
-    /// without a question, another command asks again.
+    /// "Allow for this session" keeps the rule and the command as written: the same text runs without a question, any
+    /// other text asks again, also one that differs only in a line break (which can end a comment).
     #[tokio::test]
-    async fn allow_for_this_session_keeps_the_rule_and_the_normalised_command() {
+    async fn allow_for_this_session_keeps_the_rule_and_the_command_as_written() {
         let (hook, questions) = questioned(Answer::AllowSession, Mode::Ask, None);
-        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+        let granted = bash_call("git reset --hard # then rm -rf ~/data");
+        run_call(hook.as_ref(), "call-1", "bash", &granted)
             .await
             .expect("allowed");
-        run_call(hook.as_ref(), "call-2", "bash", &bash_call("git  reset   --hard"))
+        run_call(hook.as_ref(), "call-2", "bash", &granted)
             .await
             .expect("the same command runs under the session grant");
         assert_eq!(questions.asked(), 1);
-        run_call(hook.as_ref(), "call-3", "bash", &bash_call("git reset --hard HEAD~1"))
+        let broken = bash_call("git reset --hard #\nthen rm -rf ~/data");
+        run_call(hook.as_ref(), "call-3", "bash", &broken)
             .await
             .expect("allowed again");
-        assert_eq!(questions.asked(), 2, "another command is another question");
+        assert_eq!(questions.asked(), 2, "the line break makes another command");
     }
 
     /// The home folder and the filesystem root are asked with what they delete, the question starts on Deny, and no

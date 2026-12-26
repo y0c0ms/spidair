@@ -138,6 +138,17 @@ async fn a_shell_write_of_the_models_file_asks_and_a_read_does_not() {
     assert_eq!(fake.asked(), 1, "a read of it runs");
 }
 
+/// What a host asks before it takes an earlier answer for a call: these take one of their own.
+#[test]
+fn a_change_of_an_agent_file_is_told_from_another_write() {
+    let app = session(Mode::Yolo);
+    let (tool, args) = edit_models();
+    assert!(app.changes_agent_file(tool, &args));
+    assert!(app.changes_agent_file("bash", &json!({"command": "rm ~/.config/spidair/agent/models.json"})));
+    assert!(!app.changes_agent_file("bash", &json!({"command": "rm notes.txt"})));
+    assert!(!app.changes_agent_file("edit", &json!({"path": "src/main.rs", "edits": []})));
+}
+
 /// A write to a file that is not the agent's own: no config question, so the mode decides as it always did.
 #[tokio::test]
 async fn a_write_elsewhere_does_not_ask_the_config_question() {

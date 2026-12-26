@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 use spidair_agent::{CompactOutcome, Compaction};
@@ -26,6 +27,9 @@ use crate::skills::config_path;
 const NAMESPACE: &str = "cache-control";
 const WARN: &str = "warn";
 const ASK_AFTER_IDLE: &str = "askAfterIdle";
+const UNATTENDED_MINUTES: &str = "unattendedMinutes";
+/// `cache-control.unattendedMinutes` when it is not set.
+const UNATTENDED_DEFAULT: Duration = Duration::from_mins(5);
 
 /// The notifier that shows each bust as a warning notice on the TUI, or `None` when `cache-control.warn` is false.
 pub(crate) fn warning(env: &Env, ui: &UnboundedSender<UiRequest>) -> Option<BustNotifier> {
@@ -98,11 +102,29 @@ pub(crate) fn ask_after_idle_enabled(env: &Env) -> bool {
     setting_enabled(env, NAMESPACE, ASK_AFTER_IDLE)
 }
 
+/// `cache-control.unattendedMinutes` (default 5; a part of a minute is allowed): with no key pressed for so long nobody is
+/// there, and a question whose answer only saves money is answered with its cheap choice (see
+/// `interactive::money_question`). A value that is no positive number is the default.
+pub(crate) fn unattended_after(env: &Env) -> Duration {
+    setting(env, NAMESPACE, UNATTENDED_MINUTES)
+        .and_then(|value| value.as_f64())
+        .filter(|minutes| *minutes > 0.0)
+        .and_then(|minutes| Duration::try_from_secs_f64(minutes * 60.0).ok())
+        .unwrap_or(UNATTENDED_DEFAULT)
+}
+
 /// A boolean of `namespace_name` in the user settings, else in the config file, else true; as [`warn_enabled`] reads it.
 pub(crate) fn setting_enabled(env: &Env, namespace_name: &str, key: &str) -> bool {
+    setting(env, namespace_name, key)
+        .as_ref()
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// The value of `namespace_name`'s `key` in the user settings, else in the config file.
+fn setting(env: &Env, namespace_name: &str, key: &str) -> Option<Value> {
     let user = namespace(&user_settings_path(env), namespace_name).and_then(|mut m| m.remove(key));
-    let value = user.or_else(|| namespace(&config_path(env), namespace_name)?.remove(key));
-    value.as_ref().and_then(Value::as_bool).unwrap_or(true)
+    user.or_else(|| namespace(&config_path(env), namespace_name)?.remove(key))
 }
 
 /// `compaction` as the agent calls it, with the previous request forgotten in `stats` after each compaction that
@@ -238,6 +260,29 @@ mod tests {
             Some(r#"{"cache-control":{"warn":true}}"#),
             None
         )));
+    }
+
+    #[test]
+    fn nobody_is_there_after_five_minutes_unless_a_file_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let after = |config: Option<&str>, user: Option<&str>| {
+            let text = |minutes: &str| format!(r#"{{"cache-control":{{"unattendedMinutes":{minutes}}}}}"#);
+            unattended_after(&env_with(
+                dir.path(),
+                config.map(text).as_deref(),
+                user.map(text).as_deref(),
+            ))
+        };
+        assert_eq!(after(None, None), Duration::from_mins(5));
+        assert_eq!(after(Some("10"), None), Duration::from_mins(10));
+        assert_eq!(
+            after(Some("10"), Some("0.5")),
+            Duration::from_secs(30),
+            "the user's file wins"
+        );
+        for bad in ["0", "-1", "\"soon\"", "1e300"] {
+            assert_eq!(after(None, Some(bad)), Duration::from_mins(5), "{bad}");
+        }
     }
 
     #[test]

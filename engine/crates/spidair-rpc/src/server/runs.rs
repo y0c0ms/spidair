@@ -25,7 +25,14 @@ pub(crate) fn user_message(text: String, images: Option<Vec<ImageContent>>) -> U
         return UserMessage::new(text);
     }
     let mut blocks = vec![ContentBlock::text(text)];
-    blocks.extend(images.into_iter().map(ContentBlock::Image));
+    blocks.extend(
+        images
+            .into_iter()
+            .map(|image| match spidair_image::fit_base64(&image.data, &image.mime_type) {
+                Some((data, mime)) => ContentBlock::image(data, mime),
+                None => ContentBlock::text("[Image omitted: it is over the size limit and could not be scaled.]"),
+            }),
+    );
     UserMessage::new(blocks)
 }
 
@@ -43,15 +50,23 @@ pub(crate) fn prompt(
         cx.fail(id, "prompt", ALREADY_PROCESSING);
         return;
     }
+    // Asked before anything is used up for it: a refused prompt leaves the brief and the skill for the next one.
+    if idle && let Err(reason) = cx.agent.check_prompt(text) {
+        cx.fail(id, "prompt", &format!("prompt refused by a hook: {reason}"));
+        return;
+    }
     let prepared = cx.host.prepare_prompt(text, &cx.agent.messages());
     let message = Message::User(user_message(prepared.text, images));
     if let Some(steer) = prepared.steer {
         cx.agent.steer(steer);
     }
     if idle {
-        // The reply goes out before the run starts, so it precedes the run's first event.
-        cx.ok(id, "prompt", Some(json!({"disposition": "started"})));
-        cx.agent.start(message);
+        // The reply goes out before the run starts, so it precedes the run's first event. A compaction (or a job's result) may
+        // have taken the agent since the check above: the prompt is queued then.
+        cx.agent.start_checked(message, |started| {
+            let disposition = if started { "started" } else { "queued" };
+            cx.ok(id, "prompt", Some(json!({"disposition": disposition})));
+        });
         return;
     }
     if let Some(StreamingBehavior::FollowUp) = behavior {
@@ -60,6 +75,9 @@ pub(crate) fn prompt(
         cx.agent.steer(message);
     }
     cx.ok(id, "prompt", Some(json!({"disposition": "queued"})));
+    // A prompt asks for a run, unlike a `steer` or a `follow_up` that may wait for one. What it was queued behind may have
+    // ended meanwhile, or be a compaction.
+    cx.agent.want_run();
 }
 
 /// `steer`: queues a steering message (delivered after the current tool batch; held while the agent is idle).

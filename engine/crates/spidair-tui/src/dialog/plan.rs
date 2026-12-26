@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use super::{Chrome, DialogOutcome, option_row};
+use super::{Chrome, DialogOutcome, is_chord, option_row};
 use crate::component::{Component, Handled};
 use crate::theme::Theme;
 
@@ -105,8 +105,8 @@ impl PlanChoice {
 }
 
 impl Component for PlanChoice {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(CHOICE_ROWS)
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome.height(CHOICE_ROWS, width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -119,7 +119,8 @@ impl Component for PlanChoice {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
-        if self.uses_editor() {
+        // A chord is no answer: Ctrl+A goes to the start of the prompt's line, it does not accept the plan.
+        if self.uses_editor() || is_chord(key) {
             return Handled::Ignored;
         }
         match key.code {

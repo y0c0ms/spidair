@@ -128,16 +128,16 @@ fn cube(v: u8) -> u8 {
 /// The launcher's label, drawn on the first row while the launcher holds the spider (boot.ts `loadFrame`).
 pub const LABEL: &str = "Starting spidair…";
 
-/// Writes [`LABEL`] dim over the first cells of the first row, where the launcher's padding is (boot.ts takes 17 padding
+/// Writes `text` ([`LABEL`], or what is loading) dim over the first cells of the first row, where the launcher's padding is (boot.ts takes 17 padding
 /// cells off row 0 for it, so the label sits in the cells it leaves and the scene keeps its columns). Cells past the
 /// buffer's width are skipped.
-pub fn label(buf: &mut Buffer, theme: &Theme) {
+pub fn label(buf: &mut Buffer, theme: &Theme, text: &str) {
     let area = buf.area;
     if area.height == 0 {
         return;
     }
     let style = theme.fg(Token::Dim);
-    for (i, ch) in LABEL.chars().enumerate() {
+    for (i, ch) in text.chars().enumerate() {
         let Ok(dx) = u16::try_from(i) else { break };
         if dx >= area.width {
             break;

@@ -208,13 +208,25 @@ fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
 }
 
+/// Ticks the app until git has answered the Files tab's scan, which runs on a thread.
+fn git_answers(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.side().view::<FilesView>().is_some_and(FilesView::is_scanning) {
+        assert!(Instant::now() < deadline, "git answered in time");
+        thread::sleep(Duration::from_millis(2));
+        app.tick(Instant::now());
+    }
+}
+
 /// Shows the Files tab: Alt+3 selects it (and refreshes it) and gives it the keys.
 fn files_tab(app: &mut App) {
     draw(app);
     key(app, KeyCode::Char('3'), KeyModifiers::ALT);
+    git_answers(app);
 }
 
-/// The transcript reports one call of `tool` with `args` starting and ending (`is_error` false).
+/// The transcript reports one call of `tool` with `args` starting and ending (`is_error` false), and the scan it asked for
+/// has landed.
 fn tool_call(app: &mut App, id: &str, tool: &str, args: serde_json::Value) {
     let now = Instant::now();
     app.handle_agent(
@@ -238,6 +250,7 @@ fn tool_call(app: &mut App, id: &str, tool: &str, args: serde_json::Value) {
         },
         now,
     );
+    git_answers(app);
 }
 
 #[test]

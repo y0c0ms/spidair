@@ -174,7 +174,7 @@ pub(crate) fn save_tokens(file: &Path, tokens: Option<u64>) -> Result<(), String
     };
     let mut all = match text {
         None => Map::new(),
-        Some(text) => match serde_json::from_str::<Value>(&text) {
+        Some(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
             Ok(Value::Object(map)) => map,
             Ok(_) => return Err("config is not an object".into()),
             Err(e) => return Err(e.to_string()),
@@ -369,6 +369,20 @@ mod tests {
             model("anthropic", "big", 1_000_000),
             model("anthropic", "small", 200_000),
         ]
+    }
+
+    #[test]
+    fn a_settings_file_with_a_byte_order_mark_is_saved_too() {
+        // Windows editors write one. The size was read from such a file, but `/auto-compact 800k` could not save to it.
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.path().join("user-settings.json");
+        let text = "\u{feff}{\"other\":1,\"auto-compact\":{\"tokens\":5}}";
+        std::fs::write(&file, text).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(saved_tokens(&file), Some(5));
+        assert_eq!(save_tokens(&file, Some(800_000)), Ok(()));
+        assert_eq!(saved_tokens(&file), Some(800_000));
+        let kept = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}"));
+        assert!(kept.contains("\"other\": 1"), "{kept}");
     }
 
     #[test]

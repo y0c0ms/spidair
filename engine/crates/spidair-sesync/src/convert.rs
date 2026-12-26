@@ -18,7 +18,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use spidair_types::ids::parse_iso_timestamp;
-use spidair_types::{IMPORTED_FROM, Message};
+use spidair_types::{IMPORTED_FROM, Message, mend_surrogates};
 
 /// Entry types the Pi-shaped tools write that pass through as they are (they carry their own fields).
 const PASS_THROUGH: [&str; 8] = [
@@ -30,6 +30,20 @@ const PASS_THROUGH: [&str; 8] = [
     "branch_summary",
     "custom",
     "custom_message",
+];
+
+/// Message roles spidair can hold (see [`fill_message`] for the ones it converts).
+const KNOWN_ROLES: [&str; 10] = [
+    "user",
+    "assistant",
+    "toolResult",
+    "system",
+    "bashExecution",
+    "custom",
+    "branchSummary",
+    "compactionSummary",
+    "developer",
+    "fileMention",
 ];
 
 /// The text that opens a tool result whose call is not in the session (it reads as user text, see [`pair`]).
@@ -101,6 +115,15 @@ fn from_pi(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, Str
         let Some(value) = parse(line) else {
             continue;
         };
+        if let Some(role) = value.pointer("/message/role").and_then(Value::as_str)
+            && !KNOWN_ROLES.contains(&role)
+        {
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                let parent = value.get("parentId").and_then(Value::as_str).map(str::to_owned);
+                dropped.insert(id.to_owned(), parent);
+            }
+            continue;
+        }
         match value.get("type").and_then(Value::as_str).unwrap_or_default() {
             "message" => entries.push(message_entry(&value, i + 1, tool, blobs)?),
             kind if PASS_THROUGH.contains(&kind) && value.get("id").is_some() => entries.push(value),
@@ -166,7 +189,9 @@ fn pi_header(text: &str) -> Option<Map<String, Value>> {
 /// A Claude Code transcript: `type` `user`/`assistant` lines with an Anthropic `message`. Only the main chain is kept (a
 /// sidechain is a subagent's turn); the blocks of each message are read by [`Transcript`].
 fn from_claude(text: &str) -> Result<Imported, String> {
-    let mut header: Option<Map<String, Value>> = None;
+    let mut id: Option<String> = None;
+    let mut timestamp: Option<String> = None;
+    let mut cwd: Option<String> = None;
     let mut transcript = Transcript::default();
     for line in text.lines() {
         let Some(object) = parse(line).and_then(|v| v.as_object().cloned()) else {
@@ -177,42 +202,50 @@ fn from_claude(text: &str) -> Result<Imported, String> {
         {
             continue;
         }
-        if header.is_none() {
-            header = claude_header(&object);
+        if id.is_none() {
+            id = object
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
+        if timestamp.is_none() {
+            timestamp = object
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+        }
+        if cwd.is_none() {
+            cwd = object
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
         }
         let role = object
             .get("message")
             .and_then(|m| m.get("role"))
             .and_then(Value::as_str);
+        let compact_summary = object.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
         match role {
             Some("assistant") => transcript.assistant(&object),
+            Some("user") if compact_summary => transcript.compaction(&object),
             Some("user") => transcript.user(&object),
             _ => {}
         }
     }
-    let header = header.ok_or_else(|| "not a Claude transcript: no `sessionId` line".to_owned())?;
-    finish(header, transcript.finish())
-}
-
-/// The session header of a Claude Code line that carries the `sessionId`.
-fn claude_header(object: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let id = object.get("sessionId").and_then(Value::as_str)?;
+    let id = id.ok_or_else(|| "not a Claude transcript: no `sessionId` line".to_owned())?;
     let mut header = Map::new();
     header.insert("type".into(), "session".into());
     header.insert("version".into(), 3.into());
     header.insert("id".into(), id.into());
     header.insert(
         "timestamp".into(),
-        object
-            .get("timestamp")
-            .cloned()
-            .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into()),
+        timestamp.unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into()).into(),
     );
-    header.insert(
-        "cwd".into(),
-        object.get("cwd").cloned().unwrap_or_else(|| String::new().into()),
-    );
-    Some(header)
+    header.insert("cwd".into(), cwd.unwrap_or_default().into());
+    finish(header, transcript.finish())
 }
 
 /// The entries of a Claude Code transcript, built line by line. Claude Code writes one response over several lines (one
@@ -316,6 +349,33 @@ impl Transcript {
         let calls = call_ids(&self.entries[index]["message"]["content"]);
         self.entries[index]["message"]["stopReason"] = if calls.is_empty() { "stop" } else { "toolUse" }.into();
         self.pending = calls;
+    }
+
+    /// A compaction summary line: a `compaction` entry with the summary text, keeping nothing before it.
+    fn compaction(&mut self, object: &Map<String, Value>) {
+        let Some(message) = object.get("message").and_then(Value::as_object) else {
+            return;
+        };
+        let summary = match message.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let mut stamp = Stamp::of(object, &mut self.numbered);
+        self.release();
+        let id = stamp.next_id();
+        self.entries.push(serde_json::json!({
+            "type": "compaction",
+            "id": id,
+            "timestamp": stamp.iso,
+            "summary": summary,
+            "firstKeptEntryId": id,
+            "tokensBefore": 0,
+        }));
     }
 
     /// One user line: its tool results (each answers a pending call, or is paired by [`pair`] as an orphan), then its
@@ -663,6 +723,26 @@ fn fill_message(message: &mut Map<String, Value>, ts: Option<u64>) {
             message.entry("display").or_insert(false.into());
             message.entry("content").or_insert_with(|| Value::Array(Vec::new()));
         }
+        "fileMention" => {
+            let paths: Vec<&str> = message
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.get("path").and_then(Value::as_str))
+                .collect();
+            let text = if paths.is_empty() {
+                "Files mentioned".to_owned()
+            } else {
+                format!("Files mentioned:\n{}", paths.join("\n"))
+            };
+            message.insert("role".into(), "custom".into());
+            message.insert("customType".into(), "omp_file_mention".into());
+            message.entry("display").or_insert(false.into());
+            message
+                .entry("content")
+                .or_insert_with(|| serde_json::json!([{"type": "text", "text": text}]));
+        }
         _ => {}
     }
     // Every message spidair holds carries a timestamp; a journal line may have none (unix time 0 then).
@@ -696,13 +776,14 @@ fn validate(message: &Map<String, Value>, line: usize) -> Result<(), String> {
     }
 }
 
-/// Parses one line; blank and broken lines are skipped (a journal may hold a comment line).
+/// Parses one line; blank and broken lines are skipped (a journal may hold a comment line). The tools that write these
+/// files are JavaScript programs: a line with half an emoji in its text is read (see [`mend_surrogates`]), not dropped.
 fn parse(line: &str) -> Option<Value> {
     let line = line.trim();
     if !line.starts_with('{') {
         return None;
     }
-    serde_json::from_str(line).ok()
+    serde_json::from_slice(&mend_surrogates(line.as_bytes())).ok()
 }
 
 /// Makes the tool calls and results of `entries` pair the way a request needs them, as the provider's transform does: a
@@ -1017,6 +1098,19 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_half_an_emoji_is_converted_not_dropped() {
+        let text = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s9\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+            "\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"cut \\ud83d here\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-11-20T10:00:03.000Z\",",
+            "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n",
+        );
+        let imported = convert("claude", text).expect("converted");
+        assert_eq!(imported.messages, 2);
+        assert!(imported.body.contains("cut \u{fffd} here"), "{}", imported.body);
+    }
+
+    #[test]
     fn a_byte_order_mark_or_crlf_line_endings_convert_like_plain_lf() {
         let plain = convert("spidair", JOURNAL).expect("converted");
         let bom = convert("spidair", &format!("\u{feff}{JOURNAL}")).expect("converted with a byte order mark");
@@ -1298,5 +1392,80 @@ mod tests {
         assert_eq!(messages[5]["stopReason"], "error", "the errored turn is kept as it was");
         assert_eq!(messages[6]["role"], "user");
         assert_eq!(messages[6]["content"][1]["text"], "stray output");
+    }
+    #[test]
+    fn a_claude_header_takes_its_cwd_and_time_from_the_first_line_that_has_them() {
+        let text = concat!(
+            "{\"type\":\"mode\",\"mode\":\"normal\",\"sessionId\":\"s9\"}\n",
+            "{\"type\":\"user\",\"sessionId\":\"s9\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+            "\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-11-20T10:00:05.000Z\",",
+            "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n",
+        );
+        let imported = convert("claude", text).expect("converted");
+        assert_eq!(imported.cwd, "/w");
+        assert_eq!(imported.timestamp, "2026-11-20T10:00:00.000Z");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = resume(&imported, dir.path());
+        assert_eq!(session.build_context().expect("context").messages.len(), 2);
+    }
+
+    #[test]
+    fn a_claude_compaction_starts_the_context_at_the_summary() {
+        let transcript = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"one\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-11-20T10:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n",
+            "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"timestamp\":\"2026-11-20T10:00:02.000Z\"}\n",
+            "{\"type\":\"user\",\"isCompactSummary\":true,\"uuid\":\"c1\",\"timestamp\":\"2026-11-20T10:00:02.000Z\",\"message\":{\"role\":\"user\",\"content\":\"the summary so far\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-11-20T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":\"after\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-11-20T10:00:04.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let imported = convert("claude", transcript).expect("converted");
+        assert!(imported.body.contains("\"type\":\"compaction\""), "{}", imported.body);
+        let session = resume(&imported, dir.path());
+        let context = session.build_context().expect("context");
+        assert_eq!(context.messages.len(), 3, "{:?}", context.messages);
+        assert!(
+            matches!(&context.messages[0], Message::CompactionSummary(m) if m.summary == "the summary so far"),
+            "{:?}",
+            context.messages[0]
+        );
+        assert_eq!(text(&context.messages[1]), "after");
+        assert_eq!(text(&context.messages[2]), "done");
+    }
+
+    #[test]
+    fn a_claude_summary_in_content_blocks_is_kept_whole() {
+        let transcript = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"one\"}}\n",
+            "{\"type\":\"user\",\"isCompactSummary\":true,\"uuid\":\"c1\",\"timestamp\":\"2026-11-20T10:00:02.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"part one\"},{\"type\":\"text\",\"text\":\"part two\"}]}}\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let imported = convert("claude", transcript).expect("converted");
+        let context = resume(&imported, dir.path()).build_context().expect("context");
+        assert!(
+            matches!(&context.messages[0], Message::CompactionSummary(m) if m.summary == "part one\npart two"),
+            "{:?}",
+            context.messages
+        );
+    }
+
+    #[test]
+    fn an_omp_file_mention_message_becomes_custom_and_between_two_users() {
+        let text = concat!(
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/w\"}\n",
+            "{\"type\":\"message\",\"id\":\"u1\",\"timestamp\":\"2026-10-13T13:25:03.049Z\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+            "{\"type\":\"message\",\"id\":\"fm\",\"parentId\":\"u1\",\"timestamp\":\"2026-10-13T13:25:04.049Z\",\"message\":{\"role\":\"fileMention\",\"files\":[{\"path\":\"src/lib.rs\"},{\"path\":\"README.md\"}]}}\n",
+            "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"fm\",\"timestamp\":\"2026-10-13T13:25:05.049Z\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let imported = convert("omp", text).expect("a fileMention does not refuse the session");
+        assert_eq!(imported.messages, 3);
+        let messages = messages_of(&imported.body);
+        assert_eq!(roles(&messages), ["user", "custom", "user"]);
+        assert_eq!(messages[1]["customType"], "omp_file_mention");
+        let session = resume(&imported, dir.path());
+        assert_eq!(session.build_context().expect("context").messages.len(), 3);
     }
 }

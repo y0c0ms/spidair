@@ -11,6 +11,18 @@ use spidair_types::ThinkingLevel;
 use super::{Meta, Who};
 use crate::args::Args;
 
+/// Whether plan mode was on in the engine that restarted: `on` or `off`.
+const PLAN_ENV: &str = "SPIDAIR_RESTART_PLAN";
+
+/// Whether plan mode was on in the engine this one came from; `None` for an ordinary start. `env` reads a restart variable.
+pub(crate) fn plan_at_start(env: impl Fn(&str) -> Option<String>) -> Option<bool> {
+    match env(PLAN_ENV)?.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// The new engine's command line: the launch arguments ([`launch_args`]), then the session, model and thinking level the
 /// running engine has now. They override the launch values: a session switched in-process, or a model `/model` changed,
 /// is what the operator is in, not what the process was started with.
@@ -23,8 +35,9 @@ pub(crate) fn resume_args(
 ) -> Vec<OsString> {
     let mut out = launch.to_vec();
     for (name, value) in [
-        ("--provider", OsString::from(provider)),
-        ("--model", OsString::from(model)),
+        // One flag: a model id can hold a `/` of its own (a gateway's `anthropic/...`), and next to `--provider` such an id
+        // was read as another provider's model.
+        ("--model", OsString::from(format!("{provider}/{model}"))),
         ("--thinking", OsString::from(thinking.as_str())),
         ("--session", session.as_os_str().to_owned()),
     ] {
@@ -92,8 +105,13 @@ pub(crate) fn launch_args(args: &Args) -> Vec<OsString> {
 /// The approval state travels here rather than in the command line: `--approve` is the flag the operator started this
 /// engine with, while `/approve` (and the "always this session" grants) change while it runs, and the new engine must
 /// be the engine this one is now. `SPIDAIR_APPROVAL_MODE` is the variable a subagent child already reads, and the
-/// grants go in one more.
-pub(super) fn restart_env(meta: &Meta, approver: Option<&Approver>) -> Vec<(OsString, Option<OsString>)> {
+/// grants go in one more. Plan mode changes while the engine runs too, so `plan` (on or off) wins over `--plan` and the
+/// setting in the new engine (see [`plan_at_start`]).
+pub(super) fn restart_env(
+    meta: &Meta,
+    approver: Option<&Approver>,
+    plan: Option<bool>,
+) -> Vec<(OsString, Option<OsString>)> {
     let set = |value: String| Some(OsString::from(value));
     let mut env = vec![
         (OsString::from("SPIDAIR_RESTARTED"), set(meta.from.clone())),
@@ -113,6 +131,10 @@ pub(super) fn restart_env(meta: &Meta, approver: Option<&Approver>) -> Vec<(OsSt
         (
             OsString::from("SPIDAIR_RESTART_AGENT"),
             (meta.who == Who::Agent).then(|| OsString::from("1")),
+        ),
+        (
+            OsString::from(PLAN_ENV),
+            plan.map(|on| OsString::from(if on { "on" } else { "off" })),
         ),
     ];
     if let Some(approver) = approver {

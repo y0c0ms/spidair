@@ -54,6 +54,44 @@ async fn the_first_request_fixes_the_effort_and_a_later_change_reaches_no_reques
 }
 
 #[tokio::test]
+async fn a_changed_level_reaches_the_next_request_of_a_responses_model_that_takes_updates() {
+    let model = Model {
+        api: "openai-responses".into(),
+        reasoning: true,
+        compat: Some(json!({"supportsMidConvoEffort": true})),
+        ..Model::default()
+    };
+    let mock = Mock::new(vec![text("one"), text("two")]);
+    let agent = Agent::new(AgentConfig::new(mock.clone(), model));
+    agent.set_thinking(ThinkingLevel::High);
+    agent.prompt(UserMessage::new("first")).await;
+    agent.set_thinking(ThinkingLevel::Low);
+    agent.prompt(UserMessage::new("second")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(
+        mock.request(1).thinking,
+        ThinkingLevel::Low,
+        "the provider sends it as a configuration update"
+    );
+}
+
+#[tokio::test]
+async fn a_level_the_model_lacks_is_kept_as_the_choice_while_another_is_sent() {
+    let mock = Mock::new(vec![text("one")]);
+    let agent = agent(&mock);
+    agent.set_thinking_as(ThinkingLevel::Xhigh, ThinkingLevel::High);
+    agent.prompt(UserMessage::new("first")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(agent.chosen_thinking(), ThinkingLevel::Xhigh);
+    agent.set_thinking(ThinkingLevel::Low);
+    assert_eq!(
+        agent.chosen_thinking(),
+        ThinkingLevel::Low,
+        "the new choice replaces it"
+    );
+}
+
+#[tokio::test]
 async fn a_compaction_fixes_the_chosen_level_again() {
     let mock = Mock::new(vec![text("one"), text("two")]);
     let agent = agent(&mock);
@@ -117,7 +155,7 @@ async fn a_reply_records_the_request_settings_only_on_a_mid_convo_model() {
     };
     assert_eq!(
         settings(agent.messages()).as_deref(),
-        spidair_provider::request_settings(&mid_convo, "").as_deref(),
+        spidair_provider::request_settings(&mid_convo, "", &agent.next_request_tools()).as_deref(),
         "the reply names the settings its request was sent with"
     );
     let plain = Agent::new(AgentConfig::new(Mock::new(vec![text("one")]), Model::default()));
@@ -155,4 +193,66 @@ async fn a_request_effort_hook_is_read_once_when_the_effort_is_fixed() {
     assert_eq!(mock.request(1).thinking, ThinkingLevel::Low);
     // The chosen level stays the user's; the requests send the effort the hook mapped (`cfg.thinking` is not overwritten).
     assert_eq!(last_user_text(&mock.request(1)), "second");
+}
+
+/// A hook that maps nothing, and sets another level the first time it is asked: a change that comes in while the first
+/// request's effort is being chosen.
+struct ChangesOnce(Mutex<Option<Agent>>);
+
+impl LifecycleHook for ChangesOnce {
+    fn request_thinking(&self, base: ThinkingLevel) -> ThinkingLevel {
+        let agent = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(agent) = agent {
+            let accepted = agent.change_thinking(ThinkingLevel::High, |_, effort, _| effort);
+            assert_eq!(accepted, Ok(()), "no request has fixed the effort yet");
+        }
+        base
+    }
+}
+
+#[tokio::test]
+async fn a_change_accepted_while_the_first_effort_is_chosen_is_the_one_sent() {
+    let mock = Mock::new(vec![text("one")]);
+    let hook = Arc::new(ChangesOnce(Mutex::new(None)));
+    let mut cfg = AgentConfig::new(mock.clone(), Model::default());
+    cfg.lifecycle_hooks = vec![hook.clone()];
+    let agent = Agent::new(cfg);
+    agent.set_thinking(ThinkingLevel::Medium);
+    *hook.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(agent.clone());
+    agent.prompt(UserMessage::new("first")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(agent.request_thinking(), Some(ThinkingLevel::High));
+
+    // Now it is fixed: the change that asks is told so and changes nothing.
+    let refused = agent.change_thinking(ThinkingLevel::Low, |_, effort, before| Some((effort, before)));
+    assert_eq!(refused, Err((Some(ThinkingLevel::High), ThinkingLevel::High)));
+    assert_eq!(agent.config().thinking, ThinkingLevel::High);
+}
+
+/// On a model whose level change keeps its cache the fixed effort follows the change. Nothing else moves it: not a change
+/// before the first request, not one on another model, and not the level in force chosen again (the effort can be the one a
+/// hook mapped it to).
+#[test]
+fn a_change_moves_the_fixed_effort_only_where_it_keeps_the_cache() {
+    use ThinkingLevel::{High, Low, Medium};
+    for (keeps, effort, level, then) in [
+        (true, Some(Medium), High, Some(High)),
+        (true, None, High, None),
+        (false, Some(Medium), High, Some(Medium)),
+        (true, Some(Low), Medium, Some(Low)),
+    ] {
+        let model = Model {
+            compat: Some(json!({"levelChangeKeepsCache": keeps})),
+            ..Model::default()
+        };
+        let agent = Agent::new(AgentConfig::new(Mock::new(Vec::new()), model));
+        agent.set_thinking(Medium);
+        agent.set_request_thinking(effort);
+        assert_eq!(agent.change_thinking(level, |_, _, _| None::<()>), Ok(()));
+        assert_eq!(
+            (agent.config().thinking, agent.request_thinking()),
+            (level, then),
+            "{keeps} {effort:?}"
+        );
+    }
 }

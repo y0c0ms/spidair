@@ -349,6 +349,12 @@ impl Lexer {
                 self.pos += 2;
                 return Ok(());
             }
+            // A comment, to the line's end: a quote in it is text, and the next line is a command.
+            '#' if self.word.is_none() => {
+                let rest = self.chars.get(self.pos..).unwrap_or_default();
+                self.pos += rest.iter().take_while(|d| **d != '\n').count();
+                return Ok(());
+            }
             '{' | '}' => return refuse("brace", "unquoted { or } is not allowed (brace expansion)"),
             '>' | '<' | '&' => return self.redirect(c),
             _ => {
@@ -500,6 +506,35 @@ fn check_output_path(value: &str) -> Check {
     Ok(())
 }
 
+/// The options of `git push` a role may use, `=value` aside. Any other is refused: git takes a long option by its first
+/// letters (`--mirr`), and the value of an option not known here (`-o x`) would count as the remote.
+const PUSH_OPTIONS: &[&str] = &[
+    "--set-upstream",
+    "--force",
+    "--force-with-lease",
+    "--force-if-includes",
+    "--dry-run",
+    "--quiet",
+    "--verbose",
+    "--delete",
+    "--atomic",
+    "--porcelain",
+    "--progress",
+    "--no-progress",
+    "--no-verify",
+];
+/// The same as letters (`-fu`).
+const PUSH_LETTERS: &str = "ufnqvd";
+
+fn is_push_option(option: &str) -> bool {
+    if option.starts_with("--") {
+        let name = option.split_once('=').map_or(option, |(name, _)| name);
+        return PUSH_OPTIONS.contains(&name);
+    }
+    let letters = option.strip_prefix('-').unwrap_or_default();
+    !letters.is_empty() && letters.chars().all(|c| PUSH_LETTERS.contains(c))
+}
+
 fn check_push(rest: &[Word]) -> Check {
     let mut positional: Vec<&str> = Vec::new();
     for w in rest {
@@ -511,6 +546,12 @@ fn check_push(rest: &[Word]) -> Check {
             return refuse("push-exec", format!("{v} runs a remote program"));
         }
         if v.starts_with('-') {
+            if !is_push_option(v) {
+                return refuse(
+                    "push-option",
+                    format!("git push {v} is not one of the options a role may use"),
+                );
+            }
             continue;
         }
         if w.glob {
@@ -537,7 +578,14 @@ fn check_refspec(spec: &str) -> Check {
         None => (spec, None),
     };
     let src_name = src.strip_prefix('+').unwrap_or(src);
-    if dst.is_none() && src_name == "HEAD" {
+    if dst.is_some_and(str::is_empty) {
+        return refuse(
+            "push-main",
+            format!("'{spec}' names no destination, so it can reach main"),
+        );
+    }
+    // `@` is git's short name of HEAD.
+    if dst.is_none() && (src_name == "HEAD" || src_name == "@" || src_name.starts_with("@{")) {
         return refuse(
             "push-head",
             "git push origin HEAD can reach main: name the branch, e.g. git push origin HEAD:<branch>",

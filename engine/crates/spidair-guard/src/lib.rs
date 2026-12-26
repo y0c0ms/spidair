@@ -19,7 +19,9 @@ pub mod redact;
 mod sent;
 mod settings;
 
-pub use command::{Context, RuleClass, Verdict, check, check_noting, referenced_dirs, rule_class};
+pub use command::{
+    Context, NamedPath, RuleClass, Verdict, check, check_noting, named_paths, referenced_dirs, rule_class,
+};
 pub use gitleaks::rules_compiled;
 pub use redact::Redactor;
 pub use sent::SentMessages;

@@ -367,4 +367,57 @@ mod tests {
             "mcp tool broker: connection to the MCP broker closed"
         );
     }
+
+    /// A client and the broker's end of its connection.
+    fn connected() -> (BrokerClient, tokio::io::DuplexStream) {
+        let (ours, brokers) = tokio::io::duplex(1 << 16);
+        (BrokerClient::over(ours), brokers)
+    }
+
+    #[tokio::test]
+    async fn a_blank_line_from_the_broker_does_not_end_the_connection() {
+        let (client, brokers) = connected();
+        let (read, mut write) = tokio::io::split(brokers);
+        let answer = async {
+            let mut line = Vec::new();
+            read_line_capped(&mut BufReader::new(read), &mut line, MAX_LINE)
+                .await
+                .unwrap();
+            write
+                .write_all(b"\n{\"id\":1,\"ok\":true,\"tools\":[]}\n")
+                .await
+                .unwrap();
+        };
+        let (listed, ()) = tokio::join!(client.list(), answer);
+        assert_eq!(listed.unwrap(), []);
+    }
+
+    /// The broker sends no reply to an aborted call, so nothing would ever take it off the table.
+    #[tokio::test]
+    async fn a_cancelled_call_is_not_waited_for_any_more() {
+        let (client, _brokers) = connected();
+        let (id, _reply) = client.start_call("s", "t", Value::Null).await.unwrap();
+        assert_eq!(table(&client.pending).as_ref().map(HashMap::len), Some(1));
+        client.cancel(id).await;
+        assert_eq!(table(&client.pending).as_ref().map(HashMap::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_request_may_be_16_mib_long_and_no_longer() {
+        let (client, brokers) = connected();
+        let empty = r#"{"id":1,"op":"call","server":"s","tool":"t","args":{"text":""}}"#;
+        let args = |len: usize| serde_json::json!({"text": "x".repeat(len - empty.len())});
+        let read = tokio::spawn(async move {
+            let mut line = Vec::new();
+            let read = read_line_capped(&mut BufReader::new(brokers), &mut line, 16_777_216).await;
+            (read.unwrap(), line.len())
+        });
+        client
+            .start_call("s", "t", args(16_777_216))
+            .await
+            .expect("16 MiB are sent");
+        assert_eq!(read.await.unwrap(), (LineRead::Line, 16_777_216));
+        let refused = client.start_call("s", "t", args(16_777_217)).await.unwrap_err();
+        assert_eq!(refused.to_string(), "mcp tool broker: request is larger than 16 MiB");
+    }
 }

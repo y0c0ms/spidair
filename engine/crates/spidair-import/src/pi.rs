@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use spidair_types::Secret;
 
-use crate::assemble::{assemble, parse_json, provider_map, read_text};
+use crate::assemble::{assemble, parse_json, provider_map, read_text, strip_jsonc};
 use crate::{Found, Harness, HarnessId, ImportError, Paths};
 
 pub(crate) fn read(paths: &Paths) -> Result<Found, ImportError> {
@@ -25,7 +25,7 @@ pub(crate) fn read(paths: &Paths) -> Result<Found, ImportError> {
         let mut defs = serde_json::Map::new();
         if let Some(text) = models {
             source.push(models_file);
-            defs = provider_map(&parse_json(&text, "Pi models.json")?);
+            defs = provider_map(&parse_json(&strip_jsonc(&text), "Pi models.json")?);
         }
         let rows = assemble(&keys, &oauth, &defs);
         return Ok(Found::Installed(Harness {

@@ -211,3 +211,55 @@ fn a_utf16_auth_and_models_file_from_powershell_reads_like_utf8() {
     let endpoint = row("local").endpoint.as_ref().expect("the local endpoint");
     assert_eq!(endpoint.base_url, "http://localhost:1/v1");
 }
+
+#[test]
+fn a_models_file_with_comments_reads_and_keeps_the_auth_keys() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    fs::write(
+        d.join("auth.json"),
+        format!(r#"{{"openai":{{"type":"api_key","key":"{KEY}"}}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        d.join("models.json"),
+        r#"// my providers
+{
+  "providers": {
+    /* block */ "local": {"baseUrl": "http://localhost:1/v1", "api": "openai-completions", "models": [{"id": "m1"}]},
+  },
+}
+"#,
+    )
+    .unwrap();
+    let h = pi(&paths(t.path()));
+    assert_eq!(h.counts().keys, 1);
+    assert_eq!(h.counts().endpoints, 1);
+}
+
+#[test]
+fn header_and_url_templates_are_reported_not_sent_literally() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    fs::write(
+        d.join("models.json"),
+        r#"{"providers": {
+          "local": {"baseUrl": "http://localhost:1/v1", "api": "openai-completions",
+                    "headers": {"x-key": "$TOKEN", "cmd": "!pass show", "ok": "yes"}},
+          "templated": {"baseUrl": "$BASE_URL", "api": "openai-completions"}
+        }}"#,
+    )
+    .unwrap();
+    let h = pi(&paths(t.path()));
+    let local = h.rows.iter().find(|r| r.id == "local").unwrap();
+    assert_eq!(local.dropped, ["headers.cmd", "headers.x-key"]);
+    let def = &local.endpoint.as_ref().unwrap().definition;
+    assert_eq!(def["headers"], serde_json::json!({"ok": "yes"}));
+    let templated = h.rows.iter().find(|r| r.id == "templated").unwrap();
+    assert!(templated.endpoint.is_none(), "a template URL is not offered");
+    assert!(
+        templated.dropped.contains(&"baseUrl".to_string()),
+        "{:?}",
+        templated.dropped
+    );
+}

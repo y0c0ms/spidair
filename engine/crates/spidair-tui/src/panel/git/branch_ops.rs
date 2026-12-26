@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 
 use super::menu::{Item, Menu};
-use super::{Choice, Confirm, GitView, Row, act, branches};
+use super::{Choice, Confirm, GitView, Row, act};
 use crate::panel::side::ViewRequest;
 
 /// The picker on the header's branch name: the text the filter row holds (`/` is not needed; typing filters).
@@ -48,18 +48,18 @@ pub(super) enum Action {
     Merge(String),
     /// Rebase the current branch onto the branch (confirmed).
     Rebase(String),
-    /// Push the branch to the first remote, with its upstream (confirmed: it writes to the remote).
+    /// Push the branch to its remote (confirmed: it writes to the remote).
     Push(String),
     /// Rename the branch: the name prompt opens with the old name.
     Rename(String),
     /// Delete the branch (confirmed).
     Delete(String),
-    /// Apply a stash and keep it.
+    /// Apply a stash (named by its commit) and keep it.
     Apply(String),
     /// Apply a stash and drop it.
     Pop(String),
-    /// Drop a stash (confirmed).
-    Drop(String),
+    /// Drop a stash (confirmed): the reference the question names, and the stash's commit.
+    Drop(String, String),
     /// Check out a commit with no branch (the working tree must be clean).
     Detach(String),
     /// Create a branch at a commit: the name prompt opens.
@@ -115,10 +115,11 @@ impl GitView {
 
     /// Asks the app to open the compare view of `branch` with the checked-out branch.
     pub(super) fn compare_request(&mut self, branch: String) -> bool {
-        let Some(current) = self.status.as_ref().map(|status| status.branch.clone()) else {
+        let Some(status) = self.status.as_ref() else {
             return false;
         };
-        self.request = Some(ViewRequest::OpenCompare { branch, current });
+        let (repo, current) = (status.repo.clone(), status.branch.clone());
+        self.request = Some(ViewRequest::OpenCompare { repo, branch, current });
         true
     }
 
@@ -150,11 +151,11 @@ impl GitView {
         let Some(stash) = self.stashes.get(index) else {
             return false;
         };
-        let reference = stash.reference.clone();
+        let hash = stash.hash.clone();
         let items = vec![
-            item('a', "apply", Action::Apply(reference.clone())),
-            item('p', "pop", Action::Pop(reference.clone())),
-            item('d', "drop", Action::Drop(reference)),
+            item('a', "apply", Action::Apply(hash.clone())),
+            item('p', "pop", Action::Pop(hash.clone())),
+            item('d', "drop", Action::Drop(stash.reference.clone(), hash)),
         ];
         self.menu = Some(Menu::new(items, at));
         true
@@ -198,10 +199,20 @@ impl GitView {
                 let remote = self
                     .branches
                     .as_ref()
-                    .and_then(branches::Branches::first_remote)
-                    .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+                    .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&name));
+                let set_upstream = !self
+                    .branches
+                    .as_ref()
+                    .is_some_and(|all| all.local.iter().any(|local| local.name == name && local.tracks));
                 let question = format!("push {name} to {remote}");
-                self.ask(question, act::Act::PushBranch { remote, branch: name })
+                self.ask(
+                    question,
+                    act::Act::PushBranch {
+                        remote,
+                        branch: name,
+                        set_upstream,
+                    },
+                )
             }
             Action::Rename(name) => {
                 self.prompt = Some(Prompt {
@@ -214,11 +225,11 @@ impl GitView {
                 let question = format!("delete the branch {name}");
                 self.ask(question, act::Act::Delete(name))
             }
-            Action::Apply(reference) => self.start(Some(act::Act::StashApply(reference))),
-            Action::Pop(reference) => self.start(Some(act::Act::StashPop(reference))),
-            Action::Drop(reference) => {
+            Action::Apply(hash) => self.start(Some(act::Act::StashApply(hash))),
+            Action::Pop(hash) => self.start(Some(act::Act::StashPop(hash))),
+            Action::Drop(reference, hash) => {
                 let question = format!("drop {reference}");
-                self.ask(question, act::Act::StashDrop(reference))
+                self.ask(question, act::Act::StashDrop(hash))
             }
             Action::Detach(hash) => {
                 if self.dirty() {
@@ -374,7 +385,7 @@ impl GitView {
     }
 
     /// Puts the cursor on the first branch of the picker, or on the new-branch row when no branch matches.
-    fn first_pick(&mut self) {
+    pub(super) fn first_pick(&mut self) {
         self.cursor = self
             .rows()
             .iter()
@@ -418,7 +429,7 @@ impl GitView {
             return true;
         }
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let write = match prompt.naming {
             Naming::New => act::Act::CreateBranch(name),

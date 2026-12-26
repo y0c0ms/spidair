@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::estimate_tokens;
 use crate::normalize::{Args, Item, clip, is_exit_status, snippet, str_of};
+use crate::{ASK_RECEIPT, estimate_tokens};
 
 /// Token cap of one standing instruction entry, and of the answer of an ask/answer entry. A message that fits is
 /// kept whole; a longer one keeps only its rule sentences, and its entry names the full message by ref.
@@ -54,6 +54,9 @@ pub(crate) struct Sections {
     /// Newest first.
     pub(crate) working: Vec<String>,
     pub(crate) commands: Vec<String>,
+    /// Background jobs that have ended, as [`running`] writes them, and what to say of them now. Not rendered: a command of
+    /// the summary before can wait for one.
+    pub(crate) ended: Vec<(String, String)>,
     pub(crate) commits: Vec<String>,
     /// Newest first.
     pub(crate) user: Vec<String>,
@@ -96,12 +99,19 @@ fn has_word(lower: &str, word: &str) -> bool {
 fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
+    // Where the text goes on after the newest blank run: a run is scanned once, not once for each of its characters.
+    let mut resumes = 0;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         let next = chars.peek().map_or(' ', |(_, n)| *n);
-        let rest = text[i + c.len_utf8()..].trim_start();
         let ends = matches!(c, '.' | '!' | '?') && next.is_whitespace()
-            || c == '\n' && (rest.starts_with(|n: char| n.is_uppercase()) || list_item(rest).is_some());
+            || c == '\n' && {
+                if resumes <= i {
+                    resumes = text.len() - text[i..].trim_start().len();
+                }
+                let line = text[resumes..].lines().next().unwrap_or("");
+                line.starts_with(char::is_uppercase) || list_item(line).is_some()
+            };
         if ends {
             out.push(text[start..=i].trim());
             start = i + c.len_utf8();
@@ -146,7 +156,9 @@ fn rule_text(text: &str, n: u64) -> String {
 pub(crate) fn sections(items: &[Item<'_>]) -> Sections {
     let mut w = Walk::default();
     for (i, item) in items.iter().enumerate() {
-        w.item(item, items.get(i.wrapping_sub(1)));
+        // The end of a job between a question and its answer does not part them.
+        let prev = items[..i].iter().rfind(|i| !matches!(i, Item::JobEnd { .. }));
+        w.item(item, prev);
     }
     w.close_turn();
     let mut cards: Vec<(String, Card)> = w.cards.into_iter().collect();
@@ -160,6 +172,7 @@ pub(crate) fn sections(items: &[Item<'_>]) -> Sections {
         decisions,
         working: cards.iter().map(|(p, c)| c.render(p)).collect(),
         commands: w.commands,
+        ended: w.ended,
         commits: w.commits,
         user: w.user.into_iter().rev().collect(),
         earlier: Vec::new(),
@@ -211,6 +224,20 @@ enum Pending {
     Ask(String),
 }
 
+/// What a command line says while its job runs.
+fn running(job: &str) -> String {
+    format!("still running as {job} ")
+}
+
+/// Puts what became of the jobs in `ended` into the lines of their commands.
+pub(crate) fn settle(commands: &mut [String], ended: &[(String, String)]) {
+    for command in commands {
+        for (running, outcome) in ended {
+            *command = command.replace(running, outcome);
+        }
+    }
+}
+
 /// State of the single pass over the items.
 #[derive(Default)]
 struct Walk {
@@ -220,6 +247,9 @@ struct Walk {
     turn: Vec<(u64, String)>,
     cards: HashMap<String, Card>,
     commands: Vec<String>,
+    /// The call and the command of each background job.
+    jobs: HashMap<String, (String, String)>,
+    ended: Vec<(String, String)>,
     commits: Vec<String>,
     user: Vec<String>,
     pending: HashMap<String, Pending>,
@@ -255,11 +285,32 @@ impl Walk {
             } => {
                 let code = exit.unwrap_or(i64::from(*error));
                 self.exits.insert(id.clone(), code);
-                if let Some(p) = self.pending.remove(id) {
-                    self.result(p, *n, text, code, *details);
+                let job = details.and_then(|d| str_of(d, &["jobId"]));
+                match (self.pending.remove(id), job) {
+                    (Some(Pending::Bash { command, .. }), Some(job)) => self.job_begins(id, *n, command, job),
+                    (Some(p), _) => self.result(p, *n, text, code, *details),
+                    (None, _) => {}
                 }
             }
+            Item::JobEnd { job, text, code } => self.job_ends(job, text, *code),
         }
+    }
+
+    fn job_begins(&mut self, call: &str, n: u64, command: String, job: &str) {
+        if let Some(cmd) = probe(&command) {
+            self.commands.push(format!("{cmd} -> {}(#{n})", running(job)));
+        }
+        self.jobs.insert(job.to_owned(), (call.to_owned(), command));
+    }
+
+    fn job_ends(&mut self, job: &str, text: &str, code: i64) {
+        if let Some((call, command)) = self.jobs.remove(job) {
+            self.exits.insert(call, code);
+            self.commits.extend(commit(&command, text).filter(|_| code == 0));
+        }
+        let ended = (running(job), format!("exit {code}: {} ", last_line(text)));
+        settle(&mut self.commands, std::slice::from_ref(&ended));
+        self.ended.push(ended);
     }
 
     fn card(&mut self, path: &str, n: u64) -> &mut Card {
@@ -331,7 +382,7 @@ impl Walk {
                 }
             }
             Pending::Todo if !error && !text.trim().is_empty() => self.todo = Some(clip(text.trim(), 2400)),
-            Pending::Ask(q) => {
+            Pending::Ask(q) if !error && !unanswered(details, text) => {
                 let a = answer(details, text);
                 self.instructions
                     .push(format!("(Q: {q}) A: {} (#{n})", cut(&a, INSTRUCTION_ENTRY_TOKENS, n)));
@@ -363,6 +414,11 @@ fn question(text: &str) -> String {
     let t = text.trim_end();
     let start = t[..t.len() - 1].rfind(['.', '\n', '!', '?', ':']).map_or(0, |i| i + 1);
     flat(&t[start..], 120)
+}
+
+/// Whether nobody answered: the engine's `ask` only records the question, and a dialog can be closed.
+fn unanswered(details: Option<&Value>, text: &str) -> bool {
+    text.starts_with(ASK_RECEIPT) || details.is_some_and(|d| d.get("cancelled") == Some(&Value::Bool(true)))
 }
 
 /// The user's answer in an ask tool result.
@@ -399,7 +455,7 @@ fn total_lines(details: Option<&Value>, text: &str) -> Option<u64> {
     }
     if let Some((more, rest)) = tail.strip_prefix('[').and_then(|t| t.split_once(" more lines in file")) {
         let offset = rest.split("offset=").nth(1).and_then(num)?;
-        return Some(offset.saturating_sub(1) + num(more)?);
+        return offset.saturating_sub(1).checked_add(num(more)?);
     }
     (!text.is_empty()).then_some(text.lines().count() as u64)
 }
@@ -503,7 +559,8 @@ fn commit(command: &str, output: &str) -> Option<String> {
     let from_output = output.lines().find_map(|l| {
         let (head, subject) = l.trim().strip_prefix('[')?.split_once("] ")?;
         let hash = head.split_whitespace().last()?;
-        (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{hash}: {subject}"))
+        (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| format!("{hash}: {}", flat(subject, 120)))
     });
     from_output.or_else(|| {
         let rest = command
@@ -572,7 +629,7 @@ fn brief(items: &[Item<'_>], exits: &HashMap<String, i64>) -> Vec<String> {
     let shown: Vec<(usize, &Item<'_>)> = items
         .iter()
         .enumerate()
-        .filter(|(_, i)| !matches!(i, Item::Result { .. }))
+        .filter(|(_, i)| !matches!(i, Item::Result { .. } | Item::JobEnd { .. }))
         .collect();
     let last = shown.len().saturating_sub(1).max(1);
     let mut ranked: Vec<(i64, usize, String)> = shown
@@ -621,14 +678,16 @@ fn brief_line(item: &Item<'_>, closes_turn: bool, exits: &HashMap<String, i64>) 
             };
             (score + i64::from(failed) * 24, format!("* {name} {arg:?} (#{n})"))
         }
-        Item::Result { .. } => return None,
+        Item::Result { .. } | Item::JobEnd { .. } => return None,
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use serde_json::json;
-    use spidair_types::{AssistantMessage, ContentBlock, Message, ToolCall, ToolResultMessage, UserMessage};
+    use spidair_types::{
+        AssistantMessage, ContentBlock, CustomMessage, Message, ToolCall, ToolResultMessage, UserContent, UserMessage,
+    };
 
     use super::*;
     use crate::Source;
@@ -671,6 +730,44 @@ pub(crate) mod tests {
 
     fn fresh(msgs: &[Message]) -> Sections {
         sections(&items(&sources(msgs, 0)))
+    }
+
+    #[test]
+    fn a_long_blank_run_is_scanned_once() {
+        // A pasted table or log can hold a long run of spaces or blank lines. Each character looked ahead over the rest of
+        // the run, so 300 KB took minutes, with the session locked.
+        let start = std::time::Instant::now();
+        for blank in [" ", "\n", "\t\n", "\n- "] {
+            let text = format!("Never push to main.{}Always run the tests", blank.repeat(300_000));
+            assert!(is_instruction(&text));
+            assert_eq!(sentences(&text).first(), Some(&"Never push to main."));
+        }
+        let blocks = "<system-reminder>x</system-reminder>\n".repeat(30_000);
+        assert_eq!(fresh(&[user(&format!("{blocks}hello"))]).user, ["hello (#0)"]);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 20, "{took:?}");
+    }
+
+    #[test]
+    fn a_huge_number_or_subject_in_a_result_is_no_overflow() {
+        let max = u64::MAX;
+        let s = fresh(&[
+            call("1", "read", json!({"path": "a.rs"})),
+            result(
+                "1",
+                &format!("x\n[{max} more lines in file. Use offset={max} to continue.]"),
+                None,
+            ),
+            call("2", "bash", json!({"command": "git commit -m x"})),
+            result("2", &format!("[main 1234567] {}", "z".repeat(100_000)), None),
+        ]);
+        assert_eq!(s.working, ["a.rs R read#1"]);
+        assert_eq!(s.commits.len(), 1);
+        assert!(
+            s.commits[0].starts_with("1234567: zzz") && s.commits[0].len() < 150,
+            "{}",
+            s.commits[0].len()
+        );
     }
 
     #[test]
@@ -731,6 +828,200 @@ pub(crate) mod tests {
                 "eb cargo test -p x -> exit 0: test result: ok. 212 passed (#1)",
                 "git status --short -> exit 128: M a (#3)",
             ]
+        );
+    }
+
+    /// The message that hands over the result of the job `job`, as the engine writes it. It has no `#N`.
+    fn job_result(job: &str, error: bool, output: &str) -> Message {
+        Message::Custom(CustomMessage {
+            custom_type: "job_result".into(),
+            content: UserContent::Blocks(vec![
+                ContentBlock::text(format!("Background job {job} (bash) done:\n")),
+                ContentBlock::text(output),
+            ]),
+            details: Some(json!({"jobId": job, "toolCallId": "1", "toolName": "bash", "isError": error})),
+            ..Default::default()
+        })
+    }
+
+    fn receipt(id: &str, job: &str) -> Message {
+        result(id, &format!("[background job {job}: ...]"), Some(json!({"jobId": job})))
+    }
+
+    /// Numbers the messages as the host does: the custom ones have none.
+    fn with_customs(msgs: &[Message]) -> Sections {
+        let mut n = 0;
+        let sources: Vec<Source<'_>> = msgs
+            .iter()
+            .map(|message| {
+                let custom = matches!(message, Message::Custom(_));
+                n += u64::from(!custom);
+                Source {
+                    n: (!custom).then_some(n),
+                    message,
+                }
+            })
+            .collect();
+        sections(&items(&sources))
+    }
+
+    #[test]
+    fn a_command_in_the_background_says_how_it_ended() {
+        let start = [
+            call("1", "bash", json!({"command": "cargo test -p a"})),
+            receipt("1", "job-1"),
+            call("2", "bash", json!({"command": "cargo test -p b"})),
+            receipt("2", "job-11"),
+        ];
+        let running = [
+            "cargo test -p a -> still running as job-1 (#2)",
+            "cargo test -p b -> still running as job-11 (#4)",
+        ];
+        let s = with_customs(&start);
+        assert_eq!(s.commands, running);
+        assert!(!s.commands.iter().any(|c| c.contains("exit")));
+        let calls = |s: &Sections| s.brief.iter().filter(|line| line.starts_with("* bash")).count();
+        assert_eq!(calls(&s), 2);
+
+        let end = [
+            job_result("job-1", true, "2 tests failed\n\nexit 101 (last command)"),
+            said("One is red."),
+            call("3", "job", json!({"action": "wait", "id": "job-11"})),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "3".into(),
+                content: vec![ContentBlock::text("Job job-11 done"), ContentBlock::text("12 passed")],
+                details: Some(json!({"jobId": "job-11", "status": "done"})),
+                ..Default::default()
+            }),
+        ];
+        let ended = [
+            "cargo test -p a -> exit 101: 2 tests failed (#2)",
+            "cargo test -p b -> exit 0: 12 passed (#4)",
+        ];
+        assert_eq!(with_customs(&[start.as_slice(), &end].concat()).commands, ended);
+
+        // The jobs end after a compaction: the lines of its summary are settled.
+        let first = crate::merge::summary(Sections::default(), s);
+        let second = crate::merge::summary(crate::merge::parse(&first), with_customs(&end));
+        for line in ended {
+            assert!(second.contains(line), "{line}:\n{second}");
+        }
+        assert!(!second.contains("still running"), "{second}");
+    }
+
+    #[test]
+    fn a_job_that_only_reports_or_was_cancelled_did_not_succeed() {
+        let of = |status: &str, output: Option<&str>, is_error: bool| {
+            let mut content = vec![ContentBlock::text(format!("Job job-1 {status}"))];
+            content.extend(output.map(ContentBlock::text));
+            let asked = Message::ToolResult(ToolResultMessage {
+                tool_call_id: "2".into(),
+                content,
+                details: Some(json!({"jobId": "job-1", "status": status})),
+                is_error,
+                ..Default::default()
+            });
+            let start = [
+                call("1", "bash", json!({"command": "make test"})),
+                receipt("1", "job-1"),
+            ];
+            with_customs(&[start.as_slice(), &[call("2", "job", json!({"id": "job-1"})), asked]].concat())
+        };
+        let line = |status, output, is_error| of(status, output, is_error).commands.concat();
+        assert_eq!(line("running", None, false), "make test -> still running as job-1 (#2)");
+        assert_eq!(line("cancelled", None, false), "make test -> exit 1: (no output) (#2)");
+        assert_eq!(
+            line("failed", Some("no rule"), true),
+            "make test -> exit 1: no rule (#2)"
+        );
+        assert_eq!(line("done", Some("ok"), false), "make test -> exit 0: ok (#2)");
+        // Another extension's message with the same details is no result of a job.
+        let mut other = job_result("job-1", false, "x");
+        if let Message::Custom(m) = &mut other {
+            m.custom_type = "note".into();
+        }
+        let start = [
+            call("1", "bash", json!({"command": "make test"})),
+            receipt("1", "job-1"),
+            other,
+        ];
+        assert_eq!(
+            with_customs(&start).commands,
+            ["make test -> still running as job-1 (#2)"]
+        );
+    }
+
+    #[test]
+    fn a_failed_job_ranks_as_a_failed_call_and_a_commit_in_a_job_counts() {
+        let commit = |error: bool| {
+            with_customs(&[
+                call("1", "bash", json!({"command": "git commit -m 'feat: slow hook'"})),
+                receipt("1", "job-1"),
+                job_result("job-1", error, "[main abc1234] feat: slow hook"),
+            ])
+        };
+        assert_eq!(commit(false).commits, ["abc1234: feat: slow hook"]);
+        assert_eq!(commit(true).commits, [""; 0]);
+        // More calls than fit: the failed one stays, the others are the newest.
+        let mut msgs = vec![
+            call("1", "bash", json!({"command": "first-of-all"})),
+            receipt("1", "job-1"),
+            job_result("job-1", true, "no"),
+        ];
+        for i in 0..400 {
+            msgs.push(call(
+                &format!("c{i}"),
+                "bash",
+                json!({"command": format!("other command number {i}")}),
+            ));
+        }
+        let brief = with_customs(&msgs).brief;
+        assert!(
+            brief[0].contains("first-of-all") && brief.len() < 300,
+            "{} {:?}",
+            brief.len(),
+            brief[0]
+        );
+    }
+
+    #[test]
+    fn only_a_shell_fails_by_the_words_in_its_output() {
+        let log = "a\nCommand exited with code 1";
+        let s = fresh(&[
+            call("1", "read", json!({"path": "ci.log"})),
+            result("1", log, None),
+            call("2", "bash", json!({"command": "make test"})),
+            result("2", log, None),
+        ]);
+        assert_eq!(s.working, ["ci.log R 2L read#1"]);
+        assert_eq!(s.commands, ["make test -> exit 1: a (#3)"]);
+    }
+
+    #[test]
+    fn a_question_nobody_answered_is_no_instruction() {
+        let ask = |id: &str| call(id, "ask", json!({"question": "Push now?"}));
+        let receipt = format!("{ASK_RECEIPT} without waiting for an answer.");
+        let mut failed = result("3", "Error: UI not available", None);
+        if let Message::ToolResult(m) = &mut failed {
+            m.is_error = true;
+        }
+        let closed = |cancelled: bool| Some(json!({"cancelled": cancelled}));
+        let s = with_customs(&[
+            ask("1"),
+            result("1", &receipt, None),
+            ask("2"),
+            result("2", "closed", closed(true)),
+            ask("3"),
+            failed,
+            ask("4"),
+            result("4", "Yes", closed(false)),
+            said("Shall I tag it?"),
+            job_result("job-1", false, "x"),
+            user("Later"),
+        ]);
+        assert_eq!(
+            s.instructions,
+            ["(Q: Push now?) A: Yes (#8)", "(Q: Shall I tag it?) A: Later (#10)"]
         );
     }
 
@@ -1032,5 +1323,90 @@ pub(crate) mod tests {
     fn a_list_item_is_indented_at_most_six_spaces() {
         assert_eq!(list_item("      - x"), Some("x"));
         assert_eq!(list_item("       - x"), None);
+    }
+
+    /// The `#N` refs of brief lines.
+    fn brief_refs(brief: &[String]) -> Vec<u64> {
+        let reference = |l: &String| l.rsplit_once("(#")?.1.strip_suffix(')')?.parse().ok();
+        brief.iter().filter_map(reference).collect()
+    }
+
+    /// A text that makes the brief line of message `#n` exactly `width` characters after a `prefix`.
+    fn brief_text(prefix: &str, n: u64, width: usize) -> String {
+        "x".repeat(width - prefix.len() - format!(" (#{n})").len())
+    }
+
+    #[test]
+    fn the_brief_keeps_the_newest_lines_that_fit_a_thousand_tokens_newlines_included() {
+        // 100 characters are 25 tokens, 26 with the newline: 38 lines fit in 1,000 tokens and a 39th does not.
+        let msgs: Vec<Message> = (0..50).map(|n| user(&brief_text("[user] ", n, 100))).collect();
+        assert_eq!(brief_refs(&fresh(&msgs).brief), (12..50).collect::<Vec<_>>());
+    }
+
+    /// One old request, then `replies` assistant messages whose brief lines are 200 characters (19 lines fit).
+    fn request_then_narration(replies: u64) -> Vec<u64> {
+        let mut msgs = vec![user(&brief_text("[user] ", 0, 200))];
+        msgs.extend((1..=replies).map(|n| said(&brief_text("[assistant] ", n, 200))));
+        brief_refs(&fresh(&msgs).brief)
+    }
+
+    #[test]
+    fn an_old_request_outlives_older_narration_but_not_a_long_run_of_newer_narration() {
+        let kept: Vec<u64> = std::iter::once(0).chain(31..=48).collect();
+        assert_eq!(request_then_narration(48), kept);
+        assert_eq!(request_then_narration(60), (42..=60).collect::<Vec<_>>());
+    }
+
+    /// Where the brief ranks `item` before recency is added.
+    fn rank(item: &Item<'_>, closes_turn: bool, failed: bool) -> i64 {
+        let exits = HashMap::from([("c".to_owned(), i64::from(failed))]);
+        brief_line(item, closes_turn, &exits).unwrap().0
+    }
+
+    fn a_call(args: Args) -> Item<'static> {
+        Item::Call {
+            n: 0,
+            id: "c".into(),
+            name: "tool".into(),
+            args,
+        }
+    }
+
+    #[test]
+    fn the_brief_ranks_answers_edits_builds_and_failures_above_the_request_and_noise_below() {
+        let request = Item::User {
+            n: 0,
+            text: "do it".into(),
+        };
+        let reply = |len: usize| Item::Assistant {
+            n: 0,
+            text: "x".repeat(len),
+        };
+        let bash = |command: &str| {
+            a_call(Args::Bash {
+                command: command.into(),
+            })
+        };
+        let read = a_call(Args::Read { path: "a.rs".into() });
+        let write = a_call(Args::Write {
+            path: "a.rs".into(),
+            lines: 1,
+        });
+        let user = rank(&request, false, false);
+
+        assert!(rank(&reply(120), true, false) > user, "the answer that closes a turn");
+        assert!(rank(&reply(119), true, false) < user, "too short to be an answer");
+        assert!(rank(&reply(500), false, false) < user, "narration before more work");
+        assert!(rank(&reply(500), false, false) > rank(&read, false, false));
+
+        assert!(rank(&write, false, false) > user);
+        assert!(rank(&read, false, false) < user);
+        assert!(rank(&read, false, true) > user, "a failed call");
+
+        assert!(rank(&bash("cargo test"), false, false) > user);
+        assert!(rank(&bash("npm run build"), false, false) > user);
+        assert!(rank(&bash("git status"), false, false) < user);
+        assert!(rank(&bash("git status"), false, false) > rank(&bash("vim x"), false, false));
+        assert!(rank(&bash("git status"), false, false) > rank(&read, false, false));
     }
 }

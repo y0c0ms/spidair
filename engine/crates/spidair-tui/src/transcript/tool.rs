@@ -33,6 +33,11 @@ const QUIET_AFTER_MS: u64 = 1500;
 const TASKS_COLLAPSED: usize = 3;
 const EXPAND_HINT: &str = "ctrl+o to expand";
 
+/// Whether `output` is the receipt of a call that went to the background (it names its job).
+fn is_receipt(output: &ToolOutput) -> bool {
+    output.details.as_ref().is_some_and(|d| d.get("jobId").is_some())
+}
+
 /// A tool call (or a background job result, or a `!command`) and what it produced so far.
 pub(super) struct Tool {
     pub(super) name: String,
@@ -46,6 +51,9 @@ pub(super) struct Tool {
     pub(super) started: Option<Instant>,
     /// How long the call ran, once done.
     pub(super) duration: Option<Duration>,
+    /// The call's result was a job's receipt: its work goes on in the background. Kept here because a job's updates
+    /// (a subagent's run tree) replace the receipt.
+    in_job: bool,
 }
 
 impl Tool {
@@ -58,6 +66,7 @@ impl Tool {
             done: false,
             started: None,
             duration: None,
+            in_job: false,
         }
     }
 
@@ -86,6 +95,7 @@ impl Tool {
             self.duration = duration_ms
                 .map(Duration::from_millis)
                 .or_else(|| self.started.map(|s| now.saturating_duration_since(s)));
+            self.in_job = is_receipt(&output);
             self.output = Some(output);
             self.done = true;
         }
@@ -192,7 +202,7 @@ impl Tool {
             let inner = usize::from(ctx.width.saturating_sub(2).max(1));
             let mut lines = plain_lines(&head, theme, width, ctx.tools_expanded);
             lines.extend(pad(
-                diff_view::lines(diff, inner, ctx.tools_expanded, theme),
+                diff_view::lines(diff, inner, ctx.tools_expanded, icons, theme),
                 Style::new(),
             ));
             return lines;
@@ -265,7 +275,9 @@ impl Tool {
     fn subagent_rows(&self, state: CallState, expanded: bool, text: &str, icons: IconMode) -> Vec<Row> {
         let info: Option<SubagentInfo> = self.done.then(|| {
             let details = self.output.as_ref().and_then(|o| o.details.as_ref());
-            subagent_info(details, &self.args)
+            let mut info = subagent_info(details, &self.args);
+            info.job = self.in_job;
+            info
         });
         let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded, icons);
         if !expanded {

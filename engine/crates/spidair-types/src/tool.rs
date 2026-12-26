@@ -115,6 +115,7 @@ pub struct ToolUpdates {
     tx: Option<mpsc::UnboundedSender<ToolOutput>>,
     steering: Option<watch::Receiver<bool>>,
     input: Option<watch::Receiver<bool>>,
+    run: Option<CancelToken>,
 }
 
 impl ToolUpdates {
@@ -126,6 +127,7 @@ impl ToolUpdates {
                 tx: Some(tx),
                 steering: None,
                 input: None,
+                run: None,
             },
             rx,
         )
@@ -157,6 +159,30 @@ impl ToolUpdates {
         Preempt(self.input.clone())
     }
 
+    /// Resolves when an operator message is queued after this call started (a steer, a follow-up or a prompt). A message
+    /// already queued when the call starts does not resolve it: a follow-up waits for the turn's end, so a call that
+    /// started while one waited would hand back at once, again and again. Never when the agent does not report them.
+    pub fn input_arrives(&self) -> Arrival {
+        let rx = self.input.clone().map(|mut rx| {
+            rx.mark_unchanged();
+            rx
+        });
+        Arrival(rx)
+    }
+
+    /// These updates, with `run`, the cancel token of the whole run (see [`ToolUpdates::interrupted`]).
+    #[must_use]
+    pub fn with_run(mut self, run: CancelToken) -> Self {
+        self.run = Some(run);
+        self
+    }
+
+    /// Whether a cancel of this call is the operator's interrupt of the waiting calls (Esc) and not the end of the run:
+    /// the run goes on with the call's result. False when the agent does not report its run.
+    pub fn interrupted(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| !run.is_cancelled())
+    }
+
     /// Sends a partial result; false when nobody listens.
     pub fn send(&self, partial: ToolOutput) -> bool {
         self.tx.as_ref().is_some_and(|tx| tx.send(partial).is_ok())
@@ -164,7 +190,7 @@ impl ToolUpdates {
 }
 
 /// The operator's request that a waiting tool call hand control back, so the agent can answer. It is not a cancel: the
-/// call's work goes on (a command moves to the background, a wait returns, a subagent run detaches), and the queued
+/// call's work goes on (a command moves to the background, a wait returns), and the queued
 /// message is delivered at the next batch boundary as before.
 ///
 /// The steering queue is drained at every batch boundary, so the flag stays set for exactly the calls of the batch that
@@ -181,6 +207,27 @@ impl Preempt {
         let waiting = rx.wait_for(|steering| *steering).await.map(|_| ());
         if waiting.is_err() {
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The operator's message that arrives during a call (see [`ToolUpdates::input_arrives`]).
+#[derive(Debug)]
+pub struct Arrival(Option<watch::Receiver<bool>>);
+
+impl Arrival {
+    /// Resolves when the input flag turns on after the call started; never when the agent does not report them.
+    pub async fn requested(&mut self) {
+        let Some(rx) = self.0.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            if *rx.borrow_and_update() {
+                return;
+            }
         }
     }
 }
@@ -215,6 +262,10 @@ pub struct Job {
     /// What the job reports as it runs (see [`JobProgress`]); `None` when it reports nothing. The agent forwards each
     /// report as an event until the sender ends with the job.
     pub progress: Option<mpsc::UnboundedReceiver<JobProgress>>,
+    /// Work handed to subagent runs. Its result is always a job message (a result that ends within the agent's grace is
+    /// otherwise answered in the call, as a command's or a search's is), and print mode's wait limit starts again at each
+    /// sign of it.
+    pub delegated: bool,
 }
 
 /// What a running [`Job`] reports to the agent (and so to the UI).
@@ -255,6 +306,7 @@ impl Job {
                 cancel,
                 logs: Vec::new(),
                 progress: None,
+                delegated: false,
             },
             completer,
         )
@@ -394,8 +446,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_is_an_interrupt_only_while_the_run_goes_on() {
+        assert!(!ToolUpdates::default().interrupted(), "no run is known");
+        let run = CancelToken::new();
+        let (updates, mut rx) = ToolUpdates::channel();
+        let updates = updates.with_run(run.clone());
+        assert!(updates.interrupted());
+        assert!(updates.send(ToolOutput::text("kept")), "the channel is still there");
+        assert_eq!(rx.try_recv().ok(), Some(ToolOutput::text("kept")));
+        run.cancel();
+        assert!(!updates.interrupted(), "the run itself ended");
+    }
+
+    #[tokio::test]
+    async fn an_arrival_is_a_message_queued_after_the_call_started() {
+        let short = std::time::Duration::from_millis(50);
+        let (queued, input) = watch::channel(false);
+        queued.send_replace(true);
+        let mut arrival = ToolUpdates::default().with_input(input).input_arrives();
+        let early = tokio::time::timeout(short, arrival.requested()).await;
+        assert!(early.is_err(), "a message that was already queued");
+        queued.send_replace(false);
+        let taken = tokio::time::timeout(short, arrival.requested()).await;
+        assert!(taken.is_err(), "the queue emptied");
+        queued.send_replace(true);
+        assert!(tokio::time::timeout(short, arrival.requested()).await.is_ok());
+    }
+
+    #[test]
     fn a_tool_is_available_unless_it_gives_a_reason() {
         assert_eq!(Echo.unavailable(), None);
+        assert!(
+            !Echo.listed_when_unavailable(),
+            "a tool that is away is not in the menu either"
+        );
     }
 
     #[test]

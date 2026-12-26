@@ -7,6 +7,7 @@ mod edit;
 mod edit_diff;
 mod escape;
 mod find;
+mod fuzzy;
 mod grep;
 mod ls;
 mod mutation;
@@ -28,7 +29,7 @@ use spidair_types::{Error, Result, Tool, ToolContext, ToolOutcome, ToolOutput};
 /// shell ([`process::kill_group`]: SIGTERM, SIGKILL after a grace period; the job's tree on Windows). Killing the shell
 /// alone leaves what it started running, e.g. a `cargo test` under `sh -c`.
 pub mod process {
-    pub use crate::platform::{find_shell, kill_group, own_group};
+    pub use crate::platform::{find_shell, finish_group_kills, kill_group, own_group};
     pub use spidair_proctree::ProcessTree;
 }
 

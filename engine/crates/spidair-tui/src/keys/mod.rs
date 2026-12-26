@@ -64,6 +64,8 @@ pub enum Action {
     /// Alt+M: the next main view — the Agent's transcript, the files open in the edit pane, a run's transcript — wrapping
     /// (not a Pi binding; alt+0 is the side panel's focus key).
     CycleMainView,
+    /// Alt+Shift+B: shows the Board at full width; on the Board, toggles its full width.
+    OpenBoard,
 }
 
 impl Action {
@@ -102,7 +104,7 @@ pub const TABLE: &[Row] = &[
         action: Action::Interrupt,
         name: "app.interrupt",
         keys: &["escape"],
-        description: "Abort the running turn; twice on an empty editor, open /tree",
+        description: "Interrupt the running tool; twice stops the run; idle, twice opens /tree",
     },
     Row {
         action: Action::Clear,
@@ -223,6 +225,12 @@ pub const TABLE: &[Row] = &[
         name: "app.mainView.cycle",
         keys: &["alt+m"],
         description: "Next main view: the Agent, an open file, a run's transcript (wraps)",
+    },
+    Row {
+        action: Action::OpenBoard,
+        name: "app.board.open",
+        keys: &["shift+alt+b"],
+        description: "Show the Board tab at full width (on the Board: back to the panel's width)",
     },
 ];
 
@@ -367,7 +375,7 @@ pub const PANEL: &[PanelRow] = &[
         keys: &[
             "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
         ],
-        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Inbox: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
+        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Board: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
     },
     PanelRow {
         action: PanelAction::Narrow,

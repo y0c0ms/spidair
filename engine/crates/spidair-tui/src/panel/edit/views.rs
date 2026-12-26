@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use super::EditView;
 use crate::panel::changes::Change;
+use crate::panel::changes_local::EditBaselines;
 use crate::widgets::Level;
 
 /// The file panes of the session, the one on show first. See the [module docs](self).
@@ -31,6 +32,8 @@ pub struct EditViews {
     repo: Option<PathBuf>,
     /// The session's changed files, kept for the same reason.
     changes: Vec<Change>,
+    /// Where that list came from (see [`EditView::set_change_source`]), kept too.
+    change_source: Option<(PathBuf, Option<EditBaselines>)>,
 }
 
 impl EditViews {
@@ -42,6 +45,7 @@ impl EditViews {
             last: None,
             repo: None,
             changes: Vec::new(),
+            change_source: None,
         }
     }
 
@@ -58,6 +62,22 @@ impl EditViews {
     /// Whether `path` has a tab.
     pub fn has(&self, path: &Path) -> bool {
         self.view_index(path).is_some()
+    }
+
+    /// The files with unsaved text, in tab order.
+    pub(crate) fn unsaved(&self) -> impl Iterator<Item = &Path> {
+        self.views.iter().filter(|view| view.dirty()).filter_map(EditView::path)
+    }
+
+    /// The pane of `path`, when it has a tab.
+    pub(crate) fn view_of(&mut self, path: &Path) -> Option<&mut EditView> {
+        let index = self.view_index(path)?;
+        self.views.get_mut(index)
+    }
+
+    /// The first file a pane held a save back for, once.
+    pub(crate) fn take_conflict(&mut self) -> Option<PathBuf> {
+        self.views.iter_mut().find_map(EditView::take_conflict)
     }
 
     /// Whether the tab of `path` holds unsaved text.
@@ -78,6 +98,14 @@ impl EditViews {
         self.changes = changes;
     }
 
+    /// Where the changed files came from, for every pane (the new ones included).
+    pub(crate) fn set_change_source(&mut self, root: PathBuf, baselines: Option<EditBaselines>) {
+        for view in &mut self.views {
+            view.set_change_source(root.clone(), baselines.clone());
+        }
+        self.change_source = Some((root, baselines));
+    }
+
     /// The folder diffs are computed in, for every pane (the new ones included).
     pub fn set_repo(&mut self, cwd: PathBuf) {
         for view in &mut self.views {
@@ -87,7 +115,8 @@ impl EditViews {
     }
 
     /// Opens `path` in the main area — in a new tab the first time — closing every other pane's show (their text is
-    /// kept) and giving this one the keys. Returns the path as the pane resolved it, which is the tab's key.
+    /// kept) and giving this one the keys. A tab with unsaved text is shown as it is, never read again. Returns the
+    /// path as the pane resolved it, which is the tab's key.
     pub fn open(&mut self, path: PathBuf, line: Option<u32>) -> PathBuf {
         let index = self.view_index(&path).unwrap_or_else(|| self.push_view());
         for (i, view) in self.views.iter_mut().enumerate() {
@@ -96,8 +125,26 @@ impl EditViews {
             }
         }
         self.current = index;
-        self.views[index].open(path, line);
-        let resolved = self.views[index].path().map_or_else(PathBuf::new, Path::to_path_buf);
+        let view = &mut self.views[index];
+        if view.dirty() {
+            view.reveal();
+        } else {
+            view.open(path, line);
+        }
+        let resolved = view.path().map_or_else(PathBuf::new, Path::to_path_buf);
+        self.last = Some(resolved.clone());
+        resolved
+    }
+
+    /// `[`/`]`: the pane on show goes on to `path`. A file with a tab of its own shows that tab instead, so there is
+    /// never a second buffer of it. Returns the tab's key.
+    pub(crate) fn walk_to(&mut self, path: PathBuf) -> PathBuf {
+        if self.current == 0 || self.has(&path) || self.views[self.current].dirty() {
+            return self.open(path, None);
+        }
+        let view = &mut self.views[self.current];
+        view.open(path, None);
+        let resolved = view.path().map_or_else(PathBuf::new, Path::to_path_buf);
         self.last = Some(resolved.clone());
         resolved
     }
@@ -202,6 +249,9 @@ impl EditViews {
         let mut view = EditView::new();
         if let Some(repo) = &self.repo {
             view.set_repo(repo.clone());
+        }
+        if let Some((root, baselines)) = &self.change_source {
+            view.set_change_source(root.clone(), baselines.clone());
         }
         view.set_changes(self.changes.clone());
         self.views.push(view);

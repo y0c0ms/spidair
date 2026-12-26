@@ -2,5 +2,5 @@
 source: crates/spidair-tui/tests/it/side_collapse.rs
 expression: "head.join(\"\\n\")"
 ---
-║  A Agents   A2 D  F  G  N  +4 »
-║ ────────────────────────────────
+┃  A Agents   A2 D  F  G  N  +4 »
+┃ ────────────────────────────────

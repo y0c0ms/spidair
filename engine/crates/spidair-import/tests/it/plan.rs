@@ -168,7 +168,7 @@ fn endpoint_new_same_different() {
 }
 
 #[test]
-fn builtin_id_takes_the_key_but_not_the_endpoint() {
+fn a_builtin_id_with_its_own_endpoint_offers_neither_key_nor_endpoint() {
     let mut row = key_row("openai", KEY);
     row.endpoint = ep_row("openai", "https://proxy.example/v1").endpoint;
     let rows = [row];
@@ -176,15 +176,100 @@ fn builtin_id_takes_the_key_but_not_the_endpoint() {
     assert_eq!(
         p[0].parts,
         vec![
-            (Part::Key, Status::New),
+            (Part::Key, Status::NotOffered("built in here".into())),
             (Part::Endpoint, Status::NotOffered("built in here".into()))
         ]
     );
-    assert!(p[0].selected);
+    assert!(!p[0].selected);
+    assert_eq!(p[0].what, "key: built in here · endpoint: built in here");
     let (mut a, mut pr) = (Map::new(), Map::new());
     let r = apply(&rows, &p, &|_| Resolution::Keep, &mut a, &mut pr);
-    assert!(a.contains_key("openai") && pr.is_empty());
-    assert!(r.auth_changed && !r.providers_changed);
+    assert!(
+        a.is_empty() && pr.is_empty(),
+        "the proxy key must not go to the official host"
+    );
+    assert!(!r.auth_changed && !r.providers_changed);
+}
+
+#[test]
+fn keep_on_a_row_with_a_conflict_writes_no_part_of_it() {
+    // New key, conflicting endpoint: keep must not write the key for the endpoint spidair kept.
+    let mut row = key_row("acme", KEY);
+    row.endpoint = ep_row("acme", "https://llm.acme.test/v1").endpoint;
+    let rows = [row];
+    let mut pr = obj(json!({"acme": {"baseUrl": "https://other.test/v1"}}));
+    let mut a = Map::new();
+    let p = run(&rows, &a, &pr);
+    let r = apply(&rows, &p, &|_| Resolution::Keep, &mut a, &mut pr);
+    assert!(a.is_empty(), "keep writes no key: {a:?}");
+    assert_eq!(pr["acme"]["baseUrl"], "https://other.test/v1");
+    assert_eq!(r.kept, vec!["acme"]);
+    assert!(!r.auth_changed && !r.providers_changed);
+
+    // Conflicting key, new endpoint: keep must not write the endpoint for the key spidair kept.
+    let row = ImportRow {
+        id: "acme".into(),
+        key: Some(Secret(KEY.into())),
+        oauth: false,
+        endpoint: ep_row("acme", "https://llm.acme.test/v1").endpoint,
+        dropped: vec![],
+    };
+    let rows = [row];
+    let mut a = obj(json!({"acme": {"type": "api_key", "key": OTHER}}));
+    let mut pr = Map::new();
+    let p = run(&rows, &a, &pr);
+    let r = apply(&rows, &p, &|_| Resolution::Keep, &mut a, &mut pr);
+    assert_eq!(a["acme"]["key"], OTHER);
+    assert!(pr.is_empty(), "keep writes no endpoint: {pr:?}");
+    assert_eq!(r.kept, vec!["acme"]);
+    assert!(!r.auth_changed && !r.providers_changed);
+
+    // Replace writes both parts.
+    let r = apply(&rows, &p, &|_| Resolution::Replace, &mut a, &mut pr);
+    assert_eq!(a["acme"]["key"], KEY);
+    assert_eq!(pr["acme"]["baseUrl"], "https://llm.acme.test/v1");
+    assert_eq!(r.replaced, vec!["acme"]);
+    assert!(r.auth_changed && r.providers_changed);
+}
+
+#[test]
+fn endpoints_that_would_not_load_are_not_offered() {
+    let bad = [
+        json!({"baseUrl": "https://proxy/v1", "models": [{"id": "m"}]}),
+        json!({"baseUrl": "https://proxy/v1", "api": "openai-completions", "models": [{"name": "no id"}]}),
+        json!({"baseUrl": "https://proxy/v1", "api": "openai-completions", "models": [42]}),
+        json!({"baseUrl": "https://proxy/v1", "api": "openai-completions", "models": [{"id": "m", "contextWindow": 1e6}]}),
+        json!({"baseUrl": "https://proxy/v1", "api": "openai-completions", "headers": {"x-version": 1}}),
+        json!({"baseUrl": "https://proxy/v1", "api": "openai-completions", "models": [{"id": "m", "input": ["audio"]}]}),
+    ];
+    for definition in bad {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [ImportRow {
+            id: "acme".into(),
+            key: None,
+            oauth: false,
+            endpoint: Some(Endpoint {
+                base_url: "https://proxy/v1".into(),
+                definition,
+            }),
+            dropped: vec![],
+        }];
+        let p = run(&rows, &Map::new(), &Map::new());
+        assert!(matches!(p[0].parts[0].1, Status::NotOffered(_)), "{:?}", p[0].parts);
+        let (mut a, mut pr) = (Map::new(), Map::new());
+        apply(&rows, &p, &|_| Resolution::Keep, &mut a, &mut pr);
+        assert!(pr.is_empty(), "the bad endpoint is not written");
+        std::fs::write(
+            dir.path().join("models.json"),
+            serde_json::to_string(&json!({"providers": pr})).unwrap(),
+        )
+        .unwrap();
+        spidair_config::Config::load(
+            spidair_config::AgentDir::new(dir.path()),
+            spidair_config::Env::fixed(Vec::<(String, String)>::new()),
+        )
+        .expect("spidair still loads");
+    }
 }
 
 #[test]

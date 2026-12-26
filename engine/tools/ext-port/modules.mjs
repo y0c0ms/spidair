@@ -13,7 +13,7 @@
 // - a file of _shared is prefixed with `shared`: `_shared/config.ts` -> `shared_config`;
 // - each segment keeps [a-z0-9] (other characters become `_`, leading `_` is dropped); a trailing `index` segment is
 //   dropped (`discover/install/index.ts` -> `discover_install`);
-// - a name that is a Rust keyword, or is empty, gets the suffix `_mod`; a clash with an earlier name gets `_2`, `_3`, ...
+// - a name that is a Rust keyword, or is empty, gets the suffix `_mod`; a clash with an earlier name, `lib` or `main` gets `_2`, `_3`, ...
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { loadTypeScript } from "./load-ts.mjs";
@@ -21,11 +21,14 @@ import { RUST_KEYWORDS } from "./analyze/constants.mjs";
 
 const SHARED = "_shared";
 
-/** The repo root: the first folder, walking up from `extDir`, that has extensions/_shared. */
+/**
+ * The repo root: the first folder, walking up from `extDir`, that has extensions/_shared. Undefined for a user's own
+ * extension, which lies anywhere.
+ */
 export function findRepoRoot(extDir) {
   for (let dir = resolve(extDir); ; dir = dirname(dir)) {
     if (existsSync(join(dir, "extensions", SHARED))) return dir;
-    if (dirname(dir) === dir) throw new Error(`no extensions/${SHARED} above ${extDir}`);
+    if (dirname(dir) === dir) return undefined;
   }
 }
 
@@ -88,7 +91,7 @@ const within = (dir, file) => {
 /**
  * Follows the relative imports of the extension in `extDir`, starting from index.ts.
  * @param {string} extDir the extension folder (e.g. <repo>/extensions/away)
- * @returns {{ext: string, root: string, entry: string, files: object[], sourceFiles: string[], skippedImports: object[]}}
+ * @returns {{ext: string, root: string | undefined, entry: string, files: object[], sourceFiles: string[], skippedImports: object[]}}
  *   files: {rel, abs, name, isEntry, text, targets: Map<specifier, rel>} in discovery order; rel is relative to the
  *   extensions folder. skippedImports: {from, specifier, reason}, sorted.
  */
@@ -96,7 +99,7 @@ export function resolveModules(extDir) {
   const extAbs = resolve(extDir);
   const ext = basename(extAbs);
   const root = findRepoRoot(extAbs);
-  const extensionsDir = join(root, "extensions");
+  const extensionsDir = root === undefined ? dirname(extAbs) : join(root, "extensions");
   const sharedDir = join(extensionsDir, SHARED);
   const entryAbs = join(extAbs, "index.ts");
   if (!existsSync(entryAbs)) throw new Error(`no index.ts in ${extDir}`);
@@ -152,12 +155,13 @@ export function resolveModules(extDir) {
     }
   }
   // Module names must be unique: a clash gets _2, _3, ... in discovery order.
-  const used = new Map();
+  // lib.rs is the extension itself, and a src/main.rs would make a program of the crate.
+  const used = new Set(["lib", "main"]);
   for (const f of files) {
     if (f.isEntry) continue;
-    const n = used.get(f.name) ?? 0;
-    used.set(f.name, n + 1);
-    if (n > 0) f.name = `${f.name}_${n + 1}`;
+    const base = f.name;
+    for (let n = 2; used.has(f.name); n++) f.name = `${base}_${n}`;
+    used.add(f.name);
   }
   return {
     ext,

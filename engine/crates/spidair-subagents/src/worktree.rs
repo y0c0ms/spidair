@@ -70,6 +70,13 @@ pub(crate) async fn unlock(info: &WorktreeInfo) -> Result<()> {
     Ok(())
 }
 
+/// Locks the worktree of a run that works again (a reply revived it) for this process, as [`create`] did. A lock left by a
+/// process that died while the run worked names its pid, so it is replaced.
+pub(crate) async fn relock(info: &WorktreeInfo, run_id: &str) -> Result<()> {
+    let _ = unlock(info).await;
+    lock(&info.path, &info.path, run_id).await
+}
+
 /// Creates a worktree for run `run_id` from the HEAD of the repository containing `cwd`.
 ///
 /// The base branch (when HEAD is on one) and the fork commit are recorded in the branch's config section, so that
@@ -103,6 +110,17 @@ pub async fn create(cwd: &Path, run_id: &str) -> Result<(WorktreeInfo, PathBuf)>
         _ => path.clone(),
     };
     Ok((WorktreeInfo { path, branch, base }, child_cwd))
+}
+
+/// The directory in the worktree `info` that stands for `cwd` in the repository: where [`create`] put the child, and where
+/// a revived one works again. The worktree's top when `cwd` was the top, or is not in the worktree.
+pub fn dir_in(info: &WorktreeInfo, cwd: &Path) -> PathBuf {
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let top = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    let inside = top
+        .and_then(|top| cwd.strip_prefix(top).ok())
+        .map(|rel| info.path.join(rel));
+    inside.filter(|dir| dir.is_dir()).unwrap_or_else(|| info.path.clone())
 }
 
 /// Describes what a child did in its worktree: commits since the base and uncommitted changes.

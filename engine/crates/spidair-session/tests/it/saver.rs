@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use spidair_agent::{Agent, AgentConfig};
-use spidair_session::{Entry, Saver, Session};
+use spidair_session::{Entry, NewCompaction, SaveNotice, SaveWatch, Saver, Session, save_event, save_history};
 use spidair_types::{
-    AgentEvent, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Extra, Message, Model, Provider,
-    StreamRequest, ThinkingLevel, UserContent, UserMessage,
+    AgentEvent, AssistantEvent, AssistantMessage, BranchSummaryMessage, CancelToken, CompactionSummaryMessage,
+    ContentBlock, CustomMessage, Extra, Message, Model, Provider, RepairSpec, StreamRequest, ThinkingLevel,
+    UserContent, UserMessage,
 };
 use tokio::sync::mpsc;
 
@@ -32,7 +33,7 @@ fn user(text: &str) -> AgentEvent {
 fn assistant(text: &str) -> AgentEvent {
     AgentEvent::MessageEnd {
         message: Box::new(Message::Assistant(AssistantMessage {
-            content: vec![spidair_types::ContentBlock::text(text)],
+            content: vec![ContentBlock::text(text)],
             ..AssistantMessage::default()
         })),
     }
@@ -194,6 +195,65 @@ async fn saved_is_answered_once_the_events_queued_before_it_are_written() {
     saver.finish().await.unwrap();
 }
 
+/// A refused new prompt and its response are dropped: the context of the session and of a resumed one leave them out. The
+/// file keeps the entries, and the next prompt is written after them as the leaf.
+#[tokio::test]
+async fn a_dropped_refused_prompt_is_out_of_the_context_and_out_of_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let shared = Arc::new(Mutex::new(session));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(shared.clone()));
+    tx.send(user("earlier")).unwrap();
+    tx.send(assistant("earlier answer")).unwrap();
+    tx.send(user("refused prompt")).unwrap();
+    tx.send(assistant("refused answer")).unwrap();
+    tx.send(AgentEvent::SessionDrop { first: 2 }).unwrap();
+    tx.send(user("edited prompt")).unwrap();
+    saver.finish().await.unwrap();
+
+    let path = files(dir.path()).remove(0);
+    let texts = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect()
+    };
+    let live = shared.lock().unwrap().build_context().unwrap();
+    assert_eq!(texts(&live.messages), ["earlier", "edited prompt"], "the live context");
+    let resumed = Session::open(&path).unwrap().build_context().unwrap();
+    assert_eq!(
+        texts(&resumed.messages),
+        ["earlier", "edited prompt"],
+        "a resumed context"
+    );
+    assert_eq!(
+        kinds(&path).iter().filter(|k| *k == "message").count(),
+        5,
+        "the file keeps the refused entries"
+    );
+}
+
+#[tokio::test]
+async fn a_drop_of_entries_that_are_not_whole_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    tx.send(user("only")).unwrap();
+    tx.send(AgentEvent::SessionDrop { first: 4 }).unwrap();
+    saver.finish().await.unwrap();
+
+    assert_eq!(
+        kinds(&files(dir.path()).remove(0)),
+        ["message"],
+        "no drop is written past the context"
+    );
+}
+
 #[tokio::test]
 async fn a_custom_message_is_written_as_a_custom_message_entry() {
     let dir = tempfile::tempdir().unwrap();
@@ -274,4 +334,190 @@ fn session_info_is_written_in_pi_order_and_read_back_after_reopening() {
 
     let reopened = Session::open(&path).unwrap();
     assert_eq!(reopened.session_name().unwrap().as_deref(), Some("kept"));
+}
+
+/// A session with the messages "one", "answer one", "two", "answer two", saved from their events.
+fn saved_chat(dir: &Path) -> Session {
+    let mut session = Session::create(dir, dir).unwrap();
+    for event in [
+        user("one"),
+        assistant("answer one"),
+        user("two"),
+        assistant("answer two"),
+    ] {
+        save_event(&mut session, &event).unwrap();
+    }
+    session
+}
+
+/// The text of each message a resume of `session` gives the agent, a summary's too.
+fn resumed_texts(session: &Session) -> Vec<String> {
+    let messages = Session::open(session.path()).unwrap().build_context().unwrap().messages;
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::User(u) => u.content.text(),
+            Message::Assistant(a) => a.text(),
+            Message::CompactionSummary(s) => format!("summary: {}", s.summary),
+            other => panic!("not a message of these tests: {other:?}"),
+        })
+        .collect()
+}
+
+fn repair_of(index: usize, note: &str) -> RepairSpec {
+    RepairSpec {
+        index,
+        block: Some(0),
+        replacement: ContentBlock::text(note),
+        reason: "400 refused".into(),
+    }
+}
+
+/// The API refuses a block of the history for good: a resume that still holds it fails on its first request.
+#[test]
+fn a_repair_is_in_the_conversation_a_resume_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = saved_chat(dir.path());
+    let repairs = vec![repair_of(1, "note one"), repair_of(3, "note two")];
+    save_event(&mut session, &AgentEvent::SessionRepairs { repairs }).unwrap();
+    assert_eq!(resumed_texts(&session), ["one", "note one", "two", "note two"]);
+    let Some(Entry::Repair(last)) = session.path_entries().unwrap().pop() else {
+        panic!("the repair is the last entry");
+    };
+    assert_eq!(last.reason, "400 refused", "the file says why");
+}
+
+/// A repair whose message is in no entry of its own must not land on another one; the others are still kept.
+#[test]
+fn repairs_without_an_entry_are_left_out_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = saved_chat(dir.path());
+    let kept = session.path_entries().unwrap()[2].id().to_owned();
+    session
+        .append_compaction(NewCompaction {
+            summary: "earlier".into(),
+            first_kept_entry_id: Some(kept),
+            ..NewCompaction::default()
+        })
+        .unwrap();
+    // The conversation is now the summary, "two" and "answer two".
+    let repairs = vec![
+        repair_of(0, "on the summary"),
+        repair_of(2, "note"),
+        repair_of(9, "past the end"),
+    ];
+    let error = save_event(&mut session, &AgentEvent::SessionRepairs { repairs }).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("2 repair(s) had no session entry to hold them"),
+        "{error}"
+    );
+    assert_eq!(resumed_texts(&session), ["summary: earlier", "two", "note"]);
+}
+
+/// The agent replaced the start of a conversation the API refuses with a summary: a resume goes on from the same place.
+#[test]
+fn a_local_summary_replaces_what_is_before_its_first_kept_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = saved_chat(dir.path());
+    let summary_from = |first_kept| AgentEvent::SessionCompaction {
+        first_kept,
+        summary: "what came before".into(),
+    };
+    let before = session.len();
+    let error = save_event(&mut session, &summary_from(9)).unwrap_err();
+    assert!(error.to_string().contains("message 9"), "{error}");
+    assert_eq!(
+        session.len(),
+        before,
+        "nothing is written for a message that is not there"
+    );
+
+    save_event(&mut session, &summary_from(2)).unwrap();
+    assert_eq!(
+        resumed_texts(&session),
+        ["summary: what came before", "two", "answer two"]
+    );
+}
+
+/// A copy has the entry kinds the session would have written itself. Pi knows them by kind, and the `#N` numbers in a summary
+/// count message entries only.
+#[test]
+fn a_copied_history_has_an_entry_of_the_right_kind_for_each_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut copy = Session::create(dir.path(), dir.path()).unwrap();
+    let history = [
+        Message::CompactionSummary(CompactionSummaryMessage {
+            summary: "earlier".into(),
+            timestamp: 1_797_760_801_000,
+            ..CompactionSummaryMessage::default()
+        }),
+        Message::User(UserMessage::new("go on")),
+        Message::Custom(CustomMessage {
+            custom_type: "note".into(),
+            content: "a notice".into(),
+            display: true,
+            details: None,
+            timestamp: 1_797_760_802_000,
+            extra: Extra::new(),
+        }),
+        Message::BranchSummary(BranchSummaryMessage {
+            summary: "the other branch".into(),
+            from_id: Some("a1".into()),
+            timestamp: 1_797_760_803_000,
+            extra: Extra::new(),
+        }),
+        Message::User(UserMessage::new("and on")),
+    ];
+    save_history(&mut copy, &history).unwrap();
+    assert_eq!(
+        kinds(copy.path()),
+        ["compaction", "message", "custom_message", "branch_summary", "message"]
+    );
+    let reopened = Session::open(copy.path()).unwrap();
+    assert_eq!(reopened.path_refs_from(0), [None, Some(0), None, None, Some(1)]);
+}
+
+/// A read-only session never takes the message, so nothing is held for later, and the user is told once.
+#[test]
+fn a_read_only_session_is_said_once_and_holds_no_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_chat(dir.path()).path().to_path_buf();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("[\"not an entry\"]\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut session = Session::open(&path).unwrap();
+    let mut watch = SaveWatch::default();
+    let said = watch.save(&mut session, &user("three"));
+    assert!(
+        matches!(&said, Some(SaveNotice::ReadOnly(why)) if why.contains("read-only")),
+        "{said:?}"
+    );
+    assert_eq!(session.unsaved(), 0);
+    assert_eq!(watch.save(&mut session, &user("four")), None, "said already");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+/// Something of one event could not be saved, on a session that works: said once for the same reason, and again for another.
+#[test]
+fn a_failure_is_said_again_only_when_its_reason_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = saved_chat(dir.path());
+    let mut watch = SaveWatch::default();
+    let mut lose = |indices: &[usize]| {
+        let repairs = indices.iter().map(|&i| repair_of(i, "note")).collect();
+        watch.save(&mut session, &AgentEvent::SessionRepairs { repairs })
+    };
+    let first = lose(&[7]);
+    assert!(
+        matches!(&first, Some(SaveNotice::Failed(why)) if why.contains("1 repair(s)")),
+        "{first:?}"
+    );
+    assert_eq!(lose(&[8]), None, "the same reason");
+    let other = lose(&[7, 8]);
+    assert!(
+        matches!(&other, Some(SaveNotice::Failed(why)) if why.contains("2 repair(s)")),
+        "{other:?}"
+    );
 }

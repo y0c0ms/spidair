@@ -198,6 +198,11 @@ impl Gitleaks {
         out
     }
 
+    /// Whether `id` is one of the rules: the label its markers have.
+    pub(crate) fn has_rule(&self, id: &str) -> bool {
+        self.rules.iter().any(|rule| rule.id == id)
+    }
+
     /// Every match of a candidate rule in `text` that passes its entropy threshold and the allowlists: (start, end,
     /// rule id), in the order rules were loaded, then by position. Matches of one rule do not overlap; matches of
     /// different rules may.

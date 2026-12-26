@@ -85,6 +85,9 @@ fn control_byte(c: char) -> Option<u8> {
         ']' => 0x1d,
         '^' => 0x1e,
         '_' => 0x1f,
+        // Without the kitty keyboard protocol the bytes 0x1c to 0x1f arrive as ctrl+4 to ctrl+7 (crossterm's reading); a
+        // terminal sends the same bytes for those chords.
+        '4'..='7' => lower as u8 - b'4' + 0x1c,
         '?' => 0x7f,
         _ => return None,
     })
@@ -150,6 +153,14 @@ mod tests {
         assert_eq!(encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL), false), [0x03]);
         assert_eq!(encode(key(KeyCode::Char('['), KeyModifiers::CONTROL), false), [0x1b]);
         assert_eq!(encode(key(KeyCode::Char('\\'), KeyModifiers::CONTROL), false), [0x1c]);
+    }
+
+    #[test]
+    fn control_digits_send_the_bytes_a_terminal_reads_them_from() {
+        for (digit, byte) in [('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
+            assert_eq!(encode(key(KeyCode::Char(digit), KeyModifiers::CONTROL), false), [byte]);
+        }
+        assert_eq!(encode(key(KeyCode::Char('8'), KeyModifiers::CONTROL), false), b"8");
     }
 
     #[test]

@@ -1,5 +1,0 @@
----
-source: crates/ext/pdf/src/toolbar.rs
-expression: text
----
-| Scroll | Highlight | Pen | Erase |

@@ -3,7 +3,7 @@
 //! is the list the todo tool keeps: every call is a `todo` result there.
 
 use serde_json::json;
-use spidair_todo::{TodoState, list_text};
+use spidair_todo::{TodoState, TodoStore, list_text};
 use spidair_tui::app::UiRequest;
 use spidair_tui::todo_widget::WIDGET_KEY;
 use spidair_tui::widgets::{Level, Placement};
@@ -21,11 +21,11 @@ fn notify(ui: &UnboundedSender<UiRequest>, text: impl Into<String>, level: Level
 }
 
 /// Runs `/todo <arg>` (the trimmed argument, as Node's `args.trim().toLowerCase()`).
-pub(crate) fn run(ui: &UnboundedSender<UiRequest>, session: Option<&SharedSession>, args: &str) {
+pub(crate) fn run(ui: &UnboundedSender<UiRequest>, session: Option<&SharedSession>, store: &TodoStore, args: &str) {
     match args.trim().to_lowercase().as_str() {
         // The widget size is not ported (Node's `collapsed` flag is in the widget): Node shows nothing for these either.
         "collapse" | "expand" => {}
-        "clear" => clear(ui, session),
+        "clear" => clear(ui, session, store),
         _ => notify(ui, list_text(&current(session)), Level::Info),
     }
 }
@@ -38,13 +38,16 @@ fn current(session: Option<&SharedSession>) -> TodoState {
     }
 }
 
-/// `/todo clear`: records the clear in the session (so a restart keeps it), removes the widget, and says so.
-fn clear(ui: &UnboundedSender<UiRequest>, session: Option<&SharedSession>) {
+/// `/todo clear`: records the clear in the session (so a restart keeps it), empties the list the tool and away mode have and the
+/// Todo tab, removes the widget, and says so.
+fn clear(ui: &UnboundedSender<UiRequest>, session: Option<&SharedSession>, store: &TodoStore) {
     if let Some(shared) = session
         && let Err(e) = lock(shared).append_custom(CLEAR_ENTRY, Some(json!({})))
     {
         return notify(ui, format!("Todo list not cleared: {e}"), Level::Error);
     }
+    store.replace(TodoState::default());
+    ui.send(UiRequest::SetTodo(Box::default())).ok();
     ui.send(UiRequest::SetWidget {
         key: WIDGET_KEY.into(),
         lines: None,
@@ -113,7 +116,7 @@ mod tests {
         ]);
         let shared = session_with_list(dir.path(), &list);
         let (ui, mut rx) = unbounded_channel();
-        run(&ui, Some(&shared), "");
+        run(&ui, Some(&shared), &TodoStore::default(), "");
         let out = drain(&mut rx);
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -123,7 +126,7 @@ mod tests {
                 Level::Info
             )
         );
-        run(&ui, Some(&shared), "  NOPE  ");
+        run(&ui, Some(&shared), &TodoStore::default(), "  NOPE  ");
         assert_eq!(
             notice(&drain(&mut rx)[0]).0,
             "[x] #1 write tests\n[~] #2 ship it\n[!] #3 ask\n[ ] #4 docs"
@@ -137,17 +140,17 @@ mod tests {
             Session::create(dir.path(), dir.path()).unwrap_or_else(|e| panic!("{e}")),
         ));
         let (ui, mut rx) = unbounded_channel();
-        run(&ui, Some(&shared), "");
+        run(&ui, Some(&shared), &TodoStore::default(), "");
         assert_eq!(notice(&drain(&mut rx)[0]), ("No todos.", Level::Info));
-        run(&ui, None, "");
+        run(&ui, None, &TodoStore::default(), "");
         assert_eq!(notice(&drain(&mut rx)[0]), ("No todos.", Level::Info));
     }
 
     #[test]
     fn collapse_and_expand_show_nothing() {
         let (ui, mut rx) = unbounded_channel();
-        run(&ui, None, "collapse");
-        run(&ui, None, "Expand");
+        run(&ui, None, &TodoStore::default(), "collapse");
+        run(&ui, None, &TodoStore::default(), "Expand");
         assert!(drain(&mut rx).is_empty());
     }
 
@@ -157,13 +160,20 @@ mod tests {
         let list = state(&[("a", "pending")]);
         let shared = session_with_list(dir.path(), &list);
         let (ui, mut rx) = unbounded_channel();
-        run(&ui, Some(&shared), "clear");
+        let store = TodoStore::new(list);
+        run(&ui, Some(&shared), &store, "clear");
+        assert_eq!(
+            store.snapshot(),
+            TodoState::default(),
+            "the tool and away mode have no list either"
+        );
         let out = drain(&mut rx);
+        assert!(matches!(&out[0], UiRequest::SetTodo(state) if **state == TodoState::default()));
         assert!(matches!(
-            &out[0],
+            &out[1],
             UiRequest::SetWidget { key, lines: None, placement: Placement::AboveEditor } if key == WIDGET_KEY
         ));
-        assert_eq!(notice(&out[1]), ("Todo list cleared.", Level::Info));
+        assert_eq!(notice(&out[2]), ("Todo list cleared.", Level::Info));
         assert_eq!(branch_state(lock(&shared).path_reader()), TodoState::default());
     }
 }

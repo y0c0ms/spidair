@@ -5,18 +5,19 @@
 //!   everything between them is one paste, newlines kept, nothing submitted. The Escape key makes a marker: its characters
 //!   typed on their own are text;
 //! - a terminal that sends no markers: a read of text keys with a line end in it is a paste when a line before that end has
-//!   [`PASTE_MIN_TEXT`] characters or more, or when it follows a paste (the reader's paste window). Its line ends are kept
-//!   and a trailing one too (it is not submitted, as on unix). Otherwise the read is typing: its Enter is a key and submits.
+//!   [`PASTE_MIN_TEXT`] characters or more, when it has a CRLF and text (the Enter key types a CR alone), or when it follows a
+//!   paste (see [`Joiner`]). Its line ends are kept and a trailing one too (it is not submitted, as on unix). Otherwise the
+//!   read is typing: its Enter is a key and submits.
 //!
 //! Inside a paste the keys that are not text (an Escape, a control or Alt chord, an arrow) are dropped: they are not run.
 //!
 //! A line end is one newline whatever its bytes. On a `ConPTY` a CR arrives as an Enter key and an LF as an Enter key with
 //! Control set (measured in the console trace of GitHub's Windows runner, `SPIDAIR_INPUT_TRACE=1`); a CR followed by an
-//! LF is one newline (a CRLF), any other line end is one.
+//! LF is one newline (a CRLF), any other line end is one. The two halves can come in two reads: [`Joiner`] makes them one.
 //! The reader that collects a read is in [`super::inbox`] (non-unix only); this file is the pure rule, tested everywhere.
 
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -49,6 +50,51 @@ pub(super) const PASTE_MAX_EVENTS: usize = 1 << 21;
 /// events. The text it has is then one paste; the rest of the paste is read as a burst of its own.
 pub(super) fn open_paste_is_full(open_for: Duration, events: usize) -> bool {
     open_for >= PASTE_MAX_OPEN || events >= PASTE_MAX_EVENTS
+}
+
+/// How long after a paste a read with a line end is still part of that paste. A terminal sends a paste in pieces: herdr
+/// about 50 ms apart, and a split inside a paste 30 ms apart. A piece that starts with its newline has no text before that
+/// newline, so the paste it belongs to is what makes it a paste. A read later than this is typing (see [`paste_of`]).
+const PASTE_CONTINUES_FOR: Duration = Duration::from_millis(100);
+/// How long after a paste a piece that no key types is still the paste's: the LF of a CRLF whose CR ended it, or a CRLF. Longer
+/// than [`PASTE_CONTINUES_FOR`]: on a loaded machine the console handed an LF over 123 ms after its CR (GitHub run 51625163989),
+/// and nothing is submitted by taking it as the paste's. It ends at all because a typed Ctrl+Enter (a newline) is the same key as
+/// an LF. No key waits for it.
+const LATE_LINE_END_FOR: Duration = Duration::from_secs(2);
+
+/// Joins the reads of the terminal input: what a read means depends on the paste the reads before it ended in. This is the one
+/// place where the two halves of a CRLF that came in two reads become one line end (inside one read, `key_text` does it).
+#[derive(Default)]
+pub(super) struct Joiner {
+    /// When the last read ended, if it was a paste.
+    paste_ended: Option<Instant>,
+    /// Whether that paste ended in the CR of a line end: its LF may be the first key of the next read.
+    after_cr: bool,
+}
+
+impl Joiner {
+    /// The events of the read `burst` as the app takes them. `started` is when its first event was read; `now` gives the time
+    /// once the read is judged.
+    pub(super) fn join(
+        &mut self,
+        mut burst: Vec<Event>,
+        started: Instant,
+        now: impl FnOnce() -> Instant,
+    ) -> Vec<Event> {
+        let since = self.paste_ended.map(|ended| started.duration_since(ended));
+        let late = since.is_some_and(|gap| gap <= LATE_LINE_END_FOR);
+        let joined = late && self.after_cr && drop_split_lf(&mut burst);
+        let after_paste = joined || since.is_some_and(|gap| gap <= PASTE_CONTINUES_FOR) || (late && has_crlf(&burst));
+        let out = events(&burst, after_paste);
+        if joined || out.iter().any(|event| matches!(event, Event::Paste(_))) {
+            self.paste_ended = Some(now());
+            self.after_cr = ends_in_cr(&burst);
+        } else if has_press(&burst) {
+            *self = Self::default();
+        }
+        // A read with no key pressed in it (the release of the CR, a focus event) leaves the paste as it was.
+        out
+    }
 }
 
 /// The events of a read as the app takes them. A bracketed paste (the text between its markers) is one `Event::Paste`
@@ -92,8 +138,8 @@ pub(super) fn paste_open_after(open: bool, burst: &[Event]) -> bool {
 }
 
 /// The paste text of a read of plain keys, or `None` when it is not a paste. A read is a paste when it has a line end and
-/// either a line before its last line end has [`PASTE_MIN_TEXT`] characters, or it follows a paste (`after_paste`). The
-/// text keeps its line ends, trailing one too: the newline is not submitted. Focus and resize events are the window's,
+/// a line before its last line end has [`PASTE_MIN_TEXT`] characters, or it follows a paste (`after_paste`), or it has a CRLF
+/// (see [`has_crlf`]) and text. The text keeps its line ends, trailing one too: the newline is not submitted. Focus and resize events are the window's,
 /// not typing: they may come with a paste and do not end it. Any other event (a mouse event) keeps the read as events.
 fn paste_of(burst: &[Event], after_paste: bool) -> Option<String> {
     if burst.iter().any(|e| {
@@ -109,7 +155,8 @@ fn paste_of(burst: &[Event], after_paste: bool) -> Option<String> {
     let long_line = before_last_line_end
         .split('\n')
         .any(|line| line.chars().count() >= PASTE_MIN_TEXT);
-    (long_line || after_paste).then_some(text)
+    let sent_crlf = has_crlf(burst) && text.chars().any(|c| c != '\n');
+    (long_line || after_paste || sent_crlf).then_some(text)
 }
 
 /// Events that are not a paste: a read of plain keys that is one (see [`paste_of`]) becomes its window events and one
@@ -140,6 +187,75 @@ fn paste(content: &[Event], out: &mut Vec<Event>) {
 /// The events of a read that are not keys (the window's focus and resize events, a mouse event), in order.
 fn window_events(events: &[Event], out: &mut Vec<Event>) {
     out.extend(events.iter().filter(|e| !matches!(e, Event::Key(_))).cloned());
+}
+
+/// Whether the last key pressed in `burst` is the CR of a line end: an LF that starts the next read may be its other half.
+fn ends_in_cr(burst: &[Event]) -> bool {
+    burst
+        .iter()
+        .rfind(|e| press_code(e).is_some())
+        .is_some_and(|e| line_end(e) == Some(LineEnd::Cr))
+}
+
+/// Whether a key is pressed in `burst`.
+fn has_press(burst: &[Event]) -> bool {
+    burst.iter().any(|e| press_code(e).is_some())
+}
+
+/// Drops the LF (its press and its release) that is the first key of `burst`: the second half of a CRLF whose CR ended the read
+/// of the paste before it. A `ConPTY` under load hands a paste over in reads cut anywhere, also between the two, and the pair
+/// was two newlines then. Returns whether there was one.
+fn drop_split_lf(burst: &mut Vec<Event>) -> bool {
+    let Some(at) = burst.iter().position(|e| press_code(e).is_some()) else {
+        return false;
+    };
+    if line_end(&burst[at]) != Some(LineEnd::Lf) {
+        return false;
+    }
+    let lf = burst.remove(at);
+    let released = burst.iter().skip(at).position(|e| is_release(e) && same_key(e, &lf));
+    if let Some(after) = released {
+        burst.remove(at + after);
+    }
+    true
+}
+
+/// Whether `burst` has a CRLF: the press of a CR directly followed by the press of an LF. The Enter key types a CR alone, so this
+/// is a pasted (or sent) line end, also when the text before it came in an earlier read.
+fn has_crlf(burst: &[Event]) -> bool {
+    let mut after_cr = false;
+    burst.iter().filter(|e| press_code(e).is_some()).any(|event| {
+        let end = line_end(event);
+        let pair = after_cr && end == Some(LineEnd::Lf);
+        after_cr = end == Some(LineEnd::Cr);
+        pair
+    })
+}
+
+/// The two bytes of a line end as a `ConPTY` sends them: an Enter key, and an Enter key with Control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    Cr,
+    Lf,
+}
+
+fn line_end(event: &Event) -> Option<LineEnd> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('\n') => Some(LineEnd::Lf),
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => Some(LineEnd::Lf),
+        KeyCode::Char('\r') | KeyCode::Enter => Some(LineEnd::Cr),
+        _ => None,
+    }
+}
+
+fn same_key(a: &Event, b: &Event) -> bool {
+    matches!((a, b), (Event::Key(a), Event::Key(b)) if a.code == b.code && a.modifiers == b.modifiers)
 }
 
 /// The text of the key presses of `events`: a character or a tab as itself, a line end as one `\n`. A CR (an Enter key,
@@ -301,6 +417,147 @@ mod tests {
             });
         });
         LINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The events of `reads`, each with the time after the read before it, through one [`Joiner`]. A read takes no time.
+    fn joined(reads: &[(u64, Vec<Event>)]) -> Vec<Event> {
+        let mut joiner = Joiner::default();
+        let mut clock = Instant::now();
+        let mut out = Vec::new();
+        for (gap, read) in reads {
+            clock += Duration::from_millis(*gap);
+            out.extend(joiner.join(read.clone(), clock, || clock));
+        }
+        out.retain(|event| !is_release(event));
+        out
+    }
+
+    fn pasted(text: &str) -> Event {
+        Event::Paste(text.into())
+    }
+
+    /// The key presses of `text`, without their releases.
+    fn presses(text: &str) -> Vec<Event> {
+        typed(text).into_iter().filter(|event| !is_release(event)).collect()
+    }
+
+    /// The text of a paste of CRLF lines read in two bursts, for a cut at every key: one newline per line end, wherever the cut.
+    #[test]
+    fn a_crlf_cut_between_two_reads_of_a_paste_is_one_newline() {
+        let keys = typed("line one\r\nline two\r\nline three\r\n");
+        for cut in "line one".len() * 2 + 1..keys.len() {
+            let text: String = joined(&[(0, keys[..cut].to_vec()), (30, keys[cut..].to_vec())])
+                .into_iter()
+                .map(|event| match event {
+                    Event::Paste(text) => text,
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char(c), ..
+                    }) => c.to_string(),
+                    _ => "<key>".into(),
+                })
+                .collect();
+            assert_eq!(text, "line one\nline two\nline three\n", "cut after {cut} events");
+        }
+    }
+
+    /// The CR's press, its release, the LF's press, its release and the next line, each in a read of its own: one line break. A
+    /// read that holds only a release does not end the wait for the LF.
+    #[test]
+    fn a_crlf_in_four_reads_is_one_newline() {
+        let end = typed("\r\n");
+        let first = [typed("line one"), vec![end[0].clone()]].concat();
+        let mut reads = vec![(0, first)];
+        reads.extend(end[1..].iter().map(|event| (123, vec![event.clone()])));
+        reads.push((123, typed("two")));
+        assert_eq!(joined(&reads), [vec![pasted("line one\n")], presses("two")].concat());
+    }
+
+    /// Two CRLF in a row, every half in a read of its own, are two line breaks: an LF that was joined is not a CR for the next one.
+    #[test]
+    fn two_crlf_in_a_row_cut_at_every_half_are_two_newlines() {
+        let reads = [
+            (0, typed("line one\r")),
+            (30, typed("\n")),
+            (30, typed("\r")),
+            (30, typed("\n")),
+        ];
+        assert_eq!(joined(&reads), [pasted("line one\n"), pasted("\n")]);
+        let lfs = [(0, typed("line one\r")), (30, typed("\n")), (30, typed("\n"))];
+        assert_eq!(joined(&lfs), [pasted("line one\n"), pasted("\n")]);
+    }
+
+    /// The LF of a cut CRLF is waited for as long as [`LATE_LINE_END_FOR`]; after that, or after another key, it is a typed newline.
+    #[test]
+    fn a_newline_typed_later_or_after_another_key_is_kept() {
+        let at = |gap| joined(&[(0, typed("line one\r")), (gap, typed("\n"))]);
+        assert_eq!(at(2000), [pasted("line one\n")]);
+        assert_eq!(at(2001), [vec![pasted("line one\n")], presses("\n")].concat());
+        let after_key = [(0, typed("line one\r")), (200, typed("x")), (200, typed("\n"))];
+        assert_eq!(
+            joined(&after_key),
+            [vec![pasted("line one\n")], presses("x\n")].concat()
+        );
+        // A paste that ended in an LF, or in text, waits for no LF.
+        for paste in ["line one\n", "line one\ntwo"] {
+            assert_eq!(
+                joined(&[(0, typed(paste)), (200, typed("\n"))]),
+                [vec![pasted(paste)], presses("\n")].concat()
+            );
+        }
+    }
+
+    /// An Enter is a line end of the paste for [`PASTE_CONTINUES_FOR`] after it; a later one is typed and submits.
+    #[test]
+    fn an_enter_after_the_paste_window_is_a_key() {
+        let at = |gap| joined(&[(0, typed("line one\n")), (gap, typed("\r"))]);
+        assert_eq!(at(100), [pasted("line one\n"), pasted("\n")]);
+        assert_eq!(at(101), [vec![pasted("line one\n")], presses("\r")].concat());
+    }
+
+    /// The text that comes with a late LF is the paste's too: the line end after it does not submit.
+    #[test]
+    fn the_text_after_a_late_lf_is_still_the_paste() {
+        let reads = [(0, typed("line one\r")), (123, typed("\ntwo")), (30, typed("\r"))];
+        assert_eq!(
+            joined(&reads),
+            [vec![pasted("line one\n")], presses("two"), vec![pasted("\n")]].concat()
+        );
+    }
+
+    /// A read with a CRLF and text in it is a paste by itself, also with few characters; a CRLF with no text, or with a chord only,
+    /// and an Enter or an LF without its other half, are keys as before.
+    #[test]
+    fn a_crlf_with_text_is_a_paste() {
+        assert_eq!(paste_of(&typed("\r\ntwo"), false).as_deref(), Some("\ntwo"));
+        assert_eq!(paste_of(&typed("wo\r\n"), false).as_deref(), Some("wo\n"));
+        assert_eq!(paste_of(&typed("wo\r\n\r\nx"), false).as_deref(), Some("wo\n\nx"));
+        let mut chord = typed("\r\n");
+        chord.push(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert_eq!(paste_of(&chord, false), None);
+        for typing in [
+            "\r\n", "\r\n\r\n", "\rtwo", "\ntwo", "\n\rtwo", "a\rb\nc", "wo\r", "wo\n",
+        ] {
+            assert_eq!(paste_of(&typed(typing), false), None, "{typing:?}");
+        }
+    }
+
+    /// A CRLF alone that comes late after a paste is its line end for [`LATE_LINE_END_FOR`], and keys after that.
+    #[test]
+    fn a_late_crlf_after_a_paste_is_its_line_end() {
+        let at = |gap| joined(&[(0, typed("line one\r\nlast")), (gap, typed("\r\n"))]);
+        assert_eq!(at(2000), [pasted("line one\nlast"), pasted("\n")]);
+        assert_eq!(at(2001), [vec![pasted("line one\nlast")], presses("\r\n")].concat());
+    }
+
+    /// A line end of its own, or an LF after an LF, is not the half of a CRLF.
+    #[test]
+    fn an_lf_after_a_paste_that_ends_in_an_lf_is_kept() {
+        assert!(!ends_in_cr(&typed("line one\n")), "an LF ended the paste");
+        assert!(!ends_in_cr(&typed("line one")), "text ended the paste");
+        assert!(ends_in_cr(&typed("line one\r")), "a CR and its release ended the paste");
+        let mut cr = typed("\rline two");
+        assert!(!drop_split_lf(&mut cr));
+        assert_eq!(cr, typed("\rline two"), "a CR starts a line end of its own");
     }
 
     /// A paste read of 4 printable characters is logged with its count, and no key contents.
@@ -613,7 +870,7 @@ mod tests {
         let payload = format!("{}\nline two", "x".repeat(64 * 1024 - 9));
         let records = typed(&payload);
         assert_eq!(records.len(), 131_072);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let out = events(&records, false);
         println!(
             "burst events of 131072 key records: {} us",

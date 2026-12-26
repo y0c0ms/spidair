@@ -3,7 +3,8 @@
 //! The browser runs headless (no window) with the unpacked extension and a dedicated profile under
 //! `~/.config/spidair/agent/browser-agent/`; it never uses the operator's profile. spidair owns the processes it starts:
 //! `open` starts them when they are not running, `close` and the drop of the host stop the ones it started. It never kills
-//! a process it did not start, never matches by name, and never starts a second Chromium on a profile in use.
+//! a process it did not start, never matches by name, and never starts a second Chromium on a profile in use. The engine's
+//! exit and a restart end them with [`stop_started`].
 //!
 //! Each started process leads its own process group (`process_group(0)`, so its pid is the group id). Chromium forks
 //! helpers (renderers, GPU) that outlive a SIGKILL to the main pid, so a stop also SIGKILLs that group, after the main
@@ -24,6 +25,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -93,14 +95,11 @@ impl HostConfig {
     pub(crate) fn from_env(home: &Path) -> Self {
         let env = |key: &str| std::env::var_os(key);
         let exists = |path: &Path| path.exists();
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
         let found = browser_lookup::lookup(&Lookup {
             windows: cfg!(windows),
             env: &env,
             home,
-            path_dirs: &path_dirs,
+            path_dirs: spidair_types::path_dirs(),
             exists: &exists,
         });
         let agent = home.join(".config/spidair/agent/browser-agent");
@@ -185,12 +184,46 @@ impl Spawner for OsSpawner {
         // The child leads its own group (see `process_group(0)` above), so its pid is the group id.
         #[cfg(unix)]
         let group = i32::try_from(pid).ok();
-        Ok(Box::new(ChildProcess {
+        let child = Arc::new(Mutex::new(ChildProcess {
             child,
             #[cfg(unix)]
             group,
             tree,
-        }))
+        }));
+        started().push(Arc::downgrade(&child));
+        Ok(Box::new(child))
+    }
+}
+
+/// The processes [`OsSpawner`] started. A host drops the one it stops, whose entry then leads nowhere.
+static STARTED: Mutex<Vec<Weak<Mutex<ChildProcess>>>> = Mutex::new(Vec::new());
+
+fn started() -> MutexGuard<'static, Vec<Weak<Mutex<ChildProcess>>>> {
+    STARTED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stops the browser and the daemon this process started and still has, and waits for their end (up to [`STOP_WAIT`] each).
+/// The engine calls it as it exits and before another build takes its place. Neither can be left to the drop of the host: the
+/// agent holds its tools, a tool holds the agent, and an `exec` drops nothing. A host that is just starting them does not hold
+/// this up.
+pub(crate) fn stop_started() {
+    let all = std::mem::take(&mut *started());
+    for child in all.iter().filter_map(Weak::upgrade) {
+        kill_blocking(Box::new(child));
+    }
+}
+
+impl Process for Arc<Mutex<ChildProcess>> {
+    fn has_exited(&mut self) -> bool {
+        self.lock().unwrap_or_else(PoisonError::into_inner).has_exited()
+    }
+
+    fn force_kill(&mut self) {
+        self.lock().unwrap_or_else(PoisonError::into_inner).force_kill();
+    }
+
+    fn kill_group(&mut self) {
+        self.lock().unwrap_or_else(PoisonError::into_inner).kill_group();
     }
 }
 
@@ -506,7 +539,7 @@ impl BrowserHost {
 }
 
 impl Drop for BrowserHost {
-    /// Spidair exits: the processes it started are killed, and waited for briefly.
+    /// The processes it started are killed, and waited for briefly. An exit does not count on this: see [`stop_started`].
     fn drop(&mut self) {
         for child in [self.chromium.take(), self.daemon.take()].into_iter().flatten() {
             kill_blocking(child);

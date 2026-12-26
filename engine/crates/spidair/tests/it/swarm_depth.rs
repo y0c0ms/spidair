@@ -6,7 +6,7 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use support::mock::{Reply, role, tool_results, turns};
+use support::mock::{Reply, role, turns, user_text};
 use support::{Env, depths, run_outputs};
 
 const MANAGER_PROMPT: &str =
@@ -28,11 +28,17 @@ fn depth_route(body: &Value) -> Reply {
             "subagent",
             json!({"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-d spawn one worker"}),
         ),
+        ("manager", _) if !user_text(body).contains("L-D-REPORT") => {
+            return Reply::Text("MANAGER-DEPTH-WAITING: the lead is still working".into());
+        }
         ("manager", _) => return Reply::Text("MANAGER-DEPTH-FINAL: the lead reported".into()),
         ("lead-d", 0) => (
             "subagent",
             json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-d write your report"}),
         ),
+        ("lead-d", _) if !user_text(body).contains("WORKER-D-DONE") => {
+            return Reply::Text("L-D-WAITING: the worker is still working".into());
+        }
         ("lead-d", _) => return Reply::Text("L-D-REPORT: the worker reported".into()),
         // The worker's request must not offer `subagent` (it is at the depth limit); it just reports.
         ("worker-d", _) => return Reply::Text("WORKER-D-DONE: no spawn tool at this depth".into()),
@@ -115,7 +121,7 @@ async fn depth_limit_two_offers_subagent_to_manager_and_lead_only() {
     let lead_saw_worker = requests
         .iter()
         .filter(|b| role(b) == "lead-d")
-        .any(|b| tool_results(b).iter().any(|r| r.contains("WORKER-D-DONE")));
+        .any(|b| user_text(b).contains("WORKER-D-DONE"));
     assert!(lead_saw_worker, "the lead's spawn of a worker did not run");
 
     // Depths in the run tree: lead 1, worker 2. Two runs in all.

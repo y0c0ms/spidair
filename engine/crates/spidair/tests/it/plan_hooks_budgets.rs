@@ -64,6 +64,17 @@ fn edit_route(body: &Value) -> Reply {
     Reply::Text("The write was refused by plan mode.".into())
 }
 
+/// An approval setting written as plain text was read as "not set", which is yolo: the run ran every call without asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrongly_shaped_approval_setting_stops_the_run_before_any_request() {
+    let env = Env::new(edit_route, &json!({})).await;
+    settings(&env, &json!({"approval": "ask"}));
+    let out = env.spidair_with(&["-p", "edit the readme"], HEADLESS);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stderr.contains("must be an object"), "{}", out.stderr);
+    assert!(env.mock.requests().is_empty(), "nothing was sent to the model");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_mode_refuses_an_edit_and_the_file_stays_untouched() {
     let env = Env::new(edit_route, &json!({})).await;
@@ -275,11 +286,12 @@ async fn a_subagent_gets_what_the_parent_run_has_left() {
     env.write_agent("spidair-worker", "bash, read");
     settings(&env, &json!({}));
     let fin = env.spidair_with(
-        &["-p", "--no-session", "--max-turns", "2", "delegate this work"],
+        &["-p", "--no-session", "--max-turns", "3", "delegate this work"],
         INTERACTIVE,
     );
     assert!(fin.success, "{}", fin.stderr);
-    // The parent spent one turn on the subagent call: the child may use one turn (the parent's limit of 2, less 1).
+    // The parent spent one turn on the subagent call, and the run's second turn is the answer to the child's result
+    // (a job message starts a turn of its own). The child may use the two turns the parent has left at the call (3, less 1).
     let child_requests = env
         .mock
         .requests()
@@ -287,8 +299,8 @@ async fn a_subagent_gets_what_the_parent_run_has_left() {
         .filter(|b| first_user_text(b).starts_with("child-run"))
         .count();
     assert_eq!(
-        child_requests, 1,
-        "the child is narrowed to the parent's remaining turn"
+        child_requests, 2,
+        "the child is narrowed to the parent's remaining turns"
     );
 }
 

@@ -22,7 +22,10 @@ mod sessions;
 mod state;
 mod usage;
 
-pub use models::{checked_thinking, fixed_effort_refusal, set_thinking, supported_thinking_levels, switch_model};
+pub use models::{
+    checked_thinking, fixed_effort_refusal, off_refusal, sent_level, set_thinking, set_thinking_unless_fixed,
+    supported_thinking_levels, switch_model,
+};
 
 use std::io;
 use std::path::PathBuf;
@@ -459,5 +462,39 @@ mod tests {
         );
         assert_eq!(lines[1], json!({"type": "agent_settled", "aborted": false}));
         assert_eq!(lines[4], json!({"type": "agent_settled", "aborted": true}));
+    }
+
+    /// A host with one model that implements only what it must.
+    struct Plain;
+
+    impl Host for Plain {
+        fn available_models(&self) -> Vec<Model> {
+            vec![Model {
+                provider: "p".into(),
+                id: "only".into(),
+                ..Model::default()
+            }]
+        }
+
+        fn provider_for(&self, _model: &Model) -> Result<Arc<dyn Provider>, String> {
+            Err("no provider in this test".to_owned())
+        }
+    }
+
+    /// What the panels show for such a host: the models it has whatever is refreshed, and no source, no changed cache
+    /// lifetime and no limit it did not take.
+    #[tokio::test]
+    async fn a_host_that_only_has_models_keeps_them_and_claims_nothing_else() {
+        let ids = |models: Vec<Model>| -> Vec<String> { models.into_iter().map(|m| m.id).collect() };
+        let refreshed = Plain.refresh_models().await;
+        assert_eq!((refreshed.generation, refreshed.errors.len()), (0, 0));
+        assert_eq!(ids(refreshed.models), ["only"]);
+        assert_eq!(ids(Plain.reread_models().unwrap()), ["only"]);
+        assert_eq!(Plain.model_sources(), Vec::<String>::new());
+        assert!(!Plain.set_long_retention(true), "nothing changed");
+        assert_eq!(
+            Plain.set_run_limits(Limits::NONE).unwrap_err(),
+            "budget is not supported by this host"
+        );
     }
 }

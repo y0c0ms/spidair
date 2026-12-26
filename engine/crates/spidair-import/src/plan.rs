@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
+use spidair_types::ProviderConfig;
+
 use crate::{Endpoint, ImportRow, OAuthGrant};
 
 /// What spidair already has.
@@ -148,10 +150,30 @@ fn host(url: &str) -> String {
     auth.rsplit('@').next().unwrap_or("").to_string()
 }
 
+/// Why an endpoint definition would stop spidair loading `models.json`, or `None` when it loads.
+fn endpoint_problem(id: &str, ep: &Endpoint) -> Option<String> {
+    let config: ProviderConfig = match serde_json::from_value(ep.definition.clone()) {
+        Ok(config) => config,
+        Err(_) => return Some("malformed definition".into()),
+    };
+    for model in config.models.iter().flatten() {
+        if let Err(e) = config.resolve(id, model) {
+            return Some(e.to_string());
+        }
+    }
+    None
+}
+
 fn row_parts(row: &ImportRow, ex: &Existing<'_>) -> Vec<(Part, Status)> {
     let mut parts = Vec::new();
+    let builtin_endpoint = row.endpoint.is_some() && ex.builtin.contains(&row.id);
     if let Some(key) = &row.key {
-        parts.push((Part::Key, key_status(ex.auth, &row.id, &key.0)));
+        let status = if builtin_endpoint {
+            Status::NotOffered("built in here".into())
+        } else {
+            key_status(ex.auth, &row.id, &key.0)
+        };
+        parts.push((Part::Key, status));
     } else if row.oauth {
         parts.push((
             Part::SignIn {
@@ -163,6 +185,8 @@ fn row_parts(row: &ImportRow, ex: &Existing<'_>) -> Vec<(Part, Status)> {
     if let Some(ep) = &row.endpoint {
         let status = if ex.builtin.contains(&row.id) {
             Status::NotOffered("built in here".into())
+        } else if let Some(why) = endpoint_problem(&row.id, ep) {
+            Status::NotOffered(why)
         } else {
             endpoint_status(ex.providers, &row.id, ep)
         };
@@ -190,7 +214,10 @@ fn describe(row: &ImportRow, parts: &[(Part, Status)]) -> String {
             }),
             Status::AlreadyImported => push("already imported".into()),
             Status::Conflict => push("conflict: keep or replace".into()),
-            Status::NotOffered(why) => push(format!("endpoint: {why}")),
+            Status::NotOffered(why) => push(match part {
+                Part::Key => format!("key: {why}"),
+                _ => format!("endpoint: {why}"),
+            }),
         }
     }
     if parts.is_empty() {
@@ -309,6 +336,14 @@ pub fn apply(
             continue;
         };
         t.answer = None;
+        let conflict = p.parts.iter().any(|(_, status)| *status == Status::Conflict);
+        if conflict {
+            let answer = *t.answer.get_or_insert_with(|| resolve(&row.id));
+            if answer == Resolution::Keep {
+                t.kept.insert(row.id.clone());
+                continue;
+            }
+        }
         for (part, listed) in &p.parts {
             if matches!(listed, Status::NotOffered(_)) {
                 continue;

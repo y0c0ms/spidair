@@ -205,14 +205,26 @@ fn doctor_is_ok_in_a_clean_dir() {
 #[test]
 fn doctor_browser_row_names_the_configured_browser() {
     let sb = Sandbox::new();
-    let out = sb.run_env(&["ext", "doctor"], &[("SPIDAIR_BROWSER", "/opt/chrome-test")], &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let want = if cfg!(feature = "gemini") {
-        "ok: browser (gemini_answer): /opt/chrome-test"
-    } else {
-        "ok: browser (gemini_answer): not built (the gemini feature is off)"
+    let browser = sb.home.join("chrome-test");
+    let path = browser.display().to_string();
+    let row = || {
+        let out = sb.run_env(&["ext", "doctor"], &[("SPIDAIR_BROWSER", &path)], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out).lines().last().map(str::to_owned)
     };
-    assert_eq!(stdout(&out).lines().last(), Some(want), "{}", stdout(&out));
+    let want = |text: String| {
+        Some(if cfg!(feature = "gemini") {
+            text
+        } else {
+            "ok: browser (gemini_answer): not built (the gemini feature is off)".to_owned()
+        })
+    };
+    assert_eq!(
+        row(),
+        want(format!("warning: browser (gemini_answer): {path} is not there"))
+    );
+    ok(fs::write(&browser, ""));
+    assert_eq!(row(), want(format!("ok: browser (gemini_answer): {path}")));
 }
 
 /// With no browser configured and none on PATH or in the puppeteer cache, the row warns and says to set

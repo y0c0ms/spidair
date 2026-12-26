@@ -137,22 +137,10 @@ impl Editor {
             return;
         }
         self.push_undo();
-        let before = slice_or_empty(self.line(), ..cur.col);
-        if let Some(i) = self.pastes.iter().position(|p| before.ends_with(&p.marker)) {
-            let paste = self.pastes.remove(i);
-            self.edit(
-                Pos {
-                    col: cur.col - paste.marker.len(),
-                    ..cur
-                },
-                cur,
-                "",
-            );
-        } else {
-            self.edit(self.before(cur), cur, "");
-        }
+        self.edit(self.before(cur), cur, "");
     }
 
+    /// Deletes the grapheme after the cursor, or a whole marker.
     fn delete(&mut self) {
         let next = self.after(self.cursor);
         if next != self.cursor {
@@ -192,7 +180,7 @@ impl Editor {
     fn undo_step(&mut self) {
         if let Some(s) = self.undo.pop() {
             self.browsing = None;
-            self.restore(s);
+            self.restore(&s);
         }
     }
 
@@ -225,10 +213,12 @@ impl Editor {
         let from = self.cursor_row();
         let (cur, to) = (self.rows()[from], self.rows()[target]);
         let goal = goal.unwrap_or_else(|| text::width(slice_or_empty(self.line(), cur.start..self.cursor.col)));
-        self.cursor = Pos {
+        let at = Pos {
             line: to.line,
             col: text::col_at(&self.lines[to.line].text, to, goal),
         };
+        // `target` is never `from`: a row at or after it is a move down.
+        self.cursor = self.step_off_marker(at, target.checked_sub(from).is_some());
         self.preferred = Some(goal);
     }
 
@@ -239,7 +229,7 @@ impl Editor {
             (Some((i, _)), true) if i + 1 < self.history.len() => i + 1,
             (Some((0, _)), false) => {
                 if let Some((_, draft)) = self.browsing.take() {
-                    self.restore(draft);
+                    self.restore(&draft);
                 }
                 return;
             }
@@ -263,13 +253,7 @@ impl Editor {
     /// `collapse_lines` lines (paste-file's `minLines`, 25) becomes a `[paste #N +L lines]` marker, one huge line of more
     /// than 20 000 characters a `[paste #N C chars]` marker; anything smaller is inserted as it is.
     pub(super) fn paste(&mut self, raw: &str) {
-        let clean: String = raw
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ")
-            .chars()
-            .filter(|&c| c == '\n' || !c.is_control())
-            .collect();
+        let clean = clean_paste(raw);
         if clean.is_empty() {
             return;
         }
@@ -295,4 +279,14 @@ impl Editor {
         };
         self.edit(self.cursor, self.cursor, &insert);
     }
+}
+
+/// A pasted text as the prompt holds it: line ends normalised, tabs as four spaces, control characters dropped.
+pub(super) fn clean_paste(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect()
 }

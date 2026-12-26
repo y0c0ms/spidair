@@ -2,3 +2,4 @@
 //! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
 
 mod brief;
+mod contents;

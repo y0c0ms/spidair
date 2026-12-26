@@ -10,6 +10,10 @@
 //! file staged and modified again is in both, each with its own counts, and an untracked file sits only under
 //! UNTRACKED. A group header always keeps its row (`STAGED (0) nothing staged`), so the list does not jump.
 //!
+//! The branch line is never blank: before the first status lands it reads `reading…`, a failed read reads
+//! `git failed: <error>` (red), and outside a repository the tab names the folder instead. A read thread that panics
+//! answers with its panic as the error ([`guarded_read`]), so the tab never waits on a read that will not land.
+//!
 //! The rows and the drawing are in `view.rs`, on the same view; this file keeps the state, the keys, the read and write
 //! plumbing and the side panel's hooks. Reads run on their own thread (`status::read` then `branches::read`), writes on
 //! another one at a time
@@ -45,7 +49,10 @@ mod branch_ops;
 #[cfg(test)]
 mod branch_tests;
 pub(crate) mod branches;
+#[cfg(test)]
+mod call_tests;
 pub(crate) mod compare;
+mod cursor;
 pub(crate) mod graph;
 mod graph_image;
 #[cfg(test)]
@@ -56,6 +63,8 @@ mod keys;
 mod menu;
 mod outside;
 #[cfg(test)]
+mod pane_tests;
+#[cfg(test)]
 mod repo_tests;
 pub(crate) mod repos;
 mod side_view;
@@ -64,7 +73,11 @@ pub(crate) mod status;
 #[cfg(test)]
 mod tests;
 mod view;
+#[cfg(test)]
+mod write_tests;
 
+use std::collections::HashSet;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -245,6 +258,8 @@ pub struct GitView {
     branches: Option<branches::Branches>,
     /// The red row: the last failed read or write, until the next action.
     error: Option<String>,
+    /// The failure of the last read, while it is the red row: the next good read takes it away.
+    read_error: Option<String>,
     /// What the last successful write wrote to stderr (a CRLF notice): dimmed and wrapped in the foot, until the next
     /// action.
     warning: Option<String>,
@@ -290,16 +305,18 @@ pub struct GitView {
     last_click: Option<(Row, Instant)>,
     /// The cursor is in the branch tree (`b`).
     branches_focus: bool,
-    /// The remote groups are expanded (`l`/`enter` on the group row).
-    remote_open: bool,
+    /// The remote groups that are expanded (`l`/`enter` on the group row), by remote index.
+    remote_open: HashSet<usize>,
     /// The first visible middle row.
     scroll: usize,
     /// The cursor must be shown at the next render (set by moves, not by the wheel).
     follow: bool,
     /// The rows the last render drew, with their screen row, for the mouse.
     hits: Vec<(u16, Row)>,
-    /// The middle list's rectangle at the last render: where a menu is drawn and clicked.
+    /// The middle list's rectangle at the last render.
     list: Rect,
+    /// The rectangle the open menu was drawn in (the list, or the graph's body): where its clicks are looked up.
+    menu_area: Rect,
     /// The commits the graph has read, newest first, as the pages landed.
     graph_commits: Vec<graph::Commit>,
     /// The commits laid out in lanes, one per `graph_commits` entry.
@@ -347,6 +364,8 @@ pub struct GitView {
     reading: bool,
     /// Another read was asked for while one ran.
     again: bool,
+    /// A write landed while a read ran: that read may have looked before the write, so what it found is dropped.
+    stale_read: bool,
     done_tx: Sender<act::Done>,
     done_rx: Receiver<act::Done>,
     /// The write in flight (one at a time).
@@ -374,6 +393,7 @@ impl GitView {
             status: None,
             branches: None,
             error: None,
+            read_error: None,
             warning: None,
             commit: None,
             pending_commit: false,
@@ -396,11 +416,12 @@ impl GitView {
             cursor: 0,
             last_click: None,
             branches_focus: false,
-            remote_open: false,
+            remote_open: HashSet::new(),
             scroll: 0,
             follow: true,
             hits: Vec::new(),
             list: Rect::default(),
+            menu_area: Rect::default(),
             graph_commits: Vec::new(),
             graph: Vec::new(),
             graph_filter: graph::Filter::All,
@@ -426,6 +447,7 @@ impl GitView {
             read_rx,
             reading: false,
             again: false,
+            stale_read: false,
             done_tx,
             done_rx,
             running: None,
@@ -469,6 +491,8 @@ impl GitView {
         redraw |= self.drain_summary();
         redraw |= self.drain_writes();
         self.start_pending();
+        // The graph's picture is decoded on its own thread, and only a draw takes it.
+        redraw |= shown && self.picture_due();
         redraw | self.poll(now, shown)
     }
 
@@ -478,7 +502,7 @@ impl GitView {
         if !shown || self.sources.is_none() {
             return None;
         }
-        if self.in_flight() {
+        if self.in_flight() || self.picture_due() {
             return Some(now + DRAIN);
         }
         Some(self.poll_at.unwrap_or(now + POLL).max(now))
@@ -496,6 +520,12 @@ impl GitView {
         self.reading || self.again || self.running.is_some() || self.summary.is_some()
     }
 
+    /// Whether the graph is on screen with rows and its picture is still on the way. Without rows no draw takes the
+    /// picture, and waiting for it would redraw for ever.
+    fn picture_due(&self) -> bool {
+        self.graph_focus && !self.graph_hits.is_empty() && self.graph_image.as_ref().is_some_and(ImageView::pending)
+    }
+
     /// Starts a read of the folders, if there are any.
     fn start_read(&mut self) {
         let Some(sources) = self.sources.clone() else {
@@ -509,7 +539,9 @@ impl GitView {
         let list_open = self.repo_list_open;
         let tx = self.read_tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(read_all(&sources, picked.as_deref(), scan_due, list_open, &query));
+            let _ = tx.send(guarded_read(|| {
+                read_all(&sources, picked.as_deref(), scan_due, list_open, &query)
+            }));
         });
     }
 
@@ -526,17 +558,40 @@ impl GitView {
         while let Ok(result) = self.read_rx.try_recv() {
             self.reading = false;
             self.poll_at = Some(now + POLL);
+            if std::mem::take(&mut self.stale_read) {
+                // The write asked for a read of its own (`again`), which follows at once.
+                continue;
+            }
             redraw |= match result {
-                Ok(Landed::Repo(read)) => self.apply_read(*read),
-                Ok(Landed::Outside { dir, repos }) => self.apply_outside(dir, repos),
+                Ok(landed) => {
+                    let cleared = self.clear_read_error();
+                    let changed = match landed {
+                        Landed::Repo(read) => self.apply_read(*read),
+                        Landed::Outside { dir, repos } => self.apply_outside(dir, repos),
+                    };
+                    changed || cleared
+                }
                 Err(error) => {
                     let changed = self.error.as_ref() != Some(&error);
+                    self.read_error = Some(error.clone());
                     self.error = Some(error);
                     changed
                 }
             };
         }
         redraw
+    }
+
+    /// A good read: the failure of the one before leaves the red row. True when it did.
+    fn clear_read_error(&mut self) -> bool {
+        let cleared = self
+            .read_error
+            .take()
+            .is_some_and(|failed| self.error.as_ref() == Some(&failed));
+        if cleared {
+            self.error = None;
+        }
+        cleared
     }
 
     /// Whether the tab shows `read` already: a poll that found the same repository, branches, stashes, last commit and
@@ -565,25 +620,41 @@ impl GitView {
             self.commit = read.last;
             self.pending_commit = false;
         }
+        let moved = self.status.as_ref().map(|status| &status.repo) != Some(&read.status.repo);
+        let anchor = self.cursor_anchor().filter(|_| !moved || self.repo_list_open);
         self.outside = None;
         self.adopt_scan(read.repos);
-        if self.status.as_ref().map(|status| &status.repo) != Some(&read.status.repo) {
+        if moved {
+            self.graph_lit = None;
             self.cursor = 0;
             self.scroll = 0;
             self.graph_commits.clear();
             self.graph_cursor = 0;
             self.graph_scroll = 0;
+            self.drop_questions();
+            self.commit = None;
         }
         self.status = Some(read.status);
         self.branches = Some(read.branches);
         self.stashes = read.stashes;
+        self.restore_cursor(anchor);
+        // A branch that was deleted or renamed lights nothing.
+        if let (Some(lit), Some(all)) = (&self.graph_lit, &self.branches)
+            && !all.local.iter().any(|branch| &branch.name == lit)
+            && !all.remotes.iter().any(|remote| remote.branches.contains(lit))
+        {
+            self.graph_lit = None;
+        }
         // A page on scroll lands after the commits it continues; one that no longer fits the loaded list is stale.
         if read.graph_from == 0 {
             self.graph_commits = read.graph;
         } else if read.graph_from == self.graph_commits.len() {
             self.graph_commits.extend(read.graph);
         }
-        self.graph = graph::layout(&self.graph_commits);
+        self.graph = match self.graph_filter {
+            graph::Filter::Mine => graph::layout_listed(&self.graph_commits),
+            graph::Filter::All | graph::Filter::Current => graph::layout(&self.graph_commits),
+        };
         self.graph_more = read.graph_more;
         self.graph_loading = false;
         changed
@@ -602,8 +673,12 @@ impl GitView {
             || !self.graph_commits.is_empty()
             || self.graph_more
             || self.graph_loading;
+        let anchor = self.cursor_anchor().filter(|_| self.outside.is_some());
         if let Some(scan) = repos {
             self.adopt_scan(Some(scan));
+        }
+        if self.outside.as_ref() != Some(&dir) {
+            self.drop_questions();
         }
         self.status = None;
         self.branches = None;
@@ -615,7 +690,30 @@ impl GitView {
         self.graph_more = false;
         self.graph_loading = false;
         self.outside = Some(dir);
+        self.leave_panes();
+        self.restore_cursor(anchor);
         changed
+    }
+
+    /// Takes the keys back from the panes of a repository view that is no longer drawn: the graph, the commit box, the
+    /// branch overlay and the filter row.
+    fn leave_panes(&mut self) {
+        self.graph_focus = false;
+        self.graph_typing = false;
+        self.message_focus = false;
+        self.branches_focus = false;
+        self.typing = false;
+    }
+
+    /// Closes what was asked about the repository shown until now: its answer would run in another one (`y` to
+    /// `discard the changes to a.txt` discards the `a.txt` of the repository shown when it is pressed).
+    fn drop_questions(&mut self) {
+        self.confirm = None;
+        self.menu = None;
+        self.picker = None;
+        self.prompt = None;
+        self.boxed = None;
+        self.summary = None;
     }
 
     /// Takes a scan of the session's folder: the picker lists it until the next `R` or folder change.
@@ -653,45 +751,57 @@ impl GitView {
         while let Ok(done) = self.done_rx.try_recv() {
             self.running = None;
             redraw = true;
+            // A write that failed changed files too: a merge that stopped on a conflict, half a stash pop.
+            self.again = true;
+            self.stale_read = self.reading;
             self.message.set_working(false);
+            // The push or pull box is about this write only when it started it: one opened meanwhile stays as it is.
+            let from_box = self.boxed.as_ref().is_some_and(GitBox::is_working);
             if let Some(boxed) = &mut self.boxed {
                 boxed.set_working(false);
             }
-            match done.result {
-                Ok(_) => {
-                    self.warning = (!done.warnings.is_empty()).then_some(done.warnings);
-                    self.write_landed(&done.act);
-                }
-                Err(message) => self.write_failed(&done.act, &message),
+            if let Err(message) = done.result {
+                self.warning = None;
+                self.write_failed(&done.act, &message, from_box);
+                continue;
             }
+            if from_box {
+                self.boxed = None;
+            }
+            self.warning = (!done.warnings.is_empty()).then_some(done.warnings);
+            self.write_landed(&done.repo, &done.act);
         }
         redraw
     }
 
-    /// A write succeeded: the box closes (the commit box empties), the next read shows the new state and the commit
-    /// that landed.
-    fn write_landed(&mut self, act: &act::Act) {
-        if matches!(act, act::Act::Commit { .. }) {
-            self.message = GitBox::commit();
+    /// A write in `repo` succeeded: the commit box empties after a commit, the next read shows the new state and the
+    /// commit that landed.
+    fn write_landed(&mut self, repo: &Path, act: &act::Act) {
+        let act::Act::Commit { message, .. } = act else {
+            return;
+        };
+        if self.message.committed(message) {
             self.message_focus = false;
-        } else {
-            self.boxed = None;
         }
-        self.pending_commit = matches!(act, act::Act::Commit { .. });
-        if self.pending_commit && std::mem::take(&mut self.push_after_commit) {
-            self.start(Some(act::Act::Push));
+        // The tab can show another repository by now: its last commit is not the one that landed.
+        self.pending_commit = self.status.as_ref().is_some_and(|status| status.repo == repo);
+        if std::mem::take(&mut self.push_after_commit) {
+            // Where the commit landed, not where the tab is now.
+            self.start_in(repo.to_path_buf(), act::Act::Push);
         }
-        self.again = true;
     }
 
-    /// A write failed: the state stays as it was, the red row and the open box both carry the message.
-    fn write_failed(&mut self, act: &act::Act, message: &str) {
-        let text = format!("`git {}` failed: {message}", act.name());
+    /// A write failed: the red row carries the message, and so does the box that
+    /// started it.
+    fn write_failed(&mut self, act: &act::Act, message: &str, from_box: bool) {
+        let text = format!("`git {}` failed: {}", act.name(), telling_line(message));
         self.error = Some(text.clone());
         self.push_after_commit = false;
         if matches!(act, act::Act::Commit { .. }) {
             self.message.set_error(text);
-        } else if let Some(boxed) = &mut self.boxed {
+        } else if let Some(boxed) = &mut self.boxed
+            && from_box
+        {
             boxed.set_error(text);
         }
     }
@@ -711,6 +821,35 @@ impl GitView {
     }
 }
 
+/// The line of git's message that says what went wrong. The first one often does not: a rejected push starts with
+/// `To <url>`, a conflicted merge with `Auto-merging`.
+fn telling_line(message: &str) -> &str {
+    let telling = |line: &&str| {
+        ["error:", "fatal:", "CONFLICT", "! ["]
+            .iter()
+            .any(|start| line.starts_with(start))
+    };
+    message
+        .lines()
+        .map(str::trim)
+        .find(telling)
+        .or_else(|| message.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or_default()
+}
+
+/// Runs a read on its thread and answers it, even when it panics: `reading` clears only when a result lands, so a thread
+/// that died without one would leave the tab reading for good. The panic becomes the read's error, which the tab shows.
+fn guarded_read(read: impl FnOnce() -> ReadResult) -> ReadResult {
+    panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        Err(format!("the git read panicked: {message}"))
+    })
+}
+
 /// Reads everything the tab shows, in the order the calls need: the status names the repository the branches and the
 /// last commit are read in. Outside any repository it finds nothing but the folder's repositories.
 fn read_all(
@@ -720,7 +859,7 @@ fn read_all(
     list_open: bool,
     query: &graph::Query,
 ) -> ReadResult {
-    let Some(repo) = repos::resolve(sources, picked) else {
+    let Some(repo) = repos::resolve(sources, picked)? else {
         return Ok(Landed::Outside {
             dir: sources.active().to_path_buf(),
             repos: scan_due.then(|| scan_of(sources)),

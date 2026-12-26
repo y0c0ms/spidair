@@ -25,7 +25,7 @@ use crate::panel::tabs;
 use crate::widgets::Level;
 
 /// Box-drawing characters of the rules and frames a table or a divider is drawn with.
-const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═║";
+const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═┃";
 
 /// Which pane a selection lies in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,8 @@ impl App {
             return;
         }
         let pos = Position::new(m.column, m.row);
-        let at = if self.transcript_area.contains(pos) {
+        // With a file on show the transcript is not on screen, though its area is the pane's: nothing there is selected.
+        let at = if self.transcript_area.contains(pos) && !self.edit.is_open() {
             let row = m.row - self.transcript_area.y;
             self.shown_transcript()
                 .row_key(row)
@@ -146,17 +147,23 @@ impl App {
         });
     }
 
-    /// Moves the agent's chat selection by the blocks history added in front of the transcript since it was last right:
-    /// its rows are the same rows after the blocks move, so the text it covers and the copy of it do not change.
+    /// Moves the agent's chat selection by the blocks history added in front of the transcript since it was last right
+    /// (or dropped from there): its rows are the same rows after the blocks move, so the text it covers and the copy of it
+    /// do not change. A selection of history that was dropped goes with it.
     pub(super) fn sync_selection(&mut self) {
         let prepended = self.transcript.prepended();
         let Some(sel) = self.selection.as_mut() else {
             return;
         };
         if sel.agent_chat && sel.seen != prepended {
-            let shift = prepended - sel.seen;
-            sel.anchor.0 += shift;
-            sel.focus.0 += shift;
+            // Where a block that was at `block` is now; `None` when it was dropped.
+            let moved = |block: usize| (block + prepended).checked_sub(sel.seen);
+            let (Some(anchor), Some(focus)) = (moved(sel.anchor.0), moved(sel.focus.0)) else {
+                self.selection = None;
+                return;
+            };
+            sel.anchor.0 = anchor;
+            sel.focus.0 = focus;
         }
         sel.seen = prepended;
     }
@@ -429,6 +436,7 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+    use crate::app::UiRequest;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -495,5 +503,62 @@ mod tests {
         );
         draw(&mut app);
         assert_eq!(copied(&mut app), before, "the copy after the prepend takes other text");
+    }
+
+    /// Stored history in pieces of 100 turns, for the drop at the bottom.
+    #[derive(Debug)]
+    struct Stored(Vec<AgentEvent>);
+
+    impl crate::transcript::OlderHistory for Stored {
+        fn end(&self) -> usize {
+            self.0.len()
+        }
+
+        fn read_before(&mut self, end: usize) -> crate::transcript::OlderPiece {
+            let start = end.saturating_sub(200);
+            crate::transcript::OlderPiece {
+                start,
+                events: self.0[start..end].to_vec(),
+                missing: 0,
+            }
+        }
+    }
+
+    /// History read from the store is dropped again at the bottom: a selection in the rows that stay keeps its text, and
+    /// one in the rows that are dropped goes with them.
+    #[test]
+    fn a_selection_follows_the_drop_of_stored_history() {
+        let mut app = App::new(Theme::default());
+        let mut older = history(1500);
+        let tail = older.split_off(2 * 1400);
+        app.load_history(tail, Instant::now());
+        app.handle_ui(UiRequest::OlderHistory(Box::new(Stored(older))), Instant::now());
+        draw(&mut app);
+        app.transcript.scroll_by(-700);
+        draw(&mut app);
+        let loaded = app.transcript.len();
+        assert!(app.transcript.prepended() > 0);
+        // In the dropped rows.
+        app.transcript.scroll_to_top();
+        draw(&mut app);
+        app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
+        assert!(app.selection.is_some());
+        app.transcript.scroll_to_bottom();
+        draw(&mut app);
+        assert!(app.transcript.len() < loaded, "the stored history was dropped");
+        assert!(app.selection.is_none(), "its selection went with it");
+        // In the rows that stay: selected while history above is loaded, then dropped.
+        app.transcript.scroll_to_top();
+        app.transcript.scroll_to_bottom();
+        app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
+        draw(&mut app);
+        let before = copied(&mut app);
+        assert!(before.contains("reply"), "{before:?}");
+        app.transcript.scroll_to_top();
+        app.transcript.scroll_to_bottom();
+        draw(&mut app);
+        assert_eq!(copied(&mut app), before, "the copy after the drop takes other text");
     }
 }

@@ -8,8 +8,9 @@
 //! opens the same panel on its sesync tab.
 //!
 //! A row's counts come from one pass over its file: the `"type":"message"` lines are counted, the `totalTokens` of the
-//! answers are added and the last `model` is kept. That is the cheapest read that gives the panel what it shows; the
-//! files of a machine with thousands of sessions are read on the request's own thread, never on the UI's.
+//! answers are added and the last `model` is kept. That is the cheapest read that gives the panel what it shows; a file that
+//! did not change since the last opening is not read again ([`RowCache`]). The files are read on the request's own thread,
+//! never on the UI's.
 
 use std::collections::HashSet;
 use std::fs;
@@ -27,6 +28,8 @@ use spidair_tui::overlay::resume::{ResumeData, SessionRow, SesyncRow};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::resume_rows::{Facts, RowCache};
+
 /// Bytes read for a session's header (the first line, and the title's first message usually).
 const HEAD_BYTES: u64 = 64 * 1024;
 
@@ -41,6 +44,9 @@ const MODEL: &[u8] = b"\"model\":\"";
 pub(crate) struct Reads {
     /// The agent directory: `sessions/` under it.
     pub agent_dir: PathBuf,
+    /// Where this run keeps its sessions (`Config::sessions_dir`): a folder of the operator's choice when `sessionDir` or
+    /// `SPIDAIR_CODING_AGENT_SESSION_DIR` names one, which is not under the agent directory.
+    pub own_dir: Option<PathBuf>,
     /// The folder of this run (the first tab).
     pub cwd: PathBuf,
     /// Whether sesync's state is read at all: always on in a session, off in tests so they never read the machine's.
@@ -65,12 +71,15 @@ pub(crate) fn spawn(reads: Reads, ui: UnboundedSender<UiRequest>) {
 pub(crate) fn gather(reads: &Reads) -> ResumeData {
     let folder = std::path::absolute(&reads.cwd).unwrap_or_else(|_| reads.cwd.clone());
     let mut found: Vec<(SystemTime, SessionRow)> = Vec::new();
-    for path in session_files(&reads.agent_dir) {
-        let changed = changed_at(&path);
-        if let Some(row) = row(&path, reads.now) {
-            found.push((changed, row));
+    let mut cache = RowCache::open(&reads.agent_dir);
+    for path in session_files(&reads.agent_dir, reads.own_dir.as_deref()) {
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        if let Some(facts) = cache.facts(&path, &meta, || facts(&path)) {
+            let changed = meta.modified().unwrap_or(UNIX_EPOCH);
+            found.push((changed, row(facts, path, changed, reads.now)));
         }
     }
+    cache.save();
     found.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
     ResumeData {
         folder: folder.display().to_string(),
@@ -108,14 +117,21 @@ fn into_row(row: spidair_sesync::sessions::Row) -> SesyncRow {
     }
 }
 
-/// Every session file of the store: one directory per folder (`sessions/--<folder>--/`).
-fn session_files(agent_dir: &Path) -> Vec<PathBuf> {
+/// Every session file of the store: one directory per folder (`sessions/--<folder>--/`), and the run's own directory `own`
+/// when it is not one of them.
+fn session_files(agent_dir: &Path, own: Option<&Path>) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let Ok(dirs) = fs::read_dir(agent_dir.join("sessions")) else {
-        return files;
-    };
-    for dir in dirs.flatten() {
-        let Ok(entries) = fs::read_dir(dir.path()) else {
+    let store = agent_dir.join("sessions");
+    let folders = fs::read_dir(&store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|dir| dir.path());
+    let own = own
+        .filter(|dir| dir.parent() != Some(store.as_path()))
+        .map(Path::to_path_buf);
+    for dir in folders.chain(own) {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -128,17 +144,24 @@ fn session_files(agent_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// When a session file last changed (`UNIX_EPOCH` when the system cannot say).
-fn changed_at(path: &Path) -> SystemTime {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .unwrap_or(UNIX_EPOCH)
+/// One session's row: the facts of its file at `path`, which last changed at `changed`.
+fn row(facts: Facts, path: PathBuf, changed: SystemTime, now: u64) -> SessionRow {
+    let changed = changed.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    SessionRow {
+        id: facts.id,
+        path,
+        cwd: facts.cwd,
+        title: facts.title,
+        age_secs: now.saturating_sub(changed),
+        messages: facts.messages,
+        tokens: facts.tokens,
+        model: facts.model,
+    }
 }
 
-/// One session's row: its header, its first user message, its message and token counts and its last model.
-fn row(path: &Path, now: u64) -> Option<SessionRow> {
+/// What the file says: its header, its first user message or its name, its message and token counts and its last model.
+fn facts(path: &Path) -> Option<Facts> {
     let (id, cwd) = header(path)?;
-    let changed = changed_at(path).duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (messages, tokens, model, name) = counts(path).unwrap_or_default();
     let title = name.unwrap_or_else(|| {
         Session::first_user_text(path)
@@ -146,12 +169,10 @@ fn row(path: &Path, now: u64) -> Option<SessionRow> {
             .flatten()
             .map_or_else(|| "(no messages)".to_owned(), |text| preview(&text))
     });
-    Some(SessionRow {
+    Some(Facts {
         id,
-        path: path.to_path_buf(),
         cwd,
         title,
-        age_secs: now.saturating_sub(changed),
         messages,
         tokens,
         model,
@@ -240,14 +261,14 @@ fn string_after(line: &[u8], key: &[u8]) -> Option<String> {
     String::from_utf8(rest[..end].to_vec()).ok()
 }
 
-/// Deletes the session `id`, whose transcript is `path`: that file, its checkpoints and its index. Every part is
+/// Deletes the session `id`, whose transcript is `path`: that file, its checkpoints, its index and its recall index. Every part is
 /// attempted; what could not be removed is named with why, so the panel says it instead of failing silently.
 ///
 /// The path is the one the panel's row names, never a search by id: session ids are only unique within the store by
 /// accident (a copied or imported file keeps its id), and deleting the first file ending `_<id>.jsonl` under any folder
 /// took another folder's session. [`session_file`] refuses a path that is not this store's file for that id.
-pub(crate) fn delete(agent_dir: &Path, id: &str, path: &Path) -> Result<(), String> {
-    let path = session_file(agent_dir, id, path)?;
+pub(crate) fn delete(agent_dir: &Path, own: Option<&Path>, id: &str, path: &Path) -> Result<(), String> {
+    let path = session_file(agent_dir, own, id, path)?;
     let claim = claim_for_removal(&path)?;
     let mut problems: Vec<String> = Vec::new();
     remove(&path, "the transcript", &mut problems);
@@ -258,6 +279,10 @@ pub(crate) fn delete(agent_dir: &Path, id: &str, path: &Path) -> Result<(), Stri
     {
         problems.push(format!("the checkpoints ({}): {e}", checkpoints.display()));
     }
+    // The words of the conversation, kept for `recall`.
+    remove(&spidair_compact::index_path(&path), "the recall index", &mut problems);
+    // The session's folder, when nothing else is in it (`remove_dir` refuses one that is not empty).
+    let _ = fs::remove_dir(path.with_extension(""));
     drop(claim);
     forget_lock(&path);
     if problems.is_empty() {
@@ -269,8 +294,8 @@ pub(crate) fn delete(agent_dir: &Path, id: &str, path: &Path) -> Result<(), Stri
 /// Gives the session `id` (its transcript `path`) the name `name`: a `session_info` entry appended to its file, the entry
 /// `/name` writes. The path is checked as the delete's is ([`session_file`]). The append takes the file's lock like the
 /// live session's own writes, so a session open in another spidair process takes its turn, one whole line at a time.
-pub(crate) fn rename(agent_dir: &Path, id: &str, path: &Path, name: &str) -> Result<(), String> {
-    let path = session_file(agent_dir, id, path)?;
+pub(crate) fn rename(agent_dir: &Path, own: Option<&Path>, id: &str, path: &Path, name: &str) -> Result<(), String> {
+    let path = session_file(agent_dir, own, id, path)?;
     let mut session = Session::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     session
         .append_session_info(name)
@@ -280,17 +305,11 @@ pub(crate) fn rename(agent_dir: &Path, id: &str, path: &Path, name: &str) -> Res
 
 /// Renames the session on a thread of its own (the file is read to open it) and sends the answer as
 /// [`UiRequest::ResumeRenamed`].
-pub(crate) fn spawn_rename(
-    agent_dir: PathBuf,
-    id: String,
-    path: PathBuf,
-    name: String,
-    ui: UnboundedSender<UiRequest>,
-) {
+pub(crate) fn spawn_rename(reads: Reads, id: String, path: PathBuf, name: String, ui: UnboundedSender<UiRequest>) {
     thread::Builder::new()
         .name("spidair-resume-rename".into())
         .spawn(move || {
-            let result = rename(&agent_dir, &id, &path, &name);
+            let result = rename(&reads.agent_dir, reads.own_dir.as_deref(), &id, &path, &name);
             ui.send(UiRequest::ResumeRenamed { path, name, result }).ok();
         })
         .ok();
@@ -369,14 +388,15 @@ fn sidecar(path: &Path) -> PathBuf {
 }
 
 /// `path` as the transcript of the session `id`, when it is one of this store's files: it sits in a folder directly
-/// under `sessions/` and is named `*_<id>.jsonl`. Anything else is refused, so a wrong or stale row cannot delete a
-/// file outside the store.
-fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, String> {
+/// under `sessions/`, or in the run's own directory `own`, and is named `*_<id>.jsonl`. Anything else is refused, so a wrong
+/// or stale row cannot delete a file outside the store.
+fn session_file(agent_dir: &Path, own: Option<&Path>, id: &str, path: &Path) -> Result<PathBuf, String> {
     let store = agent_dir.join("sessions");
     let named = path
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with(&format!("_{id}.jsonl")));
-    let in_store = path.parent().and_then(Path::parent) == Some(store.as_path());
+    let dir = path.parent();
+    let in_store = dir.is_some() && (dir.and_then(Path::parent) == Some(store.as_path()) || dir == own);
     if named && in_store {
         return Ok(path.to_path_buf());
     }
@@ -387,6 +407,14 @@ fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, Stri
 /// file to open. A session already in the store (same id) is not written twice: its copy is brought up to the source's
 /// conversion when no entry spidair wrote is in it (see [`refresh_copy`]); the notice says when it was not.
 pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<ImportedSession, String> {
+    // A session of this store is opened, not converted: the conversion would be written over it.
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    if real(source).is_some_and(|file| real(&agent_dir.join("sessions")).is_some_and(|store| file.starts_with(store))) {
+        return Ok(ImportedSession {
+            path: source.to_path_buf(),
+            notice: None,
+        });
+    }
     let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let imported = spidair_sesync::convert::convert_session(tool, &text, source)?;
     let folder = if imported.cwd.is_empty() {
@@ -520,6 +548,7 @@ mod tests {
     fn reads(agent_dir: &Path, cwd: &Path, now: u64) -> Reads {
         Reads {
             agent_dir: agent_dir.to_path_buf(),
+            own_dir: None,
             cwd: cwd.to_path_buf(),
             sesync: false,
             now,
@@ -557,6 +586,42 @@ mod tests {
     }
 
     #[test]
+    fn a_session_folder_outside_the_agent_dir_is_listed_and_its_files_can_be_renamed_and_deleted() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let own = tempfile::tempdir().expect("own dir");
+        session_file(
+            &agent.path().join("sessions").join("--w--"),
+            "s-store",
+            "/w",
+            "in the store",
+            1,
+        );
+        let path = session_file(own.path(), "s-own", "/work/proj", "kept elsewhere", 1);
+        let reads = Reads {
+            own_dir: Some(own.path().to_path_buf()),
+            ..reads(agent.path(), Path::new("/work/proj"), 0)
+        };
+        let ids = |data: ResumeData| data.sessions.into_iter().map(|row| row.id).collect::<HashSet<_>>();
+        assert_eq!(
+            ids(gather(&reads)),
+            HashSet::from(["s-store".to_owned(), "s-own".to_owned()])
+        );
+        rename(agent.path(), Some(own.path()), "s-own", &path, "named").expect("renamed");
+        assert!(
+            delete(agent.path(), None, "s-own", &path).is_err(),
+            "not a file of that run's folders"
+        );
+        delete(agent.path(), Some(own.path()), "s-own", &path).expect("deleted");
+        assert!(!path.exists());
+        // A run whose folder is one of the store's lists each file once.
+        let reads = Reads {
+            own_dir: Some(agent.path().join("sessions").join("--w--")),
+            ..reads
+        };
+        assert_eq!(gather(&reads).sessions.len(), 1);
+    }
+
+    #[test]
     fn gather_skips_what_is_not_a_session_file() {
         let agent = tempfile::tempdir().expect("agent dir");
         let dir = agent.path().join("sessions").join("--work-proj--");
@@ -567,12 +632,28 @@ mod tests {
         assert!(data.sessions.is_empty(), "{data:#?}");
     }
 
+    /// The list read a second time, from the kept rows, is the first one; a file that grew is read again.
+    #[test]
+    fn a_second_reading_gives_the_same_rows_and_sees_a_file_that_grew() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let dir = agent.path().join("sessions").join("--work-proj--");
+        session_file(&dir, "s-one", "/work/proj", "one", 10);
+        let grows = session_file(&dir, "s-two", "/work/proj", "two", 20);
+        let read = || gather(&reads(agent.path(), Path::new("/work/proj"), 1_900_000_000));
+        let first = read();
+        assert_eq!(read(), first);
+        rename(agent.path(), None, "s-two", &grows, "a new name").expect("renamed");
+        let after = read();
+        let titles: Vec<&str> = after.sessions.iter().map(|s| s.title.as_str()).collect();
+        assert!(titles.contains(&"a new name") && titles.contains(&"one"), "{titles:?}");
+    }
+
     #[test]
     fn a_rename_is_a_session_info_entry_the_row_then_shows() {
         let agent = tempfile::tempdir().expect("agent dir");
         let dir = agent.path().join("sessions").join("--work-proj--");
         let path = session_file(&dir, "s-named", "/work/proj", "fix the parser", 10);
-        rename(agent.path(), "s-named", &path, "parser work").expect("renamed");
+        rename(agent.path(), None, "s-named", &path, "parser work").expect("renamed");
         let session = Session::open(&path).expect("open");
         assert_eq!(session.session_name().expect("name").as_deref(), Some("parser work"));
         let data = gather(&reads(agent.path(), Path::new("/work/proj"), 0));
@@ -585,7 +666,7 @@ mod tests {
         let outside = agent.path().join("elsewhere");
         let path = session_file(&outside, "s-x", "/work/proj", "keep me", 10);
         let before = fs::read(&path).expect("read");
-        assert!(rename(agent.path(), "s-x", &path, "renamed").is_err());
+        assert!(rename(agent.path(), None, "s-x", &path, "renamed").is_err());
         assert_eq!(fs::read(&path).expect("read"), before);
     }
 
@@ -598,13 +679,34 @@ mod tests {
         let checkpoints = path.with_extension("").join("checkpoints").join("turns");
         fs::create_dir_all(&checkpoints).expect("checkpoints");
         fs::write(checkpoints.join("1.json"), b"{}").expect("turn");
+        fs::write(path.with_extension("jsonl.recall"), b"the words said").expect("recall index");
 
-        assert_eq!(delete(agent.path(), "s-gone", &path), Ok(()));
+        assert_eq!(delete(agent.path(), None, "s-gone", &path), Ok(()));
         assert!(!path.exists(), "the transcript");
-        assert!(!sidecar(&path).exists(), "the index");
-        assert!(!path.with_extension("").join("checkpoints").exists(), "the checkpoints");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .expect("folder")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "nothing of the session is left: {left:?}");
         // A second delete of the same file finds nothing left to remove and is no problem.
-        assert_eq!(delete(agent.path(), "s-gone", &path), Ok(()));
+        assert_eq!(delete(agent.path(), None, "s-gone", &path), Ok(()));
+    }
+
+    #[test]
+    fn delete_keeps_other_files_in_the_sessions_folder() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let path = session_file(
+            &agent.path().join("sessions").join("--work-proj--"),
+            "s-gone",
+            "/work/proj",
+            "bye",
+            10,
+        );
+        let other = path.with_extension("").join("notes");
+        fs::create_dir_all(&other).expect("other");
+        assert_eq!(delete(agent.path(), None, "s-gone", &path), Ok(()));
+        assert!(other.exists());
     }
 
     #[test]
@@ -613,7 +715,7 @@ mod tests {
         let dir = agent.path().join("sessions").join("--work-proj--");
         let kept = session_file(&dir, "s-kept", "/work/proj", "stay", 10);
         let gone = session_file(&dir, "s-gone", "/work/proj", "go", 10);
-        assert_eq!(delete(agent.path(), "s-gone", &gone), Ok(()));
+        assert_eq!(delete(agent.path(), None, "s-gone", &gone), Ok(()));
         assert!(kept.exists());
     }
 
@@ -634,7 +736,7 @@ mod tests {
             .find(|r| r.path == mine)
             .expect("the row of this folder's file");
         assert_eq!(row.id, "s-twin", "the ids are the same");
-        assert_eq!(delete(agent.path(), &row.id, &row.path), Ok(()));
+        assert_eq!(delete(agent.path(), None, &row.id, &row.path), Ok(()));
         assert!(!mine.exists(), "the selected file went");
         assert!(twin.exists(), "the other folder's file with the same id stayed");
     }
@@ -652,11 +754,11 @@ mod tests {
         fs::create_dir_all(nested.parent().expect("parent")).expect("checkpoints");
         fs::write(&nested, "{}").expect("nested");
         for wrong in [outside.as_path(), dir.as_path(), nested.as_path()] {
-            let error = delete(agent.path(), "s-kept", wrong).expect_err("refused");
+            let error = delete(agent.path(), None, "s-kept", wrong).expect_err("refused");
             assert!(error.contains("is not a session file of this store"), "{error}");
         }
         // A row whose id does not match its file name is refused too.
-        let error = delete(agent.path(), "s-other", &path).expect_err("refused");
+        let error = delete(agent.path(), None, "s-other", &path).expect_err("refused");
         assert!(error.contains("is not a session file of this store"), "{error}");
         assert!(path.exists(), "nothing was removed");
         assert!(outside.exists());
@@ -723,11 +825,11 @@ mod tests {
         let folder = agent.path().join("sessions").join("--work-proj--");
         let path = session_file(&folder, "s-open", "/work/proj", "keep me", 10);
         let open = Session::open(&path).expect("open");
-        let error = delete(agent.path(), "s-open", &path).expect_err("refused while open");
+        let error = delete(agent.path(), None, "s-open", &path).expect_err("refused while open");
         assert!(error.contains("open in a running spidair"), "{error}");
         assert!(path.exists(), "the open session's file stays");
         drop(open);
-        delete(agent.path(), "s-open", &path).expect("deleted once closed");
+        delete(agent.path(), None, "s-open", &path).expect("deleted once closed");
         assert!(!path.exists());
     }
 
@@ -786,12 +888,12 @@ mod tests {
             .share_mode(SHARE_ALL)
             .open(&path)
             .expect("another program's handle");
-        let error = delete(agent.path(), "s-open", &path).expect_err("refused");
+        let error = delete(agent.path(), None, "s-open", &path).expect_err("refused");
         assert!(error.contains("open in a running spidair"), "{error}");
         assert!(path.exists(), "the file is not left delete-pending");
         drop(other);
         drop(open);
-        delete(agent.path(), "s-open", &path).expect("deleted once nothing has it open");
+        delete(agent.path(), None, "s-open", &path).expect("deleted once nothing has it open");
         assert!(!path.exists());
     }
 
@@ -809,20 +911,23 @@ mod tests {
         source
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_import_cut_short_leaves_no_file_under_the_session_name() {
+        use std::os::unix::fs::PermissionsExt;
+
         let agent = tempfile::tempdir().expect("agent dir");
         let folder = agent.path().join("work");
         let source = write_journal(agent.path(), &folder, JOURNAL);
         let dir = default_session_dir(agent.path(), &folder);
         fs::create_dir_all(&dir).expect("sessions dir");
         let target = dir.join("2026-11-20T10-00-00-000Z_c-1.jsonl");
-        // The import's temp file cannot be made, so the write stops before the link: what a cut before the link leaves.
-        let temp = PathBuf::from(format!("{}.tmp", target.display()));
-        fs::create_dir(&temp).expect("a directory in the way of the temp file");
+        // The directory refuses new files, so the temp file cannot be made and the write stops before the link: what a cut
+        // before the link leaves.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("read-only directory");
         let error = import(agent.path(), agent.path(), &source, "journal").expect_err("cut short");
         assert!(!target.exists(), "no file under the session's name: {error}");
-        fs::remove_dir(&temp).expect("the way is clear");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("writable again");
         let imported = import(agent.path(), agent.path(), &source, "journal").expect("imported");
         assert_eq!(imported.path, target);
         assert_eq!(Session::open(&target).expect("opens").len(), 2);
@@ -953,7 +1058,24 @@ mod tests {
             .expect("again")
             .path;
         assert_eq!(again, path);
-        assert_eq!(session_files(agent.path()).len(), 1);
+        assert_eq!(session_files(agent.path(), None).len(), 1);
+    }
+
+    /// sesync lists spidair's own sessions too: opening one of them there re-wrote the session's file as an imported one.
+    #[test]
+    fn an_import_of_a_session_of_this_store_opens_it_and_leaves_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = default_session_dir(dir.path(), dir.path());
+        let mut own = Session::create(&folder, dir.path()).unwrap();
+        own.append_message(Message::User(UserMessage::new("hi"))).unwrap();
+        own.append_message(Message::Assistant(spidair_types::AssistantMessage::default()))
+            .unwrap();
+        let path = own.path().to_owned();
+        drop(own);
+        let before = fs::read(&path).unwrap();
+        let opened = import(dir.path(), dir.path(), &path, "spidair").unwrap();
+        assert_eq!((opened.path, opened.notice), (path.clone(), None));
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]

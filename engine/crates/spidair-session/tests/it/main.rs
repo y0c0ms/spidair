@@ -4,8 +4,10 @@
 mod common;
 
 mod context_edit;
+mod image_resume;
 mod inbox;
 mod pi_compat;
+mod random_use;
 mod saver;
 mod session;
 mod session_cmds;

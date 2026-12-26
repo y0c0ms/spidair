@@ -105,7 +105,7 @@ impl Tool for BashTool {
 }
 
 /// Validates the arguments, then runs the command. It is waited for in the foreground until it ends, or until the
-/// grace is over, or until the operator sends a message, and then it is a background job: the call returns the job's
+/// grace is over, or until the operator sends a message or presses Esc, and then it is a background job: the call returns the job's
 /// notice (Node's bg-jobs), and the command's result is delivered as a message when it ends. Its output so far goes to
 /// a log file, which the notice names.
 async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
@@ -113,6 +113,10 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
         Ok(a) => a,
         Err(e) => return ToolOutcome::Done(ToolOutput::error(format!("Invalid arguments: {e}"))),
     };
+    // A call the operator interrupted, or an aborted run, does not start its command.
+    if ctx.cancel.is_cancelled() {
+        return ToolOutcome::Done(ToolOutput::error("Command aborted"));
+    }
     if let Err(msg) = check_timeout(args.timeout) {
         return ToolOutcome::Done(ToolOutput::error(msg));
     }
@@ -120,6 +124,7 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
     let timeout = args.timeout;
     let started = Instant::now();
     let mut preempt = ctx.updates.preempt();
+    let mut arrival = ctx.updates.input_arrives();
     let (mut job, completer) = Job::new(String::new());
     // The command outlives this call once it is a job; a call dropped before that (the turn is aborted) stops it, as
     // when the command ran in this call. Disarmed when the call returns the job.
@@ -136,6 +141,9 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
 
     // The partial output of the foreground part goes to the call; `last` is what the log starts from.
     let mut last = String::new();
+    // An operator message (a steer, a follow-up or a prompt) or Esc ends the foreground part at once: the command goes on
+    // as a job, which the notice says was interrupted by the operator.
+    let mut interrupted = false;
     if !grace.is_zero() {
         let deadline = sleep(grace);
         tokio::pin!(deadline);
@@ -155,10 +163,15 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
                     ctx.updates.send(partial);
                 }
                 () = &mut deadline => break,
-                () = preempt.requested() => break,
-                // Esc while the call is in the foreground stops the command, as before; once it is a job, only
-                // `job cancel` does.
+                () = preempt.requested() => { interrupted = true; break }
+                () = arrival.requested() => { interrupted = true; break }
                 () = ctx.cancel.cancelled(), if !cancel_sent => {
+                    // Esc (the operator's interrupt) leaves the command running as a job. An abort of the run stops
+                    // it; once it is a job, only `job cancel` does.
+                    if ctx.updates.interrupted() {
+                        interrupted = true;
+                        break;
+                    }
                     cancel_sent = true;
                     job.cancel.cancel();
                 }
@@ -166,12 +179,8 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
         }
     }
     let log = open_log(&job.id, &last);
-    job.receipt = notice(
-        &job.id,
-        started.elapsed(),
-        timeout,
-        log.as_ref().map(|(path, _)| path.as_path()),
-    );
+    let path = log.as_ref().map(|(path, _)| path.as_path());
+    job.receipt = notice(&job.id, started.elapsed(), timeout, path, interrupted);
     // The job's last output line goes to the agent as it changes (`Job::progress`), whether or not a log was made.
     progress.send(JobProgress::LastLine(last_line(&last))).ok();
     job.progress = Some(lines);
@@ -198,11 +207,16 @@ fn foreground_grace(args: &Args, grace: Duration) -> Duration {
 
 /// The notice of a command that moved to the background (Node's `backgroundNotice`): its id, how long it ran in the
 /// foreground, its deadline and log, and that its result arrives by itself, so it is not polled.
-fn notice(id: &str, after: Duration, timeout: Option<f64>, log: Option<&Path>) -> String {
+fn notice(id: &str, after: Duration, timeout: Option<f64>, log: Option<&Path>, interrupted: bool) -> String {
+    let why = if interrupted {
+        "Interrupted by the operator. "
+    } else {
+        ""
+    };
     let deadline = timeout.map_or_else(String::new, |t| format!(" It is still killed after {t}s in total."));
     let log = log.map_or_else(String::new, |path| format!(" Output so far: {}.", path.display()));
     format!(
-        "Moved to background as job {id} after {}; it keeps running.{deadline}{log} Its result arrives as a message by \
+        "{why}Moved to background as job {id} after {}; it keeps running.{deadline}{log} Its result arrives as a message by \
          itself when it ends: do not poll (no sleep, tail or ps loops). Do other independent work, or end your reply.",
         fmt_elapsed(after)
     )
@@ -354,6 +368,9 @@ struct GroupGuard {
 impl GroupGuard {
     /// Takes the child's tree right after the spawn, before any await, and holds it until the run ends.
     fn new(pid: Option<u32>) -> Self {
+        if let Some(pid) = pid {
+            platform::group_started(pid);
+        }
         Self {
             pid,
             tree: ProcessTree::assign(pid),
@@ -369,7 +386,9 @@ impl GroupGuard {
 
     /// The command ended on its own: nothing is killed here, so what it left behind keeps running (as on unix).
     fn release(&mut self) {
-        self.pid = None;
+        if let Some(pid) = self.pid.take() {
+            platform::group_ended(pid);
+        }
         self.tree.release();
     }
 }
@@ -393,7 +412,9 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Spawns the command and collects its merged output until it ends (Pi's `waitForChildProcess`).
+    /// Spawns the command and collects its merged output until it ends (Pi's `waitForChildProcess`). After a time limit or a
+    /// cancel, what is left in the pipes is read for [`EXIT_STDIO_GRACE`] at most: a process that left the group (`setsid`)
+    /// survives the kill, and its output would hold the call for as long as it writes.
     async fn go(
         &mut self,
         shell: &Path,
@@ -422,7 +443,7 @@ impl<'a> Run<'a> {
                 chunk = rx.recv(), if pipes_open => match chunk {
                     Some(chunk) => {
                         self.append(&chunk);
-                        if exit.is_some() {
+                        if exit.is_some() && killed.is_none() {
                             idle = Some(Instant::now() + EXIT_STDIO_GRACE);
                         }
                     }
@@ -443,10 +464,12 @@ impl<'a> Run<'a> {
                     });
                     killed = Some(End::TimedOut(shell_exit));
                     guard.kill();
+                    idle = exit.map(|_| Instant::now() + EXIT_STDIO_GRACE);
                 }
                 () = cancel.cancelled(), if killed.is_none() => {
                     killed = Some(End::Aborted);
                     guard.kill();
+                    idle = exit.map(|_| Instant::now() + EXIT_STDIO_GRACE);
                 }
                 () = sleep_until(self.emit_at.unwrap_or(started)), if self.emit_at.is_some() => self.emit(),
             }
@@ -570,29 +593,14 @@ enum FullOutput {
 
 /// Merged output with bounded memory (Pi's `OutputAccumulator`): a rolling tail for display, and the full bytes in
 /// memory until the limits are crossed, then in a temp file.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Output {
     head: Vec<u8>,
     tail: Vec<u8>,
-    tail_at_line_start: bool,
     total_bytes: usize,
     completed_lines: usize,
     line_bytes: usize,
     file: FullOutput,
-}
-
-impl Default for Output {
-    fn default() -> Self {
-        Self {
-            head: Vec::new(),
-            tail: Vec::new(),
-            tail_at_line_start: true,
-            total_bytes: 0,
-            completed_lines: 0,
-            line_bytes: 0,
-            file: FullOutput::None,
-        }
-    }
 }
 
 impl Output {
@@ -625,14 +633,10 @@ impl Output {
         }
     }
 
-    /// Keeps the last `2 * max bytes` of the tail, cut at a character start.
+    /// Keeps the last `2 * max bytes` of the tail. The cut may fall inside a character: at most the last `max bytes` are shown,
+    /// so the character never is.
     fn trim_tail(&mut self) {
-        let mut start = self.tail.len() - 2 * DEFAULT_MAX_BYTES;
-        while start < self.tail.len() && (self.tail[start] & 0xc0) == 0x80 {
-            start += 1;
-        }
-        self.tail_at_line_start = self.tail[start - 1] == b'\n';
-        self.tail.drain(..start);
+        self.tail.drain(..self.tail.len() - 2 * DEFAULT_MAX_BYTES);
     }
 
     fn total_lines(&self) -> usize {
@@ -673,14 +677,14 @@ impl Output {
         }
     }
 
-    /// The retained tail as text: without the partial first line, unless that leaves nothing.
+    /// The retained tail as text. After a trim its first line counts as cut and is left out, unless that leaves nothing.
     fn retained(&self) -> String {
         let text = String::from_utf8_lossy(&self.tail);
-        if !self.tail_at_line_start
+        if self.total_bytes > self.tail.len()
             && let Some((_, rest)) = text.split_once('\n')
             && !rest.trim().is_empty()
         {
-            return rest.to_string();
+            return rest.to_owned();
         }
         text.into_owned()
     }
@@ -736,5 +740,102 @@ impl Output {
             text.push_str(&notice);
         }
         (text, Some(details))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_goes_to_the_background_a_second_before_its_timeout() {
+        let grace = |timeout, background| {
+            let args = Args {
+                command: String::new(),
+                timeout,
+                background,
+            };
+            foreground_grace(&args, Duration::from_secs(30)).as_secs_f64()
+        };
+        assert!((grace(Some(20.0), None) - 19.0).abs() < 1e-9);
+        assert!(
+            (grace(Some(600.0), None) - 30.0).abs() < 1e-9,
+            "the tool's grace is the longest"
+        );
+        assert!(grace(Some(0.5), None).abs() < 1e-9);
+        assert!(grace(None, Some(true)).abs() < 1e-9);
+    }
+
+    /// Output that is no text at all (`head -c 420000 /dev/zero | tr '\\0' '\\200'`): its end was thrown away while a place to cut was
+    /// looked for, and the result showed nothing.
+    #[test]
+    fn a_huge_output_of_bytes_that_start_no_character_still_shows_its_end() {
+        let mut out = Output::default();
+        out.append(&vec![0x80; 420_000]);
+        let (text, details) = out.render(Some("(no output)"));
+        assert!(
+            text.starts_with('\u{fffd}'),
+            "{}",
+            &text.chars().take(80).collect::<String>()
+        );
+        assert_eq!(details.unwrap()["truncation"]["totalBytes"], 420_000);
+        if let FullOutput::Saved { path, .. } = &out.file {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_minute_is_written_as_minutes() {
+        let text = |secs| fmt_elapsed(Duration::from_secs(secs));
+        assert_eq!([text(59), text(60), text(65)], ["59s", "1m00s", "1m05s"]);
+    }
+
+    /// An output whose full text goes to `sink`, saved as the file `path`, after 60,000 bytes came in.
+    #[cfg(target_os = "linux")]
+    fn output_saved_to(sink: &str, path: &Path) -> Output {
+        std::fs::write(path, "what was saved so far").unwrap();
+        let mut out = Output {
+            file: FullOutput::Saved {
+                path: path.to_path_buf(),
+                file: Some(File::options().write(true).open(sink).unwrap()),
+            },
+            ..Output::default()
+        };
+        out.append("x".repeat(60_000).as_bytes());
+        out
+    }
+
+    /// The result must not name a file that holds a part of the output only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_said_and_the_partial_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.log");
+        let (text, details) = output_saved_to("/dev/full", &path).render(Some(""));
+        assert!(
+            text.ends_with("Could not save the full output: No space left on device (os error 28)]"),
+            "{}",
+            &text[text.len() - 120..]
+        );
+        assert!(details.unwrap().get("fullOutputPath").is_none());
+        assert!(!path.exists());
+    }
+
+    /// Some file systems report a full disk only when the file is synced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_cannot_be_synced_is_not_named_as_the_full_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.log");
+        // `/dev/null` takes the bytes and refuses the sync.
+        let mut out = output_saved_to("/dev/null", &path);
+        out.finish();
+        let (text, _) = out.render(Some(""));
+        assert!(
+            text.contains("Could not save the full output: "),
+            "{}",
+            &text[text.len() - 120..]
+        );
+        assert!(!path.exists());
     }
 }

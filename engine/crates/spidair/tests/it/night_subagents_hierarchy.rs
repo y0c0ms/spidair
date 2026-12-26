@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use spidair_session::Session;
 use support::Env;
-use support::mock::{Reply, role, tool_results, turns};
+use support::mock::{Reply, role, tool_results, turns, user_text};
 
 const TOP_PROMPT: &str = "You are the top session. Delegate with the subagent tool, then report the final result.";
 
@@ -29,11 +29,18 @@ fn route(body: &Value) -> Reply {
             "subagent",
             json!({"agent": "spidair-manager", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-mgr split the goal"}),
         ),
+        // The top answers once the manager's report has come back as a job result (never before the child returned).
+        ("night-top", _) if !user_text(body).contains("NIGHT-MGR-REPORT") => {
+            return Reply::Text("NIGHT-TOP-WAITING: the manager is still working".into());
+        }
         ("night-top", _) => return Reply::Text("NIGHT-TOP-FINAL: the manager reported".into()),
         ("night-mgr", 0) => (
             "subagent",
             json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-dev write your report"}),
         ),
+        ("night-mgr", _) if !user_text(body).contains("NIGHT-DEV-REPORT") => {
+            return Reply::Text("NIGHT-MGR-WAITING: the worker is still working".into());
+        }
         ("night-mgr", _) => return Reply::Text("NIGHT-MGR-REPORT: the worker reported".into()),
         ("night-dev", _) => return Reply::Text("NIGHT-DEV-REPORT: done".into()),
         (other, _) => {
@@ -111,7 +118,7 @@ async fn a_manager_started_by_the_top_session_is_offered_subagent_and_starts_a_w
     let manager_saw_worker = requests
         .iter()
         .filter(|b| role(b) == "night-mgr")
-        .any(|b| tool_results(b).iter().any(|r| r.contains("NIGHT-DEV-REPORT")));
+        .any(|b| user_text(b).contains("NIGHT-DEV-REPORT"));
     assert!(manager_saw_worker, "the manager's worker result did not reach it");
     assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
 }
@@ -181,16 +188,30 @@ fn leads_route(body: &Value) -> Reply {
             "subagent",
             json!({"agent": "spidair-manager", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-mgr split the goal"}),
         ),
+        // The top answers once the manager's report has come back as a job result (never before the child returned).
+        ("night-top", _) if !user_text(body).contains("NIGHT-MGR-REPORT") => {
+            return Reply::Text("NIGHT-TOP-WAITING: the manager is still working".into());
+        }
         ("night-top", _) => return Reply::Text("NIGHT-TOP-FINAL: the manager reported".into()),
         ("night-mgr", 0) => (
             "subagent",
             json!({"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-lead split the area"}),
         ),
+        ("night-mgr", _) if !user_text(body).contains("NIGHT-LEAD-REPORT") => {
+            return Reply::Text("NIGHT-MGR-WAITING: the lead is still working".into());
+        }
         ("night-mgr", _) => return Reply::Text("NIGHT-MGR-REPORT: the lead reported".into()),
         ("night-lead", 0) => (
             "subagent",
             json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-dev write your report"}),
         ),
+        // A lead that was refused `subagent` has no worker to wait for.
+        ("night-lead", _)
+            if tool_results(body).iter().any(|r| r.starts_with("Started"))
+                && !user_text(body).contains("NIGHT-DEV-REPORT") =>
+        {
+            return Reply::Text("NIGHT-LEAD-WAITING: the worker is still working".into());
+        }
         ("night-lead", _) => return Reply::Text("NIGHT-LEAD-REPORT: the worker reported".into()),
         ("night-dev", _) => return Reply::Text("NIGHT-DEV-REPORT: done".into()),
         (other, _) => {
@@ -262,7 +283,7 @@ fn assert_leads_chain(env: &Env, stdout: &str) {
         requests
             .iter()
             .filter(|b| role(b) == who)
-            .flat_map(tool_results)
+            .map(user_text)
             .collect::<Vec<_>>()
             .join("\n")
     };

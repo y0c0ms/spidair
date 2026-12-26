@@ -31,11 +31,11 @@ picking
 |bbbbbbbbbRRR.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
 |p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
 loading, frame 0
-| ←  →  ▀  +   https://a.test/                               |
+| ←  →  -  +   https://a.test/                               |
 |bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
 |p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
 loading, frame 3
-| ←  →  ▌  +   https://a.test/                               |
+| ←  →  /  +   https://a.test/                               |
 |bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
 |p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
 editing the long url
@@ -43,6 +43,6 @@ editing the long url
 |bbbDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbR|
 |enter go · esc cancel                                       |
 opening (no stream, pending url)
-| ←  →  ▀  +   https://example.com                           |
+| ←  →  -  +   https://example.com                           |
 |DDDDDDbbbDDD.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
 |p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |

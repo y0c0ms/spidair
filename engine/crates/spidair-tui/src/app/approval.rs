@@ -233,7 +233,13 @@ mod tests {
             shown.contains("rm -rf target"),
             "the second question is the one shown: {shown}"
         );
+        // A moment later: a key pressed as the first question closed answers nothing.
         press(KeyCode::Char('y'), &mut app, now);
+        assert!(
+            !second.is_finished() && app.dialogs() == 1,
+            "pressed as the first one closed"
+        );
+        press(KeyCode::Char('y'), &mut app, now + Duration::from_secs(1));
         assert_eq!(second.await.expect("the second ask finished"), Answer::AllowOnce);
         assert_eq!(app.dialogs(), 0);
     }

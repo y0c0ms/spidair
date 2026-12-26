@@ -10,10 +10,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+spidair-guard.workspace = true
 spidair-types.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 similar.workspace = true
+spidair-voice.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }

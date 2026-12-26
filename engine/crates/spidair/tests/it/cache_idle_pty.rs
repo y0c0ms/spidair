@@ -25,7 +25,7 @@ fn two_hours_ago() -> u64 {
 }
 
 /// Points models.json at the mock with a priced model (the cache question is for a billed model only).
-fn price_the_model(h: &Harness) {
+pub(crate) fn price_the_model(h: &Harness) {
     let models = json!({"providers": {"anthropic": {
         "baseUrl": h.mock.base_url(),
         "apiKey": "test-key",
@@ -39,7 +39,7 @@ fn price_the_model(h: &Harness) {
 
 /// A session file of eight earlier exchanges of 8,000 characters each (the compaction keeps a tail of 22k estimated
 /// tokens and summarises the rest), the last answered two hours ago with a usage of 50k tokens. Returns its path.
-fn idle_session(h: &Harness) -> PathBuf {
+pub(crate) fn idle_session(h: &Harness) -> PathBuf {
     let old = two_hours_ago();
     let header = json!({"type": "session", "version": 3, "id": "idle", "timestamp": "2026-11-26T00:00:00.000Z",
         "cwd": h.cwd.to_str().unwrap()});

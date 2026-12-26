@@ -41,6 +41,12 @@ pub enum McpError {
     /// The call was cancelled before it finished.
     #[error("mcp call cancelled")]
     Cancelled,
+    /// The server is disabled (its `mcp.json` entry says so, or `/mcp` turned it off for this session).
+    #[error("mcp server {server} is disabled: ask the user to turn it on in /mcp")]
+    Disabled {
+        /// Name of the server in `mcp.json`.
+        server: String,
+    },
     /// Login or the token file failed. Text names files and states, never token or code values.
     #[error("mcp auth: {0}")]
     Auth(String),
@@ -69,5 +75,10 @@ mod tests {
         };
         assert_eq!(call.to_string(), "mcp tool mcp__fs__read: denied");
         assert_eq!(McpError::Cancelled.to_string(), "mcp call cancelled");
+        let disabled = McpError::Disabled { server: "fs".into() };
+        assert_eq!(
+            disabled.to_string(),
+            "mcp server fs is disabled: ask the user to turn it on in /mcp"
+        );
     }
 }

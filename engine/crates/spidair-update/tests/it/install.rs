@@ -9,7 +9,7 @@ use wiremock::MockServer;
 
 use crate::server::{
     TestKey, asset_name, hidden_release, layout_with, mount_bytes, mount_json, release_json, sha384_hex, sums_manifest,
-    tar_gz, test_key,
+    tar_gz, tar_gz_files, test_key,
 };
 
 /// A release the test server serves: signed by its own key.
@@ -126,8 +126,10 @@ async fn installs_a_verified_release_and_rolls_back() {
     );
     assert_eq!(layout.current().unwrap(), Some(fixture.version.clone()));
     assert_eq!(layout.previous().unwrap(), Some(current.clone()));
-
-    // The installed binary is the release's and runs.
+    assert!(
+        !layout.version_dir(&fixture.version).join("spidair-pdf").exists(),
+        "an archive without the PDF helper installs without one"
+    );
     let output = std::process::Command::new(layout.binary(&fixture.version))
         .arg("--version")
         .output()
@@ -145,6 +147,25 @@ async fn installs_a_verified_release_and_rolls_back() {
     assert_eq!(rollback(&layout).unwrap(), (fixture.version.clone(), current.clone()));
     assert_eq!(layout.current().unwrap(), Some(current));
     assert_eq!(layout.previous().unwrap(), Some(fixture.version));
+}
+
+#[tokio::test]
+async fn an_archive_with_the_pdf_helper_installs_the_helper_beside_the_engine() {
+    let fixture = Fixture::new("0.1.1", "");
+    let engine = super::server::engine_script("0.1.1", "deadbeef");
+    let archive = tar_gz_files(&[("spidair", engine.as_bytes()), ("spidair-pdf", b"#!/bin/sh\nexit 0\n")]);
+    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
+    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
+    let server = fixture.serve(&archive, &manifest, &signature).await;
+    let client = client(&server, None);
+    let (_home, layout) = home();
+
+    install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
+        .await
+        .unwrap();
+    let dir = layout.version_dir(&fixture.version);
+    assert_eq!(std::fs::read(dir.join("spidair-pdf")).unwrap(), b"#!/bin/sh\nexit 0\n");
+    assert!(layout.binary(&fixture.version).is_file());
 }
 
 #[tokio::test]
@@ -329,7 +350,15 @@ async fn a_release_without_the_archive_for_this_target_is_refused() {
     .await;
     let client = client(&server, None);
     let (_home, layout) = home();
-    let error = install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
+    let current = Version::new(0, 1, 0);
+    // It is not offered as an update, and naming it says what is missing.
+    assert_eq!(
+        check(&client, &current).await.unwrap(),
+        Check::UpToDate {
+            current: current.clone()
+        }
+    );
+    let error = install(&client, &layout, &fixture.trust(), Some(&fixture.version), &current)
         .await
         .err()
         .unwrap()
@@ -367,4 +396,35 @@ async fn a_restart_preflight_that_exits_2_for_another_reason_blocks_the_install(
         .unwrap()
         .to_string();
     assert!(error.contains("--restart-preflight failed"), "{error}");
+}
+
+/// The reason is the end of what the new engine wrote, on one line: the start of a long output says little.
+#[tokio::test]
+async fn a_failed_restart_preflight_shows_the_last_lines_of_its_error() {
+    let fixture = Fixture::new("0.1.1", "");
+    let script = "#!/bin/sh\n\
+                  case \"$1\" in\n\
+                    --version) echo 'spidair 0.1.1 (cafebabe)';;\n\
+                    --restart-preflight) printf 'one\\ntwo\\nthree\\nno provider is signed in\\n' >&2; exit 1;;\n\
+                  esac\n";
+    let archive = tar_gz("spidair", script.as_bytes());
+    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
+    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
+    let server = fixture.serve(&archive, &manifest, &signature).await;
+    let (_home, layout) = home();
+    let error = install(
+        &client(&server, None),
+        &layout,
+        &fixture.trust(),
+        None,
+        &Version::new(0, 1, 0),
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        error.ends_with("--restart-preflight failed: two | three | no provider is signed in"),
+        "{error}"
+    );
 }

@@ -98,7 +98,7 @@ fn diff_text(file: &Path, rev: &str) -> Result<String, String> {
     let file = fs::canonicalize(file).map_err(|err| err.to_string())?;
     let file = PathBuf::from(strip_verbatim(&file.to_string_lossy()));
     let dir = file.parent().unwrap_or(Path::new("."));
-    let top = status::toplevel(dir).ok_or_else(|| "not in a git repository".to_owned())?;
+    let top = status::toplevel(dir)?.ok_or_else(|| "not in a git repository".to_owned())?;
     let rel = file
         .strip_prefix(&top)
         .map_err(|_| "outside the repository".to_owned())?
@@ -153,6 +153,17 @@ impl EditView {
         };
         self.base_index = bases.default;
         self.bases = bases.list;
+        // A file opened from the compare view is marked against that branch already: the title names it, not the
+        // default base, and `b` goes on from it.
+        if let Some(rev) = &self.marks_base {
+            self.base_index = self.bases.iter().position(|base| &base.rev == rev).unwrap_or_else(|| {
+                self.bases.push(Base {
+                    label: rev.clone(),
+                    rev: rev.clone(),
+                });
+                self.bases.len() - 1
+            });
+        }
         if self.base_index == 0 {
             return true;
         }

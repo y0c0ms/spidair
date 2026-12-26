@@ -248,3 +248,88 @@ async fn stdio_server_that_exits_at_once_is_an_error_not_a_hang() {
 fn connect_timeout_is_thirty_seconds() {
     assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
 }
+
+#[tokio::test]
+async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
+    // Nothing listens on port 1: the connect fails, and its error text names the URL, query and all.
+    let spec = ServerSpec::Http {
+        url: "http://127.0.0.1:1/mcp?key=SECRET-QUERY-7".into(),
+        headers: BTreeMap::new(),
+    };
+    let server = McpServer::new("web", spec);
+    let err = server.list_tools().await.expect_err("nothing listens there");
+    assert!(err.to_string().contains("127.0.0.1:1/mcp"), "{err}");
+    let fault = server.fault().expect("the failure is kept for the panel");
+    assert!(!fault.message.contains("SECRET-QUERY-7"), "{}", fault.message);
+    assert!(fault.message.contains("127.0.0.1:1/mcp"), "{}", fault.message);
+}
+
+/// `r` in `/mcp` while a call is stuck: the reconnect ends the call, and the call's clean-up ended the new connection.
+#[tokio::test]
+async fn a_call_that_fails_with_its_connection_leaves_the_next_one_alone() {
+    let server = std::sync::Arc::new(fake_server());
+    for round in 0..10 {
+        server.list_tools().await.expect("connected");
+        let stuck = std::sync::Arc::clone(&server);
+        let stuck =
+            tokio::spawn(async move { stuck.call_tool("slow", json!({"ms": 5000}), &CancelToken::new()).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.disconnect().await;
+        let listed = tokio::time::timeout(GUARD, server.list_tools()).await.expect("no hang");
+        assert!(listed.is_ok(), "round {round}: {listed:?}");
+        stuck.await.unwrap().expect_err("its connection is gone");
+        assert!(server.connected(), "round {round}: the new connection was closed");
+    }
+}
+
+/// The start of the engine waits for the list of a server it has no cache of: there was no screen and no message.
+#[tokio::test]
+async fn a_server_that_never_lists_its_tools_is_given_up() {
+    let spec = ServerSpec::Stdio {
+        command: fake(),
+        args: Vec::new(),
+        env: BTreeMap::from([("FAKE_MCP_SILENT_LIST".to_owned(), "1".to_owned())]),
+    };
+    let server = McpServer::new("silent", spec).with_list_limit(Duration::from_secs(1));
+    let listed = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("given up");
+    let Err(McpError::Protocol { server: name, message }) = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(
+        (name.as_str(), message.as_str()),
+        ("silent", "no answer to tools/list within 1 s")
+    );
+    assert!(!server.connected());
+    assert!(server.fault().is_some(), "the panel says why");
+}
+
+/// A server that dies under a call: that call fails, and the next one gets a new server.
+#[tokio::test]
+async fn a_server_that_dies_is_started_again_by_the_next_call() {
+    let server = fake_server();
+    call(&server, "die", json!({})).await.expect_err("it died");
+    assert!(!server.connected(), "the dead connection is forgotten");
+    let echoed = call(&server, "echo", json!({"text": "back"}))
+        .await
+        .expect("a new server");
+    assert!(!echoed.is_error);
+}
+
+/// `/mcp` turns a server off and on again.
+#[tokio::test]
+async fn a_server_turned_off_is_disconnected_and_refuses_until_it_is_on_again() {
+    let server = fake_server();
+    server.list_tools().await.expect("listed");
+    server.set_enabled(true).await;
+    assert!(server.connected(), "on again changes nothing for one that is on");
+    server.set_enabled(false).await;
+    assert!(!server.connected() && !server.enabled());
+    let refused = call(&server, "echo", json!({"text": "x"}))
+        .await
+        .expect_err("it is off");
+    assert!(matches!(refused, McpError::Disabled { .. }), "{refused}");
+    server.set_enabled(true).await;
+    call(&server, "echo", json!({"text": "x"})).await.expect("it is on");
+}

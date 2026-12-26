@@ -9,6 +9,7 @@
 pub mod bars;
 pub mod fuzzy;
 pub mod icons;
+pub mod index;
 pub mod render;
 pub mod search;
 pub mod walk;

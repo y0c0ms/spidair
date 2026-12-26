@@ -124,7 +124,7 @@ fn g_focuses_the_graph_and_enter_opens_the_commit_in_the_main_view() {
     assert_eq!(view.graph_cursor, 1);
     assert!(view.on_key(key(KeyCode::Enter)));
     match view.take_request() {
-        Some(ViewRequest::OpenCommit { hash, subject }) => {
+        Some(ViewRequest::OpenCommit { hash, subject, .. }) => {
             assert_eq!(hash, "2222222bbbb");
             assert_eq!(subject, "main one");
         }
