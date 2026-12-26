@@ -139,6 +139,28 @@ impl State {
         self.messages.push(message);
     }
 
+    /// Empties both queues: the texts of the user's messages, steering and follow-up apart, and the other messages.
+    fn take_queues(&mut self) -> ((Vec<String>, Vec<String>), Vec<Message>) {
+        let mut hidden = Vec::new();
+        let mut texts = |queue: &mut VecDeque<Message>| {
+            let mut texts = Vec::new();
+            for message in queue.drain(..) {
+                match message {
+                    Message::User(u) => texts.push(u.content.text()),
+                    other => hidden.push(other),
+                }
+            }
+            texts
+        };
+        let texts = (texts(&mut self.steering), texts(&mut self.follow_up));
+        (texts, hidden)
+    }
+
+    /// Keeps `message` for the next turn that happens anyway.
+    pub(crate) fn add_rider(&mut self, message: Message) {
+        self.riders.push(message);
+    }
+
     /// Writes the job results that wait into the conversation, at a stop: no turn will take them. The job hook hears of
     /// each, as it does when a turn takes one: a result the session has is not delivered again at the next start.
     fn write_deliveries(&mut self) {
@@ -897,44 +919,33 @@ impl Agent {
         if st.run.is_some() || st.stopped() {
             return false;
         }
-        let steering = std::mem::take(&mut st.steering);
-        let follow_up = std::mem::take(&mut st.follow_up);
-        let texts: Vec<String> = steering
-            .into_iter()
-            .chain(follow_up)
-            .filter_map(|m| match m {
-                Message::User(u) => Some(u.content.text()),
-                _ => None,
-            })
-            .collect();
+        let (texts, hidden) = st.take_queues();
+        let texts: Vec<String> = texts.0.into_iter().chain(texts.1).collect();
         if texts.is_empty() {
+            st.riders.extend(hidden);
+            st.emit_queues();
             return true;
         }
         st.emit_queues();
-        let message: Message = build(texts.join("\n\n")).into();
-        self.start_run(&mut st, vec![message]);
+        let mut run: Vec<Message> = vec![build(texts.join("\n\n")).into()];
+        // A bundle's notice or a skill's text that waited with them goes with them.
+        run.extend(hidden);
+        self.start_run(&mut st, run);
         true
     }
 
     /// Drops the queued steering and follow-up messages and returns their texts, in queue order (Pi's `clearQueue`).
-    /// Only user messages have text here; the queues hold nothing else.
+    /// The hidden messages that waited with them (a bundle's notice, a skill's text) join the next turn: the bundle counts
+    /// as announced, so nothing would say it again.
     pub fn clear_queues(&self) -> (Vec<String>, Vec<String>) {
         let mut st = self.lock();
         let queued = !st.steering.is_empty() || !st.follow_up.is_empty();
-        let texts = |queue: &mut VecDeque<Message>| {
-            queue
-                .drain(..)
-                .map(|m| match m {
-                    Message::User(u) => u.content.text(),
-                    _ => String::new(),
-                })
-                .collect::<Vec<String>>()
-        };
-        let cleared = (texts(&mut st.steering), texts(&mut st.follow_up));
+        let (texts, hidden) = st.take_queues();
+        st.riders.extend(hidden);
         if queued {
             st.emit_queues();
         }
-        cleared
+        texts
     }
 
     /// Takes back the queued user messages whose text is one of `texts`: the steering, the follow-ups and the riders of the

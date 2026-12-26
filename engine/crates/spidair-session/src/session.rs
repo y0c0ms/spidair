@@ -33,7 +33,7 @@ pub const OPEN_ELSEWHERE_MESSAGE: &str = "This session is open in another pane o
 /// What a host says once when a session stops being saved (see [`Session::is_detached`]). The detail of the failure is
 /// logged with it.
 pub const DETACHED_MESSAGE: &str =
-    "the session file was deleted or locked by another program; this session is no longer being saved";
+    "another program deleted, locked or made the session file first; this session is no longer being saved";
 
 /// The error of a write after the session was handed over to a new build (see [`Session::release_hold`]).
 const HANDED_OVER_MESSAGE: &str = "the session was handed over to a new engine; this one writes nothing more to it";
@@ -1067,17 +1067,18 @@ impl Session {
     }
 
     /// Reads what other handles appended to the file since this one last read it. The leaf moves to the new last entry
-    /// only when it was at the end: a branch of this handle stays where it is.
+    /// only when it was at the end and that entry goes on from it: a branch of this handle stays where it is, and another
+    /// pane's branch (it went back to an earlier message) does not take this one's next prompt.
     fn catch_up(&mut self, file: &mut File) -> Result<()> {
         if !self.on_disk || file.metadata()?.len() <= self.disk_len {
             return Ok(());
         }
         let at_end = self.leaf == self.records.len().checked_sub(1);
-        let before = self.records.len();
         let tail = index::scan_file(file, self.disk_len)?;
         self.absorb(tail, None)?;
-        if at_end && self.records.len() > before {
-            self.leaf = self.records.len().checked_sub(1);
+        let last = self.records.len().checked_sub(1);
+        if at_end && self.leaf.is_none_or(|leaf| self.path_to(last).contains(&leaf)) {
+            self.leaf = last;
         }
         Ok(())
     }
@@ -1108,12 +1109,23 @@ impl Session {
         if self.handed_over {
             return Err(Error::Session(HANDED_OVER_MESSAGE.into()));
         }
+        // A sessions folder that was removed meanwhile is made again: nothing else would ever write this session.
+        if let Some(dir) = self.path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
         let hold = lock::hold(&self.path)?;
         write_new_file(&self.path, &self.pending).map_err(|e| {
-            Error::Session(format!(
+            let error = Error::Session(format!(
                 "the session file {} could not be created: {e}",
                 self.path.display()
-            ))
+            ));
+            // Another session made a file of this name: no retry will pass. The session is lost, not waiting, so the
+            // host says so and `/clone` copies the conversation from memory.
+            if e.kind() == std::io::ErrorKind::AlreadyExists && self.path.is_file() {
+                self.detached = true;
+                log_line(&format!("session not saved: {error}"));
+            }
+            error
         })?;
         self.file_id = file_id_of(&self.path);
         self.disk_len += self.pending.len() as u64;

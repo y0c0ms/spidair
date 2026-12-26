@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- history and sessions: a repair of a refused request takes itself back exactly; a refused prompt keeps the job results that came with it; Esc and Alt+Up keep the hidden messages of the queue; a pane stays on its own branch and says when it is not saved; a tool's own `cache_control` key is left alone (engine/fix-m-history)
 - files and history: `edit` and `write` no longer empty a file before they write it; `/rewind` keeps working when an edited path became a folder; a session message that misses a field reaches the model again; a `null` a tool means (an MCP tool clearing a value) is passed on; three faults of saving and drawing in the PDF tab (engine/fix-m-files)
 - tests: 352 tests of the terminal UI and the spidair crate that could not fail now fail when the behaviour they name is broken, and 26 duplicates are gone (engine/tests-ui-spidair)
 - dialogs: an approval is shown ahead of an open report; a cancelled question goes; Tab in the prompt completes with a file open; a drag can end on the tab strip; `/copy` and `/login` follow the session and the logout; the skill install warning is whole; the All tab of `/resume` lists each folder once (engine/fix-m-a-dialogs)

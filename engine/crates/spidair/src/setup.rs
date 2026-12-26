@@ -45,7 +45,9 @@ pub(crate) const CONTACT_SUPERVISOR_TOOL: &str = "contact_supervisor";
 /// the screen shows a notice on one line and cuts it at its width.
 pub(crate) fn save_notice(notice: &SaveNotice) -> String {
     match notice {
-        SaveNotice::Lost => "Not saved any more: the session file is gone. /clone saves to a new file.".to_owned(),
+        SaveNotice::Lost => {
+            "Not saved any more: the session file is gone or taken. /clone saves to a new one.".to_owned()
+        }
         SaveNotice::ReadOnly(why) => {
             format!("Not saved: this session is read-only. /clone saves to a new file. ({why})")
         }
