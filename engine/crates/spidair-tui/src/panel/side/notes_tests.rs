@@ -990,3 +990,16 @@ fn the_note_written_in_the_folder_before_is_not_looked_for_in_the_next_one() {
     view.set_cwd(other.path().to_path_buf());
     assert_eq!(view.store.take_written(), None);
 }
+
+/// The title row has its label above it and its keys below it: each on a row of its own.
+#[test]
+fn the_title_row_shows_its_label_and_its_keys() {
+    let (_dir, mut view) = view_of(design_notes());
+    view.on_key(key(KeyCode::Char('n')));
+    type_text(&mut view, "milk");
+    let shown = screen(&render(&mut view, 44, 20));
+    let rows: Vec<&str> = shown.lines().map(str::trim).collect();
+    let at = rows.iter().position(|row| *row == "new note:").expect(&shown);
+    assert_eq!(rows[at + 1], "milk", "{shown}");
+    assert_eq!(rows[at + 2], "enter save · esc cancel", "{shown}");
+}

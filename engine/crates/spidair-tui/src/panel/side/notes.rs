@@ -118,6 +118,10 @@ pub struct NotesView {
     request: Option<ViewRequest>,
     /// The note the last left click landed on, and when: a second click on it within [`DOUBLE_CLICK`] opens it.
     last_click: Option<(usize, Instant)>,
+    /// The files whose edit pane holds unsaved text, as of the last key: renaming one would leave two notes.
+    unsaved: Vec<PathBuf>,
+    /// The note a rename in flight started from.
+    renaming: Option<PathBuf>,
 }
 
 /// The longest gap between the two clicks of a double click on a note (the usual desktop default).
@@ -227,6 +231,8 @@ impl NotesView {
             notice: None,
             request: None,
             last_click: None,
+            unsaved: Vec::new(),
+            renaming: None,
         }
     }
 
@@ -277,6 +283,11 @@ impl NotesView {
         }
         self.plus_focused = false;
         true
+    }
+
+    /// The files with unsaved text in an edit pane.
+    pub fn set_unsaved(&mut self, unsaved: Vec<PathBuf>) {
+        self.unsaved = unsaved;
     }
 
     /// Re-reads the folder now (on a background thread), whether or not its stamp moved.
@@ -354,6 +365,12 @@ impl NotesView {
     fn reconcile(&mut self) {
         // The note that was just created or renamed is the selected one, whatever its file is called.
         if let Some(path) = self.store.take_written() {
+            if let Some(from) = self.renaming.take()
+                && let Some(note) = self.store.notes().iter().find(|note| note.path == path)
+            {
+                let (to, title) = (path.clone(), note.title.clone());
+                self.request = Some(ViewRequest::NoteRenamed { from, to, title });
+            }
             self.selected_path = Some(path);
             self.follow = true;
         }
@@ -470,6 +487,13 @@ impl NotesView {
         };
         let text = input.area.text();
         let text = text.trim();
+        if let Kind::Rename(path) = &input.kind
+            && self.unsaved.contains(path)
+        {
+            self.notice = Some("open and unsaved: ctrl+s first".to_owned());
+            self.input = Some(input);
+            return true;
+        }
         // A job already in flight (a scan is one) makes the store refuse the change: the row stays open with the
         // title in it, so the operator presses enter again instead of losing what they typed.
         let refused = match &input.kind {
@@ -481,6 +505,10 @@ impl NotesView {
             self.input = Some(input);
             return true;
         }
+        self.renaming = match &input.kind {
+            Kind::Rename(path) => Some(path.clone()),
+            Kind::New | Kind::Filter => None,
+        };
         // After a new title the selection stays until the file is written: `reconcile` then moves it to that note.
         if matches!(input.kind, Kind::Filter) {
             self.filter.clear();
@@ -569,9 +597,9 @@ impl NotesView {
         if open && input_rows > 0 {
             layout.label = Some(Rect::new(area.x, y, area.width, 1));
             y += 1;
-            let rows = input_rows.min(area.bottom().saturating_sub(y));
-            layout.input = Some(Rect::new(area.x, y, area.width, rows));
-            y += rows;
+            // `input_rows` counts the label: one row is left, and the hint row below it.
+            layout.input = Some(Rect::new(area.x, y, area.width, 1));
+            y += 1;
         }
         if hint_rows > 0 {
             let rows = hint_rows.min(area.bottom().saturating_sub(y));

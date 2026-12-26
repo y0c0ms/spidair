@@ -458,3 +458,15 @@ fn the_voice_key_waits_while_the_file_pane_has_the_keys() {
     let sent = press(&mut app, KeyCode::Char('v'), ALT);
     assert!(matches!(sent, Some(AppCommand::Voice(_))), "{sent:?}");
 }
+
+/// `/model` typed in a side list as a search must not take the place of what is in the prompt.
+#[test]
+fn a_command_name_in_a_side_list_leaves_a_prompt_draft_alone() {
+    let mut app = running_app();
+    let now = Instant::now();
+    leave_welcome(&mut app);
+    app.editor_mut().set_text("half a sentence");
+    alt(&mut app, '4');
+    typed(&mut app, "/rename", now);
+    assert_eq!(app.editor_mut().text(), "half a sentence");
+}
