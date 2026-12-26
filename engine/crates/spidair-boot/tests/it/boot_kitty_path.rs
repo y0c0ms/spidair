@@ -117,12 +117,12 @@ fn commands(bytes: &[u8]) -> Vec<(char, u32)> {
 fn check_frame(write: &[u8], live: &mut Vec<u32>) -> usize {
     let cmds = commands(write);
     let kinds: Vec<char> = cmds.iter().map(|c| c.0).collect();
-    // A frame with a spider transmits, places, then deletes the previous image; one without only deletes.
-    if kinds.contains(&'t') {
-        assert_eq!(kinds.first(), Some(&'t'), "a frame starts with its transmit: {kinds:?}");
-    } else {
-        assert_eq!(kinds, ['d'], "a frame without a spider only deletes: {kinds:?}");
-    }
+    // A frame with a spider transmits, places at the cursor, then deletes the previous image (the first has none); one
+    // without a spider only deletes.
+    assert!(
+        matches!(kinds[..], ['t', 'C', 'p'] | ['t', 'C', 'p', 'd'] | ['d']),
+        "the order of a frame: {kinds:?}"
+    );
     for (kind, id) in cmds {
         match kind {
             't' => live.push(id),
@@ -134,12 +134,7 @@ fn check_frame(write: &[u8], live: &mut Vec<u32>) -> usize {
             _ => {}
         }
     }
-    let Some(p) = kinds.iter().position(|k| *k == 'p') else {
-        return 0;
-    };
-    assert_eq!(kinds[p - 1], 'C', "the cursor moves before the place: {kinds:?}");
-    assert_eq!(kinds.iter().filter(|k| **k == 'p').count(), 1, "one place per frame");
-    1
+    usize::from(kinds.contains(&'p'))
 }
 
 /// The real animation at its own pace: its ending alone has fewer frames than these tests count.

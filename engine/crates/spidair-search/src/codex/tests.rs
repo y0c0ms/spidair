@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
-use spidair_types::CancelToken;
+use spidair_types::{CancelToken, ToolContext, ToolOutcome};
 use tempfile::TempDir;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -491,9 +491,16 @@ async fn a_missing_login_says_how_to_log_in() {
 async fn a_login_that_is_not_an_oauth_entry_is_no_login() {
     let server = MockServer::start().await;
     let dir = agent_dir(60 * 60 * 1000, false);
+    // Everything an OAuth login holds, so only the type tells them apart.
     std::fs::write(
         dir.path().join("auth.json"),
-        json!({PROVIDER: {"type": "api_key", "key": "not-a-token"}}).to_string(),
+        json!({PROVIDER: {
+            "type": "api_key",
+            "access": access(),
+            "refresh": REFRESH,
+            "expires": auth::now_ms() + 60 * 60 * 1000,
+        }})
+        .to_string(),
     )
     .expect("auth.json");
     let err = ask_on(&server, &dir).await.expect_err("no login");
@@ -624,10 +631,19 @@ fn an_excerpt_is_the_first_line_shortened() {
     assert_eq!(excerpt(&"x".repeat(300)).len(), 203);
 }
 
-#[test]
-fn the_auth_file_path_of_a_tool_without_an_agent_dir_is_empty() {
+#[tokio::test]
+async fn the_auth_file_path_of_a_tool_without_an_agent_dir_is_empty() {
     // The tool still builds (its login error then names no file), which keeps the tool list stable.
-    let _ = crate::codex_tool::codex_answer(Ok(reqwest::Client::new()), Path::new(""));
+    let tool = crate::codex_tool::codex_answer(Ok(reqwest::Client::new()), Path::new(""));
+    let outcome = tool
+        .execute("c".to_owned(), json!({"query": "q"}), ToolContext::default())
+        .await
+        .expect("an outcome");
+    let ToolOutcome::Done(out) = outcome else {
+        panic!("expected a result")
+    };
+    let text = spidair_types::blocks_text(&out.content);
+    assert!(out.is_error && text.contains("(no openai-codex login in );"), "{text}");
 }
 
 /// The account id of the fixture token, decoded from its payload as the module does it.

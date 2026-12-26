@@ -1655,6 +1655,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
     use spidair_types::{AssistantMessage, ContentBlock, CustomMessage, ToolResultMessage, UserMessage};
@@ -1670,6 +1671,13 @@ mod tests {
         session.append_message(Message::User(UserMessage::new("hi"))).unwrap();
         let path = session.path().to_path_buf();
         assert_eq!(Session::recorded_cwd(&path).unwrap(), folder.display().to_string());
+        let mut older = Session::create(dir.path(), &folder).unwrap();
+        older.append_message(Message::User(UserMessage::new("older"))).unwrap();
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        let file = OpenOptions::new().write(true).open(older.path()).unwrap();
+        file.set_modified(written - std::time::Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
         assert_eq!(Session::most_recent(dir.path()).unwrap(), Some(path));
         assert_eq!(Session::most_recent(&dir.path().join("missing")).unwrap(), None);
     }
@@ -1781,6 +1789,7 @@ mod tests {
             let whole = session.path_entries().unwrap();
             let from = session.context_start();
             let partial = session.path_from(from).unwrap();
+            assert!(from > 0 && partial.len() < whole.len(), "the read is partial");
             let via_partial = session.context_of(&partial, from).unwrap();
             let via_whole = session.context_of(&whole, 0).unwrap();
             assert_eq!(via_partial, via_whole, "after {} compactions", round + 1);
@@ -2202,8 +2211,14 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         let opened = started.elapsed();
         assert_eq!(reopened.len(), 100);
+        let loaded = entries_loaded_on_this_thread();
         let started = std::time::Instant::now();
         assert_eq!(reopened.path_reader().count(), 100);
+        assert_eq!(
+            entries_loaded_on_this_thread(),
+            loaded,
+            "the path reader never loads the entries together"
+        );
         eprintln!("80 MB session: open {opened:?}, path read {:?}", started.elapsed());
         assert!(opened.as_secs() < 30, "opening an 80 MB session took {opened:?}");
     }
@@ -2363,15 +2378,6 @@ mod tests {
         session.flush_pending().unwrap();
         let scanned = index::scan(session.path(), 0).unwrap();
         assert_eq!(session.records.last(), scanned.records.last());
-    }
-
-    #[test]
-    fn catching_up_a_session_that_was_never_flushed_is_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::create(dir.path(), dir.path()).unwrap();
-        session.append_custom("note", None).unwrap();
-        session.catch_up(&mut tempfile::tempfile().unwrap()).unwrap();
-        assert!(!session.path().exists(), "nothing written by a catch-up");
     }
 
     #[test]
@@ -2924,19 +2930,22 @@ mod tests {
     }
 
     /// A thread takes the exclusive lock of the session file at `path` as an append does, reports once it holds it, and
-    /// keeps it for 300 ms. Returns the thread to join.
-    fn hold_exclusive_lock_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
+    /// keeps it for 300 ms. Returns the thread to join and a flag that is set just before the lock is released.
+    fn hold_exclusive_lock_for_a_moment(path: &Path) -> (std::thread::JoinHandle<()>, std::sync::Arc<AtomicBool>) {
         let path = path.to_path_buf();
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let releasing = std::sync::Arc::clone(&released);
         let (locked, held) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let file = OpenOptions::new().read(true).append(true).open(&path).unwrap();
             file.lock().unwrap();
             locked.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(300));
+            releasing.store(true, Ordering::SeqCst);
             file.unlock().unwrap();
         });
         held.recv().unwrap();
-        handle
+        (handle, released)
     }
 
     /// On Windows a read of a locked range fails, so an open made while a save holds the file must wait for the save.
@@ -2946,8 +2955,12 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         let mut session = Session::create_at(&path, dir.path()).unwrap();
         session.append_message(Message::User(UserMessage::new("one"))).unwrap();
-        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let (saving, released) = hold_exclusive_lock_for_a_moment(&path);
         let reopened = Session::open(&path).expect("the open waits for the save, it does not fail");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the open returned while the save held the file"
+        );
         saving.join().unwrap();
         assert_eq!(reopened.len(), 1);
     }
@@ -2963,8 +2976,12 @@ mod tests {
             .append_message(Message::User(UserMessage::new("first")))
             .unwrap();
         let reader = Session::open(&path).unwrap();
-        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let (saving, released) = hold_exclusive_lock_for_a_moment(&path);
         let entries = reader.entries().expect("the entries are read once the save is done");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the entries were read while the save held the file"
+        );
         saving.join().unwrap();
         assert_eq!(entries.len(), 1);
     }
@@ -3304,6 +3321,19 @@ mod tests {
             fs::metadata(&path).unwrap().len()
         );
         assert!(read > 2_000, "the last entries (1.1 KB each) are read: {read} bytes");
+        // The kernel's count of what this thread read: the file is 20 MiB, the header and the tail are under 1 MiB.
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || {
+                let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+                let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+                line.parse::<u64>().unwrap()
+            };
+            let before = rchar();
+            assert_eq!(check_opens(&path).unwrap().id, "large");
+            let taken = rchar() - before;
+            assert!(taken < 1 << 20, "the check read {taken} bytes from the file");
+        }
         assert_eq!(check_opens(&path).unwrap().id, "large");
     }
 

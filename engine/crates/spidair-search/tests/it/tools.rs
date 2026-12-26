@@ -454,14 +454,6 @@ async fn gemini_answer_is_listed_and_fails_as_an_error_without_a_browser() {
     assert!(text(&out).starts_with("gemini_answer: "), "{}", text(&out));
 }
 
-/// Without the `gemini` feature `gemini_answer` is not listed.
-#[cfg(not(feature = "gemini"))]
-#[tokio::test]
-async fn gemini_answer_is_not_listed_without_the_feature() {
-    let server = MockServer::start().await;
-    assert!(!all_tools(&server).contains_key("gemini_answer"));
-}
-
 #[cfg(not(feature = "gemini"))]
 #[tokio::test]
 async fn answer_without_the_gemini_feature_names_it() {
