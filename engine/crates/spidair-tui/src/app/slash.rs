@@ -9,7 +9,6 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::App;
-use super::run_keys::Focus;
 use crate::commands;
 use crate::component::Component;
 
@@ -87,10 +86,9 @@ impl App {
         }
     }
 
-    /// The prompt takes the keys: the column gives them back, and the Agents run panel's focus goes with them.
+    /// The prompt takes the keys from the column.
     pub(super) fn give_prompt_keys(&mut self) {
         self.side.set_focused(false);
-        self.rail.focus = Focus::Prompt;
         self.dirty = true;
     }
 }

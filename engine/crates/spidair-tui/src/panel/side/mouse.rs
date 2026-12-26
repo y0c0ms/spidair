@@ -62,7 +62,7 @@ impl SidePanel {
                 // (the transcript does not scroll), and it does nothing.
                 let ctrl_wheel = ev.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(ev.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
-                if ctrl_wheel && !self.focused {
+                if ctrl_wheel && !self.focused() {
                     return MouseOutcome::Consumed;
                 }
                 let wheel = self.wheel;
@@ -85,7 +85,7 @@ impl SidePanel {
         let Some(i) = self.hits.iter().find(|(_, r)| r.contains(pos)).map(|&(i, _)| i) else {
             return;
         };
-        self.focused = true;
+        self.keys.take(super::KeyOwner::Side);
         self.ask();
         self.select_index(i);
     }
@@ -105,13 +105,13 @@ impl SidePanel {
                     // The tab chosen is the one shown: a column that takes keys must be drawn (a view with nothing to
                     // show yet is no reason to drop the click). On a narrow screen that is the takeover.
                     self.expand_on_ask();
-                    self.focused = true;
+                    self.keys.take(super::KeyOwner::Side);
                     self.select_index(i);
                 } else if l.button.contains(pos) {
                     // Expand from the rail gives the column back with its keys, so the tab it was on is on screen even
                     // when it has nothing to show yet (the button looked dead when the column was then not drawn).
                     self.expand_on_ask();
-                    self.focused = true;
+                    self.keys.take(super::KeyOwner::Side);
                 }
                 MouseOutcome::Consumed
             }

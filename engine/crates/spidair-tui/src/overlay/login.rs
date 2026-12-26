@@ -158,6 +158,13 @@ impl Component for LoginPanel {
         }
     }
 
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        for key in pane::pasted(text) {
+            self.handle_key(key);
+        }
+        Handled::Consumed
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         self.notice = None;
         if key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL {

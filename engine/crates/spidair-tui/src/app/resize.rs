@@ -15,8 +15,6 @@ const STEP_PCT: u16 = 4;
 pub(super) struct RailWidth {
     /// Called with the width the user set (percent of the screen).
     save: Option<Box<dyn Fn(u16)>>,
-    /// Who holds the keyboard: the panel's own keys (j, k, space, Esc) work only while it does (see [`super::run_keys`]).
-    pub(super) focus: super::run_keys::Focus,
 }
 
 impl App {

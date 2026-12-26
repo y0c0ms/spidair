@@ -1055,6 +1055,22 @@ impl Component for ResumePanel {
         }
     }
 
+    /// Into the new name or the filter. Not while the panel asks whether to delete: a pasted `y` would be the answer.
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        if self.confirm.is_some() {
+            return Handled::Ignored;
+        }
+        let line = text.trim_start().lines().next().unwrap_or_default().trim_end();
+        let line = line.chars().filter(|c| !c.is_control());
+        if let Some(rename) = &mut self.rename {
+            rename.text.extend(line);
+        } else {
+            self.filter.extend(line);
+            self.cursor = 0;
+        }
+        Handled::Consumed
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         if self.confirm.is_some() {
             let yes = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));

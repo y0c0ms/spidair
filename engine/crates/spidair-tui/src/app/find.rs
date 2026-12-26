@@ -118,6 +118,14 @@ impl App {
         true
     }
 
+    /// Pasted text while the bar has the keys: its first line goes into the query.
+    pub(super) fn find_paste(&mut self, text: &str, now: Instant) {
+        let line = text.trim_start().lines().next().unwrap_or_default().trim_end();
+        let insert = |bar: &mut Bar| line.chars().filter(|&c| bar.type_char(c)).count() > 0;
+        self.find_edit(insert, now);
+        self.dirty = true;
+    }
+
     /// Runs a key's `edit` on the query, and hands the searched view the query again when the text changed (a caret
     /// move does not search again).
     fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {

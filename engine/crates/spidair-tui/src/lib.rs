@@ -23,6 +23,7 @@ pub mod footer;
 mod git_child;
 pub mod git_status;
 mod highlight;
+pub mod keyboard;
 pub mod keys;
 pub mod markdown;
 pub mod overlay;

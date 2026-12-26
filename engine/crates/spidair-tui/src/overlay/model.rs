@@ -322,6 +322,13 @@ impl Component for ModelPanel {
         }
     }
 
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        for key in pane::pasted(text) {
+            self.handle_key(key);
+        }
+        Handled::Consumed
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         let step = pane::handle_key(self.state.clone(), key);
         self.state = step.state;

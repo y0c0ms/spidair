@@ -1,9 +1,8 @@
 ---
 source: crates/spidair-tui/tests/it/edit_view.rs
-assertion_line: 366
 expression: "steady(&masked(&shown, dir.path()))"
 ---
- A Agent F a.txt ×                                               ┃  4·G Git     A1 D  F  G  N  +4 »
+ A Agent F a.txt ×                                               ┃  G Git       A1 D  F  G  N  +4 »
  DIFF a.txt    diff  file    +2 -1                reloaded Ns ago┃ ─────────────────────────────────
 ─────────────────────────────────────────────────────────────────┃ G <repo> · main v
   diff --git a/a.txt b/a.txt                                     ┃ CHANGES · 1 file
@@ -20,7 +19,6 @@ expression: "steady(&masked(&shown, dir.path()))"
                                                                  ┃
                                                                  ┃
                                                                  ┃
-                                                                 ┃
                                                                  ┃ ╭ Commit ───────────────────────╮
                                                                  ┃ │                               │
                                                                  ┃ │                               │
@@ -28,8 +26,9 @@ expression: "steady(&masked(&shown, dir.path()))"
                                                                  ┃ │0 staged · 1 changed · on main │
                                                                  ┃ │[ Cancel ]          [ Commit ] │
                                                                  ┃ ╰───────────────────────────────╯
+                                                                 ┃ enter open · g graph · / filter …
                                                                  ┃ ─────────────────────────────────
-10 lines · 100% · b base · t file · [ ] next file · esc to prompt┃ esc back to prompt · enter open …
+10 lines · 100% · b base · t file · [ ] next file · esc to prompt┃ alt+0 settings · alt+1-9 tabs · …
 ╭─ keys: editor | no-model | /  | $0.000 ────────────────────────────────────────── esc to prompt ─╮
 │                                                                                                  │
 ╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

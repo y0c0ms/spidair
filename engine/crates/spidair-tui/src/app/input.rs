@@ -14,6 +14,7 @@ use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
 use crate::dialog::{Dialog, DialogOutcome, PlanChoice, Select, SelectItem};
+use crate::keyboard::KeyOwner;
 use crate::keys::{self, Action};
 use crate::text::slice_or_empty;
 use crate::theme::Token;
@@ -104,23 +105,25 @@ impl App {
         self.first_frame.session_id(slot).map(str::to_owned)
     }
 
-    /// Tab between the side column and the open file view: true when it moved the focus. The buffer being edited
-    /// keeps Tab (it is text), so the toggle waits for the view's Nav stage, and a dialog in front keeps the key.
+    /// Tab between the side column and the open file view: true when it moved the keys. A part that uses Tab itself keeps it: a
+    /// buffer being edited (it is text), the prompt's command list, a text field or a shell of the column, and a dialog in front.
     fn toggle_focus_key(&mut self, key: KeyEvent) -> bool {
         let tab = key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE;
-        if !tab
-            || !self.edit.is_open()
-            || self.edit.stage() == crate::panel::edit::Stage::Edit
-            || !self.dialogs.is_empty()
-        {
+        if !tab || !self.edit.is_open() || !self.dialogs.is_empty() {
+            return false;
+        }
+        let used = match self.keyboard.owner() {
+            KeyOwner::Prompt => self.completion.is_open(),
+            KeyOwner::File => self.edit.stage() == crate::panel::edit::Stage::Edit,
+            KeyOwner::Side => self.side.modal() || self.side.takes_text() || self.side.takes_quit_keys(),
+        };
+        if used {
             return false;
         }
         if self.edit.is_focused() {
-            self.edit.blur();
             self.side.set_focused(true);
         } else {
             self.edit.focus();
-            self.side.set_focused(false);
         }
         self.dirty = true;
         true
@@ -145,19 +148,22 @@ impl App {
             self.view(view, now);
             return None;
         }
-        let editing = match self.dialog_key(key, now) {
-            Ok(open) => self.prompt_sees(key, open),
+        let free = match self.dialog_key(key, now) {
+            Ok(free) => free,
             Err(sent) => return sent,
         };
+        // A key that the file pane or the side column has and does not use goes nowhere: the prompt is not looked at then. (A
+        // `/` of the column can have given the prompt the keys just now.)
+        let editing = free && self.keyboard.is(KeyOwner::Prompt);
         if editing && self.completion.handle_key(key) == Handled::Consumed {
             return self.accept_completion(now);
         }
         let handled = match action {
             Some(key @ (Action::Dequeue | Action::PasteImage)) if editing => Some(self.prompt_key(key, now)),
-            Some(Action::Exit) if editing && self.editor.is_empty() => Some(self.quit_request()),
-            Some(Action::CycleForward) if editing => Some(self.cycle_model(true, now)),
-            Some(Action::CycleBackward) if editing => Some(self.cycle_model(false, now)),
-            Some(Action::SelectModel) if editing => Some(self.run_command("/model", now)),
+            Some(Action::Exit) if free && self.editor.is_empty() => Some(self.quit_request()),
+            Some(Action::CycleForward) if free => Some(self.cycle_model(true, now)),
+            Some(Action::CycleBackward) if free => Some(self.cycle_model(false, now)),
+            Some(Action::SelectModel) if free => Some(self.run_command("/model", now)),
             Some(Action::EditorExternal) if editing => Some(Some(AppCommand::ExternalEditor)),
             Some(Action::FollowUp) if editing && self.running => Some(self.queue_follow_up(now)),
             _ => None,
@@ -194,12 +200,6 @@ impl App {
             self.shown_transcript_mut().scroll_to_bottom();
         }
         true
-    }
-
-    /// Whether the editor sees `key`, with no dialog `open`. Enter in the side column never sends the prompt's draft: a
-    /// view with nothing to open leaves the key unused.
-    fn prompt_sees(&self, key: KeyEvent, open: bool) -> bool {
-        open && !(key.code == KeyCode::Enter && self.side.focused())
     }
 
     /// The transcript's view `action` asks for, unless the question in front wants the key: Page Up and Page Down are its
@@ -261,7 +261,7 @@ impl App {
     /// `?` on an empty prompt names the frame's glyphs in the notice line instead of being typed.
     fn legend_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let question = key.code == KeyCode::Char('?') && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        if !question || !self.dialogs.is_empty() || !self.editor.is_empty() {
+        if !question || self.keys_elsewhere() || !self.editor.is_empty() {
             return false;
         }
         let legend = crate::prompt_frame::legend(self.prompt.glyphs());
@@ -375,26 +375,67 @@ impl App {
         self.live_browser_wants()
     }
 
-    /// Pasted text: the edit pane while it edits (its `i`), else the browser or a box of the side column that has the keys, else the overlay in
-    /// front, else the front dialog or the editor (a big paste is then offered as a file).
+    /// Pasted text goes to whoever has the keys and to nobody else: what stands in front (an overlay, a question, the find bar),
+    /// else the file pane, the side column or the prompt. One that takes no text says so: a paste must not vanish.
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        if self.edit.on_paste(text) {
-            return None;
-        }
-        // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is read
-        // instead, into the prompt. Nothing else is open to take it.
-        if text.is_empty() && self.overlay.is_none() && self.dialogs.is_empty() {
-            self.paste_clipboard(now);
-            return None;
-        }
-        self.replay_slash(now);
-        if (self.side_modal() || self.side.takes_text()) && self.side.paste(text) {
-            return None;
-        }
         if self.overlay_open() {
-            return self.overlay_paste(text);
+            return self.overlay_paste(text, now);
         }
-        self.paste_text(text, now)
+        if !self.dialogs.is_empty() {
+            return self.dialog_paste(text, now);
+        }
+        if self.find_takes_keys() {
+            self.find_paste(text, now);
+            return None;
+        }
+        let used = match self.keyboard.owner() {
+            KeyOwner::Prompt => {
+                // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is
+                // read instead.
+                if text.is_empty() {
+                    self.paste_clipboard(now);
+                } else {
+                    self.paste_into_prompt(text, now);
+                }
+                true
+            }
+            KeyOwner::File => self.edit.on_paste(text),
+            KeyOwner::Side => {
+                self.replay_slash(now);
+                self.side.paste(text)
+            }
+        };
+        if !used {
+            let who = self.key_owner().unwrap_or_default();
+            self.not_pasted(
+                &format!("the {who} takes no text here (esc goes back to the prompt)"),
+                now,
+            );
+        }
+        None
+    }
+
+    /// Pasted text with a question in front. While the operator still types for the prompt it is the prompt's, as the keys are
+    /// (see [`App::typed_ahead`]).
+    fn dialog_paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
+        let typing = self.typing_held_until(now).is_some();
+        match self.dialogs.front_mut() {
+            Some((dialog, _)) if !typing && !dialog.uses_editor() => {
+                if dialog.handle_paste(text) == Handled::Ignored {
+                    self.not_pasted("the question in front takes no text", now);
+                }
+                self.line_from_dialog()
+            }
+            _ => {
+                self.paste_into_prompt(text, now);
+                None
+            }
+        }
+    }
+
+    pub(super) fn not_pasted(&mut self, why: &str, now: Instant) {
+        self.widgets.notify(format!("Not pasted: {why}"), Level::Warning, now);
+        self.dirty = true;
     }
 
     /// The prompt the editor just submitted: a slash command runs here, anything else goes to the agent.
@@ -779,22 +820,12 @@ impl App {
         // alt+5 and alt+0 keep working with the pane focused. A dialog in front keeps them instead: the pane must not
         // type the `y` or `n` of its answer into the buffer (an unsaved buffer is exactly when one is asked).
         if self.edit.is_focused() && self.dialogs.is_empty() && !key.modifiers.contains(KeyModifiers::ALT) {
-            // `enter` on the Notes tab opens the note, whether or not the pane has a file open: the tab was chosen (its
-            // keys are the panel's) and the pane's own `enter` (enter Edit) would otherwise take the key. Files, Git
-            // and the rest keep the pane's keys, as they always have.
-            if key.code == KeyCode::Enter && self.side.current_id() == Some("notes") && self.side_key(key, now) {
-                return true;
-            }
             if self.edit_key(key, now) {
                 return true;
             }
-            // The pane did not use the key: the side column (a click on its tab hands it the keys, see
-            // `App::side_mouse`) and the browser view come before the prompt, so a file open in the main area never
-            // swallows the keys the operator means for the column. When neither takes it (no tab was chosen, no URL
-            // line is live) it still reaches the prompt, as it always has.
-            return self.side_key(key, now) || self.browser_key(key) || self.run_key(key);
+            return self.browser_key(key);
         }
-        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key) || self.run_key(key)
+        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key)
     }
 
     /// The edit pane's keys, while it has them (see [`App::app_key`]). True when the pane used `key`.

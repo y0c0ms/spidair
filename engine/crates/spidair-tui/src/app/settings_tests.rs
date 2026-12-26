@@ -411,6 +411,28 @@ fn a_release_the_host_found_turns_the_check_button_into_the_install() {
     assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
 }
 
+/// A paste into the tab's filter is the filter's, not the prompt's.
+#[test]
+fn a_paste_into_the_filter_filters_the_rows() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("About tui.bootAnimation\n".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "");
+    // The first Enter ends the filter, the second flips the one row that is left.
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let save = SaveKey::Setting {
+        path: vec!["tui".into(), "bootAnimation".into()],
+    };
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save,
+            value: json!(false)
+        }]
+    );
+}
+
 /// The keys of a pinned folder's row save the whole list with the list it was, and the Files tab shows the new one at once.
 #[test]
 fn a_pinned_folder_moves_and_goes_by_keys_and_the_files_tab_has_the_list_at_once() {

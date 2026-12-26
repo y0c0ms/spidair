@@ -31,7 +31,7 @@ impl SidePanel {
     /// Draws the divider over the panel's left columns: the heavy line in the focus colour, or in the accent colour while
     /// a drag moves it. The rail keeps one column (its icons start right after the divider).
     pub(super) fn draw_divider(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let divider = if self.focused {
+        let divider = if self.focused() {
             Token::BorderAccent
         } else {
             Token::BorderMuted

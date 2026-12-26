@@ -1015,7 +1015,7 @@ impl SideView for SettingsSide {
     }
 
     fn takes_text(&self) -> bool {
-        self.filtering
+        self.filtering || self.page.is_editing()
     }
 
     fn slash_filters(&self) -> bool {

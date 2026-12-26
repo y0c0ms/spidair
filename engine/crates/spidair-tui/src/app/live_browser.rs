@@ -172,7 +172,6 @@ impl App {
         view.mouse(m, at, now);
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.side.set_focused(true);
-            self.edit.blur();
             self.dirty = true;
         }
         self.drain_view_request(now);

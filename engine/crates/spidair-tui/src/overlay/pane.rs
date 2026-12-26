@@ -250,6 +250,13 @@ fn pair<T: Clone>(state: &PaneState<T>) -> Option<(Group<T>, Row<T>)> {
     Some((group, row))
 }
 
+/// Pasted text as typed keys: its first line, for a panel whose plain characters all go into the filter.
+pub(super) fn pasted(text: &str) -> impl Iterator<Item = KeyEvent> + '_ {
+    let line = text.trim_start().lines().next().unwrap_or_default().trim_end();
+    let plain = line.chars().filter(|c| !c.is_control());
+    plain.map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+}
+
 /// One key press. Returns the new state, plus an action when the panel should do something beyond moving.
 pub fn handle_key<T: Clone>(mut state: PaneState<T>, key: KeyEvent) -> PaneStep<T> {
     let key = classify(key);

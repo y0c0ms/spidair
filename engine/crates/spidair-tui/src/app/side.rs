@@ -17,6 +17,7 @@ use spidair_types::ContentBlock;
 
 use super::{App, AppCommand, slash};
 
+use crate::keyboard::Keyboard;
 use crate::panel::changes::Baseline;
 use crate::panel::changes_local::EditBaselines;
 use crate::panel::git::repos;
@@ -65,7 +66,7 @@ pub(super) enum SideMouse {
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
 /// [`App::with_panel_settings`]).
-pub(super) fn side_panel() -> SidePanel {
+pub(super) fn side_panel(keys: Keyboard) -> SidePanel {
     let views: Vec<Box<dyn SideView>> = vec![
         Box::new(AgentsView::new()),
         Box::new(DiagramsView::with_config(ViewerConfig::default())),
@@ -79,6 +80,7 @@ pub(super) fn side_panel() -> SidePanel {
     ];
     let mut panel = SidePanel::new(views, false);
     panel.set_width_pct(PanelSettings::default().width_pct);
+    panel.share_keys(keys);
     panel
 }
 
@@ -164,7 +166,6 @@ impl App {
         let collapsed = self.side.toggle_collapsed();
         self.dirty = true;
         if collapsed {
-            self.rail.focus = super::run_keys::Focus::Prompt;
             self.widgets.notify(
                 "Side panel hidden: click an icon or alt+\\ to bring it back",
                 Level::Info,
@@ -317,7 +318,6 @@ impl App {
         if !self.side.focus_view("board") {
             return;
         }
-        self.edit.blur();
         self.after_view_change(before);
         self.save_side_layout();
     }
@@ -331,7 +331,6 @@ impl App {
         if !self.side.focus_view("files") {
             return;
         }
-        self.edit.blur();
         self.after_view_change(before);
         if let Some(files) = self.side.view_mut::<FilesView>() {
             if from_prompt {
@@ -823,6 +822,8 @@ impl App {
         if slash::is_slash(key) && self.side.focused() && !self.side.modal() && self.dialogs.is_empty() {
             match self.side.slash_route() {
                 SlashRoute::View => {}
+                // A command would take the place of the draft in the prompt: the `/` is the list's then.
+                SlashRoute::Filter if !self.editor.is_empty() => {}
                 SlashRoute::Filter => {
                     self.hold_slash(key);
                     return true;
@@ -845,18 +846,7 @@ impl App {
             return false;
         }
         let before = self.side.current_id();
-        let was_focused = self.side.focused();
         let used = self.side.handle_key(key);
-        // A key that gives the column the keys (alt+N, alt+0) takes them from the edit pane, as a click on the header
-        // does: otherwise the frame names the editor and the editor keeps the next keys.
-        if !was_focused && self.side.focused() {
-            self.edit.blur();
-        }
-        // Esc gave the keys back to the prompt: the run panel's own focus goes with them, or the next `j` would move
-        // the Agents selection while the operator is typing again.
-        if was_focused && !self.side.focused() {
-            self.rail.focus = super::run_keys::Focus::Prompt;
-        }
         self.after_view_change(before);
         self.save_side_layout();
         self.drain_view_request(now);
@@ -1002,26 +992,18 @@ impl App {
     fn give_body_keys(&mut self, now: Instant) {
         if !self.side.modal() {
             self.side.set_focused(true);
-            self.edit.blur();
         }
         self.drain_view_request(now);
     }
 
     /// A press on the side column's tab strip (the header in the expanded panel): the panel selects the tab, collapses,
     /// or does nothing beside the glyphs, and the app runs what the change needs. A click on a tab hands the column the
-    /// keys, as `alt+1`..`alt+9` does, so the main area's edit pane gives them up: otherwise the keys the operator means
-    /// for the side view keep going into the file that is open there.
+    /// keys, as `alt+1`..`alt+9` does.
     fn side_header_mouse(&mut self, m: MouseEvent) {
         self.selection = None;
         let before = self.side.current_id();
         self.side.handle_mouse(m);
-        if self.side.focused() {
-            self.edit.blur();
-        }
         self.after_view_change(before);
-        if self.side.collapsed() {
-            self.rail.focus = super::run_keys::Focus::Prompt;
-        }
         self.save_side_layout();
     }
 
@@ -1041,14 +1023,6 @@ impl App {
                 return SideMouse::Used;
             }
             self.after_view_change(before);
-            // An icon or the button took the keys with the expansion (see `SidePanel::rail_mouse`): the edit pane of the
-            // main area gives them up, as it does for a click on the expanded header. A press that left the rail as it
-            // was (a blank row) keeps no keys: the rail has none of its own.
-            if self.side.focused() {
-                self.edit.blur();
-            } else {
-                self.rail.focus = super::run_keys::Focus::Prompt;
-            }
             self.save_side_layout();
         }
         SideMouse::Used
