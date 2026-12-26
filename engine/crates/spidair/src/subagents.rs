@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use spidair::config::{Config, Env, PROFILE_VAR};
+use spidair::config::{AgentDir, Config, Env, PROFILE_VAR};
 use spidair::mcp_tools;
 use spidair::tools::web_tools;
 use spidair_agent::{Agent, JOB_TOOL_NAME};
@@ -22,7 +22,7 @@ use spidair_subagents::agents;
 use spidair_subagents::discovery;
 use spidair_subagents::model::{Report, RunStatus};
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
-use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
+use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of};
 use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
@@ -63,14 +63,38 @@ pub(crate) fn spawn_depth(env: &Env) -> u32 {
 
 /// [`subagent_settings_found`] from the config files alone, before the limit a parent passed down (`LIMIT_ENV`).
 fn config_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<PathBuf>) {
-    let env_config = env.get("SPIDAIR_CONFIG");
-    if env_config.is_some() || discovery::locate(None, exe).is_some() {
-        return discovery::settings_found(env_config.as_deref(), exe);
+    // A file named by hand is the whole answer.
+    if let Some(named) = env.get("SPIDAIR_CONFIG") {
+        return discovery::settings_found(Some(&named), exe);
     }
-    let user = config_path(env);
-    let settings = from_file(&user);
-    let searched = (settings != Settings::default()).then_some(user);
+    let file = discovery::locate(None, exe).unwrap_or_else(|| config_path(env));
+    let settings = with_own_keys(discovery::namespace(&file), own_namespace(env));
+    let searched = (settings != Settings::default()).then_some(file);
     (settings, searched)
+}
+
+/// The `subagents` namespace of the agent dir's `settings.json`, the user's own file.
+fn own_namespace(env: &Env) -> Option<serde_json::Value> {
+    let dir = AgentDir::locate_in(env).ok()?;
+    discovery::namespace(&dir.path().join("settings.json"))
+}
+
+/// The settings of the config file's namespace with the keys of the user's `settings.json` over it (#63: a key set
+/// there had no effect). `defaultModel` is the config file's when it has one: the `/model` panel writes it there.
+fn with_own_keys(config: Option<serde_json::Value>, own: Option<serde_json::Value>) -> Settings {
+    let object = |value: Option<serde_json::Value>| match value {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let (mut merged, mut own) = (object(config), object(own));
+    if merged.contains_key("defaultModel") {
+        own.remove("defaultModel");
+    }
+    merged.extend(own);
+    if merged.is_empty() {
+        return Settings::default();
+    }
+    Settings::from_json(&serde_json::Value::Object(merged))
 }
 
 /// The spidair config file the subagent settings come from and the `/model` panel's subagent list writes:
@@ -1075,3 +1099,6 @@ mod inbox_snapshot_tests {
         assert_eq!(question.map(|r| r.id), Some("run-bbbb2222".to_owned()));
     }
 }
+
+#[cfg(test)]
+mod own_settings_tests;

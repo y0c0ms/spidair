@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- subagents: a key set under `subagents` in the agent dir settings takes effect (engine/rescue-subagent-settings, #63)
 - tests: 352 tests of the terminal UI and the spidair crate that could not fail now fail when the behaviour they name is broken, and 26 duplicates are gone (engine/tests-ui-spidair)
 - dialogs: an approval is shown ahead of an open report; a cancelled question goes; Tab in the prompt completes with a file open; a drag can end on the tab strip; `/copy` and `/login` follow the session and the logout; the skill install warning is whole; the All tab of `/resume` lists each folder once (engine/fix-m-a-dialogs)
 - hooks: a hook that says no is always obeyed, however it ends; a `PreToolUse` or `UserPromptSubmit` hook whose answer cannot be read (a timeout, broken JSON, output held open by a program it started) now refuses, and says why (engine/hole-hook-deny)
