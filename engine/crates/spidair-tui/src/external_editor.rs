@@ -64,7 +64,9 @@ pub fn edit_with(command: &str, text: &str) -> io::Result<Option<String>> {
     // As Pi does: a byte-order mark is not part of the text, and one trailing newline (which editors add) is not
     // either.
     let saved = saved.strip_prefix('\u{feff}').unwrap_or(&saved);
-    let saved = saved.strip_suffix('\n').unwrap_or(saved);
+    // As a paste does: an editor that writes CRLF line ends or tabs must not leave invisible characters in the prompt.
+    let saved = crate::editor::clean_paste(saved);
+    let saved = saved.strip_suffix('\n').unwrap_or(&saved);
     Ok((saved != text).then(|| saved.to_owned()))
 }
 
@@ -173,5 +175,17 @@ mod tests {
         let err = edit_file_with("false", &path, 7).unwrap_err();
         assert!(err.to_string().contains("exited with code 1"), "{err}");
         assert!(edit_file_with("  ", &path, 7).is_err(), "an empty command is an error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_editor_saves_with_crlf_and_tabs_comes_back_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ed.sh");
+        std::fs::write(&script, "printf 'a\\tb\\r\\nc\\rd\\r\\n' > \"$1\"\n").unwrap();
+        let command = format!("sh {}", script.display());
+        assert_eq!(edit_with(&command, "x").unwrap().as_deref(), Some("a    b\nc\nd"));
+        // An editor that only changed the line ends changed nothing.
+        assert_eq!(edit_with(&command, "a    b\nc\nd").unwrap(), None);
     }
 }

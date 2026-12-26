@@ -1214,8 +1214,14 @@ impl SideView for JobsView {
         self.shell_focus == shell::ShellFocus::Focused
     }
 
-    fn on_paste(&mut self, text: &str) -> bool {
-        self.shell_paste(text)
+    fn on_paste(&mut self, pasted: &str) -> bool {
+        if self.filtering {
+            self.filter.push_str(&text::one_line(pasted));
+            self.selected = None;
+            self.offset = 0;
+            return true;
+        }
+        self.shell_paste(pasted)
     }
 
     fn lost_focus(&mut self) {

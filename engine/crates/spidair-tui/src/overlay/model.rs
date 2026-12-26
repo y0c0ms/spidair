@@ -352,6 +352,11 @@ impl Component for ModelPanel {
         }
         Handled::Consumed
     }
+
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        self.state = pane::paste(self.state.clone(), text);
+        Handled::Consumed
+    }
 }
 
 impl Panel for ModelPanel {

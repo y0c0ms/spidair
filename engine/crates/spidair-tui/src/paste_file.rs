@@ -90,7 +90,8 @@ pub struct Block {
 /// The number of lines of `text`: `text.split('\n').count()`, so an empty text has one line.
 #[must_use]
 pub fn line_count(text: &str) -> usize {
-    text.split('\n').count()
+    // A terminal sends a carriage return for each line end of a paste; a CRLF is one end.
+    text.replace("\r\n", "\n").split(['\n', '\r']).count()
 }
 
 /// The blocks of the prompt that are recorded pastes of at least `min_lines` lines, in prompt order.

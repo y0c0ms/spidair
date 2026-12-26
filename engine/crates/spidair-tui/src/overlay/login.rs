@@ -177,6 +177,12 @@ impl Component for LoginPanel {
         }
         Handled::Consumed
     }
+
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        self.notice = None;
+        self.state = pane::paste(self.state.clone(), text);
+        Handled::Consumed
+    }
 }
 
 impl Panel for LoginPanel {

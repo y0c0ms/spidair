@@ -1071,6 +1071,23 @@ impl Component for ResumePanel {
         Handled::Consumed
     }
 
+    /// The paste goes to the field that has the keys: the new name, else the filter. The delete question takes none.
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        if self.confirm.is_some() {
+            return Handled::Consumed;
+        }
+        let line = crate::text::one_line(text);
+        if let Some(rename) = self.rename.as_mut() {
+            rename.text.push_str(&line);
+            return Handled::Consumed;
+        }
+        self.notice = None;
+        self.filter.push_str(&line);
+        self.cursor = 0;
+        self.request_preview();
+        Handled::Consumed
+    }
+
     fn handle_mouse(&mut self, event: MouseEvent) -> Handled {
         // The delete question names its row: the cursor stays on it until the answer.
         if self.confirm.is_some() {

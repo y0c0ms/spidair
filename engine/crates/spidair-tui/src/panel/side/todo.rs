@@ -257,6 +257,10 @@ impl SideView for TodoView {
         self.questions.typing()
     }
 
+    fn on_paste(&mut self, text: &str) -> bool {
+        self.questions.on_paste(text)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

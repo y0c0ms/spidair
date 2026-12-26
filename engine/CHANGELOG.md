@@ -37,6 +37,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - board: Done cards older than 7 days leave the row; `a` shows them; no file is moved (engine/rescue-board-archive)
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 - chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
+- paste: goes to the field that has the keys (find bar, `/model` `/login` `/resume` `/skills` filters, Settings, Jobs and Todo fields); files with odd line ends and an undone scrolled paste no longer crash the file pane; Ctrl+G text comes back without CR and tabs (engine/rescue-paste)
 
 ## 2026-12-25
 - browser tab (off unless `panel.browserTab` is on): it shows a real Chromium with its own tabs, address bar, menus, right click, dialogs, downloads and your sign-ins, sharp and scrolling smoothly in a terminal that shows pictures, also through herdr; a click gives it every key until ctrl+\, the agent uses the same browser and waits when you click or type; other terminals, Windows and macOS offer to open the page in your browser instead. It needs Linux and `Xvfb`. The old frame view, its address line and `panel.browserSearchUrl` are gone (engine/browser-tab-spidair)

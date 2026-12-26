@@ -308,6 +308,15 @@ pub fn handle_key<T: Clone>(mut state: PaneState<T>, key: KeyEvent) -> PaneStep<
     PaneStep { state, action }
 }
 
+/// Pasted `text` extends the filter, on one line, as its letters typed would; it is never read as keys.
+#[must_use]
+pub fn paste<T>(mut state: PaneState<T>, text: &str) -> PaneState<T> {
+    state.filter.push_str(&crate::text::one_line(text));
+    state.group = 0;
+    state.row = 0;
+    state
+}
+
 /// Colours of the renderer. The default is no colour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderOptions {

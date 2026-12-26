@@ -43,6 +43,7 @@ mod mouse_select;
 mod nerd_glyphs;
 mod overlay;
 mod overlay_frame;
+mod overlay_paste;
 mod panel;
 mod panel_diagram;
 mod panel_image;
