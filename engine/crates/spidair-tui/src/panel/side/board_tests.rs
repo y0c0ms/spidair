@@ -1042,6 +1042,25 @@ fn a_scan_runs_beside_the_screen_and_the_board_says_that_it_reads() {
 }
 
 #[test]
+fn open_details_stay_through_a_rescan_and_close_when_their_card_is_gone() {
+    let dir = repo(&[
+        ("2026-12-20-a.md", card("backlog", "a")),
+        ("2026-12-19-b.md", card("backlog", "b")),
+    ]);
+    let now = Instant::now();
+    let mut board = shown(dir.path(), now);
+    board.on_key(key(KeyCode::Enter));
+    assert_eq!(board.open_card().map(|c| c.id.as_str()), Some("2026-12-20-a"));
+    let changes = dir.path().join(CHANGES_DIR);
+    fs::write(changes.join("2026-12-19-b.md"), card("review", "b moved")).unwrap();
+    rescan(&mut board, now + SCAN_EVERY);
+    assert!(board.details_open(), "another card's change leaves them open");
+    fs::remove_file(changes.join("2026-12-20-a.md")).unwrap();
+    rescan(&mut board, now + SCAN_EVERY * 2);
+    assert!(!board.details_open(), "there is no card to show");
+}
+
+#[test]
 fn a_scan_that_began_before_a_move_does_not_bring_the_old_cards_back() {
     let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
     git(dir.path(), &["add", "-A"]);
