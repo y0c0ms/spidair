@@ -1917,7 +1917,7 @@ mod tests {
             "{}: the schema already takes null for {name}, so the sweep proves nothing there",
             def.name
         );
-        let seen = without_nulls(arguments);
+        let seen = without_nulls(arguments, &def.parameters);
         assert!(
             !named(&problems(&seen)),
             "{}: a null for {name} is still refused: {:?}",

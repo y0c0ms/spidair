@@ -76,7 +76,7 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             return end_failed_turn(&agent, message, &added, &cancel).await;
         }
-        let calls = without_null_arguments(message.tool_calls().cloned().collect());
+        let calls: Vec<ToolCall> = message.tool_calls().cloned().collect();
         response_ended(&agent, turn, &message.usage, calls.is_empty());
         let results = if calls.is_empty() {
             Vec::new()
@@ -505,16 +505,23 @@ enum Slot {
     Running(JoinHandle<(ToolOutput, Option<u64>)>),
 }
 
-/// The calls with a `null` argument read as absent (`spidair_types::without_nulls`). A model that fills every
-/// property of a tool's schema (a strict schema requires them all and allows `null` for the optional ones) sends `null`
-/// for an optional property it has no value for, and every reader -- the tool, the hook gate, the dispatcher's schema
-/// check -- takes the schema's own meaning of absence. The assistant message keeps the call as the model sent it.
-fn without_null_arguments(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+/// The tool of `tools` that a call of `name` is for.
+fn named_tool(name: &str, tools: [&[Arc<dyn Tool>]; 2]) -> Option<Arc<dyn Tool>> {
+    let by = |name: &str| tools.into_iter().flatten().find(|t| t.definition().name == name);
+    by(name).or_else(|| by(spidair_lazy::engine_tool(name)?)).cloned()
+}
+
+/// The calls as their tools' schemas read them: every reader -- the tool, the hook gate -- takes a `null` that only says
+/// "not given" as absent (`spidair_types::without_nulls`). The assistant message keeps the call as the model sent it.
+fn as_the_schemas_read(calls: &[ToolCall], find: impl Fn(&str) -> Option<Arc<dyn Tool>>) -> Vec<ToolCall> {
     calls
-        .into_iter()
-        .map(|call| ToolCall {
-            arguments: without_nulls(call.arguments),
-            ..call
+        .iter()
+        .map(|call| {
+            let mut call = call.clone();
+            if let Some(tool) = find(&call.name) {
+                call.arguments = without_nulls(call.arguments, &tool.definition().parameters);
+            }
+            call
         })
         .collect()
 }
@@ -538,24 +545,18 @@ async fn execute_batch(
     // The batch's own token, a child of the run's: Esc cancels it (`Agent::interrupt_tools`) and the run goes on.
     let batch = cancel.child_token();
     agent.with(|st| st.tool_batch = Some(batch.clone()));
+    // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
+    // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it used.
+    let find = |name: &str| -> Option<Arc<dyn Tool>> {
+        named_tool(name, [&tools, &lazy_tools])
+            .or_else(|| (job_tool && name == jobs::JOB_TOOL_NAME).then(|| Arc::new(JobTool(agent.downgrade())) as _))
+    };
+    let calls = as_the_schemas_read(calls, find);
+    let calls = calls.as_slice();
     let mut slots = Vec::with_capacity(calls.len());
     for call in calls {
         emit_start(agent, call);
-        // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
-        // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it
-        // used.
-        let declared = || tools.iter().chain(&lazy_tools);
-        let tool: Option<Arc<dyn Tool>> = declared()
-            .find(|t| t.definition().name == call.name)
-            .or_else(|| {
-                let engine = spidair_lazy::engine_tool(&call.name)?;
-                declared().find(|t| t.definition().name == engine)
-            })
-            .cloned()
-            .or_else(|| {
-                (job_tool && call.name == jobs::JOB_TOOL_NAME)
-                    .then(|| Arc::new(JobTool(agent.downgrade())) as Arc<dyn Tool>)
-            });
+        let tool = find(&call.name);
         let mut immediate = refusal(call, tool.is_some(), truncated, cancel);
         if let (None, Some(hook)) = (&immediate, &hook) {
             immediate = gate_then_before(hook.as_ref(), call, cancel).await;

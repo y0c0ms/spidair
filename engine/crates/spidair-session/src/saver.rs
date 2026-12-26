@@ -15,7 +15,7 @@ use spidair_types::{AgentEvent, BoxFuture, Error, Message, RepairSpec, Result, T
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::context::stored_message;
+use crate::context::{iso_ms, stored_message};
 use crate::session::sanitise_name;
 use crate::session_id::new_session_id;
 use crate::{Entry, NewCompaction, Session};
@@ -475,7 +475,7 @@ fn apply(session: Option<&SharedSession>, request: Request) {
 fn stored(path: &[Entry]) -> Vec<Message> {
     path.iter()
         .filter_map(|entry| match entry {
-            Entry::Message(message) => Some(stored_message(&message.message)),
+            Entry::Message(entry) => Some(stored_message(&entry.message, iso_ms(&entry.timestamp))),
             _ => None,
         })
         .collect()

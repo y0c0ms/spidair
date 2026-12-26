@@ -216,6 +216,8 @@ pub struct PdfView {
     marks: Marks,
     /// Why the notes file does not read, when it does not: it is then not written either.
     notes_error: Option<String>,
+    /// Why the last save was refused: the one message that a new read of the changed file does not take away.
+    refused: Option<String>,
     /// The notes file as it was read, until the helper has said which marks are in the PDF.
     noted: Option<highlight::Notes>,
     /// The shapes button: the shape a drag draws, and the menu.
@@ -307,6 +309,7 @@ impl PdfView {
             marks: Marks::default(),
             notes_error: None,
             noted: None,
+            refused: None,
             shapes: Shapes::default(),
             drag: None,
             typing: None,
@@ -747,13 +750,18 @@ impl PdfView {
             let h = layout.slots[page].rows * u32::from(layout.cell.1);
             // A window over the helper's limits (a very long page, a high zoom) is drawn smaller and stretched.
             let small = layout::render_factor(w, h);
+            // The width is cut to whole pixels, so the factor is taken from that width: else the picture comes out taller
+            // than the page's rows, and marks land beside the text.
+            let narrow = layout::shrunk(w, small).max(1);
+            #[expect(clippy::cast_possible_truncation, reason = "a factor from 0 to 1: an f32 holds it")]
+            let small = (f64::from(narrow) / f64::from(w.max(1))) as f32;
             let request = Request::Render {
                 path: path.clone(),
                 page: u32::try_from(page).unwrap_or(0),
                 scale: scale * small,
                 x: layout::shrunk(key.pan, small),
                 y: 0,
-                w: layout::shrunk(w, small),
+                w: narrow,
                 h: layout::shrunk(h, small),
                 annots: Vec::new(),
                 marks: Vec::new(),
@@ -1193,9 +1201,10 @@ impl PdfView {
         if busy || self.stamp.is_some_and(|old| old == stamp) {
             return false;
         }
-        let said = self.error.take();
+        // Why a save was refused (the file changed, say) stays until the next key. Any other message is of the file as it
+        // was: a half written file that does not read, above all.
+        let said = self.error.take().filter(|e| self.refused.as_ref() == Some(e));
         self.read_document(&path);
-        // What was said before (a save that was refused because the file changed, say) stays until the next key.
         self.error = said.or_else(|| self.error.take());
         true
     }

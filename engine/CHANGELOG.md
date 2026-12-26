@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- files and history: `edit` and `write` no longer empty a file before they write it; `/rewind` keeps working when an edited path became a folder; a session message that misses a field reaches the model again; a `null` a tool means (an MCP tool clearing a value) is passed on; three faults of saving and drawing in the PDF tab (engine/fix-m-files)
 - tests: 352 tests of the terminal UI and the spidair crate that could not fail now fail when the behaviour they name is broken, and 26 duplicates are gone (engine/tests-ui-spidair)
 - tests: 42 tests of the search, fetch, image, text and PDF crates that could not fail now fail when the code breaks (engine/tests-rest-search-pdf)
 - tests: the length a sentence is announced with, the loudness it plays at, and the shell pane's cursor are tested; three branches had landed with these untested (engine/mutation-after)

@@ -83,6 +83,24 @@ fn a_damaged_index_of_objects_refuses_the_save_and_leaves_the_file() {
     }
 }
 
+/// Readers accept bytes before `%PDF-` and count the offsets from the header. An update counts them from the start of the
+/// file, so the first save would leave an index that no longer fits and every later save would be refused.
+#[test]
+fn bytes_before_the_header_refuse_the_save_and_leave_the_file() {
+    let (_dir, path) = saved(&[]);
+    for junk in [&b"junk\n"[..], &[b' '; 900]] {
+        let (_dir, path) = saved(&[]);
+        let bytes = [junk, &fs::read(&path).expect("reads")].concat();
+        fs::write(&path, &bytes).expect("written");
+        let refused = save(&path, &path, &[square("a", 0, 100.0)], &[], None);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("damaged")), "{refused:?}");
+        assert_eq!(fs::read(&path).expect("reads"), bytes, "left as it was");
+    }
+    // Without them the same file takes a mark, and then another.
+    save(&path, &path, &[square("a", 0, 100.0)], &[], None).expect("saved");
+    save(&path, &path, &[square("a", 0, 100.0), square("b", 0, 300.0)], &[], None).expect("saved again");
+}
+
 /// A second page that is a copy of the first, its annotation copied under the same name (`copy`), or shared.
 fn add_page(path: &Path, copy: bool) {
     let mut doc = Document::load(path).expect("reads");
