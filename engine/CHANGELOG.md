@@ -15,6 +15,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - tests: the usage fetch errors, rate-limit windows and env names, and the labelled lazy-tool trigger set run in Rust (engine/rescue-tests)
 - mcp: an error of an MCP server no longer carries the query string of its URL, where some servers take their key: it went to the model with a failed tool call, and into the /mcp panel's notice (engine/mcp-notice-url-secret)
+- keys: Backspace works in terminals that send the byte 0x08 for it (the prompt and every field) (engine/rescue-backspace)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)
 - approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)
 - repository: the old Node version of spidair is removed; an archive of it is kept (docs/LEGACY-NODE.md). The `install.sh` of the engine no longer makes `spidair-node` (engine/retire-node).
