@@ -40,6 +40,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - `/changelog` and `/usage`: a long line wraps instead of being cut at the right edge, and ↑↓ and Page Up/Down scroll the report (the keys scrolled the transcript behind it) (engine/retire-node).
 - local core provider: its script moved to `engine/adapters/gemini-direct/`; `/import-providers` (or `--install`) repairs a declaration that names the old place (engine/retire-node).
 - board: Done cards older than 7 days leave the row; `a` shows them; no file is moved (engine/rescue-board-archive)
+- side tabs: an empty tab says in whole sentences what is missing and how it fills; key hints drop whole keys where they were cut mid-word (engine/rescue-empty-states)
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 - chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
 - paste: goes to the field that has the keys (find bar, `/model` `/login` `/resume` `/skills` filters, Settings, Jobs and Todo fields); files with odd line ends and an undone scrolled paste no longer crash the file pane; Ctrl+G text comes back without CR and tabs (engine/rescue-paste)

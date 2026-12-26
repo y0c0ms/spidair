@@ -51,7 +51,8 @@ const SCROLL_COLS: i32 = 4;
 const MORE_LEFT: &str = "◂";
 const MORE_RIGHT: &str = "▸";
 /// Shown in the body when nothing has been opened.
-const NONE_TEXT: &str = "no diagrams yet · a mermaid fence in an answer opens here";
+const NONE_TEXT: &str =
+    "no diagrams yet · a mermaid diagram or an image in an answer opens here: ask the agent to draw one";
 /// The dim line at the foot of the body, under the chart.
 const HINT_PLAIN: &str = "←/→ other diagrams";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
@@ -535,10 +536,7 @@ impl SideView for DiagramsView {
             // The panel draws the hosted view in this tab (see `SideView::hosted_shown`), so nothing is drawn here.
             Some(Shown::Hosted(_)) => {}
             _ => {
-                // Cut with the column's ellipsis, as every other hint row is.
-                let none = Line::styled(NONE_TEXT, cx.theme.fg(Token::Dim));
-                let cut = text::truncate(&none, usize::from(area.width), "…");
-                buf.set_line(area.x, area.y, &cut, area.width);
+                super::draw_empty(area, buf, cx.theme, NONE_TEXT);
             }
         }
     }
@@ -792,14 +790,13 @@ mod tests {
         for total in [36, 60] {
             let mut p = panel();
             let rows = draw(&mut p, total);
-            let line = &rows[2];
+            let words: Vec<&str> = rows.iter().flat_map(|row| row.split_whitespace()).collect();
+            let text = words.join(" ");
+            assert!(text.contains("no") && text.contains("diagrams"), "{total}: {rows:#?}");
+            // A column of 10 cells and 10 rows cannot hold it all; at 18 cells it reads to its last word.
             assert!(
-                line.contains("no diag") && line.trim_end().ends_with('…'),
-                "{total}: the empty line is cut with the ellipsis: {line:?}"
-            );
-            assert!(
-                NONE_TEXT.contains("mermaid fence in an answer opens here"),
-                "and it names what opens a diagram"
+                total < 60 || text.contains("draw one"),
+                "{total}: it says how to get one, to the last word: {rows:#?}"
             );
             assert_eq!(view(&mut p).meta(), "", "no meta without diagrams");
         }

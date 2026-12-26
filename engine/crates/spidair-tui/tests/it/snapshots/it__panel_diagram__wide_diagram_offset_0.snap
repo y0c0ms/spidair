@@ -13,6 +13,6 @@ expression: "screen(&draw(&mut p, 40, 14))"
 ┃
 ┃
 ┃
-┃ ←/→ other diagrams · shift+←/→ h/l … ▸
+┃ ←/→ other diagrams · …               ▸
 ┃ ──────────────────────────────────────
-┃ esc back to prompt · alt+1-9 tabs · a…
+┃ esc back to prompt · alt+1-9 tabs · …

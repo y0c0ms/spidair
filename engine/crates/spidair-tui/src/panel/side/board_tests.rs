@@ -951,14 +951,14 @@ fn an_empty_board_says_why_under_its_rows_when_there_is_a_line_for_it() {
     let dir = repo(&[]);
     let mut board = shown(dir.path(), Instant::now());
     let ten = draw_at(&mut board, 100, 10);
-    assert!(ten[9].starts_with("No cards here."), "{ten:?}");
+    assert!(ten[9].starts_with("no cards yet"), "{ten:?}");
     assert!(!ten.iter().any(|l| l.contains("Drag a card")));
     let nine = draw_at(&mut board, 100, 9);
-    assert!(!nine.iter().any(|l| l.contains("No cards here.")), "{nine:?}");
+    assert!(!nine.iter().any(|l| l.contains("no cards yet")), "{nine:?}");
     // Higher than its seven rows of four lines: under them, wherever the panel ends.
     for height in 30..60 {
         let tall = draw_at(&mut board, 100, height);
-        assert!(tall[29].starts_with("No cards here."), "{height}: {tall:?}");
+        assert!(tall[29].starts_with("no cards yet"), "{height}: {tall:?}");
     }
 }
 
@@ -1055,7 +1055,7 @@ fn a_scan_runs_beside_the_screen_and_the_board_says_that_it_reads() {
     board.set_cwd(empty.path().to_path_buf());
     assert!(draw_at(&mut board, 100, 10).join("\n").contains("Reading the cards"));
     assert!(rescan(&mut board, now), "the note changes");
-    assert!(draw_at(&mut board, 100, 10).join("\n").contains("No cards here"));
+    assert!(draw_at(&mut board, 100, 10).join("\n").contains("no cards yet"));
 }
 
 #[test]

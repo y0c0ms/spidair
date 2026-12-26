@@ -76,7 +76,7 @@ const NEW_LABEL: &str = "new note:";
 const RENAME_LABEL: &str = "rename note:";
 const FILTER_LABEL: &str = "filter:";
 /// The empty state: the `+` is above it, and this is the one inviting line under it.
-const EMPTY: &str = "no notes yet — n starts one";
+const EMPTY: &str = "no notes yet · n starts one";
 /// What a filtered list says when nothing matches.
 const NO_MATCH: &str = "no note matches the filter";
 /// What the selected row says at its right edge while `d` has armed the delete.

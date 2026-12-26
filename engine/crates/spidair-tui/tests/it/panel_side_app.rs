@@ -570,7 +570,7 @@ fn low_motion_switches_at_once_with_nothing_left_to_animate() {
     assert!(header.contains("Diagra"), "{header:?}");
     let body: Vec<String> = rows(&draw(&mut app));
     assert!(
-        body.iter().any(|r| r.contains("no diagrams yet · a mermai")),
+        body.iter().any(|r| r.contains("no diagrams yet")),
         "the new view is drawn whole, not sliding in: {body:#?}"
     );
     assert!(app.side().next_deadline(Instant::now()).is_none(), "nothing moves");

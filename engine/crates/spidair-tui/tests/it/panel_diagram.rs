@@ -438,7 +438,7 @@ fn empty_state_says_no_diagrams_yet_at_36_and_60_columns() {
         let mut p = tab(false);
         let rows = draw(&mut p, total, 6);
         assert!(
-            rows.iter().any(|r| r.contains("no diagrams yet · a mermai")),
+            rows.iter().any(|r| r.contains("no diagrams yet")),
             "{total}: the empty tab names what opens a diagram: {rows:#?}"
         );
         assert_eq!(view(&mut p).meta(), "", "no meta without diagrams");

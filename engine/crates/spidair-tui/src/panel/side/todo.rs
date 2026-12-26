@@ -38,8 +38,7 @@ use spidair_todo::TodoState;
 use super::{Badge, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
-use crate::text;
-use crate::theme::{Theme, Token};
+use crate::theme::Theme;
 use crate::todo_widget;
 use questions::Questions;
 
@@ -77,7 +76,7 @@ const LEGEND_MIN_HEIGHT: u16 = 3;
 
 /// The body's line while the list is empty: it names what fills it (the agent's `todo` tool), as the browser tab's
 /// idle line names the key that opens a page.
-const EMPTY: &str = "no items · the agent adds them with its todo tool";
+const EMPTY: &str = "no items · the agent keeps its task list here while it works through several steps";
 
 impl TodoView {
     /// Shows `state` from now on (the scroll offset is kept, clamped at the next render).
@@ -108,8 +107,7 @@ impl TodoView {
         {
             Some(rows) => lines.extend(rows),
             None if lines.is_empty() => {
-                let none = Line::styled(EMPTY, theme.fg(Token::Dim));
-                lines.push(text::truncate(&none, usize::from(width), "…"));
+                lines.extend(super::empty_lines(EMPTY, width, theme));
             }
             None => {}
         }

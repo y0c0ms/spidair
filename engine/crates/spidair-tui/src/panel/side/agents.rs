@@ -393,13 +393,14 @@ mod tests {
         assert_eq!(view(&mut p).runs.selected(), Some("run-b"), "a drag selects nothing");
     }
 
-    /// The first frame of a session: the empty tab says what puts a run there, cut with the column's ellipsis.
+    /// The first frame of a session: the empty tab says what puts a run there, the whole sentence at every width.
     #[test]
     fn empty_state_names_what_puts_a_run_there_at_both_widths() {
         for width in [36, 60] {
             let mut p = panel_with(&[]);
             let text = joined(&screen(&mut p, width, 12));
-            assert!(text.contains("no subagents yet · a run a"), "{width} cols:\n{text}");
+            assert!(text.contains("no subagents yet"), "{width} cols:\n{text}");
+            assert!(text.contains("the work"), "to its last word, {width} cols:\n{text}");
         }
         let mut p = panel_with(&[]);
         insta::assert_snapshot!("agents_empty_60", joined(&screen(&mut p, 60, 8)));

@@ -76,7 +76,7 @@ const DETAIL_MIN_HEIGHT: u16 = 4;
 /// The longest command kept for a job's detail (and its row); a longer one is cut and says so.
 const COMMAND_BYTES: usize = 64 * 1024;
 /// The body's line while nothing has run in the session.
-const EMPTY: &str = "no jobs or subagent runs yet · a background command or a subagent run lists here";
+const EMPTY: &str = "no jobs or subagent runs yet · a command the agent leaves running in the background, or a subagent run, lists here";
 /// The body's line while the filter matches no row.
 const NO_MATCH: &str = "no job or run matches the filter";
 /// The body's line while every row is finished and they are hidden.
@@ -1081,13 +1081,7 @@ impl SideView for JobsView {
             None
         };
         if let Some(empty) = empty {
-            let line = Line::styled(empty, cx.theme.fg(Token::Dim));
-            buf.set_line(
-                layout.list.x,
-                layout.list.y,
-                &text::truncate(&line, usize::from(layout.list.width), "…"),
-                layout.list.width,
-            );
+            super::draw_empty(layout.list, buf, cx.theme, empty);
         }
         self.draw_rows(&picked, marked, layout.list, buf, cx);
         if let (Some(rect), Some(row)) = (layout.detail, selected_row) {
