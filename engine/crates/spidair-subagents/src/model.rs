@@ -85,6 +85,10 @@ pub struct AgentDef {
     pub prompt: String,
     /// File the definition was read from.
     pub source: Option<PathBuf>,
+    /// What `action=list` says about this definition besides its file: that it comes from the project's folder, or what
+    /// of that folder was left out (see [`crate::agents::discover_for`]).
+    #[serde(skip)]
+    pub notes: Vec<String>,
 }
 
 /// State of a run.

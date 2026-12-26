@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- Subagents: a repository's `.spidair/agents` replaces a built-in or your own agent, and gets MCP servers, only after `/trust` for the folder; a later start delivers every finished step of a background chain; a chain step that cannot launch is an error; a result written at a restart or quit is not delivered twice; a steer while a worktree run finishes is refused instead of lost (engine/rescue-subagents)
 - approvals: an approval setting written as plain text ran every command without asking; it now stops with an error that shows the right form (engine/approval-ask-asks)
 - subagents: every `subagent` call returns at once (single, tasks, chain, reply): results arrive as job messages and `async` is accepted and ignored (engine/esc-land)
 - spidair -p: the wait limit for background jobs (`SPIDAIR_PRINT_WAIT_MINUTES`, 10 by default) starts again at each sign of a subagent's work, so a long run that works is not cancelled (engine/esc-land)

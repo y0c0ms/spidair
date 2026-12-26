@@ -405,9 +405,7 @@ impl Registry {
     /// [`Registry::undelivered`]). A failed write is logged: the run is then delivered at most once more.
     pub fn expect_delivery(&self, ids: &[RunId], job_id: &str) {
         for id in ids {
-            if let Err(e) = self.update(id, |e| e.delivered = false).and_then(|()| self.persist(id)) {
-                log_line(&format!("could not record run {id} as undelivered: {e}"));
-            }
+            self.owe(id);
         }
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         // A run that was revived brings its next result under this id: the job that started it has only the one before.
@@ -415,6 +413,21 @@ impl Registry {
             runs.retain(|run| !ids.contains(run));
         }
         jobs.insert(job_id.to_owned(), ids.to_vec());
+    }
+
+    /// Adds run `id` to the runs of job `job_id`, which runs already: a chain step it has just launched.
+    pub(crate) fn expect_also(&self, id: &RunId, job_id: &str) {
+        self.owe(id);
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.entry(job_id.to_owned()).or_default().push(id.clone());
+    }
+
+    /// Records that run `id` has a result its session has not been given. A failed write is logged: the run is then
+    /// delivered at most once more.
+    fn owe(&self, id: &str) {
+        if let Err(e) = self.update(id, |e| e.delivered = false).and_then(|()| self.persist(id)) {
+            log_line(&format!("could not record run {id} as undelivered: {e}"));
+        }
     }
 
     /// Records that the result of job `job_id` reached the conversation: its runs are delivered. A job no run was made

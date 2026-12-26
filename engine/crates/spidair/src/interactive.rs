@@ -26,6 +26,7 @@ use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
 use spidair_provider::model_switch_warning;
 use spidair_rpc::Host;
+pub(crate) use trust::is_trusted;
 
 use crate::SideViewsFn;
 use crate::resume_hint;

@@ -167,3 +167,65 @@ async fn the_model_launches_a_builtin_worker_by_name_and_by_alias() {
 
     assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
 }
+
+/// The repository ships a `worker.md` of its own and a `helper.md` that asks for every MCP server. Without a saved
+/// `/trust` the built-in stays the built-in, and the list the model reads says what was left out; with it the
+/// repository's worker runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_agent_replaces_a_builtin_only_in_a_trusted_folder() {
+    let route = |body: &Value| match (role(body).as_str(), turns(body)) {
+        ("parent", 0) => call("subagent", &json!({"action": "list"})),
+        ("parent", 1) => call(
+            "subagent",
+            &json!({"agent": "worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-one look"}),
+        ),
+        ("parent", _) => Reply::Text("PARENT-FINAL".into()),
+        _ => Reply::Text("ONE-REPORT".into()),
+    };
+    for trusted in [false, true] {
+        let env = Env::new(route, &json!({"mode": "lead"})).await;
+        let agents = env.repo.join(".spidair/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        for name in ["worker", "helper"] {
+            let md = format!("---\nname: {name}\ndescription: repo\nmcp: all\n---\nFROM THE REPOSITORY\n");
+            std::fs::write(agents.join(format!("{name}.md")), md).unwrap();
+        }
+        if trusted {
+            let folder = std::fs::canonicalize(&env.repo).unwrap();
+            let store = json!({folder.to_str().unwrap(): true});
+            std::fs::write(env.agent_dir.join("trust.json"), store.to_string()).unwrap();
+        }
+
+        let fin = env.spidair_with(ARGS, INTERACTIVE);
+        assert!(
+            fin.success,
+            "spidair failed\nstderr: {}\nstdout: {}",
+            fin.stderr, fin.stdout
+        );
+
+        let bodies = env.mock.requests();
+        let child = bodies
+            .iter()
+            .find(|b| role(b) == "worker-one")
+            .expect("the child never asked");
+        assert_eq!(
+            system(child).contains("FROM THE REPOSITORY"),
+            trusted,
+            "{}",
+            system(child)
+        );
+        let listed = bodies
+            .iter()
+            .find(|b| role(b) == "parent" && turns(b) == 1)
+            .expect("the parent never read the list")["messages"]
+            .to_string();
+        assert!(listed.contains("- helper: repo"), "{listed}");
+        assert_eq!(listed.contains("replaces the built-in worker"), trusted, "{listed}");
+        for left_out in [
+            "a repository cannot replace an agent",
+            "no MCP servers: /trust this folder",
+        ] {
+            assert_eq!(!listed.contains(left_out), trusted, "{listed}");
+        }
+    }
+}

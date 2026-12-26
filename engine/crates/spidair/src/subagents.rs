@@ -143,7 +143,8 @@ pub(crate) fn subagent_runner(
     let home = env.get("HOME").or_else(|| env.get("USERPROFILE")).map(PathBuf::from);
     let names = engine_tool_names(config, env);
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
+    let trusted = crate::interactive::is_trusted(agent_dir, cwd);
+    let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available, trusted);
     // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too; `usage` (the
     // provider quota report) rides along so a child can plan around quota resets as the parent does.
     agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME, crate::usage_tool::TOOL_NAME]);

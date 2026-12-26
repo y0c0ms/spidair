@@ -139,6 +139,18 @@ impl State {
         self.messages.push(message);
     }
 
+    /// Writes the job results that wait into the conversation, at a stop: no turn will take them. The job hook hears of
+    /// each, as it does when a turn takes one: a result the session has is not delivered again at the next start.
+    fn write_deliveries(&mut self) {
+        for message in std::mem::take(&mut self.deliveries) {
+            let job = crate::jobs::job_result_id(&message).map(str::to_owned);
+            self.add_message(message);
+            if let (Some(hook), Some(job)) = (&self.cfg.job_delivered, job) {
+                hook(&job);
+            }
+        }
+    }
+
     /// Steering messages and job results to add before the next request.
     pub(crate) fn take_steering(&mut self) -> Vec<Message> {
         let queued = !self.steering.is_empty();
@@ -799,9 +811,7 @@ impl Agent {
         {
             let mut st = self.lock();
             Self::stop_loop(&mut st);
-            for message in std::mem::take(&mut st.deliveries) {
-                st.add_message(message);
-            }
+            st.write_deliveries();
             crate::jobs::cancel_all(self, &mut st, "job cancelled: the engine restarts");
         }
         let deadline = tokio::time::Instant::now() + grace;
@@ -1289,9 +1299,7 @@ impl Agent {
         Self::stop_loop(&mut self.lock());
         self.wait_idle().await;
         let mut st = self.lock();
-        for message in std::mem::take(&mut st.deliveries) {
-            st.add_message(message);
-        }
+        st.write_deliveries();
         crate::jobs::cancel_all(self, &mut st, "job cancelled: the agent shut down");
     }
 }
@@ -1329,6 +1337,34 @@ mod tests {
             details,
             ..ToolResultMessage::default()
         })
+    }
+
+    /// Stops `agent` with a job result waiting, by `halt` or `shutdown`, and returns what the job hook heard.
+    async fn told_at_a_stop(agent: &Agent, halt: bool) -> Vec<String> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&told);
+        let hook = move |job: &str| seen.lock().unwrap().push(job.to_owned());
+        agent.set_job_delivered(Some(Arc::new(hook)));
+        let report = crate::jobs::recovered_result("run-1", "subagent", &spidair_types::ToolOutput::text("done"));
+        agent.lock().deliveries.push(report);
+        if halt {
+            agent.halt(Duration::from_secs(1)).await;
+        } else {
+            agent.shutdown().await;
+        }
+        let told = told.lock().unwrap();
+        told.clone()
+    }
+
+    /// A job result that waits when the agent stops is written to the conversation, and the job hook hears of it: the
+    /// next start does not deliver it again.
+    #[tokio::test]
+    async fn a_result_written_at_a_stop_is_reported_as_delivered() {
+        for halt in [false, true] {
+            let agent = agent_with(Vec::new());
+            assert_eq!(told_at_a_stop(&agent, halt).await, ["run-1"], "halt: {halt}");
+            assert_eq!(agent.messages().len(), 1, "halt: {halt}");
+        }
     }
 
     #[test]

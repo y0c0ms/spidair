@@ -515,7 +515,7 @@ fn trust_saves_the_decision_to_the_trust_store_and_shows_it_next_time() {
     term.wait_for("Project trust · saved decision: none");
     // Typing filters the choices: "Do not trust" is the only one with "do not" in it.
     term.type_line("do not");
-    term.wait_for("Saved, but not enforced: project files still load.");
+    term.wait_for("Saved. It decides about project agents, at the next start.");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("trust.json")).unwrap()).unwrap();
     assert_eq!(
         saved[h.cwd.to_str().unwrap()],

@@ -193,6 +193,14 @@ impl Delivery {
         delivery.expect(registry, ids);
     }
 
+    /// A chain step launched once the call has moved to the background is expected under its job like the steps before
+    /// it: a start after this process ends delivers each finished step, not only the first.
+    fn step(delivery: &Mutex<Self>, registry: &Registry, id: &RunId) {
+        if let Some(job) = &Self::lock(delivery).job {
+            registry.expect_also(id, job);
+        }
+    }
+
     fn detached(delivery: &Mutex<Self>, registry: &Registry, ids: &[RunId], job: &str) {
         let mut delivery = Self::lock(delivery);
         delivery.job = Some(job.to_owned());
@@ -812,6 +820,7 @@ impl SubagentTool {
                 let model = a.model.as_deref().unwrap_or("default");
                 notes.push(format!("tools: {tools}"));
                 notes.push(format!("model: {model}"));
+                notes.extend(a.notes.iter().cloned());
             }
             if !notes.is_empty() {
                 let _ = write!(out, " ({})", notes.join("; "));
@@ -1089,6 +1098,8 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
         }));
     }
     let mut note = String::new();
+    // A step that did not launch makes the call an error, though the steps before it ended well.
+    let mut launch_error = None;
     let mut unused = plan.rest.len();
     let remaining = plan.remaining;
     for mut step in plan.rest {
@@ -1100,22 +1111,24 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
         }
         step.req.task = step.req.task.replace("{previous}", &prev.text);
         // The step's model is checked as the step launches: the marks may have changed while the steps before it ran.
-        if let Err(e) = plan.check.request(&runner, &step).await {
-            note = format!("Chain step {} of {steps} failed to launch: {e}", segments.len() + 1);
-            break;
-        }
-        match launch_allocated(&runner, remaining.as_ref(), step.req) {
+        let checked = plan.check.request(&runner, &step).await;
+        let launched =
+            checked.and_then(|()| launch_allocated(&runner, remaining.as_ref(), step.req).map_err(|e| e.to_string()));
+        match launched {
             Ok(id) => {
                 unused -= 1;
                 lock(&ids).push(id.clone());
+                Delivery::step(&plan.delivery, runner.registry(), &id);
                 segments.push(wait(&runner, &id, &cancel, on_abort).await);
             }
             Err(e) => {
-                let step = segments.len() + 1;
-                note = format!("Chain step {step} of {steps} failed to launch: {e}");
+                launch_error = Some(e);
                 break;
             }
         }
+    }
+    if let Some(e) = &launch_error {
+        note = format!("Chain step {} of {steps} failed to launch: {e}", segments.len() + 1);
     }
     runner.budget().release(count(unused));
     if plan.chain
@@ -1125,7 +1138,9 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
         let (step, ended) = (segments.len(), name(last.status));
         note = format!("Chain stopped at step {step} of {steps}: it ended {ended}.");
     }
-    result(&runner, &segments, &note)
+    let mut out = result(&runner, &segments, &note);
+    out.is_error = out.is_error || launch_error.is_some();
+    out
 }
 
 /// Ends the watch of [`suspend_on`] when the call is over.
@@ -2061,6 +2076,7 @@ mod tests {
             t.contains("Chain step 2 of 2 failed to launch: model a/m is not marked [sub]"),
             "{t}"
         );
+        assert!(out.is_error, "a step that did not launch is an error: {t}");
         assert_eq!(runs(&out).len(), 1, "only step 1 ran: {t}");
     }
 
@@ -2578,6 +2594,28 @@ mod tests {
         let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
         assert!(text(&out).contains("interrupted"), "{}", text(&out));
         r.stop_all().await;
+    }
+
+    /// The list says what a definition's notes say (a file of the repository that was ignored); the tool description,
+    /// sent with every request, does not.
+    #[tokio::test]
+    async fn the_agent_list_shows_the_notes_of_a_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentDef {
+            name: "worker".into(),
+            description: "Does work".into(),
+            notes: vec!["x/worker.md is ignored".into()],
+            ..AgentDef::default()
+        };
+        let runner = runner_with(dir.path(), 0, vec![agent]);
+        assert!(
+            !SubagentTool::new(Arc::clone(&runner))
+                .definition()
+                .description
+                .contains("ignored")
+        );
+        let list = list_at(runner, dir.path()).await;
+        assert!(list.contains("model: default; x/worker.md is ignored)"), "{list}");
     }
 
     /// The `action=list` text of a tool whose runner sits at spawn depth `depth`.
@@ -3623,3 +3661,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tool/progress_tests.rs"]
 mod progress_tests;
+
+#[cfg(test)]
+#[path = "tool/delivery_tests.rs"]
+mod delivery_tests;

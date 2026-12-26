@@ -1334,12 +1334,7 @@ impl Runner {
         } else if is_error {
             self.end_round(run, id, Some(round), RunStatus::Failed, text).await;
         } else {
-            let mut report = text;
-            if let Some(info) = self.registry.get(id).and_then(|n| n.worktree) {
-                let summary = worktree::summary(&info).await.unwrap_or_else(|e| e.to_string());
-                report = format!("{report}\n\n{summary}");
-            }
-            self.end_round(run, id, Some(round), RunStatus::Done, report).await;
+            self.end_round(run, id, Some(round), RunStatus::Done, text).await;
         }
     }
 
@@ -1399,11 +1394,7 @@ impl Runner {
             drop(run.place().await);
             drop(guard);
             drop(slot);
-            // The run is over: its worktree's lock goes, so pruning judges it by the normal rules. A failed unlock leaves a
-            // lock of this live pid until the process exits; pruning then clears it as stale.
-            if let Some(info) = registry.get(&id).and_then(|n| n.worktree) {
-                let _ = worktree::unlock(&info).await;
-            }
+            let text = leave_worktree(registry.get(&id).and_then(|n| n.worktree), status, text).await;
             // Both under the lock: a reply finds the run ending until its end is published.
             let mut live = run.live();
             write_segment(&registry, &run, &mut live, &id, status, text);
@@ -1440,6 +1431,24 @@ impl Runner {
         }
         killed
     }
+}
+
+/// The end of a run's use of its worktree `info`, when it has one: a finished run's report gets the list of what it
+/// left there (made where the run takes no more steers, as it takes as long as `git status` does), and the worktree's
+/// lock goes, so pruning judges it by the normal rules. A failed unlock leaves a lock of this live pid until the process
+/// exits; pruning then clears it as stale.
+async fn leave_worktree(info: Option<WorktreeInfo>, status: RunStatus, text: String) -> String {
+    let Some(info) = info else {
+        return text;
+    };
+    let text = if status == RunStatus::Done {
+        let summary = worktree::summary(&info).await.unwrap_or_else(|e| e.to_string());
+        format!("{text}\n\n{summary}")
+    } else {
+        text
+    };
+    let _ = worktree::unlock(&info).await;
+    text
 }
 
 /// Sets the run's segment: the output file, the status and the waiters, and frees its slot. The caller holds the run's
@@ -1545,6 +1554,9 @@ async fn expiry(deadline: Option<Instant>) {
 #[cfg(test)]
 mod race;
 
+#[cfg(all(test, unix))]
+#[path = "runner/ending_tests.rs"]
+mod ending_tests;
 #[cfg(test)]
 mod held_tests;
 
