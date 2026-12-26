@@ -187,11 +187,18 @@ fn header(path: &Path) -> Option<(String, String)> {
         .take(HEAD_BYTES)
         .read_to_end(&mut head)
         .ok()?;
+    // Parsed, not matched byte for byte: a header written by another JSON writer (Python's `json.dumps` puts a space
+    // after each `:`, as the session ported from omp has) is the same header.
     for line in head.split(|b| *b == b'\n') {
-        if find(line, b"\"type\":\"session\"").is_none() {
+        if find(line, b"session").is_none() {
             continue;
         }
-        let value: Value = serde_json::from_slice(line).ok()?;
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("session") {
+            continue;
+        }
         let id = value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
         let cwd = value.get("cwd").and_then(Value::as_str).unwrap_or_default();
         return Some((id.to_owned(), cwd.to_owned()));
@@ -553,6 +560,25 @@ mod tests {
             sesync: false,
             now,
         }
+    }
+
+    #[test]
+    fn a_header_written_with_spaces_after_the_colons_is_still_listed() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let here = agent.path().join("sessions").join("--work-proj--");
+        let path = session_file(&here, "s-spaced", "/work/proj", "ported from omp", 10);
+        let text = fs::read_to_string(&path).expect("read");
+        let (_, rest) = text.split_once('\n').expect("header line");
+        let spaced = "{\"note\": \"session\"}\nsession, cut short\n{\"type\": \"session\", \"version\": 3, \"id\": \"s-spaced\", \"cwd\": \"/work/proj\", \"title\": \"Main agent\"}";
+        fs::write(&path, format!("{spaced}\n{rest}")).expect("write");
+        let data = gather(&reads(agent.path(), Path::new("/work/proj"), 1_800_000_000));
+        let row = data
+            .sessions
+            .iter()
+            .find(|r| r.id == "s-spaced")
+            .expect("the spaced session is listed");
+        assert_eq!(row.cwd, "/work/proj");
+        assert_eq!(row.messages, 2);
     }
 
     #[test]

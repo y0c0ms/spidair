@@ -339,10 +339,16 @@ fn head_of(path: &Path) -> Option<String> {
 /// The `cwd` of the session header in `head`.
 fn header_cwd(head: &str) -> Option<String> {
     for line in head.lines() {
-        if !line.contains("\"type\":\"session\"") {
+        // Parsed, not matched byte for byte: `{"type": "session"}` (a space after the colon) is the same header.
+        if !line.contains("session") {
             continue;
         }
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+            continue;
+        }
         if let Some(cwd) = value
             .get("cwd")
             .and_then(serde_json::Value::as_str)
@@ -661,5 +667,20 @@ mod tests {
         assert_eq!(age(100, 0.0), 0);
         assert_eq!(age(100, 250.0), 0);
         assert_eq!(age(1_000, 10.5), 990);
+    }
+
+    #[test]
+    fn a_header_written_with_spaces_after_the_colons_names_its_folder() {
+        // As Python's `json.dumps` writes it; a line that only says `session` and one that is not JSON are passed over.
+        let head = concat!(
+            "{\"note\": \"session\"}\n",
+            "session, cut short\n",
+            "{\"type\": \"session\", \"id\": \"s\", \"cwd\": \"/home/me/proj\"}\n",
+        );
+        assert_eq!(header_cwd(head).as_deref(), Some("/home/me/proj"));
+        assert_eq!(
+            header_cwd("{\"type\": \"message\", \"cwd\": \"/x\", \"about\": \"session\"}\n"),
+            None
+        );
     }
 }
