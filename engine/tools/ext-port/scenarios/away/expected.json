@@ -1,0 +1,1343 @@
+[
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "pi.events.on"
+      },
+      {
+        "kind": "unsupported",
+        "detail": "pi.events.on"
+      },
+      {
+        "kind": "unsupported",
+        "detail": "pi.events.on"
+      },
+      {
+        "kind": "register_tool",
+        "name": "afk"
+      },
+      {
+        "kind": "register_command",
+        "name": "afk"
+      },
+      {
+        "kind": "set_status",
+        "key": "spidair-away",
+        "text": null
+      }
+    ]
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode on. Type anything (or /afk off) when you are back."
+      },
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "The user is away (away mode). Until they return:\n- Do not ask them anything (ask_user_question is blocked). Where you would ask, pick the option you would recommend, state the assumption in one line, and go on.\n- Keep the planned work in the todo list and keep working through it. Do not stop while an item can still move.\n- When an item cannot go on without the user (a decision only they can make, access, a broken dependency), set it to status blocked with the reason in its text, and continue with the other items.\n- Check real progress (commits, merges, the build queue) at least every 30-45 min. A notice that a child has a tool open is not progress.\n- When a child is stuck or a budget or cap is exhausted, fix it or restart it instead of waiting.\n- Stop only when every item is done or blocked. Then end with a short summary: done, blocked (and why), and what you assumed.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "The user is away (away mode), so nobody can answer. Pick the option you would recommend, state that assumption in one line of your reply, and continue. The question and your choice are shown to the user when they are back."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode: the user is still away. If any planned work is left, put it in the todo list now (blocked items as status blocked) and continue. If everything is finished, reply with a short summary and stop.",
+        "trigger_turn": true
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "set_status",
+        "key": "spidair-away",
+        "text": null
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "set_status",
+        "key": "spidair-away",
+        "text": null
+      }
+    ]
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode on. Type anything (or /afk off) when you are back."
+      },
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "The user is away (away mode). Until they return:\n- Do not ask them anything (ask_user_question is blocked). Where you would ask, pick the option you would recommend, state the assumption in one line, and go on.\n- Keep the planned work in the todo list and keep working through it. Do not stop while an item can still move.\n- When an item cannot go on without the user (a decision only they can make, access, a broken dependency), set it to status blocked with the reason in its text, and continue with the other items.\n- Check real progress (commits, merges, the build queue) at least every 30-45 min. A notice that a child has a tool open is not progress.\n- When a child is stuck or a budget or cap is exhausted, fix it or restart it instead of waiting.\n- Stop only when every item is done or blocked. Then end with a short summary: done, blocked (and why), and what you assumed.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "The user is away (away mode), so nobody can answer. Pick the option you would recommend, state that assumption in one line of your reply, and continue. The question and your choice are shown to the user when they are back."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode is already on. /afk off when you are back."
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode: the user is still away. If any planned work is left, put it in the todo list now (blocked items as status blocked) and continue. If everything is finished, reply with a short summary and stop.",
+        "trigger_turn": true
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      }
+    ]
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode on. Type anything (or /afk off) when you are back."
+      },
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "The user is away (away mode). Until they return:\n- Do not ask them anything (ask_user_question is blocked). Where you would ask, pick the option you would recommend, state the assumption in one line, and go on.\n- Keep the planned work in the todo list and keep working through it. Do not stop while an item can still move.\n- When an item cannot go on without the user (a decision only they can make, access, a broken dependency), set it to status blocked with the reason in its text, and continue with the other items.\n- Check real progress (commits, merges, the build queue) at least every 30-45 min. A notice that a child has a tool open is not progress.\n- When a child is stuck or a budget or cap is exhausted, fix it or restart it instead of waiting.\n- Stop only when every item is done or blocked. Then end with a short summary: done, blocked (and why), and what you assumed.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      }
+    ]
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode off (away 1 min, since 22:13 UTC).\nNothing was answered for you."
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode off (away 1 min, since 22:13 UTC).\nNothing was answered for you.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode on. Type anything (or /afk off) when you are back."
+      },
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "The user is away (away mode). Until they return:\n- Do not ask them anything (ask_user_question is blocked). Where you would ask, pick the option you would recommend, state the assumption in one line, and go on.\n- Keep the planned work in the todo list and keep working through it. Do not stop while an item can still move.\n- When an item cannot go on without the user (a decision only they can make, access, a broken dependency), set it to status blocked with the reason in its text, and continue with the other items.\n- Check real progress (commits, merges, the build queue) at least every 30-45 min. A notice that a child has a tool open is not progress.\n- When a child is stuck or a budget or cap is exhausted, fix it or restart it instead of waiting.\n- Stop only when every item is done or blocked. Then end with a short summary: done, blocked (and why), and what you assumed.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "The user is away (away mode), so nobody can answer. Pick the option you would recommend, state that assumption in one line of your reply, and continue. The question and your choice are shown to the user when they are back."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode off (away 0 min, since 22:14 UTC).\nAnswered for you:\n- 22:14 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself"
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode off (away 0 min, since 22:14 UTC).\nAnswered for you:\n- 22:14 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode is not on."
+      }
+    ]
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode on. Type anything (or /afk off) when you are back."
+      },
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "The user is away (away mode). Until they return:\n- Do not ask them anything (ask_user_question is blocked). Where you would ask, pick the option you would recommend, state the assumption in one line, and go on.\n- Keep the planned work in the todo list and keep working through it. Do not stop while an item can still move.\n- When an item cannot go on without the user (a decision only they can make, access, a broken dependency), set it to status blocked with the reason in its text, and continue with the other items.\n- Check real progress (commits, merges, the build queue) at least every 30-45 min. A notice that a child has a tool open is not progress.\n- When a child is stuck or a budget or cap is exhausted, fix it or restart it instead of waiting.\n- Stop only when every item is done or blocked. Then end with a short summary: done, blocked (and why), and what you assumed.\nThe user said: night run",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode: the user is still away. If any planned work is left, put it in the todo list now (blocked items as status blocked) and continue. If everything is finished, reply with a short summary and stop.",
+        "trigger_turn": true
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      }
+    ]
+  },
+  {
+    "command": "afk",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "unsupported",
+        "detail": "ctx.sessionManager.getBranch"
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "Away mode off (away 0 min, since 22:14 UTC).\nNothing was answered for you.\nReminders sent to keep going: 1."
+      },
+      {
+        "kind": "send_message",
+        "text": "Away mode off (away 0 min, since 22:14 UTC).\nNothing was answered for you.\nReminders sent to keep going: 1.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "set_status",
+        "key": "spidair-away",
+        "text": null
+      }
+    ]
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "set_status",
+        "key": "spidair-away",
+        "text": null
+      }
+    ]
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  }
+]
