@@ -118,4 +118,11 @@ mod tests {
         assert!(js_to_number(&json!("abc")).is_nan());
         assert!(js_to_number(&json!([1])).is_nan());
     }
+
+    #[test]
+    fn to_fixed2_rounds_ties_above_one_and_keeps_the_sign_of_negative_infinity() {
+        assert_eq!(to_fixed2(1.125), "1.13");
+        assert_eq!(to_fixed2(-2.375), "-2.38");
+        assert_eq!(to_fixed2(f64::NEG_INFINITY), "-Infinity");
+    }
 }
