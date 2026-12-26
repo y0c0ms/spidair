@@ -66,15 +66,10 @@ mod tests {
         }
         .line();
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
-        assert!(value["ack_ms"].is_null() && value["first_audio_ms"].is_null());
-        assert!(
-            line.chars().all(|c| c.is_ascii_digit()
-                || "{}[]:,\"_".contains(c)
-                || c.is_ascii_lowercase()
-                || c == 'n'
-                || c == 'u'
-                || c == 'l'),
-            "only keys, numbers and null: {line}"
+        assert_eq!(
+            value,
+            serde_json::json!({ "end_ms": 10, "ack_ms": null, "first_audio_ms": null }),
+            "the three times and nothing else: {line}"
         );
     }
 }

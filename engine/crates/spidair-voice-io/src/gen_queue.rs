@@ -319,7 +319,7 @@ mod loom_tests {
     /// The control: the same race with the generation check and the push under two separate locks (the mistake this
     /// module avoids). Loom must find the interleaving where a stop lands between them, so the model fails.
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "a sample of a stopped generation is still queued")]
     fn loom_split_check_then_push_is_caught() {
         loom::model(|| {
             let floor = Arc::new(Mutex::new(0u64));

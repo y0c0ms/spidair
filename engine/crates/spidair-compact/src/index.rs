@@ -315,7 +315,8 @@ impl RecallIndex {
 
     fn save(&mut self) -> io::Result<()> {
         let path = index_path(&self.session);
-        let tmp = path.with_extension("recall-tmp");
+        // A name no other writer uses: two spidairs on one session save the same index.
+        let tmp = spidair_types::temp_beside(&path);
         fs::write(&tmp, self.encode())?;
         fs::rename(&tmp, &path)?;
         self.saved = self.covered;
@@ -1250,5 +1251,29 @@ pub(crate) mod tests {
         fs::write(&path, jsonl(&[header("q"), user(&text)])).unwrap();
         let hits = RecallIndex::open(&path).unwrap().search("quetzal", 1);
         assert!(hits[0].snippet.contains("quetzal"), "{}", hits[0].snippet);
+    }
+
+    /// How many of 300 saves of the index of `session` failed.
+    fn failed_saves(session: &Path, start: &std::sync::Barrier) -> usize {
+        let mut index = RecallIndex::open(session).unwrap();
+        start.wait();
+        (0..300).filter(|_| index.save().is_err()).count()
+    }
+
+    /// Two writers of one index (two spidairs on one session) each replace it whole: with one temp name for both, one
+    /// rename found its file gone.
+    #[test]
+    fn two_saves_of_one_index_at_once_both_succeed() {
+        let dir = temp_dir("two-saves");
+        let session = dir.join("s.jsonl");
+        fs::write(&session, jsonl(&[json!({"type": "session", "id": "s"}).to_string()])).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| failed_saves(&session, &start));
+            let two = scope.spawn(|| failed_saves(&session, &start));
+            assert_eq!(one.join().unwrap(), 0, "a save failed");
+            assert_eq!(two.join().unwrap(), 0, "a save failed");
+        });
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

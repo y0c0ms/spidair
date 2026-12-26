@@ -16,7 +16,8 @@ fn near_end_clip(dir: &Path) -> PathBuf {
     let samples = fixtures::concat(&[
         fixtures::room_noise(1500, 0.0056, 11),
         fixtures::speech_like(1500, 12),
-        fixtures::room_noise(3000, 0.0056, 13),
+        // Long after the voice: the sink moves only with mic frames, and a loaded runner plays the reply late.
+        fixtures::room_noise(30_000, 0.0056, 13),
     ]);
     fixtures::write_wav(&dir.join("near-end.wav"), &samples, fixtures::RATE)
 }
@@ -77,7 +78,11 @@ fn vm173_unlinked_reference_barge_in_not_armed() {
 
     // The near-end voice reaches the capture at 1.5 s while the reference plays; barge-in must not confirm it.
     rig.send(&json!({"cmd": "play", "gen": 1, "pcm_ref": "s1"}));
-    let events = rig.drain(Duration::from_secs(5));
+    let mut events = rig.drain(Duration::from_secs(5));
+    if !events.iter().any(|v| v["ev"] == "played") {
+        events.extend(rig.wait_for("played", WAIT));
+        events.extend(rig.drain(Duration::from_secs(1)));
+    }
     let faults = device_faults(&events);
     assert!(
         faults.is_empty(),
@@ -87,6 +92,10 @@ fn vm173_unlinked_reference_barge_in_not_armed() {
     assert!(
         barges.is_empty(),
         "barge-in armed with the reference unlinked: {barges:?}"
+    );
+    assert!(
+        events.iter().any(|v| v["ev"] == "played"),
+        "control: the reply played: {events:?}"
     );
     assert!(rig.finish(WAIT), "the helper did not exit after close");
 }

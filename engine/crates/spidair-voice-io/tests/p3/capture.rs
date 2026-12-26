@@ -47,6 +47,16 @@ fn vm10_front_end_is_16k_mono_32ms_with_noise_suppression_and_high_pass_and_no_a
     assert!(settings.noise_suppression, "VM-10: noise suppression on");
     assert!(settings.high_pass, "VM-10: high-pass on");
     assert!(!settings.agc, "VM-10: no automatic gain control before voice detection");
+    // The settings are what the front end says of itself; the suppression is also measured, past its first second. The
+    // high-pass alone keeps nearly all of a white noise, so a clear drop is the suppressor's.
+    let input = noise(16_000 * 3, 0.005_62, 0x5eed);
+    let output = through(&mut FrontEnd::new(), &input);
+    assert!(
+        rms(&output[16_000..]) < rms(&input[16_000..]) * 0.75,
+        "VM-10: steady room noise is suppressed (in {}, out {})",
+        rms(&input[16_000..]),
+        rms(&output[16_000..])
+    );
 }
 
 #[test]

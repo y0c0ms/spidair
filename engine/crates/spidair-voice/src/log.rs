@@ -70,15 +70,13 @@ mod tests {
             }),
             render(Event::RuleFired { rule: "VM-155" }),
         ];
-        for line in lines {
-            assert!(line.starts_with("voice "), "{line}");
-            assert!(
-                line.split(' ')
-                    .skip(1)
-                    .all(|token| token.contains('=') || token == "turn_ended" || token == "rule"),
-                "every token is a key=value pair or a fixed kind: {line}"
-            );
-        }
+        assert_eq!(
+            lines,
+            [
+                "voice turn_ended ms=1234 sentences=2 outcome=completed",
+                "voice rule rule=VM-155"
+            ]
+        );
     }
 
     #[test]

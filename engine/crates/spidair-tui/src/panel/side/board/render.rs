@@ -317,6 +317,17 @@ fn draw_label(view: &BoardView, row: usize, area: Rect, shown: Range<usize>, buf
         label_w,
     );
     let count = fit(&format!("{before}{len}{after}"), usize::from(label_w));
+    // The old Done cards are said, not dropped: how many, and the key that shows or hides them.
+    let (old, shown_too) = view.older();
+    if Row::ALL[row] == Row::Done && old > 0 {
+        let note = if shown_too {
+            "a: hide old".to_owned()
+        } else {
+            format!("a: {old} older")
+        };
+        let line = Line::styled(fit(&note, usize::from(label_w)), cx.theme.fg(Token::Dim));
+        buf.set_line(area.x, area.y + 3, &line, label_w);
+    }
     buf.set_line(
         area.x,
         area.y + 2,

@@ -45,10 +45,18 @@ proptest! {
     }
 
     #[test]
-    fn any_input_allowed_only_as_member(ask in any_ask(), text in ".{0,40}") {
+    fn any_input_allowed_only_as_member(
+        ask in any_ask(),
+        text in prop_oneof![".{0,40}", "[a-z ,.!?]{1,20}"],
+        index in any::<prop::sample::Index>(),
+    ) {
         let set = set_for(ask);
-        if let Verdict::Allow(_) = judge(&set, &text) {
-            prop_assert!(set.allow.iter().any(|(phrase, _)| *phrase == normalise(&text)));
+        // Noise alone, and noise after or before a member phrase: random text alone almost never allows.
+        let (phrase, _) = index.get(&set.allow);
+        for input in [text.clone(), format!("{phrase} {text}"), format!("{text} {phrase}")] {
+            if let Verdict::Allow(_) = judge(&set, &input) {
+                prop_assert!(set.allow.iter().any(|(p, _)| *p == normalise(&input)), "{input:?}");
+            }
         }
     }
 
@@ -83,9 +91,12 @@ proptest! {
     }
 
     #[test]
-    fn edit_distance_is_a_metric(a in "[a-z ]{0,12}", b in "[a-z ]{0,12}") {
+    fn edit_distance_is_a_metric(a in "[a-z ]{0,12}", b in "[a-z ]{0,12}", c in "[a-z ]{0,12}") {
         prop_assert_eq!(edit_distance(&a, &b), edit_distance(&b, &a));
         prop_assert_eq!(edit_distance(&a, &a), 0);
         prop_assert!(edit_distance(&a, &b) <= a.chars().count().max(b.chars().count()));
+        prop_assert!(edit_distance(&a, &b) >= a.chars().count().abs_diff(b.chars().count()));
+        prop_assert_eq!(edit_distance(&a, &b) == 0, a == b);
+        prop_assert!(edit_distance(&a, &c) <= edit_distance(&a, &b) + edit_distance(&b, &c));
     }
 }

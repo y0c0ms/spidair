@@ -274,10 +274,13 @@ mod tests {
     #[test]
     fn pacing_history_is_bounded() {
         let mut st = State::default();
-        for i in 0..25 {
+        for i in 0..10 {
             st.admit(T0 + i * 10 * SEC);
         }
+        // 5 s before the first start leaves the window: all ten are still remembered and an eleventh is booked.
+        assert_eq!(st.admit(T0 + 10 * MIN - 5 * SEC), Some(Duration::from_secs(5)));
         assert_eq!(st.starts_ms.len(), MAX_STARTS);
+        assert_eq!(st.starts_ms[0], T0 + 10 * SEC, "the oldest start is dropped");
     }
 
     #[test]
@@ -324,7 +327,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = path(dir.path());
         save(&file, &State::default());
-        save(&file, &State::default());
+        // A second name for the first state file: replacing the file leaves it as it was, rewriting it would not.
+        let before = dir.path().join("before");
+        std::fs::hard_link(&file, &before).unwrap();
+        let mut changed = State::default();
+        changed.block(T0, "captcha");
+        save(&file, &changed);
+        assert_eq!(load(&before), State::default(), "the old file was rewritten in place");
+        assert_eq!(load(&file), changed);
         let mut names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -422,5 +432,10 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+        let text = std::fs::read_to_string(&path).expect("the saves landed");
+        assert_eq!(
+            serde_json::from_str::<State>(&text).expect("a whole state file"),
+            State::default()
+        );
     }
 }

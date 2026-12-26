@@ -184,6 +184,7 @@ fn vm52_confirmed_barge_stops_speech_and_keeps_the_run() {
         "the barge-in is confirmed"
     );
     turn.apply(Event::BargeIn);
+    turn.apply(Event::AudioDone);
     assert_eq!(turn.started().len(), 1, "the second sentence is not played");
     assert!(turn.generation() > generation, "a new generation is current");
     assert!(turn.run_active(), "the run is kept (VM-57)");
@@ -255,6 +256,7 @@ fn vm53_passing_probe_offers_open_mic_and_barge_in() {
     barge.voice_on(0);
     assert!(barge.probe_result(AecState::Ok, 0).is_none());
     assert_eq!(barge.listening_mode(), Mode::OpenMic);
+    assert!(barge.armed(), "barge-in is offered");
 }
 
 #[test]
@@ -306,8 +308,13 @@ fn vm54_probe_due_before_an_answer_after_two_minutes_without_one() {
     barge.probe_result(AecState::Ok, 0);
     let answer_at = 120_000;
     assert!(barge.probe_due(answer_at), "two minutes is past the 60 s interval");
-    barge.before_answer(answer_at);
-    assert!(barge.probe_due(answer_at), "a probe runs before the first sentence");
+    barge.probe_result(AecState::Ok, answer_at);
+    assert!(!barge.probe_due(answer_at + 1_000), "just probed: nothing is due");
+    barge.before_answer(answer_at + 1_000);
+    assert!(
+        barge.probe_due(answer_at + 1_000),
+        "a probe runs before the first sentence"
+    );
 }
 
 // ---- VM-190: the barge module holds no timer with voice off ----

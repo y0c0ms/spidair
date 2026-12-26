@@ -203,20 +203,29 @@ mod tests {
 
     use super::*;
 
-    /// A reader that never has a line in time: the loop must end on its idle time, not on the input.
-    struct Silent;
+    /// A reader whose input stays open for as long as the sender lives: the loop must end on its idle time, not on the input.
+    struct Silent(mpsc::Receiver<()>);
 
     impl io::Read for Silent {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            thread::sleep(Duration::from_millis(500));
+            let _ = self.0.recv();
             Ok(0)
         }
     }
 
     #[test]
     fn the_loop_ends_when_no_request_comes_for_the_idle_time() {
-        let mut out = Vec::new();
-        run(BufReader::new(Silent), &mut out, Duration::from_millis(20)).expect("an idle loop ends cleanly");
+        let (_open, never) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let result = run(BufReader::new(Silent(never)), &mut out, Duration::from_millis(20));
+            let _ = done_tx.send((result, out));
+        });
+        let (result, out) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the loop ends while its input is still open");
+        result.expect("an idle loop ends cleanly");
         assert!(out.is_empty(), "no reply without a request");
     }
 

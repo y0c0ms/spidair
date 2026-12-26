@@ -1657,6 +1657,7 @@ mod tests {
         let check = |args: Value| serde_json::from_value::<SearchArgs>(args).unwrap().check();
         assert!(check(json!({"query": "a"})).is_ok());
         assert!(check(json!({"queries": ["a", "b"]})).is_ok());
+        assert!(check(json!({"queries": ["a", "b", "c", "d", "e"]})).is_ok());
         assert!(check(json!({"queries": ["a", "b"], "mode": "web"})).is_ok());
         assert!(
             check(json!({"query": "a", "queries": ["b"]}))

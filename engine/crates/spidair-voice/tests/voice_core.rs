@@ -39,7 +39,9 @@ fn vm142_speed_default_is_one() {
 
 proptest! {
     #[test]
-    fn speed_validation_never_accepts_outside_the_range(value in proptest::num::f64::ANY) {
+    fn speed_validation_never_accepts_outside_the_range(
+        value in prop_oneof![proptest::num::f64::ANY, -1.0..5.0_f64],
+    ) {
         let accepted = Speed::new(value).is_ok();
         prop_assert_eq!(accepted, (0.75..=2.0).contains(&value));
     }
@@ -80,6 +82,8 @@ fn vm133_localhost_is_accepted() {
 fn vm133_public_host_is_allowed_only_with_the_allow() {
     let config = map(&json!({"voice.ttsUrl": "https://tts.example.com/v1", "voice.allowRemoteEndpoints": true}));
     VoiceConfig::from_map(&config).expect("the allow lets a remote endpoint through");
+    let without = map(&json!({"voice.ttsUrl": "https://tts.example.com/v1", "voice.allowRemoteEndpoints": false}));
+    VoiceConfig::from_map(&without).expect_err("without the allow it is refused");
 }
 
 #[test]

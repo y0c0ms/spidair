@@ -435,8 +435,10 @@ mod tests {
         });
         assert_eq!(shown(&down), ["error stt_down"]);
         assert!(turn.is_down());
+        // The voice detector runs on: a new utterance is open, so only being down can stop its partial.
+        turn.start(2000, 2000);
         let late_partial = turn.done(Done::Partial {
-            epoch: 0,
+            epoch: 1,
             result: Ok("late partial".into()),
         });
         assert!(
