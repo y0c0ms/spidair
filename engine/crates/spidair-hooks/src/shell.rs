@@ -11,7 +11,7 @@ use spidair_types::{ContentBlock, ToolOutput, Usage};
 
 use crate::config::{Group, HookCommand, HooksConfig};
 use crate::process;
-use crate::reply::{self, Reply};
+use crate::reply::{self, Problem, Reply};
 
 /// Receives the problems that do not stop a turn: a hook that fails, times out or prints bad output.
 pub type Notifier = Arc<dyn Fn(String) + Send + Sync>;
@@ -54,8 +54,9 @@ impl Event {
         }
     }
 
-    /// Events where a blocking hook ends the list: the hooks after it do not run.
-    fn halts(self) -> bool {
+    /// Events a hook can refuse: a blocking hook ends the list (the hooks after it do not run), and a hook whose answer cannot
+    /// be read refuses.
+    fn refusable(self) -> bool {
         matches!(self, Self::PreToolUse | Self::UserPromptSubmit)
     }
 }
@@ -132,7 +133,7 @@ impl ShellHooks {
         let mut replies = Vec::new();
         for hook in hooks {
             let reply = self.run_one(event, hook, &bytes);
-            let halt = event.halts() && (reply.block.is_some() || reply.stop.is_some());
+            let halt = event.refusable() && reply.refuses();
             replies.push(reply);
             if halt {
                 break;
@@ -141,7 +142,8 @@ impl ShellHooks {
         replies
     }
 
-    /// Runs one command; a problem is reported and yields an empty reply.
+    /// Runs one command. A problem is reported; when the hook's answer is not known because of it, the reply refuses an event
+    /// that can be refused.
     fn run_one(&self, event: Event, hook: &HookCommand, input: &[u8]) -> Reply {
         if hook.kind != "command" {
             self.report(event, &format!("type \"{}\" is not supported; skipped", hook.kind));
@@ -152,24 +154,26 @@ impl ShellHooks {
             return Reply::default();
         }
         let timeout = Duration::from_secs(hook.timeout.max(1));
-        let done = match process::run(&hook.command, &self.cwd(), input, timeout) {
-            Ok(done) => done,
-            Err(e) => {
-                self.report(event, &format!("could not start: {e}"));
-                return Reply::default();
-            }
+        let reply = match process::run(&hook.command, &self.cwd(), input, timeout) {
+            Ok(done) => reply::read(&done, timeout),
+            Err(e) => Err(Problem::Unreadable(format!("could not start: {e}"))),
         };
-        if done.timed_out {
-            self.report(
-                event,
-                &format!("timed out after {} s and was killed", timeout.as_secs()),
-            );
-            return Reply::default();
+        let (problem, unreadable) = match reply {
+            Ok(reply) => return reply,
+            Err(Problem::Failed(problem)) => (problem, false),
+            Err(Problem::Unreadable(problem)) => (problem, true),
+        };
+        self.report(event, &problem);
+        let block = (unreadable && event.refusable()).then(|| {
+            format!(
+                "refused: the answer of a {} hook could not be read ({problem})",
+                event.name()
+            )
+        });
+        Reply {
+            block,
+            ..Reply::default()
         }
-        reply::read(&done).unwrap_or_else(|problem| {
-            self.report(event, &problem);
-            Reply::default()
-        })
     }
 
     fn report(&self, event: Event, problem: &str) {

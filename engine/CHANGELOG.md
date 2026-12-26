@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- hooks: a hook that says no is always obeyed, however it ends; a `PreToolUse` or `UserPromptSubmit` hook whose answer cannot be read (a timeout, broken JSON, output held open by a program it started) now refuses, and says why (engine/hole-hook-deny)
 - tests: 42 tests of the search, fetch, image, text and PDF crates that could not fail now fail when the code breaks (engine/tests-rest-search-pdf)
 - tests: the length a sentence is announced with, the loudness it plays at, and the shell pane's cursor are tested; three branches had landed with these untested (engine/mutation-after)
 - tests: 28 tests of the voice crates that could not fail now fail when the code breaks (engine/tests-rest-voice)
