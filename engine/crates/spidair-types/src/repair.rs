@@ -292,7 +292,11 @@ mod tests {
     #[test]
     fn a_plain_text_is_the_one_block_of_its_message() {
         for original in [
-            Message::User(UserMessage::new("typed")),
+            // As a session of another program holds it: one string, not blocks (`UserMessage::new` makes blocks).
+            Message::User(UserMessage {
+                content: UserContent::Text("typed".into()),
+                ..UserMessage::new("")
+            }),
             hook(UserContent::Text("found".into())),
         ] {
             let mut message = original.clone();

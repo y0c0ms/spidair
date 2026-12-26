@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)

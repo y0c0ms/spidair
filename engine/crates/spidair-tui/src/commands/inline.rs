@@ -165,6 +165,13 @@ mod tests {
             sent("fix /loop, then stop"),
             Some(CommandOutcome::Send(AppCommand::Loop("fix, then stop".into())))
         );
+        for line in ["fix it\n/loop the tests", "fix it /loop\nthe tests"] {
+            assert_eq!(
+                sent(line),
+                Some(CommandOutcome::Send(AppCommand::Loop("fix it\nthe tests".into()))),
+                "{line:?}: a line break on one side stays one"
+            );
+        }
         assert_eq!(
             sent("use /loop"),
             Some(CommandOutcome::Send(AppCommand::Loop("use".into())))
@@ -188,6 +195,9 @@ mod tests {
             "/loopy now",
             "use /loopy",
             "x /loop/x",
+            "x /loop/",
+            "x /loop/ y",
+            "x /loop_ y",
             "x /loop-x",
             "x /loop.md",
             "x /loop..",

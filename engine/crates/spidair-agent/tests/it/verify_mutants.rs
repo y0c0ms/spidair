@@ -3,6 +3,7 @@
 use crate::common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{Mock, agent, call, calls, kind, roles, text, until};
 use serde_json::{Value, json};
@@ -47,16 +48,22 @@ fn job_id_in(req: &StreamRequest) -> String {
 }
 
 #[tokio::test]
-async fn request_carries_max_tokens_and_session_id() {
+async fn request_carries_max_tokens_session_id_and_the_longest_wait() {
     let mock = Mock::new(vec![text("hi")]);
     let mut cfg = AgentConfig::new(mock.clone(), common::model());
     cfg.max_tokens = Some(77);
     cfg.session_id = Some("sess-1".into());
+    cfg.longest_wait = Some(Duration::from_hours(2));
     let agent = Agent::new(cfg);
     agent.prompt(UserMessage::new("go")).await;
     let req = mock.request(0);
     assert_eq!(req.max_tokens, Some(77));
     assert_eq!(req.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(
+        req.longest_wait,
+        Some(Duration::from_hours(2)),
+        "or the provider does not wait for a used-up window"
+    );
 }
 
 /// The first request of a resumed session places its earlier tool changes where they were, or the cached prompt is read again.

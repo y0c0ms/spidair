@@ -145,6 +145,11 @@ mod tests {
             "a line that is not a u32"
         );
         assert_eq!(parse_argument("a.txt:x"), (Some(PathBuf::from("a.txt:x")), None));
+        assert_eq!(
+            parse_argument("a.txt:42:x"),
+            (Some(PathBuf::from("a.txt:42:x")), None),
+            "a column that is not a number"
+        );
     }
 
     #[test]

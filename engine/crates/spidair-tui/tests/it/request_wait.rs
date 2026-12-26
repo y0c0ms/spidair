@@ -6,7 +6,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use spidair_tui::Theme;
-use spidair_tui::app::{App, AppCommand};
+use spidair_tui::app::{App, AppCommand, UiRequest};
+use spidair_tui::footer::FooterData;
 use spidair_types::{AgentEvent, RequestWait, WaitReason, ids};
 
 fn wait(reason: WaitReason) -> RequestWait {
@@ -191,5 +192,30 @@ fn a_narrow_frame_keeps_the_countdown_of_a_reset_on_another_day() {
     assert!(
         screen.contains("5-hour usage limit · resumes ") && screen.contains("(in 3d 0h)"),
         "{screen}"
+    );
+}
+
+/// A resume planned after a usage limit, while the agent is idle: one Esc at the empty prompt cancels it. While a run
+/// goes on, the first Esc is the run's: it interrupts the tools.
+#[test]
+fn one_escape_cancels_a_planned_resume_only_while_idle() {
+    let now = Instant::now();
+    let planned = || {
+        UiRequest::SetFooterData(Box::new(FooterData {
+            resume_pending: true,
+            ..FooterData::default()
+        }))
+    };
+    let mut app = App::new(Theme::default());
+    app.handle_ui(planned(), now);
+    assert_eq!(esc(&mut app, now), Some(AppCommand::EndWait));
+
+    let mut app = App::new(Theme::default());
+    app.handle_ui(planned(), now);
+    app.handle_agent(&AgentEvent::AgentStart, now);
+    assert_eq!(
+        esc(&mut app, now),
+        Some(AppCommand::InterruptTools),
+        "the run's Esc, not the planned resume's"
     );
 }

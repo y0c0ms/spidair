@@ -353,7 +353,7 @@ fn history_add_load_save() {
     for t in ["a", "a", "  ", "b \"q\"\nc", "a"] {
         h.add(t);
     }
-    assert_eq!(h.len(), 3);
+    assert_eq!((h.len(), h.is_empty()), (3, false));
     assert_eq!(h.get(0), Some("a"));
     assert_eq!(h.get(1), Some("b \"q\"\nc"));
     assert_eq!(h.get(3), None);
@@ -505,6 +505,68 @@ fn a_marker_yanked_after_undo_keeps_its_paste() {
     e.handle_paste(&big("z"));
     ctrl(&mut e, 'y');
     assert_eq!(submitted(&mut e), format!("{}{}", big("z"), big("y")));
+}
+
+/// Down brings a newer prompt back with the cursor at its end; Up from there is still the older prompt.
+#[test]
+fn up_from_the_end_of_a_recalled_prompt_goes_on_to_the_older_one() {
+    let mut e = Editor::new();
+    for p in ["first", "second", "third"] {
+        e.history_mut().add(p);
+    }
+    press(&mut e, KeyCode::Up);
+    press(&mut e, KeyCode::Up);
+    assert_eq!(e.text(), "second");
+    press(&mut e, KeyCode::Down);
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("third", 5));
+    press(&mut e, KeyCode::Up);
+    assert_eq!(e.text(), "second");
+}
+
+#[test]
+fn a_paste_of_exactly_twenty_thousand_characters_is_shown_as_it_is() {
+    let mut e = Editor::new();
+    e.handle_paste(&"y".repeat(20_000));
+    assert_eq!(e.text(), "y".repeat(20_000));
+}
+
+/// paste-file's `minLines` sets how many lines collapse a paste.
+#[test]
+fn the_collapse_setting_is_the_line_count_that_makes_a_marker() {
+    let mut e = Editor::new();
+    e.set_collapse_lines(3);
+    e.handle_paste("a\nb");
+    assert_eq!(e.text(), "a\nb");
+    e.handle_paste("c\nd\ne");
+    assert_eq!(e.text(), "a\nb[paste #1 +3 lines]");
+}
+
+/// The message names an image by its path as a word, so the text and the paste next to its marker are kept apart from it.
+#[test]
+fn an_image_path_is_a_word_of_its_own_in_the_message() {
+    let mut e = editor("look");
+    e.insert_image("/tmp/a.png", None);
+    e.handle_paste(&big("y"));
+    assert_eq!(submitted(&mut e), format!("look /tmp/a.png {}", big("y")));
+}
+
+#[test]
+fn replace_range_counts_bytes_over_the_lines_and_stops_at_the_end() {
+    let mut e = editor("one\ntwo\nthree");
+    e.replace_range(4..7, "2");
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("one\n2\nthree", 5));
+    e.replace_range(6..99, "3");
+    assert_eq!((e.text().as_str(), e.cursor_offset()), ("one\n2\n3", 7));
+}
+
+#[test]
+fn a_word_move_right_goes_past_the_spaces_at_the_end_of_a_line() {
+    let mut e = editor("ab  ");
+    ctrl(&mut e, 'a');
+    alt(&mut e, KeyCode::Right);
+    assert_eq!(e.cursor_offset(), 2);
+    alt(&mut e, KeyCode::Right);
+    assert_eq!(e.cursor_offset(), 4);
 }
 
 /// A draw at 60 columns: the vertical moves follow the rows of the last one.

@@ -1180,6 +1180,45 @@ mod tests {
         assert!(logged(400), "a 400 is logged as a refused request");
     }
 
+    /// Sends one request to a local server that answers with the head of a 500 of `length` body bytes, then writes `body`
+    /// once the returned sender fires, and keeps the connection open. Returns the response, its body not read.
+    async fn failing_with(length: usize, body: Vec<u8>) -> (Response, tokio::sync::oneshot::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        let (go, gone) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let head = format!("HTTP/1.1 500 Internal Server Error\r\ncontent-length: {length}\r\n\r\n");
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = gone.await;
+            let _ = sock.write_all(&body).await;
+            std::future::pending::<()>().await;
+        });
+        let resp = Client::new().post(url).send().await.expect("the head");
+        (resp, go)
+    }
+
+    #[tokio::test]
+    async fn an_error_text_that_arrives_after_its_head_is_waited_for() {
+        let (resp, go) = failing_with(4, b"busy".to_vec()).await;
+        // The body is written only after the reading of it has begun.
+        let (text, sent) = tokio::join!(error_body(resp, Duration::from_secs(30)), async { go.send(()) });
+        assert_eq!(sent, Ok(()));
+        assert_eq!(text, "busy");
+    }
+
+    #[tokio::test]
+    async fn an_error_body_is_read_up_to_a_mebibyte_and_no_more_is_waited_for() {
+        let (resp, go) = failing_with(4_000_000, vec![b'x'; 1_048_576]).await;
+        assert_eq!(go.send(()), Ok(()));
+        let text = tokio::time::timeout(Duration::from_secs(10), error_body(resp, Duration::from_mins(10)))
+            .await
+            .expect("the read ends at its size, though the server never ends the body");
+        assert_eq!(text.len(), 1_048_576);
+    }
+
     struct Renews {
         fresh: &'static str,
         calls: AtomicUsize,
@@ -1874,7 +1913,7 @@ mod retry_tests {
 
     /// Gemini's 429 with the `delay` its `RetryInfo` names, for a quota `id` of `limit` requests (the text and the shape are
     /// the API's own).
-    fn gemini_limit(delay: &str, id: &str, limit: u32) -> String {
+    fn gemini_limit(delay: &str, id: &str, limit: &str) -> String {
         let body = json!({"error": {
             "code": 429,
             "message": format!("You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: {limit}, model: gemini-3-pro\nPlease retry in 30.5s."),
@@ -1898,7 +1937,7 @@ mod retry_tests {
     #[tokio::test]
     async fn a_gemini_per_minute_limit_waits_the_delay_it_names_and_is_sent_again() {
         let answer = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{WHOLE_ANSWER}");
-        let (url, count) = answering_in_turn(vec![gemini_limit("0.2s", PER_MINUTE, 10), answer]).await;
+        let (url, count) = answering_in_turn(vec![gemini_limit("0.2s", PER_MINUTE, "10"), answer]).await;
         let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
         assert!(
             matches!(events.last(), Some(AssistantEvent::Done { message, .. }) if message.text() == "Four."),
@@ -1910,18 +1949,31 @@ mod retry_tests {
 
     #[tokio::test]
     async fn a_gemini_quota_that_does_not_clear_in_a_minute_is_not_sent_again() {
-        ends_after_one_request(&gemini_limit("3600s", PER_MINUTE, 10)).await;
+        ends_after_one_request(&gemini_limit("3600s", PER_MINUTE, "10")).await;
     }
 
     #[tokio::test]
     async fn a_used_up_gemini_day_is_not_sent_again_though_it_names_a_short_delay() {
-        ends_after_one_request(&gemini_limit("0.2s", PER_DAY, 250)).await;
-        ends_after_one_request(&gemini_limit("0.2s", "DailyRequestsPerProject", 250)).await;
+        ends_after_one_request(&gemini_limit("0.2s", PER_DAY, "250")).await;
+        ends_after_one_request(&gemini_limit("0.2s", "DailyRequestsPerProject", "250")).await;
     }
 
     #[tokio::test]
     async fn a_gemini_model_without_a_quota_is_not_sent_again() {
-        ends_after_one_request(&gemini_limit("0.2s", PER_MINUTE, 0)).await;
+        ends_after_one_request(&gemini_limit("0.2s", PER_MINUTE, "0")).await;
+    }
+
+    #[tokio::test]
+    async fn a_gemini_quota_of_a_fraction_is_a_quota_and_its_delay_is_waited_for() {
+        let answer = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{WHOLE_ANSWER}");
+        let (url, count) = answering_in_turn(vec![gemini_limit("0.01s", PER_MINUTE, "0.5"), answer]).await;
+        let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { message, .. }) if message.text() == "Four."),
+            "{:?}",
+            events.last()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     /// The first answer is final: the consumer gets it as an error that is not retryable. A second request would be

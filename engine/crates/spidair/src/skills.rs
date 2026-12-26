@@ -554,6 +554,53 @@ mod tests {
         );
     }
 
+    /// Only the skill that is in the history already is skipped: another one injected earlier does not stop it.
+    #[test]
+    fn a_skill_is_injected_after_another_one_was() {
+        let fx = Fixture::new();
+        let runs = Skills::for_run(&fx.with_injection(), &fx.cwd, Some(fx.root()), &fx.control());
+        let runs = runs.expect("on");
+        let earlier = runs.message_for("Knitting wool scarves", &[]).expect("a match");
+        let Some(Message::Custom(next)) = runs.message_for(USER, &[earlier]) else {
+            panic!("the second skill is injected too");
+        };
+        assert_eq!(skill_of(next.details.as_ref()), Some("user-skill"));
+    }
+
+    /// A compaction that answers `yes` to both questions the agent asks about when to compact.
+    struct Answers {
+        yes: bool,
+    }
+
+    impl Compaction for Answers {
+        fn threshold(&self, _model: &Model) -> Option<u64> {
+            None
+        }
+
+        fn recovers_overflow(&self) -> bool {
+            self.yes
+        }
+
+        fn checks_each_response(&self) -> bool {
+            self.yes
+        }
+
+        fn compact<'a>(&'a self, _: &'a [Message], _: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+            Box::pin(async { Err(spidair_types::Error::Aborted) })
+        }
+    }
+
+    /// Rebuilding the listing after a compaction does not change when the agent compacts.
+    #[test]
+    fn the_refresh_of_the_listing_keeps_the_compactions_own_rules() {
+        let fx = Fixture::new();
+        for yes in [true, false] {
+            let wrapped = after_compaction(Arc::new(Answers { yes }), fx.control());
+            assert_eq!(wrapped.recovers_overflow(), yes);
+            assert_eq!(wrapped.checks_each_response(), yes);
+        }
+    }
+
     #[test]
     fn the_message_is_hidden_and_skipped_when_the_skill_is_already_in_the_history() {
         let fx = Fixture::new();

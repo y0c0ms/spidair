@@ -108,6 +108,12 @@ class UnbuiltCode(unittest.TestCase):
 
 
 class Shards(unittest.TestCase):
+    def test_no_shard_of_a_split_run_is_left_without_mutants(self):
+        # cargo mutants slices by default: 300 mutants over 23 shards are slices of 14, and the last one is empty and reads as lost.
+        argv = m.shard_command(["-p", "x"], "22", "23", "/tmp/o")
+        self.assertEqual(argv[argv.index("--sharding") + 1], "round-robin")
+        self.assertEqual(argv[argv.index("--shard") + 1], "22/23")
+
     def test_a_mutant_that_grows_without_end_is_killed_before_the_runner_is(self):
         argv = m.contained(["cargo", "mutants"], True)
         self.assertEqual(argv[-2:], ["cargo", "mutants"])
@@ -135,16 +141,6 @@ class Shards(unittest.TestCase):
             _, scores, missed = m.summarize(self.PLANNED, root)
             self.assertEqual((scores[0]["caught"], scores[0]["missed"], scores[0]["score"], scores[0]["shards_incomplete"]), (2, 1, 66.7, []))
             self.assertEqual(missed, ["# spidair-types: b.rs (1 missed)", "  b.rs:2:1: z"])
-
-    def test_an_excluded_field_deletion_does_not_count_although_cargo_mutants_tests_it(self):
-        gone, kept = "a.rs:3:9: delete field base_url from struct Model expression in f", "a.rs:4:9: delete field id from struct Model expression in f"
-        with tempfile.TemporaryDirectory() as root:
-            config = pathlib.Path(root) / "mutants.toml"
-            config.write_text("exclude_re = [\n    'a\\.rs:.*delete field base_url .* in f$',  # 1\n]\n")
-            shard(root, "mutants-spidair-types-0-a1", [outcome(gone, "MissedMutant"), outcome(kept, "CaughtMutant")])
-            _, scores, missed = m.summarize(self.PLANNED[:1], root, "", lambda names: m.not_counted(names, pathlib.Path(root), config))
-        self.assertEqual((scores[0]["caught"], scores[0]["missed"], missed), (1, 0, []))
-
 
     def test_an_excluded_field_deletion_does_not_count_although_cargo_mutants_tests_it(self):
         gone, kept = "a.rs:3:9: delete field base_url from struct Model expression in f", "a.rs:4:9: delete field id from struct Model expression in f"
@@ -185,14 +181,11 @@ class Workflow(unittest.TestCase):
         self.assertEqual(run_file.count("pattern: mutants-*"), run_file.count("merge-multiple: true"))
         self.assertIsNotNone(m.shard_key(pathlib.Path("shards/mutants-ext-pdf-0-a1")))
 
-    def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
-        # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.
-        workflows = m.ENGINE.parent / ".github" / "workflows"
-        gate, shard_file = (workflows / "ci.yml").read_text(), (workflows / "mutants-shard.yml").read_text()
-        job = gate[gate.index("\n  test-linux:\n"):gate.index("\n  test-linux-docs:\n")]
-        prepared = [line.strip() for line in job.splitlines() if line.strip().startswith("run: ") and "gate.sh" not in line]
-        self.assertIn("run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", prepared)
-        self.assertEqual([line for line in prepared if line not in shard_file], [])
+    def test_a_cancelled_run_ends_and_starts_no_shard_again(self):
+        text = (m.ENGINE.parent / ".github" / "workflows" / "mutants.yml").read_text()
+        conditions = [line.strip() for line in text.splitlines() if line.startswith("    if:")]
+        self.assertGreaterEqual(len(conditions), 4)
+        self.assertEqual([c for c in conditions if "always()" in c], [])
 
     def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
         # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.

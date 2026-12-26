@@ -10,8 +10,8 @@ use common::{Mock, Reply, collect, data, event, last, model};
 use serde_json::{Value, json};
 use spidair_provider::{Auth, MAX_RETRIES, provider_for};
 use spidair_types::{
-    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Secret, StopReason, StreamRequest, ThinkingContent,
-    ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
+    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Refusal, Secret, StopReason, StreamRequest,
+    ThinkingContent, ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -345,6 +345,53 @@ async fn gives_up_after_max_retries_and_on_client_errors() {
     let mock = Mock::start(vec![Reply::Status(429, vec![("x-should-retry", "false")], "{}".into())]).await;
     let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
     assert!(!last(&events).1);
+}
+
+/// A 400 names an element of the body that was sent. Blank blocks are not sent, so its number there is not the block's
+/// number in the conversation, which is the one the repair of the conversation needs.
+#[tokio::test]
+async fn a_refused_element_of_an_answer_is_told_as_the_block_of_the_conversation_it_came_from() {
+    for (element, block) in [(0, 1), (1, 3), (2, 4)] {
+        let error = format!(
+            r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"messages.1.content.{element}.text: refused"}}}}"#
+        );
+        let mock = Mock::start(vec![Reply::Status(400, vec![], error)]).await;
+        let model = model(ANTHROPIC, &mock.url);
+        let mut req = request(ANTHROPIC, &mock.url);
+        let answer = AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking(ThinkingContent::default()),
+                ContentBlock::text("one"),
+                ContentBlock::text(" "),
+                ContentBlock::text("two"),
+                ContentBlock::text("three"),
+            ],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        };
+        req.messages.push(answer.into());
+        req.messages.push(UserMessage::new("go on").into());
+        let events = collect(provider_for(&model, key()).unwrap().as_ref(), req).await;
+        let sent = mock.seen()[0].body["messages"][1]["content"].clone();
+        let texts: Vec<&str> = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        assert_eq!(
+            last(&events).0.refusal(),
+            Some(Refusal {
+                message: 1,
+                block: Some(block)
+            }),
+            "element {element}"
+        );
+    }
 }
 
 #[tokio::test]
