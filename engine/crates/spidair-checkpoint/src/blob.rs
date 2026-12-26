@@ -29,6 +29,34 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// The permission bits of the file at `path`, where the system has them.
+pub(crate) fn mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).ok().map(|m| m.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Gives the file at `path` the bits [`mode`] read.
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
 /// Writes `bytes` to `path` through a temp file in the same directory and a rename, so a reader never sees half a
 /// file. An existing file keeps its permissions.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

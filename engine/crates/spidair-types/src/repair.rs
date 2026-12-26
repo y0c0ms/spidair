@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::content::ContentBlock;
-use crate::message::{AssistantMessage, Message, UserContent};
+use crate::message::{AssistantMessage, CustomMessage, Message, UserContent, UserMessage};
 use crate::usage::StopReason;
 
 /// The `extra` key a failed assistant message keeps its [`Refusal`] under.
@@ -94,7 +94,8 @@ pub struct RepairSpec {
 pub fn block_of(message: &Message, block: Option<usize>) -> Option<&ContentBlock> {
     let index = block?;
     match message {
-        Message::User(m) => match &m.content {
+        // A background job's result is a custom message: its blocks, images included, are repaired one by one too.
+        Message::User(UserMessage { content, .. }) | Message::Custom(CustomMessage { content, .. }) => match content {
             UserContent::Blocks(blocks) => blocks.get(index),
             UserContent::Text(_) => None,
         },
@@ -160,6 +161,19 @@ fn swap(blocks: &mut [ContentBlock], index: usize, replacement: ContentBlock) ->
 mod tests {
     use super::*;
     use crate::message::{CustomMessage, ToolResultMessage, UserMessage};
+
+    #[test]
+    fn a_block_of_a_job_result_is_found_as_it_is_replaced() {
+        let custom = Message::Custom(CustomMessage {
+            content: UserContent::Blocks(vec![ContentBlock::text("done"), ContentBlock::image("!!", "image/png")]),
+            ..CustomMessage::default()
+        });
+        assert_eq!(
+            block_of(&custom, Some(1)),
+            Some(&ContentBlock::image("!!", "image/png"))
+        );
+        assert_eq!(block_of(&custom, Some(2)), None);
+    }
 
     #[test]
     fn a_note_names_what_was_removed_and_why_and_is_recognised_as_one() {

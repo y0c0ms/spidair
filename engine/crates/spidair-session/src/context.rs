@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
 use spidair_types::ids::parse_iso_timestamp;
 use spidair_types::{
-    BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, SystemMessage, UserContent,
-    replace_block,
+    BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, StopReason, SystemMessage, Usage,
+    UserContent, replace_block,
 };
 
 use crate::entry::{Entry, RepairEntry};
@@ -51,27 +51,58 @@ pub(crate) fn iso_ms(ts: &str) -> u64 {
 }
 
 /// A message entry as stored, with `null` content repaired like Pi does for hand-edited files.
-fn stored_message(message: &Message) -> Message {
+/// A field that is missing is filled in too: Pi sends such messages as they are, and one that does not parse here would
+/// never reach the model (a session of 176 messages of `role` and `content` alone resumed with no history at all).
+/// `at` is the entry's own time.
+fn stored_message(message: &Message, at: u64) -> Message {
     let Message::Other(v) = message else {
         return message.clone();
     };
-    let empty = match v.get("role").and_then(Value::as_str) {
+    let role = v.get("role").and_then(Value::as_str);
+    let empty = match role {
         Some("system") => Value::String(String::new()),
         Some("user" | "assistant" | "toolResult") => Value::Array(Vec::new()),
         _ => return message.clone(),
     };
-    if v.get("content").is_some_and(|c| !c.is_null()) {
+    let Value::Object(mut fixed) = v.clone() else {
         return message.clone();
+    };
+    if fixed.get("content").is_none_or(Value::is_null) {
+        fixed.insert("content".into(), empty);
     }
-    let mut fixed = v.clone();
-    fixed["content"] = empty;
-    serde_json::from_value(fixed).unwrap_or_else(|_| message.clone())
+    if !fixed.get("timestamp").is_some_and(Value::is_u64) {
+        fixed.insert("timestamp".into(), at.into());
+    }
+    let named: &[&str] = match role {
+        Some("assistant") => &["api", "provider", "model"],
+        // Not `toolCallId`: without it the result answers no call.
+        Some("toolResult") => &["toolName"],
+        _ => &[],
+    };
+    for key in named {
+        if !fixed.get(*key).is_some_and(Value::is_string) {
+            fixed.insert((*key).into(), "".into());
+        }
+    }
+    if role == Some("assistant") {
+        // A reason a newer Pi wrote, or none: the answer is still the answer.
+        let known = fixed
+            .get("stopReason")
+            .is_some_and(|r| StopReason::deserialize(r).is_ok());
+        if !known {
+            fixed.insert("stopReason".into(), "stop".into());
+        }
+        if fixed.get("usage").is_some_and(|u| Usage::deserialize(u).is_err()) {
+            fixed.remove("usage");
+        }
+    }
+    serde_json::from_value(Value::Object(fixed)).unwrap_or_else(|_| message.clone())
 }
 
 /// The messages one entry contributes (Pi's `sessionEntryToContextMessages`).
 pub(crate) fn entry_messages(entry: &Entry) -> Vec<Message> {
     match entry {
-        Entry::Message(e) => vec![stored_message(&e.message)],
+        Entry::Message(e) => vec![stored_message(&e.message, iso_ms(&e.timestamp))],
         Entry::CustomMessage(e) => vec![Message::Custom(CustomMessage {
             custom_type: e.custom_type.clone(),
             content: e.content.clone().unwrap_or(UserContent::Blocks(Vec::new())),

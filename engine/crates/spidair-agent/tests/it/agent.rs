@@ -107,24 +107,53 @@ async fn parallel_tool_calls_keep_call_order() {
     );
 }
 
+/// `echo` with an argument schema of its own.
+struct EchoWith(serde_json::Value);
+
+impl Tool for EchoWith {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "echo".into(),
+            description: "mock echo".into(),
+            parameters: self.0.clone(),
+            ..ToolDef::default()
+        }
+    }
+
+    fn execute(&self, id: String, args: serde_json::Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        common::Echo.execute(id, args, ctx)
+    }
+}
+
 #[tokio::test]
-async fn a_null_for_an_optional_argument_reaches_the_tool_as_absent() {
+async fn a_null_for_an_optional_argument_reaches_the_tool_as_absent_and_a_meant_one_stays() {
     // A strict schema requires every property and allows null for the optional ones, so a model fills them with
-    // null. The tool sees the schema's own meaning of absence: the property is not there.
+    // null. The tool sees the schema's own meaning of absence: the property is not there. A null that means something
+    // (a nullable property, an object the schema does not describe) arrives as sent.
     let mock = Mock::new(vec![
         calls(vec![call(
             "c1",
             "echo",
-            json!({"x": null, "keep": 1, "nested": {"gone": null, "kept": "y"}, "list": [{"gone": null}]}),
+            json!({"x": null, "keep": 1, "nested": {"gone": null, "kept": "y"}, "list": [{"gone": null}],
+                "assignee": null, "patch": {"due": null}}),
         )]),
         text("done"),
     ]);
     let agent = agent(&mock);
+    let gone = json!({"type": "object", "properties": {"gone": {"type": "string"}, "kept": {"type": "string"}}});
+    agent.set_tools(vec![Arc::new(EchoWith(json!({"type": "object", "properties": {
+        "x": {"type": "string"}, "keep": {"type": "integer"}, "nested": gone,
+        "list": {"type": "array", "items": gone},
+        "assignee": {"type": ["string", "null"]}, "patch": {"type": "object"},
+    }})))]);
     agent.prompt(user("go")).await;
     let result = result_of(&agent, "c1");
     assert!(!result.is_error, "{}", result_text(&result));
     let seen: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
-    assert_eq!(seen, json!({"keep": 1, "nested": {"kept": "y"}, "list": [{}]}));
+    assert_eq!(
+        seen,
+        json!({"keep": 1, "nested": {"kept": "y"}, "list": [{}], "assignee": null, "patch": {"due": null}})
+    );
 }
 
 #[tokio::test]

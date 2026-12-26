@@ -255,9 +255,14 @@ impl PdfView {
                     left => format!("saved {count} marks · {left} on pages the PDF does not have"),
                 });
             }
-            Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the save failed".into())),
-            Err(e) => self.error = Some(e),
+            Ok(reply) => self.refuse(reply.error.unwrap_or_else(|| "the save failed".into())),
+            Err(e) => self.refuse(e),
         }
+    }
+
+    fn refuse(&mut self, why: String) {
+        self.refused = Some(why.clone());
+        self.error = Some(why);
     }
 }
 

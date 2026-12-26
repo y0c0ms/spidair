@@ -1033,3 +1033,45 @@ fn a_session_that_opens_is_readable_whatever_one_field_of_one_entry_holds() {
         }
     }
 }
+
+/// Messages that hold only `role` and `content` (one real session held 176 of them): the model still gets all of them.
+#[test]
+fn messages_that_miss_fields_still_reach_the_model() {
+    let path = temp_file("bare-messages");
+    let entry = |id: &str, parent: Option<&str>, message: Value| json!({"type": "message", "id": id, "parentId": parent, "timestamp": TS, "message": message});
+    write_session(
+        &path,
+        &[
+            entry("u1", None, json!({"role": "user", "content": "first"})),
+            entry(
+                "a1",
+                Some("u1"),
+                json!({"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "read", "arguments": {}}]}),
+            ),
+            entry(
+                "r1",
+                Some("a1"),
+                json!({"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": "out"}]}),
+            ),
+            entry(
+                "a2",
+                Some("r1"),
+                json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}], "api": "x",
+                    "provider": "p", "model": "m", "stopReason": "a reason of a newer Pi", "usage": {"input": "?"},
+                    "timestamp": "never"}),
+            ),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let sent = spidair_types::convert_to_llm(&session.build_context().unwrap().messages);
+    let roles: Vec<&str> = sent.iter().map(spidair_types::Message::role).collect();
+    assert_eq!(roles, ["user", "assistant", "toolResult", "assistant"]);
+    assert_eq!(sent[0].timestamp(), 1_795_824_001_000, "the entry's own time");
+    let Some(spidair_types::Message::Assistant(last)) = sent.last() else {
+        panic!("an answer");
+    };
+    assert_eq!(
+        (last.model.as_str(), last.stop_reason),
+        ("m", spidair_types::StopReason::Stop)
+    );
+}

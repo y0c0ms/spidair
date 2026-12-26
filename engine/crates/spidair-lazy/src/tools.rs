@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use spidair_types::{BoxFuture, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
+use spidair_types::{BoxFuture, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput, without_nulls};
 
 use crate::dispatch::{
     ENABLE_TOOL, TOOL_SEARCH, USE_TOOL, announcement, argument_problems, invalid_arguments, tool_arguments,
@@ -250,7 +250,7 @@ async fn run_loaded(shared: &Shared, call_id: String, args: &Value, ctx: ToolCon
         return Ok(failed(unknown_tool(name, &shared.loaded_names())));
     };
     let arguments = match tool_arguments(args.get("arguments")) {
-        Ok(arguments) => arguments,
+        Ok(arguments) => without_nulls(arguments, &dormant.def.parameters),
         Err(text) => return Ok(failed(text)),
     };
     match argument_problems(&dormant.def.parameters, &arguments) {

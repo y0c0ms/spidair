@@ -9,7 +9,7 @@ use spidair_types::{
 
 use crate::edit_diff::{Edit, apply_edits, apply_to_original, check_no_op_edits, edit_diff, normalize_to_lf};
 use crate::escape::resolve_old_text;
-use crate::{Body, check_cancel, finish, io_code, mutation, parse_args, path};
+use crate::{Body, check_cancel, finish, io_code, mutation, parse_args, path, save};
 
 /// Edits a file by text replacement.
 #[derive(Debug, Clone, Copy, Default)]
@@ -171,7 +171,7 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
     } else {
         apply_to_original(content, &replacements)
     };
-    if let Err(e) = tokio::fs::write(&abs, format!("{bom}{body}")).await {
+    if let Err(e) = save::save(abs.clone(), format!("{bom}{body}").into_bytes()).await {
         return Ok(Err(crate::io_text(&e, "open", &abs)));
     }
     check_cancel(ctx)?;
@@ -234,6 +234,31 @@ mod tests {
 
     fn edit1(old: &str, new: &str) -> Value {
         json!({"path": "f.txt", "edits": [{"oldText": old, "newText": new}]})
+    }
+
+    /// `edit` and `write` put a new file in the old one's place, so a write cut short leaves the old content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_and_write_replace_the_file_instead_of_emptying_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let ino = || std::fs::metadata(&file).unwrap().ino();
+        let first = ino();
+        assert!(!run(dir.path(), edit1("one", "two")).await.is_error);
+        let second = ino();
+        assert_ne!(second, first, "edit");
+        crate::WriteTool
+            .execute(
+                "c".into(),
+                json!({"path": "f.txt", "content": "three"}),
+                ctx(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(ino(), second, "write");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three");
     }
 
     /// The approval question shows this before the edit runs.

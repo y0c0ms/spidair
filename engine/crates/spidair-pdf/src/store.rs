@@ -578,6 +578,10 @@ fn check(original: &[u8], pdf: &Pdf, written: &[u8], marks: &[Annot]) -> Result<
     }
     let doc =
         Document::load_mem(written).map_err(|e| format!("the PDF was not changed: the new file does not read: {e}"))?;
+    // Bytes before `%PDF-` make the update's offsets wrong: a reader would have to rebuild the index of what was written.
+    if doc.xref_recovery == Some(XrefRecovery::Reconstructed) {
+        return fail("would have a damaged index");
+    }
     let back = read(&doc, &page_maps(&new));
     let pages = u32::try_from(new.pages().len()).unwrap_or(u32::MAX);
     let wanted: Vec<&Annot> = marks.iter().filter(|m| m.page < pages).collect();

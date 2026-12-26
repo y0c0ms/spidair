@@ -392,6 +392,70 @@ fn restore_reports_a_created_file_it_cannot_delete_as_an_error() {
         locked.join("made.txt").exists(),
         "the file it could not delete is still there"
     );
+    // The turn stays, so a second try can do what the first could not.
+    assert_eq!(cp.list().len(), 1, "the turn of a failed restore is kept");
+    let again = cp.restore(id, false).expect("second restore");
+    assert_eq!(again.errors, Vec::<String>::new());
+    assert!(!locked.join("made.txt").exists());
+}
+
+/// The agent edits a file and then puts a folder in its place (`rm out && mkdir out`): the turn still ends, the store still
+/// opens, and a rewind says which path it leaves alone.
+#[test]
+fn a_path_that_became_a_folder_does_not_turn_rewind_off() {
+    let fx = Fixture::new();
+    fx.write("out", "a file");
+    fx.write("other", "before");
+    let mut cp = fx.open();
+    cp.begin_turn("build").expect("begin");
+    fx.edit(&mut cp, "out", "changed");
+    fx.edit(&mut cp, "other", "after");
+    fs::remove_file(fx.root().join("out")).expect("remove");
+    fs::create_dir(fx.root().join("out")).expect("mkdir");
+    cp.finish_turn().expect("the turn ends");
+    let id = cp.begin_turn("next").expect("a next turn begins") - 1;
+    cp.finish_turn().expect("finish");
+    drop(cp);
+    let mut cp = fx.open();
+
+    let asked = cp.restore(id, false).expect("restore");
+    assert_eq!(asked.conflicts, ["out"]);
+    assert_eq!(fx.read("other").as_deref(), Some("after"), "nothing is written unasked");
+    let forced = cp.restore(id, true).expect("forced restore");
+    assert_eq!(forced.restored, ["other"]);
+    assert_eq!(forced.errors.len(), 1, "{forced:?}");
+    assert_eq!(fx.read("other").as_deref(), Some("before"));
+    assert_eq!(cp.list().len(), 2, "the turns are kept");
+    fs::remove_dir(fx.root().join("out")).expect("rmdir");
+    let done = cp.restore(id, true).expect("restore once the folder is gone");
+    assert_eq!(done.errors, Vec::<String>::new());
+    assert_eq!(fx.read("out").as_deref(), Some("a file"));
+}
+
+/// A script that was deleted comes back executable. A file that is still there keeps the mode it has now.
+#[cfg(unix)]
+#[test]
+fn a_deleted_file_comes_back_with_its_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::new();
+    let mode = |name: &str| fs::metadata(fx.root().join(name)).expect("meta").permissions().mode() & 0o777;
+    let set =
+        |name: &str, m: u32| fs::set_permissions(fx.root().join(name), fs::Permissions::from_mode(m)).expect("mode");
+    fx.write("gone.sh", "one");
+    fx.write("kept.sh", "one");
+    set("gone.sh", 0o751);
+    set("kept.sh", 0o751);
+    let mut cp = fx.open();
+    let id = cp.begin_turn("edit").expect("begin");
+    fx.edit(&mut cp, "gone.sh", "two");
+    fx.edit(&mut cp, "kept.sh", "two");
+    cp.finish_turn().expect("finish");
+    fs::remove_file(fx.root().join("gone.sh")).expect("remove");
+    set("kept.sh", 0o700);
+    cp.restore(id, true).expect("restore");
+    assert_eq!(fx.read("gone.sh").as_deref(), Some("one"));
+    assert_eq!(mode("gone.sh"), 0o751);
+    assert_eq!(mode("kept.sh"), 0o700);
 }
 
 /// The manifests of the restored turns are removed from disk: a reopened store lists only the turn that was kept.
