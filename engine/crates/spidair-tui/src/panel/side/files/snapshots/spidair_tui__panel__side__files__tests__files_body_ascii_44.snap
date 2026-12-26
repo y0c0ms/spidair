@@ -1,0 +1,20 @@
+---
+source: crates/spidair-tui/src/panel/side/files/tests.rs
+expression: "screen(&render(&mut v, 44, 16))"
+---
+ 1 * session   2 # /   3 ^ docs       + pin
+/>work>spidair-dev>engine
+/ search in engine         Names   Contents
+[ ] changed only                  sort: name
+────────────────────────────────────────────
+  ..
+> d docs
+v d src
+    . lib.go
+    . main.rs
+~ . Cargo.toml                             M
+  . config.yaml
+  . photo.png
+ enter open   @ attach
+enter open · / search · ctrl+p anywhere · s…
++ or alt+p pins · . session · c changed · s…
