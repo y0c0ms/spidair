@@ -15,7 +15,7 @@ use crate::interactive_pty::{Harness, MODEL};
 use crate::night_sessions_kill::{complete_lines, request_with, the_session_file, wait_for_file};
 
 /// A harness whose folder has one session, made by a first run of the binary: `first prompt` and its answer.
-fn harness_with_session(then: &[&str]) -> (Harness, PathBuf) {
+pub(crate) fn harness_with_session(then: &[&str]) -> (Harness, PathBuf) {
     let replies = std::iter::once("first answer").chain(then.iter().copied());
     let h = Harness::new(replies.map(|text| Reply::Text(text.into())).collect());
     let mut term = h.spawn(&[]);

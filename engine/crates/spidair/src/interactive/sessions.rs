@@ -16,7 +16,7 @@ use spidair_types::{AgentEvent, Error, Message, Result, ThinkingLevel};
 use tokio::sync::oneshot;
 
 use super::{Controls, NO_FILE, deliver_owed, lock_state, loop_host};
-use crate::cmd_session::Branch;
+use crate::cmd_session::{Branch, prompt_text};
 use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
 use crate::resume_host;
@@ -239,8 +239,8 @@ impl Controls {
         session_lookup::find(&dir, &self.agent_dir.join("sessions"), id)
     }
 
-    /// The session file at `path` replaces the conversation, as `/resume` does (a sesync session imported from the
-    /// `/resume` panel's sesync tab is opened this way).
+    /// The session file at `path` replaces the conversation: the file of a `/resume` row, or the copy of a sesync session
+    /// imported from the panel's sesync tab.
     pub(super) async fn open_session(&self, path: &Path) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -547,25 +547,30 @@ impl Controls {
     }
 }
 
-/// The text of a user prompt without the workspace brief the engine appended to the session's first prompt (see
-/// `spidair_brief::add_brief`): the editor gets what the user typed. The cut is the transcript's rule (`brief::split`).
-fn prompt_text(stored: &str) -> &str {
-    const BRIEF_OPEN: &str = "\n\n<workspace>\n";
-    if !stored.trim_end().ends_with("</workspace>") {
-        return stored;
-    }
-    stored.rfind(BRIEF_OPEN).map_or(stored, |at| &stored[..at])
-}
-
 /// What the `/resume` panel's read needs: the agent directory, this folder and the clock (sesync's state is read when
 /// it is on this machine).
 pub(super) fn resume_reads(controls: &Controls) -> resume_host::Reads {
     resume_host::Reads {
         agent_dir: controls.agent_dir.clone(),
+        own_dir: controls.sessions_dir(),
         cwd: controls.cwd(),
         sesync: true,
         now: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     }
+}
+
+/// The Resume panel's rename of a session. The session of this run is named through its own handle, which then knows the
+/// name; any other one through its file.
+pub(super) fn rename_session(controls: &Controls, id: String, path: PathBuf, name: String) {
+    let own = controls.session.as_ref().filter(|shared| lock(shared).path() == path);
+    let Some(shared) = own else {
+        return resume_host::spawn_rename(resume_reads(controls), id, path, name, controls.ui.clone());
+    };
+    let result = lock(shared)
+        .set_session_name(&name)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    controls.ui.send(UiRequest::ResumeRenamed { path, name, result }).ok();
 }
 
 /// The Resume panel's delete of a sesync session: through sesync's own store, then the panel learns the outcome.

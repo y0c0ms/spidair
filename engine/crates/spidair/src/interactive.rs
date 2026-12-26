@@ -104,7 +104,7 @@ use self::jobs_host::{reply_run, stop_run};
 use self::money_question::{Attendance, keep_unsent, may_send};
 use self::opening::while_loading;
 use self::restart_host::{restart_command, restart_failed};
-use self::sessions::{delete_sesync_session, resume_reads};
+use self::sessions::{delete_sesync_session, rename_session, resume_reads};
 
 /// How often the footer's live values are fed when nothing else changed them (the usage wait note, the swarm count).
 const FEED_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1626,18 +1626,17 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         }
         AppCommand::NewSession => controls.new_session().await,
         AppCommand::Resume(id) => controls.resume(&id).await,
+        AppCommand::ResumeFile(path) => controls.open_session(&path).await,
         AppCommand::ResumeData => resume_host::spawn(resume_reads(controls), controls.ui.clone()),
         AppCommand::SkillsData
         | AppCommand::SkillsSet { .. }
         | AppCommand::SkillsRefresh
         | AppCommand::SkillsInstall { .. } => skills_command(controls, &command),
         AppCommand::DeleteSession { id, path } => {
-            let result = resume_host::delete(&controls.agent_dir, &id, &path);
+            let result = resume_host::delete(&controls.agent_dir, controls.sessions_dir().as_deref(), &id, &path);
             controls.ui.send(UiRequest::ResumeDeleted { path, result }).ok();
         }
-        AppCommand::RenameSession { id, path, name } => {
-            resume_host::spawn_rename(controls.agent_dir.clone(), id, path, name, controls.ui.clone());
-        }
+        AppCommand::RenameSession { id, path, name } => rename_session(controls, id, path, name),
         AppCommand::ResumePreview { path, tool } => {
             crate::resume_preview::spawn(path, tool, controls.ui.clone());
         }

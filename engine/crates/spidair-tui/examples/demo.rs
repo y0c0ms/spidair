@@ -122,6 +122,7 @@ async fn play(script: Script, speed: f64, tx: &UnboundedSender<AgentEvent>) {
 }
 
 /// The fake agent's answer to `cmd`; `false` on quit.
+#[expect(clippy::too_many_lines, reason = "one arm per command: a list, not logic")]
 fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<UiRequest>) -> bool {
     match cmd {
         AppCommand::Prompt(t) | AppCommand::Steer(t) | AppCommand::FollowUp(t) | AppCommand::Continuation(t) => {
@@ -141,6 +142,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         }
         AppCommand::NewSession
         | AppCommand::Resume(_)
+        | AppCommand::ResumeFile(_)
         | AppCommand::ResumeData
         | AppCommand::DeleteSession { .. }
         | AppCommand::RenameSession { .. }

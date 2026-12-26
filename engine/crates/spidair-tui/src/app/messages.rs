@@ -161,8 +161,11 @@ pub enum AppCommand {
     ExternalEditor,
     /// `/new`: a fresh session for this directory; the transcript and the conversation start over.
     NewSession,
-    /// `/resume`: switch to the session with this id.
+    /// The welcome's Resume row: switch to the session of this folder with this id.
     Resume(String),
+    /// `/resume`, Enter on a row: switch to the session file the row was read from. The path, not the id: a copied or
+    /// imported file keeps its id, so two folders may hold the same one.
+    ResumeFile(PathBuf),
     /// `/resume`: read the sessions (of this folder, of the machine) and sesync's, and send them back as
     /// [`UiRequest::SetResume`]. The panel asks as it opens.
     ResumeData,

@@ -181,9 +181,12 @@ mod tests {
         std::fs::write(&log, "spidair: earlier line\n").unwrap();
         append(&log, "spidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom");
         let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            text,
-            "spidair: earlier line\nspidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom\n"
+        // The report has its time and its process before it, as every line of the log.
+        let report = text.strip_prefix("spidair: earlier line\n").unwrap();
+        assert!(
+            report.ends_with("] spidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom\n")
+                && report.lines().count() == 1,
+            "{text}"
         );
     }
 }

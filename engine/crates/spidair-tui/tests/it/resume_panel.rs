@@ -284,20 +284,20 @@ fn j_k_g_and_capital_g_move_until_a_filter_is_typed() {
     press(&mut app, KeyCode::Char('j'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c5-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
     );
     let mut app = self::app(data(), "");
     press(&mut app, KeyCode::Char('G'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c6-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c6-proj", "/work/proj")))
     );
     let mut app = self::app(data(), "");
     press(&mut app, KeyCode::Char('G'));
     press(&mut app, KeyCode::Char('g'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c4-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
     // Once a filter is typed, `j` is one of its letters.
     let mut app = self::app(data(), "");
@@ -316,7 +316,7 @@ fn the_wheel_moves_the_selection() {
     }
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c7-docs".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c7-docs", "/work/other")))
     );
 }
 
@@ -334,7 +334,7 @@ fn the_wheel_moves_the_selection_back_up() {
     app.handle_terminal(Event::Mouse(up), Instant::now());
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c5-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
     );
 }
 
@@ -497,7 +497,7 @@ fn esc_cancels_the_rename_and_changes_nothing() {
     assert!(app.overlay_open(), "esc ends the edit, not the panel");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c4-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
 }
 
@@ -707,7 +707,7 @@ fn a_click_selects_the_row_under_the_pointer() {
     click(&mut app, 110, first_row, MouseButton::Left);
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c5-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
     );
 }
 
@@ -721,6 +721,6 @@ fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
     press(&mut app, KeyCode::Char('n'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("01a2b3c4-proj".into()))
+        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
 }

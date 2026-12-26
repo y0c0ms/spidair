@@ -13,7 +13,7 @@ mod normalize;
 mod recall;
 
 pub use headless::{HeadlessInput, KEEP_TOKENS, headless_summary, pi_context_tokens, pi_cut_index, pi_message_tokens};
-pub use index::{Hit, RecallIndex, counted_entry};
+pub use index::{Hit, RecallIndex, counted_entry, index_path};
 pub use recall::{RecallTool, SessionFile};
 
 /// One session entry handed to compaction. `n` = the entry's `#N` ref ([`counted_entry`]'s numbering: the position

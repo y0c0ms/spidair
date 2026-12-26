@@ -165,10 +165,10 @@ pub(crate) fn fork(
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Message(m) => match &m.message {
-                    // Without the voice note: it is no part of what is forked from.
+                    // Without the voice note and the workspace brief: neither is part of what is forked from.
                     Message::User(u) => Some((
                         m.parent_id.clone(),
-                        spidair_types::without_voice_note(&u.content.text()).to_owned(),
+                        prompt_text(spidair_types::without_voice_note(&u.content.text())).to_owned(),
                     )),
                     _ => None,
                 },
@@ -220,6 +220,16 @@ pub(crate) fn clone_session(
         }),
         Err(e) => notify(ui, format!("Clone not created: {e}"), Level::Error),
     }
+}
+
+/// The text of a user prompt without the workspace brief the engine appended to the session's first prompt (see
+/// `spidair_brief::add_brief`): the editor gets what the user typed. The cut is the transcript's rule (`brief::split`).
+pub(crate) fn prompt_text(stored: &str) -> &str {
+    const BRIEF_OPEN: &str = "\n\n<workspace>\n";
+    if !stored.trim_end().ends_with("</workspace>") {
+        return stored;
+    }
+    stored.rfind(BRIEF_OPEN).map_or(stored, |at| &stored[..at])
 }
 
 /// The path to `leaf` written into a new file next to the session's.
@@ -467,6 +477,25 @@ mod tests {
             session.append_message(Message::User(UserMessage::new(*t))).unwrap();
         }
         Arc::new(Mutex::new(session))
+    }
+
+    #[tokio::test]
+    async fn a_fork_of_the_first_prompt_leaves_the_workspace_brief_out_of_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = "read notes.md\n\nand sum it up";
+        let shared = shared_with(
+            dir.path(),
+            &[&format!("{typed}\n\n<workspace>\nnotes.md:\nthe notes\n</workspace>")],
+        );
+        let (ui, mut rx) = unbounded_channel();
+        let (given, mut got) = unbounded_channel();
+        fork(&ui, Some(&shared), move |b| given.send(b).unwrap());
+        let Some(UiRequest::Select { reply, .. }) = rx.recv().await else {
+            panic!("the message list");
+        };
+        reply.send(Some(0)).unwrap();
+        let branch = got.recv().await.expect("the fork is handed over");
+        assert_eq!(branch.editor.as_deref(), Some(typed));
     }
 
     #[test]

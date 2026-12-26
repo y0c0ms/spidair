@@ -262,3 +262,46 @@ async fn a_list_cleared_after_its_last_result_does_not_come_back_to_the_tab() {
     relay.push_todo();
     assert_eq!(tab_lists(&mut ui), [spidair_todo::TodoState::default()]);
 }
+
+/// The next answer to a rename: the session's file and whether it was named.
+async fn next_renamed(ui: &mut UnboundedReceiver<UiRequest>) -> (PathBuf, Result<(), String>) {
+    loop {
+        if let Some(UiRequest::ResumeRenamed { path, result, .. }) = ui.recv().await {
+            return (path, result);
+        }
+    }
+}
+
+/// Ctrl+R in `/resume`: the open session is named through its own handle, any other one through its file. Either way the panel is
+/// told.
+#[tokio::test]
+async fn a_rename_in_the_panel_names_the_open_session_and_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = Session::create(dir.path(), dir.path()).unwrap();
+    chat(&mut other, &["elsewhere", "ok"]);
+    let mut open = Session::create(dir.path(), dir.path()).unwrap();
+    chat(&mut open, &["here", "ok"]);
+    let of = |s: &Session| (s.id().to_owned(), s.path().to_owned());
+    let (other_row, open_row) = (of(&other), of(&open));
+    drop(other);
+    let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(open));
+    for ((id, path), name) in [(open_row.clone(), "this one"), (other_row.clone(), "that one")] {
+        let command = AppCommand::RenameSession {
+            id,
+            path: path.clone(),
+            name: name.to_owned(),
+        };
+        assert!(apply(&controls, command).await);
+        let told = tokio::time::timeout(std::time::Duration::from_secs(10), next_renamed(&mut ui)).await;
+        assert_eq!(told.expect("the panel is told"), (path, Ok(())));
+    }
+    let named = |shared: &Session| shared.session_name().unwrap();
+    assert_eq!(
+        named(&lock(controls.session.as_ref().unwrap())).as_deref(),
+        Some("this one")
+    );
+    assert_eq!(
+        named(&Session::open(&other_row.1).unwrap()).as_deref(),
+        Some("that one")
+    );
+}

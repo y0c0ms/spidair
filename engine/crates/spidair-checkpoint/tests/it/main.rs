@@ -3,4 +3,5 @@
 
 mod git;
 mod hook;
+mod panes;
 mod store;

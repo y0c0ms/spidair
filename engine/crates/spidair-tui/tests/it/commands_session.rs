@@ -118,7 +118,9 @@ fn enter_opens_the_selected_session_and_closes() {
     app.handle_ui(UiRequest::SetResume(Box::new(resume_data())), Instant::now());
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("aa11-newest".into()))
+        Some(AppCommand::ResumeFile(
+            "/agent/sessions/--work-proj--/2026-11-20T10-00-00-000Z_aa11-newest.jsonl".into()
+        ))
     );
     assert!(!app.overlay_open(), "the panel closes on the chosen session");
 }
@@ -136,7 +138,9 @@ fn typing_filters_the_list_while_it_listens() {
     assert!(!screen.contains("fix the parser"), "{screen}");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Resume("bb22-middle".into()))
+        Some(AppCommand::ResumeFile(
+            "/agent/sessions/--work-proj--/2026-11-20T10-00-00-000Z_bb22-middle.jsonl".into()
+        ))
     );
 }
 

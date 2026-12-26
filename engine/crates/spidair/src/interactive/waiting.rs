@@ -21,7 +21,9 @@ const STATUS: &str = "waiting";
 /// What the operator waits for while `command` runs; `None` for a command that reads nothing big.
 pub(super) fn reason(command: &AppCommand) -> Option<&'static str> {
     match command {
-        AppCommand::Resume(_) | AppCommand::ResumeImport { .. } => Some("Opening the session"),
+        AppCommand::Resume(_) | AppCommand::ResumeFile(_) | AppCommand::ResumeImport { .. } => {
+            Some("Opening the session")
+        }
         AppCommand::Tree => Some("Reading the session's tree"),
         AppCommand::TreeTo(_) => Some("Moving in the session's tree"),
         AppCommand::Fork | AppCommand::Clone => Some("Reading the session"),
@@ -121,6 +123,10 @@ mod tests {
     #[test]
     fn a_command_that_reads_much_says_what_it_does() {
         assert_eq!(reason(&AppCommand::Resume("id".into())), Some("Opening the session"));
+        assert_eq!(
+            reason(&AppCommand::ResumeFile("s.jsonl".into())),
+            Some("Opening the session")
+        );
         assert_eq!(reason(&AppCommand::Tree), Some("Reading the session's tree"));
         assert_eq!(
             reason(&AppCommand::TreeTo("id".into())),

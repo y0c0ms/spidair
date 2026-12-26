@@ -369,8 +369,8 @@ impl RecallIndex {
     }
 }
 
-/// `abc.jsonl` -> `abc.jsonl.recall` in the same directory.
-fn index_path(session: &Path) -> PathBuf {
+/// The index file of a session file: `abc.jsonl` -> `abc.jsonl.recall` in the same directory.
+pub fn index_path(session: &Path) -> PathBuf {
     let mut p = session.as_os_str().to_owned();
     p.push(".recall");
     p.into()

@@ -93,6 +93,7 @@ mod resume_copy_replay;
 mod resume_folder_pty;
 mod resume_keeps_cache;
 mod resume_load;
+mod resume_rows_pty;
 mod rewind_tui;
 mod role_bash_e2e;
 mod rpc_cli;
