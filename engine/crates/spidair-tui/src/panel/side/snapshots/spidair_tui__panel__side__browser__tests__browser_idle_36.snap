@@ -1,0 +1,16 @@
+---
+source: crates/spidair-tui/src/panel/side/browser.rs
+expression: text(&buf)
+---
+                 ┃  B Browser  B  »
+                 ┃ ─────────────────
+                 ┃  ←  →  r  +   Se…
+                 ┃ Type a URL above
+                 ┃ (F6) to open the
+                 ┃ browser.
+                 ┃
+                 ┃
+                 ┃
+                 ┃ p/F6 url · ctrl+…
+                 ┃ ─────────────────
+                 ┃ alt+0 settings ·…
