@@ -25,9 +25,15 @@ const TYPING_PAUSE: Duration = Duration::from_secs(1);
 
 impl App {
     /// The key as the text it types: on Windows a character that `AltGr` made (reported as Ctrl+Alt) is the character,
-    /// unless its chord is bound (see [`keys::altgr_text_key`]). Elsewhere the key is unchanged.
+    /// unless its chord is bound (see [`keys::altgr_text_key`]). The byte `0x08`, which some terminals send for Backspace
+    /// and is read as Ctrl+H, is Backspace in every text field, unless ctrl+h is bound. Elsewhere the key is unchanged.
     pub(super) fn typed_key(&self, key: KeyEvent) -> KeyEvent {
         let bound = self.keymap.action(key).is_some() || keys::panel_bound(key);
+        let ctrl_h = key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL;
+        // The program in the Jobs shell gets the byte as it was sent.
+        if ctrl_h && !bound && !self.side.takes_quit_keys() {
+            return KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, key.kind);
+        }
         keys::altgr_text_key(key, cfg!(windows), bound)
     }
 

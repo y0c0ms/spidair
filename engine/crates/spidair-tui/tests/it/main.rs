@@ -14,6 +14,7 @@ mod app;
 mod approval;
 mod ask_card;
 mod ask_dialog;
+mod backspace_byte;
 mod boot_first_frame;
 mod boot_player;
 mod chat_scroll;
