@@ -168,6 +168,43 @@ async fn the_model_launches_a_builtin_worker_by_name_and_by_alias() {
     assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
 }
 
+/// A child's prompt cache lives 5 min; an agent file that says `cache: long` gets 1 h, for a worker that waits on its
+/// builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_has_the_cache_lifetime_its_agent_file_asks_for() {
+    let route = |body: &Value| match (role(body).as_str(), turns(body)) {
+        ("parent", 0) => call(
+            "subagent",
+            &json!({"tasks": [
+                {"agent": "patient", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-one look"},
+                {"agent": "quick", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-two look"}
+            ]}),
+        ),
+        ("parent", _) => Reply::Text("PARENT-FINAL".into()),
+        _ => Reply::Text("REPORT".into()),
+    };
+    let env = Env::new(route, &json!({"mode": "lead"})).await;
+    for (name, cache) in [("patient", "cache: long\n"), ("quick", "")] {
+        let md = format!("---\nname: {name}\ndescription: {name}\ntools: bash\n{cache}---\nYou are {name}.\n");
+        std::fs::write(env.agent_dir.join("agents").join(format!("{name}.md")), md).unwrap();
+    }
+
+    let fin = env.spidair_with(ARGS, INTERACTIVE);
+    assert!(
+        fin.success,
+        "spidair failed\nstderr: {}\nstdout: {}",
+        fin.stderr, fin.stdout
+    );
+
+    let bodies = env.mock.requests();
+    for (child, long) in [("worker-one", true), ("worker-two", false)] {
+        let body = bodies.iter().find(|b| role(b) == child).expect("the child never asked");
+        let body = body.to_string();
+        assert!(body.contains("cache_control"), "{body}");
+        assert_eq!(body.contains(r#""ttl":"1h""#), long, "{child}: {body}");
+    }
+}
+
 /// The repository ships a `worker.md` of its own and a `helper.md` that asks for every MCP server. Without a saved
 /// `/trust` the built-in stays the built-in, and the list the model reads says what was left out; with it the
 /// repository's worker runs.

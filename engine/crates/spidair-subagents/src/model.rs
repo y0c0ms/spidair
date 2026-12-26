@@ -70,6 +70,10 @@ pub struct AgentDef {
     pub inherit_project_context: bool,
     /// Whether the child loads the skills.
     pub inherit_skills: bool,
+    /// `cache: long`: the child's prompt cache lives 1 h, not 5 min. For an agent whose runs wait longer than 5 min on
+    /// their jobs, which otherwise pays for its whole prompt again after each wait. A 1 h write costs more, so it is not
+    /// the default.
+    pub long_cache: bool,
     /// The frontmatter `runner:` block of an agent that runs an external CLI (`runner: type: external-cli`), as the file
     /// writes it. `Some` means this engine cannot run the agent: it needs the adapter for `claude`, `codex` or
     /// `cursor-agent` that [`crate::child`] does not have.

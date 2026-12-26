@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- budgets: a new prompt no longer pays again for the runs of earlier prompts; `--session-max-*` alone bounds subagents too; a budget `delta` on an axis without a limit is refused instead of capping the run at the delta; an agent file can say `cache: long` to keep its prompt cached for 1 h while it waits on builds (engine/rescue-budgets)
 - guard: `git checkout <file>`, `./` and `:/`, `git rebase -x` with a destructive command, `kill -9 -1` and PowerShell `Remove-Item -Recurse` are asked about; a session grant no longer covers a command with a line break (engine/rescue-guard).
 - guard: fewer false refusals (`jq .key`, `find -name '*.env'`, `cp .env.example .env`, reading `~/.ssh/config`, `git commit -am`, a `cd` before commands that only read the agent's files) (engine/rescue-guard).
 - sessions: `/resume` lists the sessions of a configured `sessionDir`; Enter on a row opens that row's file, also when another folder holds a session with the same id; `/fork` of the first prompt no longer puts the workspace brief in the editor; two spidairs that open one session at the same moment both open it; a new name given in `/resume` to the open session is known to it at once (engine/rescue-sessions)

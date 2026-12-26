@@ -11,6 +11,8 @@ use crate::meter::{Kind, Meter, Notice, Status};
 pub struct Budget {
     run: Meter,
     session: Meter,
+    /// What the children had spent when the run began: earlier runs paid for it, so the run scope does not count it.
+    before: Commitment,
 }
 
 impl Budget {
@@ -21,7 +23,23 @@ impl Budget {
 
     /// Starts a new run (a new user prompt): the run meter is reset, the session meter keeps its totals.
     pub fn start_run(&mut self) {
+        self.start_run_after(Commitment::default());
+    }
+
+    /// [`Budget::start_run`] when the children have spent `spent` already (see [`crate::Commitments::spent`]): the run
+    /// scope counts only what is committed beyond that, which is the open allocations and the spend from now on. The
+    /// session scope counts everything.
+    pub fn start_run_after(&mut self, spent: Commitment) {
         self.run = Meter::default();
+        self.before = spent;
+    }
+
+    /// The part of `committed` that the current run pays for.
+    fn of_this_run(&self, committed: &Commitment) -> Commitment {
+        Commitment {
+            tokens: committed.tokens.saturating_sub(self.before.tokens),
+            cost_usd: (committed.cost_usd - self.before.cost_usd).max(0.0),
+        }
     }
 
     /// The meter of the current run.
@@ -68,11 +86,11 @@ impl Budget {
         session_limits: &Limits,
         committed: &Commitment,
     ) -> Result<(), String> {
-        for (scope, meter, limits) in [
-            ("run", &self.run, run_limits),
-            ("session", &self.session, session_limits),
+        for (scope, meter, limits, committed) in [
+            ("run", &self.run, run_limits, self.of_this_run(committed)),
+            ("session", &self.session, session_limits, *committed),
         ] {
-            if let Status::Exceeded(n) = meter.with_commitment(committed).check(limits) {
+            if let Status::Exceeded(n) = meter.with_commitment(&committed).check(limits) {
                 return Err(format!("{scope} {}", n.message));
             }
         }
@@ -101,14 +119,24 @@ impl Budget {
 
     /// [`Budget::remaining`] with `committed` counted as spent (see [`crate::Commitments`]).
     pub fn remaining_with(&self, limits: &Limits, committed: &Commitment) -> Limits {
-        Limits {
-            max_turns: limits.max_turns.map(|n| n.saturating_sub(self.run.turns())),
-            max_tokens: limits
-                .max_tokens
-                .map(|n| n.saturating_sub(self.run.tokens().saturating_add(committed.tokens))),
-            max_cost_usd: limits
-                .max_cost_usd
-                .map(|n| (n - self.run.cost_usd() - committed.cost_usd).max(0.0)),
-        }
+        left(&self.run, limits, &self.of_this_run(committed))
+    }
+
+    /// [`Budget::remaining_with`] in the session scope: what is left of the session limits `limits`.
+    pub fn session_remaining_with(&self, limits: &Limits, committed: &Commitment) -> Limits {
+        left(&self.session, limits, committed)
+    }
+}
+
+/// What `meter` leaves of `limits` with `committed` counted as spent.
+fn left(meter: &Meter, limits: &Limits, committed: &Commitment) -> Limits {
+    Limits {
+        max_turns: limits.max_turns.map(|n| n.saturating_sub(meter.turns())),
+        max_tokens: limits
+            .max_tokens
+            .map(|n| n.saturating_sub(meter.tokens().saturating_add(committed.tokens))),
+        max_cost_usd: limits
+            .max_cost_usd
+            .map(|n| (n - meter.cost_usd() - committed.cost_usd).max(0.0)),
     }
 }

@@ -218,12 +218,12 @@ fn charge(node: &RunNode) -> Commitment {
     }
 }
 
-/// What the runs this process started have committed, in total (see [`charge`]).
-fn committed(registry: &Registry) -> Commitment {
+/// What the runs this process started have committed or spent (`of` each), in total.
+fn total(registry: &Registry, of: fn(&RunNode) -> Commitment) -> Commitment {
     registry
         .snapshot()
         .iter()
-        .map(charge)
+        .map(of)
         .fold(Commitment::default(), |sum, c| Commitment {
             tokens: sum.tokens.saturating_add(c.tokens),
             cost_usd: sum.cost_usd + c.cost_usd,
@@ -309,8 +309,9 @@ fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
 /// The environment variable of the prompt-cache lifetime the engine reads (`setup::long_retention`).
 const CACHE_RETENTION_ENV: &str = "PI_CACHE_RETENTION";
 
-/// The environment of a child process: its spawn depth, its run id, its limits and the depth limit of its tree.
-fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(String, String)> {
+/// The environment of a child process: its spawn depth, its run id, its limits and the depth limit of its tree, and how
+/// long its prompt cache lives (`long_cache`, see [`AgentDef::long_cache`]).
+fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32, long_cache: bool) -> Vec<(String, String)> {
     let budget = serde_json::to_string(limits).unwrap_or_default();
     vec![
         (DEPTH_ENV.to_owned(), depth.to_string()),
@@ -318,8 +319,12 @@ fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(Str
         (BUDGET_ENV.to_owned(), budget),
         (LIMIT_ENV.to_owned(), tree_limit.to_string()),
         // A child's turns come seconds apart: the 5 min prompt cache, whatever the parent's session chose (1 h writes cost
-        // 2x). `PI_CACHE_RETENTION=short` pins it over any session choice or setting (see `setup::long_retention`).
-        (CACHE_RETENTION_ENV.to_owned(), "short".to_owned()),
+        // 2x). `PI_CACHE_RETENTION=short` pins it over any session choice or setting (see `setup::long_retention`). An
+        // agent that waits long on its jobs says `cache: long`.
+        (
+            CACHE_RETENTION_ENV.to_owned(),
+            if long_cache { "long" } else { "short" }.to_owned(),
+        ),
     ]
 }
 
@@ -615,7 +620,9 @@ impl Runner {
     /// The commitments of this process's runs as the budget checks read them (see [`Commitments`]).
     pub fn track_commitments(&self, commitments: &Commitments) {
         let registry = Arc::clone(&self.registry);
-        commitments.set(move || committed(&registry));
+        commitments.set(move || total(&registry, charge));
+        let registry = Arc::clone(&self.registry);
+        commitments.set_spent(move || total(&registry, spent_of));
     }
 
     /// What run `id` has committed to its parent now (see [`charge`]); zero for an unknown run.
@@ -1192,7 +1199,8 @@ impl Runner {
         // The budget first: a run whose allocation is spent starts no child. Then the limits and ids (see `spawn_env`),
         // and the broker variable: empty when the hook gives none, an empty one and not an inherited one.
         let (budget, spent) = self.prompt_limits(id)?;
-        let mut env = spawn_env(self.budget.depth() + 1, id, &budget, self.budget.limit());
+        let depth = self.budget.depth() + 1;
+        let mut env = spawn_env(depth, id, &budget, self.budget.limit(), run.def.long_cache);
         env.push((MCP_BROKER_ENV.to_owned(), String::new()));
         let setup = match &self.child_hook {
             Some(hook) => hook(&run.def).await,
@@ -1757,11 +1765,13 @@ mod tests {
 
     #[test]
     fn spawn_env_pins_the_child_cache_to_five_minutes() {
-        let env = spawn_env(2, "run-0000000b", &Limits::NONE, 2);
-        assert!(
-            env.contains(&(CACHE_RETENTION_ENV.to_owned(), "short".to_owned())),
-            "{env:?}"
-        );
+        for (long_cache, retention) in [(false, "short"), (true, "long")] {
+            let env = spawn_env(2, "run-0000000b", &Limits::NONE, 2, long_cache);
+            assert!(
+                env.contains(&(CACHE_RETENTION_ENV.to_owned(), retention.to_owned())),
+                "{env:?}"
+            );
+        }
     }
 
     #[test]
@@ -1771,14 +1781,14 @@ mod tests {
             max_tokens: None,
             max_cost_usd: Some(0.25),
         };
-        let env = spawn_env(3, "run-0000000a", &limits, 2);
+        let env = spawn_env(3, "run-0000000a", &limits, 2, false);
         assert_eq!(env[0], (DEPTH_ENV.to_owned(), "3".to_owned()));
         assert_eq!(env[1], (RUN_ENV.to_owned(), "run-0000000a".to_owned()));
         assert_eq!(env[2].0, BUDGET_ENV);
         let back: Limits = serde_json::from_str(&env[2].1).unwrap();
         assert_eq!(back, limits);
         assert_eq!(env[3], (LIMIT_ENV.to_owned(), "2".to_owned()));
-        let none: Limits = serde_json::from_str(&spawn_env(1, "r", &Limits::NONE, 2)[2].1).unwrap();
+        let none: Limits = serde_json::from_str(&spawn_env(1, "r", &Limits::NONE, 2, false)[2].1).unwrap();
         assert_eq!(none, Limits::NONE);
     }
 
@@ -2774,6 +2784,25 @@ mod tests {
             assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
         }
         assert_eq!(commitments.get().cost_usd, 1.25);
+    }
+
+    /// What the runs spent is told apart from what they still hold: a new prompt of the parent counts only the latter.
+    #[tokio::test]
+    async fn the_spend_of_the_runs_is_reported_apart_from_what_they_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        let held = Limits {
+            max_tokens: Some(1000),
+            ..Limits::NONE
+        };
+        let id = r.launch_with(req("ask", dir.path()), held).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        let spent = r.registry().get(&id).unwrap().spent_tokens();
+        assert!(spent > 0 && spent < 1000, "{spent}");
+        assert_eq!(commitments.spent().tokens, spent);
+        assert_eq!(commitments.get().tokens, 1000);
     }
 
     /// A run that spent $2.00: half of $4.00 is no reason for a notice, 80 % of $2.50 is, and $2.00 is all of it.

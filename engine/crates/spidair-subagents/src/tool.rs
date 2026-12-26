@@ -395,11 +395,15 @@ fn set_axes(next: &mut Limits, set: AllocationArg, node: &RunNode) -> std::resul
 
 /// Adds `delta` to the axes it names on `next`; an allocation below zero is refused.
 fn add_delta(next: &mut Limits, delta: DeltaArg) -> std::result::Result<(), String> {
+    // A delta changes a limit there is: counted from zero, "more" would cap a run that had none, below what it spent.
+    let none = |axis: &str| {
+        format!("the run has no {axis} limit, so there is nothing to change by a delta: set one with budget")
+    };
     if let Some(by) = delta.tokens {
-        next.max_tokens = Some(shifted(next.max_tokens.unwrap_or(0), by)?);
+        next.max_tokens = Some(shifted(next.max_tokens.ok_or_else(|| none("token"))?, by)?);
     }
     if let Some(by) = delta.cost {
-        let cost = next.max_cost_usd.unwrap_or(0.0) + by;
+        let cost = next.max_cost_usd.ok_or_else(|| none("cost"))? + by;
         if !cost.is_finite() || cost < 0.0 {
             return Err(format!("a delta of ${by:.2} would take the cost allocation below zero"));
         }
@@ -3427,8 +3431,15 @@ mod tests {
         };
         r.registry().apply(&id, &spend).unwrap();
         for (change, want) in [
-            // an axis without a limit counts as zero for a delta
-            (json!({"delta": {"tokens": 500}}), Ok("tokens 10/500")),
+            // an axis without a limit has nothing a delta could change
+            (
+                json!({"delta": {"tokens": 500}}),
+                Err("the run has no token limit, so there is nothing to change by a delta: set one with budget"),
+            ),
+            (
+                json!({"delta": {"cost": 0.5}}),
+                Err("the run has no cost limit, so there is nothing to change by a delta: set one with budget"),
+            ),
             (
                 json!({"budget": {"tokens": 1000, "cost": 1.0}}),
                 Ok("tokens 10/1000 · cost $0.50/$1.00"),

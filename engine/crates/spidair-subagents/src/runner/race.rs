@@ -744,7 +744,7 @@ async fn two_launches(launch: fn(&Arc<Runner>, LaunchRequest) -> Result<RunId>) 
 /// What a parent with 1,000 tokens for its runs has left.
 fn rest_of(runner: &Arc<Runner>) -> Remaining {
     let registry = Arc::clone(&runner.registry);
-    Arc::new(move || tokens(1_000_u64.saturating_sub(committed(&registry).tokens)))
+    Arc::new(move || tokens(1_000_u64.saturating_sub(total(&registry, charge).tokens)))
 }
 
 #[test]

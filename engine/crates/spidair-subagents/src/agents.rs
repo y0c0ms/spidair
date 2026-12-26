@@ -127,6 +127,13 @@ fn set(def: &mut AgentDef, key: &str, value: &str) -> std::result::Result<(), St
         }
         "inheritProjectContext" => def.inherit_project_context = boolean(key, value)?,
         "inheritSkills" => def.inherit_skills = boolean(key, value)?,
+        "cache" => {
+            def.long_cache = match value {
+                "long" => true,
+                "short" => false,
+                _ => return Err(format!("bad cache: {value}")),
+            };
+        }
         "runner" => def.runner = Some(value.to_owned()),
         "mcp" => def.mcp = Some(mcp_servers(value)?),
         "budget" => def.budget = serde_json::from_str(value).map_err(|e| format!("bad budget: {e}"))?,
@@ -946,6 +953,17 @@ mod tests {
 
     fn with_mcp(value: &str) -> Result<AgentDef> {
         parse(&format!("---\nname: n\ndescription: d\nmcp: {value}\n---\nbody"), None)
+    }
+
+    /// `cache: long` asks for the 1 h prompt cache; `short` and no line keep 5 min, anything else is refused.
+    #[test]
+    fn an_agent_file_chooses_its_cache_lifetime() {
+        let with = |line: &str| parse(&format!("---\nname: n\ndescription: d\n{line}---\n"), None);
+        assert!(with("cache: long\n").unwrap().long_cache);
+        assert!(!with("cache: short\n").unwrap().long_cache);
+        assert!(!with("").unwrap().long_cache);
+        let refused = with("cache: forever\n").unwrap_err().to_string();
+        assert!(refused.contains("bad cache: forever"), "{refused}");
     }
 
     #[test]
