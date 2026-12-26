@@ -209,6 +209,15 @@ fn watch_request_while_in_flight_yields_the_newest_directory() {
 #[test]
 fn watch_request_never_blocks_on_git() {
     let dir = repo_with_commit("main");
+    // A clean filter that sleeps makes `git status` take a second: it reads a file again whose time changed. (The app turns
+    // the repository's `core.fsmonitor` off for its own calls, so that cannot slow it.)
+    git(dir.path(), &["config", "filter.slow.clean", "sleep 1; cat"]);
+    fs::write(dir.path().join(".git/info/attributes"), "a.txt filter=slow\n").expect("write the attributes");
+    fs::File::options()
+        .write(true)
+        .open(dir.path().join("a.txt"))
+        .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH))
+        .expect("an old time for a.txt");
     let mut watch = GitWatch::new();
     let started = Instant::now();
     watch.request(dir.path().to_path_buf());
@@ -216,6 +225,12 @@ fn watch_request_never_blocks_on_git() {
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "request took {:?}",
+        started.elapsed()
+    );
+    assert!(wait_for(&mut watch).is_some(), "the read answers");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "git was slow, so the bound above means something: {:?}",
         started.elapsed()
     );
 }

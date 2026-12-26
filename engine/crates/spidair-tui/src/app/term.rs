@@ -407,6 +407,8 @@ mod tests {
         row: usize,
         col: usize,
         region: (usize, usize),
+        /// Cells written a second time within one [`Screen::feed`], over all feeds.
+        rewritten: usize,
     }
 
     impl Screen {
@@ -418,12 +420,14 @@ mod tests {
                 row: 0,
                 col: 0,
                 region: (0, h - 1),
+                rewritten: 0,
             }
         }
 
         fn feed(&mut self, bytes: &[u8]) {
             let text = String::from_utf8_lossy(bytes);
             let cs: Vec<char> = text.chars().collect();
+            let mut written = vec![false; self.w * self.h];
             let mut i = 0;
             while i < cs.len() {
                 match cs[i] {
@@ -453,6 +457,8 @@ mod tests {
                     c => {
                         if self.row < self.h && self.col < self.w {
                             self.rows[self.row][self.col] = c;
+                            let again = std::mem::replace(&mut written[self.row * self.w + self.col], true);
+                            self.rewritten += usize::from(again);
                         }
                         self.col += 1;
                         i += 1;
@@ -656,6 +662,8 @@ mod tests {
             sum(|s| s.other_csi),
             sum(|s| s.text)
         );
+        // A frame's bytes hold each changed cell once: a second write of a cell is bytes for nothing.
+        assert_eq!(screen.rewritten, 0, "cells written twice in one frame");
     }
 
     #[test]

@@ -908,6 +908,15 @@ mod tests {
             lines[4].starts_with("(looked in: ") && lines[4].ends_with(')'),
             "{text}"
         );
+        assert!(lines[4].starts_with("(looked in: the environment, "), "{text}");
+        let spidair_paths = paths(home.path());
+        for place in [
+            [".config", "spidair", "user-settings.json"].as_slice(),
+            &[".gemini", "oauth_creds.json"],
+        ] {
+            let place = spidair_paths.join(home.path(), place).display().to_string();
+            assert!(lines[4].contains(&place), "{place} in {text}");
+        }
         assert!(err.for_import().contains("refreshing it needs the client"));
     }
 
@@ -1067,7 +1076,12 @@ mod tests {
             "const CLIENT_ID = \"not-an-id\";\nconst CLIENT_SECRET = \"x\";\n",
         );
         assert!(resolve_client(&env_of(&[]), &paths(home.path())).is_err());
-        assert_eq!(extract("client_secret: CLIENT_SECRET, code: \"abcdefghijkl\""), None);
+        assert_eq!(
+            extract(
+                "client_id: \"999999-fakefakefake.apps.googleusercontent.com\", client_secret: CLIENT_SECRET, code: \"abcdefghijkl\""
+            ),
+            None
+        );
     }
 
     /// The main.js of a fake installed Antigravity IDE under `home`.

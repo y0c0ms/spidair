@@ -462,6 +462,8 @@ fn a_small_rect_renders_what_fits_and_never_panics() {
 fn a_deleted_or_binary_file_says_why_it_cannot_be_edited() {
     let dir = tempfile::tempdir().expect("tempdir");
     let text = dir.path().join("gone.txt");
+    // What the system says of a file that is not there.
+    let missing = fs::read(&text).expect_err("no file").to_string();
     let mut view = EditView::new();
     view.open(text, None);
     settle(&mut view, |view| view.error.is_some());
@@ -469,6 +471,7 @@ fn a_deleted_or_binary_file_says_why_it_cannot_be_edited() {
     let notice = view.take_notice().expect("a notice");
     assert_eq!(notice.1, Level::Error);
     assert!(notice.0.contains("gone.txt"), "{notice:?}");
+    assert!(notice.0.contains(&missing), "the notice says why: {notice:?}");
 
     let binary = dir.path().join("blob.bin");
     fs::write(&binary, [0xff, 0xfe, 0x00]).expect("write");
@@ -506,6 +509,7 @@ fn a_file_that_changed_on_disk_is_reloaded_but_not_over_a_dirty_buffer() {
     view.next_check = Some(Instant::now());
     assert!(view.tick(Instant::now()));
     assert!(view.external);
+    assert!(!view.loading, "no read starts over a dirty buffer");
     assert_eq!(view.text(), "!one\ntwo\n");
     assert!(view.dirty());
 }
@@ -1029,7 +1033,10 @@ fn the_marked_view_draws_the_whole_file_and_the_counter() {
     assert!(text.contains("MARKED"), "{text}");
     assert!(text.contains("change 1/2"), "{text}");
     assert!(text.contains('B'), "the new line is drawn: {text}");
-    assert!(text.contains('c'), "the unchanged lines are drawn too: {text}");
+    assert!(
+        text.lines().any(|line| line == "3   c"),
+        "the unchanged lines are drawn too: {text}"
+    );
 }
 
 #[test]
@@ -1066,6 +1073,21 @@ fn d_toggles_the_diff_only_rows_and_keeps_the_change_in_view() {
     assert!(view.marks.as_ref().expect("marks").shown(true) < whole);
     assert!(view.on_key(key(KeyCode::Char('d')), Instant::now()));
     assert!(!view.diff_only);
+
+    // A change far down a long file is on screen again after the whole file comes back.
+    let body = (1..=40).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
+    write(&dir.path().join("long.txt"), &body);
+    git(dir.path(), &["add", "long.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "long"]);
+    write(&dir.path().join("long.txt"), &body.replace("line 35\n", "CHANGED\n"));
+    let mut view = opened_marked(dir.path(), "long.txt");
+    render_at(&mut view, 60, 8);
+    assert!(view.on_key(key(KeyCode::Char('d')), Instant::now()));
+    render_at(&mut view, 60, 8);
+    assert!(view.on_key(key(KeyCode::Char('d')), Instant::now()));
+    let buf = render_at(&mut view, 60, 8);
+    let text = (0..8).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("CHANGED"), "the change is in view: {text}");
 }
 
 #[test]
@@ -1116,6 +1138,8 @@ fn s_stages_the_change_under_the_cursor_into_the_index() {
     let dir = repo();
     write(&dir.path().join("a.txt"), "a\nB\nc\nd\n");
     let mut view = opened_marked(dir.path(), "a.txt");
+    // The second change, so that acting on the first one whatever the cursor says would show.
+    assert!(view.on_key(key(KeyCode::Char(']')), Instant::now()));
     assert!(view.on_key(key(KeyCode::Char('s')), Instant::now()));
     settle(&mut view, |view| {
         !view.writing && view.marks.as_ref().is_some_and(|marks| marks.changes.len() == 1)
@@ -1129,9 +1153,9 @@ fn s_stages_the_change_under_the_cursor_into_the_index() {
         .output()
         .expect("git");
     let staged = String::from_utf8_lossy(&staged.stdout).to_string();
-    assert!(staged.contains("+B"), "{staged}");
+    assert!(staged.contains("+d"), "{staged}");
     assert!(
-        !staged.contains("+d"),
+        !staged.contains("+B"),
         "only the change under the cursor is staged: {staged}"
     );
 }

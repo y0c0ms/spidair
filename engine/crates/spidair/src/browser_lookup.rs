@@ -325,6 +325,12 @@ mod tests {
             ("LOCALAPPDATA", "C:\\Users\\y0c0ms\\AppData\\Local"),
         ];
         assert_eq!(run(true, &env, WIN_HOME, &[], &existing).chromium, PathBuf::from(local));
+
+        // With Edge only under Program Files (x86), that base is the one that finds it.
+        let x86 = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+        let mut existing = built_fork(true);
+        existing.extend(strings(&[WIN_HOME_NODE, x86]));
+        assert_eq!(run(true, &env, WIN_HOME, &[], &existing).chromium, PathBuf::from(x86));
     }
 
     #[test]

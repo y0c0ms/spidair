@@ -553,12 +553,12 @@ mod tests {
         app.transcript.scroll_to_bottom();
         app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
         app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
-        draw(&mut app);
+        // Copied before the frame that drops the history, so the two copies are from either side of the drop.
         let before = copied(&mut app);
         assert!(before.contains("reply"), "{before:?}");
-        app.transcript.scroll_to_top();
-        app.transcript.scroll_to_bottom();
+        let held = app.transcript.len();
         draw(&mut app);
+        assert!(app.transcript.len() < held, "the stored history was dropped");
         assert_eq!(copied(&mut app), before, "the copy after the drop takes other text");
     }
 }

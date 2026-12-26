@@ -124,10 +124,10 @@ fn double_escape_on_an_empty_editor_opens_tree_within_500_ms_only() {
         asks_tree(&mut app, t0 + Duration::from_millis(499)),
         "a second within 500 ms"
     );
-    // The pair is spent: the next Esc is a first one again.
-    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(600)));
+    // The pair is spent: the next Esc is a first one again, though still within 500 ms of the first.
+    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(499)));
     // Exactly 500 ms after the armed Esc is too late: the window is strict.
-    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(1100)));
+    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(999)));
 }
 
 #[test]
@@ -135,10 +135,13 @@ fn double_escape_needs_an_empty_editor() {
     let mut app = App::new(Theme::default());
     let t0 = Instant::now();
     type_text(&mut app, "draft", t0);
-    press(&mut app, KeyCode::Esc, NONE, t0);
-    press(&mut app, KeyCode::Esc, NONE, t0);
+    assert_eq!(press(&mut app, KeyCode::Esc, NONE, t0), None);
+    assert_eq!(
+        press(&mut app, KeyCode::Esc, NONE, t0),
+        None,
+        "no /tree with a draft in the editor"
+    );
     assert_eq!(app.editor_mut().text(), "draft", "Esc does not clear the editor");
-    assert!(!screen(&mut app, 80, 12).contains("/tree"));
 }
 
 #[test]
@@ -147,6 +150,9 @@ fn ctrl_p_and_shift_ctrl_p_no_longer_switch_the_model() {
     let mut app = app_with_models(&["a", "b", "c"], now);
     // Ctrl+P opens the Files tab's search (no command for the host); Ctrl+Shift+P is unbound. Models change on /model and Ctrl+L.
     assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), None);
+    assert_eq!(press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now), None);
+    // Ctrl+P took the keys off the prompt: press Ctrl+Shift+P on the prompt's own keys too.
+    let mut app = app_with_models(&["a", "b", "c"], now);
     assert_eq!(press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now), None);
 }
 
@@ -244,7 +250,12 @@ fn a_user_override_replaces_the_default_key() {
     assert!(screen(&mut app, 100, 30).contains("Tool output: expanded"));
     let before = app.editor_mut().text();
     press(&mut app, KeyCode::Char('o'), CTRL, now);
-    assert_eq!(app.editor_mut().text(), before, "ctrl+o is no longer bound");
+    assert_eq!(app.editor_mut().text(), before, "ctrl+o types nothing");
+    let shown = screen(&mut app, 100, 30);
+    assert!(
+        shown.contains("Tool output: expanded") && !shown.contains("Tool output: collapsed"),
+        "ctrl+o is no longer bound:\n{shown}"
+    );
 }
 
 #[test]
@@ -291,6 +302,14 @@ fn hotkeys_lists_every_binding_in_a_read_only_list() {
     assert!(
         shown.contains("ctrl+o") && shown.contains("Expand or collapse tool output"),
         "{shown}"
+    );
+    // The end of the list: the last panel key's row and the last known clash.
+    press(&mut app, KeyCode::End, NONE, now);
+    let end = screen(&mut app, 100, 30);
+    assert!(end.contains("Notes: copy the notes file's path"), "{end}");
+    assert!(
+        end.contains("Alt+\\ (side panel) is rebindable as app.sidePanel.toggle"),
+        "{end}"
     );
     assert_eq!(
         press(&mut app, KeyCode::Enter, NONE, now),

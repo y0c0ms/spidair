@@ -669,6 +669,13 @@ mod tests {
             .sum();
         assert!(kept <= 600, "{kept} bytes of rendered diagrams kept");
         assert!(cache.entries.values().any(|e| e.diagram.is_none()), "some were dropped");
+        // Read once each, in order: the dropped ones are the oldest.
+        assert!(cache.entries[&ids[0]].diagram.is_none(), "the first one was dropped");
+        assert!(cache.entries[&ids[11]].diagram.is_some(), "the last one was kept");
+        assert!(
+            ids.iter().map(|id| cache.entries[id].diagram.is_some()).is_sorted(),
+            "no newer one went before an older one"
+        );
         let again = cache.get(ids[0]).expect("a dropped diagram renders again");
         let expected = diagram::render(&sources[0]).expect("renders");
         assert_eq!(again.lines, expected.lines);

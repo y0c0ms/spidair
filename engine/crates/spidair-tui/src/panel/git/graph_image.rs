@@ -319,7 +319,7 @@ mod tests {
         let x = LANE / 2;
         // The first commit is a tip (nothing comes into its dot from above) and the last is a root (nothing leaves it
         // below): their outer halves stay empty, the lane between them has no gap.
-        for y in ROW..picture.height() - ROW / 2 {
+        for y in ROW / 2 + 1..picture.height() - ROW / 2 {
             if y % ROW == ROW / 2 {
                 continue; // the dot itself
             }

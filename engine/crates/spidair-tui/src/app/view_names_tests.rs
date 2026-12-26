@@ -2,7 +2,7 @@
 //! lists the names and changes nothing, and Browser is a name only while its tab is on.
 
 use super::App;
-use super::view_names::{VIEW_NAMES, resolve_view};
+use super::view_names::{VIEW_NAMES, display_name, resolve_view};
 use crate::panel::settings::PanelSettings;
 use crate::theme::Theme;
 
@@ -20,6 +20,13 @@ fn vm67_the_built_in_view_names_are_the_side_bar_names() {
         ],
         "Board replaced the Inbox tab"
     );
+    let mut app = App::new(Theme::default()).with_panel_settings(PanelSettings::default().with_browser_tab(true));
+    let mut shown = 0;
+    for view in app.side.views_mut() {
+        assert_eq!(view.title(), display_name(view.id()), "the {} tab's title", view.id());
+        shown += 1;
+    }
+    assert_eq!(shown, VIEW_NAMES.len(), "every name is a side view");
 }
 
 #[test]
@@ -95,7 +102,7 @@ fn every_built_in_side_tab_has_a_perf_budget_in_each_render_and_app_table() {
             .skip(1)
             .take_while(|line| !line.trim_start().starts_with('['))
             .collect();
-        for id in DEFAULT_IDS {
+        for id in App::new(Theme::default()).side_view_ids() {
             assert!(
                 body.iter().any(|line| line.trim_start().starts_with(&format!("{id} "))),
                 "tools/budgets.toml [{table}] has no budget for the {id} tab"

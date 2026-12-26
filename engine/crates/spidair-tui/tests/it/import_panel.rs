@@ -122,8 +122,16 @@ fn import_panel_pick_screen_120x40() {
 fn import_panel_result_screen_120x40() {
     let mut app = opened();
     to_pick(&mut app);
+    // The panel takes `Applied` only once the apply was asked for: the action row, then replace.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('r'));
     update(&mut app, ImportUpdate::Applied(done()));
-    assert_snapshot!(screen(&mut app));
+    let text = screen(&mut app);
+    assert!(text.contains("mistral  added"), "the result is shown:\n{text}");
+    assert_snapshot!(text);
 }
 
 fn done() -> ApplyDone {

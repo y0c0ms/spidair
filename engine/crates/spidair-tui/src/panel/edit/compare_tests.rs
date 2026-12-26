@@ -93,6 +93,9 @@ fn the_compare_view_opens_in_its_mode_with_its_title_and_reads_both_sides() {
     assert_eq!(read.ahead.len(), 1);
     assert_eq!(read.behind.len(), 1);
     assert_eq!(read.files.len(), 1, "the branch's side: a.txt");
+    assert_eq!(read.files[0].path, "a.txt");
+    assert_eq!(read.ahead[0].subject, "feat changes a");
+    assert_eq!(read.behind[0].subject, "main one");
 }
 
 #[test]
@@ -156,6 +159,22 @@ fn the_compare_keys_do_not_reach_the_file_keys_and_a_commit_scrolls() {
     assert_eq!(view.mode(), Mode::Compare);
     assert!(!press(&mut view, KeyCode::Esc), "esc is the app's");
     assert!(view.take_compare_open().is_none());
+
+    // The commit's own tab scrolls.
+    view.open_patch_view(
+        dir.path().join("commit feat"),
+        dir.path().to_path_buf(),
+        "feat",
+        "feat changes a",
+    );
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while view.lines() == 0 {
+        assert!(Instant::now() < deadline, "the patch did not land");
+        view.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(press(&mut view, KeyCode::Down));
+    assert_eq!(view.scroll, 1);
 }
 
 #[test]

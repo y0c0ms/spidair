@@ -170,6 +170,7 @@ fn merge_and_delete_from_the_menu_ask_first_and_n_drops_them() {
     assert!(view.confirm.is_some() && view.running.is_none(), "merging asks first");
     assert!(view.on_key(ch('n')));
     assert!(view.confirm.is_none());
+    assert!(view.running.is_none(), "n drops the merge");
     assert!(view.on_key(ch('m')));
     assert!(view.on_key(ch('d')));
     assert!(
@@ -271,6 +272,25 @@ fn a_stash_menu_applies_pops_and_drops_with_drop_asking_first() {
     assert!(view.confirm.as_ref().is_some_and(|c| c.question == "drop stash@{0}"));
     assert!(view.on_key(ch('y')));
     assert!(matches!(view.running.as_ref(), Some(act::Act::StashDrop(hash)) if hash == "5ta5h"));
+
+    assert_apply_and_pop_run_at_once();
+}
+
+fn assert_apply_and_pop_run_at_once() {
+    // Apply and pop run at once, each on a view with nothing else running.
+    let pick = |verb: char| {
+        let mut view = sample_view();
+        view.focus_tree();
+        with_stash(&mut view);
+        view.select(Row::Stash(0));
+        assert!(view.on_key(key(KeyCode::Enter)));
+        assert!(view.on_key(ch(verb)));
+        view
+    };
+    let applied = pick('a');
+    assert!(matches!(applied.running.as_ref(), Some(act::Act::StashApply(hash)) if hash == "5ta5h"));
+    let popped = pick('p');
+    assert!(matches!(popped.running.as_ref(), Some(act::Act::StashPop(hash)) if hash == "5ta5h"));
 }
 
 #[test]

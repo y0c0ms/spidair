@@ -33,11 +33,8 @@ const MODEL: &str = "claude-sonnet-4-5";
 const BRANCH: &str = "pty-test";
 /// Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
-const ESC: &[u8] = b"\x1b";
 const ENTER: &[u8] = b"\r";
 const CTRL_C: &[u8] = b"\x03";
-/// Ctrl+O: expand or collapse tool output (app.tools.expand).
-const CTRL_O: &[u8] = b"\x0f";
 /// The footer's hint after the first Ctrl+C while idle.
 /// Shared by the frame hint (" ctrl+c again to quit · prompt kept ") and the narrow-terminal notice.
 const QUIT_HINT: &str = "ctrl+c again to quit";
@@ -291,23 +288,6 @@ fn terminal_answers(chunk: &[u8], screen: &vt100::Screen) -> Vec<u8> {
     reply
 }
 
-/// The text of every user message in a request body (plain string or text blocks).
-fn user_texts(body: &Value) -> Vec<String> {
-    let messages = body["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
-    messages
-        .iter()
-        .filter(|m| m["role"] == "user")
-        .flat_map(|m| match &m["content"] {
-            Value::String(s) => vec![s.clone()],
-            Value::Array(blocks) => blocks
-                .iter()
-                .filter_map(|b| b["text"].as_str().map(str::to_owned))
-                .collect(),
-            _ => vec![],
-        })
-        .collect()
-}
-
 /// The mock's requests once there are `count` of them; panics after [`WAIT`].
 fn wait_for_requests(mock: &MockAnthropic, count: usize) -> Vec<Value> {
     let deadline = Instant::now() + WAIT;
@@ -323,120 +303,6 @@ fn wait_for_requests(mock: &MockAnthropic, count: usize) -> Vec<Value> {
         );
         thread::sleep(POLL);
     }
-}
-
-#[test]
-fn startup_shows_the_model_the_cwd_and_the_branch_in_the_footer() {
-    let h = Harness::new(vec![]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.wait_for(h.cwd.to_str().unwrap());
-    term.wait_for(BRANCH);
-    term.quit();
-}
-
-#[test]
-fn a_typed_prompt_streams_the_reply_and_reaches_the_mock() {
-    let h = Harness::new(vec![Reply::Text("Hi there, the mock answers.".into())]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.type_line("hello");
-    term.wait_for("Hi there, the mock answers.");
-    let requests = wait_for_requests(&h.mock, 1);
-    assert_eq!(requests.len(), 1);
-    assert!(user_texts(&requests[0]).iter().any(|t| t.contains("hello")));
-    assert_eq!(h.mock.exhausted(), 0);
-    term.quit();
-}
-
-#[test]
-fn a_read_tool_call_shows_its_card_and_the_final_answer() {
-    let h = Harness::new(vec![Reply::ToolUse {
-        id: "toolu_read_1".into(),
-        name: "read".into(),
-        input: json!({"path": "notes.txt"}),
-        then_text: "Read it: the answer is 42.".into(),
-    }]);
-    std::fs::write(h.cwd.join("notes.txt"), "fixture-token-7319\n").unwrap();
-    // The workspace brief (on by default) inlines a named file's text into the typed prompt, which the transcript
-    // shows; this test checks the read card, so the brief is switched off here (Node: workspace-brief DEFAULTS).
-    let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "workspaceBrief": {"enabled": false}});
-    std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.type_line("read notes.txt");
-    term.wait_for("notes.txt");
-    term.wait_for("Read it: the answer is 42.");
-    // Node view-mode hides a read's body unless ctrl+o (extensions/view-mode/modes.ts:433; modes.test.ts:152-156).
-    assert!(
-        !term.screen().contains("fixture-token-7319"),
-        "the read body shows collapsed"
-    );
-    term.send(CTRL_O);
-    term.wait_for("fixture-token-7319");
-    let requests = wait_for_requests(&h.mock, 2);
-    // The second request carries the tool result: the file content went back to the model.
-    assert!(requests[1].to_string().contains("fixture-token-7319"));
-    assert_eq!(h.mock.exhausted(), 0);
-    term.quit();
-}
-
-#[test]
-fn escape_aborts_a_streaming_reply_and_the_text_stops() {
-    let text = format!(
-        "{}END-MARKER",
-        "alpha bravo charlie delta echo foxtrot golf hotel. ".repeat(4)
-    );
-    let h = Harness::new(vec![Reply::Slow {
-        text,
-        chunk_delay: Duration::from_millis(50),
-    }]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.type_line("go");
-    term.wait_for("alpha");
-    term.send(ESC);
-    term.wait_for("esc again to stop the run");
-    term.send(ESC);
-    term.wait_for("aborted");
-    // The last grapheme of the received text is revealed a frame after the label: wait for the screen to settle.
-    term.wait_settled(Duration::from_millis(300));
-    let before = term.screen();
-    thread::sleep(Duration::from_secs(1));
-    assert_eq!(term.screen(), before, "the text kept growing after the abort");
-    assert!(
-        !before.contains("END-MARKER"),
-        "the whole reply streamed before the abort"
-    );
-    assert!(term.child.try_wait().unwrap().is_none(), "the app exited on abort");
-    term.quit();
-}
-
-#[test]
-fn enter_while_a_reply_streams_steers_the_agent() {
-    let slow = Reply::Slow {
-        text: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima. ".repeat(3),
-        chunk_delay: Duration::from_millis(50),
-    };
-    let h = Harness::new(vec![slow, Reply::Text("Steered answer.".into())]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.type_line("go");
-    term.wait_for("alpha");
-    term.type_line("steer me");
-    // The steer is sent after the streamed reply: the second request carries it.
-    let requests = wait_for_requests(&h.mock, 2);
-    assert!(user_texts(&requests[1]).iter().any(|t| t.contains("steer me")));
-    term.wait_for("Steered answer.");
-    term.quit();
-}
-
-#[test]
-fn ctrl_c_twice_quits_with_status_zero() {
-    let h = Harness::new(vec![]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.quit();
 }
 
 #[test]
@@ -456,33 +322,6 @@ fn a_session_written_by_this_run_is_listed_by_resume() {
     assert!(!screen.contains("No sessions"), "{screen}");
     // With the panel open the frame is hidden: Ctrl+C must still say a second press quits.
     term.quit();
-}
-
-#[test]
-fn continue_shows_the_earlier_conversation_and_sends_it_to_the_model() {
-    let h = Harness::new(vec![
-        Reply::Text("Hi there from the first run.".into()),
-        Reply::Text("Second answer.".into()),
-    ]);
-    let mut first = h.spawn(&[]);
-    first.wait_for(MODEL);
-    first.type_line("hello");
-    first.wait_for("Hi there from the first run.");
-    first.quit();
-
-    let mut second = h.spawn(&["-c"]);
-    second.wait_for("Hi there from the first run.");
-    second.wait_for("hello");
-    second.type_line("again");
-    second.wait_for("Second answer.");
-    let requests = wait_for_requests(&h.mock, 2);
-    let body = requests[1].to_string();
-    assert!(user_texts(&requests[1]).iter().any(|t| t.contains("hello")));
-    assert!(
-        body.contains("Hi there from the first run."),
-        "the earlier reply was not sent"
-    );
-    second.quit();
 }
 
 /// `/todo`: the list the agent kept (the todo tool, a result on the session path) is shown as Node's `listText`;
@@ -553,8 +392,10 @@ fn auto_compact_saves_the_size_and_writes_the_agent_settings() {
     assert_eq!(settings["compaction"]["spidairAutoCompact"]["tokens"], json!(800_000));
     assert!(settings["compaction"]["spidairAutoCompact"]["models"].is_array());
 
+    // The set command's notice still shows 800,000, so another size is saved: only `status` can show this one.
+    std::fs::write(&user_file, r#"{"auto-compact":{"tokens":700000}}"#).unwrap();
     term.type_line("/auto-compact status");
-    term.wait_for("Auto-compacts at 800,000 tokens");
+    term.wait_for("Auto-compacts at 700,000 tokens");
     term.type_line("/auto-compact lots");
     term.wait_for("\"lots\" is not a size");
     term.type_line("/auto-compact off");

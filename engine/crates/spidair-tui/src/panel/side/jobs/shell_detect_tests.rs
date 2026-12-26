@@ -150,7 +150,7 @@ fn windows_terminal_default_profile_is_the_default_when_its_settings_can_be_read
     let local = "C:\\Users\\ana\\AppData\\Local";
     let settings = r#"{
         // the user's settings
-        "defaultProfile": "{2}",
+        "defaultProfile": "{1}",
         "profiles": { "list": [
             { "guid": "{1}", "commandline": "%SystemRoot%\\System32\\cmd.exe" },
             { "guid": "{2}", "commandline": "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo" }
@@ -170,7 +170,7 @@ fn windows_terminal_default_profile_is_the_default_when_its_settings_can_be_read
             settings,
         );
     let found = detect(&host);
-    assert_eq!(found.default, PWSH, "the default profile wins over PATH");
+    assert_eq!(found.default, CMD, "the default profile wins over pwsh on PATH");
     assert!(found.choices.contains(&PWSH.to_owned()), "{:?}", found.choices);
     assert!(found.choices.contains(&CMD.to_owned()));
 }

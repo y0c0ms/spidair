@@ -86,14 +86,19 @@ fn a_wait_says_what_it_waits_for_at_a_wide_and_a_narrow_size() {
 fn a_check_that_is_refused_again_changes_the_notice_and_the_end_replaces_it() {
     let now = Instant::now();
     let mut app = running(WaitReason::UsageLimit, now);
-    app.handle_agent(
-        &AgentEvent::RequestWait {
-            wait: wait(WaitReason::UsageLimit),
-        },
-        now,
-    );
+    let again = RequestWait {
+        attempt: 2,
+        message: r#"429 {"error":{"message":"refused a second time"}}"#.into(),
+        ..wait(WaitReason::UsageLimit)
+    };
+    app.handle_agent(&AgentEvent::RequestWait { wait: again }, now);
     let screen = flat(&mut app, 120);
     assert_eq!(screen.matches("Waiting until").count(), 1, "one notice:\n{screen}");
+    assert!(screen.contains("refused a second time"), "the new refusal:\n{screen}");
+    assert!(
+        !screen.contains("the provider's own words"),
+        "not the old one:\n{screen}"
+    );
     let end = AgentEvent::RequestWaitEnd {
         resumed: true,
         waited_ms: 7_200_000,

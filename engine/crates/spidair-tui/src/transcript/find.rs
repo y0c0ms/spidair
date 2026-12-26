@@ -386,6 +386,10 @@ mod tests {
             .collect();
         assert_eq!(highlighted.len(), 12, "seven letters twice: {highlighted:?}");
         assert_eq!(underlined.len(), 6, "the first match only: {underlined:?}");
+        for &(_, y) in &underlined {
+            let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            assert!(row.contains("one needle"), "the current match is underlined: {row:?}");
+        }
     }
 
     /// The brief's measurement: the first highlight of a 240k-token session (about 1 MB of history). Reported with

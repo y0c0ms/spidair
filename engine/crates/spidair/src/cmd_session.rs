@@ -448,7 +448,7 @@ fn read_auth(path: &Path) -> Result<Map<String, Value>> {
 mod tests {
     use super::*;
     use spidair_session::Session;
-    use spidair_types::{AssistantMessage, Message, StopReason, ToolCall, ToolResultMessage, UserMessage};
+    use spidair_types::{AssistantMessage, Cost, Message, StopReason, ToolCall, ToolResultMessage, Usage, UserMessage};
     use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc::unbounded_channel;
@@ -523,7 +523,11 @@ mod tests {
         fork(&ui, None, |_| panic!("no branch without a session"));
         clone_session(&ui, None, |_| panic!("no branch without a session"));
         session_info(&ui, None);
-        assert_eq!(drain(&mut rx).len(), 4);
+        let notice = (
+            "Not available: this run has no session file (--no-session).".to_owned(),
+            Level::Error,
+        );
+        assert_eq!(drain(&mut rx), vec![notice; 4]);
     }
 
     #[test]
@@ -566,11 +570,31 @@ mod tests {
     fn session_info_reports_counts_and_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared_with(dir.path(), &["one"]);
+        let answer = AssistantMessage {
+            usage: Usage {
+                input: 10,
+                output: 40_000,
+                cache_read: 200,
+                cache_write: 3_000,
+                total_tokens: 43_210,
+                cost: Cost {
+                    total: 0.125,
+                    ..Cost::default()
+                },
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        lock(&shared).append_message(Message::Assistant(answer)).unwrap();
         let (ui, mut rx) = unbounded_channel();
         session_info(&ui, Some(&shared));
         let text = &drain(&mut rx)[0].0;
-        assert!(text.contains("Messages: 1 (user 1, assistant 0"), "{text}");
-        assert!(text.contains("Tokens: input 0"), "{text}");
+        assert!(text.contains("Messages: 2 (user 1, assistant 1"), "{text}");
+        // Pi's input is the whole prompt: 10 uncached, 200 read from the cache and 3000 written to it.
+        assert!(
+            text.ends_with("| Tokens: input 3210 (cached 200, written 3000), output 40000, total 43210 | Cost: $0.125"),
+            "{text}"
+        );
         assert!(!text.contains("Name:"), "no name is set: {text}");
     }
 
@@ -1015,6 +1039,12 @@ mod tests {
         });
         assert!(found, "paging up never said it:\n{}", screen(&mut app));
         assert_eq!(screen(&mut app).matches("could not be read").count(), 1);
+        // Back at the bottom, the last prompt the resume loaded is still there.
+        let kept = (0..2000).any(|_| {
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            screen(&mut app).contains("prompt 299")
+        });
+        assert!(kept, "what the resume loaded is gone:\n{}", screen(&mut app));
     }
 
     /// A session without a compaction keeps every output in full, as a short session always did.

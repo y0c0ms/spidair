@@ -692,13 +692,13 @@ mod tests {
     fn a_walk_that_is_dropped_stops() {
         let stop = AtomicBool::new(false);
         let dir = tree(&[("a/b/c.txt", ""), ("d/e.txt", "")]);
-        let seen = AtomicUsize::new(0);
+        let batches = AtomicUsize::new(0);
         // The receiver is gone at the first batch: nothing more is read.
-        walk(dir.path(), 1, &stop, &|batch| {
-            seen.fetch_add(batch.len(), Ordering::Relaxed);
+        walk(dir.path(), 1, &stop, &|_| {
+            batches.fetch_add(1, Ordering::Relaxed);
             false
         });
-        assert!(seen.load(Ordering::Relaxed) > 0);
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
         let walk = Walk::start(dir.path().to_path_buf());
         let flag = Arc::clone(&walk.stop);
         drop(walk);

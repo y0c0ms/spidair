@@ -345,6 +345,7 @@ fn enter_on_a_png_in_the_files_search_opens_the_diagrams_image_view() {
         Some(1),
         "the PNG is listed in the Diagrams view"
     );
+    assert!(!app.edit.is_open(), "no editor tab");
     assert!(
         !screen(&mut app, 120, 40).contains("Error:"),
         "no editor tab with an error"

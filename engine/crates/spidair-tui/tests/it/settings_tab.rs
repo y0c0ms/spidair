@@ -253,7 +253,14 @@ fn an_extension_tab_goes_before_settings() {
 #[test]
 fn slash_settings_opens_the_tab_expanded_and_focused() {
     let mut app = app_with(sample_rows());
+    screen(&mut app, 200, 50);
+    app.handle_terminal(
+        Event::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT)),
+        Instant::now(),
+    );
+    assert!(app.side().collapsed(), "the column starts collapsed");
     run_command(&mut app, "/settings");
+    assert!(!app.side().collapsed(), "/settings expands the column");
     assert!(!app.overlay_open(), "/settings is a side tab, not an overlay");
     assert_eq!(app.side().current_id(), Some("settings"));
     assert!(app.side().focused(), "the tab has the keys");

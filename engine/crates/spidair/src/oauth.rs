@@ -775,12 +775,17 @@ pub(crate) mod tests {
 
     #[test]
     fn token_response_becomes_a_login_five_minutes_early() {
-        let l = Login::from_token_response(r#"{"access_token":"a","refresh_token":"r","expires_in":3600}"#).unwrap();
+        let body = r#"{"access_token":"SECRET-A","refresh_token":"SECRET-R","expires_in":3600}"#;
+        let l = Login::from_token_response(body).unwrap();
         let left = l.expires_ms - now_ms();
         assert!((3_290_000..=3_300_000).contains(&left), "{left}");
         assert!(!l.expires_soon());
         assert!(Login::from_token_response(r#"{"access_token":"a"}"#).is_err());
-        assert!(!format!("{l:?}").contains("access"), "Debug shows no token: {l:?}");
+        let shown = format!("{l:?}");
+        assert!(
+            !shown.contains("SECRET-A") && !shown.contains("SECRET-R"),
+            "Debug shows no token: {shown}"
+        );
     }
 
     #[test]
@@ -1030,6 +1035,9 @@ pub(crate) mod tests {
         assert_eq!(body["grant_type"], "authorization_code");
         assert_eq!(body["code_verifier"], "ver");
         assert_eq!(body["client_id"], CLIENT_ID);
+        assert_eq!(body["code"], "code1");
+        assert_eq!(body["state"], "ver");
+        assert_eq!(body["redirect_uri"], "http://localhost:1/callback");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1081,6 +1089,10 @@ pub(crate) mod tests {
     fn a_login_needs_an_oauth_entry_with_both_tokens_and_a_numeric_expiry() {
         assert!(Login::from_json(&json!({"type": "api_key", "key": "k"})).is_none());
         assert!(
+            Login::from_json(&json!({"type": "api_key", "access": "a", "refresh": "r", "expires": 1})).is_none(),
+            "the type alone makes it no login"
+        );
+        assert!(
             Login::from_json(&json!({"type": "oauth", "access": "a", "refresh": "r", "expires": "soon"})).is_none()
         );
         assert!(Login::from_json(&json!({"type": "oauth", "access": "a", "expires": 1})).is_none());
@@ -1114,6 +1126,8 @@ pub(crate) mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("token request failed"), "{err}");
+        assert!(!err.contains("code1") && !err.contains("code_verifier"), "{err}");
+        assert!(!err.contains("\"ver\""), "{err}");
     }
 
     #[test]
@@ -1362,6 +1376,13 @@ pub(crate) mod tests {
         );
     }
 
+    /// Looks every 10 ms until `done`.
+    async fn until(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refresher_whose_token_has_no_other_holder_ends_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1371,7 +1392,10 @@ pub(crate) mod tests {
             "anthropic".into(),
             "http://127.0.0.1:1/unused".into(),
         );
-        tokio::task::yield_now().await;
+        let tasks = tokio::runtime::Handle::current().metrics();
+        tokio::time::timeout(Duration::from_secs(5), until(|| tasks.num_alive_tasks() == 0))
+            .await
+            .expect("the refresher task ends");
     }
 
     #[test]
@@ -1387,6 +1411,14 @@ pub(crate) mod tests {
     fn the_callback_gets_pis_port_or_any_free_one() {
         let cb = Callback::bind().expect("a loopback port");
         assert!(cb.redirect_uri.starts_with("http://localhost:") && cb.redirect_uri.ends_with("/callback"));
+        // Another port is right only while someone else holds Pi's.
+        if cb.redirect_uri != "http://localhost:53692/callback" {
+            assert!(
+                TcpListener::bind(("127.0.0.1", 53692)).is_err(),
+                "Pi's port was free, yet the callback got {}",
+                cb.redirect_uri
+            );
+        }
     }
 
     #[test]

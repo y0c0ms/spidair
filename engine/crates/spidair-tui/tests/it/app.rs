@@ -390,9 +390,12 @@ fn ctrl_t_and_ctrl_o_toggle_thinking_and_tools() {
     assert_eq!(screen(&mut app, 100, 60), collapsed);
     app.handle_ui(UiRequest::SetThinkingLabel(Some("Pondering".into())), now);
     assert!(screen(&mut app, 100, 60).contains("Pondering"));
+    // A line from the middle of the `ls` output, which only the expanded card shows.
+    assert!(!screen(&mut app, 100, 90).contains("spidair-session"));
     press(&mut app, KeyCode::Char('o'), CTRL, now);
     app.tick(later);
-    assert_ne!(screen(&mut app, 100, 60), collapsed);
+    let tools = screen(&mut app, 100, 90);
+    assert!(tools.contains("spidair-session"), "{tools}");
     press(&mut app, KeyCode::Char('o'), CTRL, now);
     app.handle_ui(UiRequest::SetThinkingLabel(None), now);
     app.tick(later);
@@ -617,6 +620,9 @@ fn editor_history_is_reachable() {
     type_text(&mut app, "first", now);
     enter(&mut app, now);
     assert_eq!(app.editor_mut().history().len(), 1);
+    assert_eq!(app.editor_mut().text(), "");
+    press(&mut app, KeyCode::Up, NONE, now);
+    assert_eq!(app.editor_mut().text(), "first");
 }
 
 /// The end of a `todo` tool call that leaves `items` (`(text, status)`) as the list, the way the tool reports it.
@@ -786,8 +792,8 @@ fn scrolled_up_shows_the_jump_hint_on_the_frame() {
     let top = frame_top(&s);
     assert!(top.contains("scrolled up · ctrl+end"), "{top:?}");
     assert!(
-        !s.contains("claude-demo | / ~/src/spidair › $0.000\n↑ 0"),
-        "the footer lines are replaced"
+        s.lines().last().is_some_and(|l| l.starts_with('╰')),
+        "the footer lines are replaced: nothing is under the frame\n{s}"
     );
 }
 

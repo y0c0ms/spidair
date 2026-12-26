@@ -808,6 +808,8 @@ mod tests {
     #[test]
     fn right_and_left_step_newest_first_and_keep_each_scroll() {
         let mut p = panel();
+        // A third, oldest entry: with two, a step either way lands on the same one.
+        view(&mut p).open(id_of(REDIRECT));
         view(&mut p).open(id_of(TALL));
         draw(&mut p, 60);
         view(&mut p).on_key(key(KeyCode::Down));
@@ -825,12 +827,12 @@ mod tests {
             "Right goes to the older one"
         );
         assert_eq!(scroll_of(&mut p), 2, "TALL keeps its scroll");
-        assert_eq!(view(&mut p).meta(), "2/2 · 100%");
+        assert_eq!(view(&mut p).meta(), "2/3 · 100%");
 
         assert!(view(&mut p).on_key(key(KeyCode::Left)));
         assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
         assert_eq!(scroll_of(&mut p), 0);
-        assert_eq!(view(&mut p).meta(), "1/2 · 100%");
+        assert_eq!(view(&mut p).meta(), "1/3 · 100%");
     }
 
     #[test]
@@ -900,6 +902,8 @@ mod tests {
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
         v.open(id_of(FLOW));
         assert_eq!(v.viewer_mut().count(), 2, "an opened diagram is not listed twice");
+        assert_eq!(v.count(), 2, "nor in the tab's list");
+        assert_eq!(v.meta(), "2/2 · 100%", "the first one is shown again at its place");
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(FLOW)));
         assert!(v.select(id_of(TALL)));
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
@@ -921,6 +925,8 @@ mod tests {
             width.map(|w| w + DIVIDER_COLS),
             "the chart plus the divider"
         );
+        v.show_image(&png_image(8));
+        assert_eq!(v.wanted_width(60), None, "an image asks for no width");
     }
 
     /// The flowchart of the panel review example: its `Redirect to sign-in` box is the widest row.
@@ -1244,7 +1250,9 @@ mod tests {
     #[test]
     fn no_hint_without_a_diagram() {
         let mut p = panel();
-        let rows = draw(&mut p, 60);
+        // Wide enough that a hint would be drawn whole.
+        let rows = draw(&mut p, 200);
         assert!(!rows.iter().any(|r| r.contains("other diagrams")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("←/→")), "{rows:#?}");
     }
 }

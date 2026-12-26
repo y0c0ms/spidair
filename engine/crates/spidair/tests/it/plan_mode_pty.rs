@@ -16,10 +16,21 @@ use crate::support::mock as loop_mock;
 /// The plan the model proposes.
 const PLAN: &str = "1. Read the migration files.\n2. Add the column in migrate.rs.\n3. Run the migration tests.";
 
+/// The prompt typed after the plan is accepted; the model answers it with a write.
+const WRITE_PROMPT: &str = "NOTE-AFTER-PLAN";
+/// The file that write makes.
+const NOTE: &str = "after-plan.txt";
+
 /// The model's answers by the request: the bundle's `enable_tools` call, then the loaded tool through `use_tool`, then
-/// the text after the user accepted the plan (the proposal's answer is in that request).
+/// the text after the user accepted the plan (the proposal's answer is in that request), then a write for the next
+/// prompt and a text after its result.
 fn plan_route(body: &Value) -> loop_mock::Reply {
+    let asked_to_write = body["messages"].to_string().contains(WRITE_PROMPT);
     match loop_mock::tool_results(body).len() {
+        2 if asked_to_write => loop_mock::Reply::ToolUse {
+            name: "write".to_owned(),
+            input: json!({"path": NOTE, "content": "written after the plan"}),
+        },
         0 => loop_mock::Reply::ToolUse {
             name: "enable_tools".to_owned(),
             input: json!({"bundle": "plan"}),
@@ -61,13 +72,26 @@ fn a_plan_proposed_in_plan_mode_opens_on_the_plan_tab_and_accepting_it_leaves_pl
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // Plan mode refuses writes, so a write that lands shows that accepting the plan left it.
+    term.type_line(WRITE_PROMPT);
+    let note = h.cwd.join(NOTE);
+    let deadline = Instant::now() + WAIT;
+    while !note.exists() || mock.requests().len() < 5 {
+        assert!(
+            Instant::now() < deadline,
+            "the write after the plan did not land:\n{}\n{:?}",
+            term.screen(),
+            mock.requests().last().map(loop_mock::tool_results)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     term.quit();
 
     let requests = mock.requests();
     assert_eq!(
         requests.len(),
-        3,
-        "enable_tools, use_tool, then the answer: {requests:?}"
+        5,
+        "enable_tools, use_tool, the answer, the write, then its result: {requests:?}"
     );
     let loaded = loop_mock::tool_results(&requests[1]);
     assert!(loaded.iter().any(|r| r.contains("propose_plan")), "{loaded:?}");

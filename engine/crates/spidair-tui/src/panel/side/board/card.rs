@@ -362,6 +362,8 @@ mod tests {
         let c = card("# T\nstatus: done\nbranch:\nrelease: 0.2.11\n").expect("a card");
         assert_eq!(c.branch, None);
         assert_eq!(c.release.as_deref(), Some("0.2.11"));
+        let c = card("# T\nstatus: done\nrelease:\n").expect("a card");
+        assert_eq!(c.release, None);
     }
 
     #[test]
@@ -423,6 +425,20 @@ mod tests {
             "one card: the .txt and the file without a status are not cards"
         );
         assert_eq!(cards[0].title, "A");
+        // New text of the same length under the old modification time: the stamp is the same, so the file is not reread.
+        let a = dir.path().join("2026-12-20-a.md");
+        let modified = std::fs::metadata(&a).and_then(|m| m.modified()).expect("mtime");
+        std::fs::write(&a, "# Z\nstatus: backlog\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&a)
+            .and_then(|file| file.set_modified(modified))
+            .expect("restore the mtime");
+        assert_eq!(
+            store.refresh(dir.path(), &none)[0].title,
+            "A",
+            "an unchanged stamp is served from the cache"
+        );
         std::fs::write(
             dir.path().join("2026-12-20-a.md"),
             "# A\nstatus: review\nsummary: moved\n",

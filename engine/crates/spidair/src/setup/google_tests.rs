@@ -156,6 +156,14 @@ async fn a_failed_refresh_keeps_the_stored_token_and_the_request_says_it_was_rej
         "{out}"
     );
     assert!(!out.contains(ACCESS), "no token in the events");
+    let seen = server.received_requests().await.unwrap();
+    let sent = seen
+        .iter()
+        .find(|r| r.url.path() == "/v1internal:streamGenerateContent")
+        .expect("the stream request");
+    let authorization = sent.headers.get("authorization").and_then(|v| v.to_str().ok());
+    let want = format!("Bearer {ACCESS}");
+    assert_eq!(authorization, Some(want.as_str()), "the stored token is the one sent");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -833,7 +833,9 @@ mod tests {
 
     #[test]
     fn designs_cycle_and_parse() {
-        assert_eq!(Design::Rail.next().next().next(), Design::Rail);
+        assert_eq!(Design::Rail.next(), Design::Inline);
+        assert_eq!(Design::Inline.next(), Design::Spark);
+        assert_eq!(Design::Spark.next(), Design::Rail);
         assert_eq!(Design::default(), Design::Rail);
         assert_eq!(Design::parse("b"), Some(Design::Inline));
         assert_eq!(Design::parse("spark"), Some(Design::Spark));

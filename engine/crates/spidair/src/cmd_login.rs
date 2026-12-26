@@ -672,9 +672,13 @@ mod tests {
         drop(rx);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
-        login_at(&ui, &path, "anthropic", noop());
-        login_at(&ui, &path, "openai", noop());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let on_stored: OnStored = Arc::new(move |p| log.lock().unwrap().push(p.to_owned()));
+        login_at(&ui, &path, "anthropic", Arc::clone(&on_stored));
+        login_at(&ui, &path, "openai", on_stored);
         assert!(!path.exists());
+        assert!(seen.lock().unwrap().is_empty(), "nothing is reported as stored");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -785,17 +789,33 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no sign-in starts without a method");
     }
 
+    /// Looks every 10 ms until `done`.
+    async fn until(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_copy_code_login_whose_window_closed_starts_nothing() {
         let (ui, mut rx) = unbounded_channel();
         let dir = tempfile::tempdir().unwrap();
-        login_at(&ui, &dir.path().join("auth.json"), "anthropic", noop());
+        let path = dir.path().join("auth.json");
+        let on_stored: OnStored = Arc::new(|_| panic!("nothing is stored"));
+        login_at(&ui, &path, "anthropic", Arc::clone(&on_stored));
         let UiRequest::Select { reply, .. } = next(&mut rx).await else {
             panic!("a select")
         };
         drop(rx);
         reply.send(Some(1)).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The copy-code flow owns the other handle and drops it when it returns.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            until(|| Arc::strong_count(&on_stored) == 1),
+        )
+        .await
+        .expect("the copy-code flow returned");
+        assert!(!path.exists());
     }
 
     fn ok_login_body() -> String {

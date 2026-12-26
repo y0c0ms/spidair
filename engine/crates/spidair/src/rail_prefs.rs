@@ -136,7 +136,12 @@ mod tests {
         std::fs::write(&path, "not json").expect("seed");
         assert_eq!(read(dir.path()), None);
         write(dir.path(), 90).expect("write");
-        assert_eq!(read(dir.path()), Some(65), "a write is held to the range too");
+        // Read from the file: `read` holds the value to the range itself.
+        let prefs: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(
+            prefs["subagents-tree"]["railWidthPct"], 65,
+            "a write is held to the range too"
+        );
     }
 
     #[test]
@@ -154,6 +159,13 @@ mod tests {
         let want = SideLayout {
             collapsed: true,
             tab: Some("diagrams".into()),
+        };
+        assert_eq!(read_layout(dir.path()), want);
+        // The expanded state too: collapsed is also what a first launch reads.
+        write_layout(dir.path(), false, "files").expect("write");
+        let want = SideLayout {
+            collapsed: false,
+            tab: Some("files".into()),
         };
         assert_eq!(read_layout(dir.path()), want);
     }

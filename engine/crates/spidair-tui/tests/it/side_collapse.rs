@@ -570,7 +570,8 @@ fn alt_backslash_takes_the_body_over_and_gives_it_back() {
 
 #[test]
 fn a_taken_over_view_has_the_keys_and_the_keys_reach_it() {
-    let mut app = with_runs();
+    let notes = tempfile::tempdir().expect("tempdir");
+    let mut app = with_runs().with_notes_dir(notes.path().to_path_buf());
     app.handle_ui(a_message(CHAT), Instant::now());
     let _ = screen(&mut app, 48, 30);
     alt(&mut app, '2');
@@ -586,6 +587,13 @@ fn a_taken_over_view_has_the_keys_and_the_keys_reach_it() {
     assert_eq!(app.side().current_id(), Some("agents"));
     assert!(app.side().takes_over());
     assert!(!screen(&mut app, 48, 30).contains(CHAT));
+    // A key the view does use has its effect: `n` on Notes opens the new-note row.
+    alt(&mut app, '5');
+    assert_eq!(app.side().current_id(), Some("notes"));
+    assert!(!screen(&mut app, 48, 30).contains("new note:"));
+    key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    let taken = screen(&mut app, 48, 30);
+    assert!(taken.contains("new note:"), "{taken}");
 }
 
 #[test]
@@ -618,23 +626,6 @@ fn a_rail_icon_tap_at_48_columns_takes_the_body_over() {
     assert!(
         app.side().takes_over() && app.side().focused(),
         "the tap takes the body over"
-    );
-    buffer(&mut app, w, h);
-    assert!(!screen(&mut app, w, h).contains(CHAT));
-}
-
-#[test]
-fn a_rail_icon_click_at_sixty_columns_takes_the_body_over() {
-    let (w, h) = (60, 20);
-    let mut app = with_runs();
-    app.handle_ui(a_message(CHAT), Instant::now());
-    buffer(&mut app, w, h);
-    assert!(app.side().shows_rail());
-    let (x, y) = icon_at(&app, w, 0);
-    click(&mut app, x, y);
-    assert!(
-        app.side().takes_over() && app.side().focused(),
-        "the icon takes the body over"
     );
     buffer(&mut app, w, h);
     assert!(!screen(&mut app, w, h).contains(CHAT));

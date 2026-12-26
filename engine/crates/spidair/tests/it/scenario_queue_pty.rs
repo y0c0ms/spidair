@@ -1,5 +1,5 @@
-//! Scenario group 4: five messages queued while a reply streams, then Esc twice (the abort). Afterwards every queued
-//! message is either still shown as queued or was sent to the model, exactly once. None is lost, none is duplicated,
+//! Scenario group 4: five messages queued while a reply streams, then Esc twice (the abort), which sends the queued
+//! messages as the next run. Afterwards every one was sent to the model exactly once: none is lost, none is duplicated,
 //! and the app is alive with no panic.
 //!
 //! Unix only (pseudo-terminals). Slow: the streamed reply runs for seconds (run with the pty group).
@@ -46,7 +46,8 @@ fn wait_screen(term: &crate::interactive_pty::Term, text: &str) {
 #[test]
 fn five_queued_messages_survive_an_esc_abort_exactly_once() {
     let mut script = vec![long_reply()];
-    script.extend((0..QUEUED).map(|i| Reply::Text(format!("answer to queued {i}"))));
+    // The replies do not repeat the queued text, so only the message itself can put it on the screen or in a request.
+    script.extend((0..QUEUED).map(|i| Reply::Text(format!("reply number {i}"))));
     let h = Harness::new(script);
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
@@ -76,22 +77,17 @@ fn five_queued_messages_survive_an_esc_abort_exactly_once() {
     let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap_or_default();
     assert!(!log.contains("panicked"), "a panic in spidair.log:\n{log}");
 
-    // Let any follow-up the agent sends after the abort go out.
-    thread::sleep(Duration::from_millis(1500));
+    // The abort sends the queued messages as the next run: its reply shows that they went out.
+    wait_screen(&term, "reply number 0");
     term.wait_settled(Duration::from_millis(500));
     let screen = term.screen();
     let sent = sent_user_texts(&h);
     for i in 0..QUEUED {
         let needle = format!("queued {i}");
-        let shown = screen.contains(&needle);
         let delivered = sent.iter().filter(|text| text.contains(&needle)).count();
-        assert!(
-            delivered <= 1,
-            "queued message {i} went to the model {delivered} times: {sent:?}"
-        );
-        assert!(
-            shown || delivered == 1,
-            "queued message {i} is lost: not shown and not sent.\nscreen:\n{screen}\nsent: {sent:?}"
+        assert_eq!(
+            delivered, 1,
+            "queued message {i} is not sent exactly once.\nscreen:\n{screen}\nsent: {sent:?}"
         );
     }
     term.quit();

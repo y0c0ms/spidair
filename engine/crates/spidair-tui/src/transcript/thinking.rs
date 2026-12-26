@@ -239,7 +239,13 @@ pub(super) fn in_theme(mut line: Line<'static>, theme: &Theme) -> Line<'static> 
 mod tests {
     use std::time::Duration;
 
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use spidair_types::{AgentEvent, AssistantEvent};
+
     use super::*;
+    use crate::component::Component;
+    use crate::transcript::Transcript;
 
     fn strip(line: &Line<'_>) -> String {
         line.to_string()
@@ -386,7 +392,10 @@ mod tests {
                 assert!(text::width(&strip(&line)) <= w, "{w} {active}");
             }
         }
-        assert!(strip(&thinking_line(&long, false, 0, Some(1000), "ctrl+t", UNICODE, 40)).contains('…'));
+        assert_eq!(
+            strip(&thinking_line(&long, false, 0, Some(1000), "ctrl+t", UNICODE, 40)),
+            "· thought 1s · word word word… · ctrl+t"
+        );
     }
 
     // A cut thought ends after a whole word and `…`; a first word that does not fit drops the thought.
@@ -431,5 +440,29 @@ mod tests {
         assert_eq!(run_elapsed_ms(Some(at(1000)), None, at(4000)), Some(3000));
         assert_eq!(run_elapsed_ms(Some(at(1000)), Some(at(5000)), at(5000)), Some(4000));
         assert_eq!(run_elapsed_ms(Some(at(1000)), Some(at(5000)), at(9000)), Some(4000));
+
+        // The transcript sets both ends: a run from 1 s to 5 s still says 4 s when drawn at 15 s.
+        let event = |e| AgentEvent::MessageUpdate {
+            assistant_message_event: e,
+        };
+        let mut transcript = Transcript::new();
+        transcript.push(&event(AssistantEvent::ThinkingStart { content_index: 0 }), at(1000));
+        let delta = AssistantEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Plan the work".into(),
+        };
+        transcript.push(&event(delta), at(1000));
+        let end = AssistantEvent::ThinkingEnd {
+            content_index: 0,
+            thinking_signature: None,
+            redacted: None,
+        };
+        transcript.push(&event(end), at(5000));
+        transcript.tick(at(15_000));
+        let area = Rect::new(0, 0, 80, 6);
+        let mut buf = Buffer::empty(area);
+        transcript.render(area, &mut buf, &Theme::default());
+        let shown: String = buf.content.iter().map(ratatui::buffer::Cell::symbol).collect();
+        assert!(shown.contains("· thought 4s · Plan the work · ctrl+t"), "{shown:?}");
     }
 }

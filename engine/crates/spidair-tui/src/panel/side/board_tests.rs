@@ -163,7 +163,10 @@ fn a_card_is_marked_unsaved_while_git_sees_a_change_to_it() {
 #[test]
 fn left_and_right_select_in_the_row_and_scroll_it() {
     let files: Vec<(String, String)> = (0..30)
-        .map(|i| (format!("2026-12-{:02}-done-{i:02}.md", 1 + i % 28), card("done", "d")))
+        .map(|i| {
+            let name = format!("2026-12-{:02}-done-{i:02}.md", 1 + i % 28);
+            (name, card("done", &format!("item-{i:02}")))
+        })
         .collect();
     let refs: Vec<(&str, String)> = files.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
     let dir = repo(&refs);
@@ -174,6 +177,12 @@ fn left_and_right_select_in_the_row_and_scroll_it() {
         assert!(board.on_key(key(KeyCode::Right)));
     }
     assert_eq!(board.cursor(), Cursor { row: 6, index: 25 });
+    // Newest id first: days 28 down to 3 hold one card each, so the 26th card is day 3's, number 2.
+    let drawn = lines(&mut board).join("\n");
+    assert!(
+        drawn.contains("item-02"),
+        "the row scrolled to the selected card:\n{drawn}"
+    );
     board.on_key(key(KeyCode::Left));
     assert_eq!(board.cursor().index, 24);
     board.on_key(key(KeyCode::Left));
@@ -333,6 +342,10 @@ fn a_card_shows_its_title_and_the_board_marks_an_empty_board_quietly() {
 #[test]
 fn a_board_outside_a_repository_has_no_cards_and_no_error() {
     let dir = tempfile::tempdir().expect("a temp dir");
+    // A card is there to be read, but the folder is no repository.
+    let changes = dir.path().join(CHANGES_DIR);
+    fs::create_dir_all(&changes).expect("the changes folder");
+    fs::write(changes.join("2026-12-20-a.md"), card("backlog", "a")).expect("a card");
     let board = shown(dir.path(), Instant::now());
     assert_eq!(board.cards().len(), 0);
 }

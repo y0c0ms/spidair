@@ -95,13 +95,13 @@ fn the_session_commands_have_their_rows_and_summaries() {
 #[test]
 fn the_session_commands_are_offered_in_the_completion_list() {
     // The list is filtered by what is typed: each name is found under its prefix.
-    for (typed, name) in [
-        ("/fork", "fork"),
-        ("/cl", "clone"),
-        ("/ren", "rename"),
-        ("/se", "session"),
-        ("/log", "logout"),
-        ("/rel", "reload"),
+    for (typed, name, summary) in [
+        ("/fork", "fork", "Create a new fork"),
+        ("/cl", "clone", "Duplicate the current session"),
+        ("/ren", "rename", "Set session display name"),
+        ("/se", "session", "Show session info and stats"),
+        ("/log", "logout", "Remove provider authentication"),
+        ("/rel", "reload", "Reload keybindings"),
     ] {
         let mut app = App::new(Theme::default());
         app.handle_ui(UiRequest::SetCommandData(Box::default()), Instant::now());
@@ -109,10 +109,8 @@ fn the_session_commands_are_offered_in_the_completion_list() {
             press(&mut app, KeyCode::Char(c));
         }
         let screen = screen_text(&mut app);
-        assert!(
-            screen.contains(&format!("/{name}")) || screen.contains(name),
-            "/{name} is not listed for {typed}: {screen}"
-        );
+        // The summary is only in the list: the typed text holds the name already.
+        assert!(screen.contains(summary), "/{name} is not listed for {typed}: {screen}");
     }
 }
 

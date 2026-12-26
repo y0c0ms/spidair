@@ -303,8 +303,12 @@ fn a_file_changed_outside_asks_first_and_cancel_changes_nothing() {
     open_first_turn(&mut term);
     term.wait_for("Turn #1: change a");
     term.send(ENTER);
-    term.wait_for("Overwrite 1 files changed outside the agent?");
-    term.wait_for("a.txt");
+    let title = "Overwrite 1 files changed outside the agent?";
+    term.wait_for(title);
+    // Below the title only: the transcript above already shows `a.txt`.
+    let screen = term.screen();
+    let below = screen.split_once(title).map_or("", |(_, below)| below);
+    assert!(below.contains("a.txt"), "the prompt names the changed file:\n{screen}");
     term.send(b"n");
     term.wait_for("rewind: cancelled, nothing changed");
     assert_eq!(std::fs::read_to_string(h.cwd.join("a.txt")).unwrap(), "by the user\n");

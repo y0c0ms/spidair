@@ -3,8 +3,8 @@
 //! decode of a 1920x1080 frame.
 //!
 //! Each timing test prints one `PERF |` row; the table is the rows of `--nocapture` output. Steady-state rows (a),
-//! (c) and (d) must stay under 16.6 ms at p99 in release; debug builds print them without asserting. Rows (b) and (e)
-//! are reported only. Run in release, one test at a time:
+//! (c) and (d) must stay under 16.6 ms at p99 in release; debug builds hold their median under a looser bound. Rows (b)
+//! and (e) are reported only, apart from the time `set_source` takes in (e). Run in release, one test at a time:
 //! `eb cargo test --release -p spidair-tui --test it panel_perf:: -- --nocapture --test-threads=1`.
 
 use std::hint::black_box;
@@ -32,6 +32,8 @@ fn viewer(app: &App) -> &spidair_tui::panel::viewer::Viewer {
 
 /// One frame at 60 Hz.
 const BUDGET: Duration = Duration::from_micros(16_600);
+/// The bound on a steady frame's median in a debug build, which is slower and shares the machine with the other tests.
+const DEBUG_BUDGET: Duration = Duration::from_millis(20);
 const SCREEN: Rect = Rect::new(0, 0, 120, 40);
 const WARM_UP: usize = 30;
 const FRAMES: usize = 300;
@@ -95,10 +97,14 @@ fn report(item: &str, s: Stats, n: usize, budgeted: bool) {
     );
 }
 
-/// Asserts the steady-state budget in release; debug builds only print.
+/// Asserts the steady-state budget: p99 in release, the median against the looser [`DEBUG_BUDGET`] in debug.
 fn assert_budget(item: &str, s: Stats) {
     if cfg!(debug_assertions) {
-        println!("  (debug build: {item} not asserted against the budget)");
+        assert!(
+            s.median < DEBUG_BUDGET,
+            "{item}: debug median {:?} is over {DEBUG_BUDGET:?}",
+            s.median
+        );
         return;
     }
     assert!(s.p99 < BUDGET, "{item}: p99 {:?} is over the 16.6 ms budget", s.p99);
@@ -378,15 +384,13 @@ fn e_decode_1080p_off_the_ui_thread_and_set_source_returns_at_once() {
         .collect();
     let set = stats(set_source);
     report("(e) ImageView::set_source, 1920x1080 JPEG (UI thread)", set, 20, false);
-    if cfg!(debug_assertions) {
-        println!("  (debug build: set_source not asserted against 0.5 ms)");
+    // A debug build gets more room, still far below what a decode on this thread would take.
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_millis(10)
     } else {
-        assert!(
-            set.median < Duration::from_micros(500),
-            "set_source median {:?} >= 0.5 ms",
-            set.median
-        );
-    }
+        Duration::from_micros(500)
+    };
+    assert!(set.median < limit, "set_source median {:?} >= {limit:?}", set.median);
 
     let (to_ready, last_draw) = first_ready_draw(TRUECOLOR, &bytes);
     report(

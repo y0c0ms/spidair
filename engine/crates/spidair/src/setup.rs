@@ -1219,11 +1219,11 @@ mod tests {
             None,
             &json!({"cache-control": {"retention": "short"}})
         ));
-        // `long` in the environment is the launcher's copy of the setting: it does not beat a `short` in the file.
+        // `long` in the environment (the launcher's copy of the setting, or the operator's) goes before the file.
         assert!(long_retention(
             Some("long"),
             None,
-            &json!({"cache-control": {"retention": "long"}})
+            &json!({"cache-control": {"retention": "short"}})
         ));
         assert!(long_retention(Some("long"), None, &Value::Null));
         assert!(!long_retention(Some("short"), None, &Value::Null));
@@ -2109,6 +2109,15 @@ mod tests {
     struct RefuseSearch;
 
     impl ToolHook for RefuseSearch {
+        fn gate(&self, _call_id: &str, tool: &str, _args: &Value) -> BoxFuture<'_, std::result::Result<(), String>> {
+            let answer = if tool == "write" {
+                Err("refused by the gate".to_owned())
+            } else {
+                Ok(())
+            };
+            Box::pin(std::future::ready(answer))
+        }
+
         fn before(&self, tool: &str, _args: &Value) -> std::result::Result<(), String> {
             if tool == "web_search" {
                 return Err("refused by the hook".to_owned());
@@ -2127,6 +2136,12 @@ mod tests {
         let refused = gate.before_call("c1", "web_search", &json!({})).await;
         assert_eq!(refused, Err("refused by the hook".to_owned()));
         assert_eq!(gate.before_call("c2", "fetch_content", &json!({})).await, Ok(()));
+        let asked = gate.before_call("c3", "write", &json!({})).await;
+        assert_eq!(
+            asked,
+            Err("refused by the gate".to_owned()),
+            "the approval gate is asked too"
+        );
     }
 }
 
@@ -2248,12 +2263,14 @@ mod base_prompt_tests {
         let mut base = base();
         base.replaced = Some("fixed".to_owned());
         // The arguments' prompt replaces the default sections; the operator rules follow it in every folder.
-        assert_eq!(
-            base.text(root.path()),
-            format!(
-                "fixed\n\n<operator_rules>\n{}\n</operator_rules>",
-                prompt::OPERATOR_RULES
-            )
+        let want = format!(
+            "fixed\n\n<operator_rules>\n{}\n</operator_rules>",
+            prompt::OPERATOR_RULES
         );
+        assert_eq!(base.text(root.path()), want);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "project rules").unwrap();
+        assert_eq!(base.text(&project), want, "no context file is added");
     }
 }

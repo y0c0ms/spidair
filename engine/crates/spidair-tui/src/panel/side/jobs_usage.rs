@@ -303,12 +303,16 @@ mod tests {
     #[test]
     fn set_targets_sends_a_change_and_an_unchanged_set_is_not_sent_again() {
         let mut watch = UsageWatch::default();
-        watch.set_targets(vec![("job-a".to_owned(), u32::MAX - 2)]);
-        let first = watch.set.clone();
-        watch.set_targets(vec![("job-a".to_owned(), u32::MAX - 2)]);
-        assert_eq!(watch.set, first);
+        // The test is the sampler's inbox, so no thread starts and every set sent is seen.
+        let (inbox, sent) = std::sync::mpsc::channel();
+        watch.targets = Some(inbox);
+        watch.set_active(true);
+        let job = ("job-a".to_owned(), u32::MAX - 2);
+        watch.set_targets(vec![job.clone()]);
+        watch.set_targets(vec![job.clone()]);
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [vec![job]], "sent once");
         watch.set_targets(Vec::new());
-        assert_eq!(watch.set, []);
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Vec::new()], "a change is sent");
     }
 
     #[test]

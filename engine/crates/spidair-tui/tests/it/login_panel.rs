@@ -104,12 +104,14 @@ fn navigate_both_panes_then_enter_sends_the_provider_login_and_closes() {
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Up);
+    // Back on the left pane, Down reaches the next provider; a dead Left would leave the keys on the rows.
     press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Down);
     assert_eq!(press(&mut app, KeyCode::Right), None);
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Login("anthropic-api".into())),
-        "Anthropic API sends main's anthropic-api provider"
+        Some(AppCommand::Login("openai".into())),
+        "the third provider, OpenAI"
     );
     assert!(!app.overlay_open(), "the panel closes");
 }
@@ -238,7 +240,8 @@ fn without_external_providers_the_list_ends_with_the_add_group() {
     run_line(&mut app, "/login");
     let text = screen(&mut app, 120, 40);
     assert!(!text.contains("◇"), "{text}");
-    assert!(text.contains("+ Add another provider"), "{text}");
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} missing:\n{text}"));
+    assert!(at("Google Cloud Vertex AI") < at("+ Add another provider"), "{text}");
     assert!(!text.contains("Sign in (external provider)"), "{text}");
 }
 

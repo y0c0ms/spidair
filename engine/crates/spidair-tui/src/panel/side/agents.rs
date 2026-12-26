@@ -322,14 +322,15 @@ mod tests {
         for width in [36, 60] {
             // A row is named by what its run is doing, not by the agent: three distinguishable tasks.
             let mut runs = three();
-            runs[0].task = "explore the tree".into();
-            runs[0].children[0].task = "review the diff".into();
-            runs[1].task = "build the parser".into();
+            // No word of a task is an agent name, so a row named by its agent is seen.
+            runs[0].task = "map the tree".into();
+            runs[0].children[0].task = "read the diff".into();
+            runs[1].task = "fix the parser".into();
             let mut p = panel_with(&runs);
             let text = joined(&screen(&mut p, width, 12));
-            assert!(text.contains("explore"), "{width} cols:\n{text}");
-            assert!(text.contains("review"), "{width} cols:\n{text}");
-            assert!(text.contains("build"), "{width} cols:\n{text}");
+            assert!(text.contains("map the tree"), "{width} cols:\n{text}");
+            assert!(text.contains("read the diff"), "{width} cols:\n{text}");
+            assert!(text.contains("fix the parser"), "{width} cols:\n{text}");
             assert!(!text.contains("spidair-"), "{width} cols:\n{text}");
         }
     }
@@ -467,6 +468,7 @@ mod tests {
         let mut p = panel_with(&runs);
         let text = joined(&screen(&mut p, 60, 14));
         assert!(!text.contains("reading src/panel.rs"), "no activity log:\n{text}");
+        assert!(!text.contains("doing run-"), "nor the selected run's activity:\n{text}");
         assert!(!text.contains("click a run"), "{text}");
     }
 
@@ -588,6 +590,9 @@ mod tests {
         let done = vec![node("run-z", "build", RunStatus::Done, 0, Vec::new())];
         view.set_runs(&done, now + Duration::from_secs(1));
         assert!(!view.is_empty());
+        // The first tick ends the new row's fade; after that nothing moves.
         let _ = view.tick(now + Duration::from_secs(2), true);
+        assert!(!view.tick(now + Duration::from_secs(3), true), "no run is running");
+        assert_eq!(view.next_deadline(now + Duration::from_secs(3), true), None);
     }
 }

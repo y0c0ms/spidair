@@ -10,14 +10,18 @@
 use crate::support::IsolateState;
 use crate::support::mock;
 
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::{ExitCode, ExitStatus, Output, Stdio};
+use std::sync::Arc;
 
 use mock::{Mock, Reply};
 use serde_json::{Value, json};
+use spidair::ext_host::ExtHost;
 use spidair::run_with_args;
+use spidair_agent::ToolHook;
 use spidair_ext::effect::Effect;
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Cx, Extension};
+use spidair_types::ToolOutput;
 
 /// The environment variable that tells the child which command to run. Unset, `child_run` does nothing.
 const CASE_VAR: &str = "SPIDAIR_EXT_USER_TEST_CASE";
@@ -121,6 +125,40 @@ impl Extension for OtherExt {
     }
 }
 
+/// A user extension that offers one tool: the host lists the tools in load order, which shows where it was loaded.
+struct ToolExt;
+
+impl Extension for ToolExt {
+    fn name(&self) -> &'static str {
+        "tool-ext"
+    }
+
+    fn handles(&self, _name: EventName) -> bool {
+        false
+    }
+
+    fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+        Value::Null
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        vec![json!({"name": "user_probe", "description": "probe", "parameters": {"type": "object"}})]
+    }
+}
+
+/// A guard that lets every call through: the host needs one and no call is made.
+struct Allow;
+
+impl ToolHook for Allow {
+    fn before(&self, _tool: &str, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+        out
+    }
+}
+
 /// The child: runs the CLI with the case's arguments when the parent set `CASE_VAR`. Otherwise a no-op.
 #[test]
 fn child_run() {
@@ -143,7 +181,12 @@ fn child_run() {
         ),
         _ => return,
     };
-    let _code = run_with_args(args, extra, manifests);
+    // A panic here fails the child, which is what the parents' `status.success()` reads.
+    assert_eq!(
+        run_with_args(args, extra, manifests),
+        ExitCode::SUCCESS,
+        "the CLI failed in case {case}"
+    );
 }
 
 /// Starts the Anthropic mock, which answers every request with "done", and returns its base URL. Its runtime is
@@ -201,6 +244,10 @@ fn a_user_extension_runs_in_print_mode_after_the_default_on_ones() {
         stderr.contains(&format!("[ext test-ext] {NOTICE}")),
         "the user extension's notice is on stderr: {stderr}"
     );
+    // The order of loading is the order of dispatch: the default-on extensions first.
+    let host = Arc::new(ExtHost::new(Arc::new(Allow), &[], vec![Box::new(ToolExt)]));
+    let tools: Vec<String> = host.tools().iter().map(|t| t.definition().name).collect();
+    assert_eq!(tools, ["afk", "feedback", "user_probe"]);
 }
 
 #[test]

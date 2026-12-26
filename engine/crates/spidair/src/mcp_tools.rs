@@ -253,6 +253,39 @@ mod tests {
         let mcp = setup(&env, dir.path()).await;
         assert!(mcp.tools.is_empty(), "no broker is listening there: no tools");
         assert!(mcp.bundles.is_empty(), "a child owns no servers");
+
+        #[cfg(unix)]
+        {
+            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+            let broker = tokio::spawn(list_one_tool(listener));
+            let mcp = setup(&env, dir.path()).await;
+            let names: Vec<String> = mcp.tools.iter().map(|t| t.definition().name).collect();
+            assert_eq!(names, ["mcp__srv__echo"], "the tools the broker lists");
+            assert!(mcp.bundles.is_empty(), "a child owns no servers");
+            broker.await.expect("broker task");
+        }
+    }
+
+    /// A broker that answers one `list` request with the tool `echo` of the server `srv`.
+    #[cfg(unix)]
+    async fn list_one_tool(listener: tokio::net::UnixListener) {
+        use spidair_mcp::broker_proto::{Reply, Request, WireTool, reply_line};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.expect("read");
+        let request: Request = serde_json::from_str(&line).expect("a request");
+        assert_eq!(request.op, "list");
+        let tool = WireTool {
+            server: "srv".into(),
+            name: "echo".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let reply = reply_line(&Reply::tools(request.id.expect("an id"), vec![tool]));
+        stream.get_mut().write_all(reply.as_bytes()).await.expect("write");
     }
 
     #[tokio::test]

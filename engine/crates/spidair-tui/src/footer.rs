@@ -974,6 +974,9 @@ mod tests {
         let mut d = FooterData::default();
         d.set_context(&[system("abcd", json!({})), user("abcde")]);
         assert_eq!((d.context_base, d.context_used), (None, Some(3)));
+        // Two system messages count as one merged text, "abcd\n\nefgh" (3 tokens), not as the last of them (1).
+        d.set_context(&[system("abcd", json!({})), system("efgh", json!({})), user("abcde")]);
+        assert_eq!((d.context_base, d.context_used), (None, Some(5)));
     }
 
     #[test]
@@ -1033,6 +1036,7 @@ mod tests {
         assert_eq!(f.height(80), 2);
         f.set_override(Some(vec![Line::from("custom")]));
         assert_eq!(f.height(80), 1);
+        assert_eq!(f.lines(80, &Theme::default())[0].to_string(), "custom");
         f.set_override(None);
         assert_eq!(f.height(80), 2);
     }

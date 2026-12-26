@@ -378,6 +378,7 @@ fn an_empty_folder_says_so_in_both_modes() {
 
     let mut git_view = FilesView::new(dir.path().to_path_buf(), Baseline::default());
     let screen = view_screen(&mut git_view, "(empty folder)");
+    assert!(screen.contains("(empty folder)"), "{screen}");
     assert!(
         !screen.contains("no files changed yet"),
         "the retired empty-state line is gone: {screen}"

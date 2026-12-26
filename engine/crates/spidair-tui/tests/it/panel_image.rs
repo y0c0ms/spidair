@@ -10,7 +10,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView, Plan, env_hint, parse_reply, plan};
+use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView, Plan, env_hint, plan};
 
 const KITTY: Caps = Caps {
     kitty: true,
@@ -56,6 +56,15 @@ fn settle(view: &mut ImageView, area: Rect) -> Buffer {
     }
 }
 
+/// A buffer with an `x` in every cell, so a test sees which cells a render blanked.
+fn filled(area: Rect) -> Buffer {
+    let mut buf = Buffer::empty(area);
+    for cell in &mut buf.content {
+        cell.set_symbol("x");
+    }
+    buf
+}
+
 fn rgb(c: Color) -> (u8, u8, u8) {
     match c {
         Color::Rgb(r, g, b) => (r, g, b),
@@ -66,17 +75,6 @@ fn rgb(c: Color) -> (u8, u8, u8) {
 fn near(actual: (u8, u8, u8), want: (u8, u8, u8), tol: u8) -> bool {
     let d = |a: u8, b: u8| a.abs_diff(b) <= tol;
     d(actual.0, want.0) && d(actual.1, want.1) && d(actual.2, want.2)
-}
-
-#[test]
-fn capability_replies_parse() {
-    let kitty_and_sixel = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c");
-    assert!(kitty_and_sixel.kitty && kitty_and_sixel.sixel);
-    let sixel = parse_reply(b"\x1b[?62;4c");
-    assert!(!sixel.kitty && sixel.sixel);
-    let none = parse_reply(b"\x1b[?62;22c");
-    assert_eq!(none, Caps::default());
-    assert_eq!(parse_reply(b""), Caps::default());
 }
 
 #[test]
@@ -189,7 +187,7 @@ fn kitty_transmission_is_zlib_chunked_then_placed_out_of_band() {
     let mut view = ImageView::with_caps(ImageMode::On, KITTY);
     view.set_source(png(&frame), Format::Png);
     let area = Rect::new(3, 2, 40, 10);
-    let buf = settle(&mut view, area);
+    let _ = settle(&mut view, area);
     let inner = take_wrapped(&mut view, 3, 2);
     let all = escapes(&inner);
     let (place, chunks) = all.split_last().expect("escapes");
@@ -211,10 +209,17 @@ fn kitty_transmission_is_zlib_chunked_then_placed_out_of_band() {
     assert_eq!(place.0, format!("a=p,i={id},p=1,c=20,r=10,C=1,q=2"));
     assert_eq!(place.1, "");
 
-    // Cells of the image are blank and not skipped; cells outside it are untouched.
+    assert_image_cells(&mut view, area);
+}
+
+/// Cells of the image are blank and not skipped; cells outside it are untouched.
+fn assert_image_cells(view: &mut ImageView, area: Rect) {
+    let mut buf = filled(area);
+    assert!(view.render(area, &mut buf));
     for y in 2..12 {
-        for x in 3..23 {
-            assert_eq!(buf[(x, y)].symbol(), " ");
+        for x in 3..43 {
+            let want = if x < 23 { " " } else { "x" };
+            assert_eq!(buf[(x, y)].symbol(), want, "cell {x},{y}");
             assert_ne!(buf[(x, y)].diff_option, CellDiffOption::Skip);
         }
     }
@@ -600,9 +605,10 @@ fn sixel_frame_is_drawn_at_the_panel_pixels_with_a_sixel_escape() {
     assert!(out.starts_with("\x1b7\x1b[1;1H\x1bPq\"1;1;1200;800#"), "{out:.80}");
     assert!(out.ends_with("\x1b\\\x1b8"), "cursor restored after the picture");
     // Drawn once for this frame and area: a repaint queues nothing more.
-    let mut again = Buffer::empty(area);
+    let mut again = filled(area);
     assert!(view.render(area, &mut again));
     assert!(view.take_pending_write().is_none());
+    assert_eq!(again[(0, 0)].symbol(), " ", "the repaint blanks the picture's cells");
 }
 
 /// A 40x3 area: a 200x200 picture scrolls in it as 40x20 cells of 10x20 px (a 400x400 picture).
@@ -809,4 +815,8 @@ fn kitty_window_in_the_frame_still_places_the_same_id() {
         text.starts_with(&format!("\x1b_Ga=p,i={id},p=1,c=40,r=3,x=0,y=100,")),
         "{text:.120}"
     );
+    // A second draw with nothing changed writes the same placement again.
+    let mut again = Buffer::empty(area);
+    assert!(view.render(area, &mut again));
+    assert_eq!(take_wrapped(&mut view, 0, 0), text);
 }

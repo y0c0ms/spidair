@@ -8,6 +8,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use spidair_tui::Theme;
 use spidair_tui::app::{App, AppCommand, UiRequest};
+use spidair_tui::commands::{CommandData, ModelInfo};
 
 /// Draws `app` on a `width` x `height` test terminal; returns the screen as text, trailing blanks trimmed.
 fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -157,10 +158,18 @@ fn up_and_down_move_the_highlight_only_while_the_list_shows() {
     assert_eq!(text(&mut app), "");
     // list open: Up and Down wrap on the list, the editor keeps its text
     type_text(&mut app, "/");
+    let highlighted = |app: &mut App| {
+        let shown = screen(app, 60, 12);
+        let row = list_row(&shown).expect("list shown");
+        shown[row].split_whitespace().nth(1).unwrap().to_owned()
+    };
     press(&mut app, KeyCode::Up, NONE);
+    assert_eq!(highlighted(&mut app), "edit");
     press(&mut app, KeyCode::Down, NONE);
+    assert_eq!(highlighted(&mut app), "settings");
+    press(&mut app, KeyCode::Down, NONE);
+    assert_eq!(highlighted(&mut app), "model");
     assert_eq!(text(&mut app), "/");
-    assert!(list_row(&screen(&mut app, 60, 12)).is_some());
 }
 
 #[test]
@@ -186,7 +195,21 @@ fn dialogs_keep_their_keys() {
 #[test]
 fn command_data_is_accepted_and_does_not_change_quit() {
     let mut app = App::new(Theme::default());
-    app.handle_ui(UiRequest::SetCommandData(Box::default()), Instant::now());
+    let data = CommandData {
+        models: vec![ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4".into(),
+            ..ModelInfo::default()
+        }],
+        ..CommandData::default()
+    };
+    app.handle_ui(UiRequest::SetCommandData(Box::new(data)), Instant::now());
+    // With a model in the data /model opens its panel.
+    type_text(&mut app, "/model");
+    assert_eq!(enter(&mut app), None);
+    assert!(app.overlay_open());
+    assert_eq!(press(&mut app, KeyCode::Esc, NONE), None);
+    assert!(!app.overlay_open());
     type_text(&mut app, "/quit");
     assert_eq!(enter(&mut app), Some(AppCommand::Quit));
 }

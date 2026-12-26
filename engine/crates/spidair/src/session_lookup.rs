@@ -146,9 +146,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let here = root.path().join("--here--");
         let other = root.path().join("--other--");
-        let (id, path) = session_in(&here, Path::new("/here"), FULL, "mine");
+        let (_, path) = session_in(&here, Path::new("/here"), FULL, "mine");
         session_in(&other, Path::new("/other"), OTHER, "theirs");
-        assert_eq!(find(&here, root.path(), &id).unwrap(), path);
+        // The prefix matches both sessions.
+        assert_eq!(find(&here, root.path(), "bab93cd6").unwrap(), path);
     }
 
     #[test]

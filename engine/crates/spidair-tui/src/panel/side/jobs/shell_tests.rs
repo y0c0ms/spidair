@@ -192,6 +192,14 @@ fn alt_shift_arrows_move_the_split_within_its_range() {
         *SPLIT_PCT_RANGE.start(),
         "the shell never closes"
     );
+    for _ in 0..30 {
+        side.handle_key(key(KeyCode::Down, mods));
+    }
+    assert_eq!(
+        view(&side).split_pct,
+        *SPLIT_PCT_RANGE.end(),
+        "the shell never takes the whole tab"
+    );
 }
 
 #[test]

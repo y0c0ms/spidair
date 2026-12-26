@@ -221,6 +221,8 @@ mod tests {
                 decode_tps: None
             }
         );
+        // Long enough, but one token short of a real reply.
+        assert_eq!(compute_timing(Some(0), Some(100), 5000, 199).decode_tps, None);
         assert_eq!(compute_timing(Some(1000), None, 2000, 50), Timing::default());
         assert_eq!(
             compute_timing(Some(0), Some(100), 500, 0),

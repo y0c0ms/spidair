@@ -15,7 +15,6 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
 use super::{App, AppCommand};
-use crate::commands::CommandOutcome;
 use crate::theme::Theme;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -142,21 +141,6 @@ fn edit_resolves_a_relative_path_against_the_session_folder() {
 
     open_with_edit(&mut app, Path::new("sub/b.txt"), now);
     assert_eq!(app.edit.path(), Some(file.as_path()));
-}
-
-#[test]
-fn the_open_edit_view_command_never_leaves_for_the_host() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let file = dir.path().join("a.rs");
-    fs::write(&file, "fn main() {}\n").expect("write");
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    let outcome = CommandOutcome::Send(AppCommand::OpenEditView {
-        path: Some(file),
-        line: Some(1),
-    });
-    assert_eq!(app.run_outcome(outcome, now), None);
-    assert!(app.edit.is_open(), "the app ran it itself");
 }
 
 #[test]

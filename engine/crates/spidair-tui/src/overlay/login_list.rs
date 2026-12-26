@@ -421,10 +421,15 @@ mod tests {
 
     #[test]
     fn the_add_help_names_external_providers() {
+        let shown = groups(&[], &[]).pop().expect("the add group");
+        assert_eq!(shown.label, ADD_LABEL);
         assert!(
-            ADD_PROVIDER_HELP
+            shown
+                .help
                 .iter()
-                .any(|l| l.contains("docs/engine/EXTERNAL-PROVIDERS.md"))
+                .any(|l| l.contains("docs/engine/EXTERNAL-PROVIDERS.md")),
+            "{:?}",
+            shown.help
         );
     }
 }

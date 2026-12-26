@@ -52,12 +52,14 @@ fn the_open_files_repository_wins_over_the_files_folder_and_the_session() {
     let root = workspace();
     let shelf = root.path().join("shelf");
     let mut view = GitView::new();
-    view.set_sources(sources(Some(&shelf), Some(root.path()), root.path()));
+    // The other two candidates are a repository of their own, so each of them would be shown if it won.
+    let cli = root.path().join("tools/cli");
+    view.set_sources(sources(Some(&shelf), Some(&cli), &cli));
     settle(&mut view);
     assert_eq!(
         shown_repo(&view),
         Some(canon(&shelf)),
-        "the file's repository, nested in the session folder"
+        "the file's repository, not the Files folder's or the session's"
     );
     assert!(view.outside.is_none());
 }
@@ -67,7 +69,7 @@ fn the_files_folder_is_the_next_candidate_and_the_session_the_last() {
     let root = workspace();
     let shelf = root.path().join("shelf");
     let mut view = GitView::new();
-    view.set_sources(sources(None, Some(&shelf), root.path()));
+    view.set_sources(sources(None, Some(&shelf), &root.path().join("tools/cli")));
     settle(&mut view);
     assert_eq!(
         shown_repo(&view),

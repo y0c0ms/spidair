@@ -3,11 +3,12 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use crate::app::App;
 use crate::boot::glyph::GlyphTier;
 use crate::theme::{Theme, Token};
 
@@ -181,15 +182,21 @@ fn last_answer_stays_in_its_final_state_until_new_audio() {
     s.apply(SpeechEvent::WordSpoken, t);
     s.apply(SpeechEvent::SpeechDone, t);
     let before = shades(&s);
+    assert_eq!(
+        before,
+        vec![("one".into(), Shade::Spoken), ("two".into(), Shade::Spoken)]
+    );
     let later = t + Duration::from_secs(600);
-    assert_eq!(shades(&s), before, "ten minutes later the answer is unchanged");
     assert_eq!(s.status(later), "Listening...");
+    s.apply(SpeechEvent::Heard("and then".into()), later);
+    s.apply(SpeechEvent::Thinking, later);
+    assert_eq!(shades(&s), before, "the next words alone leave the answer");
     s.apply(SpeechEvent::NewAnswer, later);
     assert!(s.answer().is_empty(), "new audio replaces the last answer");
 }
 
 #[test]
-fn live_line_is_partial_then_final_for_two_seconds() {
+fn live_line_is_partial_then_final_until_the_next_utterance() {
     let t = Instant::now();
     let mut s = on(t);
     s.apply(SpeechEvent::Partial("check the".into()), t);
@@ -203,6 +210,10 @@ fn live_line_is_partial_then_final_for_two_seconds() {
         s.live_line(t + Duration::from_millis(2100)).as_deref(),
         Some("check the pods"),
         "the heard line stays until the next utterance (operator, 2026-12-21)"
+    );
+    assert_eq!(
+        s.live_line(t + Duration::from_secs(3600)).as_deref(),
+        Some("check the pods")
     );
 }
 
@@ -341,15 +352,15 @@ fn a_pick_closes_the_picker_and_sets_the_speed() {
 
 #[test]
 fn alt_s_toggles_the_picker() {
-    let mut c = Controls::new();
-    assert_eq!(
-        keys::voice_key(KeyEvent::new(KeyCode::Char('s'), ALT)),
-        Some(VoiceKey::Speed)
-    );
-    c.toggle_picker();
-    assert!(c.picker_open());
-    c.toggle_picker();
-    assert!(!c.picker_open());
+    let t = Instant::now();
+    let mut app = App::new(Theme::default());
+    app.voice_event(SpeechEvent::Power(true), t);
+    let alt_s = KeyEvent::new(KeyCode::Char('s'), ALT);
+    assert_eq!(keys::voice_key(alt_s), Some(VoiceKey::Speed));
+    app.handle_terminal(Event::Key(alt_s), t);
+    assert!(app.voice_controls().picker_open());
+    app.handle_terminal(Event::Key(alt_s), t);
+    assert!(!app.voice_controls().picker_open());
 }
 
 #[test]
@@ -873,7 +884,12 @@ fn the_chords_collide_with_no_side_view_unless_the_voice_handler_waits() {
 fn the_strip_takes_no_printable_keys_while_the_prompt_has_focus() {
     for c in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
         let key = KeyEvent::new(KeyCode::Char(c), NONE);
-        assert!(!keys::strip_takes_key(Focus::Prompt, false, key), "{c}");
+        for picker_open in [false, true] {
+            assert!(
+                !keys::strip_takes_key(Focus::Prompt, picker_open, key),
+                "{c} {picker_open}"
+            );
+        }
     }
 }
 
@@ -888,14 +904,15 @@ fn esc_returns_focus_to_the_prompt() {
 #[test]
 fn speech_events_while_the_picker_is_open_keep_it_open() {
     let t = Instant::now();
-    let mut s = on(t);
-    let mut c = Controls::new();
-    c.open_picker();
-    s.apply(SpeechEvent::Partial("ask".into()), t);
-    s.apply(SpeechEvent::Heard("hello".into()), t);
-    s.apply(SpeechEvent::Thinking, t);
-    assert!(c.picker_open());
-    assert_eq!(s.status(t), "Thinking...");
+    let mut app = App::new(Theme::default());
+    app.voice_event(SpeechEvent::Power(true), t);
+    app.handle_terminal(Event::Key(KeyEvent::new(KeyCode::Char('s'), ALT)), t);
+    assert!(app.voice_controls().picker_open());
+    app.voice_event(SpeechEvent::Partial("ask".into()), t);
+    app.voice_event(SpeechEvent::Heard("hello".into()), t);
+    app.voice_event(SpeechEvent::Thinking, t);
+    assert!(app.voice_controls().picker_open());
+    assert_eq!(app.voice().status(t), "Thinking...");
 }
 
 fn event() -> impl Strategy<Value = SpeechEvent> {
@@ -912,6 +929,13 @@ fn event() -> impl Strategy<Value = SpeechEvent> {
         Just(SpeechEvent::Interrupted),
         any::<bool>().prop_map(SpeechEvent::Muted),
         "[a-zA-Z ]{0,30}".prop_map(SpeechEvent::Notice),
+        "[a-zA-Z ]{0,30}".prop_map(SpeechEvent::Note),
+        (
+            0usize..20,
+            0u64..3000,
+            proptest::option::of(proptest::collection::vec(0u64..3000, 0..20))
+        )
+            .prop_map(|(words, ms, ends)| SpeechEvent::SentenceStart { words, ms, ends }),
     ]
 }
 
@@ -926,6 +950,7 @@ proptest! {
             let _ = s.status(now);
             let _ = s.live_line(now);
             let _ = s.answer();
+            let _ = s.answer_at(Some(now));
         }
     }
 

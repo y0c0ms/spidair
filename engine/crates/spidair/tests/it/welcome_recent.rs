@@ -196,8 +196,29 @@ fn the_reads_arrive_on_the_ui_channel_without_blocking_the_caller() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.jsonl", &[user("u1", "sess", "from the thread")], 1_000);
     let agent = tempfile::tempdir().unwrap();
+    // On Unix the usage cache is a FIFO: the reads cannot end before the test writes it.
+    #[cfg(unix)]
+    let cache = {
+        let cache = agent.path().join("usage-cache.json");
+        let made = std::process::Command::new("mkfifo").arg(&cache).status().unwrap();
+        assert!(made.success(), "mkfifo {}", cache.display());
+        cache
+    };
     let (tx, mut rx) = unbounded_channel();
-    spawn(reads(dir.path(), agent.path(), None), tx);
+    let reads = reads(dir.path(), agent.path(), None);
+    let (returned_tx, returned) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        spawn(reads, tx);
+        returned_tx.send(()).ok();
+    });
+    returned
+        .recv_timeout(Duration::from_secs(10))
+        .expect("spawn returns while a read is blocked");
+    #[cfg(unix)]
+    {
+        assert!(rx.try_recv().is_err(), "nothing arrives while a read is blocked");
+        fs::write(&cache, "{}").unwrap();
+    }
     match rx.blocking_recv() {
         Some(UiRequest::SetRecent(recent)) => {
             let titles: Vec<_> = recent.sessions.iter().map(|s| s.title.as_str()).collect();
@@ -483,9 +504,41 @@ fn a_connected_provider_without_a_cache_entry_says_so() {
 fn read_all_fills_the_counts_and_the_usage() {
     let dir = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    write(dir.path(), "a.jsonl", &[user("u1", "sess", "listed")], 1_000);
-    let got = read_all(&reads(dir.path(), agent.path(), None));
+    // A project folder of its own: its context files are only the ones written here.
+    let cwd = tempfile::tempdir().unwrap();
+    write_in(
+        dir.path(),
+        "a.jsonl",
+        &header_in(cwd.path()),
+        &[user("u1", "sess", "listed")],
+        1_000,
+    );
+    fs::write(cwd.path().join("AGENTS.md"), "project rules").unwrap();
+    fs::write(agent.path().join("AGENTS.md"), "global rules").unwrap();
+    // The login keeps the provider listed whatever keys the test's environment holds.
+    fs::write(
+        agent.path().join("auth.json"),
+        r#"{"anthropic":{"key":"not-a-real-key"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent.path().join("usage-cache.json"),
+        r#"{"anthropic":{"fetchedAt":1700000000000,"result":{"id":"anthropic","label":"Anthropic","status":"ok",
+            "windows":[{"label":"5h window","utilizationPct":73}]}}}"#,
+    )
+    .unwrap();
+    let mut reads = reads(dir.path(), agent.path(), None);
+    reads.cwd = cwd.path().to_path_buf();
+    let got = read_all(&reads);
     assert_eq!(got.sessions.len(), 1);
-    assert_eq!(got.usage, WelcomeUsage::empty());
+    assert_eq!(got.context_files, 2, "the project file and the global one");
+    assert_eq!(got.usage.fetched_at_ms, Some(1_700_000_000_000));
+    let cached: Vec<f64> = got
+        .usage
+        .providers
+        .iter()
+        .filter_map(|p| p.slots[0].as_ref().map(|s| s.pct))
+        .collect();
+    assert_eq!(cached, [73.0]);
     assert!(got.extensions > 0, "the built-ins that are on are counted");
 }

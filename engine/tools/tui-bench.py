@@ -551,7 +551,7 @@ class Screen:
 
 def boot_run(args, cols, rows, env):
     """One spidair start in a pty. The first UI frame is the first synchronized frame whose replayed screen shows the
-    editor rule ("────") and the footer's model id: the same two things pty_e2e.rs waits for. Returns the first byte
+    editor rule ("────") and the footer's model id: the same two things pty_commands_e2e.rs waits for. Returns the first byte
     (s), the first UI frame (s, None when not reached), the gaps between chunks up to it (s), and the blank frames
     before it (None when the stream had no synchronized frame)."""
     saved = os.environ.pop("SPIDAIR_BOOT", None)  # the child copies the environment at fork

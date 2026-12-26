@@ -572,6 +572,11 @@ mod tests {
             "the 4-character read is logged: {:?}",
             logged_lines()
         );
+        assert!(
+            logged_lines().iter().all(|line| !line.contains("abcd")),
+            "no key contents in the log: {:?}",
+            logged_lines()
+        );
     }
 
     /// A paste read of 12 or more printable characters is not logged.
@@ -786,6 +791,10 @@ mod tests {
     #[test]
     fn altgr_characters_on_their_own_are_keys() {
         assert_eq!(paste_of(&typed_with_altgr("@{[]}\\€"), false), None);
+        assert_eq!(
+            events(&typed_with_altgr("@{[]}\\€"), false),
+            typed_with_altgr("@{[]}\\€")
+        );
     }
 
     /// The console queues a focus or resize event before the keys of a paste when the window changes (the start of the

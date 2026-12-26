@@ -784,5 +784,10 @@ mod tests {
         let _stop = start(Path::new("/nonexistent/spidair-files-search"), "x", tx);
         let msgs: Vec<Msg> = rx.iter().collect();
         assert!(msgs.iter().all(|msg| !matches!(msg, Msg::Hit(_))));
+        // A search that panicked sends no end.
+        assert!(
+            matches!(msgs.last(), Some(Msg::Done { .. } | Msg::Failed(_))),
+            "{msgs:?}"
+        );
     }
 }

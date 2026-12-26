@@ -344,6 +344,7 @@ fn streamed_thinking_wraps_to_the_width_while_it_arrives() {
         },
         now,
     );
+    let (mut received, mut rows_while_behind) = (0, 0);
     for chunk in LONG_THINKING.as_bytes().chunks(11) {
         now += Duration::from_millis(30);
         let delta = std::str::from_utf8(chunk).unwrap().to_owned();
@@ -356,13 +357,20 @@ fn streamed_thinking_wraps_to_the_width_while_it_arrives() {
             },
             now,
         );
-        // Each frame is within the width, whatever has arrived so far.
+        received += chunk.iter().filter(|b| !b.is_ascii_whitespace()).count();
+        // A frame whose reveal is still behind what arrived: its rows are the wrapped ones too.
         let buf = draw(&mut t, 30, 40);
-        for y in 0..40 {
-            let row: String = (0..30).map(|x| buf[(x, y)].symbol()).collect();
-            assert!(row.chars().count() <= 30);
+        if letters(&buf).chars().count() < received {
+            let rows = (0..40)
+                .filter(|&y| buf[(1, y)].modifier.contains(Modifier::ITALIC))
+                .count();
+            rows_while_behind = rows_while_behind.max(rows);
         }
     }
+    assert!(
+        rows_while_behind > 1,
+        "thinking wraps while it streams: {rows_while_behind}"
+    );
     t.tick(now + Duration::from_secs(5));
     assert_wrapped(&draw(&mut t, 30, 40), LONG_THINKING, 30);
 }
@@ -773,6 +781,24 @@ fn scrolled_view_survives_resize_and_shrinking_content() {
     assert!(empty.is_empty());
     assert_eq!(screen(empty, 30, 5), "");
     assert_eq!(empty.height(30), 0);
+    // Scrolled into an expanded result that then collapses to fewer rows than the anchor: back to the tail.
+    let mut long = users(1);
+    long.push(&bash("c1", "seq 20"), Instant::now());
+    long.push(&tool_end("c1", "bash", ToolOutput::text(numbered(20))), Instant::now());
+    long.set_tools_expanded(true);
+    screen(&mut long, 80, 8);
+    long.scroll_by(-3);
+    let before = screen(&mut long, 80, 8);
+    assert!(!long.is_at_bottom());
+    long.set_tools_expanded(false);
+    let shrunk = screen(&mut long, 80, 8);
+    assert!(
+        shrunk.contains("line 20"),
+        "the last screen, not an empty one: {shrunk}"
+    );
+    // The place is kept: with room below it again, the view is back there.
+    long.set_tools_expanded(true);
+    assert_eq!(screen(&mut long, 80, 8), before);
 }
 
 const BRIEF_PROMPT: &str = "open another diagram pls";
@@ -877,6 +903,9 @@ fn workspace_tag_mid_sentence_is_not_cut() {
     );
     let s = screen(&mut t, 80, 8);
     assert!(!s.contains("workspace brief"), "{s}");
+    for kept in ["what does <workspace>", "this mean", "</workspace>"] {
+        assert!(s.contains(kept), "{kept} is cut:\n{s}");
+    }
 }
 
 /// A finished bash call of `command` that answered `output`, drawn at 80 columns.

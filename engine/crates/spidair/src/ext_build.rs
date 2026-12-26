@@ -162,6 +162,8 @@ mod tests {
     fn only_enabled_user_extensions_with_a_crate_are_linked() {
         let tmp = tempfile::tempdir().expect("tempdir");
         fixture_crate(&tmp.path().join("hello"), "hello");
+        // The disabled one has a crate too: only its state keeps it out.
+        fixture_crate(&tmp.path().join("off"), "off");
         fs::create_dir_all(tmp.path().join("bare")).expect("mkdir");
         let root = tmp.path().join("build");
         let entries = [

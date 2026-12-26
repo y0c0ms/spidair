@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, user_texts};
-use crate::night_sessions_kill::{complete_lines, request_with, the_session_file};
+use crate::night_sessions_kill::{complete_lines, request_with, the_session_file, wait_for_file};
 
 /// The ids of the entries of the session file (not its header), one per entry line; panics on a duplicate.
 fn entry_ids(lines: &[String]) -> Vec<String> {
@@ -125,11 +125,19 @@ fn two_panes_prompting_at_once_both_land_in_the_file() {
     b.type_line("simultaneous prompt b");
     a.wait_for("simultaneous answer");
     b.wait_for("simultaneous answer");
+    // Which pane got which answer is the mock's arrival order; the saver writes each after its pane shows it.
+    wait_for_file(&file, "simultaneous answer a");
+    wait_for_file(&file, "simultaneous answer b");
 
     let lines = complete_lines(&file);
     let ids = entry_ids(&lines);
     assert!(ids.len() >= 5, "the file holds {} entries", ids.len());
-    for text in ["simultaneous prompt a", "simultaneous prompt b"] {
+    for text in [
+        "simultaneous prompt a",
+        "simultaneous prompt b",
+        "simultaneous answer a",
+        "simultaneous answer b",
+    ] {
         assert_eq!(
             lines.iter().filter(|l| l.contains(text)).count(),
             1,

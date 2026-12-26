@@ -29,8 +29,8 @@ use spidair_tui::prompt_frame::icons::IconMode;
 
 /// Wide enough for the strip to hold every tab: the Notes slot must be on screen to click it.
 const WIDE: (u16, u16) = (160, 40);
-/// The small frames, where the strip drops its trailing slots (the app's own `draw` decides that).
-const SMALL: (u16, u16) = (120, 30);
+/// Below the 80 columns a side column needs: the column takes the body over.
+const SMALL: (u16, u16) = (70, 30);
 
 /// A git call for the repo fixture.
 fn git(dir: &Path, args: &[&str]) {
@@ -224,7 +224,8 @@ fn ctrl_n_with_the_edit_pane_focused_starts_no_note() {
 fn ctrl_n_on_a_narrow_screen_still_reaches_the_tab() {
     let dir = repo();
     let mut app = app_in(dir.path());
-    // The strip drops the trailing slots at SMALL's width, so the tab is chosen by key here; ctrl+n must still reach it.
+    // The app has drawn the narrow screen when the key arrives: only the rail shows, and ctrl+n must still reach the tab.
+    draw(&mut app, SMALL.0, SMALL.1);
     key(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
     let drawn = wait_for(&mut app, SMALL.0, SMALL.1, "new note:");
     assert_eq!(app.side().current_id(), Some("notes"), "{drawn}");

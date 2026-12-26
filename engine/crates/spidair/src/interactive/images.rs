@@ -92,8 +92,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let text = dir.path().join("notes.png");
         std::fs::write(&text, b"not an image at all").expect("write");
+        // An image that exists, named relative to the working directory.
+        let here = tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("tempdir");
+        std::fs::write(here.path().join("shot.png"), PNG).expect("write");
+        let relative = Path::new(here.path().file_name().expect("name")).join("shot.png");
+        assert!(relative.is_file(), "the relative word names a file");
         let typed = format!(
-            "shot.png {} {}",
+            "{} {} {}",
+            relative.display(),
             text.display(),
             dir.path().join("missing.png").display()
         );

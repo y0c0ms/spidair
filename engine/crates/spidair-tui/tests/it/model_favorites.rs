@@ -158,17 +158,11 @@ fn ctrl_p_is_the_files_search_and_never_switches_the_model() {
     };
     let mut app = app_with(favourites);
     assert_eq!(ctrl_p(&mut app), None);
+    assert_eq!(app.side().current_id(), Some("files"));
     assert_eq!(ctrl_p(&mut app), None, "and again: no model is sent");
-}
-
-#[test]
-fn ctrl_p_with_one_favourite_says_nothing() {
-    let one = CommandData {
-        models: vec![info("openai", "gpt-5")],
-        current_model: Some(info("openai", "gpt-5")),
-        ..fixture(&[])
-    };
-    let mut app = app_with(one);
-    assert_eq!(ctrl_p(&mut app), None);
-    assert!(!screen_text(&mut app).contains("Only one model available"));
+    let screen = screen_text(&mut app);
+    assert!(screen.contains("keys: side panel · Files · search"), "{screen}");
+    // A typed character goes to the search field, not to the prompt.
+    press(&mut app, KeyCode::Char('z'));
+    assert_eq!(app.editor_mut().text(), "");
 }

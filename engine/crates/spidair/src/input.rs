@@ -40,5 +40,6 @@ mod tests {
         assert_eq!(input.next_line().await.as_deref(), Some("second"));
         assert_eq!(input.next_line().await.as_deref(), Some("third"));
         assert_eq!(input.next_line().await, None, "end of input");
+        assert!(std::ptr::eq(stdin(), stdin()), "every caller gets the one stdin reader");
     }
 }

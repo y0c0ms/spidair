@@ -82,6 +82,19 @@ fn paste_is_one_write_into_the_shell() {
     wait_for_line(&mut term, |line| line.ends_with("echo pasted"));
     term.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     wait_for_line(&mut term, |line| line == "pasted");
+
+    // What the shell is given for a paste of two lines once it asked for bracketed paste: one write, between the markers.
+    // Not every `/bin/sh` asks for it, so the screen is told that this one did.
+    let (input, writes) = std::sync::mpsc::channel();
+    let live = term.live.as_mut().expect("a running shell");
+    super::lock(&live.parser).process(b"\x1b[?2004h");
+    live.input = input;
+    term.paste("echo a\necho b");
+    // One message to the writer's thread is one write.
+    assert_eq!(
+        writes.try_iter().collect::<Vec<_>>(),
+        [b"\x1b[200~echo a\necho b\x1b[201~".to_vec()]
+    );
 }
 
 #[test]
@@ -145,7 +158,8 @@ fn shift_page_up_scrolls_the_scrollback_and_typing_returns_to_the_live_screen() 
     assert_eq!(term.scrolled_back(), 0, "a typed key goes back to the live screen");
 }
 
-/// Ending the terminal ends the shell's process group: the background job the shell started is gone with it.
+/// Ending the terminal ends the shell's process group: a background job in that group is gone with it. The shell runs it
+/// without job control, which would give it a group of its own, and it ignores the hangup a closing terminal sends.
 #[cfg(unix)]
 #[test]
 fn stopping_the_terminal_ends_the_shells_process_group() {
@@ -162,6 +176,8 @@ fn stopping_the_terminal_ends_the_shells_process_group() {
         .and_then(|live| live.child.process_id())
         .expect("a shell pid");
     let group = Pid::from_raw(i32::try_from(shell).expect("pid fits"));
+    // The job ignores the hangup a closing terminal sends, so only the kill of the shell's session ends it.
+    type_line(&mut term, "trap '' HUP");
     let job = start_background_sleep(&mut term);
     assert!(killpg(group, None).is_ok(), "the shell's group exists while it runs");
 

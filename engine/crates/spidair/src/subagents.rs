@@ -648,8 +648,9 @@ mod tests {
         std::fs::write(&file, json!([1]).to_string()).unwrap();
         assert!(
             save_default_model(&file, "c/o").is_err(),
-            "a file that is not an object is not clobbered"
+            "a file that is not an object is refused"
         );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1]", "and is not clobbered");
     }
 
     #[test]
@@ -744,6 +745,25 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
         }
+        std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+        std::fs::write(
+            dir.path().join("agents/finder.md"),
+            "---\nname: finder\ndescription: test\ntools: read, web_search\n---\nYou find.\n",
+        )
+        .unwrap();
+        let (runner, _) = subagent_runner(
+            &config,
+            &env,
+            dir.path(),
+            Settings::default(),
+            0,
+            child_hook(Vec::new(), None),
+        );
+        let finder = agents::find(runner.agents(), "finder").unwrap();
+        assert_eq!(
+            finder.tools.as_deref(),
+            Some(&["read", "web_search", "todo", "usage"].map(str::to_owned)[..])
+        );
         std::fs::write(dir.path().join("web-search.json"), r#"{"toolActivation": "off"}"#).unwrap();
         let off = engine_tool_names(&config, &env);
         assert!(!off.iter().any(|n| n == "web_search"), "{off:?}");
@@ -933,6 +953,50 @@ mod tests {
             ]
         );
         assert_eq!(with_profile(child_hook(Vec::new(), None), None)(&agent).await.env, []);
+    }
+
+    /// The runner's own child, a script here, starts with the parent's profile in its environment.
+    #[cfg(unix)]
+    /// Looks every 10 ms until `done`.
+    async fn until(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_runners_child_starts_with_the_parents_resolved_profile() {
+        use spidair_subagents::runner::LaunchRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::compact_host::tests::config(dir.path());
+        config.set_profile(Some("headless".to_owned()));
+        let seen = dir.path().join("profile");
+        // Written beside and renamed, so the file is whole when it is there. The child's arguments are ignored.
+        let script = format!(
+            "printf %s \"$SPIDAIR_PROFILE\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            seen.display()
+        );
+        let settings = Settings {
+            child_command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+            ..Settings::default()
+        };
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
+        let (runner, _) = subagent_runner(&config, &env, dir.path(), settings, 0, child_hook(Vec::new(), None));
+        runner
+            .launch(LaunchRequest {
+                agent: None,
+                task: "report".to_owned(),
+                cwd: dir.path().to_path_buf(),
+                worktree: false,
+                model: None,
+                thinking: None,
+                budget: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), until(|| seen.is_file()))
+            .await
+            .expect("the child ran");
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "headless");
     }
 
     /// The subagent check reads `models.json` at each call (see `model_reader`): a mark the operator writes after the

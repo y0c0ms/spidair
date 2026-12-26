@@ -79,7 +79,8 @@ fn the_files_tab_on_a_hostile_tree_draws_and_takes_keys() {
     // The filter takes the keys: a search for the last of the 50k files, then one that matches nothing.
     term.send(b"/file_49999");
     let searched = Instant::now();
-    while !term.screen().contains("file_49999") {
+    // With its extension: the typed query in the search row holds the name without it.
+    while !term.screen().contains("file_49999.txt") {
         assert!(
             searched.elapsed() < TAB_WAIT,
             "the search finds the last big file within {TAB_WAIT:?}:\n{}",

@@ -620,8 +620,21 @@ mod tests {
         key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
         let rows = screen(&mut app);
         assert_eq!(app.side().main_icon_hits().len(), 2, "the Agent and a.txt");
+        let file = app
+            .side()
+            .main_icon_hits()
+            .iter()
+            .find(|(i, _)| *i == 1)
+            .map(|(_, rect)| *rect)
+            .expect("a.txt's icon on the rail");
+        // The rail's own cells: the main area's tab strip marks the dirty file too.
+        let icon: String = rows[usize::from(file.y)]
+            .chars()
+            .skip(usize::from(file.x))
+            .take(usize::from(file.width))
+            .collect();
         assert!(
-            rows.iter().any(|row| row.contains('•')),
+            icon.contains('•'),
             "the dirty file's badge on the rail:\n{}",
             rows.join("\n")
         );

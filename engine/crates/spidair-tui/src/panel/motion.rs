@@ -133,6 +133,12 @@ mod tests {
             assert!(c < 17, "column {c} at {t} ms");
         }
         assert_eq!(shimmer_column(0, 17, false), Some(0));
+        assert_eq!(shimmer_column(SHIMMER_PERIOD_MS / 2, 17, false), Some(8), "half way");
+        assert_eq!(
+            shimmer_column(SHIMMER_PERIOD_MS - 1, 17, false),
+            Some(16),
+            "the last column"
+        );
         assert_eq!(
             shimmer_column(SHIMMER_PERIOD_MS, 17, false),
             shimmer_column(0, 17, false),

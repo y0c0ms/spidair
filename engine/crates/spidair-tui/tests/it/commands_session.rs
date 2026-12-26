@@ -149,10 +149,22 @@ fn escape_clears_the_filter_and_then_closes() {
     let mut app = app_with(fixture());
     run_line(&mut app, "/resume");
     app.handle_ui(UiRequest::SetResume(Box::new(resume_data())), Instant::now());
-    press(&mut app, KeyCode::Char('x'));
+    for c in "docs".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert!(
+        !screen_text(&mut app).contains("fix the parser"),
+        "the list is filtered"
+    );
     // The keys may also ask the host for the highlighted row's preview (no host answers here); only the panel is checked.
     press(&mut app, KeyCode::Esc);
     assert!(app.overlay_open(), "the first esc only clears the filter");
+    let screen = screen_text(&mut app);
+    assert!(
+        screen.contains("fix the parser"),
+        "every session is listed again:\n{screen}"
+    );
+    assert!(!screen.contains("⌕ docs"), "{screen}");
     press(&mut app, KeyCode::Esc);
     assert!(!app.overlay_open());
 }

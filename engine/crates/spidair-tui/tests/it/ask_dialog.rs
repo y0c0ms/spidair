@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::backend::{Backend, TestBackend};
 use serde_json::{Value, json};
 use spidair_ask::{AnswerKind, Answers, AskRequest, Questionnaire};
 use spidair_tui::Theme;
@@ -175,6 +175,11 @@ fn preview_of_the_focused_option_is_shown_beside_the_list() {
         lines.iter().any(|l| l.contains("let x: u8 = 1;")),
         "the preview text: {lines:#?}"
     );
+    let first = &lines[usize::from(row_of(&lines, "1. serde"))];
+    assert!(
+        first.contains('┌'),
+        "the box starts beside the first option: {lines:#?}"
+    );
     keys(&mut app, &[KeyCode::Down]);
     let lines = screen(&mut app, 120, 30);
     assert!(
@@ -187,9 +192,9 @@ fn preview_of_the_focused_option_is_shown_beside_the_list() {
 fn narrow_screens_stack_the_preview_below_the_list() {
     let (mut app, _rx) = open(&library());
     let lines = screen(&mut app, 80, 40);
-    let option = row_of(&lines, "1. serde");
+    let option = row_of(&lines, "2. nanoserde");
     let preview = row_of(&lines, "let x: u8 = 1;");
-    assert!(preview > option, "the preview comes after the options when stacked");
+    assert!(preview > option + 1, "the preview comes after the options when stacked");
 }
 
 #[test]
@@ -299,6 +304,13 @@ fn the_typed_row_takes_pasted_text_and_the_cursor_shows_on_it() {
     send(&mut app, Event::Paste("two words".into()));
     let lines = screen(&mut app, 100, 30);
     assert!(lines.iter().any(|l| l.contains("two words")), "{lines:#?}");
+    let row = row_of(&lines, "two words");
+    let before = lines[usize::from(row)].split("two words").next().unwrap();
+    let end = u16::try_from(before.chars().count() + "two words".len()).unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let cursor = term.backend_mut().get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), (end, row), "the cursor is after the pasted text");
     key(&mut app, KeyCode::Enter);
     assert_eq!(reply(&mut rx).unwrap()[0].answer.as_deref(), Some("two words"));
 }

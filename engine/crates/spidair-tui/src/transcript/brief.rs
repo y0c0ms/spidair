@@ -82,9 +82,9 @@ mod tests {
 
     #[test]
     fn splits_the_last_block() {
-        let t = "hi\n\n<workspace>\nroot\n--- a.rs\n--- b.rs\n</workspace>\n";
+        let t = "hi\n\n<workspace>\n--- z.rs\n</workspace>\n\n<workspace>\nroot\n--- a.rs\n--- b.rs\n</workspace>\n";
         let (u, b) = split(t);
-        assert_eq!(u, "hi");
+        assert_eq!(u, "hi\n\n<workspace>\n--- z.rs\n</workspace>");
         let b = b.expect("brief");
         assert_eq!(b.files, 2);
         assert!(b.body.starts_with("<workspace>") && b.body.ends_with("</workspace>"));

@@ -160,7 +160,15 @@ async fn the_model_can_report_friction_with_the_feedback_tool() {
     let (lines, _requests) = env.run("that cost you tokens, report it").await;
     let recorded = tool_results(&lines);
     assert!(!recorded.contains("unknown tool"), "{recorded}");
-    assert!(recorded.contains("noted"), "the model reads the answer: {recorded}");
+    // The tool's own result: the mock's assistant text is "noted" too.
+    let end = lines
+        .iter()
+        .find(|line| line["type"] == "tool_execution_end" && line["toolCallId"] == "toolu_feedback")
+        .unwrap_or_else(|| panic!("no tool_execution_end: {recorded}"));
+    assert_eq!(
+        end["result"]["content"][0]["text"], "noted",
+        "the model reads the answer: {end}"
+    );
     let file = std::fs::read_to_string(env.path("agent/feedback.jsonl")).unwrap_or_default();
     assert!(
         file.contains("the description hid the default timeout"),

@@ -543,10 +543,15 @@ mod tests {
     async fn a_second_open_says_the_browser_was_already_running() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = unbounded_channel();
-        let app = fake_app(rx, "The browser view is connected.");
+        let app = tokio::spawn(answer_requests(rx, 2));
         let (tool, spawner) = tool_under(tx, &dir, Some(9010), true);
+        call(&tool, json!({"action": "open"})).await;
         let out = call(&tool, json!({"action": "open"})).await;
-        assert!(text(&out).contains("already running"), "{}", text(&out));
+        assert!(
+            text(&out).contains("The browser was already running (started by spidair earlier)"),
+            "{}",
+            text(&out)
+        );
         app.await.unwrap();
         // The daemon file is there and its port answers: only Chromium starts.
         assert_eq!(spawner.spawned_programs().len(), 1);

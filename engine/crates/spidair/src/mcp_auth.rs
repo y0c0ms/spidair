@@ -348,7 +348,10 @@ mod tests {
     async fn a_server_that_does_not_answer_fails_the_login_and_stores_no_token() {
         let dir = agent_dir(&json!({"okta": {"url": "http://127.0.0.1:1/mcp"}}));
         let err = login(dir.path(), "okta").await.expect_err("an error");
-        assert!(!err.is_empty(), "the operator is told what went wrong");
+        assert!(
+            err.starts_with("mcp auth: "),
+            "the operator is told what went wrong: {err}"
+        );
         assert!(!dir.path().join("mcp-auth").is_dir(), "no token was stored: {err}");
     }
 

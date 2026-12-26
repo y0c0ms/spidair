@@ -161,6 +161,15 @@ fn down_and_right_move_between_the_two_panes() {
         screen(&mut app, 120, 40).contains(GPT_4O_FOOTER),
         "from the left pane, down moves the provider and the model goes back to the first"
     );
+    // Leave the second model highlighted, then change the provider: the next one starts on its first model.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Up);
+    assert!(
+        screen(&mut app, 120, 40).contains(OPUS_FOOTER),
+        "up on the left goes to anthropic's first model"
+    );
 }
 
 #[test]
@@ -391,6 +400,35 @@ fn ctrl_r_shows_refreshing_then_the_new_list_and_a_failed_source() {
     );
     assert!(!text.contains("gpt-4o"), "the model the gateway dropped is gone");
     assert_snapshot!("failed_source", text);
+
+    // A new model sorts before the highlighted one: the highlight follows the model, not its row number.
+    let mut app = app_with(two_providers(&[]));
+    run_line(&mut app, "/model");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    let mut models = two_providers(&[]).models;
+    models.push(model(
+        "anthropic",
+        "claude-haiku-4",
+        200_000,
+        true,
+        true,
+        (1_000_000, 5_000_000),
+    ));
+    let refresh = ModelRefresh {
+        generation: 1,
+        models,
+        errors: Vec::new(),
+        sources: Vec::new(),
+    };
+    app.handle_ui(UiRequest::ModelsRefreshed(Box::new(refresh)), Instant::now());
+    let text = screen(&mut app, 120, 40);
+    assert!(text.contains("claude-haiku-4"), "the new list is shown: {text}");
+    assert!(
+        text.contains("claude-sonnet-4 · sub: off · "),
+        "the cursor stayed on claude-sonnet-4: {text}"
+    );
 }
 
 /// A model models.dev no longer lists is marked `[stale]` in the row (kept, never deleted), and the line under the

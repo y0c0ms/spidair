@@ -397,11 +397,27 @@ async fn tools_flag_removes_the_web_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_activation_off_removes_the_web_tools_and_leaves_job_dormant() {
-    let env = Env::new(|_| vec![Reply::Text("ok".into())]).await;
+    // The web tools are dormant anyway, so the prompt names the web bundle and the model calls one of its tools.
+    let env = Env::new(|_| {
+        vec![
+            Reply::ToolUse {
+                id: "toolu_web_1".into(),
+                name: "use_tool".into(),
+                input: json!({"name": "web_search", "arguments": {"query": "htmd markdown"}}),
+                then_text: "No web tool.".into(),
+            },
+            Reply::Text("unused".into()),
+        ]
+    })
+    .await;
     std::fs::write(env.path("agent/web-search.json"), r#"{"toolActivation":"off"}"#).unwrap();
-    let (status, _, stderr) = env.print(&["hi"], &[]).await;
+    let (status, _, stderr) = env.print(&["search the web for an html to markdown crate"], &[]).await;
     assert!(status.success(), "{stderr}");
-    let names = tool_names(&env.model.requests()[0]);
+    let requests = env.model.requests();
+    let (refusal, is_error) = tool_result(&requests[1], "toolu_web_1");
+    assert!(is_error, "web_search ran: {refusal}");
+    assert!(refusal.starts_with("\"web_search\" is not a loaded tool"), "{refusal}");
+    let names = tool_names(&requests[0]);
     assert!(
         !names.contains(&"web_search".to_owned()) && !names.contains(&"fetch_content".to_owned()),
         "{names:?}"

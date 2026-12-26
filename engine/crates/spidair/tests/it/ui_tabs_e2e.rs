@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_tui::panel::side::ViewIcon;
 
-use crate::interactive_pty::{BRANCH, ENTER, ENTER_GAP, Harness, MODEL, POLL, Term, WAIT};
+use crate::interactive_pty::{BRANCH, ENTER, ENTER_GAP, Harness, MODEL, POLL, Term, WAIT, binary};
 use crate::side_focus_pty::{browser_tab_on, click, git, glyph_cell, ruler, tab_cell};
 use crate::side_tabs_pty::shows_tab;
 
@@ -197,7 +197,8 @@ fn each_tab_key_shows_its_tab_with_its_title_and_content() {
 #[test]
 fn a_click_on_each_tab_icon_shows_its_tab_with_its_title_and_content() {
     let (_h, mut term) = session(&[], 200, &json!({}));
-    for tab in TABS {
+    // Agents is shown at the start, so it is clicked last: each click has to change the tab.
+    for tab in TABS.into_iter().skip(1).chain(TABS.into_iter().take(1)) {
         let (column, row) = tab_cell(&term.screen(), tab.icon);
         click(&mut term, column, row);
         let what = format!("a click on the {} icon shows the {} tab", tab.title, tab.title);
@@ -248,8 +249,11 @@ fn git_tab_shows_the_branch_and_the_staged_and_changes_groups() {
     std::fs::write(h.cwd.join("staged.txt"), "staged\n").unwrap();
     git(&h.cwd, &["add", "staged.txt"]);
     term.send(&[0x1b, b'4']);
+    // The header chip, `folder · branch`: the footer and the panel's title line name the branch without the folder.
+    let folder = h.cwd.file_name().unwrap().to_string_lossy();
+    let chip = format!("{folder} · {BRANCH} ");
     wait_screen(&term, "the Git tab shows the branch, STAGED and CHANGES", |screen| {
-        screen.contains(BRANCH) && screen.contains("STAGED") && screen.contains("CHANGES")
+        screen.contains(&chip) && screen.contains("STAGED") && screen.contains("CHANGES")
     });
     term.quit();
 }
@@ -278,7 +282,6 @@ fn settings_tab_opens_with_alt_zero_and_a_toggle_saves_settings_json() {
 
 /// A folder pinned from the Files tab's roots row: the `+ pin` button is clicked and the folder is saved in settings.json.
 #[test]
-#[ignore = "needs engine/files-pin-and-root"]
 fn files_plus_pin_click_pins_the_folder() {
     let (h, mut term) = session(&[], 200, &json!({}));
     term.send(&[0x1b, b'3']);
@@ -293,10 +296,21 @@ fn files_plus_pin_click_pins_the_folder() {
     term.quit();
 }
 
-/// A PDF in the project, opened from the Files tab with the pdf pack on, shows its page count (`1/1` for hello.pdf).
+/// A PDF in the project, opened from the Files tab with the pdf pack on, is drawn in the Diagrams tab.
 #[test]
-#[ignore = "needs engine/pdf-in-diagrams"]
-fn a_pdf_opened_from_the_files_tab_shows_its_page_count() {
+fn a_pdf_opened_from_the_files_tab_draws_its_page() {
+    // The pages come from the `spidair-pdf` helper beside the engine: a build of the whole workspace makes it, one of this
+    // crate alone does not. The Linux gate builds it, so there a missing helper is a failure and not a skip.
+    let helper = Path::new(&binary()).with_file_name(format!("spidair-pdf{}", std::env::consts::EXE_SUFFIX));
+    if !helper.is_file() {
+        assert!(
+            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
+            "the PDF helper is not built: {}",
+            helper.display()
+        );
+        eprintln!("SKIP: the PDF helper is not built (cargo build -p spidair-pdf)");
+        return;
+    }
     let (_h, mut term) = session(&[("hello.pdf", HELLO_PDF)], 200, &json!({"packs": ["pdf"]}));
     term.send(&[0x1b, b'3']);
     wait_screen(&term, "the Files tab shows", |screen| {
@@ -310,8 +324,10 @@ fn a_pdf_opened_from_the_files_tab_shows_its_page_count() {
     wait_screen(&term, "Esc gives the list the keys", |screen| {
         screen.contains("Files · list")
     });
-    enter_until(&mut term, "the PDF shows its page count 1/1", |screen| {
-        screen.contains("1/1")
+    // One Enter only: in the PDF view it attaches the page to the prompt.
+    term.send(ENTER);
+    wait_screen(&term, "the page is drawn under the PDF toolbar", |screen| {
+        screen.contains("Highlight") && screen.contains("▀▀▀▀")
     });
     term.quit();
 }

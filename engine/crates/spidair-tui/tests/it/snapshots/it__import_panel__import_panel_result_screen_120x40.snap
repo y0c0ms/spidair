@@ -9,14 +9,14 @@ expression: screen(&mut app)
 
 
             ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
-            │Import providers                                                                            Pi│
+            │Import providers                                                                              │
             │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │› [x] mistral  key copied                                                                     │
-            │  [x] openai  conflict: keep or replace                                                       │
-            │  [ ] groq  already imported                                                                  │
-            │  [ ] anthropic  sign in again                                                                │
-            │  Import selected (2)                                                                         │
-            │  gcloud: configurations could not be listed                                                  │
+            │  mistral  added                                                                              │
+            │  openai  replaced                                                                            │
+            │  groq  already imported                                                                      │
+            │  anthropic  sign in: /login anthropic                                                        │
+            │                                                                                              │
+            │                                                                                              │
             │                                                                                              │
             │                                                                                              │
             │                                                                                              │
@@ -36,7 +36,7 @@ expression: screen(&mut app)
             │                                                                                              │
             │                                                                                              │
             │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │↑↓ move · space tick · enter sign in / import selected · esc back                             │
+            │enter sign in · esc back                                                                      │
             ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 

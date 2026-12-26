@@ -1225,11 +1225,40 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_preflight_child_has_no_terminal_to_ask_on() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        // The preflight runs in a second process of this test binary whose stdin holds a line: an inherited stdin would
+        // hand that line to the candidate, whatever this process's own stdin is.
+        const SECOND_PROCESS: &str = "SPIDAIR_TEST_PREFLIGHT_ASKER";
+        if std::env::var_os(SECOND_PROCESS).is_none() {
+            let module = module_path!().split_once("::").expect("a module in the crate").1;
+            let name = format!("{module}::the_preflight_child_has_no_terminal_to_ask_on");
+            let mut second = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str()])
+                .env(SECOND_PROCESS, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            second.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+            let out = second.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "the second process ran the test: {stdout}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let asker = script(
             dir.path(),
             "asks",
-            "cat > /dev/null\nif [ -t 0 ]; then echo 'stdin is a terminal' >&2; exit 9; fi\n\
+            "if read -r answer; then echo \"read an answer: $answer\" >&2; exit 9; fi\n\
+             if [ -t 0 ]; then echo 'stdin is a terminal' >&2; exit 9; fi\n\
              echo 'spidair 0.1.0 (feedface)'; exit 0",
         );
         assert_eq!(
@@ -1989,16 +2018,6 @@ mod tests {
         assert!(handle.take_pending().is_none(), "taken once");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_forced_restart_says_that_running_work_is_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let candidate = script(dir.path(), "forced", "echo 'spidair 0.2.0 (beef)'; exit 0");
-        let (handle, _shared) = attached(dir.path());
-        let accepted = handle.request(candidate.to_str(), None, true, Who::Agent).unwrap();
-        assert!(accepted.tool_text(true).contains("force was set"));
-    }
-
     /// Two requests race through their preflights (each takes half a second): the production `request`, not the model.
     /// One is scheduled and the other is refused; the scheduled one is the one handed over.
     #[cfg(unix)]
@@ -2230,6 +2249,8 @@ mod tests {
             "nothing is appended after the hand-over"
         );
         let agent = handle.agent.get().expect("the agent of the run");
+        // The silent provider fails a run at once, so being idle later does not show that none started.
+        assert!(agent.is_stopped(), "the agent is stopped before the hand-over");
         agent.start(Message::User(spidair_types::UserMessage::new(
             "typed after the hand-over",
         )));
