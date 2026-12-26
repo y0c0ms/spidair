@@ -127,3 +127,35 @@ impl GitView {
         }
     }
 }
+
+impl GitView {
+    /// The hash of the commit under the graph's cursor; `None` on the first row, which stays the newest commit.
+    pub(super) fn graph_spot(&self) -> Option<String> {
+        let at = *self.graph_shown().get(self.graph_cursor)?;
+        (self.graph_cursor > 0).then(|| self.graph.get(at).map(|node| node.commit.hash.clone()))?
+    }
+
+    /// Puts the graph's cursor back on the commit it stood on, or on a row that exists.
+    pub(super) fn keep_graph_cursor(&mut self, spot: Option<&str>) {
+        let shown = self.graph_shown();
+        let found = spot.and_then(|hash| {
+            shown
+                .iter()
+                .position(|&at| self.graph.get(at).is_some_and(|node| node.commit.hash == hash))
+        });
+        self.graph_cursor = found.unwrap_or(self.graph_cursor).min(shown.len().saturating_sub(1));
+    }
+
+    /// Remembers the cursor of the changes before the branch overlay or the picker takes the list.
+    pub(super) fn keep_rows_cursor(&mut self) {
+        if self.picker.is_none() && !self.branches_focus {
+            self.rows_cursor = self.cursor;
+        }
+    }
+
+    /// The changes are shown again after the branch overlay or the picker: their cursor is where it was.
+    pub(super) fn back_to_rows(&mut self) {
+        self.cursor = self.rows_cursor.min(self.rows().len().saturating_sub(1));
+        self.follow = true;
+    }
+}

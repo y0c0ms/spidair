@@ -214,10 +214,11 @@ impl GitView {
     }
 
     /// The commit box's height in `total` rows below the label, from `box_rows` (0: the default); 0 when there is no room
-    /// for it beside the list.
+    /// for it beside the list. A box that has the keys is always drawn, over the list if it must: a message typed into a
+    /// box that is not on screen would be committed unseen.
     pub(super) fn box_height(&self, total: u16) -> u16 {
         if total < BOX_HEIGHT + MIN_LIST {
-            return 0;
+            return if self.message_focus { total.min(BOX_HEIGHT) } else { 0 };
         }
         let wanted = if self.box_rows == 0 { BOX_HEIGHT } else { self.box_rows };
         wanted.clamp(BOX_HEIGHT, total - MIN_LIST)
@@ -268,7 +269,7 @@ impl GitView {
         y.saturating_sub(area.y).min(area.height)
     }
 
-    /// The header's branch chip: `⑂ shelf · main ▾  ↑2 ↓0`, the repository's folder and the branch; the branch
+    /// The header's branch chip: `⑂ shelf · main ▾  ↑2 ↓0`, the repository's folder (cut first) and the branch; the branch
     /// picker's click target.
     fn draw_chip(&self, rect: Rect, canvas: &mut Canvas<'_>) {
         let Some(status) = &self.status else {
@@ -282,10 +283,25 @@ impl GitView {
             || status.repo.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let name = format!("{mark} {folder} · {} {}", status.branch, caret(self.icons));
         let room = usize::from(rect.width);
-        buf.set_stringn(rect.x, rect.y, &name, room, theme.fg(Token::Accent));
         let track = track_label(status.ahead, status.behind);
+        // In a narrow column the folder gives way, then the end of a long branch: the branch and its ahead and behind
+        // are what the row is for.
+        let after = if track.is_empty() { 0 } else { track.width() + 2 };
+        let fixed = mark.width() + 2 + caret(self.icons).width() + after;
+        let branch = fit_right(&status.branch, room.saturating_sub(fixed));
+        let branch = format!("{branch} {}", caret(self.icons));
+        let beside = [mark, " ", " · ", &branch, "  ", &track]
+            .iter()
+            .map(|part| part.width())
+            .sum::<usize>();
+        let folder = fit_right(&folder, room.saturating_sub(beside));
+        let name = if folder.width() < 2 {
+            format!("{mark} {branch}")
+        } else {
+            format!("{mark} {folder} · {branch}")
+        };
+        buf.set_stringn(rect.x, rect.y, &name, room, theme.fg(Token::Accent));
         let used = name.width() + 2;
         if !track.is_empty() && room > used {
             buf.set_stringn(
@@ -340,7 +356,8 @@ impl GitView {
         }
         let status = self.message_status();
         self.message.set_status(status);
-        self.message.draw_inline(rect, &mut *canvas.buf, canvas.theme);
+        self.message
+            .draw_inline(rect, self.message_focus, &mut *canvas.buf, canvas.theme);
     }
 
     /// The notes of the last successful write, one per line git printed (a file each). A note wraps to [`NOTE_LINES`]
@@ -492,7 +509,13 @@ impl GitView {
         let theme = canvas.theme;
         let buf = &mut *canvas.buf;
         let count = self.entries(group).len();
-        let text = format!("{} ({count})", group.name());
+        // The header's keys take the rows the filter shows, so it counts them.
+        let shown = self.shown(group).len();
+        let text = if shown == count {
+            format!("{} ({count})", group.name())
+        } else {
+            format!("{} ({shown} of {count})", group.name())
+        };
         buf.set_stringn(
             rect.x,
             rect.y,
@@ -558,8 +581,9 @@ impl GitView {
         };
         let age = status::age_label(stash.when, status::now_secs());
         let age_width = age.width();
-        let room = usize::from(rect.width).saturating_sub(age_width + 2);
-        let text = format!("{}  {}", stash.reference, stash.subject);
+        // Two cells before the text, one after it and one after the age.
+        let room = usize::from(rect.width).saturating_sub(age_width + 4);
+        let text = fit_right(&format!("{}  {}", stash.reference, stash.subject), room);
         buf.set_stringn(
             rect.x.saturating_add(2),
             rect.y,
@@ -605,15 +629,16 @@ impl GitView {
             1,
             base.patch(theme.fg(Token::Accent)),
         );
-        let name = branch.name.clone();
+        let track = track_label(branch.ahead, branch.behind);
+        let beside = if track.is_empty() { 0 } else { track.width() + 2 };
+        let room = usize::from(rect.width).saturating_sub(4 + beside);
+        let name = fit_right(&branch.name, room);
         let name_style = if branch.current {
             base.patch(theme.fg(Token::Text).add_modifier(Modifier::BOLD))
         } else {
             base.patch(theme.fg(Token::Text))
         };
-        let room = usize::from(rect.width).saturating_sub(4);
         buf.set_stringn(rect.x.saturating_add(4), rect.y, &name, room, name_style);
-        let track = track_label(branch.ahead, branch.behind);
         if !track.is_empty() {
             let width = track.width();
             let x = rect
@@ -797,7 +822,7 @@ fn fit_right(text: &str, max: usize) -> String {
 
 /// `text` word-wrapped to `width` columns and at most `max_lines` lines. A word longer than a line is cut by grapheme;
 /// past `max_lines` the last line ends in `…`. Blank text is no lines.
-fn wrap_words(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+pub(crate) fn wrap_words(text: &str, width: usize, max_lines: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();

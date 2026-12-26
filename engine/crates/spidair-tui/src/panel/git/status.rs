@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -158,8 +158,9 @@ fn outside_work_tree(error: &str) -> bool {
 pub(crate) fn read(cwd: &Path) -> Result<Status, String> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"], TIMEOUT).map_err(|err| no_repo(cwd, &err))?;
     let repo = PathBuf::from(top.trim_end_matches(['\n', '\r']).to_owned());
-    // The full name, shortened here: `--abbrev-ref` answers `heads/x` when a tag is called `x` too.
-    let branch = git(&repo, &["rev-parse", "--symbolic-full-name", "HEAD"], TIMEOUT).map_or_else(
+    // The full name, shortened here: `--abbrev-ref` answers `heads/x` when a tag is called `x` too. `symbolic-ref` knows
+    // the name of a branch without a commit, where `rev-parse` fails; a detached HEAD has none.
+    let branch = git(&repo, &["symbolic-ref", "-q", "HEAD"], TIMEOUT).map_or_else(
         |_| "HEAD".to_owned(),
         |out| {
             let name = out.trim();
@@ -373,10 +374,13 @@ pub(crate) fn summary(repo: &Path, toward: Toward, upstream: Option<&str>) -> Re
     let Some(upstream) = upstream.filter(|name| !name.is_empty()) else {
         return Err("this branch has no upstream to push to or pull from".to_owned());
     };
-    let range = match toward {
-        Toward::Push => format!("{upstream}..HEAD"),
-        Toward::Pull => format!("HEAD..{upstream}"),
+    let (from, to) = match toward {
+        Toward::Push => (upstream, "HEAD"),
+        Toward::Pull => ("HEAD", upstream),
     };
+    let range = format!("{from}..{to}");
+    // From where the two parted: the other side's own commits are not part of what moves.
+    let changes = format!("{from}...{to}");
     let count = git(repo, &["rev-list", "--count", &range], TIMEOUT)?;
     let commits = count.trim().parse().unwrap_or(0);
     let subjects = git(
@@ -388,7 +392,7 @@ pub(crate) fn summary(repo: &Path, toward: Toward, upstream: Option<&str>) -> Re
     .unwrap_or_default();
     let (files, added, removed) = git(
         repo,
-        &["diff", "--numstat", "-z", "--no-renames", "--no-color", &range],
+        &["diff", "--numstat", "-z", "--no-renames", "--no-color", &changes],
         TIMEOUT,
     )
     .map_or((0, 0, 0), |out| totals(&out));
@@ -504,19 +508,14 @@ fn run_git(
         // A write that fails here means git stopped reading: its exit status reports the failure.
         let _ = stdin.write_all(bytes);
     }
-    let (out_tx, out_rx) = mpsc::channel();
-    let (err_tx, err_rx) = mpsc::channel();
-    drain(git_child::lock(&child).stdout.take(), out_tx);
-    drain(git_child::lock(&child).stderr.take(), err_tx);
+    let stdout = Drain::of(git_child::lock(&child).stdout.take());
+    let stderr = Drain::of(git_child::lock(&child).stderr.take());
     let deadline = Instant::now() + timeout;
     loop {
         let looked = git_child::lock(&child).try_wait();
         match looked {
             Ok(Some(status)) => {
-                let grace = deadline.saturating_duration_since(Instant::now()).max(DRAIN);
-                let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
-                let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
-                return finish(status.success(), stdout, &stderr, args);
+                return finish(status.success(), stdout.rest(deadline), &stderr.rest(deadline), args);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             _ => {
@@ -527,16 +526,51 @@ fn run_git(
     }
 }
 
-/// Reads a child's stream to the end on its own thread, so a large output cannot fill the pipe and stall the child.
-fn drain<R: Read + Send + 'static>(stream: Option<R>, tx: mpsc::Sender<Vec<u8>>) {
-    let Some(mut stream) = stream else {
-        return;
-    };
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stream.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
+/// A child's stream, read on its own thread as it comes, so a large output cannot fill the pipe and stall the child.
+struct Drain {
+    /// What was read so far.
+    read: Arc<Mutex<Vec<u8>>>,
+    /// Closed when the stream ended.
+    ended: mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn of<R: Read + Send + 'static>(stream: Option<R>) -> Self {
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (open, ended) = mpsc::channel::<()>();
+        if let Some(mut stream) = stream {
+            let into = Arc::clone(&read);
+            thread::spawn(move || {
+                pump(&mut stream, &into);
+                drop(open);
+            });
+        }
+        Self { read, ended }
+    }
+
+    /// The output of a child that exited. A process a hook left running holds the stream open for as long as it lives:
+    /// once nothing has come for [`DRAIN`], or `deadline` has passed, what was read is the output.
+    fn rest(&self, deadline: Instant) -> Vec<u8> {
+        let mut seen = 0;
+        while self.ended.recv_timeout(DRAIN) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let count = self.read.lock().unwrap_or_else(PoisonError::into_inner).len();
+            if count == seen || Instant::now() >= deadline {
+                break;
+            }
+            seen = count;
+        }
+        std::mem::take(&mut *self.read.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Reads `stream` to its end into `into`, chunk by chunk.
+fn pump(stream: &mut impl Read, into: &Mutex<Vec<u8>>) {
+    let mut chunk = [0; 16_384];
+    while let Ok(count @ 1..) = stream.read(&mut chunk) {
+        into.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(chunk.iter().take(count));
+    }
 }
 
 /// The result of a finished child: its stdout and warnings when it exited 0, else git's message as the error.
@@ -584,5 +618,45 @@ pub(crate) fn age_label(when: i64, now: i64) -> String {
         3600..=86_399 => format!("{}h", secs / 3600),
         86_400..=604_799 => format!("{}d", secs / 86_400),
         _ => format!("{}w", secs / 604_800),
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::io::Read;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::Drain;
+
+    /// A stream that gives each chunk after its pause and then stays open, as the pipe a hook's child holds does.
+    struct Held(Vec<(u64, &'static str)>);
+
+    impl Read for Held {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                thread::sleep(Duration::from_secs(20));
+                return Ok(0);
+            }
+            let (pause, chunk) = self.0.remove(0);
+            thread::sleep(Duration::from_millis(pause));
+            buf[..chunk.len()].copy_from_slice(chunk.as_bytes());
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn a_held_stream_is_read_until_nothing_new_comes() {
+        let drain = Drain::of(Some(Held(vec![(0, "a"), (700, "b")])));
+        assert_eq!(drain.rest(Instant::now() + Duration::from_secs(10)), b"ab");
+    }
+
+    #[test]
+    fn a_stream_that_never_stops_is_cut_at_the_deadline() {
+        let drain = Drain::of(Some(Held(vec![(100, "x"); 100])));
+        let started = Instant::now();
+        let read = drain.rest(started + Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(read.contains(&b'x'), "what came is kept");
     }
 }

@@ -101,24 +101,40 @@ impl GitView {
         if !self.graph_focus {
             return None;
         }
-        Some(match key.code {
-            KeyCode::Esc | KeyCode::Char('g') => {
-                self.set_graph_focus(false);
-                true
+        // A chord is not the letter.
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT))
+        {
+            return None;
+        }
+        // The graph's keys are its own where they have nothing to do too: a `j` at its end is not typed into the prompt.
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('g') => self.set_graph_focus(false),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.graph_move(true);
             }
-            KeyCode::Down | KeyCode::Char('j') => self.graph_move(true),
-            KeyCode::Up | KeyCode::Char('k') => self.graph_move(false),
-            KeyCode::Home => self.jump_graph(true),
-            KeyCode::End => self.jump_graph(false),
-            KeyCode::Enter => self.open_graph_commit(self.graph_cursor),
-            KeyCode::Char('m') => self.open_graph_menu(self.graph_cursor, self.graph_menu_at()),
-            KeyCode::Char('F') => self.cycle_filter(),
-            KeyCode::Char('/') => {
-                self.graph_typing = true;
-                true
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.graph_move(false);
             }
+            KeyCode::Home => {
+                self.jump_graph(true);
+            }
+            KeyCode::End => {
+                self.jump_graph(false);
+            }
+            KeyCode::Enter => {
+                self.open_graph_commit(self.graph_cursor);
+            }
+            KeyCode::Char('m') => {
+                self.open_graph_menu(self.graph_cursor, self.graph_menu_at());
+            }
+            KeyCode::Char('F') => {
+                self.cycle_filter();
+            }
+            KeyCode::Char('/') => self.graph_typing = true,
             _ => return None,
-        })
+        }
+        Some(true)
     }
 
     /// A key while the search row has the keys: typing searches, `enter` keeps the text, `esc` drops it.
@@ -134,7 +150,7 @@ impl GitView {
                 self.graph_search.pop();
                 self.graph_cursor = 0;
             }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT)) => {
                 self.graph_search.push(c);
                 self.graph_cursor = 0;
             }

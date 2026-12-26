@@ -198,6 +198,7 @@ impl GitView {
 
     /// `b`: the cursor goes to the branch tree, on the current branch when there is one.
     pub(super) fn focus_tree(&mut self) -> bool {
+        self.keep_rows_cursor();
         self.branches_focus = true;
         let rows = self.rows();
         let current = self.branches.as_ref().and_then(branches::Branches::current);
@@ -328,7 +329,7 @@ impl GitView {
         }
         if self.branches_focus {
             self.branches_focus = false;
-            self.follow = true;
+            self.back_to_rows();
             return true;
         }
         false
@@ -353,7 +354,7 @@ impl GitView {
                 self.cursor = 0;
                 true
             }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT)) => {
                 self.filter.push(c);
                 self.cursor = 0;
                 true
@@ -424,6 +425,10 @@ impl GitView {
         let Some(confirm) = &self.confirm else {
             return true;
         };
+        // A chord is not the letter: ctrl+c does not pick the choice `c`.
+        if key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT)) {
+            return true;
+        }
         let index = match key.code {
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.confirm = None;
@@ -569,17 +574,15 @@ impl GitView {
     pub(super) fn char_key(&mut self, c: char) -> bool {
         // The repository pane has no rows to act on: only its own keys answer, the rest are not the tab's.
         if self.repo_mode() {
-            return match c {
+            match c {
                 'j' => self.move_cursor(true),
                 'k' => self.move_cursor(false),
                 'I' => self.init_here(),
                 'R' => self.open_repo_list(),
-                'r' => {
-                    self.refresh();
-                    true
-                }
-                _ => false,
+                'r' => self.reload(),
+                _ => return false,
             };
+            return true;
         }
         match c {
             'j' => self.move_cursor(true),
@@ -602,15 +605,19 @@ impl GitView {
             'f' => self.start(Some(act::Act::Fetch)),
             'x' => self.discard(),
             'l' => self.toggle_remote(),
-            'r' => {
-                self.refresh();
-                true
-            }
+            'r' => self.reload(),
             '/' => {
                 self.typing = true;
                 true
             }
-            _ => false,
-        }
+            _ => return false,
+        };
+        true
+    }
+
+    /// `r`: reads the repository again.
+    fn reload(&mut self) -> bool {
+        self.refresh();
+        true
     }
 }

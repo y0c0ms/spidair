@@ -498,7 +498,8 @@ fn a_view_without_a_folder_reads_and_asks_for_nothing() {
     assert!(!view.tick(now, true));
     assert_eq!(view.count(), 0);
     assert_eq!(view.meta(), "");
-    assert!(!view.on_key(key(KeyCode::Enter)));
+    assert!(view.on_key(key(KeyCode::Enter)), "the tab's key, not the prompt's");
+    assert!(view.running.is_none() && view.confirm.is_none(), "with nothing to do");
 }
 
 #[test]
@@ -1003,8 +1004,8 @@ fn x_on_a_staged_file_asks_nothing() {
     };
     view.select(staged);
     assert_eq!(view.current(), Some(staged));
-    assert!(!view.on_key(ch('x')));
-    assert!(view.confirm.is_none());
+    assert!(view.on_key(ch('x')), "the tab's key, not the prompt's");
+    assert!(view.confirm.is_none(), "a staged file is not asked about");
 }
 
 #[test]

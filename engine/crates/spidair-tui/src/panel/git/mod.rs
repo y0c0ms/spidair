@@ -73,6 +73,13 @@ pub(crate) mod status;
 #[cfg(test)]
 mod tests;
 mod view;
+pub(crate) use view::wrap_words;
+#[cfg(test)]
+mod error_tests;
+#[cfg(test)]
+mod keys_tests;
+#[cfg(test)]
+mod ref_tests;
 #[cfg(test)]
 mod write_tests;
 
@@ -301,6 +308,8 @@ pub struct GitView {
     typing: bool,
     /// The cursor's index into [`GitView::rows`].
     cursor: usize,
+    /// Where the cursor of the changes was when the branch overlay or the picker took the list.
+    rows_cursor: usize,
     /// The row the last left click landed on, and when: a second click on it soon after is a double click.
     last_click: Option<(Row, Instant)>,
     /// The cursor is in the branch tree (`b`).
@@ -414,6 +423,7 @@ impl GitView {
             filter: String::new(),
             typing: false,
             cursor: 0,
+            rows_cursor: 0,
             last_click: None,
             branches_focus: false,
             remote_open: HashSet::new(),
@@ -622,6 +632,7 @@ impl GitView {
         }
         let moved = self.status.as_ref().map(|status| &status.repo) != Some(&read.status.repo);
         let anchor = self.cursor_anchor().filter(|_| !moved || self.repo_list_open);
+        let graph_spot = self.graph_spot().filter(|_| !moved);
         self.outside = None;
         self.adopt_scan(read.repos);
         if moved {
@@ -655,6 +666,7 @@ impl GitView {
             graph::Filter::Mine => graph::layout_listed(&self.graph_commits),
             graph::Filter::All | graph::Filter::Current => graph::layout(&self.graph_commits),
         };
+        self.keep_graph_cursor(graph_spot.as_deref());
         self.graph_more = read.graph_more;
         self.graph_loading = false;
         changed
@@ -794,7 +806,7 @@ impl GitView {
     /// A write failed: the red row carries the message, and so does the box that
     /// started it.
     fn write_failed(&mut self, act: &act::Act, message: &str, from_box: bool) {
-        let text = format!("`git {}` failed: {}", act.name(), telling_line(message));
+        let text = format!("`git {}` failed: {}", act.name(), reason(message));
         self.error = Some(text.clone());
         self.push_after_commit = false;
         if matches!(act, act::Act::Commit { .. }) {
@@ -822,19 +834,32 @@ impl GitView {
 }
 
 /// The line of git's message that says what went wrong. The first one often does not: a rejected push starts with
-/// `To <url>`, a conflicted merge with `Auto-merging`.
+/// `To <url>`, a conflicted merge with `Auto-merging`, an empty commit with `On branch`.
 fn telling_line(message: &str) -> &str {
-    let telling = |line: &&str| {
-        ["error:", "fatal:", "CONFLICT", "! ["]
-            .iter()
-            .any(|start| line.starts_with(start))
-    };
-    message
-        .lines()
-        .map(str::trim)
-        .find(telling)
-        .or_else(|| message.lines().map(str::trim).find(|line| !line.is_empty()))
+    const SAYS_WHY: [&str; 6] = ["fatal:", "! [", "CONFLICT", "error:", "nothing ", "no changes added "];
+    const SAYS_WHERE: [&str; 6] = ["To ", "From ", "Auto-merging ", "hint: ", "warning: ", "On branch "];
+    let lines: Vec<&str> = message.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    SAYS_WHY
+        .iter()
+        .find_map(|why| lines.iter().find(|line| line.starts_with(why)))
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|line| !SAYS_WHERE.iter().any(|start| line.starts_with(start)))
+        })
+        .or_else(|| lines.first())
+        .copied()
         .unwrap_or_default()
+}
+
+/// [`telling_line`] as the red row writes it: the row says `failed` already, and a narrow column needs the room.
+fn reason(message: &str) -> String {
+    let line = telling_line(message);
+    let line = ["fatal: ", "error: "]
+        .iter()
+        .find_map(|word| line.strip_prefix(word))
+        .unwrap_or(line);
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Runs a read on its thread and answers it, even when it panics: `reading` clears only when a result lands, so a thread
