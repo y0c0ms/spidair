@@ -206,6 +206,8 @@ pub struct Row {
     pub pid: Option<u32>,
     /// A job's exit code, once it exited with one (shown when it has ended).
     pub exit_code: Option<i32>,
+    /// The run that started this one, for a subagent's own run. Only that run's process can stop or message it.
+    pub parent: Option<String>,
 }
 
 /// The order of the rows within the running and the finished groups (`t` cycles it).
@@ -433,6 +435,7 @@ impl JobsView {
             counts: (0, 0),
             pid: None,
             exit_code: None,
+            parent: None,
         });
     }
 
@@ -688,6 +691,10 @@ impl JobsView {
             return false;
         };
         let (id, title, running, kind) = (row.id.clone(), row.title.clone(), !row.state.finished(), row.kind);
+        // A run a subagent started is not this process's: the key is taken and nothing is asked (the legend says why).
+        if row.parent.is_some() && running && matches!(key, "c" | "x" | "s" | "r") {
+            return true;
+        }
         let request = match (key, kind) {
             ("o", _) => match row.output.clone() {
                 Some(path) => ViewRequest::OpenEditView { path, line: None },
@@ -802,13 +809,17 @@ impl JobsView {
         };
         let enter = if self.detail_full { "enter list" } else { "enter detail" };
         let finished = if self.show_finished { "f hide" } else { "f finished" };
+        let parent = row.and_then(|row| row.parent.as_deref());
+        let elsewhere = parent.map(|parent| format!("{parent} stops it"));
+        let own = live && parent.is_none();
         // In the order shown; the number is how much the key is needed (the lowest goes first).
         let mut keys: Vec<(u8, &str)> = [
             (1, "↑↓", true),
             (7, enter, row.is_some()),
             (5, "o open", row.is_some()),
-            (6, "c stop", live),
-            (4, message, live && run),
+            (6, "c stop", own),
+            (4, message, own && run),
+            (6, elsewhere.as_deref().unwrap_or_default(), live && elsewhere.is_some()),
             (2, "/ filter", true),
             (3, finished, true),
         ]
@@ -1482,6 +1493,7 @@ fn run_row(node: &RunNode, now: Instant) -> Row {
         counts: (node.turns, node.tool_calls),
         pid: node.pid,
         exit_code: None,
+        parent: node.parent.clone(),
     }
 }
 

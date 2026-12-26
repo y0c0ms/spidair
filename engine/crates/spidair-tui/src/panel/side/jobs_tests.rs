@@ -1087,3 +1087,28 @@ fn a_paste_goes_into_the_filter_line_while_it_has_the_keys() {
         "{text}"
     );
 }
+
+/// A run a subagent started is another process's: `x` and `s` on its row ask nothing, and the legend names the run that
+/// can stop it (#101: `unknown run`).
+#[test]
+fn a_subagents_own_run_offers_no_stop_and_says_which_run_has_it() {
+    let t0 = t0();
+    let mut view = fixture(t0);
+    let mut lead = node("run-lead", "lead", RunStatus::Running, "lead the area", "waiting");
+    let mut worker = node("run-worker", "worker", RunStatus::Running, "edit one file", "editing");
+    worker.parent = Some("run-lead".to_owned());
+    lead.children = vec![worker];
+    view.set_runs(&[lead], t0);
+    view.selected = Some("run-worker".into());
+    for key in ["c", "x", "s", "r"] {
+        assert!(view.request_for(key), "{key} is the tab's key");
+        assert!(view.request.is_none(), "{key} asks nothing");
+    }
+    let legend = view.legend(200);
+    assert!(legend.contains("run-lead stops it"), "{legend}");
+    assert!(!legend.contains("c stop") && !legend.contains("s steer"), "{legend}");
+    view.selected = Some("run-lead".into());
+    assert!(view.legend(200).contains("c stop"), "{}", view.legend(200));
+    assert!(view.request_for("c"));
+    assert!(matches!(view.request, Some(ViewRequest::StopRun { .. })));
+}
