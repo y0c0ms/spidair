@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Browser agent smoke fixture</title></head>
+<body>
+  <h1>Smoke fixture</h1>
+  <label>Name <input id="name" type="text" aria-label="Name"></label>
+  <button id="go" type="button">Go</button>
+  <p id="out">not clicked</p>
+  <script>
+    document.getElementById("go").addEventListener("click", () => {
+      document.getElementById("out").textContent = "clicked:" + document.getElementById("name").value;
+    });
+  </script>
+</body>
+</html>
