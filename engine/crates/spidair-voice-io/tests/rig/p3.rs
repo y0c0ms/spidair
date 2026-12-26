@@ -255,15 +255,20 @@ fn vm10_room_noise_at_minus45_dbfs_gives_no_speech_start() {
     // The quiet room of VM-10: -45 dBFS is an RMS of about 0.0056.
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("a temp folder: {e}"));
     let noise = super::fixtures::room_noise(3000, 0.005_62, 7);
-    let mic = clip(dir.path(), "room.wav", &[noise]);
+    // The voice after the noise is the control: the helper does hear the clip.
+    let mic = clip(dir.path(), "room.wav", &[noise, voice(1200, 1), quiet(1500)]);
     let mut rig = Rig::start(dir.path());
     rig.send(&open_cmd(&json!({ "mic_file": mic })));
     hold_ptt(&mut rig);
-    let events = pump(&mut rig, Duration::from_secs(4), |_| false);
-    assert_eq!(
-        count_ev(&events, "speech_start"),
-        0,
-        "VM-10: room noise at -45 dBFS must not start an utterance"
+    let events = pump(&mut rig, Duration::from_secs(7), |e| count_ev(e, "speech_end") >= 1);
+    let starts: Vec<u64> = events
+        .iter()
+        .filter(|(_, v)| v["ev"] == "speech_start")
+        .filter_map(|(_, v)| v["t_ms"].as_u64())
+        .collect();
+    assert!(
+        matches!(starts[..], [t] if t >= 2900),
+        "VM-10: room noise at -45 dBFS must not start an utterance, the voice after it does: {starts:?}"
     );
 }
 
@@ -468,6 +473,12 @@ fn vm21_a_prompt_that_changes_a_word_gives_no_warning() {
     assert!(
         !events.iter().any(|(_, v)| v["kind"] == "vocab_prompt_inert"),
         "VM-21: a prompt that changes a word is not reported"
+    );
+    let requests = stt.requests();
+    assert!(
+        requests.iter().any(|r| form_field(&r.body, "prompt").is_some())
+            && requests.iter().any(|r| form_field(&r.body, "prompt").is_none()),
+        "control: the check was made, with the prompt and without"
     );
 }
 

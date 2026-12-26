@@ -10,7 +10,12 @@ use spidair_voice::turn::{Event, Turn};
 
 #[derive(Clone, Debug)]
 enum Step {
-    Frame { voiced: bool, echo: bool },
+    /// A run of equal frames, long enough to confirm when it is voiced and not echo.
+    Frames {
+        voiced: bool,
+        echo: bool,
+        count: u64,
+    },
     Probe(AecState),
     PlayStart,
     PlayEnd,
@@ -20,13 +25,37 @@ enum Step {
 
 fn step_strategy() -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => (any::<bool>(), any::<bool>()).prop_map(|(voiced, echo)| Step::Frame { voiced, echo }),
+        4 => (prop::bool::weighted(0.8), prop::bool::weighted(0.2), 1u64..20)
+            .prop_map(|(voiced, echo, count)| Step::Frames { voiced, echo, count }),
         1 => prop_oneof![Just(AecState::Ok), Just(AecState::Failed)].prop_map(Step::Probe),
         1 => Just(Step::PlayStart),
         1 => Just(Step::PlayEnd),
         1 => Just(Step::Stop),
         1 => Just(Step::Answer),
     ]
+}
+
+/// One capture frame into the rule; a confirm is checked and applied to the turn.
+fn frame(
+    rule: &mut Barge,
+    turn: &mut Turn,
+    confirmed: &mut Vec<u64>,
+    (now, voiced, echo): (u64, bool, bool),
+    playing: bool,
+) -> Result<(), TestCaseError> {
+    let armed = rule.armed();
+    if let Some(Action::Confirm { generation, .. }) = rule.frame(now, voiced, echo) {
+        prop_assert!(armed, "a confirm with barge-in not armed");
+        prop_assert!(playing, "a confirm with nothing playing");
+        prop_assert!(
+            !confirmed.contains(&generation),
+            "generation {generation} confirmed twice"
+        );
+        confirmed.push(generation);
+        // The stop reaches the sink later (PlayEnd or Stop): frames still come while it plays.
+        turn.apply(Event::BargeIn);
+    }
+    Ok(())
 }
 
 proptest! {
@@ -45,17 +74,10 @@ proptest! {
         for step in steps {
             now += FRAME_MS;
             match step {
-                Step::Frame { voiced, echo } => {
-                    let armed = rule.armed();
-                    let action = rule.frame(now, voiced, echo);
-                    if let Some(Action::Confirm { generation, .. }) = action {
-                        prop_assert!(armed, "a confirm with barge-in not armed");
-                        prop_assert!(playing, "a confirm with nothing playing");
-                        prop_assert!(!confirmed.contains(&generation), "generation {generation} confirmed twice");
-                        confirmed.push(generation);
-                        turn.apply(Event::BargeIn);
-                        playing = false;
-                        rule.playback_stopped();
+                Step::Frames { voiced, echo, count } => {
+                    for _ in 0..count {
+                        now += FRAME_MS;
+                        frame(&mut rule, &mut turn, &mut confirmed, (now, voiced, echo), playing)?;
                     }
                 }
                 Step::Probe(aec) => {

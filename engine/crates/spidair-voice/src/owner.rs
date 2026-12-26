@@ -377,6 +377,7 @@ mod tests {
     /// Outside that run it does nothing.
     fn race_child(path: &str, name: &str) {
         let go = Path::new(path).with_file_name("go");
+        fs::write(Path::new(path).with_file_name(format!("ready-{name}")), "").expect("write the ready mark");
         let start = std::time::Instant::now();
         while !go.exists() && start.elapsed().as_secs() < 30 {
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -426,9 +427,20 @@ mod tests {
                     .expect("spawn a race child")
             })
             .collect();
-        // The children are started before the go file: each waits for it, so the claims overlap.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ready: Vec<_> = (0..4).map(|n| dir.0.join(format!("ready-proc-{n}"))).collect();
+        let start = std::time::Instant::now();
+        while !ready.iter().all(|r| r.exists()) && start.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The parent holds the lock while the children claim: no claim may finish until it is released. The window only
+        // gives a claim that ignores the lock time to show; a correct one cannot fail in it.
+        let lock = dir.owner_file().lock().expect("lock the owner file");
         fs::write(dir.0.join("go"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let early = (0..4)
+            .filter(|n| dir.0.join(format!("result-proc-{n}")).exists())
+            .count();
+        drop(lock);
         // Every child writes its result, then holds its pid until the done file: the claimants all stay alive.
         let results: Vec<_> = (0..4).map(|n| dir.0.join(format!("result-proc-{n}"))).collect();
         let start = std::time::Instant::now();
@@ -449,6 +461,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        assert_eq!(early, 0, "no claim finishes while another process holds the lock");
         assert_eq!(reported, 4, "every child reports a result");
         assert_eq!(taken, 1, "exactly one process takes the owner file");
     }
