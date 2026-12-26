@@ -1,0 +1,5 @@
+---
+source: crates/spidair-tui/tests/it/transcript_markdown.rs
+expression: text(&lines)
+---
+bold it gone code site (https://x.dev) https://y.dev
