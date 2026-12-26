@@ -861,7 +861,7 @@ impl App {
             self.dirty = true;
             return None;
         }
-        if self.scrollbar_mouse(m) {
+        if self.scrollbar_mouse(m) || self.news_click(m) {
             self.dirty = true;
             return None;
         }
@@ -911,7 +911,7 @@ impl App {
         None
     }
 
-    /// A left press on the frame's "↓ new below · ctrl+end" hint jumps to the end of the transcript (as ctrl+end). True
+    /// A left press on the frame's "scrolled up · ctrl+end" hint jumps to the end of the transcript (as ctrl+end). True
     /// when it did.
     fn hint_click(&mut self, m: MouseEvent) -> bool {
         let pos = Position::new(m.column, m.row);
@@ -921,7 +921,7 @@ impl App {
         {
             return false;
         }
-        self.transcript.scroll_to_bottom();
+        self.shown_transcript_mut().scroll_to_bottom();
         true
     }
 

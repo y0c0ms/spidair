@@ -206,7 +206,7 @@ pub const TABLE: &[Row] = &[
         action: Action::ScrollEnd,
         name: "app.transcript.end",
         keys: &["ctrl+end"],
-        description: "Jump to the newest output",
+        description: "Jump to the newest output (so does End, once the cursor is at the end of the line)",
     },
     Row {
         action: Action::ToggleSidePanel,

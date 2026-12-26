@@ -279,9 +279,12 @@ impl Transcript {
         let live = take(&mut self.live);
         // Stored history holds no wait; the one that goes on now keeps its block.
         let wait = self.wait.take();
+        // It goes in above, so it is no news.
+        let news = self.news;
         for ev in events {
             self.push(ev, now);
         }
+        self.news = news;
         let piece = Piece {
             blocks: take(&mut self.blocks),
             tools: take(&mut self.tools),
@@ -324,6 +327,9 @@ impl Transcript {
             Scroll::At { block, line } => Scroll::At { block: block + k, line },
             Scroll::Tail => Scroll::Tail,
         };
+        if let Some(place) = &mut self.place {
+            place.block += k;
+        }
         if let Some(view) = &mut self.view {
             view.top.0 += k;
         }

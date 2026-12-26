@@ -6,8 +6,8 @@
 //! are revealed smoothly with [`StreamReveal`](spidair_anim::StreamReveal): call [`Transcript::tick`] before drawing
 //! and wake up at [`Transcript::next_deadline`].
 //!
-//! Scrolling: at the bottom the view follows new output; scrolled up, it stays on the lines it shows while new
-//! output arrives below.
+//! Scrolling: at the bottom the view follows new output; scrolled up, it stays on the text it shows whatever arrives and
+//! whatever the size, and a button at its foot says that something new came in below (see [`place`]).
 
 mod ask;
 mod bar;
@@ -18,6 +18,9 @@ mod find;
 mod history;
 #[cfg(test)]
 mod history_tests;
+mod place;
+#[cfg(test)]
+mod place_tests;
 mod shell;
 mod subagent;
 mod thinking;
@@ -44,6 +47,7 @@ use self::block::{Block, Ctx, Kind, Reveal, content_text};
 use self::find::Finds;
 use self::history::Older;
 pub use self::history::{OlderHistory, OlderPiece};
+use self::place::Place;
 use self::thinking::{ThinkingStyle, next_step_ms};
 use self::tool::Tool;
 use crate::component::Component;
@@ -89,7 +93,7 @@ struct View {
 /// The conversation view.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent view switches: thinking, tool output, the scrollbar and the armed stop hint"
+    reason = "independent view switches: thinking, tool output, the scrollbar, the news below and the armed stop hint"
 )]
 pub struct Transcript {
     blocks: Vec<Block>,
@@ -121,6 +125,12 @@ pub struct Transcript {
     /// The widest diagram that stays a placeholder (see [`Transcript::set_diagram_cap`]).
     diagram_cap: u16,
     scroll: Scroll,
+    /// The text a scrolled-up view keeps on its top row (see [`Transcript::hold_place`]).
+    place: Option<Place>,
+    /// Something new came in below a view that does not show the end (see [`Transcript::note_news`]).
+    news: bool,
+    /// The row of the "new messages" button the last render drew.
+    news_row: Option<Rect>,
     view: Option<View>,
     /// The layout row (block, line) each screen row of the last render drew (see [`Transcript::row_key`]).
     keys: Vec<(usize, usize)>,
@@ -171,6 +181,9 @@ impl Transcript {
             theme: Theme::default(),
             diagram_cap: u16::MAX,
             scroll: Scroll::Tail,
+            place: None,
+            news: false,
+            news_row: None,
             view: None,
             keys: Vec::new(),
             bar: false,
@@ -400,9 +413,12 @@ impl Transcript {
         let n = usize::try_from(lines.unsigned_abs()).unwrap_or(usize::MAX);
         if lines < 0 {
             self.reveal_above(view.width, view.height, n + usize::from(view.height));
-            let (block, line) = self.top_row(view.width, view.height);
-            let (block, line) = self.up(block, line, n, view.width);
-            self.scroll = Scroll::At { block, line };
+            let top = self.top_row(view.width, view.height);
+            let (block, line) = self.up(top.0, top.1, n, view.width);
+            // With nothing above to show the view did not move: it goes on following.
+            if (block, line) != top {
+                self.scroll = Scroll::At { block, line };
+            }
         } else if lines > 0 && self.scroll != Scroll::Tail {
             let (block, line) = self.top_row(view.width, view.height);
             self.down(block, line, n, view);
@@ -435,18 +451,19 @@ impl Transcript {
         self.scroll == Scroll::Tail
     }
 
-    /// The top row the view shows: its scroll position, or at the tail the top of the last render (the tail's top at
-    /// `width` and `height` before the first one).
+    /// The top row the view shows: its scroll position (see [`Transcript::shown_top`]), or at the tail the top of the last
+    /// render (the tail's top at `width` and `height` before the first one).
     fn top_row(&mut self, width: u16, height: u16) -> (usize, usize) {
         match (self.scroll, self.view) {
-            (Scroll::At { block, line }, _) => (block, line),
             (Scroll::Tail, Some(view)) => view.top,
-            (Scroll::Tail, None) => self.tail_top(width, height),
+            _ => self.shown_top(width, height),
         }
     }
 
     fn page(&self) -> i32 {
-        self.view.map_or(1, |v| i32::from(v.height.saturating_sub(1).max(1)))
+        let button = u16::from(self.news_row.is_some());
+        self.view
+            .map_or(1, |v| i32::from(v.height.saturating_sub(1 + button).max(1)))
     }
 
     fn stream(&mut self, e: &AssistantEvent) {
@@ -513,6 +530,7 @@ impl Transcript {
     /// Shows `kind` in place of what block `i` holds.
     fn set_block(&mut self, i: usize, kind: Kind) {
         self.find_stale();
+        self.note_news(i);
         if let Some(block) = self.blocks.get_mut(i) {
             block.kind = kind;
             block.reset();
@@ -617,7 +635,9 @@ impl Transcript {
     fn add(&mut self, kind: Kind) -> usize {
         self.find_stale();
         self.blocks.push(Block::new(kind));
-        self.blocks.len() - 1
+        let i = self.blocks.len() - 1;
+        self.note_news(i);
+        i
     }
 
     fn map_content(&mut self, content_index: usize, block: usize) {
@@ -651,6 +671,8 @@ impl Transcript {
             f(t);
         }
         block.invalidate();
+        self.note_news(i);
+        let block = &self.blocks[i];
         // A running call keeps its clock (spinner and time) moving: it stays in the live list until it ends.
         let running = matches!(&block.kind, Kind::Tool(t) if t.is_running());
         if running && !self.live.contains(&i) {
@@ -740,6 +762,7 @@ impl Transcript {
         }
         r.shown = n;
         block.invalidate();
+        self.note_news(i);
         (true, behind)
     }
 
@@ -752,6 +775,11 @@ impl Transcript {
 
     /// Height of block `i` at `width`, laying it out when needed.
     fn block_height(&mut self, i: usize, width: u16) -> usize {
+        self.block_lines(i, width).len()
+    }
+
+    /// The lines of block `i` at `width`, laid out when needed.
+    fn block_lines(&mut self, i: usize, width: u16) -> &[Line<'static>] {
         let expanded = self.tools_expanded || self.widened(i);
         let ctx = Ctx {
             theme: &self.theme,
@@ -764,7 +792,7 @@ impl Transcript {
             tools_expanded: expanded,
             stop_armed: self.stop_armed,
         };
-        self.blocks[i].lines(&ctx).len()
+        self.blocks[i].lines(&ctx)
     }
 
     /// The position `n` lines above (`block`, `line`), stopping at the top.
@@ -945,6 +973,7 @@ impl Component for Transcript {
             self.reset(|_| true);
         }
         self.drawn_bar = None;
+        self.news_row = None;
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -952,14 +981,11 @@ impl Component for Transcript {
         self.fit_history(area.width, height);
         let (width, bar) = self.text_width(area.width, height);
         self.bar = bar;
-        let scroll = self.scroll;
-        let top = match scroll {
-            Scroll::At { block, line } if self.fills(block, line, width, height) => (block, line),
-            _ => {
-                self.scroll = Scroll::Tail;
-                self.tail_top(width, height)
-            }
-        };
+        self.hold_place(width);
+        let top = self.shown_top(width, height);
+        // News is what the screen does not show. The button gets a row of its own, so it covers no text.
+        self.news = self.has_news() && self.fills(top.0, top.1, width, height.saturating_add(1));
+        let rows = height - u16::from(self.news && height > 1);
         self.view = Some(View { width, height, top });
         // A search that ran before the view had a width (the first frame after ctrl+f) placed no match: place it now.
         if self.find.as_ref().is_some_and(|finds| finds.at.is_none()) {
@@ -967,7 +993,7 @@ impl Component for Transcript {
         }
         let first = top.0.min(self.blocks.len());
         self.keys.clear();
-        let (mut y, end) = (area.y, area.y + height);
+        let (mut y, end) = (area.y, area.y + rows);
         for i in first..self.blocks.len() {
             if y >= end {
                 break;
@@ -1007,6 +1033,9 @@ impl Component for Transcript {
                 }
                 y += 1;
             }
+        }
+        if rows < height {
+            self.draw_news_button(Rect::new(area.x, end, width, 1), buf, theme);
         }
         if bar {
             // The bar follows the scroll: the thumb is the screen's window over the whole conversation.

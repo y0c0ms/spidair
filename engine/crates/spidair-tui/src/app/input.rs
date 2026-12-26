@@ -167,7 +167,7 @@ impl App {
         if let Some(out) = handled {
             return out;
         }
-        if !editing {
+        if self.end_of_chat(key, editing) || !editing {
             return None;
         }
         if self.editor.handle_key(key) == Handled::Consumed {
@@ -178,6 +178,24 @@ impl App {
             Some(Action::Interrupt) if prompt_owns => self.escape(now),
             _ => None,
         }
+    }
+
+    /// End is the prompt's while it moves the cursor to the end of the line. When the cursor is there already, or a dialog
+    /// that does not use the key is in front (not `editing`), the chat on show goes to its end and follows again. True when
+    /// the chat took the key.
+    fn end_of_chat(&mut self, key: KeyEvent, editing: bool) -> bool {
+        let plain = key.code == KeyCode::End && key.modifiers.is_empty();
+        if !plain || !self.chat_on_show() {
+            return false;
+        }
+        let caret = self.editor.cursor_offset();
+        if editing {
+            self.editor.handle_key(key);
+        }
+        if self.editor.cursor_offset() == caret {
+            self.shown_transcript_mut().scroll_to_bottom();
+        }
+        true
     }
 
     /// Whether the editor sees `key`, with no dialog `open`. Enter in the side column never sends the prompt's draft: a
@@ -391,7 +409,6 @@ impl App {
         // Taken first, so a command leaves no pastes behind.
         let pastes = self.editor.take_submitted_pastes();
         let text = self.editor.take_submit()?;
-        self.transcript.scroll_to_bottom();
         self.run_line(&text, &pastes, false, now)
     }
 
@@ -419,6 +436,7 @@ impl App {
         if let Some(outcome) =
             commands::dispatch_submitted(text, &self.commands, typed_single_line).filter(|_| !from_paste)
         {
+            self.show_the_end_for_a_sentence(text);
             return self.run_outcome(outcome, now);
         }
         if self.run_tab_read_only(now) {
@@ -427,6 +445,14 @@ impl App {
             return None;
         }
         self.submit_prompt(commands::unescape(text), pastes, follow_up, now)
+    }
+
+    /// A line with a command inside it (`fix the tests /afk`) is a message the operator typed, so the chat goes to its end
+    /// as for any other; a line that starts with `/` is a command and leaves the chat where it is.
+    fn show_the_end_for_a_sentence(&mut self, line: &str) {
+        if !line.trim_start().starts_with('/') {
+            self.transcript.scroll_to_bottom();
+        }
     }
 
     /// Tab or Enter on the command list: the editor takes the name (Enter then submits it, as Pi does).

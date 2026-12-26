@@ -17,6 +17,7 @@ mod ask_dialog;
 mod boot_first_frame;
 mod boot_player;
 mod browser_urlbar_app;
+mod chat_scroll;
 mod chrome;
 mod commands;
 mod commands_models;

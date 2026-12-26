@@ -431,7 +431,7 @@ fn items_fill_the_border_exactly_at_five_chrome_cells() {
 #[test]
 fn hint_sits_after_the_items_before_the_corner() {
     let hint = FrameSegment {
-        text: " ↓ new below · ctrl+end ".to_owned(),
+        text: " scrolled up · ctrl+end ".to_owned(),
         token: Token::Accent,
         bold: false,
     };
@@ -443,7 +443,7 @@ fn hint_sits_after_the_items_before_the_corner() {
     let runs = frame.border_runs(Edge::Top, 40).unwrap_or_default();
     let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(text.width(), 40, "{text:?}");
-    assert_eq!(text, format!("╭─ model-x {} ↓ new below · ctrl+end ─╮", "─".repeat(3)));
+    assert_eq!(text, format!("╭─ model-x {} scrolled up · ctrl+end ─╮", "─".repeat(3)));
     let hinted = runs.iter().find(|(_, seg)| seg.is_some_and(|s| s.text == hint.text));
     assert_eq!(hinted.and_then(|(_, seg)| *seg).map(|s| s.token), Some(Token::Accent));
     // Too narrow for the hint: the items get the width, no hint.

@@ -213,11 +213,11 @@ impl App {
             paste_file::find_blocks(&text, pastes, cfg.min_lines)
         };
         if blocks.is_empty() {
-            return Some(prompt_command(text, self.running, follow_up));
+            return Some(self.typed_prompt(text, follow_up));
         }
         if !self.paste_file.ask {
             let text = self.attached_text(&text, &blocks, now);
-            return Some(prompt_command(text, self.running, follow_up));
+            return Some(self.typed_prompt(text, follow_up));
         }
         let items = [ATTACH_OPTION, INLINE_OPTION].map(|label| SelectItem {
             label: label.to_owned(),
@@ -237,13 +237,19 @@ impl App {
     /// The attach dialog's answer: Attach (item 0) saves the blocks; anything else (Send inline, Esc) sends the prompt
     /// as it is.
     pub(super) fn answer_attach(&mut self, offer: Offer, outcome: &DialogOutcome, now: Instant) -> AppCommand {
-        self.transcript.scroll_to_bottom();
         let text = if *outcome == DialogOutcome::Selected(0) {
             self.attached_text(&offer.text, &offer.blocks, now)
         } else {
             offer.text
         };
-        prompt_command(text, self.running, offer.follow_up)
+        self.typed_prompt(text, offer.follow_up)
+    }
+
+    /// The command that sends a message the operator typed. It is the one thing that takes a scrolled-up chat to its end:
+    /// a program's line, a slash command and whatever the agent or the host adds leave the view where it is.
+    fn typed_prompt(&mut self, text: String, follow_up: bool) -> AppCommand {
+        self.transcript.scroll_to_bottom();
+        prompt_command(text, self.running, follow_up)
     }
 
     /// The prompt with the blocks saved and replaced by their reference lines. A save that fails notes the error and

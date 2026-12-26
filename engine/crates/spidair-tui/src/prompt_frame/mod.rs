@@ -135,7 +135,7 @@ pub struct FrameInput {
     pub swarm: Option<Swarm>,
     /// Running background jobs. Shown as a bottom item only when above zero.
     pub jobs: usize,
-    /// The transcript is scrolled up: the top border ends with [`SCROLL_HINT`].
+    /// The transcript is scrolled up with nothing new below: the top border ends with [`SCROLL_HINT`].
     pub scrolled_up: bool,
     /// Ctrl+c was pressed once: the top border ends with [`QUIT_HINT`], which wins over the other hints.
     pub quit_armed: bool,
@@ -168,9 +168,10 @@ pub struct Hint {
     pub dim: bool,
 }
 
-/// Shown while the transcript is scrolled up.
+/// Shown while the transcript is scrolled up and nothing new is below (then the chat has a button of its own, see
+/// `Transcript::has_news`).
 pub const SCROLL_HINT: Hint = Hint {
-    text: " ↓ new below · ctrl+end ",
+    text: " scrolled up · ctrl+end ",
     warning: false,
     dim: false,
 };

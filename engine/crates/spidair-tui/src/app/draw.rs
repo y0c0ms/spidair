@@ -24,7 +24,12 @@ impl App {
     /// (see [`crate::prompt_frame::ESC_HINT`]), and the prompt's cursor is not drawn (see [`App::draw`]): the operator
     /// sees which box the next key goes to.
     fn sync_prompt_frame(&mut self, area: Rect) {
-        let scrolled_up = !self.transcript.is_at_bottom();
+        // With something new below, the button at the foot of the chat says how to get there. A plan is a document read from
+        // its start: it has no newest end to go back to.
+        let shown = self.shown_transcript();
+        let scrolled_up = matches!(self.tabs.current(), tabs::Current::Agent | tabs::Current::Run(_))
+            && !shown.is_at_bottom()
+            && !shown.has_news();
         self.frame_width = area.width;
         let owner = self.key_owner();
         let elsewhere = owner.is_some();

@@ -784,7 +784,7 @@ fn scrolled_up_shows_the_jump_hint_on_the_frame() {
     press(&mut app, KeyCode::PageUp, KeyModifiers::NONE, now);
     let s = screen(&mut app, 100, 30);
     let top = frame_top(&s);
-    assert!(top.contains("↓ new below · ctrl+end"), "{top:?}");
+    assert!(top.contains("scrolled up · ctrl+end"), "{top:?}");
     assert!(
         !s.contains("claude-demo | / ~/src/spidair › $0.000\n↑ 0"),
         "the footer lines are replaced"
@@ -802,7 +802,7 @@ fn a_click_on_the_jump_hint_goes_to_the_end_and_the_hint_goes() {
         .enumerate()
         .find(|(_, l)| l.starts_with('╭'))
         .expect("the frame's top border");
-    let byte = top.find("new below").expect("the hint");
+    let byte = top.find("scrolled up").expect("the hint");
     let col = top[..byte].chars().count();
     let click = |kind| {
         Event::Mouse(MouseEvent {
@@ -815,7 +815,7 @@ fn a_click_on_the_jump_hint_goes_to_the_end_and_the_hint_goes() {
     app.handle_terminal(click(MouseEventKind::Down(crossterm::event::MouseButton::Left)), now);
     app.handle_terminal(click(MouseEventKind::Up(crossterm::event::MouseButton::Left)), now);
     let after = screen(&mut app, 100, 30);
-    assert!(!frame_top(&after).contains("new below"), "back at the end: {after}");
+    assert!(!frame_top(&after).contains("scrolled up"), "back at the end: {after}");
 }
 
 #[test]

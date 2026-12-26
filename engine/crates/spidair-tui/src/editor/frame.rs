@@ -165,8 +165,8 @@ impl EditorFrame {
         }
     }
 
-    /// True when column `col` of the top border, `width` cells wide, shows the hint (Node: a click on the "↓ new
-    /// below · ctrl+end" hint jumps to the end of the transcript).
+    /// True when column `col` of the top border, `width` cells wide, shows the hint (Node: a click on the "scrolled up ·
+    /// ctrl+end" hint jumps to the end of the transcript).
     pub fn hint_at(&self, width: u16, col: u16) -> bool {
         let (Some(hint), Some((runs, _))) = (self.hint.as_ref(), self.layout(Edge::Top, width)) else {
             return false;

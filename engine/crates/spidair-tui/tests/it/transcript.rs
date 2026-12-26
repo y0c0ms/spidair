@@ -703,7 +703,11 @@ fn stays_when_scrolled_up() {
     let before = body(&mut t, 30, 8);
     assert!(before.contains("message 7"), "{before}");
     t.push(&ev_user("message 10"), Instant::now());
-    assert_eq!(body(&mut t, 30, 8), before, "new output does not move the view");
+    // The last row is the button for the new message; no other row changed.
+    let after = body(&mut t, 30, 8);
+    let rows = |s: &str| s.lines().take(7).map(|l| l.trim_end().to_owned()).collect::<Vec<_>>();
+    assert_eq!(rows(&after), rows(&before), "new output does not move the view");
+    assert!(after.ends_with("new messages ↓"), "{after}");
     t.scroll_by(-1000);
     assert!(screen(&mut t, 30, 8).contains("message 0"));
     t.scroll_by(1000);
@@ -738,10 +742,12 @@ fn scrolled_view_survives_resize_and_shrinking_content() {
     screen(&mut t, 30, 4);
     t.scroll_by(-2);
     assert!(!t.is_at_bottom());
-    // Taller than the content below the anchor: back to the tail.
+    let before = screen(&mut t, 30, 4);
+    // Taller than the content below the anchor: all of it shows, and the place is kept for when it is needed again.
     let all = screen(&mut t, 30, 40);
-    assert!(t.is_at_bottom());
     assert!(all.contains("message 0") && all.contains("message 2"));
+    assert!(!t.is_at_bottom());
+    assert_eq!(screen(&mut t, 30, 4), before);
     assert_eq!(screen(&mut t, 0, 5), "");
     let empty = &mut Transcript::default();
     assert!(empty.is_empty());

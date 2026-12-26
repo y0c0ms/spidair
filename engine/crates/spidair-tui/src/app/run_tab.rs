@@ -263,6 +263,11 @@ impl App {
         }
     }
 
+    /// Whether the main area shows a transcript: the Agent's, a run's or the plan's, not a file.
+    pub(super) fn chat_on_show(&self) -> bool {
+        !matches!(self.tabs.current(), Current::File(_))
+    }
+
     /// The transcript the main area shows, mutably (see [`App::shown_transcript`]).
     pub(super) fn shown_transcript_mut(&mut self) -> &mut Transcript {
         let shown = match self.tabs.current() {
@@ -715,6 +720,50 @@ pub(crate) mod tests {
             app.run_view_deadline(later).is_none(),
             "an ended run is not polled any more"
         );
+    }
+
+    /// A run's tab scrolls on its own: the frame's hint, its click and End are the run's while its tab is in front.
+    #[test]
+    fn the_way_back_to_the_end_is_the_one_of_the_transcript_in_front() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_dir = dir.path().join("run-a");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let lines: Vec<String> = (0..60)
+            .map(|i| assistant_line(&format!("step {i} of the run")))
+            .collect();
+        write_session(&run_dir.join("session.jsonl"), &lines);
+
+        let now = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Running)]), now);
+        app.open_run_view("run-a".into(), "map the panel crate".into());
+        let hint = "scrolled up";
+        assert!(!screen(&mut app).contains(hint));
+        let key = |app: &mut App, code| app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
+        key(&mut app, KeyCode::PageUp);
+        assert!(app.transcript.is_at_bottom(), "the Agent's transcript did not scroll");
+        let shown = screen(&mut app);
+        assert!(shown.contains(hint) && !shown.contains("step 59"), "{shown}");
+        key(&mut app, KeyCode::End);
+        let shown = screen(&mut app);
+        assert!(!shown.contains(hint) && shown.contains("step 59"), "{shown}");
+
+        key(&mut app, KeyCode::PageUp);
+        let shown = screen(&mut app);
+        let (row, text) = shown
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(hint))
+            .expect("the hint");
+        let column = text.split(hint).next().expect("what is before it").chars().count();
+        let press = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: u16::try_from(column).expect("a column"),
+            row: u16::try_from(row).expect("a row"),
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_terminal(Event::Mouse(press), now);
+        assert!(screen(&mut app).contains("step 59"));
     }
 
     #[test]

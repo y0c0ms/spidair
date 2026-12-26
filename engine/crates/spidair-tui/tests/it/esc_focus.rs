@@ -307,7 +307,7 @@ fn app_with_one_run() -> App {
 /// Agents tab has one pane, so they change nothing).
 #[test]
 fn esc_returns_the_keys_from_agents_with_and_without_a_run() {
-    for mut app in [App::new(Theme::default()), app_with_one_run()] {
+    for mut app in [Box::new(App::new(Theme::default())), Box::new(app_with_one_run())] {
         leave_welcome(&mut app);
         alt(&mut app, '1');
         draw(&mut app);
