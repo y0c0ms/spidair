@@ -189,6 +189,26 @@ fn tools_collapsed_and_expanded() {
     assert!(expanded.contains("│ line 1 ") && expanded.contains("│ line 20 ") && !expanded.contains("hidden"));
 }
 
+/// A job the operator stopped did not fail: its line says what happened to it.
+#[test]
+fn a_cancelled_job_is_not_called_failed() {
+    let mut t = Transcript::new();
+    t.push(
+        &AgentEvent::JobFinished {
+            job_id: "job-7".into(),
+            result: ToolOutput::error("job cancelled"),
+            exit_code: None,
+            cancelled: true,
+        },
+        Instant::now(),
+    );
+    let shown = screen(&mut t, 80, 10);
+    assert!(
+        shown.contains("job job-7 cancelled") && !shown.contains("failed"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn thinking_hidden_and_shown() {
     let mut t = Transcript::new();
@@ -851,4 +871,44 @@ fn workspace_tag_mid_sentence_is_not_cut() {
     );
     let s = screen(&mut t, 80, 8);
     assert!(!s.contains("workspace brief"), "{s}");
+}
+
+/// A finished bash call of `command` that answered `output`, drawn at 80 columns.
+fn bash_shown(command: &str, output: ToolOutput) -> String {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: serde_json::json!({ "command": command }),
+        },
+        now,
+    );
+    t.push(
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            result: output,
+            duration_ms: Some(70),
+        },
+        now,
+    );
+    screen(&mut t, 80, 12)
+}
+
+/// A refused call is not a failed one, and a check piped into `tail` that failed says so although it exited 0.
+#[test]
+fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
+    let shown = bash_shown(
+        "git reset --hard",
+        ToolOutput::error("Blocked by the command guard (git.reset-hard): destroys uncommitted changes."),
+    );
+    assert!(shown.contains("not run") && shown.contains("! Blocked by"), "{shown}");
+    assert!(!shown.contains('✗') && !shown.contains("failed"), "{shown}");
+
+    let shown = bash_shown("pytest | tail -3", ToolOutput::text("1 failed, 4 passed in 0.1s"));
+    assert!(shown.contains("failed: green is only the pipe's exit code"), "{shown}");
+    let shown = bash_shown("pytest | tail -3", ToolOutput::text("5 passed in 0.1s"));
+    assert!(!shown.contains("pipe"), "{shown}");
 }

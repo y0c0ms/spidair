@@ -153,8 +153,17 @@ impl<O: Write, E: Write> Renderer<O, E> {
             }
             AgentEvent::ToolExecutionStart { tool_name, args, .. } => self.note(&tool_summary(tool_name, args)),
             AgentEvent::JobStarted { job_id, summary, .. } => self.note(&format!("[job {job_id}] started: {summary}")),
-            AgentEvent::JobFinished { job_id, result, .. } => {
-                let state = if result.is_error { "failed" } else { "done" };
+            AgentEvent::JobFinished {
+                job_id,
+                result,
+                cancelled,
+                ..
+            } => {
+                let state = match (*cancelled, result.is_error) {
+                    (true, _) => "cancelled",
+                    (false, true) => "failed",
+                    (false, false) => "done",
+                };
                 let text = blocks_text(&result.content);
                 let first = text.lines().next().unwrap_or("");
                 self.note(&format!("[job {job_id}] {state}: {first}"));

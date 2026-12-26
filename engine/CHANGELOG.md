@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-26
+- chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
+
 ## 2026-12-25
 - guard: `git checkout <file>`, `./` and `:/`, `git rebase -x` with a destructive command, `kill -9 -1` and PowerShell `Remove-Item -Recurse` are asked about; a session grant no longer covers a command with a line break (engine/rescue-guard).
 - guard: fewer false refusals (`jq .key`, `find -name '*.env'`, `cp .env.example .env`, reading `~/.ssh/config`, `git commit -am`, a `cd` before commands that only read the agent's files) (engine/rescue-guard).

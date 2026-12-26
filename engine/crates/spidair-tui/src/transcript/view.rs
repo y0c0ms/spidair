@@ -94,11 +94,21 @@ pub(super) enum CallState {
     Error,
 }
 
-/// How a failed call ended: interrupted (yellow) or timed out (red).
+/// How a call ended where red and green do not say it: interrupted or refused (yellow), timed out (red), or a check whose
+/// failures a pipe hid behind a green exit code (yellow).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Interrupted,
     Timeout,
+    NotRun,
+    HiddenFailure,
+}
+
+impl Outcome {
+    /// Whether the call is marked in the warning colour.
+    pub(super) fn warns(self) -> bool {
+        self != Self::Timeout
+    }
 }
 
 /// A running call's spinner frame and its time since it started.
@@ -171,7 +181,7 @@ pub(super) fn glyph(
     icons: IconMode,
 ) -> Seg {
     let g = glyphs(icons);
-    if outcome == Some(Outcome::Interrupted) {
+    if outcome.is_some_and(Outcome::warns) {
         return seg(g.mark, Token::Warning);
     }
     if state == CallState::Error || outcome == Some(Outcome::Timeout) {
@@ -315,6 +325,11 @@ pub(super) fn header_row(
             }
         }
     }
+    // A refused call ran for no time, so it says that instead of one.
+    if info.outcome == Some(Outcome::NotRun) {
+        row.push(seg("  not run", Token::Warning));
+        return row;
+    }
     if let Some(d) = info.duration_ms.filter(|_| state != CallState::Running) {
         match info.outcome {
             Some(Outcome::Interrupted) => row.push(seg(
@@ -322,8 +337,10 @@ pub(super) fn header_row(
                 Token::Warning,
             )),
             Some(Outcome::Timeout) => row.push(seg(format!("  timed out after {}", format_elapsed(d)), Token::Error)),
-            None if d >= LIVE_ELAPSED_FROM_MS => row.push(seg(format!("  {}", format_duration(d)), Token::Dim)),
-            None => {}
+            Some(Outcome::NotRun | Outcome::HiddenFailure) | None if d >= LIVE_ELAPSED_FROM_MS => {
+                row.push(seg(format!("  {}", format_duration(d)), Token::Dim));
+            }
+            Some(Outcome::NotRun | Outcome::HiddenFailure) | None => {}
         }
     }
     row
@@ -501,6 +518,8 @@ pub(super) fn text_rows(lines: &[String], tone: Token) -> Vec<Row> {
 pub(super) struct ResultInput<'a> {
     pub(super) text: &'a str,
     pub(super) is_error: bool,
+    /// The call was refused, not run: its message is a warning, not a failure.
+    pub(super) refused: bool,
     /// The result carries an image block (read of an image file).
     pub(super) image: bool,
 }
@@ -517,11 +536,16 @@ pub(super) fn result_rows(
     let g = glyphs(icons);
     let body = trim_end(result.text.split('\n').map(str::to_owned).collect());
     if result.is_error {
-        let Some((first, rest)) = body.split_first() else {
-            return vec![vec![seg(format!("{} tool failed", g.failed), Token::Error).bold()]];
+        let (mark, tone) = if result.refused {
+            ("!", Token::Warning)
+        } else {
+            (g.failed, Token::Error)
         };
-        let mut rows = vec![vec![seg(format!("{} {first}", g.failed), Token::Error).bold()]];
-        rows.extend(bounded(text_rows(rest, Token::Error), expanded, hint));
+        let Some((first, rest)) = body.split_first() else {
+            return vec![vec![seg(format!("{mark} tool failed"), tone).bold()]];
+        };
+        let mut rows = vec![vec![seg(format!("{mark} {first}"), tone).bold()]];
+        rows.extend(bounded(text_rows(rest, tone), expanded, hint));
         return rows;
     }
     if tool == "read" && (result.image || !expanded) {
@@ -600,6 +624,7 @@ mod tests {
         ResultInput {
             text,
             is_error,
+            refused: false,
             image: false,
         }
     }
@@ -780,6 +805,7 @@ mod tests {
         let image = ResultInput {
             text: "",
             is_error: false,
+            refused: false,
             image: true,
         };
         assert_eq!(
@@ -1064,6 +1090,7 @@ mod tests {
         let failed = ResultInput {
             text: "boom",
             is_error: true,
+            refused: false,
             image: false,
         };
         texts.extend(

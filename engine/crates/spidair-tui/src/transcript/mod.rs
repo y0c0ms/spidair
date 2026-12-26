@@ -14,6 +14,7 @@ mod bar;
 mod block;
 mod brief;
 mod card;
+mod ending;
 mod find;
 mod history;
 #[cfg(test)]
@@ -266,9 +267,18 @@ impl Transcript {
             AgentEvent::JobStarted { job_id, summary, .. } => {
                 self.add(Kind::Label(format!("job {job_id} started: {summary}"), Token::Muted));
             }
-            AgentEvent::JobFinished { job_id, result, .. } => {
+            AgentEvent::JobFinished {
+                job_id,
+                result,
+                cancelled,
+                ..
+            } => {
                 let mut tool = Tool::finished("job", json!({}), result.clone());
-                let verb = if result.is_error { "failed" } else { "finished" };
+                let verb = match (*cancelled, result.is_error) {
+                    (true, _) => "cancelled",
+                    (false, true) => "failed",
+                    (false, false) => "finished",
+                };
                 tool.title = Some(format!("job {job_id} {verb}"));
                 self.add(Kind::Tool(Box::new(tool)));
             }
