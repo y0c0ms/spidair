@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use spidair_agent::{Agent, AgentConfig};
-use spidair_session::{Entry, NewCompaction, SaveNotice, SaveWatch, Saver, Session, save_event, save_history};
+use spidair_session::{
+    Entry, EventSource, NewCompaction, SaveNotice, SaveWatch, Saver, Session, save_event, save_history,
+};
 use spidair_types::{
-    AgentEvent, AssistantEvent, AssistantMessage, BranchSummaryMessage, CancelToken, CompactionSummaryMessage,
-    ContentBlock, CustomMessage, Extra, Message, Model, Provider, RepairSpec, StreamRequest, ThinkingLevel,
-    UserContent, UserMessage,
+    AgentEvent, AssistantEvent, AssistantMessage, BoxFuture, BranchSummaryMessage, CancelToken,
+    CompactionSummaryMessage, ContentBlock, CustomMessage, Extra, Message, Model, Provider, RepairSpec, StreamRequest,
+    ThinkingLevel, UserContent, UserMessage,
 };
 use tokio::sync::mpsc;
 
@@ -178,12 +180,26 @@ async fn a_request_is_applied_after_the_events_the_agent_queued_before_it() {
     );
 }
 
+/// Events that are queued but never come out of the waiting read.
+struct QueuedOnly(mpsc::UnboundedReceiver<AgentEvent>);
+
+impl EventSource for QueuedOnly {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<AgentEvent>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn queued_event(&mut self) -> Option<AgentEvent> {
+        self.0.try_recv().ok()
+    }
+}
+
 #[tokio::test]
 async fn saved_is_answered_once_the_events_queued_before_it_are_written() {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create(dir.path(), dir.path()).unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    // Only the request can write these events: the saver is never handed one by waiting for it.
+    let saver = Saver::start(QueuedOnly(rx), Some(Arc::new(Mutex::new(session))));
     tx.send(user("hi")).unwrap();
     tx.send(assistant("hello")).unwrap();
     saver.handle().saved().await.unwrap();
@@ -245,12 +261,20 @@ async fn a_drop_of_entries_that_are_not_whole_is_refused_and_writes_nothing() {
     let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
     tx.send(user("only")).unwrap();
     tx.send(AgentEvent::SessionDrop { first: 4 }).unwrap();
+    tx.send(assistant("answer")).unwrap();
+    // The context now starts with the summary, which is not a whole message entry.
+    tx.send(AgentEvent::SessionCompaction {
+        first_kept: 0,
+        summary: "summary".into(),
+    })
+    .unwrap();
+    tx.send(AgentEvent::SessionDrop { first: 0 }).unwrap();
     saver.finish().await.unwrap();
 
     assert_eq!(
         kinds(&files(dir.path()).remove(0)),
-        ["message"],
-        "no drop is written past the context"
+        ["message", "message", "compaction"],
+        "no drop is written past the context, nor from the summary on"
     );
 }
 

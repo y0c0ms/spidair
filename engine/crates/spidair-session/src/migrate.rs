@@ -221,5 +221,8 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+        // The file holds what one thread wrote last, whole.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!((0..8).any(|t| text == format!("{t}-49\n")), "{text:?}");
     }
 }

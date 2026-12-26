@@ -1134,12 +1134,10 @@ mod tests {
     /// With no row of the provider and api in the catalog there is no template: the model keeps what models.dev gave it.
     #[test]
     fn a_new_model_with_no_template_row_keeps_only_what_the_remote_lists() {
+        // The other api's row has every template field, so that taking it as the template would show.
         let mut models = vec![Model {
-            id: "keep".into(),
-            provider: "anthropic".into(),
             api: "openai-completions".into(),
-            base_url: "https://api.anthropic.com".into(),
-            ..Model::default()
+            ..anthropic_row("keep", json!({"supportsTemperature": false}), "high", 300)
         }];
         let remote = parse(
             URL,

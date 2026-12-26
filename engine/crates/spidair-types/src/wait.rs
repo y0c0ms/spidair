@@ -365,6 +365,23 @@ mod tests {
         again.until = Some(NOW + 5 * HOUR);
         assert!(!first.is_same_wait(&again));
         assert!(!first.is_same_wait(&wait(WaitReason::Refused, None, NOW)));
+        // The same reset, one other thing changed: another wait.
+        for other in [
+            RequestWait {
+                reason: WaitReason::Unavailable,
+                ..first.clone()
+            },
+            RequestWait {
+                window: Some("weekly".to_owned()),
+                ..first.clone()
+            },
+            RequestWait {
+                status: Some(403),
+                ..first.clone()
+            },
+        ] {
+            assert!(!first.is_same_wait(&other), "{other:?}");
+        }
         // A refusal names no end: its next, slower try is the same wait too.
         let refused = wait(WaitReason::Refused, None, NOW + 5_000);
         assert!(refused.is_same_wait(&wait(WaitReason::Refused, None, NOW + 60_000)));
