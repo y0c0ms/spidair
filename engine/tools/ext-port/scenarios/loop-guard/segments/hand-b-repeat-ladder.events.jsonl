@@ -1,0 +1,44 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}
+{"event":"input","payload":{"text":"read the parser","source":"interactive"}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r1","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r1","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r2","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r2","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r3","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r3","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r4","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r4","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r5","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r5","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r6","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r6","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r7","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r7","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r8","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r8","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"r9","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"r9","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"d1","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"d1","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"d2","toolName":"read","input":{"path":"src/parser.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"d2","toolName":"read","input":{},"content":[{"type":"text","text":"fn parse() {}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
