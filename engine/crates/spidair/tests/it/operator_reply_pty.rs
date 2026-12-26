@@ -55,12 +55,14 @@ fn the_report_of_a_run_the_operator_answered_reaches_the_agent() {
     // Every `subagent` call is a job: it ends with the question, and until then the badge counts it beside the run.
     term.wait_for("[job_result]");
     click(&mut term, "J1", |l| l.trim_end().ends_with("J1"));
-    term.wait_for("r reply");
+    term.wait_for("shell · ");
     click(&mut term, "run-", |l| {
         let panel = l.split_once('┃');
         panel.is_some_and(|(_, panel)| panel.contains("run-") && panel.contains(" waiting "))
     });
-    term.send(b"r");
+    // The waiting run is selected: the legend offers the answer.
+    term.wait_for("s reply");
+    term.send(b"s");
     term.wait_for("Message to run run-");
     term.type_line("take the left one");
     term.wait_for("PARENT-HEARD the report");

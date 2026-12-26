@@ -9,11 +9,17 @@
 //! from the frame's clock. A running row's status mark breathes (see [`motion::breath_percent`]) and the view asks for a
 //! frame every [`motion::FRAME_MS`] while one runs and motion is on.
 //!
-//! Keys, when the panel is focused: `↑`/`↓` (or `j`/`k`) move between rows; `enter` opens the row's log or output in the
-//! edit pane; `x` stops the row after a confirm box (a job is cancelled, a run stopped for good); `r` sends a reply to a
-//! run that waits for one, or a steering message to a working run; `/` filters the rows by text (`enter` keeps it, `esc`
-//! clears it); `f` shows or hides the finished rows; `s` cycles the order (start time, cpu, memory). The strip's badge
-//! counts the running rows. The app marks the tab's dot when a row finishes or fails while the tab is not shown.
+//! The selected row's detail is drawn under the list (see [`detail`]): a bash job's full command, state, elapsed time,
+//! exit code and live log tail; a subagent run's full task, model and thinking level, budget used and cap, state, the
+//! tool it is running now with its arguments, its last assistant text and, when done, `output.md`. The detail's files
+//! are read on a thread and drained on the tick.
+//!
+//! Keys, when the panel is focused: `↑`/`↓` (or `j`/`k`) move between rows; `enter` toggles the detail to its full
+//! height; `o` opens the row's log or output in the main area; `c` cancels a running job or stops a run after a
+//! confirm box; `s` sends a reply to a run that waits for one, or a steering message to a working run; `/` filters the
+//! rows by text (`enter` keeps it, `esc` clears it); `f` shows or hides the finished rows; `t` cycles the order (start
+//! time, cpu, memory); `pgup`/`pgdn` scroll the detail. The strip's badge counts the running rows. The app marks the
+//! tab's dot when a row finishes or fails while the tab is not shown.
 //!
 //! A running row with a process shows its tree's use on its title line, at the right: `cpu 340% · 2.1G · gpu 12%` (see
 //! [`super::jobs_usage`]); it is drawn dim while the tree idles. Linux only.
@@ -23,6 +29,7 @@
 //! gives them back to the prompt, and `alt+shift+↑`/`↓` or a drag of its divider move the split.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +53,7 @@ use crate::theme::{Theme, Token};
 use clock::Clock;
 
 mod clock;
+mod detail;
 mod shell;
 pub mod shell_detect;
 
@@ -61,6 +69,12 @@ const LEGEND_MIN_HEIGHT: u16 = 4;
 const ROW_HEIGHT: u16 = 3;
 /// The tab's key legend, on its last row (the panel's foot says how to leave the column). The finished rows' key is
 /// added after it (see `render`), so the legend fits a 60-column column.
+/// The fewest lines of a job's log worth pinning its command over.
+const PINNED_LOG_LINES: usize = 3;
+/// Shortest split detail pane (its rule and three lines of content).
+const DETAIL_MIN_HEIGHT: u16 = 4;
+/// The longest command kept for a job's detail (and its row); a longer one is cut and says so.
+const COMMAND_BYTES: usize = 64 * 1024;
 /// The body's line while nothing has run in the session.
 const EMPTY: &str = "no jobs or subagent runs yet · a background command or a subagent run lists here";
 /// The body's line while the filter matches no row.
@@ -157,10 +171,22 @@ pub struct Row {
     pub id: String,
     /// What the row is.
     pub kind: Kind,
-    /// The command (a job's receipt) or the run's task label, on one line.
+    /// The command (a job) or the run's task label, on one line.
     pub title: String,
+    /// A job's full command (line breaks kept); empty for a run.
+    pub command: String,
     /// A run's agent, model and thinking level (`explore sonnet high`); empty for a job.
     pub who: String,
+    /// A run's short agent name, model id and thinking level; empty for a job.
+    pub agent: String,
+    /// A run's model id, empty when it inherits its parent's model or for a job.
+    pub model: String,
+    /// A run's thinking level, empty when default or for a job.
+    pub thinking: String,
+    /// A run's budget used and cap, or a job's empty string.
+    pub budget: String,
+    /// A run's open question while it waits for an answer.
+    pub question: String,
     /// Where the row stands.
     pub state: State,
     /// Unix ms the row started, and ended once it has.
@@ -182,7 +208,7 @@ pub struct Row {
     pub exit_code: Option<i32>,
 }
 
-/// The order of the rows within the running and the finished groups (`s` cycles it).
+/// The order of the rows within the running and the finished groups (`t` cycles it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
     /// The newest first.
@@ -222,6 +248,8 @@ pub struct JobsView {
     rows: Vec<Row>,
     /// The selected row's id; the first visible row when that one is gone or filtered out.
     selected: Option<String>,
+    /// Full commands of bash calls that have not become jobs yet, by tool call id.
+    commands: HashMap<String, String>,
     /// The first visible row on screen (a row index among the visible ones).
     offset: usize,
     /// Rows the last render could show (the body height in rows).
@@ -230,7 +258,7 @@ pub struct JobsView {
     wheeled: bool,
     /// Whether the finished rows are listed (`f`).
     show_finished: bool,
-    /// The order of the rows (`s`).
+    /// The order of the rows (`t`).
     sort: Sort,
     /// The latest usage of the running rows' process trees (see [`super::jobs_usage`]).
     usage: UsageWatch,
@@ -242,7 +270,7 @@ pub struct JobsView {
     clock: Clock,
     /// The last time the elapsed times were refreshed (see [`JobsView::tick`]).
     refreshed: Instant,
-    /// `enter`, `x` or `r` was pressed: the request the app takes (see [`SideView::take_request`]).
+    /// A row key was pressed: the request the app takes (see [`SideView::take_request`]).
     request: Option<ViewRequest>,
     /// A row failed and the tab has not been shown since: its icon shows the red dot (see [`SideView::alert`]).
     failed_unseen: bool,
@@ -260,6 +288,12 @@ pub struct JobsView {
     icons: IconMode,
     /// Low motion (`panel.lowMotion`): a running row's mark stays full and the view asks for no frames for it.
     low_motion: bool,
+    /// The selected row's files and their background reader (see [`detail`]).
+    detail: detail::Watch,
+    /// Whether `enter` expanded the detail to the height under the shell (the list hidden).
+    detail_full: bool,
+    /// The detail's scroll position (see [`DetailScroll`]).
+    detail_scroll: DetailScroll,
 }
 
 impl JobsView {
@@ -270,6 +304,7 @@ impl JobsView {
         Self {
             rows: Vec::new(),
             selected: None,
+            commands: HashMap::new(),
             offset: 0,
             capacity: 0,
             wheeled: false,
@@ -289,6 +324,9 @@ impl JobsView {
             grip: shell::Grip::Idle,
             icons: IconMode::Unicode,
             low_motion: false,
+            detail: detail::Watch::new(),
+            detail_full: false,
+            detail_scroll: DetailScroll::default(),
         }
     }
 
@@ -348,8 +386,29 @@ impl JobsView {
         self.rows.iter().find(|r| r.id == id)
     }
 
-    /// A background job started: its row, with `summary` (the receipt) as its title and `log` as its output.
+    /// A background job started: its row, with `summary` (the receipt, or the command in tests) as its title and
+    /// `log` as its output.
     pub fn job_started(&mut self, id: &str, summary: &str, log: Option<PathBuf>, now: Instant) {
+        self.add_job(id, summary, summary, log, now);
+    }
+
+    /// A background job started from a bash call: its full command is the one `tool_started` kept for `tool_call_id`,
+    /// without one (a subagent's job, a call that was not seen) the row has `summary` (the receipt) and no command.
+    pub fn job_started_from_call(
+        &mut self,
+        id: &str,
+        tool_call_id: &str,
+        summary: &str,
+        log: Option<PathBuf>,
+        now: Instant,
+    ) {
+        let command = self.commands.remove(tool_call_id).unwrap_or_default();
+        let title = if command.is_empty() { summary } else { &command };
+        self.add_job(id, title, &command, log, now);
+    }
+
+    /// Adds the row of a background job with `command` (its full command, empty when it is not a bash call's) and `log`.
+    fn add_job(&mut self, id: &str, title: &str, command: &str, log: Option<PathBuf>, now: Instant) {
         if self.row(id).is_some() {
             return;
         }
@@ -357,8 +416,14 @@ impl JobsView {
         self.rows.push(Row {
             id: id.to_owned(),
             kind: Kind::Job,
-            title: one_line(summary),
+            title: one_line(title),
+            command: command.to_owned(),
             who: String::new(),
+            agent: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            budget: String::new(),
+            question: String::new(),
             state: State::Running,
             started_ms,
             ended_ms: None,
@@ -369,6 +434,28 @@ impl JobsView {
             pid: None,
             exit_code: None,
         });
+    }
+
+    /// A bash tool call started: its command is kept by `call_id` until the call becomes a job or the turn ends, so the
+    /// job's detail shows the full command rather than the tool's receipt. A command longer than [`COMMAND_BYTES`] is cut.
+    pub fn tool_started(&mut self, call_id: &str, tool_name: &str, args: &serde_json::Value) {
+        if tool_name != "bash" {
+            return;
+        }
+        if let Some(command) = args.get("command").and_then(serde_json::Value::as_str) {
+            self.commands.insert(call_id.to_owned(), capped_command(command));
+        }
+    }
+
+    /// The turn ended: its calls have become their jobs or ended, so the commands kept for them are dropped. A job is
+    /// started inside its call, so a turn's end never comes before the job it starts.
+    pub fn turn_ended(&mut self) {
+        self.commands.clear();
+    }
+
+    /// Sets the directory the runs keep their files in (`runs_dir/<id>`, as the engine lays them out).
+    pub fn set_runs_dir(&mut self, dir: PathBuf) {
+        self.detail.set_runs_dir(dir);
     }
 
     /// A background job's last output line changed.
@@ -470,24 +557,32 @@ impl JobsView {
     }
 
     /// The rows the tab lists, in order: running rows first, then the finished ones when they are shown, each group in
-    /// the order `s` picks (the newest first, or the most cpu or memory first), filtered by the text filter (title and
+    /// the order `t` picks (the newest first, or the most cpu or memory first), filtered by the text filter (title and
     /// id).
     #[must_use]
     pub fn visible(&self) -> Vec<&Row> {
+        self.visible_indices().into_iter().map(|i| &self.rows[i]).collect()
+    }
+
+    /// The indices into `self.rows` of the rows the tab lists, in order (see [`JobsView::visible`]).
+    fn visible_indices(&self) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
-        let mut rows: Vec<&Row> = self
+        let mut order: Vec<usize> = self
             .rows
             .iter()
-            .filter(|r| self.show_finished || !r.state.finished())
-            .filter(|r| needle.is_empty() || r.title.to_lowercase().contains(&needle) || r.id.contains(&needle))
+            .enumerate()
+            .filter(|(_, r)| self.show_finished || !r.state.finished())
+            .filter(|(_, r)| needle.is_empty() || r.title.to_lowercase().contains(&needle) || r.id.contains(&needle))
+            .map(|(i, _)| i)
             .collect();
-        rows.sort_by(|a, b| {
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&self.rows[a], &self.rows[b]);
             a.state
                 .finished()
                 .cmp(&b.state.finished())
                 .then_with(|| self.order(a, b))
         });
-        rows
+        order
     }
 
     /// The order of two rows under the sort key, the newest first on a tie.
@@ -513,73 +608,94 @@ impl JobsView {
         self.usage.usage(&row.id).map_or(0, |u| u.rss_bytes)
     }
 
-    /// The index of the selected row among the visible ones (the first row when none is selected).
-    fn selected_index(&self, visible: &[&Row]) -> usize {
+    /// The position of the selected row among the visible ones `order` (the first row when none is selected).
+    fn selected_index(&self, order: &[usize]) -> usize {
         self.selected
             .as_ref()
-            .and_then(|id| visible.iter().position(|r| &r.id == id))
+            .and_then(|id| order.iter().position(|&i| &self.rows[i].id == id))
             .unwrap_or(0)
     }
 
-    /// Selects the visible row `index` steps from the selected one (clamped at both ends).
+    /// Selects the visible row `steps` from the selected one (clamped at both ends).
     fn move_by(&mut self, steps: isize) -> bool {
-        let visible = self.visible();
-        if visible.is_empty() {
+        let order = self.visible_indices();
+        if order.is_empty() {
             return false;
         }
-        let current = self.selected_index(&visible);
-        let target = current.saturating_add_signed(steps).min(visible.len() - 1);
-        let id = visible[target].id.clone();
+        let current = self.selected_index(&order);
+        let target = current.saturating_add_signed(steps).min(order.len() - 1);
+        let id = self.rows[order[target]].id.clone();
         if target == current && self.selected.as_ref() == Some(&id) {
             return false;
         }
-        self.selected = Some(id);
+        self.select_row_id(Some(id));
         true
+    }
+
+    /// Selects the row `id` (or none), starting the detail pane at the top of the new row.
+    fn select_row_id(&mut self, id: Option<String>) {
+        if self.selected == id {
+            return;
+        }
+        self.selected = id;
+        self.detail_scroll = DetailScroll::default();
+    }
+
+    /// The index into `self.rows` of the selected row, if any row is visible.
+    fn selected_row_index(&self) -> Option<usize> {
+        let order = self.visible_indices();
+        order.get(self.selected_index(&order)).copied()
     }
 
     /// The selected row, if any row is visible.
     fn selected_row(&self) -> Option<&Row> {
-        let visible = self.visible();
-        visible.get(self.selected_index(&visible)).copied()
+        self.selected_row_index().map(|i| &self.rows[i])
     }
 
-    /// Advances the view to `now`: true once a second has passed since the last refresh while a row runs, so the
-    /// elapsed times are drawn again. Never more often than once a second. Hidden (`shown` false), it asks for nothing:
-    /// the usage sampler stops (see [`UsageWatch::set_active`]) and the readings already taken are kept.
+    /// Advances the view to `now`: takes the detail reader's replies and starts its next read, and true once a second
+    /// has passed since the last refresh while a row runs, so the elapsed times are drawn again. Hidden (`shown`
+    /// false), it asks for nothing: the usage sampler stops (see [`UsageWatch::set_active`]), the readings already
+    /// taken are kept and no detail file is read.
     pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
         self.usage.set_active(shown);
         let read = self.usage.poll();
         self.clock.catch_up(now, SystemTime::now());
+        let selected = self.selected_row_index().and_then(|i| self.rows.get(i));
+        let detail = self.detail.sync(now, shown, selected);
         if !shown || self.running_count() == 0 {
-            return false;
+            return detail;
         }
         let due = now.saturating_duration_since(self.refreshed) >= REFRESH;
         if due {
             self.refreshed = now;
         }
-        due || read
+        due || read || detail
     }
 
-    /// When the view next changes by itself: the next refresh while a row runs and the tab is shown; `None` otherwise.
+    /// When the view next changes by itself: the next refresh while a row runs, and the detail's next read or reply.
+    /// `None` otherwise.
     #[must_use]
     pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
-        (shown && self.running_count() > 0).then(|| (self.refreshed + REFRESH).max(now))
+        let refresh = (shown && self.running_count() > 0).then(|| (self.refreshed + REFRESH).max(now));
+        let detail = self.detail.deadline(now, shown, self.selected_row());
+        [refresh, detail].into_iter().flatten().min()
     }
 
-    /// The request for the app: the row's output in the edit pane, or a stop or reply that needs the operator's answer.
+    /// The request for the app: the row's log or output in the main area, or a stop or reply that needs the operator's
+    /// answer. `o` opens the file, `c` (or the old `x`) asks to stop/cancel, `s` (or the old `r`) asks for a run message.
     fn request_for(&mut self, key: &str) -> bool {
         let Some(row) = self.selected_row() else {
             return false;
         };
         let (id, title, running, kind) = (row.id.clone(), row.title.clone(), !row.state.finished(), row.kind);
         let request = match (key, kind) {
-            ("enter", _) => match row.output.clone() {
+            ("o", _) => match row.output.clone() {
                 Some(path) => ViewRequest::OpenEditView { path, line: None },
                 None => return false,
             },
-            ("x", Kind::Job) if running => ViewRequest::StopJob { id, title },
-            ("x", Kind::Run) if running => ViewRequest::StopRun { id, title },
-            ("r", Kind::Run) if running => ViewRequest::ReplyRun { id, title },
+            ("c" | "x", Kind::Job) if running => ViewRequest::StopJob { id, title },
+            ("c" | "x", Kind::Run) if running => ViewRequest::StopRun { id, title },
+            ("s" | "r", Kind::Run) if running => ViewRequest::ReplyRun { id, title },
             _ => return false,
         };
         self.request = Some(request);
@@ -592,8 +708,8 @@ impl JobsView {
             return false;
         }
         let at_top = {
-            let visible = self.visible();
-            self.selected_index(&visible) == 0
+            let order = self.visible_indices();
+            self.selected_index(&order) == 0
         };
         if at_top && self.shell_shown.is_some() {
             self.shell_focus = shell::ShellFocus::Selected;
@@ -642,7 +758,7 @@ impl JobsView {
             }
             _ => return false,
         }
-        self.selected = None;
+        self.select_row_id(None);
         self.offset = 0;
         true
     }
@@ -650,32 +766,107 @@ impl JobsView {
     fn clear_filter(&mut self) {
         self.filter.clear();
         self.filtering = false;
-        self.selected = None;
+        self.select_row_id(None);
         self.offset = 0;
     }
 
-    /// The row (line `y` of the body) a click lands on, if any.
-    fn row_at(&self, area: Rect, y: u16) -> Option<String> {
-        let line = usize::from(y.checked_sub(area.y)? / ROW_HEIGHT);
+    /// The row (line `y` of `list`) a click lands on, if any.
+    fn row_at(&self, list: Rect, y: u16) -> Option<String> {
+        let line = usize::from(y.checked_sub(list.y)? / ROW_HEIGHT);
         // The legend and the spare lines under the rows hold none.
         let index = self.offset + Some(line).filter(|line| *line < self.capacity)?;
         self.visible().get(index).map(|r| r.id.clone())
     }
 
-    /// The last row's text: the filter line while it takes keys or a filter is set, else the keys.
-    fn legend(&self) -> String {
+    /// The last row's text at `width` columns: the filter line while it takes keys or a filter is set, else the keys.
+    fn legend(&self, width: usize) -> String {
         if self.filtering {
             format!("filter: {}▏ · enter keep · esc clear", self.filter)
         } else if !self.filter.is_empty() {
             format!("filter: {} · / change · esc clear", self.filter)
         } else {
-            let finished = if self.show_finished { "f hide" } else { "f finished" };
-            format!("↑↓ · enter open · x stop · r reply · / filter · {finished}")
+            self.key_legend(width)
         }
     }
 
+    /// The keys that act on the selected row, as many whole ones as fit `width`: the least needed are left out first, so
+    /// no key is cut mid-word.
+    fn key_legend(&self, width: usize) -> String {
+        let row = self.selected_row();
+        let live = row.is_some_and(|row| !row.state.finished());
+        let run = row.is_some_and(|row| row.kind == Kind::Run);
+        let message = if row.is_some_and(|row| row.state == State::Waiting) {
+            "s reply"
+        } else {
+            "s steer"
+        };
+        let enter = if self.detail_full { "enter list" } else { "enter detail" };
+        let finished = if self.show_finished { "f hide" } else { "f finished" };
+        // In the order shown; the number is how much the key is needed (the lowest goes first).
+        let mut keys: Vec<(u8, &str)> = [
+            (1, "↑↓", true),
+            (7, enter, row.is_some()),
+            (5, "o open", row.is_some()),
+            (6, "c stop", live),
+            (4, message, live && run),
+            (2, "/ filter", true),
+            (3, finished, true),
+        ]
+        .into_iter()
+        .filter_map(|(need, key, shown)| shown.then_some((need, key)))
+        .collect();
+        loop {
+            let joined = keys.iter().map(|(_, key)| *key).collect::<Vec<_>>().join(" · ");
+            let least = keys
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (need, _))| *need)
+                .map(|(i, _)| i);
+            match least {
+                Some(least) if joined.chars().count() > width => keys.remove(least),
+                _ => return joined,
+            };
+        }
+    }
+
+    /// Whether a selected row is on screen (so `enter` has a detail to expand).
+    fn has_selected(&self) -> bool {
+        self.selected_row().is_some()
+    }
+
+    /// `enter`: expands the detail to the height under the shell or brings the split back.
+    fn toggle_detail_full(&mut self) -> bool {
+        if !self.has_selected() {
+            return false;
+        }
+        self.detail_full = !self.detail_full;
+        true
+    }
+
+    /// Scrolls the detail pane by `delta` lines (negative: up). Wheel or page keys stop the tail follow.
+    fn scroll_detail(&mut self, delta: isize) -> bool {
+        let scroll = &mut self.detail_scroll;
+        let max = isize::try_from(scroll.max).unwrap_or(isize::MAX);
+        let current = isize::try_from(scroll.top).unwrap_or(isize::MAX);
+        let next = current.saturating_add(delta).clamp(0, max);
+        let next = usize::try_from(next).unwrap_or(0);
+        let changed = next != scroll.top;
+        scroll.top = next;
+        if delta.is_negative() {
+            scroll.follow = Some(false);
+        } else if next == scroll.max {
+            scroll.follow = Some(true);
+        }
+        changed
+    }
+
+    /// The list and detail rectangles of the area under the shell (and the legend row, when there is one).
+    fn rows_layout(&self, area: Rect) -> RowsLayout {
+        split_rows(area, self.detail_full, self.visible_indices().len())
+    }
+
     /// Draws the picked rows, one after the other from the top of `body`, the selected one marked.
-    fn draw_rows(&self, rows: &[Row], selected: Option<&str>, body: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+    fn draw_rows(&self, rows: &[&Row], selected: Option<&str>, body: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         let lines = rows.iter().enumerate().flat_map(|(i, row)| {
             let top = u16::try_from(i).unwrap_or(u16::MAX).saturating_mul(ROW_HEIGHT);
             let is_selected = selected == Some(row.id.as_str());
@@ -773,6 +964,45 @@ impl JobsView {
     }
 }
 
+impl JobsView {
+    fn row_key(&mut self, key: KeyEvent, plain: bool) -> bool {
+        match key.code {
+            KeyCode::Up => self.move_up(),
+            KeyCode::Down => self.move_down(),
+            KeyCode::Char('k') if plain => self.move_up(),
+            KeyCode::Char('j') if plain => self.move_down(),
+            KeyCode::PageUp => self.scroll_detail(-isize::try_from(self.detail_scroll.page).unwrap_or(isize::MAX)),
+            KeyCode::PageDown => self.scroll_detail(isize::try_from(self.detail_scroll.page).unwrap_or(isize::MAX)),
+            KeyCode::Enter if self.shell_focus == shell::ShellFocus::Selected => {
+                self.focus_shell();
+                true
+            }
+            KeyCode::Enter => self.toggle_detail_full(),
+            // The rows' own keys: while the shell is the selection they act on none.
+            KeyCode::Char('o' | 'c' | 'x' | 's' | 'r') if self.shell_focus == shell::ShellFocus::Selected => false,
+            KeyCode::Char('o') if plain => self.request_for("o"),
+            KeyCode::Char('c') if plain => self.request_for("c"),
+            KeyCode::Char('x') if plain => self.request_for("x"),
+            KeyCode::Char('s') if plain => self.request_for("s"),
+            KeyCode::Char('r') if plain => self.request_for("r"),
+            KeyCode::Char('f') if plain => self.toggle_finished(),
+            KeyCode::Char('t') if plain => {
+                self.sort = self.sort.next();
+                true
+            }
+            KeyCode::Char('/') if plain => {
+                self.filtering = true;
+                true
+            }
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.clear_filter();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Default for JobsView {
     fn default() -> Self {
         Self::new()
@@ -822,37 +1052,30 @@ impl SideView for JobsView {
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         let (shell_area, area) = shell::split(area, self.split_pct);
         self.draw_shell(shell_area, buf, cx.theme);
-        // The last row is the tab's key legend (or the filter line while it takes keys); the rows get the rest.
-        let legend = area.height >= LEGEND_MIN_HEIGHT;
-        let body = Rect {
-            height: area.height.saturating_sub(u16::from(legend)),
-            ..area
-        };
-        self.capacity = usize::from(body.height / ROW_HEIGHT);
-        let (total, selected) = {
-            let visible = self.visible();
-            (visible.len(), self.selected_index(&visible))
-        };
+        let layout = self.rows_layout(area);
+        self.capacity = usize::from(layout.list.height / ROW_HEIGHT);
+        let order = self.visible_indices();
+        let selected = self.selected_index(&order);
         if self.wheeled {
-            self.offset = self.offset.min(total.saturating_sub(self.capacity.max(1)));
+            self.offset = self.offset.min(order.len().saturating_sub(self.capacity.max(1)));
         } else {
-            self.scroll_to_selection(total, selected);
+            self.scroll_to_selection(order.len(), selected);
         }
-        let visible = self.visible();
+        // The rows are drawn from `self.rows` by index, so the detail pane can borrow its own state beside them.
+        let selected_row = order.get(selected).map(|&i| &self.rows[i]);
         // While the shell is the selection, no row is marked as one too.
-        let selected_id = visible
-            .get(selected)
+        let marked = selected_row
             .filter(|_| self.shell_focus != shell::ShellFocus::Selected)
-            .map(|r| r.id.clone());
-        let picked: Vec<Row> = visible
+            .map(|row| row.id.as_str());
+        let picked: Vec<&Row> = order
             .iter()
             .skip(self.offset)
             .take(self.capacity)
-            .map(|r| (*r).clone())
+            .map(|&i| &self.rows[i])
             .collect();
         let empty = if self.rows.is_empty() {
             Some(EMPTY)
-        } else if visible.is_empty() {
+        } else if order.is_empty() {
             Some(if self.filter.is_empty() { ALL_FINISHED } else { NO_MATCH })
         } else {
             None
@@ -860,20 +1083,33 @@ impl SideView for JobsView {
         if let Some(empty) = empty {
             let line = Line::styled(empty, cx.theme.fg(Token::Dim));
             buf.set_line(
-                body.x,
-                body.y,
-                &text::truncate(&line, usize::from(body.width), "…"),
-                body.width,
+                layout.list.x,
+                layout.list.y,
+                &text::truncate(&line, usize::from(layout.list.width), "…"),
+                layout.list.width,
             );
         }
-        self.draw_rows(&picked, selected_id.as_deref(), body, buf, cx);
-        if legend {
-            let legend = Rect {
-                y: area.bottom().saturating_sub(1),
-                height: 1,
-                ..area
+        self.draw_rows(&picked, marked, layout.list, buf, cx);
+        if let (Some(rect), Some(row)) = (layout.detail, selected_row) {
+            let pane = DetailPane {
+                row,
+                rect,
+                full: self.detail_full,
+                elapsed_ms: row
+                    .ended_ms
+                    .unwrap_or_else(|| self.clock.unix_at(cx.now))
+                    .saturating_sub(row.started_ms),
+                stale: Self::stale(row, cx.now),
             };
-            super::foot(legend, buf, cx.theme, &[self.legend().as_str()]);
+            draw_detail(&mut self.detail_scroll, &mut self.detail, &pane, buf, cx);
+        }
+        if let Some(legend) = layout.legend {
+            super::foot(
+                legend,
+                buf,
+                cx.theme,
+                &[self.legend(usize::from(legend.width)).as_str()],
+            );
         }
     }
 
@@ -898,36 +1134,8 @@ impl SideView for JobsView {
             return self.filter_key(key);
         }
         // `j`/`k` are plain letters: a Ctrl or Alt chord is not the tab's.
-        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Up => self.move_up(),
-            KeyCode::Down => self.move_down(),
-            KeyCode::Char('k') if plain => self.move_up(),
-            KeyCode::Char('j') if plain => self.move_down(),
-            KeyCode::Enter if self.shell_focus == shell::ShellFocus::Selected => {
-                self.focus_shell();
-                true
-            }
-            KeyCode::Enter => self.request_for("enter"),
-            // The rows' own keys: while the shell is the selection they act on none.
-            KeyCode::Char('x' | 'r') if self.shell_focus == shell::ShellFocus::Selected => false,
-            KeyCode::Char('x') if plain => self.request_for("x"),
-            KeyCode::Char('r') if plain => self.request_for("r"),
-            KeyCode::Char('f') if plain => self.toggle_finished(),
-            KeyCode::Char('s') if plain => {
-                self.sort = self.sort.next();
-                true
-            }
-            KeyCode::Char('/') if plain => {
-                self.filtering = true;
-                true
-            }
-            KeyCode::Esc if !self.filter.is_empty() => {
-                self.clear_filter();
-                true
-            }
-            _ => false,
-        }
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT));
+        self.row_key(key, plain)
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, area: Rect, wheel: Wheel) -> bool {
@@ -935,7 +1143,19 @@ impl SideView for JobsView {
             return used;
         }
         let (_, area) = shell::split(area, self.split_pct);
+        let layout = self.rows_layout(area);
+        let in_detail = layout
+            .detail
+            .is_some_and(|rect| ev.row >= rect.y && ev.row < rect.bottom());
         match ev.kind {
+            MouseEventKind::ScrollUp if in_detail => {
+                self.scroll_detail(-isize::from(wheel.rows));
+                true
+            }
+            MouseEventKind::ScrollDown if in_detail => {
+                self.scroll_detail(isize::from(wheel.rows));
+                true
+            }
             MouseEventKind::ScrollUp => {
                 self.wheeled = true;
                 self.offset = self.offset.saturating_sub(usize::from(wheel.rows));
@@ -948,11 +1168,15 @@ impl SideView for JobsView {
                 true
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // A click on a row gives the keys to the list, not to the shell.
+                // A click on a row gives the keys to the list, not to the shell; a click in the detail leaves the
+                // selection alone and still gives the keys to the tab.
                 self.shell_focus = shell::ShellFocus::Rows;
-                match self.row_at(area, ev.row) {
+                if in_detail {
+                    return true;
+                }
+                match self.row_at(layout.list, ev.row) {
                     Some(id) => {
-                        self.selected = Some(id);
+                        self.select_row_id(Some(id));
                         true
                     }
                     None => false,
@@ -1028,6 +1252,38 @@ impl SideView for JobsView {
     }
 }
 
+/// The detail pane's scroll position: the first line shown below the pinned ones, whether it follows the end (a job's
+/// live log tail; `None` while the operator has not scrolled: it does when the command is pinned above it), what the
+/// last draw allowed, a page step for `pgup`/`pgdn`, and the row the position belongs to (another row starts at its top).
+struct DetailScroll {
+    top: usize,
+    follow: Option<bool>,
+    max: usize,
+    page: usize,
+    row: Option<String>,
+}
+
+impl Default for DetailScroll {
+    fn default() -> Self {
+        Self {
+            top: 0,
+            follow: None,
+            max: 0,
+            page: 4,
+            row: None,
+        }
+    }
+}
+
+/// The selected row's detail as a draw lays it out: the row, its rectangle, whether it is full height, and its age.
+struct DetailPane<'a> {
+    row: &'a Row,
+    rect: Rect,
+    full: bool,
+    elapsed_ms: u64,
+    stale: bool,
+}
+
 /// The keys of the job and run rows (see [`SideView::key_help`]).
 const ROWS_KEYS: &[KeyHelp] = &[
     KeyHelp {
@@ -1036,15 +1292,19 @@ const ROWS_KEYS: &[KeyHelp] = &[
     },
     KeyHelp {
         key: "enter",
-        action: "open",
+        action: "full detail",
     },
     KeyHelp {
-        key: "x",
-        action: "stop",
+        key: "o",
+        action: "open log/output",
     },
     KeyHelp {
-        key: "r",
-        action: "reply",
+        key: "c",
+        action: "cancel (confirm)",
+    },
+    KeyHelp {
+        key: "s",
+        action: "steer/reply",
     },
     KeyHelp {
         key: "/",
@@ -1054,15 +1314,159 @@ const ROWS_KEYS: &[KeyHelp] = &[
         key: "f",
         action: "finished",
     },
+    KeyHelp {
+        key: "t",
+        action: "order",
+    },
+    KeyHelp {
+        key: "pgup pgdn",
+        action: "scroll detail",
+    },
 ];
+
+/// The list, detail and legend rectangles of the area under the shell.
+struct RowsLayout {
+    list: Rect,
+    detail: Option<Rect>,
+    legend: Option<Rect>,
+}
+
+/// Splits the area under the shell into the list and the selected row's detail pane. The list takes the rows it shows
+/// (`rows` of them) and the detail all the rest, as long as the detail keeps its minimum; when the rows leave the detail no room, the list takes them all and the detail waits for `enter`. The detail alone at full
+/// height while `full`. The legend stays on the last row when there is room.
+fn split_rows(area: Rect, full: bool, rows: usize) -> RowsLayout {
+    let legend = (area.height >= LEGEND_MIN_HEIGHT).then(|| Rect {
+        y: area.bottom().saturating_sub(1),
+        height: 1,
+        ..area
+    });
+    let height = area.height.saturating_sub(u16::from(legend.is_some()));
+    let content = Rect { height, ..area };
+    let list_only = RowsLayout {
+        list: content,
+        detail: None,
+        legend,
+    };
+    if rows == 0 || height == 0 {
+        return list_only;
+    }
+    if full {
+        return RowsLayout {
+            list: Rect { height: 0, ..content },
+            detail: Some(content),
+            legend,
+        };
+    }
+    let max_list = (height.saturating_sub(DETAIL_MIN_HEIGHT) / ROW_HEIGHT).saturating_mul(ROW_HEIGHT);
+    let needed = u16::try_from(rows)
+        .unwrap_or(u16::MAX)
+        .saturating_mul(ROW_HEIGHT)
+        .min(height);
+    if needed > max_list {
+        return list_only;
+    }
+    let list_h = needed;
+    let list = Rect {
+        height: list_h,
+        ..content
+    };
+    let detail = Rect {
+        y: content.y + list_h,
+        height: height - list_h,
+        ..content
+    };
+    RowsLayout {
+        list,
+        detail: Some(detail),
+        legend,
+    }
+}
+
+/// Draws the detail pane of `pane` into its rectangle: the top lines (the state) and the wrapped body, from the scroll
+/// position. A job's state and command stay at the top and its log tail is followed under them; when the pane has no
+/// room for that (a command longer than the pane), it scrolls whole, from its top. A run starts at its top.
+fn draw_detail(
+    scroll: &mut DetailScroll,
+    watch: &mut detail::Watch,
+    pane: &DetailPane<'_>,
+    buf: &mut Buffer,
+    cx: &RenderCtx<'_>,
+) {
+    let mut content = pane.rect;
+    if !pane.full {
+        if pane.rect.height < 2 || pane.rect.width == 0 {
+            return;
+        }
+        let rule = Line::styled(detail_rule(pane.rect.width), cx.theme.fg(Token::Dim));
+        buf.set_line(
+            pane.rect.x,
+            pane.rect.y,
+            &text::truncate(&rule, usize::from(pane.rect.width), ""),
+            pane.rect.width,
+        );
+        content.y += 1;
+        content.height -= 1;
+    }
+    let row = pane.row;
+    if scroll.row.as_deref() != Some(row.id.as_str()) {
+        scroll.row = Some(row.id.clone());
+        scroll.top = 0;
+        scroll.follow = None;
+    }
+    let width = usize::from(content.width);
+    let head = detail::head_lines(row, watch.error(row), pane.elapsed_ms, pane.stale, width, cx.theme);
+    let (body, body_pinned) = watch.body(row, width, cx.theme);
+    let view_h = usize::from(content.height);
+    let all: Vec<&Line<'static>> = head.iter().chain(body.iter()).collect();
+    // Pinned only while some lines are left under it to read the log in.
+    let pinned = Some(head.len() + body_pinned)
+        .filter(|&lines| body_pinned > 0 && lines + PINNED_LOG_LINES <= view_h)
+        .unwrap_or(0);
+    let (top_lines, rest) = all.split_at(pinned.min(all.len()));
+    let rest_h = view_h.saturating_sub(top_lines.len());
+    let max = rest.len().saturating_sub(rest_h);
+    let follow = scroll.follow.unwrap_or(pinned > 0);
+    scroll.top = if follow { max } else { scroll.top.min(max) };
+    scroll.max = max;
+    scroll.page = rest_h.saturating_sub(1).max(1);
+    // The last line says so when lines are left under the pane, so that a cut-off section does not look empty. A page
+    // down overlaps by one line, so the line it hides is read on the next one.
+    let more = (scroll.top < max && view_h > 1).then(|| Line::styled("↓ more · pgdn", cx.theme.fg(Token::Dim)));
+    let shown = view_h.saturating_sub(usize::from(more.is_some()));
+    let lines = top_lines
+        .iter()
+        .chain(rest.iter().skip(scroll.top))
+        .copied()
+        .take(shown)
+        .chain(more.as_ref());
+    for (y, line) in (content.y..content.bottom()).zip(lines) {
+        buf.set_line(content.x, y, line, content.width);
+    }
+}
+
+/// The rule above the detail pane in split mode, with its label.
+fn detail_rule(width: u16) -> String {
+    let label = "─ detail ";
+    let mut rule = label.to_owned();
+    let used = label.chars().count();
+    rule.push_str(&"─".repeat(usize::from(width).saturating_sub(used)));
+    rule
+}
 
 /// The row of a run the tab has not listed yet.
 fn run_row(node: &RunNode, now: Instant) -> Row {
+    let extra = RunExtra::of(node);
     Row {
         id: node.id.clone(),
         kind: Kind::Run,
         title: one_line(&crate::panel::label::task_label(node)),
+        command: String::new(),
         who: run_who(node),
+        agent: extra.agent,
+        model: extra.model,
+        thinking: extra.thinking,
+        budget: extra.budget,
+        question: extra.question,
         state: State::of_run(node.status),
         started_ms: node.started_ms,
         ended_ms: node.ended_ms,
@@ -1081,12 +1485,18 @@ fn update_run(row: &mut Row, node: &RunNode, now: Instant) -> Option<State> {
     let state = State::of_run(node.status);
     let counts = (node.turns, node.tool_calls);
     let activity = one_line(&node.activity);
+    let extra = RunExtra::of(node);
     let ended = !row.state.finished() && state.finished();
     if row.last != activity || row.counts != counts || row.state != state {
         row.last_seen = now;
     }
     row.title = one_line(&crate::panel::label::task_label(node));
     row.who = run_who(node);
+    row.agent = extra.agent;
+    row.model = extra.model;
+    row.thinking = extra.thinking;
+    row.budget = extra.budget;
+    row.question = extra.question;
     row.state = state;
     row.started_ms = node.started_ms;
     row.ended_ms = node.ended_ms;
@@ -1095,6 +1505,62 @@ fn update_run(row: &mut Row, node: &RunNode, now: Instant) -> Option<State> {
     row.last = activity;
     row.counts = counts;
     ended.then_some(state)
+}
+
+/// The run fields the detail pane shows beside the row's one-line title and who.
+struct RunExtra {
+    agent: String,
+    model: String,
+    thinking: String,
+    budget: String,
+    question: String,
+}
+
+impl RunExtra {
+    fn of(node: &RunNode) -> Self {
+        Self {
+            agent: crate::panel::label::short_agent(&node.agent).to_owned(),
+            model: node.model.clone().unwrap_or_default(),
+            thinking: node
+                .thinking
+                .map(|level| format!("{level:?}").to_lowercase())
+                .unwrap_or_default(),
+            budget: budget_text(node),
+            question: node.question.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// A run's spend against its cap: each limited axis as `tokens used/max`, `cost $used/$max` and `turns used/max`;
+/// without an allocation, its spend and `no cap`.
+fn budget_text(node: &RunNode) -> String {
+    let tokens = node.spent_tokens();
+    let cost = node.spent_cost();
+    if let Some(allocation) = node.allocation {
+        let mut parts = Vec::new();
+        if let Some(max) = allocation.max_tokens {
+            parts.push(format!("tokens {}/{}", token_label(tokens), token_label(max)));
+        }
+        if let Some(max) = allocation.max_cost_usd {
+            parts.push(format!("cost ${cost:.2}/${max:.2}"));
+        }
+        if let Some(max) = allocation.max_turns {
+            parts.push(format!("turns {}/{max}", node.turns));
+        }
+        if !parts.is_empty() {
+            return parts.join(" · ");
+        }
+    }
+    format!("{} tokens · ${cost:.2} · no cap", token_label(tokens))
+}
+
+/// A token count with zero spelled out (the shared `fmt_tokens` leaves zero blank).
+fn token_label(tokens: u64) -> String {
+    if tokens == 0 {
+        "0".to_owned()
+    } else {
+        crate::panel::fmt_tokens(tokens)
+    }
 }
 
 /// The row's title line with the tree's usage at its right edge: the full form when the title keeps at least
@@ -1145,14 +1611,32 @@ fn flatten(nodes: &[RunNode]) -> Vec<&RunNode> {
 }
 
 /// `text` as one line: its first line, trimmed, with control characters turned to spaces (a command may hold anything).
-fn one_line(text: &str) -> String {
-    text.lines()
-        .next()
-        .unwrap_or_default()
+fn one_line(line: &str) -> String {
+    let first = line.lines().next().unwrap_or_default();
+    // A coloured line loses its escape sequences whole, not only their escape byte.
+    let plain: String = text::ansi_line(first)
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    plain
         .trim()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// A command as kept for its job: at most [`COMMAND_BYTES`], cut on a character boundary, with the cut said.
+fn capped_command(command: &str) -> String {
+    if command.len() <= COMMAND_BYTES {
+        return command.to_owned();
+    }
+    let end = (0..=COMMAND_BYTES)
+        .rev()
+        .find(|&i| command.is_char_boundary(i))
+        .unwrap_or(0);
+    let kept = command.get(..end).unwrap_or_default();
+    format!("{kept}\n… (command cut at 64 KiB)")
 }
 
 fn unix_ms(time: SystemTime) -> u64 {
@@ -1171,3 +1655,7 @@ mod tests;
 #[cfg(test)]
 #[path = "jobs/list_tests.rs"]
 mod list_tests;
+
+#[cfg(test)]
+#[path = "jobs/pane_tests.rs"]
+mod pane_tests;

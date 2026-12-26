@@ -694,10 +694,14 @@ impl App {
         }
     }
 
-    /// A tool call started: an edit or write call's path is kept for its end (see [`FilesView::tool_started`]).
+    /// A tool call started: an edit or write call's path is kept for its end (see [`FilesView::tool_started`]), and a
+    /// bash call's command is kept for the job it may become (see [`JobsView::tool_started`]).
     pub(super) fn tool_started(&mut self, call_id: &str, tool_name: &str, args: &serde_json::Value) {
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.tool_started(call_id, tool_name, args);
+        }
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.tool_started(call_id, tool_name, args);
         }
     }
 

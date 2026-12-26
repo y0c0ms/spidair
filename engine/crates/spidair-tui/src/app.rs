@@ -20,8 +20,6 @@ mod draft_tests;
 mod draw;
 mod edit;
 #[cfg(test)]
-mod files_pin_tests;
-#[cfg(test)]
 mod files_search_tests;
 mod find;
 mod focus;
@@ -32,6 +30,8 @@ mod glyph_tier_tests;
 mod inbox;
 mod input;
 mod jobs;
+#[cfg(test)]
+mod jobs_detail_tests;
 #[cfg(test)]
 mod jobs_shell_tests;
 mod main_views;

@@ -126,8 +126,9 @@ fn while_the_shell_is_the_selection_no_row_is_marked_or_acted_on() {
         "the row's bar is gone"
     );
     let view = side.view_mut::<JobsView>().expect("the jobs tab");
-    assert!(!press(view, KeyCode::Char('x')));
-    assert!(!press(view, KeyCode::Char('r')));
+    for row_key in ['o', 'c', 's', 'x', 'r'] {
+        assert!(!press(view, KeyCode::Char(row_key)), "{row_key}");
+    }
     assert_eq!(view.take_request(), None);
     // Back on the rows, `x` asks to stop the first one.
     assert!(press(view, KeyCode::Down));

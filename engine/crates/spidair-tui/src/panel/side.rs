@@ -293,14 +293,14 @@ pub enum ViewRequest {
     /// Give the keys back to the prompt (the Jobs tab's shell, on `ctrl+\`; the Files search's `esc` when `ctrl+p` opened
     /// it from the prompt): the panel is unfocused.
     GivePromptKeys,
-    /// Ask the operator to confirm cancelling background job `id` (the Jobs tab's `x`); a yes sends the cancel.
+    /// Ask the operator to confirm cancelling background job `id` (the Jobs tab's `c`); a yes sends the cancel.
     StopJob {
         /// The job's id.
         id: String,
         /// The job's title, for the confirm box.
         title: String,
     },
-    /// Ask the operator to confirm stopping subagent run `id` for good (the Jobs tab's `x`); a yes sends the stop.
+    /// Ask the operator to confirm stopping subagent run `id` for good (the Jobs tab's `c`); a yes sends the stop.
     StopRun {
         /// The run's id.
         id: String,
@@ -309,7 +309,7 @@ pub enum ViewRequest {
     },
     /// Open this web address in the operator's browser (an extension tab's `o`, such as a dashboard).
     OpenUrl(String),
-    /// Ask the operator for the text to send to subagent run `id` (the Jobs tab's `r`): a reply when the run waits
+    /// Ask the operator for the text to send to subagent run `id` (the Jobs tab's `s`): a reply when the run waits
     /// for one, else a steering message.
     ReplyRun {
         /// The run's id.

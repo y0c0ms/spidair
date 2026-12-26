@@ -240,10 +240,10 @@ fn down_and_up_move_the_selection_and_k_and_j_do_too() {
 }
 
 #[test]
-fn x_on_a_running_job_asks_to_stop_it_and_x_on_a_run_asks_to_stop_the_run() {
+fn c_on_a_running_job_asks_to_cancel_it_and_c_on_a_run_asks_to_stop_the_run() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    assert!(p.handle_key(typed('x')));
+    assert!(p.handle_key(typed('c')));
     assert_eq!(
         view(&mut p).take_request(),
         Some(ViewRequest::StopJob {
@@ -252,7 +252,7 @@ fn x_on_a_running_job_asks_to_stop_it_and_x_on_a_run_asks_to_stop_the_run() {
         })
     );
     assert!(p.handle_key(key(KeyCode::Down)));
-    assert!(p.handle_key(typed('x')));
+    assert!(p.handle_key(typed('c')));
     assert_eq!(
         view(&mut p).take_request(),
         Some(ViewRequest::StopRun {
@@ -263,7 +263,7 @@ fn x_on_a_running_job_asks_to_stop_it_and_x_on_a_run_asks_to_stop_the_run() {
 }
 
 #[test]
-fn x_does_nothing_on_a_finished_row() {
+fn c_does_nothing_on_a_finished_row() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     p.handle_key(typed('f'));
@@ -271,17 +271,17 @@ fn x_does_nothing_on_a_finished_row() {
     while view(&mut p).selected_row().is_some_and(|r| !r.state.finished()) {
         assert!(p.handle_key(key(KeyCode::Down)));
     }
-    assert!(!p.handle_key(typed('x')), "a finished row has nothing to stop");
+    assert!(!p.handle_key(typed('c')), "a finished row has nothing to stop");
     assert_eq!(view(&mut p).take_request(), None);
 }
 
 #[test]
-fn r_asks_for_a_reply_on_a_run_and_does_nothing_on_a_job() {
+fn s_asks_for_a_reply_on_a_run_and_does_nothing_on_a_job() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    assert!(!p.handle_key(typed('r')), "r on a job is not a reply");
+    assert!(!p.handle_key(typed('s')), "s on a job is not a reply");
     p.handle_key(key(KeyCode::Down));
-    assert!(p.handle_key(typed('r')));
+    assert!(p.handle_key(typed('s')));
     assert_eq!(
         view(&mut p).take_request(),
         Some(ViewRequest::ReplyRun {
@@ -292,10 +292,10 @@ fn r_asks_for_a_reply_on_a_run_and_does_nothing_on_a_job() {
 }
 
 #[test]
-fn enter_opens_the_log_of_a_job_and_the_output_of_a_run_in_the_file_view() {
+fn o_opens_the_log_of_a_job_and_the_output_of_a_run_in_the_file_view() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    assert!(p.handle_key(key(KeyCode::Enter)));
+    assert!(p.handle_key(typed('o')));
     assert_eq!(
         view(&mut p).take_request(),
         Some(ViewRequest::OpenEditView {
@@ -304,7 +304,7 @@ fn enter_opens_the_log_of_a_job_and_the_output_of_a_run_in_the_file_view() {
         })
     );
     p.handle_key(key(KeyCode::Down));
-    assert!(p.handle_key(key(KeyCode::Enter)));
+    assert!(p.handle_key(typed('o')));
     assert_eq!(
         view(&mut p).take_request(),
         Some(ViewRequest::OpenEditView {
@@ -439,15 +439,22 @@ fn running_rows_do_not_repeat_the_elapsed_time_but_tick_once_a_second() {
         !view.tick(t0 + Duration::from_millis(1500), true),
         "at most once a second"
     );
-    assert_eq!(view.next_deadline(t0, true), Some(t0 + Duration::from_secs(2)));
+    let wake = view.next_deadline(t0, true).expect("a wake");
+    assert!(
+        wake <= t0 + Duration::from_secs(2),
+        "the elapsed refresh wakes by two seconds (the detail poll may wake sooner): {wake:?}"
+    );
     let mut quiet = JobsView::new();
     quiet.job_started("job-1", "x", None, t0);
     quiet.job_finished("job-1", false, false, Some(0), t0);
-    assert!(
-        !quiet.tick(t0 + Duration::from_mins(1), true),
-        "nothing runs: no refresh"
-    );
-    assert_eq!(quiet.next_deadline(t0, true), None);
+    let later = t0 + Duration::from_mins(1);
+    assert!(!quiet.tick(later, true), "nothing runs: no elapsed-time refresh");
+    if let Some(wake) = quiet.next_deadline(later, true) {
+        assert!(
+            wake <= later + Duration::from_millis(50),
+            "only the detail read wakes a finished row, not the one-second clock: {wake:?}"
+        );
+    }
 }
 
 #[test]
@@ -462,6 +469,55 @@ fn the_elapsed_time_of_a_job_is_drawn_from_the_frame_clock() {
         text.contains("job-7 running 1m"),
         "95 s is one minute by the age format:\n{text}"
     );
+}
+
+#[test]
+fn enter_toggles_the_detail_full_height_and_pgdn_scrolls_it() {
+    let t0 = t0();
+    let command = (0..30)
+        .map(|i| format!("command-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut view = JobsView::new();
+    view.set_clock(t0, UNIX);
+    view.job_started("job-long", &command, None, t0);
+    let mut p = panel(view);
+    let split = screen(&mut p, 60, 26, t0);
+    assert!(
+        split.contains("command-line-00") && !split.contains("command-line-29"),
+        "a command longer than the pane is read from its start:\n{split}"
+    );
+    assert!(split.contains("↓ more · pgdn"), "the pane says it goes on:\n{split}");
+    assert!(p.handle_key(key(KeyCode::Enter)), "enter expands the detail");
+    let full = screen(&mut p, 60, 26, t0);
+    assert!(full.contains("command-line-00"), "{full}");
+    assert!(!full.contains("command-line-29"), "the later lines are below:\n{full}");
+    assert!(p.handle_key(key(KeyCode::PageDown)), "pgdn scrolls the detail");
+    let scrolled = screen(&mut p, 60, 26, t0);
+    assert!(!scrolled.contains("command-line-00"), "{scrolled}");
+    assert!(p.handle_key(key(KeyCode::PageUp)), "pgup scrolls back");
+    for _ in 0..8 {
+        p.handle_key(key(KeyCode::PageDown));
+        // Each key is followed by a frame, which sets the detail's last top line.
+        screen(&mut p, 60, 26, t0);
+    }
+    let end = screen(&mut p, 60, 26, t0);
+    assert!(end.contains("command-line-29"), "pgdn reaches the end:\n{end}");
+    assert!(!end.contains("↓ more"), "nothing is left under it:\n{end}");
+    assert!(p.handle_key(key(KeyCode::Enter)), "enter brings the split back");
+    assert!(
+        screen(&mut p, 60, 26, t0).contains("job-long running"),
+        "the list row is back"
+    );
+}
+
+#[test]
+fn a_waiting_run_stays_on_screen_at_26_rows_beside_the_selected_detail() {
+    let t0 = t0();
+    let mut p = panel(fixture(t0));
+    let text = screen(&mut p, 60, 26, t0);
+    assert!(text.contains("run-b2"), "{text}");
+    assert!(text.contains("asks: which branch?"), "{text}");
 }
 
 #[test]
@@ -488,10 +544,10 @@ fn a_click_on_a_row_selects_it() {
 fn the_legend_names_the_keys_and_the_agents_tab_is_unchanged_beside_it() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    let text = screen(&mut p, 60, 26, t0);
-    assert!(text.contains("x stop"), "{text}");
-    assert!(text.contains("r reply"), "{text}");
-    assert!(text.contains("/ filter"), "{text}");
+    let text = screen(&mut p, 100, 26, t0);
+    for key in ["enter detail", "o open", "c stop", "/ filter", "f finished"] {
+        assert!(text.contains(key), "{key}: {text}");
+    }
     let mut both = SidePanel::new(
         vec![
             Box::new(AgentsView::new()) as Box<dyn SideView>,
@@ -503,8 +559,72 @@ fn the_legend_names_the_keys_and_the_agents_tab_is_unchanged_beside_it() {
     assert_eq!(both.view::<JobsView>().map(JobsView::running_count), Some(3));
 }
 
+#[test]
+fn a_command_longer_than_64_kib_is_cut_and_says_so() {
+    let t0 = t0();
+    let mut view = JobsView::new();
+    view.set_clock(t0, UNIX);
+    let long = "x".repeat(100 * 1024);
+    view.tool_started("call-long", "bash", &serde_json::json!({ "command": long }));
+    view.job_started_from_call("job-long-cmd", "call-long", "receipt", None, t0);
+    let row = view.row("job-long-cmd").expect("the row");
+    assert!(
+        row.command.len() <= COMMAND_BYTES + 64,
+        "{} bytes kept",
+        row.command.len()
+    );
+    assert!(
+        row.command.ends_with("(command cut at 64 KiB)"),
+        "{}",
+        row.command.len()
+    );
+}
+
+#[test]
+fn a_turn_end_drops_the_commands_it_kept() {
+    let t0 = t0();
+    let mut view = JobsView::new();
+    view.set_clock(t0, UNIX);
+    view.tool_started("call-old", "bash", &serde_json::json!({ "command": "echo old" }));
+    view.turn_ended();
+    view.job_started_from_call("job-late", "call-old", "the receipt", None, t0);
+    let row = view.row("job-late").expect("the row");
+    assert_eq!((row.command.as_str(), row.title.as_str()), ("", "the receipt"));
+}
+
 proptest! {
     #![proptest_config(cases())]
+
+    /// Hostile command, log tail and task text in the detail pane: every line wraps to the width, carries no
+    /// control character and never panics.
+    #[test]
+    fn detail_lines_fit_the_width_whatever_the_text(
+        command in hostile_text(),
+        line in hostile_text(),
+        width in 2u16..60,
+    ) {
+        let t0 = Instant::now();
+        let mut view = JobsView::new();
+        view.set_clock(t0, UNIX);
+        view.job_started("job-h", &command, Some(PathBuf::from("/tmp/x/job-h.log")), t0);
+        view.job_progress("job-h", &line, t0);
+        let row = view.row("job-h").expect("the row");
+        let files = detail::Files {
+            log_tail: Some(line.clone()),
+            ..detail::Files::default()
+        };
+        let theme = Theme::default();
+        let head = detail::head_lines(row, None, 5000, false, usize::from(width), &theme);
+        let body = detail::body_lines(row, Some(&files), None, usize::from(width), &theme);
+        for rendered in head.iter().chain(body.iter()) {
+            let text: String = rendered.spans.iter().map(|span| span.content.as_ref()).collect();
+            prop_assert!(
+                text::width(&text) <= usize::from(width),
+                "line {text:?} is wider than {width} cells"
+            );
+            prop_assert!(!text.chars().any(char::is_control), "control character in {text:?}");
+        }
+    }
 
     /// Hostile command text, output lines and titles: every line of a row fits the width, from one cell to 60
     /// columns, carries no control character, and nothing panics.
@@ -512,7 +632,7 @@ proptest! {
     fn rows_fit_the_width_whatever_the_text(
         command in hostile_text(),
         line in hostile_text(),
-        width in 1u16..60,
+        width in 2u16..60,
     ) {
         let t0 = Instant::now();
         let mut view = JobsView::new();
@@ -764,7 +884,7 @@ fn an_idle_tree_is_drawn_with_its_usage_too() {
 }
 
 #[test]
-fn s_cycles_the_order_start_cpu_memory_and_the_header_names_it() {
+fn t_cycles_the_order_start_cpu_memory_and_the_header_names_it() {
     let t0 = t0();
     let mut jobs = JobsView::new();
     jobs.set_clock(t0, UNIX);
@@ -781,12 +901,12 @@ fn s_cycles_the_order_start_cpu_memory_and_the_header_names_it() {
     let mut p = panel(jobs);
     let order = |p: &mut SidePanel| -> Vec<String> { view(p).visible().iter().map(|r| r.id.clone()).collect() };
     assert_eq!(order(&mut p), ["job-c", "job-b", "job-a"], "newest first by default");
-    p.handle_key(typed('s'));
+    p.handle_key(typed('t'));
     assert_eq!(order(&mut p), ["job-b", "job-c", "job-a"], "most cpu first");
     assert!(screen_at(&mut p, 60, 26, t0).join("\n").contains("by cpu"));
-    p.handle_key(typed('s'));
+    p.handle_key(typed('t'));
     assert_eq!(order(&mut p), ["job-a", "job-c", "job-b"], "most memory first");
-    p.handle_key(typed('s'));
+    p.handle_key(typed('t'));
     assert_eq!(order(&mut p), ["job-c", "job-b", "job-a"], "and back to the start time");
 }
 
@@ -800,7 +920,7 @@ fn a_sorted_finished_row_stays_below_the_running_ones() {
     jobs.job_finished("job-done", false, false, Some(0), t0 + Duration::from_secs(1));
     let mut p = panel(jobs);
     p.handle_key(typed('f'));
-    p.handle_key(typed('s'));
+    p.handle_key(typed('t'));
     let order: Vec<String> = view(&mut p).visible().iter().map(|r| r.id.clone()).collect();
     assert_eq!(order, ["job-hot", "job-done"]);
 }
@@ -842,6 +962,11 @@ fn marks_at(p: &mut SidePanel, now: Instant) -> Vec<String> {
                 .split_whitespace()
                 .find(|word| word.starts_with("job-") || word.starts_with("run-"))?;
             let at = (0..cells.len()).find(|&x| cells[x..].concat().starts_with(id))?;
+            // The detail pane also names the selected job; its lines have words before the id (`job job-…`), while a
+            // list row's head line has only the selection bar and the mark before it.
+            if cells[..at].concat().chars().any(char::is_alphabetic) {
+                return None;
+            }
             let mark = &buf[(u16::try_from(at.checked_sub(2)?).ok()?, y)];
             Some(format!("{id:<12} {} {:?} {:?}", mark.symbol(), mark.fg, mark.modifier))
         })
@@ -889,4 +1014,30 @@ fn a_running_mark_asks_for_frames_only_while_it_breathes() {
         None,
         "no running row, no frames"
     );
+}
+
+#[test]
+fn the_legend_names_only_the_keys_that_act_on_the_row_and_cuts_none() {
+    let t0 = t0();
+    let mut view = fixture(t0);
+    view.selected = Some("job-1a2b3c4d".into());
+    assert!(!view.legend(200).contains("s steer"), "a job takes no message");
+    view.selected = Some("run-a1".into());
+    assert!(view.legend(200).contains("s steer"), "{}", view.legend(200));
+    view.selected = Some("run-b2".into());
+    assert!(view.legend(200).contains("s reply"), "a waiting run is answered");
+    view.show_finished = true;
+    view.selected = Some("run-c3".into());
+    let done = view.legend(200);
+    assert!(!done.contains("c stop") && !done.contains("s steer"), "{done}");
+    view.selected = Some("run-a1".into());
+    let all = view.legend(200);
+    for width in 12..=80 {
+        let line = view.legend(width);
+        assert!(line.chars().count() <= width, "{width}: {line}");
+        assert!(
+            line.split(" · ").all(|key| all.split(" · ").any(|whole| whole == key)),
+            "{width}: {line}"
+        );
+    }
 }

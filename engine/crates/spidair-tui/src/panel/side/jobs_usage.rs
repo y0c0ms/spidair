@@ -124,6 +124,14 @@ impl UsageWatch {
         true
     }
 
+    /// Hands `readings` over as the sampling thread would, for the next [`UsageWatch::poll`].
+    #[cfg(test)]
+    pub(super) fn deliver(&mut self, readings: Vec<(String, Usage)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(readings);
+        self.readings = Some(rx);
+    }
+
     /// Replaces the latest readings with `readings` (one per row that has a usage now).
     pub(super) fn record(&mut self, readings: Vec<(String, Usage)>) {
         self.latest = readings.into_iter().collect();
