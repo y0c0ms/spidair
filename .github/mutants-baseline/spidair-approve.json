@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-approve",
+  "score": 100.0,
+  "caught": 191,
+  "missed": 0,
+  "timeout": 2,
+  "unviable": 29,
+  "run": "51609560415"
+}
