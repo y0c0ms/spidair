@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- tests: the length a sentence is announced with, the loudness it plays at, and the shell pane's cursor are tested; three branches had landed with these untested (engine/mutation-after)
 - tests: 28 tests of the voice crates that could not fail now fail when the code breaks (engine/tests-rest-voice)
 - tests: 37 tests of the extension, lazy, skills, usage, brief, verify, theme, hooks and tool crates that could not fail now fail when the code breaks (engine/tests-rest-rest)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
