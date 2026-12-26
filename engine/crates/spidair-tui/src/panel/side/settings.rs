@@ -1019,6 +1019,14 @@ impl SideView for SettingsSide {
         self.filtering
     }
 
+    fn on_paste(&mut self, text: &str) -> bool {
+        if self.filtering {
+            self.filter.push_str(&crate::text::one_line(text));
+            self.apply_filter();
+        }
+        self.filtering
+    }
+
     fn slash_filters(&self) -> bool {
         true
     }

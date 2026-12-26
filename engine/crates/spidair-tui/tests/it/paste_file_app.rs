@@ -332,3 +332,19 @@ fn two_big_pastes_are_offered_one_after_the_other_and_both_saved() {
     assert_eq!(enter(&mut app, now), Some(AppCommand::Prompt(expected)));
     assert_eq!(fs::read_to_string(&two).unwrap(), second);
 }
+
+/// Terminals send a pasted line end as a carriage return (Konsole, xterm, VTE). A big paste of such lines is offered when it
+/// is pasted, as one with newlines is: it used to count as one line and went into the prompt.
+#[test]
+fn a_big_paste_with_carriage_returns_is_offered_when_it_is_pasted() {
+    for end in ["\r", "\r\n"] {
+        let mut app = app_with(cfg(true), None);
+        let now = Instant::now();
+        paste(&mut app, &lines(30).replace('\n', end), now);
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("Pasted 30 lines"),
+            "the offer for lines that end in {end:?}:\n{shown}"
+        );
+    }
+}

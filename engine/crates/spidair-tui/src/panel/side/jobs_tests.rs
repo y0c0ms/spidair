@@ -1041,3 +1041,16 @@ fn the_legend_names_only_the_keys_that_act_on_the_row_and_cuts_none() {
         );
     }
 }
+
+#[test]
+fn a_paste_goes_into_the_filter_line_while_it_has_the_keys() {
+    let t0 = t0();
+    let mut p = panel(fixture(t0));
+    assert!(p.handle_key(typed('/')));
+    assert!(p.paste("cargo\r"), "the filter takes it");
+    let text = screen(&mut p, 60, 26, t0);
+    assert!(
+        text.contains("filter: cargo") && !text.contains("map the panel tree"),
+        "{text}"
+    );
+}

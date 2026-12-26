@@ -10,6 +10,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 
 ## 2026-12-26
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
+- paste: goes to the field that has the keys (find bar, `/model` `/login` `/resume` `/skills` filters, Settings, Jobs and Todo fields); files with odd line ends and an undone scrolled paste no longer crash the file pane; Ctrl+G text comes back without CR and tabs (engine/rescue-paste)
 
 ## 2026-12-25
 - budgets: a new prompt no longer pays again for the runs of earlier prompts; `--session-max-*` alone bounds subagents too; a budget `delta` on an axis without a limit is refused instead of capping the run at the delta; an agent file can say `cache: long` to keep its prompt cached for 1 h while it waits on builds (engine/rescue-budgets)

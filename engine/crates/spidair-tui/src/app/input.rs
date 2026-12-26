@@ -364,7 +364,13 @@ impl App {
     /// Pasted text: the edit pane while it edits (its `i`), else the overlay in front, else the focused browser view, else
     /// the front dialog or the editor (a big paste is then offered as a file).
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        if self.edit.on_paste(text) {
+        // Pasted text goes to who has the keys, as typed text does.
+        if self.find_takes_keys() {
+            self.find_paste(text, now);
+            return None;
+        }
+        // A dialog or an overlay in front of the edit pane has the keys: its buffer must not take their paste.
+        if self.dialogs.is_empty() && !self.overlay_open() && self.edit.on_paste(text) {
             return None;
         }
         // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is read

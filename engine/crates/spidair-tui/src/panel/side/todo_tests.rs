@@ -617,3 +617,20 @@ fn keys_that_are_not_the_questions_scroll_the_list_as_before() {
     );
     assert_eq!(view.offset, 20);
 }
+
+#[test]
+fn a_paste_goes_into_the_answer_being_typed() {
+    let mut view = TodoView::default();
+    view.set_questions(&[question("q2", &[], None)]);
+    assert!(!view.on_paste("north"), "no answer is being typed");
+    view.on_key(key(KeyCode::Char('e')));
+    assert!(view.on_paste("north\r\nby\twest\r"));
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q2".into(),
+            answer: "north by west".into()
+        })
+    );
+}

@@ -125,8 +125,10 @@ impl App {
     }
 
     /// A paste into the prompt (the editor, not a dialog). A big one is not inserted yet: it is offered as a file, and
-    /// the answer inserts it (see [`Self::answer_paste`]). Any other paste is inserted at once.
+    /// the answer inserts it (see [`Self::answer_paste`]). Any other paste is inserted at once. The line ends are `\n` from
+    /// here on, as the editor inserts them: a terminal sends a carriage return for each, and the lines are counted here.
     pub(super) fn paste_into_prompt(&mut self, text: &str, now: Instant) {
+        let text = &text.replace("\r\n", "\n").replace('\r', "\n");
         // A plan's feedback box takes a paste as it is: a question about a file would wait unseen behind the plan's dialog.
         if self.plan_feedback() || !self.offers_paste(text) {
             self.editor.handle_paste(text);

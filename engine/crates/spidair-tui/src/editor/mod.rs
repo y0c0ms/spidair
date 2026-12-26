@@ -20,6 +20,7 @@
 //! edits the buffer.
 
 mod area;
+pub(crate) use keys::clean_paste;
 mod draft;
 mod frame;
 mod history;
@@ -308,7 +309,7 @@ impl Editor {
     /// Forgets `text` as a paste for paste-file: it stays in the prompt and is not offered again on submit.
     pub fn forget_paste(&mut self, text: &str) {
         // The record holds the paste as it was inserted: line ends and tabs rewritten.
-        let text = keys::clean_paste(text);
+        let text = clean_paste(text);
         if let Some(at) = self.live_pastes.iter().position(|p| *p == text) {
             let kept = self.live_pastes.remove(at);
             self.kept_inline.push(kept);

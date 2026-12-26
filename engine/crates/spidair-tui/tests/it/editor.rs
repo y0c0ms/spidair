@@ -552,3 +552,56 @@ fn a_vertical_move_stops_at_the_edge_of_a_paste_marker() {
         assert_eq!(e.cursor_offset(), landed, "up from {column}");
     }
 }
+
+/// A file with a lone CR, a form feed or a Unicode line separator opens, takes keys and comes back byte for byte: the
+/// rope under the pane ended a line there and the pane panicked (#93's sweep).
+#[test]
+fn a_file_with_odd_line_ends_is_edited_and_kept_byte_for_byte() {
+    let text = "a\rb\u{b}c\u{c}d\u{85}e\u{2028}f\u{2029}g\r\nsecond\n";
+    let mut area = spidair_tui::editor::Area::new();
+    area.set_text(text);
+    let rect = Rect::new(0, 0, 40, 6);
+    let mut buf = Buffer::empty(rect);
+    area.render(
+        rect,
+        &mut buf,
+        &spidair_tui::editor::AreaStyle::from_theme(&Theme::default()),
+    );
+    let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+    assert!(shown.contains('¶'), "a held line end has a mark: {shown}");
+    area.handle_key(KeyEvent::new(KeyCode::End, M::NONE));
+    area.handle_key(KeyEvent::new(KeyCode::Char('!'), M::NONE));
+    area.render(
+        rect,
+        &mut buf,
+        &spidair_tui::editor::AreaStyle::from_theme(&Theme::default()),
+    );
+    assert_eq!(area.text(), text.replace("g\r\n", "g!\r\n"));
+}
+
+/// An undo after a paste that had scrolled the view left the view past the end of the text: the next draw panicked.
+#[test]
+fn an_undo_of_a_scrolled_paste_still_draws() {
+    let mut area = spidair_tui::editor::Area::new();
+    area.set_text("one\n");
+    let rect = Rect::new(0, 0, 40, 5);
+    let style = spidair_tui::editor::AreaStyle::from_theme(&Theme::default());
+    let mut buf = Buffer::empty(rect);
+    area.render(rect, &mut buf, &style);
+    area.handle_paste(&"line\n".repeat(60));
+    area.render(rect, &mut buf, &style);
+    assert!(area.scroll_top() > 0, "the view followed the paste");
+    assert!(area.undo());
+    area.render(rect, &mut buf, &style);
+    area.handle_key(KeyEvent::new(KeyCode::Down, M::NONE));
+    let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+    assert!(shown.contains("one"), "{shown}");
+}
+
+/// A carriage return is what a terminal sends for a pasted line end.
+#[test]
+fn every_line_end_of_a_paste_is_one_newline_in_a_file() {
+    let mut area = spidair_tui::editor::Area::new();
+    area.handle_paste("a\rb\r\nc\u{2028}d");
+    assert_eq!(area.text(), "a\nb\nc\nd");
+}

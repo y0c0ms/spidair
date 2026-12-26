@@ -3,9 +3,10 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::prompt_frame::icons::IconMode;
-use crate::text;
+use crate::text::{self, slice_or_empty};
 use crate::theme::{Theme, Token};
 
 /// Columns between the field and the right group, and between its parts.
@@ -39,6 +40,9 @@ pub struct Bar {
     reading: bool,
     /// The query field's cells at the last render.
     field: Rect,
+    /// The columns of the query scrolled out on the field's left at the last render: a query wider than the field shows the
+    /// part its caret is in.
+    scrolled: usize,
     /// Where the steps and `Done` were drawn (an empty rect when the row was too narrow for them).
     prev: Rect,
     next: Rect,
@@ -167,7 +171,8 @@ impl Bar {
         let field = Rect::new(area.x + left, area.y, room.saturating_sub(group + between), 1);
         self.field = field;
         let query = Style::new().fg(theme.color(Token::Text));
-        buf.set_stringn(field.x, field.y, &self.query, usize::from(field.width), query);
+        let shown = self.visible(usize::from(field.width)).to_owned();
+        buf.set_stringn(field.x, field.y, shown, usize::from(field.width), query);
         let muted = Style::new().fg(theme.color(Token::Muted));
         let mut x = area.x + area.width;
         for (label, button) in parts.into_iter().take(keep).rev() {
@@ -195,8 +200,8 @@ impl Bar {
         if self.field.width == 0 {
             return None;
         }
-        let before: String = self.query.chars().take(self.caret).collect();
-        let column = u16::try_from(text::width(&before)).unwrap_or(u16::MAX);
+        let column = text::width(slice_or_empty(&self.query, ..self.byte_caret())).saturating_sub(self.scrolled);
+        let column = u16::try_from(column).unwrap_or(u16::MAX);
         Some(Position::new(
             self.field.x + column.min(self.field.width - 1),
             self.field.y,
@@ -212,6 +217,18 @@ impl Bar {
         ]
         .into_iter()
         .find_map(|(cells, button)| cells.contains(pos).then_some(button))
+    }
+
+    /// The query from the first character shown in a field `width` columns wide: the start is cut until the caret has a cell.
+    fn visible(&mut self, width: usize) -> &str {
+        let caret = self.byte_caret();
+        let mut start = 0;
+        while start < caret && text::width(slice_or_empty(&self.query, start..caret)) >= width {
+            let first = slice_or_empty(&self.query, start..).graphemes(true).next();
+            start += first.map_or(1, str::len);
+        }
+        self.scrolled = text::width(slice_or_empty(&self.query, ..start));
+        slice_or_empty(&self.query, start..)
     }
 
     /// The byte offset of the caret in the query.
@@ -276,6 +293,9 @@ mod tests {
         assert_eq!(row(&mut bar, 20, (2, 7)), "? fix         2/7  ^");
         assert_eq!(row(&mut bar, 14, (2, 7)), "? fix");
         assert_eq!(row(&mut bar, 10, (2, 7)), "? fix");
+        // Two cells: the end of the query and its caret.
+        assert_eq!(row(&mut bar, 4, (2, 7)), "? x");
+        bar.home();
         assert_eq!(row(&mut bar, 4, (2, 7)), "? fi");
     }
 

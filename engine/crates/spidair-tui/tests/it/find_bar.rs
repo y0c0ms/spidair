@@ -364,3 +364,55 @@ fn ctrl_f_in_the_edit_pane_searches_the_open_file() {
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
     assert!(!screen(&mut app).contains("2/2"));
 }
+
+/// A paste while the bar has the keys is the query's, its line ends as spaces: it used to go into the prompt.
+#[test]
+fn a_paste_goes_into_the_query() {
+    let (mut app, now) = needle_app();
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    app.handle_terminal(Event::Paste("needle\r".into()), now);
+    assert!(bar_row(&mut app).contains("needle"), "{}", bar_row(&mut app));
+    assert!(
+        bar_row(&mut app).contains("1/"),
+        "it is searched: {}",
+        bar_row(&mut app)
+    );
+    assert_eq!(app.editor_mut().text(), "", "nothing reaches the prompt");
+}
+
+/// The bar opened from a file being edited: the paste is the query's and the file is not changed.
+#[test]
+fn a_paste_into_the_query_does_not_edit_the_open_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "alpha\nbeta needle\n").expect("write");
+    let mut app = App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf());
+    let now = Instant::now();
+    let _ = buffer(&mut app, WIDTH, HEIGHT);
+    type_text(&mut app, &format!("/edit {}", path.display()), now);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+    wait_for(&mut app, "beta needle");
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    app.handle_terminal(Event::Paste("needle".into()), now);
+    assert!(bar_row(&mut app).contains("1/1"), "{}", bar_row(&mut app));
+    let shown = screen(&mut app);
+    assert_eq!(
+        shown.matches("needle").count(),
+        2,
+        "the query and the file's own:\n{shown}"
+    );
+}
+
+/// A query wider than its field shows the part the caret is in, and the caret is on its cell.
+#[test]
+fn a_long_query_scrolls_with_its_caret() {
+    let (mut app, now) = needle_app();
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    type_text(&mut app, &format!("start{}", "abcdefghij".repeat(12)), now);
+    type_text(&mut app, "TAIL", now);
+    assert!(bar_row(&mut app).contains("TAIL"), "{}", bar_row(&mut app));
+    key(&mut app, KeyCode::Home, KeyModifiers::NONE, now);
+    let row = bar_row(&mut app);
+    assert!(row.contains("start") && !row.contains("TAIL"), "{row}");
+}
