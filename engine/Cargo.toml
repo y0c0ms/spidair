@@ -115,7 +115,7 @@ grep-searcher = "0.1.18"
 nix = { version = "0.32", default-features = false }
 vte = "0.15.0"
 base64 = "0.23.1"
-getrandom = "0.3.4"
+getrandom = "0.4.3"
 # The X11 protocol for the Browser tab's hidden display (spidair-desk, Linux only): pure Rust, no libxcb, MIT OR Apache-2.0;
 # its own unsafe code is behind a feature that stays off
 x11rb = { version = "0.14.0", default-features = false, features = ["damage", "randr", "xfixes", "xtest"] }
