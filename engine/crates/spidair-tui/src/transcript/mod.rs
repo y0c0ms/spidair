@@ -257,6 +257,7 @@ impl Transcript {
                 args,
             } => {
                 let now = self.now;
+                self.call_block(tool_call_id, tool_name);
                 self.update_tool(tool_call_id, tool_name, |t| {
                     t.args.clone_from(args);
                     t.start(now);
@@ -502,10 +503,18 @@ impl Transcript {
                 id,
                 name,
             } => {
-                let i = self.tool_block(id, name);
+                // A first piece with no id is a new call: its id comes with its end.
+                if id.is_empty() {
+                    self.tools.remove(id);
+                }
+                let i = self.call_block(id, name);
                 self.map_content(*content_index, i);
             }
-            AssistantEvent::ToolCallEnd { tool_call, .. } => {
+            AssistantEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => {
+                self.name_call(*content_index, &tool_call.id);
                 self.update_tool(&tool_call.id, &tool_call.name, |t| {
                     t.args.clone_from(&tool_call.arguments);
                 });
@@ -617,6 +626,7 @@ impl Transcript {
                     self.add(Kind::Thinking(Reveal::done(&t.thinking, self.now)));
                 }
                 (ContentBlock::ToolCall(c), _) => {
+                    self.place_call(ci, &c.id, &c.name);
                     self.update_tool(&c.id, &c.name, |t| t.args.clone_from(&c.arguments));
                 }
                 (ContentBlock::Image(img), None) => {
@@ -659,6 +669,35 @@ impl Transcript {
 
     fn content_block(&self, content_index: usize) -> Option<usize> {
         self.message.get(content_index).copied().flatten()
+    }
+
+    /// The block a call that begins is drawn in: its own. An id can come again (a server that numbers the calls of each
+    /// answer, or sends none), and the call that ended under it keeps its block and its result.
+    fn call_block(&mut self, id: &str, name: &str) -> usize {
+        let ended = self
+            .tools
+            .get(id)
+            .is_some_and(|&i| matches!(&self.blocks[i].kind, Kind::Tool(t) if t.done));
+        if ended {
+            self.tools.remove(id);
+        }
+        self.tool_block(id, name)
+    }
+
+    /// Gives the streamed block of content `content_index` the call's `id`: the first piece of a call may have had none.
+    fn name_call(&mut self, content_index: usize, id: &str) {
+        if let Some(i) = self.content_block(content_index) {
+            self.tools.insert(id.to_owned(), i);
+        }
+    }
+
+    /// The block of a call of the finished message: the one streamed at `content_index`, else one of its own.
+    fn place_call(&mut self, content_index: usize, id: &str, name: &str) {
+        if self.content_block(content_index).is_some() {
+            self.name_call(content_index, id);
+        } else {
+            self.call_block(id, name);
+        }
     }
 
     /// The block of tool call `id`, created when new.

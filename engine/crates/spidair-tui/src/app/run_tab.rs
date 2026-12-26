@@ -88,6 +88,10 @@ impl RunTranscript {
     fn read(&mut self, now: Instant, ended: bool) -> bool {
         self.read_at = Some(now);
         self.read_after_end |= ended;
+        // A revived run goes on: its next end is read, and reported, like the first one.
+        if !ended {
+            (self.read_after_end, self.reported) = (false, false);
+        }
         let mut events = Vec::new();
         let rewound = self.tail.read(&mut events);
         if rewound {
@@ -720,6 +724,18 @@ pub(crate) mod tests {
             app.run_view_deadline(later).is_none(),
             "an ended run is not polled any more"
         );
+
+        // The run is revived: it is polled again, and its next end is read and said like the first.
+        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Running)]), later);
+        app.tick(later + POLL * 3);
+        assert!(app.run_view_deadline(later).is_some(), "polled again");
+        let mut file = OpenOptions::new().append(true).open(&session).expect("open");
+        writeln!(file, "{}", assistant_line("Revived and finished.")).expect("append");
+        drop(file);
+        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Done)]), later);
+        app.tick(later + POLL * 5);
+        let shown = screen(&mut app);
+        assert!(shown.contains("done: Revived and finished."), "{shown}");
     }
 
     /// A run's tab scrolls on its own: the frame's hint, its click and End are the run's while its tab is in front.

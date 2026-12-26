@@ -724,3 +724,24 @@ fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
         Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
 }
+
+/// Esc clears the filter and keeps the highlighted session, so Enter opens that one.
+#[test]
+fn esc_on_a_filter_keeps_the_highlighted_session() {
+    let mut app = app(data(), "");
+    let data = data();
+    let second = data
+        .sessions
+        .iter()
+        .filter(|s| s.cwd == data.folder)
+        .nth(1)
+        .expect("two sessions here");
+    for c in second.title.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::ResumeFile(second.path.clone()))
+    );
+}

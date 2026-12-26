@@ -58,6 +58,33 @@ fn vm67_open_view_switches_to_the_named_view() {
     assert_eq!(app.side().current_id(), Some("git"));
 }
 
+/// "Opened X." means the column is there, also for a tab with nothing to show yet. A screen too narrow for it beside
+/// the chat keeps the chat and says where the view is.
+#[test]
+fn an_opened_view_is_on_screen_or_the_answer_says_it_is_not() {
+    let draw = |app: &mut App, width: u16| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+    };
+    for name in ["todo", "notes", "jobs"] {
+        let mut app = App::new(Theme::default());
+        draw(&mut app, 100);
+        let reply = app.open_view_named(name);
+        assert!(reply.starts_with("Opened "), "{reply}");
+        draw(&mut app, 100);
+        assert!(
+            app.side_area.width > app.side().rail_width(),
+            "{name}: the column is drawn"
+        );
+
+        let mut app = App::new(Theme::default());
+        draw(&mut app, 50);
+        let reply = app.open_view_named(name);
+        assert!(reply.contains("too narrow"), "{reply}");
+        assert!(!app.side().takes_over(), "{name}: the chat stays");
+    }
+}
+
 #[test]
 fn vm67_an_unknown_view_changes_nothing_and_says_the_names() {
     let mut app = App::new(Theme::default());

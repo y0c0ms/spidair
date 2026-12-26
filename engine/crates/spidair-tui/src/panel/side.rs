@@ -963,6 +963,18 @@ impl SidePanel {
         self.after_shape(was);
     }
 
+    /// Expands the column for a view something asked to show. A column only set to "not collapsed" hides again when the
+    /// view on it has nothing to show yet. False on a screen too narrow to hold it beside the chat: nothing changes then,
+    /// the chat is not taken off the screen for a request the operator did not make.
+    pub fn expand_for_view(&mut self) -> bool {
+        if self.shape.narrow && !self.takes_over() {
+            self.set_collapsed(false);
+            return false;
+        }
+        self.expand_on_ask();
+        true
+    }
+
     /// The app says whether the screen is too narrow for the panel: the rail shows even while expanded is chosen,
     /// unless the operator expanded the column (see [`SidePanel::takes_over`]).
     pub fn set_narrow(&mut self, narrow: bool) {

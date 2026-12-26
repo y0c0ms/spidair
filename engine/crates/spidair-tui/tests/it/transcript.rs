@@ -11,7 +11,7 @@ use spidair_tui::transcript::Transcript;
 use spidair_tui::{Component, Theme, Token};
 use spidair_types::{
     AgentEvent, AssistantEvent, AssistantMessage, BashExecutionMessage, BranchSummaryMessage, CompactionSummaryMessage,
-    ContentBlock, CustomMessage, Message, StopReason, ToolOutput, UserContent, UserMessage,
+    ContentBlock, CustomMessage, Message, StopReason, ToolCall, ToolOutput, UserContent, UserMessage,
 };
 
 const SESSION: &str = include_str!("../fixtures/pi-session.jsonl");
@@ -476,7 +476,7 @@ fn tool_events() -> Vec<AgentEvent> {
         AgentEvent::MessageUpdate {
             assistant_message_event: AssistantEvent::ToolCallEnd {
                 content_index: 0,
-                tool_call: spidair_types::ToolCall::new("e1", "edit", json!({"path": "src/lib.rs"})),
+                tool_call: ToolCall::new("e1", "edit", json!({"path": "src/lib.rs"})),
             },
         },
         tool_end(
@@ -917,4 +917,59 @@ fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
     assert!(shown.contains("failed: green is only the pipe's exit code"), "{shown}");
     let shown = bash_shown("pytest | tail -3", ToolOutput::text("5 passed in 0.1s"));
     assert!(!shown.contains("pipe"), "{shown}");
+}
+
+/// A server may number the calls of each answer alike: the new call is its own block, with its own result.
+#[test]
+fn a_call_id_used_again_is_a_new_call() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    for (command, output) in [("echo one", "first result"), ("echo two", "second result")] {
+        t.push(&bash("a", command), now);
+        t.push(&tool_end("a", "bash", ToolOutput::text(output)), now);
+    }
+    let shown = body(&mut t, 80, 30);
+    for part in ["echo one", "first result", "echo two", "second result"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+}
+
+/// The first piece of a call may carry no id: the end of the call names the block that is there, and the screen is the
+/// one of a call that had its id from the start.
+#[test]
+fn a_call_that_starts_without_an_id_stays_one_block() {
+    let now = Instant::now();
+    let shown = |started_as: fn(&str) -> String| {
+        let mut t = Transcript::new();
+        let update = |assistant_message_event| AgentEvent::MessageUpdate {
+            assistant_message_event,
+        };
+        for (id, command) in [("x", "echo one"), ("y", "echo two")] {
+            t.push(
+                &update(AssistantEvent::ToolCallStart {
+                    content_index: 0,
+                    id: started_as(id),
+                    name: "bash".into(),
+                }),
+                now,
+            );
+            t.push(
+                &update(AssistantEvent::ToolCallEnd {
+                    content_index: 0,
+                    tool_call: ToolCall::new(id, "bash", json!({ "command": command })),
+                }),
+                now,
+            );
+            t.push(&assistant_end(Vec::new(), StopReason::ToolUse, None), now);
+            t.push(&bash(id, command), now);
+            t.push(&tool_end(id, "bash", ToolOutput::text(format!("ran {command}"))), now);
+        }
+        body(&mut t, 80, 30)
+    };
+    let with_ids = shown(str::to_owned);
+    assert!(
+        with_ids.contains("ran echo one") && with_ids.contains("ran echo two"),
+        "{with_ids}"
+    );
+    assert_eq!(shown(|_| String::new()), with_ids);
 }

@@ -975,3 +975,28 @@ fn the_note_written_in_the_folder_before_is_not_looked_for_in_the_next_one() {
     view.set_cwd(other.path().to_path_buf());
     assert_eq!(view.store.take_written(), None);
 }
+
+/// The first match stays selected when the folder is read again: the note selected before the filter is one that also
+/// matches.
+#[test]
+fn a_filter_keeps_its_first_match_selected_over_the_next_tick() {
+    let (_dir, mut view) = view_of(mixed_notes());
+    view.on_key(key(KeyCode::Char('j')));
+    let second = view.titles()[1].to_owned();
+    view.on_key(key(KeyCode::Char('/')));
+    view.on_key(key(KeyCode::Char('t')));
+    assert!(
+        view.titles().contains(&second.as_str()),
+        "the note selected before matches too"
+    );
+    view.tick(Instant::now(), false);
+    assert_eq!(view.selected, 0, "while typing");
+    view.on_key(key(KeyCode::Enter));
+    view.tick(Instant::now(), false);
+    assert_eq!(view.selected, 0, "after enter");
+    view.on_key(key(KeyCode::Char('j')));
+    view.on_key(key(KeyCode::Char('/')));
+    view.on_key(key(KeyCode::Esc));
+    view.tick(Instant::now(), false);
+    assert_eq!(view.selected, 0, "after esc");
+}

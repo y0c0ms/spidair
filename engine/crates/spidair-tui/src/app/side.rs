@@ -395,10 +395,15 @@ impl App {
         let available = self.side.view_ids();
         match super::view_names::resolve_view(name, &available) {
             Ok(id) => {
-                self.side.set_collapsed(false);
                 self.select_view(id);
+                let shown = self.side.expand_for_view();
                 self.dirty = true;
-                format!("Opened {}.", super::view_names::display_name(id))
+                let name = super::view_names::display_name(id);
+                if shown {
+                    format!("Opened {name}.")
+                } else {
+                    format!("{name} is selected on the side rail: the screen is too narrow to show it beside the chat.")
+                }
             }
             Err(message) => message,
         }

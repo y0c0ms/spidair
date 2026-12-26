@@ -137,7 +137,7 @@ fn space_switches_the_highlighted_skill_for_this_session_and_g_by_default() {
         "pdf is on: the session switch turns it off"
     );
     assert_eq!(
-        press(&mut app, KeyCode::Char('g')),
+        ctrl(&mut app, 'g'),
         Some(AppCommand::SkillsSet {
             name: "pdf".into(),
             scope: SkillScope::Default,
@@ -240,7 +240,7 @@ fn g_sets_the_default_to_the_opposite_of_the_default_on_screen() {
         },
     );
     assert_eq!(
-        press(&mut app, KeyCode::Char('g')),
+        ctrl(&mut app, 'g'),
         Some(AppCommand::SkillsSet {
             name: "pdf".into(),
             scope: SkillScope::Default,
@@ -339,4 +339,34 @@ fn the_confirm_warns_when_no_licence_was_found() {
         screen.contains("no licence file in the skill or its repository"),
         "{screen}"
     );
+}
+
+/// A filter may start with `g`: the switch that is saved for every later session takes a chord.
+#[test]
+fn typing_a_filter_that_starts_with_g_changes_no_default() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    answer(&mut app, manage_data());
+    for c in "git".chars() {
+        assert_eq!(press(&mut app, KeyCode::Char(c)), None, "{c}");
+    }
+    assert!(screen_text(&mut app).contains("git"), "the filter is typed");
+}
+
+/// Esc on a filter leaves the cursor on the row it found, so `space` switches that one.
+#[test]
+fn esc_on_a_filter_keeps_the_row_the_cursor_was_on() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    let data = manage_data();
+    let second = data.rows[1].name.clone();
+    answer(&mut app, data);
+    for c in second.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Esc);
+    let Some(AppCommand::SkillsSet { name, .. }) = press(&mut app, KeyCode::Char(' ')) else {
+        panic!("space switches a skill");
+    };
+    assert_eq!(name, second);
 }

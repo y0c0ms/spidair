@@ -770,7 +770,20 @@ impl ResumePanel {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let page = self.page.max(1).cast_signed();
         match key.code {
-            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
+            // Every row again, with the cursor still on its session: Enter after Esc opens what was highlighted.
+            KeyCode::Esc if !self.filter.is_empty() => {
+                let id = self.selected_id();
+                self.filter.clear();
+                let ids = self.visible(self.tab);
+                let at = ids.iter().position(|row| {
+                    let found = match row {
+                        Visible::Session(s) => &s.id,
+                        Visible::Sesync(s) => &s.id,
+                    };
+                    Some(found) == id.as_ref()
+                });
+                self.cursor = at.unwrap_or(0);
+            }
             KeyCode::Esc => self.send(PanelOutcome::Close),
             KeyCode::Tab => self.cycle_tab(1),
             KeyCode::BackTab => self.cycle_tab(-1),

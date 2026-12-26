@@ -371,6 +371,14 @@ impl NotesView {
             .map(|index| self.store.notes()[*index].path.clone());
     }
 
+    /// Selects the first note the filter lets through, and remembers it: the next rescan would otherwise put the
+    /// selection back on the note it was on.
+    fn select_first(&mut self) {
+        self.selected = 0;
+        self.follow = true;
+        self.remember_selection();
+    }
+
     /// Moves the selection by `delta` notes, clamped, asking for it to be shown. A step up from the first note (or a
     /// wheel notch on it) focuses the `+` row; a step down from the `+` row returns to the first note.
     fn move_by(&mut self, delta: isize) -> bool {
@@ -485,8 +493,7 @@ impl NotesView {
         if matches!(input.kind, Kind::Filter) {
             self.filter.clear();
             self.filter.push_str(text);
-            self.selected = 0;
-            self.follow = true;
+            self.select_first();
         }
         true
     }
@@ -518,8 +525,7 @@ impl NotesView {
             KeyCode::Esc => {
                 self.input = None;
                 self.filter.clear();
-                self.selected = 0;
-                self.follow = true;
+                self.select_first();
                 true
             }
             KeyCode::Enter => self.submit_input(),
@@ -530,8 +536,7 @@ impl NotesView {
                 let used = input.area.handle_key(key) != KeyOutcome::Ignored;
                 if used && matches!(input.kind, Kind::Filter) {
                     self.filter = input.area.text();
-                    self.selected = 0;
-                    self.follow = true;
+                    self.select_first();
                 }
                 used
             }

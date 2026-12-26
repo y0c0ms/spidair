@@ -2091,6 +2091,20 @@ fn going_to_a_folder_with_a_query_in_the_field_shows_the_folder() {
     assert_eq!((v.showing(), v.dir()), (Showing::Tree, d.path()));
 }
 
+/// The search field's keys go to what is on screen: an open roots menu closes first.
+#[test]
+fn a_search_closes_the_roots_menu() {
+    let (d, mut v) = on_d();
+    v.set_pins(vec![d.path().join("sub")]);
+    v.open_menu(Menu::Overflow);
+    let lit = v.lit.clone();
+    v.focus_search();
+    assert_eq!(v.menu, None);
+    v.on_key(typed('d'));
+    v.on_key(key(KeyCode::Enter));
+    assert_eq!(v.lit, lit, "enter opened no root");
+}
+
 #[test]
 fn esc_closes_a_menu_on_the_row_the_list_had() {
     let (d, mut v) = on_d();

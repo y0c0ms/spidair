@@ -2,8 +2,8 @@
 //!
 //! The panel holds no file access. The host reads the skills and the index and answers [`AppCommand::SkillsData`] with a
 //! [`SkillsData`] (`UiRequest::SetSkills`); a switch, a refresh and an install go out as commands and come back as new
-//! data. Keys: `tab`/`shift+tab` and `alt+1`/`alt+2` switch tabs; typing filters (`j`/`k`, `g` and `space` are keys
-//! only while no filter is typed); `↑↓` move; `space` flips the session switch and `g` the default switch (manage);
+//! data. Keys: `tab`/`shift+tab` and `alt+1`/`alt+2` switch tabs; typing filters (`j`/`k` and `space` are keys only
+//! while no filter is typed); `↑↓` move; `space` flips the session switch and `ctrl+g` the default switch (manage);
 //! `enter` asks once and then installs (shop); `ctrl+r` refreshes the index (shop); `esc` clears the filter, then closes.
 
 use std::collections::VecDeque;
@@ -22,7 +22,7 @@ use crate::panel::wheel::Wheel;
 use crate::theme::{Theme, Token};
 
 /// The key line of the manage tab.
-const MANAGE_HINT: &str = "tab shop · ↑↓ move · type filter · space session · g default · esc close";
+const MANAGE_HINT: &str = "tab shop · ↑↓ move · type filter · space session · ctrl+g default · esc close";
 /// The key line of the shop tab.
 const SHOP_HINT: &str = "tab manage · ↑↓ move · type filter · enter install · ctrl+r refresh index · esc close";
 /// The key line while an install waits for its second enter.
@@ -235,6 +235,28 @@ impl SkillsPanel {
             .nth(self.cursor)
     }
 
+    /// The highlighted row's name on the tab shown.
+    fn cursor_name(&self) -> Option<String> {
+        match self.tab {
+            Tab::Manage => self.selected_manage().map(|row| row.name.clone()),
+            Tab::Shop => self.selected_shop().map(|row| row.name.clone()),
+        }
+    }
+
+    /// Esc on a filter: every row again, with the cursor still on the row it was on.
+    fn clear_filter(&mut self) {
+        let name = self.cursor_name();
+        self.filter.clear();
+        let Some(data) = &self.data else {
+            return;
+        };
+        let at = match self.tab {
+            Tab::Manage => data.rows.iter().position(|row| Some(&row.name) == name.as_ref()),
+            Tab::Shop => data.shop.iter().position(|row| Some(&row.name) == name.as_ref()),
+        };
+        self.cursor = at.unwrap_or(0);
+    }
+
     fn send(&mut self, outcome: PanelOutcome) {
         self.outcomes.push_back(outcome);
     }
@@ -305,7 +327,7 @@ impl SkillsPanel {
             return;
         }
         match key.code {
-            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
+            KeyCode::Esc if !self.filter.is_empty() => self.clear_filter(),
             KeyCode::Esc => self.send(PanelOutcome::Close),
             KeyCode::Tab | KeyCode::BackTab => self.select_tab(self.tab.other()),
             KeyCode::Char('1') if alt => self.select_tab(Tab::Manage),
@@ -327,7 +349,8 @@ impl SkillsPanel {
             KeyCode::Char(' ') if self.tab == Tab::Manage && self.filter.is_empty() => {
                 self.switch(SkillScope::Session);
             }
-            KeyCode::Char('g') if self.tab == Tab::Manage && self.filter.is_empty() => {
+            // A chord: a plain `g` starts a filter (`git`), and this switch is saved for every later session.
+            KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'g') && self.tab == Tab::Manage => {
                 self.switch(SkillScope::Default);
             }
             KeyCode::Char('j') if self.filter.is_empty() => self.move_by(1),

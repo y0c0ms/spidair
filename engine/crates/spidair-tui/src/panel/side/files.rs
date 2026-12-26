@@ -1410,6 +1410,8 @@ impl FilesView {
     /// `/`, and `ctrl+p` from anywhere: the search field takes the keys, with the query it had.
     pub fn focus_search(&mut self) {
         self.search_from_prompt = false;
+        // A roots menu would stay on screen: the typing would go to a list nobody sees, and Enter would open its row.
+        self.close_menu();
         self.focus = Focus::Search;
         self.error = None;
         self.pressed = None;
