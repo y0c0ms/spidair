@@ -174,21 +174,3 @@ fn new_keys_leave_unknown_keys_ignored_and_builders_validate() {
     let err = PanelSettings::default().with_width_pct(19).unwrap_err();
     assert_eq!(err.key, "panel.widthPct");
 }
-
-#[test]
-fn browser_search_url_defaults_to_duckduckgo_and_reads_a_string() {
-    assert_eq!(PanelSettings::default().search_url, "https://duckduckgo.com/?q={query}");
-    let s = read(&json!({ "panel": { "browserSearchUrl": "https://s.test/?q={query}" } })).unwrap();
-    assert_eq!(s.search_url, "https://s.test/?q={query}");
-    // A string without {query} is kept as written: the URL bar falls back to the default when it searches.
-    let odd = read(&json!({ "panel": { "browserSearchUrl": "nope" } })).unwrap();
-    assert_eq!(odd.search_url, "nope");
-    assert_eq!(
-        read(&json!({ "panel": {} })).unwrap().search_url,
-        PanelSettings::default().search_url
-    );
-    assert_eq!(
-        key_of(&json!({ "panel": { "browserSearchUrl": 3 } })),
-        "panel.browserSearchUrl"
-    );
-}

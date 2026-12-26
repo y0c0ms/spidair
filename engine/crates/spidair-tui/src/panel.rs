@@ -10,7 +10,6 @@
 //! How the panel looks is its [`Design`]; every design draws the same state and registers the same mouse targets
 //! (select, collapse, scroll), so a new design is one render function.
 
-pub mod browser;
 pub mod browser_feed;
 pub mod cell;
 pub mod changes;

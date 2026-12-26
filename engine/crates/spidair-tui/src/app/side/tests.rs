@@ -1,4 +1,4 @@
-//! The Browser tab's unseen dot: a bare connect does not mark it, a page that arrives does. The tab is opt-in
+//! The Browser tab and the agent: it opens when the agent drives, and Ctrl+X makes the agent wait. The tab is opt-in
 //! (`panel.browserTab`), so every app here turns it on.
 
 use std::io::Cursor;
@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-use spidair_browser_view::{Frame, PauseReason};
+use ratatui::layout::Rect;
+use spidair_browser_view::{PauseReason, ViewEvent};
 
 use super::super::{App, AppCommand};
-use crate::panel::browser::{BrowserView, ViewEvent};
-use crate::panel::browser_feed::BrowserFeed;
+use crate::panel::browser_feed::{BrowserFeed, BrowserRequest, FeedCommand};
 use crate::panel::image::{Caps, ImageMode};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::board::{BoardView, CHANGES_DIR};
@@ -33,27 +33,12 @@ fn hello(driving: bool, reason: Option<PauseReason>) -> ViewEvent {
     }
 }
 
-fn frame(seq: u64) -> ViewEvent {
-    ViewEvent::Frame(Frame {
-        seq,
-        tab_id: 1,
-        url: "https://example.test/".to_owned(),
-        title: "example".to_owned(),
-        ts: 0,
-        width: 1,
-        height: 1,
-        css_width: Some(1280),
-        css_height: Some(800),
-        jpeg: Vec::new(),
-    })
-}
-
 /// An app with the browser feed mounted and the Agents tab current; returns the app, the event sender and the command
 /// receiver (kept so the feed's commands do not fail).
 fn app_with_feed() -> (
     App,
     mpsc::Sender<ViewEvent>,
-    tokio::sync::mpsc::UnboundedReceiver<crate::panel::browser_feed::FeedCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<FeedCommand>,
 ) {
     let (tx, rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -64,35 +49,48 @@ fn app_with_feed() -> (
 }
 
 #[test]
-fn a_bare_hello_leaves_the_browser_tab_unmarked() {
+fn a_browser_that_is_only_connected_keeps_the_tab_that_is_shown() {
     let (mut app, tx, _cmd) = app_with_feed();
+    let before = app.side.current_id();
     tx.send(hello(false, None)).ok();
-    app.poll_browser(Instant::now());
-    assert!(app.browser().is_some_and(BrowserView::is_active), "the stream started");
-    assert!(!app.side.is_unseen("browser"), "a connect with no page is not unseen");
+    app.poll_browser();
+    assert_eq!(app.side.current_id(), before);
 }
 
 #[test]
-fn a_frame_marks_the_browser_tab() {
-    let (mut app, tx, _cmd) = app_with_feed();
-    tx.send(hello(false, None)).ok();
-    tx.send(frame(1)).ok();
-    app.poll_browser(Instant::now());
-    assert!(app.side.is_unseen("browser"), "a page that arrives is unseen");
-}
-
-#[test]
-fn a_drive_or_a_takeover_opens_the_browser_tab() {
-    // A shown stream selects its tab, so the tab needs no dot: the column opened on it.
-    let (mut app, tx, _cmd) = app_with_feed();
+fn an_agent_that_starts_to_drive_opens_the_browser_tab_and_can_be_stopped() {
+    let (mut app, tx, mut cmd) = app_with_feed();
     tx.send(hello(true, None)).ok();
-    app.poll_browser(Instant::now());
+    app.poll_browser();
     assert_eq!(app.side.current_id(), Some("browser"), "the agent drives");
+    assert!(
+        app.browser_request(BrowserRequest::Status)
+            .contains("driving the browser")
+    );
 
-    let (mut app, tx, _cmd) = app_with_feed();
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    app.side_area = Rect::new(60, 0, 60, 30);
+    assert!(app.browser_key(ctrl_x));
+    app.live_browser_wants();
+    assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::TakeOver));
     tx.send(hello(false, Some(PauseReason::User))).ok();
-    app.poll_browser(Instant::now());
-    assert_eq!(app.side.current_id(), Some("browser"), "the operator took over");
+    app.poll_browser();
+    assert!(app.browser_key(ctrl_x));
+    app.live_browser_wants();
+    assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Resume));
+    drop(tx);
+    app.poll_browser();
+    assert!(!app.browser_key(ctrl_x), "the agent's side is gone: nothing to stop");
+}
+
+#[test]
+fn f6_opens_the_tab_and_asks_for_the_browser() {
+    let (mut app, _tx, _cmd) = app_with_feed();
+    assert!(app.browser_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)));
+    assert_eq!(app.side.current_id(), Some("browser"));
+    // Where there is no hidden display there is no browser to start: the tab says so.
+    let asked = matches!(app.live_browser_wants(), Some(AppCommand::OpenBrowser(_)));
+    assert_eq!(asked, cfg!(target_os = "linux"));
 }
 
 #[test]
@@ -122,7 +120,7 @@ impl SideView for LateView {
     fn icon(&self) -> ViewIcon {
         ViewIcon::Server
     }
-    fn render(&mut self, _area: ratatui::layout::Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -180,25 +178,25 @@ impl SideView for PdfLike {
     fn zoom_label(&self) -> Option<String> {
         Some(zoom::label(self.zoom))
     }
-    fn on_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+    fn on_key(&mut self, key: KeyEvent) -> bool {
         if let Some(change) = zoom::from_key(key) {
             self.zoom = zoom::next(self.zoom, change);
             return true;
         }
-        if key.code == crossterm::event::KeyCode::Char('j') {
+        if key.code == KeyCode::Char('j') {
             self.page += 1;
             return true;
         }
         false
     }
-    fn on_mouse(&mut self, ev: MouseEvent, _area: ratatui::layout::Rect, _wheel: crate::panel::wheel::Wheel) -> bool {
+    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, _wheel: crate::panel::wheel::Wheel) -> bool {
         if let Some(change) = zoom::from_wheel(ev) {
             self.zoom = zoom::next(self.zoom, change);
             return true;
         }
         false
     }
-    fn render(&mut self, area: ratatui::layout::Rect, buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {
+    fn render(&mut self, area: Rect, buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {
         buf.set_string(
             area.x,
             area.y,
@@ -257,13 +255,13 @@ fn pdf_view() -> PdfLike {
     }
 }
 
-fn press(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent::new(code, KeyModifiers::NONE)
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
 }
 
 /// The body row of the side panel `app` draws, as text, joined.
 fn side_text(app: &mut App) -> String {
-    let area = ratatui::layout::Rect::new(0, 0, 60, 12);
+    let area = Rect::new(0, 0, 60, 12);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     app.side.render(area, &mut buf, &Theme::default(), Instant::now());
     (0..area.height)
@@ -308,8 +306,8 @@ fn switching_to_a_diagram_and_back_keeps_the_pdf_page() {
     app.side.register(Box::new(pdf_view()));
     app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
     app.side.set_focused(true);
-    app.side.handle_key(press(crossterm::event::KeyCode::Char('j')));
-    app.side.handle_key(press(crossterm::event::KeyCode::Char('j')));
+    app.side.handle_key(press(KeyCode::Char('j')));
+    app.side.handle_key(press(KeyCode::Char('j')));
     assert_eq!(app.side.view::<PdfLike>().map(|p| p.page), Some(3));
 
     // An image is listed after the PDF and shown: the tab draws it, not the PDF.
@@ -323,14 +321,14 @@ fn switching_to_a_diagram_and_back_keeps_the_pdf_page() {
     assert!(!side_text(&mut app).contains("pdf page"), "the image is drawn instead");
 
     // Left goes to the newer entry, which is the PDF; Right back to the image.
-    assert!(app.side.handle_key(press(crossterm::event::KeyCode::Left)));
+    assert!(app.side.handle_key(press(KeyCode::Left)));
     assert_eq!(
         app.side.view::<DiagramsView>().and_then(DiagramsView::shown),
         Some(Shown::Hosted("pdf"))
     );
-    assert!(app.side.handle_key(press(crossterm::event::KeyCode::Right)));
+    assert!(app.side.handle_key(press(KeyCode::Right)));
     assert!(!side_text(&mut app).contains("pdf page"));
-    assert!(app.side.handle_key(press(crossterm::event::KeyCode::Left)));
+    assert!(app.side.handle_key(press(KeyCode::Left)));
     let rows = side_text(&mut app);
     assert!(rows.contains("pdf page 3"), "back on the PDF, on its page: {rows}");
     assert_eq!(app.side.view::<PdfLike>().map(|p| p.page), Some(3));
@@ -342,7 +340,7 @@ fn keys_reach_the_hosted_view_while_it_is_shown() {
     app.side.register(Box::new(pdf_view()));
     app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
     app.side.set_focused(true);
-    assert!(app.side.handle_key(press(crossterm::event::KeyCode::Char('j'))));
+    assert!(app.side.handle_key(press(KeyCode::Char('j'))));
     assert_eq!(
         app.side.view::<PdfLike>().map(|p| p.page),
         Some(2),
@@ -353,7 +351,7 @@ fn keys_reach_the_hosted_view_while_it_is_shown() {
         Some(1),
         "and the tab listed nothing new"
     );
-    assert!(app.side.handle_key(press(crossterm::event::KeyCode::Esc)));
+    assert!(app.side.handle_key(press(KeyCode::Esc)));
     assert!(!app.side.focused(), "Esc gives the keys back, as on any tab");
 }
 
@@ -396,8 +394,8 @@ fn zoom_app(focused: bool) -> App {
     app
 }
 
-fn ctrl_key(c: char) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(c), KeyModifiers::CONTROL)
+fn ctrl_key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
 /// A ctrl+wheel step over the middle of the column's body.
@@ -552,10 +550,7 @@ fn an_image_wider_than_the_body_pans_sideways_with_the_shared_keys() {
     let zoomed = settle_screen(&mut app, |s| s.contains('\u{25b8}'));
     assert!(zoomed.contains("125%"), "{zoomed}");
     assert!(!zoomed.contains('\u{25c2}'));
-    assert!(app.side.handle_key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Right,
-        KeyModifiers::SHIFT,
-    )));
+    assert!(app.side.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT,)));
     let panned = settle_screen(&mut app, |s| s.contains('\u{25c2}'));
     assert!(
         panned.contains('\u{25c2}'),
@@ -600,10 +595,9 @@ fn the_hosted_pdf_zooms_through_the_shared_level_and_keeps_the_level_in_the_defa
     let at_125 = draw_screen(&mut app);
     assert!(at_125.contains("125%"), "the header follows the PDF's level: {at_125}");
 
-    let _ = app.side.handle_key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Char('-'),
-        KeyModifiers::NONE,
-    ));
+    let _ = app
+        .side
+        .handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
     assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP));
 
     let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);

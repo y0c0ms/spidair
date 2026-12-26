@@ -145,6 +145,8 @@ pub struct FrameInput {
     /// Who holds the keys when it is not the prompt (`editor`, `side panel · Git`): the top border starts with it, in
     /// the accent colour, and ends with [`ESC_HINT`] (the prompt is dimmed by the app). `None` while the prompt has them.
     pub keys_owner: Option<String>,
+    /// The browser is the owner and keeps Esc: the hint names the key that gives the keys back ([`BROWSER_HINT`]).
+    pub in_browser: bool,
     /// The prompt is the feedback box of a plan's comment: the top border ends with [`FEEDBACK_HINT`], and the prompt
     /// has the keys (no owner).
     pub feedback: bool,
@@ -201,6 +203,13 @@ pub const ESC_HINT: Hint = Hint {
     dim: true,
 };
 
+/// In place of [`ESC_HINT`] while the browser has the keys: Esc is the page's then.
+pub const BROWSER_HINT: Hint = Hint {
+    text: " ctrl+\\ to prompt ",
+    warning: false,
+    dim: true,
+};
+
 /// True when a frame `width` cells wide is wide enough to carry `hint` on its top border.
 fn hint_fits(hint: &Hint, width: u16) -> bool {
     i64::from(width) - FRAME_COLS >= cells(hint.text) + 20
@@ -245,6 +254,8 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         Some(FEEDBACK_HINT)
     } else if input.stop_armed {
         Some(STOP_HINT)
+    } else if input.keys_owner.is_some() && input.in_browser {
+        Some(BROWSER_HINT)
     } else if input.keys_owner.is_some() {
         Some(ESC_HINT)
     } else if input.scrolled_up {

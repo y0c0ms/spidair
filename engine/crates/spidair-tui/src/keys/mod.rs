@@ -290,8 +290,7 @@ pub enum PanelAction {
     PageDown,
     /// Ctrl+X: stop the agent while it drives the browser, resume it while it is paused.
     StopBrowser,
-    /// F6 or Ctrl+L: focus the browser's URL line (Enter navigates, Esc cancels). Ctrl+L only while the page view or the
-    /// URL line has the keys; otherwise it stays the model selector.
+    /// F6: show the Browser tab and go to the browser's address bar.
     FocusUrl,
     /// j, k, ↑ or ↓ (a panel tab): move the cursor by one row. The view takes it.
     Move,
@@ -453,13 +452,7 @@ pub const PANEL: &[PanelRow] = &[
         action: PanelAction::FocusUrl,
         context: PanelContext::Browser,
         keys: &["f6"],
-        description: "Edit the browser's URL (Enter goes, Esc cancels). In the view: Alt+Left/Right, Ctrl+R",
-    },
-    PanelRow {
-        action: PanelAction::FocusUrl,
-        context: PanelContext::Browser,
-        keys: &["ctrl+l"],
-        description: "Edit the browser's URL while the page or URL line has the keys (else the model selector)",
+        description: "Go to the browser's address bar (the browser then has every key until ctrl+\\)",
     },
     PanelRow {
         action: PanelAction::OpenRun,
@@ -828,7 +821,7 @@ mod tests {
         );
         assert_eq!(panel_action(stop, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(stop), None);
-        browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context();
+        browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector();
     }
 
     /// Shift+←/→ and h/l scroll a diagram sideways; the plain arrows keep stepping, and the keys are not panel keys
@@ -866,15 +859,15 @@ mod tests {
         );
     }
 
-    /// F6 is the browser's URL line; Ctrl+L is the URL line too in the browser context (the app takes it only while the
-    /// page or the URL line has the keys), and the model selector everywhere else.
-    fn browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context() {
+    /// F6 goes to the browser's address bar; Ctrl+L is the model selector (the browser gets it as its own key while it has
+    /// the keys, before this table).
+    fn browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector() {
         let url = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
         assert_eq!(panel_action(url, PanelContext::Browser), Some(PanelAction::FocusUrl));
         assert_eq!(panel_action(url, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(url), None);
         let model = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
-        assert_eq!(panel_action(model, PanelContext::Browser), Some(PanelAction::FocusUrl));
+        assert_eq!(panel_action(model, PanelContext::Browser), None);
         assert_eq!(panel_action(model, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(model), Some(Action::SelectModel));
     }
@@ -892,8 +885,7 @@ mod tests {
             })
             .collect();
         shadowed.sort_unstable();
-        // Ctrl+L is the URL line while the page or the URL line has the keys (the app checks); else /model.
-        assert_eq!(shadowed, ["ctrl+l"]);
+        assert_eq!(shadowed, Vec::<&str>::new());
     }
 
     #[test]

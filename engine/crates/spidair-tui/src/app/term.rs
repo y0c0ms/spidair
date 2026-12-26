@@ -250,6 +250,10 @@ fn write_title_restore(out: &mut impl Write) -> io::Result<()> {
 /// would wake the UI thread for each one; crossterm's `EnableMouseCapture` sets it, so it is not used.
 fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     let set = if on { 'h' } else { 'l' };
+    if !on {
+        // The Browser tab may have had every move reported (see `LiveBrowser`).
+        write!(out, "\x1b[?1003l")?;
+    }
     write!(out, "\x1b[?1000{set}\x1b[?1002{set}\x1b[?1006{set}")?;
     // Pixel positions (1016) where the terminal knows them and reports its window size in pixels: the pen of the PDF tab
     // draws where the pointer is, not at the middle of a cell. The app turns each position back into a cell for the rest.
@@ -697,7 +701,8 @@ mod tests {
         assert_eq!(out, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         let mut out = Vec::new();
         write_mouse(&mut out, false).unwrap();
-        assert_eq!(out, b"\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+        // The moves go off too: the Browser tab turns them on while it shows a page.
+        assert_eq!(out, b"\x1b[?1003l\x1b[?1000l\x1b[?1002l\x1b[?1006l");
     }
 
     #[test]

@@ -61,6 +61,30 @@ fn send(format: &str, data: &[u8], id: u32) -> String {
     out
 }
 
+/// Transmits RGB pixels as image `id`, packed, in the terminal's stream.
+pub(super) fn transmit_rgb(id: u32, (width, height): (u32, u32), pixels: &[u8]) -> Option<String> {
+    Some(send(&format!("f=24,o=z,s={width},v={height}"), &zlib(pixels)?, id))
+}
+
+/// Transmits RGB pixels as image `id` by the name of the shared memory (`medium` `s`) or temporary file (`t`) they are in.
+pub(super) fn transmit_named(id: u32, (width, height): (u32, u32), medium: char, name: &str) -> String {
+    let bytes = width * height * 3;
+    let name = base64(name.as_bytes());
+    format!("\x1b_Ga=t,f=24,t={medium},s={width},v={height},S={bytes},i={id},q=2;{name}\x1b\\")
+}
+
+/// Asks the terminal whether it can read the one pixel (`id`) in the shared memory or file `name`.
+#[cfg(unix)]
+pub(super) fn ask_named(id: u32, medium: char, name: &str) -> String {
+    let name = base64(name.as_bytes());
+    format!("\x1b_Ga=q,f=24,t={medium},s=1,v=1,S=3,i={id};{name}\x1b\\")
+}
+
+/// Takes the placement `placement` of image `id` off the screen; the image's data stays on the terminal.
+pub(super) fn unplace(id: u32, placement: u32) -> String {
+    format!("\x1b_Ga=d,d=i,i={id},p={placement},q=2\x1b\\")
+}
+
 /// The raw pixels deflated as a zlib stream (RFC 1950), the form `o=z` asks for. Fast level: the cost is the worker's.
 fn zlib(raw: &[u8]) -> Option<Vec<u8>> {
     let mut enc = flate2::write::ZlibEncoder::new(Vec::with_capacity(raw.len() / 16), flate2::Compression::fast());
@@ -160,6 +184,19 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn pixels_in_a_file_or_shared_memory_are_named_with_their_size() {
+        assert_eq!(
+            transmit_named(7, (4, 5), 's', "/foo"),
+            "\x1b_Ga=t,f=24,t=s,s=4,v=5,S=60,i=7,q=2;L2Zvbw==\x1b\\"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            ask_named(33, 't', "foo"),
+            "\x1b_Ga=q,f=24,t=t,s=1,v=1,S=3,i=33;Zm9v\x1b\\"
+        );
     }
 
     /// The payload of a one-chunk transmit, decoded: the zlib stream inflated to the raw RGB bytes.

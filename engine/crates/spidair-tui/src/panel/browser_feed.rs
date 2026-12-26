@@ -2,9 +2,9 @@
 //! current-thread runtime and hands its events to the UI over a std channel. The UI never waits on the socket: each
 //! tick it takes what has arrived with [`BrowserFeed::drain`], which keeps only the newest frame.
 //!
-//! The UI sends its commands through the feed: [`BrowserFeed::stop`] (the client's `stop`), [`BrowserFeed::resume`] (its
-//! `resume`), [`BrowserFeed::set_pick`] (pick mode, `pick`), [`BrowserFeed::send_input`] (a viewer input with the id its
-//! ack will carry) and [`BrowserFeed::set_viewport`] (the panel's size, `viewport`). The client thread runs them in order. When the UI drops the feed, the command channel closes, the thread ends and the socket closes with it.
+//! The UI sends its commands through the feed: that the browser's own window is watched ([`BrowserFeed::watch_window`]), that
+//! the operator uses it himself ([`BrowserFeed::take_over`]) and that the agent may go on ([`BrowserFeed::resume`]).
+//! When the UI drops the feed, the command channel closes, the thread ends and the socket closes with it.
 //! The thread is not joined: a feed that is still connecting at quit is cut off by the process exit.
 //!
 //! [`BrowserFeed::from_channels`] takes the two ends of the channels directly, so tests drive a fake stream with
@@ -13,38 +13,18 @@
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use spidair_browser_view::{DaemonInfo, Error as ViewError, ViewClient, ViewEvent, ViewInput};
+use spidair_browser_view::{DaemonInfo, Error as ViewError, ViewClient, ViewEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// What the UI asks of the client thread.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedCommand {
-    /// The operator pressed stop: the client sends the view `stop` command.
-    Stop,
-    /// The operator resumed the agent: the client sends the view `resume` command.
+    /// The Browser tab shows the browser's own window: the client asks for no frames.
+    Window,
+    /// The operator used that window while the agent drove: the client says so, and the agent waits.
+    TakeOver,
+    /// The operator lets the agent go on: the client sends the view `resume` command.
     Resume,
-    /// A viewer input (mouse, key, wheel, text, navigation). `id` is echoed in the server's ack.
-    Input {
-        /// The id the ack will carry.
-        id: u64,
-        /// The input to send.
-        input: ViewInput,
-    },
-    /// Pick mode on or off: the client sends the view `pick` command.
-    Pick {
-        /// True turns pick mode on, false off.
-        on: bool,
-    },
-    /// The panel's size: the client sends the view `viewport` command (physical pixels, see
-    /// [`super::browser::Viewport`]).
-    Viewport {
-        /// Width in physical pixels.
-        width: u32,
-        /// Height in physical pixels.
-        height: u32,
-        /// The device scale, 1 or 2.
-        scale: u32,
-    },
 }
 
 /// What one UI tick took from the feed.
@@ -61,6 +41,10 @@ pub struct Drained {
 pub enum BrowserRequest {
     /// Mount this feed, replacing any feed already mounted. The column opens when the agent drives the browser.
     Open(BrowserFeed),
+    /// The browser runs on this hidden display: the Browser tab shows it.
+    Desk(std::sync::Arc<spidair_desk::Desk>),
+    /// The hidden display has something new: pixels, a copy, a closed window.
+    DeskNews,
     /// Unmount the feed and close the column. The daemon and the agent keep running.
     Close,
     /// Report the feed and the column state; no change.
@@ -126,30 +110,20 @@ impl BrowserFeed {
         }
     }
 
-    /// Asks the client to send the view stop command. A feed whose thread ended ignores it.
-    pub fn stop(&self) {
-        self.commands.send(FeedCommand::Stop).ok();
+    /// Asks the client to say that the browser's own window is watched, so no frames are made. A daemon that does not know it
+    /// (protocol 3) goes on sending them.
+    pub fn watch_window(&self) {
+        self.commands.send(FeedCommand::Window).ok();
+    }
+
+    /// Asks the client to say that the operator uses the browser himself now.
+    pub fn take_over(&self) {
+        self.commands.send(FeedCommand::TakeOver).ok();
     }
 
     /// Asks the client to send the view resume command. A feed whose thread ended ignores it.
     pub fn resume(&self) {
         self.commands.send(FeedCommand::Resume).ok();
-    }
-
-    /// Asks the client to send pick mode `on` (the view `pick` command). A feed whose thread ended ignores it.
-    pub fn set_pick(&self, on: bool) {
-        self.commands.send(FeedCommand::Pick { on }).ok();
-    }
-
-    /// Asks the client to send `input` with `id`. A feed whose thread ended ignores it.
-    pub fn send_input(&self, id: u64, input: ViewInput) {
-        self.commands.send(FeedCommand::Input { id, input }).ok();
-    }
-
-    /// Asks the client to tell the daemon the panel's size (`width` x `height` physical pixels at `scale`). The daemon
-    /// refuses a size outside its limits, and the client then sends nothing. A feed whose thread ended ignores it.
-    pub fn set_viewport(&self, width: u32, height: u32, scale: u32) {
-        self.commands.send(FeedCommand::Viewport { width, height, scale }).ok();
     }
 }
 
@@ -171,23 +145,24 @@ fn run(info: &DaemonInfo, events: &Sender<ViewEvent>, mut commands: UnboundedRec
     });
 }
 
+/// Sends one command of the UI's.
+async fn send(client: &ViewClient, command: FeedCommand) -> spidair_browser_view::Result<()> {
+    match command {
+        FeedCommand::Resume => client.resume().await,
+        FeedCommand::Window => client.watch_window().await,
+        FeedCommand::TakeOver => client.take_over().await,
+    }
+}
+
 /// Forwards the client's events to the UI and the UI's commands to the client, until either side is gone. A command the
 /// client refuses (an input with a non-finite coordinate) is dropped; a closed connection ends the pump.
 async fn pump(client: &mut ViewClient, events: &Sender<ViewEvent>, commands: &mut UnboundedReceiver<FeedCommand>) {
     loop {
         tokio::select! {
             command = commands.recv() => {
-                let sent = match command {
-                    Some(FeedCommand::Stop) => client.stop().await,
-                    Some(FeedCommand::Resume) => client.resume().await,
-                    Some(FeedCommand::Input { id, input }) => client.send_input(input, Some(id)).await,
-                    Some(FeedCommand::Pick { on }) => client.set_pick(on).await,
-                    Some(FeedCommand::Viewport { width, height, scale }) => {
-                        client.set_viewport(width, height, scale).await
-                    }
-                    // The feed was dropped: close the socket.
-                    None => return,
-                };
+                // The feed was dropped: close the socket.
+                let Some(command) = command else { return };
+                let sent = send(client, command).await;
                 if matches!(sent, Err(ViewError::Closed)) {
                     return;
                 }
@@ -270,55 +245,15 @@ mod tests {
     }
 
     #[test]
-    fn stop_sends_one_command_and_a_dropped_thread_ignores_it() {
-        let (tx, mut cmd, feed) = feed();
-        feed.stop();
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Stop));
-        assert!(cmd.try_recv().is_err());
-        drop(cmd);
-        feed.stop();
-        drop(tx);
-    }
-
-    #[test]
-    fn input_and_resume_reach_the_command_channel_in_order() {
-        use spidair_browser_view::{KeyAction, MouseAction, MouseButton, ViewInput};
+    fn commands_arrive_in_order_and_a_dropped_thread_ignores_them() {
         let (_tx, mut cmd, feed) = feed();
-        let click = ViewInput::Mouse {
-            action: MouseAction::Down,
-            x: 10.0,
-            y: 20.0,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers: 0,
-        };
-        feed.send_input(7, click.clone());
-        feed.send_input(
-            8,
-            ViewInput::Key {
-                action: KeyAction::Press,
-                key: "Enter".to_owned(),
-                text: Some("\r".to_owned()),
-                modifiers: 0,
-            },
-        );
-        feed.stop();
+        feed.watch_window();
+        feed.take_over();
         feed.resume();
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Input { id: 7, input: click }));
-        assert!(matches!(cmd.try_recv(), Ok(FeedCommand::Input { id: 8, .. })));
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Stop));
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Resume));
-        assert!(cmd.try_recv().is_err());
-    }
-
-    #[test]
-    fn set_pick_reaches_the_command_channel_in_order() {
-        let (_tx, mut cmd, feed) = feed();
-        feed.set_pick(true);
-        feed.set_pick(false);
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Pick { on: true }));
-        assert_eq!(cmd.try_recv().ok(), Some(FeedCommand::Pick { on: false }));
-        assert!(cmd.try_recv().is_err());
+        let sent: Vec<FeedCommand> = std::iter::from_fn(|| cmd.try_recv().ok()).collect();
+        assert_eq!(sent, [FeedCommand::Window, FeedCommand::TakeOver, FeedCommand::Resume]);
+        drop(cmd);
+        feed.resume();
     }
 
     #[test]
@@ -338,33 +273,6 @@ mod tests {
                 ended: false
             }
         );
-    }
-
-    #[test]
-    fn set_viewport_reaches_the_command_channel_with_its_size() {
-        let (_tx, mut cmd, feed) = feed();
-        feed.set_viewport(1440, 1120, 2);
-        feed.set_viewport(720, 560, 1);
-        assert_eq!(
-            cmd.try_recv().ok(),
-            Some(FeedCommand::Viewport {
-                width: 1440,
-                height: 1120,
-                scale: 2
-            })
-        );
-        assert_eq!(
-            cmd.try_recv().ok(),
-            Some(FeedCommand::Viewport {
-                width: 720,
-                height: 560,
-                scale: 1
-            })
-        );
-        assert!(cmd.try_recv().is_err());
-        // A dropped thread ignores it, as the other commands.
-        drop(cmd);
-        feed.set_viewport(720, 560, 1);
     }
 
     #[test]
@@ -405,5 +313,51 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "feed did not end");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Each request reaches the daemon in its words, and its news reach the tab, until the daemon goes.
+    #[tokio::test]
+    async fn the_feed_carries_requests_and_news_over_a_real_connection() {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut feed = BrowserFeed::connect(DaemonInfo {
+            port,
+            token: "tok".to_owned(),
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut daemon = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let hello = r#"{"v":1,"type":"hello","protocol":4,"driving":true,"tabId":7}"#;
+        daemon.send(Message::text(hello)).await.unwrap();
+        for (ask, wire) in [
+            (BrowserFeed::watch_window as fn(&BrowserFeed), "window"),
+            (BrowserFeed::take_over, "takeover"),
+            (BrowserFeed::resume, "resume"),
+        ] {
+            ask(&feed);
+            let got = daemon.next().await.unwrap().unwrap();
+            assert_eq!(got, Message::text(format!(r#"{{"v":1,"type":"{wire}"}}"#)));
+        }
+        let news = until(&mut feed, |news| !news.events.is_empty()).await;
+        assert!(
+            matches!(news.events[..], [ViewEvent::Hello { driving: true, .. }]),
+            "{news:?}"
+        );
+        assert!(!news.ended);
+        drop(daemon);
+        until(&mut feed, |news| news.ended).await;
+    }
+
+    /// What the feed brings once `ready`, within five seconds.
+    async fn until(feed: &mut BrowserFeed, ready: impl Fn(&Drained) -> bool) -> Drained {
+        for _ in 0..500 {
+            let news = feed.drain();
+            if ready(&news) {
+                return news;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("it did not come")
     }
 }

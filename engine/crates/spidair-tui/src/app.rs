@@ -34,6 +34,7 @@ mod jobs;
 mod jobs_detail_tests;
 #[cfg(test)]
 mod jobs_shell_tests;
+mod live_browser;
 mod main_views;
 #[cfg(test)]
 mod mcp_tests;
@@ -91,7 +92,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use serde_json::Value;
-use spidair_anim::FRAME_CAP;
 use spidair_plan::PlanMode;
 use spidair_todo::{TOOL_NAME, TodoState};
 use spidair_types::{AgentEvent, Message, REFUSED_PROMPT_KEY};
@@ -123,19 +123,18 @@ use crate::dialog::Dialog;
 use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
 use crate::keys::Keymap;
-use crate::panel::browser::{self, BrowserView, ViewportSync};
 use crate::panel::browser_feed::BrowserFeed;
-use crate::panel::cell::{self, cell_px};
+use crate::panel::cell;
 use crate::panel::changes_local;
 use crate::panel::edit::EditViews;
 use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::SidePanel;
 use crate::panel::side::agents::AgentsView;
-use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::notes::NotesView;
 use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
@@ -258,13 +257,6 @@ pub struct App {
     browser_feed: Option<BrowserFeed>,
     /// The terminal capabilities the host sets with [`App::with_browser_caps`]; `None` probes the terminal instead.
     browser_caps: Option<Caps>,
-    /// The terminal's cell size in pixels, read at start and on each resize (see [`cell`]): the browser viewport is
-    /// sized in it.
-    browser_cell: (u16, u16),
-    /// `SPIDAIR_BROWSER_DPR` (1 or 2) when set: the browser viewport's device scale (see [`browser::dpr_override`]).
-    browser_dpr: Option<u32>,
-    /// The last viewport sent to the browser view, and the size waiting to settle (see [`ViewportSync`]).
-    viewport: ViewportSync,
     /// Plan mode shared with the agent's gate and `propose_plan`; `None` when the app has no plan mode.
     plan: Option<PlanMode>,
     /// Plans from the agent's approver, taken by [`App::run`].
@@ -360,9 +352,6 @@ impl App {
             panel: PanelSettings::default(),
             browser_feed: None,
             browser_caps: None,
-            browser_cell: cell::FALLBACK,
-            browser_dpr: browser::dpr_override(std::env::var("SPIDAIR_BROWSER_DPR").ok().as_deref()),
-            viewport: ViewportSync::default(),
             plan: None,
             plan_requests: None,
             plan_live: Arc::new(AtomicBool::new(false)),
@@ -408,7 +397,6 @@ impl App {
     #[must_use]
     pub fn with_browser_caps(mut self, caps: Caps) -> Self {
         self.browser_caps = Some(caps);
-        self.set_browser_view(browser_view(&self.panel, caps));
         self.set_image_caps(caps);
         self
     }
@@ -422,13 +410,9 @@ impl App {
             *diagrams = DiagramsView::with_config(ViewerConfig::from(&settings));
             diagrams.set_images(settings.images, caps);
         }
-        self.set_browser_view(browser_view(&settings, self.browser_caps.unwrap_or_default()));
         // The Browser tab is an opt-in side view: it is registered (after the built-in tabs) only when its setting is on.
-        if settings.browser_tab && self.side.view::<BrowserSide>().is_none() {
-            self.side.register(Box::new(BrowserSide::new(browser_view(
-                &settings,
-                self.browser_caps.unwrap_or_default(),
-            ))));
+        if settings.browser_tab && self.side.view::<LiveBrowser>().is_none() {
+            self.side.register(Box::new(LiveBrowser::default()));
         }
         self.side.set_width_pct(settings.width_pct);
         self.side.set_low_motion(settings.low_motion);
@@ -539,9 +523,6 @@ impl App {
             plan.transcript.set_icon_mode(mode);
         }
         self.side.set_icon_mode(mode);
-        if let Some(browser) = self.side.view_mut::<BrowserSide>() {
-            browser.set_icon_mode(mode);
-        }
         if let Some(agents) = self.side.view_mut::<AgentsView>() {
             agents.set_icon_mode(mode);
         }
@@ -782,6 +763,11 @@ impl App {
     pub fn handle_terminal(&mut self, ev: Event, now: Instant) -> Option<AppCommand> {
         self.note_presence(&ev, now);
         let out = match ev {
+            // The browser in the Browser tab has every key while it is used: its own find bar, copy and tab keys. Nothing of
+            // the app changes then, and a draw of it would hold back the browser's answer.
+            Event::Key(key) if key.kind != KeyEventKind::Release && self.live_browser_key(key, now) => {
+                return self.live_browser_wants();
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
                 self.first_frame.input_seen();
@@ -803,7 +789,6 @@ impl App {
             }
             Event::Resize(..) => {
                 self.dirty = true;
-                self.browser_cell = cell_px();
                 None
             }
             _ => None,
@@ -857,9 +842,8 @@ impl App {
         if self.tabs_mouse(m) {
             return None;
         }
-        if self.browser_mouse(m, now) {
-            self.dirty = true;
-            return None;
+        if self.live_browser_mouse(m, now) {
+            return self.live_browser_wants();
         }
         if self.scrollbar_mouse(m) || self.news_click(m) {
             self.dirty = true;
@@ -953,13 +937,7 @@ impl App {
 
     /// The next deadline and the source that set it (the trace names the source of each wait).
     pub(super) fn next_wake(&self, now: Instant) -> Option<(Instant, &'static str)> {
-        let browser = self.browser_feed.as_ref().map(|_| {
-            if self.browser_drawn() {
-                now + FRAME_CAP
-            } else {
-                now + BROWSER_POLL
-            }
-        });
+        let browser = self.browser_feed.as_ref().map(|_| now + BROWSER_POLL);
         let side = self.side_deadlines(now);
         let sources = [
             ("transcript", self.transcript.next_deadline(now)),
@@ -970,7 +948,6 @@ impl App {
             ("overlay-fade", self.overlay_fade.next_deadline()),
             ("first-frame", self.first_frame.next_deadline()),
             ("browser", browser),
-            ("viewport", self.viewport.next_deadline()),
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
@@ -1000,8 +977,8 @@ impl App {
         let side = self.tick_side(now);
         let fade = self.overlay_fade.tick(now);
         let recent = self.first_frame.tick(now);
-        let browser = self.poll_browser(now);
-        self.sync_viewport(now);
+        let browser = self.poll_browser();
+        self.find_image_caps();
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         let found = self.read_for_find(now);
@@ -1030,49 +1007,23 @@ impl App {
         }
     }
 
-    /// Detects the terminal's graphics once, before the event loop, when a browser feed is mounted (the browser column
-    /// draws kitty images or half blocks by it). Blocks for the terminal's reply (at most the detection timeout); with
-    /// [`App::with_browser_caps`] set, no probe is made and the preset is used. The cell size is read here too, after the
-    /// probe, since the reply to `CSI 16 t` is part of it. Without a feed nothing is probed here: the Diagrams tab probes
-    /// when it first lists an image (see [`App::show_images`]), so a start does not query the terminal.
-    pub fn detect_terminal(&mut self) {
-        if self.browser_feed.is_some() {
-            let caps = self.browser_caps.unwrap_or_else(detect);
-            self.set_browser_view(browser_view(&self.panel, caps));
-            self.browser_cell = cell_px();
-        }
-    }
-
-    /// Sends the browser column's viewport once its size has settled (see [`ViewportSync`]): the picture's cells in
-    /// physical pixels at the cell size. Nothing is sent without a feed, and nothing while no column is drawn (the
-    /// column's size is taken from its last draw, so a resize or a show is sent a moment after it is drawn).
-    fn sync_viewport(&mut self, now: Instant) {
-        // The Diagrams tab's images and the Git graph's picture need the same probe (once per process, see `detect`)
-        // unless images are off. The Git graph probes when its tab is shown, so a start without a feed does not query.
-        if self.panel.images != ImageMode::Off && (self.browser_feed.is_some() || self.view_shown("git")) {
-            let caps = self.browser_caps.unwrap_or_else(detect);
-            self.set_image_caps(caps);
-        }
-        if self.browser_feed.is_none() {
+    /// Asks the terminal once which pictures it shows, for the tabs that draw some (see [`detect`]), and tells them. The
+    /// question goes out when such a tab is shown, so a start without one does not ask.
+    fn find_image_caps(&mut self) {
+        if self.panel.images == ImageMode::Off || !(self.view_shown("git") || self.view_shown("browser")) {
             return;
         }
-        let want = self
-            .browser_drawn()
-            .then(|| self.browser().and_then(BrowserView::image_area))
-            .flatten()
-            .and_then(|area| browser::viewport_for(area, self.browser_cell, self.browser_dpr));
-        if let (Some(size), Some(feed)) = (self.viewport.observe(want, now), &self.browser_feed) {
-            feed.set_viewport(size.width, size.height, size.scale);
+        let caps = self.browser_caps.unwrap_or_else(detect);
+        self.set_image_caps(caps);
+        if let Some(view) = self.side.view_mut::<LiveBrowser>() {
+            view.set_carrier(crate::panel::image::carrier());
         }
     }
 
-    /// The kitty escapes the browser column queued while drawing: write them to the terminal after the frame is
+    /// The kitty escapes the side tabs queued while drawing: write them to the terminal after the frame is
     /// flushed. `None` when nothing is queued.
     pub fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
-        let mut out = self
-            .browser_mut()
-            .and_then(BrowserView::take_pending_write)
-            .unwrap_or_default();
+        let mut out = Vec::new();
         out.extend(self.diagram_kitty_write().unwrap_or_default());
         out.extend(self.git_graph_write().unwrap_or_default());
         for view in self.side.views_mut() {
@@ -1087,14 +1038,6 @@ impl App {
 struct Toggles {
     show_thinking: bool,
     tools_expanded: bool,
-}
-
-/// The Browser view for `settings`, drawing on a terminal with `caps`.
-fn browser_view(settings: &PanelSettings, caps: Caps) -> BrowserView {
-    let mut view = BrowserView::with_caps(settings.images, caps);
-    view.set_auto_open(settings.auto_open_browser);
-    view.set_search_url(&settings.search_url);
-    view
 }
 
 /// With pixel mouse reporting on (mode 1016) a mouse event's column and row are pixels: the event is turned back into the

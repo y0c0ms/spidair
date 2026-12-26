@@ -16,10 +16,7 @@ use spidair_todo::TodoState;
 use spidair_types::ContentBlock;
 
 use super::{App, AppCommand, slash};
-use spidair_browser_view::ViewInput;
 
-use crate::panel::browser::{BrowserBadge, BrowserView, Control, PauseReason, ViewEvent};
-use crate::panel::browser_feed::BrowserRequest;
 use crate::panel::changes::Baseline;
 use crate::panel::changes_local::EditBaselines;
 use crate::panel::git::repos;
@@ -27,11 +24,11 @@ use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::board::BoardView;
-use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
@@ -174,10 +171,8 @@ impl App {
                 now,
             );
         } else {
-            match self.side.current_id() {
-                Some("browser") => self.viewport.force(),
-                Some("files") => self.refresh_files(),
-                _ => {}
+            if self.side.current_id() == Some("files") {
+                self.refresh_files();
             }
             if self.notices.tabs_once(now) {
                 let order = format!("tabs: {}", self.side.tab_order());
@@ -189,7 +184,7 @@ impl App {
 
     /// Opens tab `id` for new content: selects it while the panel shows, else only marks it on the rail (collapsed is
     /// sticky: nothing pops the panel open).
-    fn open_tab(&mut self, id: &str) {
+    pub(super) fn open_tab(&mut self, id: &str) {
         if self.side.shows_rail() {
             self.side.mark_unseen(id);
         } else {
@@ -363,31 +358,6 @@ impl App {
         self.side.view_mut::<DiagramsView>()
     }
 
-    /// The browser view (the Browser tab's state), `None` only if the side panel lost its Browser view.
-    pub fn browser(&self) -> Option<&BrowserView> {
-        self.side.view::<BrowserSide>().map(BrowserSide::view)
-    }
-
-    /// The browser view, mutably.
-    pub(super) fn browser_mut(&mut self) -> Option<&mut BrowserView> {
-        self.side.view_mut::<BrowserSide>().map(BrowserSide::view_mut)
-    }
-
-    /// Replaces the browser view (new terminal capabilities or settings).
-    pub(super) fn set_browser_view(&mut self, view: BrowserView) {
-        if let Some(browser) = self.side.view_mut::<BrowserSide>() {
-            *browser.view_mut() = view;
-        }
-    }
-
-    /// The browser tab is drawn: the column is drawn with the Browser tab current, and the stream is shown.
-    pub(super) fn browser_drawn(&self) -> bool {
-        self.side_area.width > 0
-            && !self.side.shows_rail()
-            && self.side.current_id() == Some("browser")
-            && self.browser().is_some_and(BrowserView::shown)
-    }
-
     /// Whether the side column has something to show: a run, an opened diagram or a mermaid fence being drawn, a shown
     /// browser stream, a changed file, the Files, Git or Notes tab (content the operator asked for by selecting it), the
     /// panel holding the keys (a click on a tab, `alt+1`..`alt+9`) — a column that takes keys must be on screen, or what
@@ -405,172 +375,11 @@ impl App {
             .side
             .view::<DiagramsView>()
             .is_some_and(|d| d.count() > 0 || d.drawing().is_some());
-        let browser = self.browser().is_some_and(|b| b.shown() || b.wants_column());
+        let browser = self.side.current_id() == Some("browser")
+            && self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
         let files = self.side.view::<FilesView>().is_some_and(|f| f.count() > 0);
         let content_tab = matches!(self.side.current_id(), Some("files" | "git" | "notes"));
         agents || jobs || diagrams || browser || files || content_tab || self.side.focused() || self.side.asked()
-    }
-
-    /// Applies the browser tool's request and returns the status line for the model. Open mounts `feed` (a feed already
-    /// mounted is replaced) and pins the Browser view, so the column shows whatever the agent does; close unmounts it.
-    /// Either way the column follows the stream's `driving` state (see [`BrowserView`]).
-    pub fn browser_request(&mut self, request: BrowserRequest) -> String {
-        self.dirty = true;
-        match request {
-            BrowserRequest::Open(feed) => {
-                if self.browser_feed.is_some() {
-                    self.end_browser();
-                }
-                self.browser_feed = Some(feed);
-                self.viewport.force();
-                if let Some(view) = self.browser_mut() {
-                    view.pin();
-                }
-            }
-            BrowserRequest::Close => {
-                if self.browser_feed.take().is_none() {
-                    return "The browser view was not open.".to_owned();
-                }
-                self.end_browser();
-                return "The browser view is closed. The agent and the browser daemon keep running.".to_owned();
-            }
-            BrowserRequest::OpenFailed(message) => self.browser_mut().map_or((), |view| view.open_failed(message)),
-            BrowserRequest::Status => {}
-        }
-        self.browser_status()
-    }
-
-    /// The status line of the browser view: the feed, the stream, the agent's state and the column.
-    fn browser_status(&self) -> String {
-        let Some(view) = self.browser().filter(|_| self.browser_feed.is_some()) else {
-            return "The browser view is not connected.".to_owned();
-        };
-        if !view.is_active() {
-            return "The browser view is connected. It waits for the stream; the column shows when the stream starts."
-                .to_owned();
-        }
-        let state = match (view.is_driving(), view.pause_reason()) {
-            (true, _) => "The agent is driving the browser.",
-            (false, Some(PauseReason::Stop)) => "The agent is stopped.",
-            (false, Some(PauseReason::User)) => "You have control; the agent is paused until you resume it.",
-            (false, None) => "The agent is not driving the browser.",
-        };
-        if view.shown() {
-            format!("The browser view is open in the side panel. {state}")
-        } else {
-            format!("The browser view is connected but its column is not shown. {state}")
-        }
-    }
-
-    /// The browser stream ended or was closed: its view ends, and the side panel leaves the Browser tab for Agents when
-    /// that tab was the shown one.
-    fn end_browser(&mut self) {
-        let was_current = self.side.current_id() == Some("browser");
-        let was_shown = self.browser().is_some_and(BrowserView::shown);
-        if let Some(view) = self.browser_mut() {
-            view.end();
-        }
-        if was_current && was_shown {
-            self.select_view("agents");
-        }
-    }
-
-    /// Whether the browser stream is active and whether it is shown, as `(active, shown)`.
-    fn browser_state(&self) -> (bool, bool) {
-        self.browser().map_or((false, false), |b| (b.is_active(), b.shown()))
-    }
-
-    /// Takes what the browser feed received since the last tick and applies it to the Browser view. A stream that
-    /// starts selects its tab when the column opens for it, else marks the tab. True when the screen may change: an
-    /// event arrived, the stream ended, or the shown tab shows a frame that may still be decoding.
-    pub(super) fn poll_browser(&mut self, now: Instant) -> bool {
-        let drained = match self.browser_feed.as_mut() {
-            Some(feed) => feed.drain(),
-            None => return false,
-        };
-        let (was_active, was_shown) = self.browser_state();
-        let mut changed = !drained.events.is_empty();
-        // A page arriving marks the tab; a bare hello (a connect with no page yet) does not.
-        let frame_arrived = drained.events.iter().any(|e| matches!(e, ViewEvent::Frame(_)));
-        for event in drained.events {
-            // A (re)connect starts a stream: the daemon has not got the panel's size for it yet.
-            if matches!(event, ViewEvent::Hello { .. }) {
-                self.viewport.force();
-            }
-            if let Some(view) = self.browser_mut() {
-                view.apply(event);
-            }
-        }
-        // A picked element goes into the prompt; the browser view has left pick mode, and `pick` off follows.
-        if let Some(text) = self.browser_mut().and_then(BrowserView::take_picked) {
-            self.insert_picked(&text, now);
-            changed = true;
-        }
-        self.send_browser(None);
-        // The tab's dot while the agent drives or the operator took over (`BrowserView::badge`): marked on every tick
-        // while the tab is not current, so the dot stays until the tab is opened (selecting it clears the mark).
-        if matches!(
-            self.browser().map(BrowserView::badge),
-            Some(BrowserBadge::Driving | BrowserBadge::Takeover)
-        ) {
-            self.side.mark_unseen("browser");
-        }
-        if drained.ended {
-            self.end_browser();
-            self.browser_feed = None;
-            changed = true;
-        }
-        let (active, shown) = self.browser_state();
-        if shown && ((active && !was_active) || !was_shown) {
-            self.open_tab("browser");
-        } else if frame_arrived {
-            self.side.mark_unseen("browser");
-        }
-        changed || (self.browser_drawn() && self.browser().is_some_and(|b| b.decoding_at(now)))
-    }
-
-    /// Ctrl+X while the Browser tab shows: the stream's stop while the agent drives (once), its resume while the agent
-    /// is paused (see [`BrowserView::control`]).
-    pub(super) fn stop_browser(&mut self) {
-        let control = self.browser_mut().and_then(BrowserView::control);
-        // A resume sends the viewport again (see `ViewportSync::force`).
-        if control == Some(Control::Resume) {
-            self.viewport.force();
-        }
-        let Some(feed) = &self.browser_feed else {
-            return;
-        };
-        match control {
-            Some(Control::Stop) => feed.stop(),
-            Some(Control::Resume) => feed.resume(),
-            None => {}
-        }
-    }
-
-    /// Sends what the browser view produced on the feed: a view input (with its id), and a change of pick mode (`pick`).
-    /// A change with no feed mounted is dropped with the feed.
-    pub(super) fn send_browser(&mut self, sent: Option<(u64, ViewInput)>) {
-        let pick = self.browser_mut().and_then(BrowserView::take_pick_request);
-        let queued = self.browser_mut().and_then(BrowserView::take_queued_input);
-        let Some(feed) = &self.browser_feed else {
-            return;
-        };
-        for (id, input) in queued.into_iter().chain(sent) {
-            feed.send_input(id, input);
-        }
-        if let Some(on) = pick {
-            feed.set_pick(on);
-        }
-    }
-
-    /// The Browser tab is not drawn: its kitty image must leave the terminal too. Called after the frame, so the
-    /// delete goes out with it; a no-op while the tab stays shown.
-    pub(super) fn hide_browser_unless_shown(&mut self) {
-        if !self.browser_drawn()
-            && let Some(view) = self.browser_mut()
-        {
-            view.hide();
-        }
     }
 
     /// Shows view `id` (nothing for an unknown id). The Files tab is refreshed when it becomes current.
@@ -1036,7 +845,6 @@ impl App {
             return false;
         }
         let before = self.side.current_id();
-        let was = self.side.collapsed();
         let was_focused = self.side.focused();
         let used = self.side.handle_key(key);
         // A key that gives the column the keys (alt+N, alt+0) takes them from the edit pane, as a click on the header
@@ -1050,9 +858,6 @@ impl App {
             self.rail.focus = super::run_keys::Focus::Prompt;
         }
         self.after_view_change(before);
-        if was && !self.side.collapsed() && self.side.current_id() == Some("browser") {
-            self.viewport.force();
-        }
         self.save_side_layout();
         self.drain_view_request(now);
         used
@@ -1060,7 +865,7 @@ impl App {
 
     /// Does what the current view left for the app after a key or a mouse event ([`ViewRequest`](crate::panel::side::ViewRequest)): open the edit pane,
     /// put text in the prompt, copy to the clipboard.
-    fn drain_view_request(&mut self, now: Instant) {
+    pub(super) fn drain_view_request(&mut self, now: Instant) {
         if let Some(request) = self.side.take_request() {
             self.apply_view_request(request, now);
         }
@@ -1229,7 +1034,6 @@ impl App {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.selection = None;
             let before = self.side.current_id();
-            let was = self.side.collapsed();
             // A click on one of the rail's main-view icons is the tab strip's click: the main area switches, the column
             // stays as it is (collapsed, on its own tab, without the keys).
             if let MouseOutcome::MainView(index) = self.side.handle_mouse(m) {
@@ -1244,9 +1048,6 @@ impl App {
                 self.edit.blur();
             } else {
                 self.rail.focus = super::run_keys::Focus::Prompt;
-            }
-            if was && !self.side.collapsed() && self.side.current_id() == Some("browser") {
-                self.viewport.force();
             }
             self.save_side_layout();
         }

@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use crate::browser_desk::DeskHost;
 use crate::browser_host::{BrowserHost, HostConfig, Opened};
 
 /// The tool name the model calls.
@@ -29,8 +30,15 @@ pub(crate) const BROWSER_MCP_TOOL: &str = "mcp__browser-agent__browser";
 pub(crate) type SharedHost = Arc<Mutex<BrowserHost>>;
 
 /// The shared browser under the home directory `home` (none when the home directory is unknown).
-pub(crate) fn shared_host(home: Option<PathBuf>) -> Option<SharedHost> {
-    home.map(|home| Arc::new(Mutex::new(BrowserHost::new(HostConfig::from_env(&home)))))
+/// With `tab`, the Browser tab's display, the browser runs there; else headless.
+pub(crate) fn shared_host(home: Option<PathBuf>, tab: Option<DeskHost>) -> Option<SharedHost> {
+    home.map(|home| {
+        let host = BrowserHost::new(HostConfig::from_env(&home));
+        Arc::new(Mutex::new(match tab {
+            Some(desk) => host.on_desk(desk),
+            None => host,
+        }))
+    })
 }
 
 /// The tool description the model reads.

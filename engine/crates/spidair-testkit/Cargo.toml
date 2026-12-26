@@ -68,3 +68,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true }

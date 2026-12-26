@@ -18,10 +18,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use spidair_browser_view::{Frame, ViewEvent};
 use spidair_tui::Theme;
 use spidair_tui::app::App;
-use spidair_tui::panel::browser::BrowserView;
 use spidair_tui::panel::diagram;
 use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView};
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
@@ -348,91 +346,6 @@ fn c_ready_kitty_and_halfblock_frames() {
         5,
         false,
     );
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// (d) The browser view: a still frame, and a fresh frame (parse + render in the frame it arrives).
-
-/// Frame events of the view stream, prebuilt so that the timed part is the view's own work.
-fn browser_frames(count: u64) -> Vec<ViewEvent> {
-    (0..count)
-        .map(|i| {
-            ViewEvent::Frame(Frame {
-                seq: i + 1,
-                tab_id: 7,
-                url: "https://example.test/shop".to_owned(),
-                title: "Shop".to_owned(),
-                ts: 1_000 + i,
-                width: 1280,
-                height: 720,
-                css_width: None,
-                css_height: None,
-                jpeg: jpeg(1280, 720, u32::try_from(i).unwrap_or(0)),
-            })
-        })
-        .collect()
-}
-
-#[test]
-fn d_browser_still_and_fresh_frames() {
-    let _serial = crate::timing_lock();
-    let hello = ViewEvent::Hello {
-        protocol: 2,
-        driving: false,
-        tab_id: Some(7),
-        reason: None,
-    };
-    let frames = browser_frames(30);
-    let mut view = BrowserView::with_caps(ImageMode::On, TRUECOLOR);
-    view.apply(hello);
-    view.apply(frames[0].clone());
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut buf = Buffer::empty(SCREEN);
-        view.render(SCREEN, &mut buf);
-        if buf[(0, 1)].symbol() != " " {
-            break;
-        }
-        assert!(Instant::now() < deadline, "browser frame never became ready");
-        std::thread::yield_now();
-    }
-
-    for _ in 0..WARM_UP {
-        let mut buf = Buffer::empty(SCREEN);
-        view.render(SCREEN, &mut buf);
-    }
-    let still = stats(time_each(FRAMES, || {
-        let mut buf = Buffer::empty(SCREEN);
-        view.render(SCREEN, &mut buf);
-    }));
-    report("(d) BrowserView render, still frame, 120x40", still, FRAMES, true);
-    assert_budget("(d) still", still);
-
-    let mut feed = Vec::with_capacity(FRAMES);
-    let mut fresh = Vec::with_capacity(FRAMES);
-    for i in 0..FRAMES {
-        let msg = frames[i % frames.len()].clone();
-        let t = Instant::now();
-        view.apply(msg);
-        feed.push(t.elapsed());
-        let mut buf = Buffer::empty(SCREEN);
-        view.render(SCREEN, &mut buf);
-        fresh.push(t.elapsed());
-    }
-    let fresh = stats(fresh);
-    report(
-        "(d) BrowserView fresh frame: apply + render, 120x40",
-        fresh,
-        FRAMES,
-        true,
-    );
-    report(
-        "(d) of which BrowserView::apply alone (UI thread)",
-        stats(feed),
-        FRAMES,
-        false,
-    );
-    assert_budget("(d) fresh", fresh);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

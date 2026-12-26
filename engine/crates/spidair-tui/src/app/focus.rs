@@ -10,7 +10,7 @@ use super::{App, AppCommand, DOUBLE_ESCAPE, STOP_WINDOW};
 
 impl App {
     /// Whether a box or a panel has the keys instead of the prompt: a dialog, an overlay, the find bar, the edit pane, the
-    /// side column, the run panel's focus, or the browser's page or URL line.
+    /// side column (the browser in it too), or the run panel's focus.
     pub(super) fn keys_elsewhere(&self) -> bool {
         !self.dialogs.is_empty()
             || self.overlay.is_some()
@@ -18,11 +18,10 @@ impl App {
             || self.edit.is_focused()
             || self.side.focused()
             || self.rail.focus == Focus::Panel
-            || self.browser_takes_keys()
     }
 
     /// Who holds the keys when it is not the prompt, as the prompt frame names it: `editor`, `side panel · Git`,
-    /// `run panel` or `browser`. `None` while the prompt has them.
+    /// or `run panel`. `None` while the prompt has them.
     pub(super) fn key_owner(&self) -> Option<String> {
         if self.edit.is_open() && self.edit.is_focused() {
             return Some("editor".to_owned());
@@ -36,10 +35,7 @@ impl App {
                 .unwrap_or_default();
             return Some(format!("side panel · {title}{pane}"));
         }
-        if self.rail.focus == Focus::Panel {
-            return Some("run panel".to_owned());
-        }
-        self.browser_takes_keys().then(|| "browser".to_owned())
+        (self.rail.focus == Focus::Panel).then(|| "run panel".to_owned())
     }
 
     /// Esc the prompt gets (it has already closed a command list if one was open). While the run's request waits for a

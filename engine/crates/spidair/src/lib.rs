@@ -37,6 +37,7 @@ mod approval_forward;
 mod approve;
 mod args;
 mod behind_main;
+mod browser_desk;
 mod browser_host;
 mod browser_lookup;
 #[expect(

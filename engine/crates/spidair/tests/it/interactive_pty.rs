@@ -252,7 +252,8 @@ pub(crate) fn spawn_program(
     });
     let pump_screen = Arc::clone(&screen);
     let pump_raw = Arc::clone(&raw);
-    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx));
+    let pictures = extra.iter().any(|(name, _)| *name == PICTURES);
+    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx, pictures));
     Term {
         child,
         input,
@@ -573,6 +574,7 @@ fn pump(
     screen: &Mutex<vt100::Parser>,
     raw: &Mutex<Vec<u8>>,
     answers: &std::sync::mpsc::Sender<Vec<u8>>,
+    pictures: bool,
 ) {
     let mut buf = [0u8; 4096];
     while let Ok(n) = output.read(&mut buf) {
@@ -586,7 +588,12 @@ fn pump(
         let reply = emulate(|| {
             let mut parser = screen.lock().unwrap_or_else(PoisonError::into_inner);
             parser.process(&buf[..n]);
-            terminal_answers(&buf[..n], parser.screen())
+            let shown = if pictures {
+                picture_answers(&buf[..n])
+            } else {
+                Vec::new()
+            };
+            [shown, terminal_answers(&buf[..n], parser.screen())].concat()
         });
         if !reply.is_empty() && answers.send(reply).is_err() {
             break;
@@ -623,6 +630,20 @@ fn terminal_answers(chunk: &[u8], screen: &vt100::Screen) -> Vec<u8> {
         reply.extend_from_slice(b"\x1b[?62c");
     }
     reply
+}
+
+/// Set among a spawn's variables, the terminal is one that shows pictures (kitty's graphics protocol).
+pub(crate) const PICTURES: &str = "SPIDAIR_TEST_PICTURES";
+
+/// What such a terminal answers, besides [`terminal_answers`] and before them (the app reads up to the device attributes):
+/// that it takes pictures, and a cell of 10x20 pixels.
+fn picture_answers(chunk: &[u8]) -> Vec<u8> {
+    let asked = chunk.windows(7).any(|w| w == b"\x1b_Gi=31");
+    if asked {
+        b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t".to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The text of every user message in a request body (plain string or text blocks).
@@ -1366,7 +1387,7 @@ fn pump_keeps_reading_after_the_emulator_panics() {
     let (answers, _answer_rx) = std::sync::mpsc::channel();
     let panicking: &[u8] = "🎟\u{FE0F} ticket".as_bytes();
     let tail: &[u8] = b"output after the panic";
-    pump(Box::new(panicking.chain(tail)), &screen, &raw, &answers);
+    pump(Box::new(panicking.chain(tail)), &screen, &raw, &answers, false);
     assert!(
         raw.lock().unwrap().ends_with(tail),
         "the reader stopped at the emulator's panic"

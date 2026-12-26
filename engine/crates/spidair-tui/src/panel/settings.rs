@@ -5,8 +5,6 @@
 //! `panel.images` (`auto`, `on`, `off`, default `auto`) is the [`ImageMode`] of image views; `panel.autoOpenBrowser`
 //! (default `true`) opens a browser view by itself; `panel.widthPct` (20 to 65, default 28) is the side panel's share
 //! of the terminal width; `panel.lowMotion` (default `false`) turns every side-panel animation off;
-//! `panel.browserSearchUrl` (default `https://duckduckgo.com/?q={query}`) is the search the browser's URL bar runs for
-//! text that is not an address (a template without `{query}`, or not `http(s)`, falls back to the default);
 //! `panel.wheelLines` and `panel.wheelRows` (1 to 10, default 1) are how far one wheel event scrolls a text view and a
 //! list (see [`Wheel`]); `panel.gitGraph` (`image` or `text`, default `image`) is the [`GitGraph`] of the Git tab's commit
 //! column, where `image` falls back to the text lanes on a terminal without kitty or sixel pictures. Unknown keys are ignored. An invalid value is an error that names its key, so the caller can
@@ -18,9 +16,6 @@ use serde_json::Value;
 
 use super::image::ImageMode;
 use super::wheel::{DEFAULT_STEP, MAX_STEP, Wheel};
-
-/// The search the URL bar uses for text that is not an address: `{query}` is replaced by the percent-encoded text.
-pub const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
 
 /// The commit column of the Git tab: the picture (kitty or sixel, where the terminal has them) or the text lanes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,16 +47,13 @@ pub struct PanelSettings {
     pub images: ImageMode,
     /// Open a browser view by itself (`panel.autoOpenBrowser`).
     pub auto_open_browser: bool,
-    /// Show the Browser side tab (`panel.browserTab`). Off by default: the tab cannot show a real browser in the side
-    /// column, so it is an opt-in extension of the side panel, after the built-in tabs.
+    /// Show the Browser side tab (`panel.browserTab`): the operator's own Chromium, live in the side column. Off by default;
+    /// it comes after the built-in tabs.
     pub browser_tab: bool,
     /// Side panel width in percent of the terminal width; 20 to 65 (`panel.widthPct`).
     pub width_pct: u16,
     /// Turn every side-panel animation off (`panel.lowMotion`).
     pub low_motion: bool,
-    /// The search URL template of the browser's URL bar (`panel.browserSearchUrl`); `{query}` marks where the text goes.
-    /// A value that is not an `http(s)` URL with `{query}` is replaced by [`DEFAULT_SEARCH_URL`] when it is used.
-    pub search_url: String,
     /// The wheel steps: text lines (`panel.wheelLines`) and list rows (`panel.wheelRows`) per wheel event.
     pub wheel: Wheel,
     /// The Git tab's commit column (`panel.gitGraph`).
@@ -77,7 +69,6 @@ impl Default for PanelSettings {
             browser_tab: false,
             width_pct: 28,
             low_motion: false,
-            search_url: DEFAULT_SEARCH_URL.to_owned(),
             wheel: Wheel::default(),
             git_graph: GitGraph::default(),
         }
@@ -200,13 +191,6 @@ impl PanelSettings {
                 reason: format!("must be true or false, got {v}"),
             })?,
         };
-        let search_url = match block.get("browserSearchUrl") {
-            None => defaults.search_url,
-            Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| InvalidSetting {
-                key: "panel.browserSearchUrl",
-                reason: format!("must be a string with {{query}} in it, got {v}"),
-            })?,
-        };
         let wheel = Wheel {
             lines: wheel_step(block, "panel.wheelLines", "wheelLines")?,
             rows: wheel_step(block, "panel.wheelRows", "wheelRows")?,
@@ -222,7 +206,6 @@ impl PanelSettings {
             browser_tab,
             width_pct,
             low_motion,
-            search_url,
             wheel,
             git_graph,
             ..Self::new(max_width_pct, images, auto_open_browser)?

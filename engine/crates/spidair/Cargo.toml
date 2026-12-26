@@ -59,6 +59,7 @@ base64.workspace = true
 getrandom.workspace = true
 spidair-mcp.workspace = true
 spidair-browser-view.workspace = true
+spidair-desk.workspace = true
 spidair-checkpoint.workspace = true
 spidair-rolebash.workspace = true
 spidair-extmgr.workspace = true

@@ -816,7 +816,7 @@ fn diagrams_images_get_the_terminal_caps_without_a_browser_feed() {
             truecolor: true,
         })
         .with_panel_settings(settings);
-    app.detect_terminal();
+    app.tick(Instant::now());
     let (mode, caps) = app.diagrams().expect("the diagrams view").images();
     assert_eq!(mode, ImageMode::Auto);
     assert!(

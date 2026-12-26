@@ -364,6 +364,11 @@ impl App {
             ViewRequest::OpenNote { path, title } => self.open_note(path, title, now),
             ViewRequest::InsertPrompt(text) => self.insert_picked(&text, now),
             ViewRequest::CopyText(text) => self.copy_text(&text, now),
+            ViewRequest::CopyQuietly(text) => {
+                if let Err(e) = crate::clipboard::copy(&text) {
+                    self.widgets.notify(e.to_string(), Level::Error, now);
+                }
+            }
             ViewRequest::OpenUrl(url) => self.open_url(&url, now),
             ViewRequest::OpenRun { id, label } => self.open_run_view(id, label),
             ViewRequest::StopJob { id, title } => self.ask_stop_job(id, &title),
@@ -447,14 +452,8 @@ impl App {
     /// `o` in a side view: the address opens in the operator's browser through the desktop's opener (no shell), with a
     /// notice of the outcome.
     fn open_url(&mut self, url: &str, now: Instant) {
-        let opened = std::process::Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match opened {
-            Ok(_) => self.widgets.notify(format!("Opened {url}"), Level::Info, now),
+        match crate::panel::image::open_in_system_browser(url) {
+            Ok(()) => self.widgets.notify(format!("Opened {url}"), Level::Info, now),
             Err(e) => self
                 .widgets
                 .notify(format!("Cannot open {url}: {e}"), Level::Error, now),

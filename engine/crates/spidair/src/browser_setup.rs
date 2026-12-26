@@ -22,7 +22,7 @@ use std::process::{Command, ExitCode, Stdio};
 use crate::browser_lookup::{built_paths, fork_dir, join};
 
 /// The fork commit the setup checks out: `forgejo/main` of `y0c0ms/browsermcp-spidair`. Bump it here.
-pub(crate) const FORK_COMMIT: &str = "286ed482c1546bf74202b1e430bd2455a30ec853";
+pub(crate) const FORK_COMMIT: &str = "02ca4baa0ed00b8d863e4d6a0d8eca7c2b488bfa";
 /// The environment variable that names the fork's clone URL. No repository is built in: a missing checkout needs one.
 pub(crate) const REPO_ENV: &str = "SPIDAIR_BROWSERMCP_REPO";
 /// What a missing checkout needs when no clone URL is given.

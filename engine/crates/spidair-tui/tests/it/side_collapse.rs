@@ -8,14 +8,11 @@
 )]
 
 use std::cell::RefCell;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use image::{ImageFormat, Rgb, RgbImage};
 use insta::assert_snapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -24,13 +21,10 @@ use spidair_subagents::{RunNode, RunStatus};
 use spidair_tui::Theme;
 use spidair_tui::app::{App, UiRequest};
 use spidair_tui::keys::Keymap;
-use spidair_tui::panel::browser::{Frame, ViewEvent};
-use spidair_tui::panel::browser_feed::{BrowserFeed, FeedCommand};
 use spidair_tui::panel::settings::PanelSettings;
 use spidair_tui::panel::side::icons::{self as side_icons, ViewIcon};
 use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 const SIZES: [(u16, u16); 2] = [(120, 40), (200, 50)];
 
@@ -254,148 +248,6 @@ fn alt_backslash_toggles_with_the_panel_focused() {
     assert!(!app.side().focused(), "collapsing takes the focus away");
     toggle(&mut app);
     assert!(!app.side().collapsed());
-}
-
-fn jpeg() -> Vec<u8> {
-    let img = RgbImage::from_pixel(32, 32, Rgb([10, 200, 120]));
-    let mut out = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut out, ImageFormat::Jpeg)
-        .expect("encode test frame");
-    out.into_inner()
-}
-
-struct Browser {
-    app: App,
-    commands: UnboundedReceiver<FeedCommand>,
-    _events: Sender<ViewEvent>,
-}
-
-/// An app whose Browser tab is shown with a frame and the view focused (a click on the picture).
-fn focused_browser() -> Browser {
-    let (events, rx) = mpsc::channel();
-    let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
-    let settings = PanelSettings::default().with_low_motion(true).with_browser_tab(true);
-    let mut app = quiet()
-        .with_panel_settings(settings)
-        .with_browser_feed(BrowserFeed::from_channels(rx, cmd_tx));
-    events
-        .send(ViewEvent::Hello {
-            protocol: 2,
-            driving: true,
-            tab_id: Some(7),
-            reason: None,
-        })
-        .expect("feed open");
-    events
-        .send(ViewEvent::Frame(Frame {
-            seq: 1,
-            tab_id: 7,
-            url: "https://example.test/".to_owned(),
-            title: "T".to_owned(),
-            ts: 1_001,
-            width: 32,
-            height: 32,
-            css_width: None,
-            css_height: None,
-            jpeg: jpeg(),
-        }))
-        .expect("feed open");
-    app.tick(Instant::now());
-    buffer(&mut app, 120, 30);
-    let x = column_x(&app, 120);
-    click(&mut app, x + 1, 3);
-    Browser {
-        app,
-        commands,
-        _events: events,
-    }
-}
-
-fn non_viewport(b: &mut Browser) -> Vec<FeedCommand> {
-    let mut out = Vec::new();
-    while let Ok(command) = b.commands.try_recv() {
-        if !matches!(command, FeedCommand::Viewport { .. }) {
-            out.push(command);
-        }
-    }
-    out
-}
-
-#[test]
-fn alt_backslash_with_the_browser_view_focused_collapses_and_is_not_forwarded() {
-    let mut b = focused_browser();
-    assert_eq!(b.app.side().current_id(), Some("browser"));
-    non_viewport(&mut b);
-    toggle(&mut b.app);
-    assert!(b.app.side().collapsed());
-    assert!(non_viewport(&mut b).is_empty(), "the page never sees the key");
-    buffer(&mut b.app, 120, 30);
-    assert!(
-        !b.app
-            .browser()
-            .is_some_and(spidair_tui::panel::browser::BrowserView::shown)
-            || b.app.side().shows_rail(),
-        "the rail does not draw the stream"
-    );
-    toggle(&mut b.app);
-    assert!(!b.app.side().collapsed());
-    assert_eq!(b.app.side().current_id(), Some("browser"));
-}
-
-#[test]
-fn alt_backslash_toggles_with_the_url_field_focused() {
-    use spidair_tui::panel::browser::Focus;
-    fn url_text(b: &Browser) -> String {
-        match b.app.browser().expect("browser view").focus() {
-            Focus::Url(line) => line.text(),
-            other => panic!("not the URL line: {other:?}"),
-        }
-    }
-    let mut b = focused_browser();
-    non_viewport(&mut b);
-    key(&mut b.app, KeyCode::F(6), KeyModifiers::NONE);
-    key(&mut b.app, KeyCode::Char('x'), KeyModifiers::NONE);
-    key(&mut b.app, KeyCode::Char('y'), KeyModifiers::NONE);
-    let before = url_text(&b);
-    assert!(before.ends_with("xy"), "the field has the typed text: {before}");
-    non_viewport(&mut b);
-    toggle(&mut b.app);
-    assert!(b.app.side().collapsed());
-    assert!(non_viewport(&mut b).is_empty(), "nothing was sent on the feed");
-    assert_eq!(url_text(&b), before, "no backslash became text");
-    toggle(&mut b.app);
-    assert!(!b.app.side().collapsed());
-    assert_eq!(url_text(&b), before);
-}
-
-/// Collapsed while the Browser tab was current, every rail icon still answers its click. The browser used to keep the
-/// picture rectangle of its last frame and take the clicks inside it, which lies over the rail: only the icons above
-/// the picture (the Agents one) worked until the column was expanded again.
-#[test]
-fn collapsed_on_the_browser_tab_every_rail_icon_answers() {
-    let (width, height) = (120, 30);
-    let tabs = {
-        let mut b = focused_browser();
-        toggle(&mut b.app);
-        buffer(&mut b.app, width, height);
-        b.app.side().view_ids().len()
-    };
-    for i in 0..u16::try_from(tabs).expect("a few tabs") {
-        let mut b = focused_browser();
-        assert_eq!(b.app.side().current_id(), Some("browser"));
-        non_viewport(&mut b);
-        toggle(&mut b.app);
-        assert!(b.app.side().collapsed());
-        buffer(&mut b.app, width, height);
-        let want = b.app.side().view_ids()[usize::from(i)];
-        let (x, y) = icon_at(&b.app, width, i);
-        click(&mut b.app, x, y);
-        assert!(!b.app.side().collapsed(), "icon {i} ({want}) expands the column");
-        assert_eq!(b.app.side().current_id(), Some(want), "icon {i} opens its own tab");
-        let sent = non_viewport(&mut b);
-        assert!(sent.is_empty(), "icon {i}: the page got no click: {sent:?}");
-    }
 }
 
 #[test]

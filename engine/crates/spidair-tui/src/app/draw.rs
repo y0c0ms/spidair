@@ -13,6 +13,7 @@ use super::{App, Reply};
 use crate::component::Component;
 use crate::dialog::Dialog;
 use crate::editor::Editor;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::{RenderCtx, SidePanel};
 use crate::panel::tabs;
 use crate::theme::{Theme, Token};
@@ -34,6 +35,9 @@ impl App {
         let owner = self.key_owner();
         let elsewhere = owner.is_some();
         self.prompt.set_keys_owner(owner);
+        let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::has_keys);
+        self.prompt
+            .set_in_browser(browser && self.side.focused() && self.side.current_id() == Some("browser"));
         self.prompt.set_feedback(self.plan_feedback());
         self.editor
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
@@ -130,12 +134,6 @@ impl App {
         self.find_area = find_area;
         let side_column = side_column.unwrap_or_default();
         self.side_area = side_column;
-        if side_column.width == 0
-            && let Some(view) = self.browser_mut()
-        {
-            // The URL line cannot be seen (a narrow screen): it must not keep the keys.
-            view.leave_url();
-        }
         self.set_diagram_caps(width);
         self.transcript_area = transcript;
         let buf = frame.buffer_mut();
@@ -193,12 +191,10 @@ impl App {
         let boxed = Self::paint_side_box(&mut self.side, side_column, area, buf, &cx);
         // The prompt's cursor is only drawn while the prompt has the keys: a caret blinking in a box that types
         // nothing is the clearest sign of where the next key does *not* go (see `sync_prompt_frame`).
-        // While the find bar has the keys, the caret is in its query field, not in the prompt.
-        let finding = find_cursor.is_some() && self.find_takes_keys();
-        let keys_elsewhere = !finding && (self.side.focused() || self.browser_takes_keys());
-        let cursor = find_cursor.filter(|_| finding).or(cursor);
+        // While the find bar is open, the caret is in its query field, not in the prompt.
+        let keys_elsewhere = find_cursor.is_none() && self.side.focused();
+        let cursor = find_cursor.or(cursor);
         Self::place_cursor(frame, cursor, area, overlay_open || boxed || keys_elsewhere);
-        self.hide_browser_unless_shown();
         self.hide_side_images_unless_shown();
     }
 

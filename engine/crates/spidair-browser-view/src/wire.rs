@@ -23,6 +23,10 @@ pub(crate) enum ViewCommand {
     Stop,
     /// Operator resumed the agent.
     Resume,
+    /// This viewer shows the browser's own window (protocol 4): no frames for it.
+    Window,
+    /// The operator used that window while the agent drove (protocol 4): the agent waits until resume.
+    TakeOver,
     /// An input or navigation; `id` (when set) is echoed back in the server's `ack`.
     Input { input: ViewInput, id: Option<u64> },
     /// The panel's viewport: the size of the view in physical panel pixels and the device scale (1 or 2). The
@@ -292,23 +296,24 @@ fn parse_reason(reason: Option<&str>) -> Result<Option<PauseReason>> {
     }
 }
 
+/// A message that is only its type.
+fn plain(kind: &'static str) -> Result<String> {
+    Ok(serde_json::to_string(&Envelope {
+        v: VERSION,
+        kind,
+        body: EmptyBody {
+            id: IdWire { id: None },
+        },
+    })?)
+}
+
 /// Encodes a viewer message as its exact wire text, e.g. `{"v":1,"type":"stop"}`.
 pub(crate) fn command_text(command: &ViewCommand) -> Result<String> {
     let text = match command {
-        ViewCommand::Stop => serde_json::to_string(&Envelope {
-            v: VERSION,
-            kind: "stop",
-            body: EmptyBody {
-                id: IdWire { id: None },
-            },
-        })?,
-        ViewCommand::Resume => serde_json::to_string(&Envelope {
-            v: VERSION,
-            kind: "resume",
-            body: EmptyBody {
-                id: IdWire { id: None },
-            },
-        })?,
+        ViewCommand::Stop => plain("stop")?,
+        ViewCommand::Resume => plain("resume")?,
+        ViewCommand::Window => plain("window")?,
+        ViewCommand::TakeOver => plain("takeover")?,
         ViewCommand::Input { input, id } => input_text(input, *id)?,
         ViewCommand::Viewport { width, height, scale } => serde_json::to_string(&Envelope {
             v: VERSION,
@@ -480,6 +485,14 @@ mod tests {
         assert_eq!(
             command_text(&ViewCommand::Resume).expect("encodes"),
             r#"{"v":1,"type":"resume"}"#
+        );
+        assert_eq!(
+            command_text(&ViewCommand::Window).expect("encodes"),
+            r#"{"v":1,"type":"window"}"#
+        );
+        assert_eq!(
+            command_text(&ViewCommand::TakeOver).expect("encodes"),
+            r#"{"v":1,"type":"takeover"}"#
         );
     }
 

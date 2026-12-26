@@ -37,19 +37,16 @@ use spidair_types::ThinkingLevel;
 use stats_alloc::{Region, StatsAlloc};
 
 use crate::app::App;
-use crate::panel::browser::BrowserView;
 use crate::panel::changes::Baseline;
 use crate::panel::git::repos::Sources;
-use crate::panel::image::Caps;
-use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::bench_guard_tests::BENCH_TABS;
 use crate::panel::side::board::{BoardView, Row};
-use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::live_browser::LiveBrowser;
 use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
@@ -77,10 +74,7 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
     let view: Box<dyn SideView> = match id {
         "agents" => Box::new(agents_fixture(now)),
         "diagrams" => Box::new(diagrams_fixture()),
-        "browser" => Box::new(BrowserSide::new(BrowserView::with_caps(
-            PanelSettings::default().images,
-            Caps::default(),
-        ))),
+        "browser" => Box::new(LiveBrowser::default()),
         "files" => Box::new(files_fixture(now)),
         "git" => Box::new(git_fixture(now)),
         "notes" => Box::new(notes_fixture(now)),

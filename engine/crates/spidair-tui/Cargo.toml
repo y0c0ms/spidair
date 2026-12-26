@@ -46,6 +46,7 @@ base64.workspace = true
 flate2.workspace = true
 image.workspace = true
 spidair-browser-view.workspace = true
+spidair-desk.workspace = true
 spidair-boot.workspace = true
 spidair-theme.workspace = true
 # The Jobs tab's shell (panel/side/panel_terminal.rs): the PTY child (ConPTY on Windows) and the screen its output is parsed into.
@@ -86,10 +87,13 @@ proptest.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 # `test-util` pauses the clock so the approval deadline is tested in milliseconds, not in 30 s.
-tokio = { workspace = true, features = ["rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "test-util", "time"] }
+# The browser daemon's side of the feed (panel/browser_feed.rs).
+futures.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
 # The draw budget reads the thread CPU clock (panel_browser_app); the wall clock counts the other tests. `pthread`: a signal to
 # the thread that waits for the terminal's answer (panel/image/caps.rs).
 [target.'cfg(unix)'.dev-dependencies]
-nix = { workspace = true, features = ["pthread", "time"] }
+nix = { workspace = true, features = ["pthread", "term", "time"] }
 

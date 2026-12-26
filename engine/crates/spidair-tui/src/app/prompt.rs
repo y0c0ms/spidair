@@ -87,6 +87,8 @@ pub(super) struct Stats {
     waiting: Option<RequestWait>,
     /// Who holds the keys when it is not the prompt, as the top border names it (see [`Stats::set_keys_owner`]).
     keys_owner: Option<String>,
+    /// The browser has the keys: the way back to the prompt is its own.
+    in_browser: bool,
     /// The prompt is a plan's feedback box: the top border says so (see [`Stats::set_feedback`]).
     feedback: bool,
 }
@@ -120,6 +122,7 @@ impl Stats {
             stop_until: None,
             waiting: None,
             keys_owner: None,
+            in_browser: false,
             feedback: false,
         }
     }
@@ -357,6 +360,11 @@ impl Stats {
         self.keys_owner = owner;
     }
 
+    /// The browser has every key (`true`), Esc included: the top border names the key that gives them back.
+    pub(super) fn set_in_browser(&mut self, on: bool) {
+        self.in_browser = on;
+    }
+
     /// The prompt is a plan's feedback box (`true`): its top border says what Enter and Esc do.
     pub(super) fn set_feedback(&mut self, feedback: bool) {
         self.feedback = feedback;
@@ -439,6 +447,7 @@ impl Stats {
             quit_armed: self.quit_until.is_some(),
             stop_armed: self.stop_until.is_some(),
             keys_owner: self.keys_owner.clone(),
+            in_browser: self.in_browser,
             feedback: self.feedback,
             usage: footer.usage.clone(),
             wait_note: self

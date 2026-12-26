@@ -204,7 +204,6 @@ impl App {
         for ev in typed {
             urgent |= self.apply(Msg::Term(ev), out, &mut reply, &mut edit);
         }
-        self.detect_terminal();
         let input = inbox::start_input(tx)?;
         forward_plans(self.attach_plan(), tx.clone());
         self.prefill_restart_draft();

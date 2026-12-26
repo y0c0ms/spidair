@@ -183,6 +183,19 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+/// How the Browser tab's words start in a pty, which shows no pictures: off Linux it says first that there is no live browser.
+const FIRST_WORDS: &str = if cfg!(target_os = "linux") {
+    "This terminal cannot show"
+} else {
+    "The live browser works"
+};
+/// The part of [`FIRST_WORDS`] that a narrow column keeps whole.
+const FIRST: usize = if cfg!(target_os = "linux") {
+    "This terminal".len()
+} else {
+    "The live".len()
+};
+
 /// The Browser tab is opt-in (`panel.browserTab`, off by default): these tests click it, so the agent dir turns it on.
 pub(crate) fn browser_tab_on(h: &Harness) {
     let settings =
@@ -276,14 +289,13 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     );
     click(&mut term, browser, browser_row);
     term.wait_settled(std::time::Duration::from_millis(300));
-    term.send(b"p");
     term.send(b"u.zzz");
     term.wait_settled(std::time::Duration::from_millis(400));
     let screen = term.screen();
     let (_, column) = divider(&screen);
     assert!(
-        right_of(&screen, column).contains("u.zzz"),
-        "the URL row holds the typed URL with a file open in the main view:\n{}",
+        right_of(&screen, column).contains(FIRST_WORDS),
+        "the Browser tab is open with a file open in the main view:\n{}",
         ruler(&screen)
     );
     assert!(
@@ -314,14 +326,13 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     let (browser, browser_row) = tab_cell(&screen, ViewIcon::Browser);
     click(&mut term, browser, browser_row);
     term.wait_settled(std::time::Duration::from_millis(300));
-    term.send(b"p");
     term.send(b"u.zzz");
     term.wait_settled(std::time::Duration::from_millis(400));
     let screen = term.screen();
     let (_, column) = divider(&screen);
     assert!(
-        right_of(&screen, column).contains("u.zzz"),
-        "the URL row holds the typed URL:\n{}",
+        right_of(&screen, column).contains(FIRST_WORDS),
+        "the Browser tab is open:\n{}",
         ruler(&screen)
     );
     assert!(
@@ -528,18 +539,16 @@ fn a_rail_icon_opens_the_column_and_the_divider_then_resizes_that_view() {
         "the click opened the column on the Browser tab:\n{}",
         ruler(&screen)
     );
+    // The words of the tab's first line: as many as the column has room for.
     let hint = |screen: &str, column: u16| {
-        screen.lines().find(|line| line.contains("p/F6 url")).map_or_else(
-            || panic!("the Browser hint row is on the screen:\n{}", ruler(screen)),
-            |line| {
-                line.chars()
-                    .skip(usize::from(column))
-                    .collect::<String>()
-                    .trim_end()
-                    .chars()
-                    .count()
-            },
-        )
+        let column = right_of(screen, column);
+        column
+            .lines()
+            .find_map(|line| line.find(&FIRST_WORDS[..FIRST]).and_then(|at| line.get(at..)))
+            .map_or_else(
+                || panic!("the Browser tab says why it shows no page:\n{}", ruler(screen)),
+                |line| line.trim_end().chars().count(),
+            )
     };
     let narrow = hint(&screen, before);
     term.send(&mouse('M', 0, before, 10));

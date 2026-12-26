@@ -11,6 +11,10 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(unix)]
+use super::live;
+use super::live::Carrier;
+
 /// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, the pixel-mouse mode request
 /// (DECRQM `CSI ? 1016 $ p`), then DA1.
 pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
@@ -129,6 +133,49 @@ pub fn parse_reply(reply: &[u8]) -> Caps {
     }
 }
 
+/// How a picture's pixels may reach the terminal, as [`detect`] found: by shared memory or a file when the terminal read our
+/// probe there (it runs on this computer), else in the stream.
+pub fn carrier() -> Carrier {
+    CARRIER.get().copied().unwrap_or_default()
+}
+
+static CARRIER: OnceLock<Carrier> = OnceLock::new();
+
+/// The image ids of the two probes.
+const MEMORY_PROBE: u32 = 32;
+const FILE_PROBE: u32 = 33;
+
+/// Puts one pixel where a terminal on this computer can read it, in both ways, and returns the questions to the terminal and
+/// the files.
+#[cfg(unix)]
+fn ask_carriers() -> (Vec<u8>, Vec<std::path::PathBuf>) {
+    let processes = std::path::Path::new("/proc");
+    if processes.join("self").exists() {
+        let dirs = ["/dev/shm".into(), std::env::temp_dir()];
+        live::remove_left_behind(&dirs, |pid| processes.join(pid.to_string()).exists());
+    }
+    let (mut question, mut files) = (Vec::new(), Vec::new());
+    for (carrier, id) in [(Carrier::Memory, MEMORY_PROBE), (Carrier::File, FILE_PROBE)] {
+        if let Some((medium, name, path)) = live::write_shared(carrier, id, &[0; 3]) {
+            question.extend_from_slice(super::kitty::ask_named(id, medium, &name).as_bytes());
+            files.push(path);
+        }
+    }
+    (question, files)
+}
+
+/// The way the terminal said OK to, the fastest first.
+fn parse_carrier(reply: &[u8]) -> Carrier {
+    let ok = |id: u32| find(reply, format!("\x1b_Gi={id};OK").as_bytes()).is_some();
+    if ok(MEMORY_PROBE) {
+        Carrier::Memory
+    } else if ok(FILE_PROBE) {
+        Carrier::File
+    } else {
+        Carrier::Stream
+    }
+}
+
 /// The terminal's image capabilities, probed once per process. Run it while the terminal is in raw mode: in
 /// cooked mode the reply waits for a newline, the probe times out and the environment decides.
 pub fn detect() -> Caps {
@@ -139,6 +186,7 @@ pub fn detect() -> Caps {
             Some(reply) => {
                 PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
                 PIXEL_MOUSE.get_or_init(|| parse_pixel_mouse(&reply));
+                CARRIER.get_or_init(|| parse_carrier(&reply));
                 Caps {
                     color: hint.color,
                     truecolor: hint.truecolor,
@@ -185,6 +233,9 @@ fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
         .write(true)
         .open("/dev/tty")
         .ok()?;
+    // The questions about the carriers come first: the reply ends with the answer to the last one of `QUERY`.
+    let (carriers, files) = ask_carriers();
+    tty.write_all(&carriers).ok()?;
     tty.write_all(QUERY).ok()?;
     tty.flush().ok()?;
     let (tx, rx) = mpsc::channel();
@@ -192,7 +243,12 @@ fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
         // The receiver may have timed out already; the reply is then dropped.
         let _ = tx.send(read_reply(tty, LATE));
     });
-    match rx.recv_timeout(timeout) {
+    let answer = rx.recv_timeout(timeout);
+    for file in files {
+        // A terminal that read one may have removed it.
+        std::fs::remove_file(file).ok();
+    }
+    match answer {
         Ok(reply) if !reply.is_empty() => Some(reply),
         _ => None,
     }
@@ -236,6 +292,77 @@ fn query_tty(_timeout: Duration) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fastest_way_the_terminal_can_read_is_taken() {
+        assert_eq!(
+            parse_carrier(b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\"),
+            Carrier::Memory
+        );
+        assert_eq!(
+            parse_carrier(b"\x1b_Gi=32;EBADF:no\x1b\\\x1b_Gi=33;OK\x1b\\"),
+            Carrier::File
+        );
+        assert_eq!(parse_carrier(b"\x1b_Gi=31;OK\x1b\\"), Carrier::Stream);
+    }
+
+    /// A copy of this test on a terminal of its own, which the first one plays: it reads the probe where it was put, and
+    /// says that it can.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_on_this_computer_is_found_to_read_shared_memory() {
+        use std::io::{Read as _, Write as _};
+        const CHILD: &str = "SPIDAIR_TEST_CAPS";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(carrier(), Carrier::Stream, "until the terminal was asked");
+            assert!(detect().kitty);
+            assert_eq!(carrier(), Carrier::Memory);
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut child = std::process::Command::new("setsid")
+            .args(["--ctty", "--wait"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panel::image::caps::tests::a_terminal_on_this_computer_is_found_to_read_shared_memory",
+            ])
+            .env(CHILD, "1")
+            .env("TERM", "dumb")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("KITTY_WINDOW_ID")
+            .env_remove("HERDR_ENV")
+            .stdin(pty.slave)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut terminal = std::fs::File::from(pty.master);
+        let mut asked = Vec::new();
+        let mut chunk = [0; 4096];
+        while find(&asked, b"\x1b[c").is_none() {
+            let read = terminal.read(&mut chunk).unwrap();
+            asked.extend_from_slice(&chunk[..read]);
+        }
+        let asked = String::from_utf8_lossy(&asked).into_owned();
+        let name = asked
+            .split("t=s,s=1,v=1,S=3,i=32;")
+            .nth(1)
+            .unwrap()
+            .split('\x1b')
+            .next()
+            .unwrap();
+        let name = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, name).unwrap();
+        let memory = std::path::Path::new("/dev/shm").join(String::from_utf8(name).unwrap().trim_start_matches('/'));
+        assert_eq!(std::fs::read(&memory).unwrap(), [0; 3], "one pixel");
+        assert!(asked.contains("t=t,s=1,v=1,S=3,i=33;"), "{asked:?}");
+        // The terminal is not in raw mode here: the answer goes on with its line.
+        terminal
+            .write_all(b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\n")
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!memory.exists(), "the probe is gone");
+    }
 
     /// The reader waited in `read` for a reply that never came, and took every key typed from then on.
     #[cfg(unix)]

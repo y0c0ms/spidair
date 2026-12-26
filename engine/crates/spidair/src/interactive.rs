@@ -210,8 +210,11 @@ pub(crate) async fn run(
     // The swarm tool: its switches go to the command loop below, which sets the mode as `/swarm` does.
     let (swarm_tx, swarm_rx) = unbounded_channel();
     tools.push(Arc::new(spidair_subagents::swarm::SetSwarmModeTool::new(swarm_tx)));
+    let desk = panel
+        .browser_tab
+        .then(|| crate::browser_desk::DeskHost::new(crate::browser_desk::dir(config.dir().path()), ui_tx.clone()));
     // One browser for the top level: `browser_view` and the browser MCP tool share it, and the first MCP call starts it.
-    let browser = crate::browser_tool::shared_host(env.home().ok());
+    let browser = crate::browser_tool::shared_host(env.home().ok(), desk);
     tools.push(crate::browser_tool::tool(ui_tx.clone(), browser.clone()));
     crate::browser_tool::guard_browser_mcp(&mut tools, browser.clone());
     // `mcp__spidair__login`: the model signs the user in to an MCP server that needs OAuth (the user confirms, the

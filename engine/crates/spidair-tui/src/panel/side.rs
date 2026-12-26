@@ -40,7 +40,6 @@ pub(crate) use divider::{DIVIDER_COLS, divider_at};
 
 pub mod agents;
 pub mod board;
-pub mod browser;
 mod collapsed;
 pub mod diagrams;
 pub mod files;
@@ -49,6 +48,7 @@ mod header;
 pub mod icons;
 pub mod jobs;
 mod jobs_usage;
+pub mod live_browser;
 mod mouse;
 pub mod notes;
 mod panel_terminal;
@@ -282,6 +282,8 @@ pub enum ViewRequest {
     RunCommand(String),
     /// Copy this text to the clipboard (the notes tab's `y`, the edit pane's).
     CopyText(String),
+    /// Copy this text to the clipboard without a notice: a copy in the browser, which says nothing in any browser.
+    CopyQuietly(String),
     /// Show this subagent run's transcript in the main area, as a tab of its own (the Agents tab's Enter, a click on its
     /// row, or `o`): the run's id and the label its tab shows (its task label, see `panel::label::task_label`).
     OpenRun {
@@ -445,6 +447,11 @@ pub trait SideView: Any {
     /// Whether a sixel picture of the view moved or was removed, so the whole screen must be repainted once. `false` by
     /// default.
     fn take_full_repaint(&mut self) -> bool {
+        false
+    }
+    /// Whether the view's body is a picture that lies under the text (the browser's page). Then nothing may be written over it:
+    /// no slide brings another tab's text across it, and the `?` list takes it off the screen. `false` by default.
+    fn is_picture(&self) -> bool {
         false
     }
     /// Removes the view's images from the terminal, for a view that is not drawn. Does nothing by default.
@@ -1240,10 +1247,18 @@ impl SidePanel {
     fn chrome_hint(&self, takeover: bool) -> String {
         match (takeover, self.focused) {
             (true, _) if self.view_takes_esc() => HINT_INNER_ESC.to_owned(),
+            // A view that has Esc and the tab keys (the browser) names its own way back.
+            (true, true) if self.keeps_its_keys() => self.focused_hint(),
             (true, _) => HINT_TAKEN_OVER.to_owned(),
             (false, true) => self.focused_hint(),
             (false, false) => HINT.to_owned(),
         }
+    }
+
+    /// Whether the current view has Esc and `alt+1`..`alt+9` for itself and says which key gives them back.
+    fn keeps_its_keys(&self) -> bool {
+        self.active()
+            .is_some_and(|view| view.takes_alt_digits() && !view.key_help().is_empty())
     }
 
     /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
@@ -1443,6 +1458,13 @@ impl SidePanel {
             now,
             icons: self.icons,
         };
+        if self.help_open()
+            && let Some(view) = self.active_mut().filter(|view| view.is_picture())
+        {
+            view.hide_images();
+            self.draw_help(body, buf, theme);
+            return;
+        }
         match self.slide {
             Some(s) if s.from < self.views.len() => self.render_slide(s, body, buf, &cx),
             _ => self.render_active(body, buf, &cx),
@@ -1636,7 +1658,8 @@ impl SidePanel {
             let dir: i8 = if index > self.current { 1 } else { -1 };
             let from = self.current;
             self.current = index;
-            self.slide = (!self.low_motion).then_some(Slide { from, dir, start: now });
+            let picture = [from, index].iter().any(|i| self.views[*i].is_picture());
+            self.slide = (!self.low_motion && !picture).then_some(Slide { from, dir, start: now });
         }
         true
     }

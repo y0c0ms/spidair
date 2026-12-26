@@ -86,7 +86,12 @@ const TABS: [Tab; 9] = [
         digit: b'9',
         icon: ViewIcon::Browser,
         title: "Browser",
-        content: "Type a URL above",
+        // The pty shows no pictures; off Linux the tab says first that there is no live browser.
+        content: if cfg!(target_os = "linux") {
+            "This terminal cannot show"
+        } else {
+            "The live browser works"
+        },
     },
 ];
 

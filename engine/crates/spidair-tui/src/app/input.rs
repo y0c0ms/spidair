@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::plan::PlanRequest;
 use super::plan_tab::{self, PlanKey};
@@ -14,8 +14,7 @@ use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
 use crate::dialog::{Dialog, DialogOutcome, PlanChoice, Select, SelectItem};
-use crate::keys::{self, Action, PanelAction, PanelContext};
-use crate::panel::browser::BrowserView;
+use crate::keys::{self, Action};
 use crate::text::slice_or_empty;
 use crate::theme::Token;
 use crate::widgets::Level;
@@ -36,11 +35,10 @@ impl App {
     /// keyboard protocol passes such chords on (Cmd+C, Super+V): they type no letter, wherever the keys are. The browser
     /// view keeps them, since its page has shortcuts of its own.
     pub(super) fn is_foreign_chord(&self, key: KeyEvent) -> bool {
-        let foreign = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+        let foreign = [KeyModifiers::SUPER, KeyModifiers::HYPER, KeyModifiers::META];
         matches!(key.code, KeyCode::Char(_))
-            && key.modifiers.intersects(foreign)
+            && foreign.into_iter().any(|held| key.modifiers.contains(held))
             && self.keymap.action(key).is_none()
-            && !self.browser_takes_keys()
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
@@ -374,13 +372,11 @@ impl App {
         if self.edit_handoff.is_some() {
             return Some(AppCommand::ExternalEditor);
         }
-        self.browser_mut()
-            .and_then(BrowserView::take_open_request)
-            .map(AppCommand::OpenBrowser)
+        self.live_browser_wants()
     }
 
-    /// Pasted text: the edit pane while it edits (its `i`), else the overlay in front, else the focused browser view, else
-    /// the front dialog or the editor (a big paste is then offered as a file).
+    /// Pasted text: the edit pane while it edits (its `i`), else the browser or a box of the side column that has the keys, else the overlay in
+    /// front, else the front dialog or the editor (a big paste is then offered as a file).
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
         if self.edit.on_paste(text) {
             return None;
@@ -397,9 +393,6 @@ impl App {
         }
         if self.overlay_open() {
             return self.overlay_paste(text);
-        }
-        if self.browser_paste(text, now) {
-            return None;
         }
         self.paste_text(text, now)
     }
@@ -782,12 +775,6 @@ impl App {
             self.new_note(now);
             return true;
         }
-        if self.browser_takes_keys()
-            && key.modifiers == KeyModifiers::ALT
-            && matches!(key.code, KeyCode::Left | KeyCode::Right)
-        {
-            return self.browser_key(key, now);
-        }
         // The edit pane in the main area, while it has the keys. Alt-prefixed keys are the app's (and the panel's), so
         // alt+5 and alt+0 keep working with the pane focused. A dialog in front keeps them instead: the pane must not
         // type the `y` or `n` of its answer into the buffer (an unsaved buffer is exactly when one is asked).
@@ -805,9 +792,9 @@ impl App {
             // `App::side_mouse`) and the browser view come before the prompt, so a file open in the main area never
             // swallows the keys the operator means for the column. When neither takes it (no tab was chosen, no URL
             // line is live) it still reaches the prompt, as it always has.
-            return self.side_key(key, now) || self.browser_key(key, now) || self.run_key(key);
+            return self.side_key(key, now) || self.browser_key(key) || self.run_key(key);
         }
-        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key, now) || self.run_key(key)
+        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key) || self.run_key(key)
     }
 
     /// The edit pane's keys, while it has them (see [`App::app_key`]). True when the pane used `key`.
@@ -831,127 +818,6 @@ impl App {
         }
         self.edit.blur();
         self.last_escape = None;
-        true
-    }
-
-    /// Whether the browser view takes the keys: the Browser tab is drawn, no dialog is open, and its view or URL line has
-    /// the focus; or the URL line has it (it works without a stream, see [`App::url_bar_live`]).
-    pub(super) fn browser_takes_keys(&self) -> bool {
-        (self.browser_drawn() && self.dialogs.is_empty() && self.browser().is_some_and(BrowserView::has_focus))
-            || self.url_bar_focused()
-    }
-
-    /// Whether the browser's URL bar is live: the Browser tab is current in a drawn column. Unlike
-    /// [`App::browser_drawn`] it does not need a stream: the operator can type a URL with no browser running.
-    pub(super) fn url_bar_live(&self) -> bool {
-        // Collapsed, the column is the rail: it still has a width, but the browser is not drawn, and the picture
-        // rectangle of its last frame lies over the rail's icons (a click on them went to the page instead).
-        self.side_area.width > 0 && !self.side.collapsed() && self.side.current_id() == Some("browser")
-    }
-
-    /// Whether the URL line has the keys: the bar is live, no dialog is open, and the line is focused.
-    fn url_bar_focused(&self) -> bool {
-        self.dialogs.is_empty()
-            && self.side.current_id() == Some("browser")
-            && self.browser().is_some_and(BrowserView::url_focused)
-    }
-
-    /// The browser's keys. Ctrl+X stops the agent while it drives and resumes it while it is paused (also with the tab
-    /// hidden: a paused stream stays resumable). F6 focuses the URL line while the Browser tab is current, with or without
-    /// a stream; so does Ctrl+L, but only while the page view or the URL line has the keys (otherwise it stays `/model`;
-    /// in the URL line it does nothing). With the view or the URL line focused, every key goes to it except Ctrl+C,
-    /// which keeps its app meaning (quit); the URL line takes every key, so none reaches the page or the prompt. Esc
-    /// with pick mode on cancels it, whichever part has the focus. Alt+\ is never taken here (it is the side panel's
-    /// toggle). True when the browser took `key`.
-    pub(super) fn browser_key(&mut self, key: KeyEvent, now: Instant) -> bool {
-        if key.code == KeyCode::Char('\\') && key.modifiers.contains(KeyModifiers::ALT) {
-            return false;
-        }
-        if key.code == KeyCode::Esc
-            && self.dialogs.is_empty()
-            && self.browser_drawn()
-            && self.browser().is_some_and(BrowserView::picking)
-        {
-            if let Some(view) = self.browser_mut() {
-                view.cancel_pick();
-            }
-            self.send_browser(None);
-            return true;
-        }
-        let paused = self.browser().is_some_and(|b| b.pause_reason().is_some());
-        match keys::panel_action(key, PanelContext::Browser) {
-            Some(PanelAction::StopBrowser) if self.browser_drawn() || paused => {
-                self.stop_browser();
-                return true;
-            }
-            Some(PanelAction::FocusUrl)
-                if self.url_bar_live()
-                    && self.dialogs.is_empty()
-                    && (key.code == KeyCode::F(6) || self.browser_takes_keys()) =>
-            {
-                if let Some(view) = self.browser_mut() {
-                    view.focus_url();
-                }
-                return true;
-            }
-            // F6 with the Browser tab hidden or its column not drawn: show the tab and focus the URL line. The column
-            // appears on the next draw; the URL line takes keys before it (see `url_bar_focused`).
-            Some(PanelAction::FocusUrl)
-                if key.code == KeyCode::F(6) && self.dialogs.is_empty() && !self.url_bar_focused() =>
-            {
-                self.select_view("browser");
-                if let Some(view) = self.browser_mut() {
-                    view.focus_url();
-                }
-                self.dirty = true;
-                return true;
-            }
-            _ => {}
-        }
-        let app_key = matches!(self.keymap.action(key), Some(Action::Clear));
-        if !self.browser_takes_keys() || app_key {
-            return false;
-        }
-        let sent = self.browser_mut().and_then(|view| view.key(key, now));
-        self.send_browser(sent);
-        true
-    }
-
-    /// A mouse event over the browser column (not under a dialog): the view takes it when the pointer is on its header (the
-    /// buttons and the URL field work without a stream), in its picture, or when it releases or drags a press it began
-    /// in the picture. The pointer's moves update the header's hover and never count as taken. True when the view took
-    /// it.
-    pub(super) fn browser_mouse(&mut self, m: MouseEvent, now: Instant) -> bool {
-        let moved = m.kind == MouseEventKind::Moved;
-        if matches!(m.kind, MouseEventKind::Down(_)) {
-            let sent = self.browser_mut().and_then(|view| view.release_lost_press(now));
-            self.send_browser(sent);
-        }
-        let over = self.url_bar_live() && self.browser().is_some_and(|view| view.takes_mouse(m.column, m.row));
-        if !over {
-            if moved && let Some(view) = self.browser_mut() {
-                view.clear_hover();
-                self.dirty |= view.take_redraw();
-            }
-            return false;
-        }
-        let wheel = self.panel.wheel;
-        let Some(view) = self.browser_mut() else {
-            return false;
-        };
-        let sent = view.mouse(m, now, wheel);
-        self.dirty |= self.browser_mut().is_some_and(BrowserView::take_redraw);
-        self.send_browser(sent);
-        !moved
-    }
-
-    /// Pasted text while the browser column has the focus: to the page, or into the URL line. True when it took the text.
-    pub(super) fn browser_paste(&mut self, text: &str, now: Instant) -> bool {
-        if !self.browser_takes_keys() {
-            return false;
-        }
-        let sent = self.browser_mut().and_then(|view| view.paste(text, now));
-        self.send_browser(sent);
         true
     }
 

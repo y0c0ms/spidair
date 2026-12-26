@@ -1425,3 +1425,57 @@ fn a_key_to_a_hidden_tab_puts_it_on_the_strip() {
         p.hits
     );
 }
+
+/// A view whose body is a picture under the text (see [`SideView::is_picture`]).
+#[derive(Default)]
+struct Picture {
+    shown: bool,
+}
+
+impl SideView for Picture {
+    fn id(&self) -> &'static str {
+        "picture"
+    }
+    fn title(&self) -> &'static str {
+        "Picture"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Browser
+    }
+    fn is_picture(&self) -> bool {
+        true
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {
+        self.shown = true;
+    }
+    fn hide_images(&mut self) {
+        self.shown = false;
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[test]
+fn no_other_text_is_written_over_a_picture() {
+    let mut panel = SidePanel::new(vec![Box::new(Fake::new("text")), Box::new(Picture::default())], false);
+    let area = Rect::new(0, 0, 60, 20);
+    let draw = |panel: &mut SidePanel| {
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf, &Theme::default(), Instant::now());
+        panel.view::<Picture>().unwrap().shown
+    };
+    assert!(panel.select("picture"));
+    assert!(panel.slide.is_none(), "no text slides out over it");
+    assert!(draw(&mut panel));
+    panel.set_focused(true);
+    panel.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(!draw(&mut panel), "the key list has the body for itself");
+    panel.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(draw(&mut panel), "and the picture comes back");
+    assert!(panel.select("text"));
+    assert!(panel.slide.is_none(), "no text slides in over it");
+}

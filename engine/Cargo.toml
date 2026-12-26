@@ -35,6 +35,7 @@ spidair-approve = { path = "crates/spidair-approve" }
 spidair-lazy = { path = "crates/spidair-lazy" }
 spidair-loop = { path = "crates/spidair-loop" }
 spidair-browser-view = { path = "crates/spidair-browser-view" }
+spidair-desk = { path = "crates/spidair-desk" }
 spidair-ext = { path = "crates/spidair-ext" }
 spidair-extmgr = { path = "crates/spidair-extmgr" }
 ext-builtin = { path = "crates/ext/builtin" }
@@ -115,6 +116,9 @@ nix = { version = "0.32", default-features = false }
 vte = "0.15.0"
 base64 = "0.23.1"
 getrandom = "0.3.4"
+# The X11 protocol for the Browser tab's hidden display (spidair-desk, Linux only): pure Rust, no libxcb, MIT OR Apache-2.0;
+# its own unsafe code is behind a feature that stays off
+x11rb = { version = "0.14.0", default-features = false, features = ["damage", "randr", "xfixes", "xtest"] }
 flate2 = "1.1.11"
 # Anti-aliased rasteriser of the boot spider (spidair-tui boot::raster): pure Rust, BSD-3-Clause; no PNG codec
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std"] }

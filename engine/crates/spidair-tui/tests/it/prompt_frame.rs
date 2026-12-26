@@ -106,6 +106,7 @@ fn frame_input(v: &Value) -> FrameInput {
         jobs: 0,
         scrolled_up: bool_of(v, "scrolledUp"),
         stop_armed: false,
+        in_browser: false,
         keys_owner: match (bool_of(v, "paneKeys"), bool_of(v, "sideKeys")) {
             (true, _) => Some("editor".to_owned()),
             (false, true) => Some("side panel".to_owned()),
@@ -351,6 +352,7 @@ fn plain_input(model: &str) -> FrameInput {
         scrolled_up: false,
         stop_armed: false,
         keys_owner: None,
+        in_browser: false,
         feedback: false,
         quit_armed: false,
         usage: None,

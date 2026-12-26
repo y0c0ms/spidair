@@ -1672,6 +1672,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gethostname"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
+dependencies = [
+ "rustix",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3488,7 +3498,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4788,6 +4798,7 @@ dependencies = [
  "spidair-checkpoint",
  "spidair-compact",
  "spidair-config",
+ "spidair-desk",
  "spidair-ext",
  "spidair-extmgr",
  "spidair-guard",
@@ -4965,6 +4976,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "spidair-desk"
+version = "0.2.11"
+dependencies = [
+ "getrandom 0.3.4",
+ "nix 0.32.0",
+ "spidair-testkit",
+ "tempfile",
+ "thiserror 2.0.21",
+ "x11rb",
 ]
 
 [[package]]
@@ -5286,6 +5309,7 @@ dependencies = [
  "spidair-image",
  "tokio",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -5351,6 +5375,7 @@ dependencies = [
  "clipboard-win",
  "crossterm",
  "flate2",
+ "futures",
  "grep-regex",
  "grep-searcher",
  "ignore",
@@ -5374,6 +5399,7 @@ dependencies = [
  "spidair-boot",
  "spidair-browser-view",
  "spidair-budget",
+ "spidair-desk",
  "spidair-image",
  "spidair-loop",
  "spidair-plan",
@@ -5389,6 +5415,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-diff",
@@ -7161,6 +7188,23 @@ checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
 ]
+
+[[package]]
+name = "x11rb"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8885a854a8bfdf87a301e53e41b17c5f8f33639903131338b997b1eb614f44"
+dependencies = [
+ "gethostname",
+ "rustix",
+ "x11rb-protocol",
+]
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "xattr"

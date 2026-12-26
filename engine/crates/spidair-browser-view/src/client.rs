@@ -121,6 +121,20 @@ impl ViewClient {
         self.commands.send(ViewCommand::Resume).await.map_err(|_| Error::Closed)
     }
 
+    /// Tells the server that this viewer shows the browser's own window: it gets no frames, and the browser makes none.
+    pub async fn watch_window(&self) -> Result<()> {
+        self.commands.send(ViewCommand::Window).await.map_err(|_| Error::Closed)
+    }
+
+    /// Tells the server that the operator uses the browser's window himself now: the agent waits until
+    /// [`ViewClient::resume`].
+    pub async fn take_over(&self) -> Result<()> {
+        self.commands
+            .send(ViewCommand::TakeOver)
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
     /// Turns pick mode on or off: on, the page highlights the element under the pointer and the next click reports it as
     /// a [`ViewEvent::Picked`] (the page gets no click); off, it ends. Queued like stop and resume.
     pub async fn set_pick(&self, on: bool) -> Result<()> {

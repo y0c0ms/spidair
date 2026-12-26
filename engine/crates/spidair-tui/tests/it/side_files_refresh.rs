@@ -440,6 +440,19 @@ fn a_file_created_outside_any_tool_call_shows_when_the_tab_is_shown_again() {
     );
 }
 
+#[test]
+fn a_file_created_while_the_panel_was_hidden_shows_when_it_comes_back() {
+    let repo = Repo::new();
+    let mut app = app_in(&repo);
+    files_tab(&mut app);
+    assert!(wait_for(&mut app, "b.txt"), "the folder as it is");
+    key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
+    assert!(!shows(&mut app, "b.txt"), "hidden");
+    repo.write("c.txt", "new\n");
+    key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
+    assert!(wait_for(&mut app, "c.txt"), "{:?}", rows(&draw(&mut app)));
+}
+
 /// A conversation is open: the welcome screen's alt+1 to alt+3 are the side tabs' keys again (they resume sessions on
 /// the welcome).
 fn leave_welcome(app: &mut App) {

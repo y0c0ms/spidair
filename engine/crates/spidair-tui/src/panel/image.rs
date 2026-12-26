@@ -21,6 +21,7 @@ mod external;
 mod halfblock;
 mod kitty;
 mod layer;
+mod live;
 mod pending;
 mod scrolled;
 mod sixel;
@@ -36,10 +37,12 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 pub use caps::{
-    Caps, EnvHint, QUERY, detect, env_hint, parse_cell_size, parse_reply, pixel_mouse_supported, probed_cell_px,
+    Caps, EnvHint, QUERY, carrier, detect, env_hint, parse_cell_size, parse_reply, pixel_mouse_supported,
+    probed_cell_px,
 };
-pub use external::{open_in_system_viewer, write_temp_file};
+pub use external::{open_in_system_browser, open_in_system_viewer, write_temp_file};
 pub use layer::{Layer, Tile, TileKey};
+pub use live::{Carrier, Live};
 
 use crate::panel::cell::cell_px;
 use crate::panel::zoom;

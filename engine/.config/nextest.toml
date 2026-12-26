@@ -23,7 +23,7 @@ filter = 'binary_id(spidair::it) & (test(=night_sessions_truncate::every_byte_cu
 slow-timeout = { period = "60s", terminate-after = 7 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty|cache_switch_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|ui_tabs_e2e)::/)'
+filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty|cache_switch_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|ui_tabs_e2e|browser_tab_pty)::/)'
 test-group = 'pty'
 retries = 2
 
@@ -49,7 +49,7 @@ retries = 1
 # Hard limit for the child-process tests (the line mode and the cli runs, and the pty tests): a hang fails in about
 # 3 minutes (60 s period, terminated after 3 periods) instead of holding the run. Same on Windows (Wine) and native.
 [[profile.default.overrides]]
-filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|ui_tabs_e2e)::/))'
+filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|ui_tabs_e2e|browser_tab_pty)::/))'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The Windows console tests (windows_console.rs, Windows only): the engine runs on a console the test allocates and

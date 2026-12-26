@@ -16,6 +16,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 #[cfg(unix)]
@@ -35,6 +36,7 @@ use nix::unistd::Pid;
 use spidair_browser_view::{DaemonInfo, ViewClient, ViewEvent, read_daemon_info};
 use spidair_proctree::ProcessTree;
 
+use crate::browser_desk::DeskHost;
 use crate::browser_lookup::{self, Lookup};
 use crate::panel_host;
 
@@ -50,6 +52,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const HELLO_WAIT: Duration = Duration::from_secs(2);
 /// The session protocol this host speaks: 2 adds input and navigation. A daemon whose `hello` says less is stale.
 pub(crate) const SESSION_PROTOCOL: u32 = 2;
+/// The file in the profile that names the extension's worker script last started on it (see [`drop_old_worker`]).
+const WORKER_MARKER: &str = "spidair-extension-worker";
 
 /// The Chromium flags, one list. Headless, no window, no debugging port (never `--remote-debugging-port`). The user-data
 /// dir, the extension and `about:blank` are added by [`chromium_args`].
@@ -131,6 +135,11 @@ pub(crate) enum Output {
 pub(crate) trait Process: Send + Sync {
     /// Whether the process has exited (it is reaped then).
     fn has_exited(&mut self) -> bool;
+    /// Asks the process to end by itself (Chromium then saves its tabs and cookies). False where that is
+    /// not possible.
+    fn ask_to_end(&mut self) -> bool {
+        false
+    }
     /// Sends the kill signal; the caller waits for the exit with [`has_exited`](Self::has_exited).
     fn force_kill(&mut self);
     /// SIGKILL to the process group the process led at spawn (its helpers). Called after the main process is stopped.
@@ -181,6 +190,9 @@ impl Spawner for OsSpawner {
         // The tree is built immediately after the spawn (no await in between), before the child can start a grandchild.
         let pid = child.id();
         let tree = ProcessTree::assign(Some(pid));
+        // Also when spidair is killed or its terminal is closed, nothing it started stays behind.
+        #[cfg(unix)]
+        let watch = spidair_desk::Watch::over(pid, 0).ok();
         // The child leads its own group (see `process_group(0)` above), so its pid is the group id.
         #[cfg(unix)]
         let group = i32::try_from(pid).ok();
@@ -188,6 +200,8 @@ impl Spawner for OsSpawner {
             child,
             #[cfg(unix)]
             group,
+            #[cfg(unix)]
+            _watch: watch,
             tree,
         }));
         started().push(Arc::downgrade(&child));
@@ -211,11 +225,17 @@ pub(crate) fn stop_started() {
     for child in all.iter().filter_map(Weak::upgrade) {
         kill_blocking(Box::new(child));
     }
+    // After the browser on it.
+    crate::browser_desk::end_started();
 }
 
 impl Process for Arc<Mutex<ChildProcess>> {
     fn has_exited(&mut self) -> bool {
         self.lock().unwrap_or_else(PoisonError::into_inner).has_exited()
+    }
+
+    fn ask_to_end(&mut self) -> bool {
+        self.lock().unwrap_or_else(PoisonError::into_inner).ask_to_end()
     }
 
     fn force_kill(&mut self) {
@@ -234,6 +254,8 @@ struct ChildProcess {
     /// Windows the tree is the only end of the tree.
     #[cfg(unix)]
     group: Option<i32>,
+    #[cfg(unix)]
+    _watch: Option<spidair_desk::Watch>,
     /// The child's process tree. On Windows a live Job Object: dropping the child clears `KILL_ON_JOB_CLOSE`, so what
     /// it started keeps running. On unix a no-op.
     tree: ProcessTree,
@@ -242,6 +264,12 @@ struct ChildProcess {
 impl Process for ChildProcess {
     fn has_exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    #[cfg(unix)]
+    fn ask_to_end(&mut self) -> bool {
+        self.group
+            .is_some_and(|pid| nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok())
     }
 
     fn force_kill(&mut self) {
@@ -359,6 +387,8 @@ pub(crate) struct BrowserHost {
     probe: Box<dyn PortProbe>,
     chromium: Option<Box<dyn Process>>,
     daemon: Option<Box<dyn Process>>,
+    /// The hidden display Chromium runs on when the Browser tab is on; without it Chromium runs headless.
+    desk: Option<DeskHost>,
 }
 
 impl BrowserHost {
@@ -375,14 +405,62 @@ impl BrowserHost {
             probe,
             chromium: None,
             daemon: None,
+            desk: None,
         }
+    }
+
+    /// Runs the browser on `desk`, where the Browser tab shows it.
+    #[must_use]
+    pub(crate) fn on_desk(mut self, desk: DeskHost) -> Self {
+        self.desk = Some(desk);
+        self
+    }
+
+    /// Shows the browser in the Browser tab: its display and Chromium on it, which need nothing of the agent's side. Returns
+    /// whether Chromium was started now; `None` when there is no display (the tab then says what is missing, and the agent
+    /// gets its browser headless).
+    fn show(&mut self) -> Result<Option<bool>, String> {
+        let taken = self.chromium.is_none() && profile_in_use(&self.config.profile).is_some();
+        let Some(desk) = &mut self.desk else {
+            return Ok(None);
+        };
+        if let Err(why) = desk.ensure(taken) {
+            desk.failed(why);
+            return Ok(None);
+        }
+        let runs = self.chromium.as_mut().is_some_and(|child| !child.has_exited());
+        // A browser with no window left (the operator closed the last one) gets a new one.
+        let start = !(taken || runs && desk.has_window());
+        if start {
+            let started = self.check_binary().and_then(|()| self.spawn_chromium());
+            if let (Err(why), Some(desk)) = (&started, &self.desk) {
+                desk.failed(why.clone());
+            }
+            started?;
+        }
+        if let Some(desk) = &self.desk {
+            desk.show();
+        }
+        Ok(Some(start))
     }
 
     /// Makes the browser and the daemon run, and returns the daemon's view port and token. A running daemon is reused;
     /// a running Chromium is kept. When this call fails, what it started is stopped again.
     pub(crate) async fn open(&mut self) -> Result<Opened, String> {
+        let shown = self.show()?;
         if let Some(message) = &self.config.setup_error {
             return Err(message.clone());
+        }
+        if let Some(chromium_started) = shown {
+            let (info, daemon_started) = self.ensure_daemon().await?;
+            if let (true, Some(desk)) = (chromium_started || daemon_started, &self.desk) {
+                desk.follow_agent(info.clone());
+            }
+            return Ok(Opened {
+                info,
+                chromium_started,
+                daemon_started,
+            });
         }
         let chromium_running = self.chromium.as_mut().is_some_and(|child| !child.has_exited());
         if !chromium_running {
@@ -401,6 +479,10 @@ impl BrowserHost {
             }
             return Err(message);
         }
+        if let (true, Some(desk)) = (!chromium_running || daemon_started, &self.desk) {
+            // The tab cannot show the page, and offers its address.
+            desk.follow_agent(info.clone());
+        }
         Ok(Opened {
             info,
             chromium_started: !chromium_running,
@@ -415,18 +497,16 @@ impl BrowserHost {
         if let Some(child) = self.chromium.take() {
             stop_process(child).await;
         }
+        if let Some(desk) = &mut self.desk {
+            desk.end();
+        }
     }
 
     /// Refuses before anything starts: the Chromium binary and the extension dir must exist, and the profile must not be
     /// in use by a live Chromium.
     fn check_chromium(&self) -> Result<(), String> {
+        self.check_binary()?;
         let config = &self.config;
-        if !config.chromium.is_file() {
-            return Err(format!(
-                "Chromium is not at {}. Install it there, or set SPIDAIR_CHROMIUM to the binary.",
-                config.chromium.display()
-            ));
-        }
         if !config.extension.is_dir() {
             return Err(format!(
                 "The browser extension is not at {}. Build the BrowserMCP fork (pnpm build), or set \
@@ -444,16 +524,39 @@ impl BrowserHost {
         Ok(())
     }
 
-    /// Starts Chromium on the dedicated profile, headless, with the extension.
+    fn check_binary(&self) -> Result<(), String> {
+        if self.config.chromium.is_file() {
+            return Ok(());
+        }
+        Err(format!(
+            "Chromium is not at {}. Install it there, or set SPIDAIR_CHROMIUM to the binary.",
+            self.config.chromium.display()
+        ))
+    }
+
+    /// Starts Chromium on the dedicated profile with the extension: on the hidden display when it runs, else headless.
     fn spawn_chromium(&mut self) -> Result<(), String> {
         let config = &self.config;
         create_private_dir(&config.profile)?;
-        let args = chromium_args(&config.profile, &config.extension);
+        drop_old_worker(&config.profile, &config.extension);
+        let on_desk = self
+            .desk
+            .as_ref()
+            .and_then(|desk| desk.launch(&config.chromium, &config.profile, &config.extension));
+        let (program, args) = on_desk.unwrap_or_else(|| {
+            (
+                config.chromium.clone(),
+                chromium_args(&config.profile, &config.extension),
+            )
+        });
         let child = self
             .spawner
-            .spawn(&config.chromium, &args, Output::Log(config.log.clone()))
+            .spawn(&program, &args, Output::Log(config.log.clone()))
             .map_err(|e| format!("Chromium did not start ({}): {e}", config.chromium.display()))?;
-        self.chromium = Some(child);
+        // A Chromium that still runs without a window opens the new one itself, and the process started here ends.
+        if self.chromium.as_mut().is_none_or(|child| child.has_exited()) {
+            self.chromium = Some(child);
+        }
         Ok(())
     }
 
@@ -544,14 +647,24 @@ impl Drop for BrowserHost {
         for child in [self.chromium.take(), self.daemon.take()].into_iter().flatten() {
             kill_blocking(child);
         }
+        if let Some(desk) = &mut self.desk {
+            desk.end();
+        }
     }
 }
 
 /// Kills a process spidair started (unless it already exited), then waits up to [`STOP_WAIT`] for the exit. Then its
 /// process group is killed, even when the main process had exited on its own (its helpers may still run).
 async fn stop_process(mut child: Box<dyn Process>) {
-    if !child.has_exited() {
-        child.force_kill();
+    for asked in [true, false] {
+        if child.has_exited() {
+            break;
+        }
+        if !asked {
+            child.force_kill();
+        } else if !child.ask_to_end() {
+            continue;
+        }
         let deadline = Instant::now() + STOP_WAIT;
         while Instant::now() < deadline && !child.has_exited() {
             tokio::time::sleep(POLL).await;
@@ -562,8 +675,15 @@ async fn stop_process(mut child: Box<dyn Process>) {
 
 /// The blocking form of [`stop_process`], for the drop of the host.
 fn kill_blocking(mut child: Box<dyn Process>) {
-    if !child.has_exited() {
-        child.force_kill();
+    for asked in [true, false] {
+        if child.has_exited() {
+            break;
+        }
+        if !asked {
+            child.force_kill();
+        } else if !child.ask_to_end() {
+            continue;
+        }
         let deadline = Instant::now() + STOP_WAIT;
         while Instant::now() < deadline && !child.has_exited() {
             std::thread::sleep(POLL);
@@ -589,6 +709,28 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     builder
         .create(dir)
         .map_err(|e| format!("The browser profile {} could not be created: {e}", dir.display()))
+}
+
+/// Makes Chromium run the extension that is there. It keeps a copy of the extension's worker script in the profile and runs
+/// that one, also after the files changed and with another version in the manifest (measured with Chromium 156), so a
+/// rebuilt fork went on with its old code. When the script is not the one last started on this profile, the copies are
+/// removed: `Default/Service Worker`, which Chromium makes anew. The pairing is not in there (`Local Extension Settings`).
+/// A failure leaves things as they were, and the next start tries again.
+fn drop_old_worker(profile: &Path, extension: &Path) {
+    let Ok(script) = fs::read(extension.join("background.js")) else {
+        return;
+    };
+    let mut hasher = DefaultHasher::new();
+    script.hash(&mut hasher);
+    let now = format!("{:016x}", hasher.finish());
+    let marker = profile.join(WORKER_MARKER);
+    if fs::read_to_string(&marker).is_ok_and(|last| last == now) {
+        return;
+    }
+    let removed = fs::remove_dir_all(profile.join("Default").join("Service Worker"));
+    if removed.is_ok() || removed.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        fs::write(marker, now).ok();
+    }
 }
 
 #[cfg(test)]
@@ -918,6 +1060,36 @@ mod tests {
         assert_eq!(spawner.killed().len(), 2, "a stopped process is not killed twice");
     }
 
+    #[test]
+    fn a_changed_extension_drops_the_worker_chromium_kept_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (profile, extension) = (dir.path().join("profile"), dir.path().join("ext"));
+        let worker = profile.join("Default/Service Worker/ScriptCache");
+        let pairing = profile.join("Default/Local Extension Settings");
+        for path in [&worker, &pairing, &extension] {
+            fs::create_dir_all(path).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let script = |text: &str| fs::write(extension.join("background.js"), text).unwrap_or_else(|e| panic!("{e}"));
+        script("old");
+        drop_old_worker(&profile, &extension);
+        assert!(
+            !worker.exists(),
+            "nothing says which script that worker is from: it goes"
+        );
+        fs::create_dir_all(&worker).unwrap_or_else(|e| panic!("{e}"));
+        drop_old_worker(&profile, &extension);
+        assert!(worker.exists(), "the same extension keeps its worker");
+        script("new");
+        drop_old_worker(&profile, &extension);
+        assert!(!worker.exists(), "a rebuilt one does not");
+        script("newer");
+        drop_old_worker(&profile, &extension);
+        fs::create_dir_all(&worker).unwrap_or_else(|e| panic!("{e}"));
+        drop_old_worker(&profile, &extension);
+        assert!(worker.exists(), "a start without a worker counts too");
+        assert!(pairing.exists(), "the pairing stays");
+    }
+
     #[tokio::test]
     async fn a_second_open_keeps_the_running_chromium_and_reuses_the_daemon() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -1212,6 +1384,71 @@ mod tests {
 
         let after = poll_members(group, Duration::from_secs(5), <[u32]>::is_empty).await;
         assert!(after.is_empty(), "no process of group {group} is left: {after:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_browser_is_asked_first_so_it_can_save_its_tabs() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (pid_file, saved) = (dir.path().join("pgid"), dir.path().join("saved"));
+        let script = format!(
+            "trap 'echo tabs > {}; exit' TERM; echo $$ > {}; while :; do sleep 0.05; done",
+            saved.display(),
+            pid_file.display()
+        );
+        let child = OsSpawner
+            .spawn(Path::new("/bin/sh"), &["-c".to_owned(), script], Output::Null)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _guard = GroupGuard(read_group_id(&pid_file).await);
+        stop_process(child).await;
+        assert_eq!(fs::read_to_string(saved).unwrap_or_default(), "tabs\n");
+    }
+
+    /// A process that only ends when it is killed.
+    struct Deaf(bool);
+
+    impl Process for Deaf {
+        fn has_exited(&mut self) -> bool {
+            self.0
+        }
+        fn force_kill(&mut self) {
+            self.0 = true;
+        }
+        fn kill_group(&mut self) {}
+    }
+
+    /// A process that cannot be asked to end is killed without a wait for it to do so.
+    #[tokio::test]
+    async fn a_process_that_cannot_be_asked_is_killed_at_once() {
+        let begun = Instant::now();
+        stop_process(Box::new(Deaf(false))).await;
+        kill_blocking(Box::new(Deaf(false)));
+        assert!(begun.elapsed() < STOP_WAIT, "{:?}", begun.elapsed());
+    }
+
+    /// The same at the engine's exit; a browser that does not listen is killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exit_asks_the_browser_first_and_waits_no_longer_than_it_must() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let saved = dir.path().join("saved");
+        let save = format!("sleep 0.3; echo tabs > {}; exit", saved.display());
+        for (name, trap) in [("listens", save.as_str()), ("deaf", "")] {
+            let pid_file = dir.path().join(name);
+            let script = format!(
+                "trap '{trap}' TERM; echo $$ > {}; while :; do sleep 0.05; done",
+                pid_file.display()
+            );
+            let child = OsSpawner
+                .spawn(Path::new("/bin/sh"), &["-c".to_owned(), script], Output::Null)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let group = read_group_id(&pid_file).await;
+            let _guard = GroupGuard(group);
+            kill_blocking(child);
+            let left = poll_members(group, Duration::from_secs(5), <[u32]>::is_empty).await;
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+        assert_eq!(fs::read_to_string(saved).unwrap_or_default(), "tabs\n");
     }
 
     /// The group id `sh` wrote to `file` (a number), polled for up to 5 s.
