@@ -4,7 +4,7 @@
 //! on the file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 /// Atomic replace of `dir/file`: write `<file>.<pid>.tmp`, then rename it over the target, so a reader never sees a
@@ -19,6 +19,31 @@ fn write_atomic(dir: &Path, file: &str, pid: u32, contents: &str) -> io::Result<
     let tmp = dir.join(format!("{file}.{pid}.tmp"));
     fs::write(&tmp, contents)?;
     fs::rename(&tmp, &path)
+}
+
+/// [`write_pane_file`] for what only the user may read: the file, and the directory if it is made here.
+pub(crate) fn write_private_file(dir: &Path, file: &str, pid: u32, contents: &str) {
+    let _ = write_private(dir, file, pid, contents);
+}
+
+fn write_private(dir: &Path, file: &str, pid: u32, contents: &str) -> io::Result<()> {
+    let mut make = fs::DirBuilder::new();
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    make.recursive(true).create(dir)?;
+    let tmp = dir.join(format!("{file}.{pid}.tmp"));
+    // One left by a crash may have another mode.
+    let _ = fs::remove_file(&tmp);
+    options
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?
+        .write_all(contents.as_bytes())?;
+    fs::rename(&tmp, dir.join(file))
 }
 
 /// Removes `dir/file`. A missing file is not an error.
