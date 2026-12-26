@@ -1,0 +1,20 @@
+---
+source: crates/spidair-tui/src/panel/side/notes_tests.rs
+expression: "screen(&render(&mut view, width, 16))"
+---
+/home/op/projects/spidair-dev…
+──────────────────────────────
++ new note
+today
+▎o paste this into the pr… now
+ o buy oat milk            now
+this week
+ o tidy the panel           2d
+older
+ x ship the notes tab       8d
+
+
+
+
+n new · enter open · d delete…
+/ filter · j/k move · g/G ends
