@@ -741,3 +741,71 @@ fn loop_runs_its_rounds_and_stops_at_the_count() {
         "the loop prompt carries the operator's text: {first}"
     );
 }
+
+/// `/share` on the real binary with a stand-in for `gh`: what goes out is on the screen first, Enter at the question uploads
+/// nothing, and a yes uploads the conversation on screen without the prompt that was taken back.
+#[test]
+fn share_shows_what_goes_out_and_uploads_it_only_on_a_yes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    /// Keys typed within a second of the last ones go to the prompt, not to a question that just opened.
+    const HOLD: Duration = Duration::from_millis(1300);
+    let h = Harness::new(vec![
+        Reply::Text("First answer".into()),
+        Reply::Text("Second answer".into()),
+    ]);
+    let bin = h.root.path().join("bin");
+    let uploaded = h.root.path().join("uploaded.html");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\ncp \"$4\" {}\necho https://gist.example/abc\n",
+        uploaded.display()
+    );
+    std::fs::write(bin.join("gh"), script).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let mut term = h.spawn(&[], &[("PATH", &path)]);
+    term.wait_for(READY);
+    term.type_line("taken-back-words");
+    term.wait_for("First answer");
+    term.type_line("/revert");
+    term.wait_for("Reverted to before your last prompt");
+    // The text is back in the editor: ctrl+u empties it.
+    term.send(b"\x15");
+    h.mock.expect_bust("the first prompt was taken back");
+    term.type_line("what stays");
+    term.wait_for("Second answer");
+
+    term.type_line("/share");
+    term.wait_for("What /share uploads");
+    let shown = term.screen();
+    assert!(shown.contains("You") && shown.contains("Second answer"), "{shown}");
+    assert!(!shown.contains("taken-back-words"), "{shown}");
+    thread::sleep(HOLD);
+    term.send(ESC);
+    term.wait_for("Upload this conversation?");
+    assert!(!uploaded.exists(), "nothing goes out before the answer");
+    thread::sleep(HOLD);
+    term.send(ENTER);
+    term.wait_for("nothing was uploaded");
+    assert!(!uploaded.exists());
+
+    term.type_line("/share");
+    term.wait_for("What /share uploads");
+    thread::sleep(HOLD);
+    term.send(ESC);
+    term.wait_for("Upload this conversation?");
+    thread::sleep(HOLD);
+    term.send(b"y");
+    term.wait_for("https://gist.example/abc");
+    let page = std::fs::read_to_string(&uploaded).unwrap();
+    assert!(page.contains("what stays") && page.contains("Second answer"), "{page}");
+    assert!(
+        !page.contains("taken-back-words") && !page.contains("First answer"),
+        "{page}"
+    );
+    assert!(
+        !page.contains("&lt;workspace&gt;"),
+        "the brief the engine added is not the user's text: {page}"
+    );
+    term.quit();
+}

@@ -160,6 +160,7 @@ mod rpc_mode;
 mod send;
 mod session_folder;
 mod session_lookup;
+mod session_page;
 mod settings_rows;
 mod settings_voice;
 mod setup;
