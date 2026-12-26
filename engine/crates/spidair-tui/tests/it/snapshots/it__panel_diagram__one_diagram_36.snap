@@ -13,6 +13,6 @@ expression: screen(&rows)
 ┃                             │
 ┃                             │
 ┃                             │
-┃ ←/→ other diagrams · …           ▸
+┃ [-] [+] [fit] ←/→ other diagrams ▸
 ┃ ──────────────────────────────────
 ┃ alt+0 settings · alt+1-9 tabs · …
