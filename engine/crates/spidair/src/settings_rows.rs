@@ -8,7 +8,8 @@
 //!
 //! The web search providers are the one group read from `web-search.json`, the file both engines route through, so a
 //! change is saved there and not in settings.json. The subagent limits and the skill injection are read from other
-//! files, and the secret guard and the status line's other keys are not wired: none of them has a row.
+//! files, and the status line's other keys are not wired: none of them has a row. The secret guard's row is added by the
+//! host (`guard_settings::row`), which knows the folder it is judged in.
 
 use std::path::Path;
 

@@ -23,11 +23,22 @@ const FILES: [&str; 4] = ["models.json", "models-store.json", "settings.json", "
 pub(crate) struct AgentFiles {
     dir: PathBuf,
     home: Option<PathBuf>,
+    /// Config files outside the agent dir that may loosen the command guard (see [`AgentFiles::protect`]).
+    also: Vec<PathBuf>,
 }
 
 impl AgentFiles {
     pub(crate) fn new(dir: PathBuf, home: Option<PathBuf>) -> Self {
-        Self { dir, home }
+        Self {
+            dir,
+            home,
+            also: Vec::new(),
+        }
+    }
+
+    /// Counts `files` as the agent's own too.
+    pub(crate) fn protect(&mut self, files: Vec<PathBuf>) {
+        self.also.extend(files.into_iter().map(|file| normalize(&file)));
     }
 
     /// `text` with `$HOME`, `${HOME}` and a leading `~` replaced by the home directory (when there is one).
@@ -78,7 +89,8 @@ impl AgentFiles {
     fn is_in_text(&self, text: &str) -> bool {
         let text = self.expand(text);
         let dir = self.dir.display().to_string();
-        FILES.iter().any(|f| text.contains(&format!("{dir}/{f}")))
+        let also = |file: &PathBuf| text.contains(&file.display().to_string());
+        FILES.iter().any(|f| text.contains(&format!("{dir}/{f}"))) || self.also.iter().any(also)
     }
 
     /// Whether `path` is one of the files, also through a link.
@@ -87,7 +99,15 @@ impl AgentFiles {
         let dir = normalize(&self.dir);
         let named = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         let listed = path.parent() == Some(dir.as_path()) && FILES.iter().any(|file| may_be(named, file));
-        listed || real(&path).is_some_and(|path| FILES.iter().any(|f| real(&dir.join(f)).as_ref() == Some(&path)))
+        let also = |file: &PathBuf| {
+            let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            path.parent() == file.parent() && may_be(named, name)
+        };
+        if listed || self.also.iter().any(also) {
+            return true;
+        }
+        let files = FILES.iter().map(|file| dir.join(file)).chain(self.also.iter().cloned());
+        real(&path).is_some_and(|path| files.into_iter().any(|file| real(&file).as_ref() == Some(&path)))
     }
 
     /// Whether a command that is not read-only changes one of the files by the word `named`: it names the file, or the
@@ -103,7 +123,8 @@ impl AgentFiles {
         let head = named.head.as_str();
         named.paths.iter().any(|path| {
             let whole = path == &normalize(&self.dir);
-            let above = path.file_name().is_some() && self.dir.starts_with(path);
+            let inside = self.dir.starts_with(path) || self.also.iter().any(|file| file.starts_with(path));
+            let above = path.file_name().is_some() && inside;
             self.holds(path) || (whole && named.last && COPIERS.contains(&head)) || (above && MOVERS.contains(&head))
         })
     }
@@ -349,6 +370,56 @@ mod tests {
         let command =
             "cd /w; python3 - <<'E'\np = '~/.config/spidair/agent/settings.json'\nopen('a.rs','w').write(p)\nE";
         assert!(touches("bash", &json!({"command": command}), "/w"));
+    }
+
+    #[test]
+    fn a_protected_config_file_is_an_agent_file() {
+        let mut files = files();
+        files.protect(vec![PathBuf::from("/home/u/.config/spidair/./user-settings.json")]);
+        let changes = |tool: &str, args: Value| changes_file(&files, Path::new("/w"), &classify(tool, &args));
+        for path in [
+            "~/.config/spidair/user-settings.json",
+            "/home/u/.config/spidair/user-set*.json",
+        ] {
+            assert!(changes("write", json!({ "path": path })), "{path}");
+        }
+        for command in [
+            "echo x > ~/.config/spidair/user-settings.json",
+            "sed -i s/block/off/ $HOME/.config/spidair/user-settings.json",
+            "python3 -c \"open('/home/u/.config/spidair/user-settings.json','w')\"",
+            "cd ~/.config/spidair && echo x > user-settings.json",
+            "mv /tmp/x ~/.config/spidair/user-settings.json",
+            "rm -r ~/.config/spidair",
+        ] {
+            assert!(changes("bash", json!({ "command": command })), "{command}");
+        }
+        assert!(!changes("write", json!({"path": "~/.config/spidair/notes.json"})));
+        assert!(!changes("write", json!({"path": "/w/user-settings.json"})));
+        assert!(!changes(
+            "bash",
+            json!({"command": "cat ~/.config/spidair/user-settings.json"})
+        ));
+        assert!(!changes("bash", json!({"command": "echo x > notes.txt"})));
+        assert!(
+            !touches("write", &json!({"path": "~/.config/spidair/user-settings.json"}), "/w"),
+            "unprotected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_file_is_known_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("user-settings.json");
+        std::fs::write(&own, "{}").unwrap();
+        std::os::unix::fs::symlink(&own, dir.path().join("link")).unwrap();
+        let mut files = AgentFiles::new(dir.path().join("agent"), None);
+        files.protect(vec![own]);
+        assert!(changes_file(
+            &files,
+            dir.path(),
+            &classify("edit", &json!({"path": "link"}))
+        ));
     }
 
     #[test]

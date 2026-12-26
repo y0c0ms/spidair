@@ -838,6 +838,10 @@ pub(crate) fn build_with(
     // A subagent child (spawn depth above 0) may not start a whole test suite (`test.unfiltered-suite`).
     let child = crate::subagents::spawn_depth(env) > 0;
     let command = composed_hook(cwd, child, approver, approval, inbox, checkpoints);
+    // The secret guard's settings, and once what is wrong with their files.
+    for problem in crate::guard_settings::follow(&command, env, cwd) {
+        spidair_types::startup_notice(&problem);
+    }
     let (guard, hook_tools) = wrap(Arc::clone(&command) as Arc<dyn ToolHook>)?;
     extra.extend(hook_tools);
     let settings = config.settings();

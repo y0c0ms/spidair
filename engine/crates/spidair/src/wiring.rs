@@ -418,6 +418,11 @@ impl Wiring {
         }
     }
 
+    /// Puts the secret guard's settings in force again (the Settings tab changed them); what is wrong with their files.
+    pub(crate) fn follow_secret_guard(&self, env: &Env, cwd: &Path) -> Vec<String> {
+        crate::guard_settings::follow(&self.command, env, cwd)
+    }
+
     /// Moves the run's hooks to the workspace `cwd`: the command guard's checks, the hook commands' directory and the
     /// verify command's. Called when a session of another folder is opened in this run.
     pub(crate) fn set_cwd(&self, cwd: &Path) {
@@ -550,6 +555,49 @@ mod tests {
             .iter()
             .filter_map(std::env::var_os)
             .any(|dir| PathBuf::from(dir).join("Git").join("bin").join("bash.exe").is_file())
+    }
+
+    /// The Settings tab saves the guard's mode and calls this: the run's own command guard obeys the file as it is now, and what
+    /// is wrong with it comes back to be shown.
+    #[test]
+    fn the_runs_guard_follows_the_settings_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".config/spidair/user-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let env = Env::fixed([
+            ("HOME", dir.path().display().to_string()),
+            ("SPIDAIR_CONFIG", dir.path().join("none.json").display().to_string()),
+        ]);
+        let command = spidair::guard::guard_hook(dir.path());
+        let wiring = Wiring::new(Parts {
+            screen: None,
+            hooks: HooksConfig::default(),
+            cwd: dir.path().to_path_buf(),
+            session_id: "s".into(),
+            plan_on: false,
+            guard: command.clone(),
+            command,
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: no_verify(),
+        });
+        let reads_a_secret = || {
+            let args = json!({"command": "cat .env"});
+            wiring.tool_hook.before("bash", &args).is_ok()
+        };
+        assert!(!reads_a_secret(), "block is the default");
+        std::fs::write(&file, r#"{"secret-guard": {"mode": "redact"}}"#).unwrap();
+        assert_eq!(wiring.follow_secret_guard(&env, dir.path()), Vec::<String>::new());
+        assert!(reads_a_secret(), "redact lets it run");
+        std::fs::write(&file, "{ broken").unwrap();
+        let problems = wiring.follow_secret_guard(&env, dir.path());
+        assert!(
+            problems.len() == 1 && problems[0].contains("user-settings.json"),
+            "{problems:?}"
+        );
+        assert!(!reads_a_secret(), "a broken file blocks again");
     }
 
     #[test]

@@ -25,4 +25,4 @@ pub use command::{
 pub use gitleaks::rules_compiled;
 pub use redact::Redactor;
 pub use sent::SentMessages;
-pub use settings::{GuardSettings, Mode};
+pub use settings::{GuardSettings, Mode, may_loosen};

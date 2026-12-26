@@ -63,6 +63,7 @@ use crate::settings_rows::{self, SessionValues};
 use crate::edit_baseline::EditBaselineHook;
 use crate::ext_screen::Ext;
 use crate::footer_data;
+use crate::guard_settings;
 use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
@@ -1148,6 +1149,12 @@ impl Controls {
                 if saved.is_ok() {
                     self.send_icon_mode();
                 }
+                // The secret guard follows its settings at once, whichever user setting was saved.
+                let follow = |wiring: &crate::wiring::Wiring| wiring.follow_secret_guard(&Env::process(), &self.cwd());
+                let prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
+                for problem in prompts.wiring.as_ref().map(follow).unwrap_or_default() {
+                    self.notify(problem, Level::Warning);
+                }
                 saved
             }
             SaveKey::SearchProvider { id } => {
@@ -1417,6 +1424,13 @@ impl Controls {
         let available = self.host.available_models();
         let models = scope::panel_models(available.clone(), scope.as_deref());
         let cycle = scope::in_scope(available, scope.as_deref());
+        let mut settings = settings_rows::for_agent_dir(
+            &self.agent_dir,
+            &crate::ext_cli::extensions_dir().unwrap_or_default(),
+            &session,
+            icons,
+        );
+        settings.push(guard_settings::row(&guard_settings::load(&Env::process(), &self.cwd())));
         let data = CommandData {
             models: models.iter().map(model_info).collect(),
             cycle_models: cycle.iter().map(model_info).collect(),
@@ -1430,12 +1444,7 @@ impl Controls {
                 cmd_login::signed_in(&self.agent_dir, &crate::skills::config_path(&env), &env)
             },
             login_external: crate::external_host::login_names(),
-            settings: settings_rows::for_agent_dir(
-                &self.agent_dir,
-                &crate::ext_cli::extensions_dir().unwrap_or_default(),
-                &session,
-                icons,
-            ),
+            settings,
             provider_errors: Vec::new(),
             model_sources: self.host.model_sources(),
         };

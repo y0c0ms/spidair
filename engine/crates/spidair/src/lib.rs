@@ -106,6 +106,7 @@ mod external_host;
 mod external_trust;
 mod footer_data;
 mod google_oauth;
+mod guard_settings;
 mod interactive;
 mod jobs_shell;
 #[cfg(windows)]

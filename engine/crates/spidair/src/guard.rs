@@ -21,7 +21,9 @@ use spidair_agent::ToolHook;
 use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode};
 use spidair_guard::learned::LearnedSecrets;
 use spidair_guard::redact::{credential_files, home_dir, referenced_credential_files};
-use spidair_guard::{Context, RuleClass, Verdict, check_noting, referenced_dirs, rule_class};
+use spidair_guard::{
+    Context, GuardSettings, Mode as SecretMode, RuleClass, Verdict, check_noting, referenced_dirs, rule_class,
+};
 use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
 
 /// The rule that deletes a home folder or the filesystem root: its question says what it deletes, starts on Deny, and
@@ -39,6 +41,8 @@ pub struct GuardHook {
     cx: RwLock<Context>,
     /// The known secret values (environment, credential files), learned again before each result.
     secrets: RwLock<LearnedSecrets>,
+    /// What the secret rules do (`secret-guard` in the config files): the defaults until the host gives the user's.
+    settings: RwLock<GuardSettings>,
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
     inbox: Option<InboxSink>,
@@ -54,6 +58,15 @@ impl GuardHook {
         self.cx.write().unwrap_or_else(PoisonError::into_inner).cwd = cwd.to_path_buf();
     }
 
+    /// Puts `settings` in force: from the next call on the secret rules block, and results are redacted, as they say.
+    pub fn use_secret_settings(&self, settings: GuardSettings) {
+        *self.settings.write().unwrap_or_else(PoisonError::into_inner) = settings;
+    }
+
+    fn settings(&self) -> std::sync::RwLockReadGuard<'_, GuardSettings> {
+        self.settings.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The command guard's verdict for the call. The call first teaches the known values the secret files it names
     /// (blocked or not) and the credential files of the directories it names.
     fn verdict(&self, tool: &str, args: &Value) -> Verdict {
@@ -67,7 +80,7 @@ impl GuardHook {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .learn_files(&files);
-        verdict
+        self.settings().apply(verdict)
     }
 
     /// The refusal of a blocked call that is not put to the operator (`before_call`, and the refusals of `gate`).
@@ -177,7 +190,7 @@ impl GuardHook {
     /// Redacts the text and details of `out`, then runs the extra members' `after` in order.
     fn after_all(&self, tool: &str, mut out: ToolOutput) -> ToolOutput {
         self.learn_credentials();
-        {
+        if self.settings().mode != SecretMode::Off {
             let secrets = self.secrets.read().unwrap_or_else(PoisonError::into_inner);
             out.content.iter_mut().for_each(|block| redact_block(&secrets, block));
             if let Some(details) = out.details.as_mut() {
@@ -190,6 +203,9 @@ impl GuardHook {
     /// Redacts `text` with the known values as they are now, re-reading the working directory's and home's
     /// credential files first (so a `.env` written during the session is hidden).
     pub fn redact(&self, text: &str) -> String {
+        if self.settings().mode == SecretMode::Off {
+            return text.to_owned();
+        }
         self.learn_credentials();
         self.secrets
             .read()
@@ -359,6 +375,7 @@ fn build_hook(
             child,
         }),
         secrets: RwLock::new(LearnedSecrets::from_env_in(cwd, home)),
+        settings: RwLock::default(),
         approver,
         bridge,
         inbox,

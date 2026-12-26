@@ -74,6 +74,16 @@ impl Approver {
         self
     }
 
+    /// Counts `files` as the agent's own too: config files elsewhere that may loosen the command guard. A change to one
+    /// asks as a change to `settings.json` does. Call it after [`Approver::with_agent_dir`].
+    #[must_use]
+    pub fn protecting(mut self, files: Vec<PathBuf>) -> Self {
+        if let Some(agent) = &mut self.files {
+            agent.protect(files);
+        }
+        self
+    }
+
     fn cwd(&self) -> PathBuf {
         self.cwd.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
