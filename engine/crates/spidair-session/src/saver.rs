@@ -15,9 +15,10 @@ use spidair_types::{AgentEvent, BoxFuture, Error, Message, RepairSpec, Result, T
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::context::stored_message;
 use crate::session::sanitise_name;
 use crate::session_id::new_session_id;
-use crate::{NewCompaction, Session};
+use crate::{Entry, NewCompaction, Session};
 
 /// A session that several parts of a process write to (the saver, the extensions, the compaction). A new session
 /// replaces the one inside it.
@@ -288,6 +289,8 @@ enum Request {
     Name(String, oneshot::Sender<Result<String>>),
     /// Wait until the events queued before it are written; the reply comes after them.
     Saved(oneshot::Sender<Result<()>>),
+    /// The messages of the branch, after the events queued before it are written; `None` when nothing is persisted.
+    History(oneshot::Sender<Result<Option<Vec<Message>>>>),
 }
 
 /// The way to ask a running [`Saver`] for a change to its session. Cheap to clone.
@@ -321,6 +324,11 @@ impl SaverHandle {
     /// the saver's own subscription, so the request is applied after the ones already queued there.
     pub async fn saved(&self) -> Result<()> {
         self.ask(Request::Saved).await
+    }
+
+    /// Every message on the session's current branch, compacted ones included; `None` when nothing is persisted.
+    pub async fn history(&self) -> Result<Option<Vec<Message>>> {
+        self.ask(Request::History).await
     }
 
     /// Records the session's name (Pi's `appendSessionInfo`) and returns the name as stored: line breaks become
@@ -444,6 +452,12 @@ fn apply(session: Option<&SharedSession>, request: Request) {
             };
             let _ = reply.send(done);
         }
+        Request::History(reply) => {
+            let history = session
+                .map(|s| lock(s).path_entries().map(|path| stored(&path)))
+                .transpose();
+            let _ = reply.send(history);
+        }
         Request::Saved(reply) => {
             let _ = reply.send(Ok(()));
         }
@@ -455,6 +469,16 @@ fn apply(session: Option<&SharedSession>, request: Request) {
             let _ = reply.send(stored);
         }
     }
+}
+
+/// The messages of `path`'s message entries.
+fn stored(path: &[Entry]) -> Vec<Message> {
+    path.iter()
+        .filter_map(|entry| match entry {
+            Entry::Message(message) => Some(stored_message(&message.message)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn write_to(session: &mut Session, write: Write) -> Result<()> {

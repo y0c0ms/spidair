@@ -328,12 +328,16 @@ async fn abort_ends_the_question_and_a_late_answer_writes_nothing() {
 
 #[tokio::test]
 async fn an_unknown_or_repeated_answer_writes_nothing() {
-    let (mut rig, _mock) = asking_rig(one_question()).await;
+    let (mut rig, mock) = asking_rig(one_question()).await;
     let line = start_run(&mut rig).await;
     let id = line["id"].as_str().unwrap().to_owned();
-    rig.client.send(&answer("no-such-dialog", json!({"value": "1"}))).await;
+    rig.client.send(&answer("no-such-dialog", json!({"value": "3"}))).await;
     rig.client.send(&answer(&id, json!({"value": "1"}))).await;
     rig.client.until_settled().await;
+    assert!(
+        mentions(&model_read(&mock), "\"Which?\"=\"Alpha\""),
+        "the model got the answer of the dialog with that id, not the unknown one's"
+    );
     // Answering the same id again, after it was used, is late: nothing is written for it.
     rig.client.send(&answer(&id, json!({"value": "2"}))).await;
     let state = rig.client.call(r#"{"id":"s3","type":"get_state"}"#).await;

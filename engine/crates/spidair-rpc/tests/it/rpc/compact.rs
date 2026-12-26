@@ -233,6 +233,33 @@ async fn a_second_compact_is_refused_and_an_abort_starts_nothing() {
     assert_eq!(mock.requests().len(), 0);
 }
 
+/// Compacts when it is over 1000 tokens: enough to say that auto-compaction is on.
+struct Automatic;
+
+impl Compaction for Automatic {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        Some(1000)
+    }
+
+    fn compact<'a>(&'a self, _messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async { Err(Error::Aborted) })
+    }
+}
+
+#[tokio::test]
+async fn get_state_says_whether_the_agent_compacts_by_itself() {
+    let auto: [(Option<Arc<dyn Compaction>>, bool); 3] = [
+        (Some(Arc::new(Automatic)), true),
+        (Some(Arc::new(Summarise)), false),
+        (None, false),
+    ];
+    for (compaction, on) in auto {
+        let mut rig = rig_with(compaction);
+        let state = rig.client.call(r#"{"type":"get_state"}"#).await;
+        assert_eq!(state["data"]["autoCompactionEnabled"], on, "{state}");
+    }
+}
+
 /// A compaction that takes a while and cannot be stopped, as the write of its entry; `saved` once it is through.
 struct Saves(Arc<AtomicBool>);
 

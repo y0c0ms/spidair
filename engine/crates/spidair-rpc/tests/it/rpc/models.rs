@@ -11,7 +11,7 @@ use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 use spidair_types::{BoxFuture, Model, Provider, ThinkingLevel, UserMessage};
 
 use super::harness::{
-    MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig, real_provider, start_model,
+    MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig, real_provider, start, start_model,
     start_with_host,
 };
 
@@ -280,4 +280,31 @@ async fn cycle_thinking_level_is_null_when_there_is_no_choice() {
         reply,
         json!({"id": "c", "type": "response", "command": "cycle_thinking_level", "success": true, "data": null})
     );
+}
+
+/// The operator's rule (#53): where turning thinking on or off changes the request, rpc refuses it mid-session, and the
+/// level stays.
+#[tokio::test]
+async fn thinking_cannot_be_turned_off_or_on_after_a_request_over_rpc() {
+    for (first, then, word) in [("off", "high", "turned on"), ("medium", "off", "turned off")] {
+        let mock = MockAnthropic::start(vec![Reply::Text("hello".into())]).await;
+        let mut model = start_model(&mock.base_url());
+        model.compat = Some(json!({"supportsMidConvoEffort": true}));
+        let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
+        let mut rig = start(agent, &mock.base_url(), None);
+        rig.client
+            .call(&format!(r#"{{"type":"set_thinking_level","level":"{first}"}}"#))
+            .await;
+        rig.client
+            .call_until_settled(r#"{"id":"p1","type":"prompt","message":"say hi"}"#)
+            .await;
+        let reply = rig
+            .client
+            .call(&format!(r#"{{"id":"t","type":"set_thinking_level","level":"{then}"}}"#))
+            .await;
+        assert_eq!(reply["success"], false, "{reply}");
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(word)), "{reply}");
+        let state = rig.client.call(r#"{"type":"get_state"}"#).await;
+        assert_eq!(state["data"]["thinkingLevel"], first);
+    }
 }

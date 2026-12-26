@@ -55,10 +55,11 @@ impl Controls {
     /// hold a copy of the session's identity or state point at the session now in place: the checkpoints, the agent's
     /// session id, the `todo` list and the extensions (herdr's pane file). The transcript writer, recall and compaction
     /// read the shared session at each use, so they need no notice.
-    pub(super) fn session_switched(&self) {
+    pub(super) fn session_switched(&self, messages: &[Message]) {
         crate::cmd_rewind::follow_session(self);
-        self.agent
-            .set_session_id(self.session.as_ref().map(|s| lock(s).id().to_owned()));
+        // The id and the conversation in one step: a job that ends now stays with the session it was started in.
+        let id = self.session.as_ref().map(|s| lock(s).id().to_owned());
+        self.agent.switch_conversation(id, messages.to_vec());
         crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref(), Some(&self.ui));
         let state = self
             .session
@@ -95,10 +96,9 @@ impl Controls {
             self.save_before_leaving();
             *lock(shared) = session;
         }
-        self.session_switched();
+        self.session_switched(messages);
         // The cache lifetime is the session's choice, else the setting: the provider was built with the one before.
         self.apply_retention();
-        self.agent.replace_messages(messages.to_vec());
         self.conversation_replaced(cut_from);
         self.show_conversation(messages, events);
     }
@@ -301,7 +301,7 @@ impl Controls {
         self.save_before_leaving();
         *lock(shared) = session;
         self.approver.clear_grants();
-        self.session_switched();
+        self.session_switched(&context.messages);
         self.replace_conversation(&context);
         self.conversation_replaced(None);
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
@@ -538,7 +538,7 @@ impl Controls {
                 return None;
             }
         };
-        self.session_switched();
+        self.session_switched(&context.messages);
         self.replace_conversation(&context);
         let cut_from = (!context.messages.is_empty()).then(|| lock(shared).id().to_owned());
         self.conversation_replaced(cut_from);

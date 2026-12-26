@@ -977,7 +977,10 @@ impl Agent {
     /// Replaces the conversation (session switch, compaction); jobs and queues are kept. The request effort is fixed
     /// again by the next request (see [`Agent::set_request_thinking`]).
     pub fn replace_messages(&self, messages: Vec<Message>) {
-        let mut st = self.lock();
+        Self::set_messages(&mut self.lock(), messages);
+    }
+
+    fn set_messages(st: &mut State, messages: Vec<Message>) {
         st.messages = messages;
         st.usage_from = 0;
         st.request_thinking = None;
@@ -1235,7 +1238,19 @@ impl Agent {
     /// Results of the session before that still wait for a run stay that session's (see [`Agent::deliver_owed`]), and so do
     /// its notices (see [`Agent::notice`]): a report the user put off is no news to another conversation.
     pub fn set_session_id(&self, id: Option<String>) {
+        Self::rename_session(&mut self.lock(), id);
+    }
+
+    /// [`Agent::set_session_id`] and [`Agent::replace_messages`] as one step, for a switch to another session: a job that
+    /// ends between two steps finds the old conversation under the new id, or the new one under the old id, and its result
+    /// reaches the wrong session.
+    pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>) {
         let mut st = self.lock();
+        Self::rename_session(&mut st, id);
+        Self::set_messages(&mut st, messages);
+    }
+
+    fn rename_session(st: &mut State, id: Option<String>) {
         if st.cfg.session_id == id {
             return;
         }

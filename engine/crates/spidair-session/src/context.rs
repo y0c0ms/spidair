@@ -51,7 +51,7 @@ pub(crate) fn iso_ms(ts: &str) -> u64 {
 }
 
 /// A message entry as stored, with `null` content repaired like Pi does for hand-edited files.
-fn stored_message(message: &Message) -> Message {
+pub(crate) fn stored_message(message: &Message) -> Message {
     let Message::Other(v) = message else {
         return message.clone();
     };

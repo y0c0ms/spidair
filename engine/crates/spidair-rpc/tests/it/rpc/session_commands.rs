@@ -229,3 +229,76 @@ async fn set_auto_retry_off_succeeds_and_on_still_fails() {
         "{on}"
     );
 }
+
+/// A level change the session cannot record is refused, and the level stays.
+#[tokio::test]
+async fn a_refused_record_leaves_the_thinking_level_as_it_was() {
+    let (mut rig, _mock, host) = recording_rig(Vec::new()).await;
+    rig.client.call(r#"{"type":"set_thinking_level","level":"high"}"#).await;
+    host.refuse_level.store(true, std::sync::atomic::Ordering::SeqCst);
+    let level = rig.client.call(r#"{"type":"set_thinking_level","level":"low"}"#).await;
+    assert_eq!(level["error"], "the session refused the level", "{level}");
+    let state = rig.client.call(r#"{"type":"get_state"}"#).await;
+    assert_eq!(state["data"]["thinkingLevel"], "high");
+}
+
+/// The level written to the session is the user's choice as it is now, also where the model before sent another one: the
+/// switch to a model that has no such level clamps it, and choosing the level that is sent makes it the choice.
+#[tokio::test]
+async fn a_level_that_differs_from_the_recorded_choice_is_recorded() {
+    let (mut rig, _mock, host) = recording_rig(Vec::new()).await;
+    rig.client.call(r#"{"type":"set_thinking_level","level":"low"}"#).await;
+    // The mapped model lacks `low`: it sends another level, and the choice stays `low` (a host switch, as the panel does).
+    spidair_rpc::switch_model(&rig.agent, host.as_ref(), PROVIDER, MAPPED).expect("switched");
+    let sent = rig.agent.config().thinking;
+    assert_ne!(sent, ThinkingLevel::Low);
+    rig.client
+        .call(&format!(
+            r#"{{"type":"set_thinking_level","level":"{}"}}"#,
+            sent.as_str()
+        ))
+        .await;
+    assert_eq!(*host.levels.lock().expect("levels"), vec![ThinkingLevel::Low, sent]);
+
+    // The same through `set_model`, which makes the level sent the choice.
+    let (mut rig, _mock, host) = recording_rig(Vec::new()).await;
+    rig.client.call(r#"{"type":"set_thinking_level","level":"low"}"#).await;
+    spidair_rpc::switch_model(&rig.agent, host.as_ref(), PROVIDER, MAPPED).expect("switched");
+    let sent = rig.agent.config().thinking;
+    rig.client
+        .call(&format!(
+            r#"{{"type":"set_model","provider":"{PROVIDER}","modelId":"{MAPPED}"}}"#
+        ))
+        .await;
+    assert_eq!(
+        host.switches.lock().expect("switches").last().expect("switch").2,
+        Some(sent)
+    );
+}
+
+/// `new_session` on a session that is busy, named and has a message waiting: all three go.
+#[tokio::test]
+async fn new_session_ends_the_run_and_drops_the_name_and_the_queue() {
+    let mock = MockAnthropic::start(Vec::new()).await;
+    let model = start_model(&mock.base_url());
+    let agent = Agent::new(AgentConfig::new(Arc::new(super::harness::Hang), model));
+    let mut rig = start_with_host(agent, Arc::new(Recording::new(&mock.base_url())), None);
+    rig.client.call(r#"{"type":"set_session_name","name":"old one"}"#).await;
+    rig.client.send(r#"{"id":"p1","type":"prompt","message":"long"}"#).await;
+    rig.client.read_until(|v| v["id"] == "p1").await;
+    rig.client.send(r#"{"id":"q1","type":"steer","message":"later"}"#).await;
+    rig.client.read_until(|v| v["id"] == "q1").await;
+    let named = rig.client.call(r#"{"id":"g","type":"get_state"}"#).await;
+    assert_eq!(named["data"]["sessionName"], "old one");
+
+    rig.client.send(r#"{"id":"n","type":"new_session"}"#).await;
+    let lines = rig.client.read_until(|v| v["id"] == "n").await;
+    assert!(
+        lines.contains(&json!({"type": "agent_settled", "aborted": true})),
+        "the run ended as aborted before the answer: {lines:#?}"
+    );
+    let after = rig.client.call(r#"{"id":"g2","type":"get_state"}"#).await;
+    assert!(after["data"]["sessionName"].is_null(), "{after}");
+    let queued = rig.client.call(r#"{"id":"c","type":"clear_queue"}"#).await;
+    assert_eq!(queued["data"], json!({"steering": [], "followUp": []}));
+}

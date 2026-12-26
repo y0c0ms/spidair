@@ -19,7 +19,7 @@ pub(crate) fn get_state(cx: &Context, id: Option<&str>) {
         "steeringMode": "all",
         "followUpMode": "one-at-a-time",
         "sessionId": info.session_id,
-        "autoCompactionEnabled": false,
+        "autoCompactionEnabled": cfg.compaction.as_ref().is_some_and(|c| c.threshold(&cfg.model).is_some()),
         "messageCount": cx.agent.messages().len(),
         "pendingMessageCount": 0,
     });
@@ -38,10 +38,12 @@ pub(crate) fn get_messages(cx: &Context, id: Option<&str>) {
     cx.ok(id, "get_messages", Some(json!({"messages": to_json(&messages)})));
 }
 
-/// `get_session_stats` (Pi's `SessionStats`). Counts and token totals come from the messages; `cost` is the sum of
-/// the assistant (and tool result) costs. `contextUsage` is omitted: the engine has no context estimate.
-pub(crate) fn session_stats(cx: &Context, id: Option<&str>) {
-    let stats = stats_of(&cx.agent.messages());
+/// `get_session_stats` (Pi's `SessionStats`). Counts and token totals come from the messages of the session (of the
+/// conversation, when the host keeps no session); `cost` is the sum of the assistant (and tool result) costs.
+/// `contextUsage` is omitted: the engine has no context estimate.
+pub(crate) async fn session_stats(cx: &Context, id: Option<&str>) {
+    let history = cx.host.session_history().await;
+    let stats = stats_of(&history.unwrap_or_else(|| cx.agent.messages()));
     let mut data = json!({
         "sessionId": cx.info().session_id,
         "userMessages": stats.user,

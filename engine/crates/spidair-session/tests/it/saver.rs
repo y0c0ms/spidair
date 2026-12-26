@@ -521,3 +521,26 @@ fn a_failure_is_said_again_only_when_its_reason_changes() {
         "{other:?}"
     );
 }
+
+/// The totals of a session are counted from every message on its branch, the ones a compaction left behind included.
+#[tokio::test]
+async fn history_is_every_message_of_the_branch_and_none_without_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let shared = Arc::new(Mutex::new(session));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::clone(&shared)));
+    let handle = saver.handle();
+    tx.send(user("one")).unwrap();
+    tx.send(assistant("two")).unwrap();
+    handle.model_change("anthropic", "plain", None).await.unwrap();
+    let history = handle.history().await.unwrap().unwrap();
+    assert_eq!(history.len(), 2, "messages only: {history:?}");
+    assert!(matches!(&history[0], Message::User(_)) && matches!(&history[1], Message::Assistant(_)));
+    saver.finish().await.unwrap();
+
+    let (_tx, rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let saver = Saver::start(rx, None);
+    assert!(saver.handle().history().await.unwrap().is_none());
+    saver.finish().await.unwrap();
+}

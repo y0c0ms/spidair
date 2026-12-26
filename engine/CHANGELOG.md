@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- rpc: a line that is not UTF-8 no longer ends the server; `get_state` says when auto-compaction is on; session totals keep what compaction removed; a thinking level that differs from the recorded one is written; a job ending during a session switch stays with its session (engine/fix-m-a-rpc)
 - tests: 28 tests of the voice crates that could not fail now fail when the code breaks (engine/tests-rest-voice)
 - tests: 37 tests of the extension, lazy, skills, usage, brief, verify, theme, hooks and tool crates that could not fail now fail when the code breaks (engine/tests-rest-rest)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)

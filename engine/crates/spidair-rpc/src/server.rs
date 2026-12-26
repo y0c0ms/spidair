@@ -139,6 +139,13 @@ pub trait Host: Send + Sync {
         Box::pin(async { Err("this host keeps no sessions".to_owned()) })
     }
 
+    /// Every message the session holds on its current branch, the ones a compaction took out of the conversation
+    /// included: what the session's totals are counted from. `None` (the default): the host keeps no session, and the
+    /// conversation is all there is.
+    fn session_history(&self) -> BoxFuture<'_, Option<Vec<Message>>> {
+        Box::pin(async { None })
+    }
+
     /// Records a model switch in the session, with the thinking level when it changed (Pi's `setModel`). The default
     /// keeps nothing.
     fn record_model(
@@ -290,8 +297,13 @@ async fn read_commands<R>(cx: &Context, input: R) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
 {
-    let mut lines = input.lines();
-    while let Some(line) = lines.next_line().await? {
+    let (mut input, mut bytes) = (input, Vec::new());
+    while input.read_until(b'\n', &mut bytes).await? > 0 {
+        // A byte that is not UTF-8 makes this one line a bad command, not the end of the server.
+        let line = String::from_utf8_lossy(&bytes)
+            .trim_end_matches(['\n', '\r'])
+            .to_owned();
+        bytes.clear();
         if line.trim().is_empty() {
             continue;
         }
