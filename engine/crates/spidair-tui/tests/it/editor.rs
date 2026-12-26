@@ -261,6 +261,26 @@ fn paste_normalises_and_collapses() {
 }
 
 #[test]
+fn no_way_into_the_prompt_keeps_a_control_character() {
+    let hostile = "a\tb\n\u{7}\u{1b}[1mc\0\u{7f}\u{9b}";
+    let clean = "a\tb\n[1mc";
+    let mut e = Editor::new();
+    e.set_text(hostile);
+    assert_eq!(
+        e.text(),
+        clean,
+        "a text put there (a draft, a queued message, a dialog's line)"
+    );
+    let mut e = Editor::new();
+    e.insert_text(hostile);
+    assert_eq!(e.text(), clean, "an inserted text (a file's path, a reference line)");
+    let mut e = Editor::new();
+    e.history_mut().add(hostile);
+    press(&mut e, KeyCode::Up);
+    assert_eq!(e.text(), clean, "a prompt recalled from an older session");
+}
+
+#[test]
 fn submitted_pastes_are_recorded_in_order() {
     let mut e = Editor::new();
     let big: Vec<String> = (1..=12).map(|i| format!("row {i}")).collect();

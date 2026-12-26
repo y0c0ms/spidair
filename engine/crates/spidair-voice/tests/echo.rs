@@ -60,7 +60,7 @@ fn vm56_only_the_last_two_seconds_of_spoken_text_count() {
         "spoken text 3 s before the capture is outside the window"
     );
     assert!(
-        !is_echo("the file is updated", &tail, 4_000, Some(1_000)),
+        !is_echo("the file is updated", &tail, 4_000, None),
         "a capture 3 s after the words is not their echo"
     );
 }
@@ -68,7 +68,8 @@ fn vm56_only_the_last_two_seconds_of_spoken_text_count() {
 #[test]
 fn vm56_a_capture_opened_later_than_two_seconds_after_playback_is_not_echo() {
     let mut tail = SpokenTail::new();
-    tail.record(5_000, "The file is updated.");
+    // Recorded late enough to be in the window of both captures, so only the playback-end bound can refuse.
+    tail.record(7_000, "The file is updated.");
     assert_eq!(OPEN_AFTER_END_MS, 2_000);
     assert!(
         is_echo("the file is updated", &tail, 7_000, Some(5_000)),

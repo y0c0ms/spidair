@@ -100,10 +100,12 @@ async fn backoff_withholds_and_restores_permits() {
     // Grow while a permit is still withheld cancels the withholding instead of adding one.
     inner.lock().withheld = 1;
     inner.lock().backoff = Backoff::new(2);
+    let permits = inner.slots.available_permits();
     for secs in [2.0, 2.0, 2.0, 9.0, 9.0, 9.0, 2.0, 2.0, 2.0] {
         inner.answered("again", outcome(secs), Instant::now());
     }
     assert_eq!(inner.lock().withheld, 1);
+    assert_eq!(inner.slots.available_permits(), permits, "no permit added");
 }
 
 #[tokio::test]
@@ -262,6 +264,14 @@ async fn limit_text_blocks_and_pauses_the_pool() {
     pool.shutdown().await;
 }
 
+/// Whether the one free tab of a one-tab pool was sent back to an empty chat.
+async fn free_tab_is_fresh(pool: &GeminiPool) -> bool {
+    let tab = pool.inner.take_tab().await.unwrap();
+    let fresh = tab.fresh;
+    pool.inner.return_tab(tab).await;
+    fresh
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_good_short_answer_naming_a_limit_phrase_with_sources_is_kept() {
     let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
@@ -337,6 +347,7 @@ async fn timeout_and_cancel_reset_the_tab() {
     };
     let cancel = CancelToken::new();
     assert!(matches!(pool.ask("SLOW one", &cancel).await, Err(SearchError::Timeout)));
+    assert!(free_tab_is_fresh(&pool).await, "the timed out chat was left");
     assert_eq!(
         pool.ask("after timeout", &cancel).await.unwrap().text,
         "Answer to: after timeout"
@@ -352,6 +363,7 @@ async fn timeout_and_cancel_reset_the_tab() {
     let (slow, queued) = tokio::join!(pool.ask("SLOW two", &stop), pool.ask("queued", &stop));
     assert!(matches!(slow, Err(SearchError::Cancelled)));
     assert!(matches!(queued, Err(SearchError::Cancelled)));
+    assert!(free_tab_is_fresh(&pool).await, "the cancelled chat was left");
     assert_eq!(
         pool.ask("after cancel", &cancel).await.unwrap().text,
         "Answer to: after cancel"
@@ -645,7 +657,7 @@ async fn a_pool_never_dropped_is_ended_at_exit() {
         alive(root),
         "the browser is still running when its pool is never dropped"
     );
-    browser::stop_root(root);
+    stop_browsers();
     assert_eq!(
         leftovers(&tree).await,
         Vec::<u32>::new(),

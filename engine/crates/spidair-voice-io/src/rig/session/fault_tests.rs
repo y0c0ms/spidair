@@ -4,8 +4,9 @@ use super::{Endpoint, FRAME, Session};
 use crate::clients::{ClientError, Stt};
 use crate::protocol::Event;
 use crate::rig::{Synth, emitted};
-use crate::speak_queue::Request;
+use crate::speak_queue::{Audio, Request};
 use crate::transcribe::{Done, Turn};
+use spidair_voice::tts::SAMPLE_RATE;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -250,4 +251,47 @@ fn a_sound_server_that_went_away_is_asked_again_after_a_while() {
     let t = Instant::now();
     session.watch_ended(t);
     assert_eq!(session.devices_due, Some(t + super::AGAIN));
+}
+
+/// The app is told how long a sentence sounds when its playback starts: the word highlight and the barge rules go by it.
+#[test]
+fn a_sentence_is_announced_with_the_length_of_its_audio() {
+    let mut session = session();
+    // One and a half seconds, so that a length in whole seconds or a remainder of the division shows.
+    let samples = SAMPLE_RATE as usize * 3 / 2;
+    session.queue_audio(
+        7,
+        Audio {
+            pcm: vec![0; samples],
+            word_ends_ms: None,
+        },
+    );
+    emitted();
+    session.track_playback(Some(7), 0);
+    let announced: Vec<(u64, Option<u64>)> = emitted()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Speaking {
+                generation, audio_ms, ..
+            } => Some((*generation, *audio_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, [(7, Some(1500))]);
+}
+
+/// A sentence plays at the loudness the speech service sent: half of full scale stays half of full scale.
+#[test]
+fn a_sentence_plays_at_the_loudness_the_speech_service_sent() {
+    let mut session = session();
+    let pcm = vec![i16::MAX / 2 + 1; 600];
+    session.queue_audio(
+        7,
+        Audio {
+            pcm,
+            word_ends_ms: None,
+        },
+    );
+    let played = session.queue.take(100).samples;
+    assert_eq!(played, vec![0.5_f32; 100]);
 }

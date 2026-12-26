@@ -59,17 +59,20 @@ pub(crate) fn herdr_env(get: EnvGet<'_>) -> Option<HerdrEnv> {
 
 /// The pane directory: `$XDG_STATE_HOME/spidair/herdr-panes`, else `$HOME/.local/state/spidair/herdr-panes`.
 pub(crate) fn pane_dir_for(get: EnvGet<'_>) -> Option<PathBuf> {
-    if let Some(xdg) = non_empty(get("XDG_STATE_HOME")) {
-        return Some(PathBuf::from(xdg).join("spidair").join("herdr-panes"));
-    }
-    let home = non_empty(get("HOME"))?;
-    Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("spidair")
-            .join("herdr-panes"),
-    )
+    state_dir(get).map(|dir| dir.join("herdr-panes"))
+}
+
+/// The directory of the spoken lines, beside the pane directory.
+pub(crate) fn spoken_dir_for(get: EnvGet<'_>) -> Option<PathBuf> {
+    state_dir(get).map(|dir| dir.join("herdr-spoken"))
+}
+
+fn state_dir(get: EnvGet<'_>) -> Option<PathBuf> {
+    let state = match non_empty(get("XDG_STATE_HOME")) {
+        Some(xdg) => PathBuf::from(xdg),
+        None => PathBuf::from(non_empty(get("HOME"))?).join(".local").join("state"),
+    };
+    Some(state.join("spidair"))
 }
 
 /// The UTF-16 length of `text`, which is what JavaScript's `.length` counts.
@@ -277,8 +280,8 @@ pub(crate) struct PaneRecord<'a> {
     pub(crate) session_file: Option<&'a str>,
 }
 
-/// The JSON text of a pane record with its trailing newline.
-pub(crate) fn pane_record_json(record: &PaneRecord<'_>) -> String {
+/// The JSON text of a pane's record with its trailing newline.
+pub(crate) fn record_json(record: &impl Serialize) -> String {
     let mut text = serde_json::to_string(record).unwrap_or_default();
     text.push('\n');
     text

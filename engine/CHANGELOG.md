@@ -9,20 +9,32 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- tests: 42 tests of the search, fetch, image, text and PDF crates that could not fail now fail when the code breaks (engine/tests-rest-search-pdf)
+- tests: the length a sentence is announced with, the loudness it plays at, and the shell pane's cursor are tested; three branches had landed with these untested (engine/mutation-after)
+- tests: 28 tests of the voice crates that could not fail now fail when the code breaks (engine/tests-rest-voice)
+- tests: 37 tests of the extension, lazy, skills, usage, brief, verify, theme, hooks and tool crates that could not fail now fail when the code breaks (engine/tests-rest-rest)
+- herdr: while an answer to a spoken message is being written, its spoken line is kept in a file of the pane (`herdr-spoken/<pane>.json`), so the phone's voice mode can read it aloud before the written answer is done (engine/spoken-live)
+- tests: the hidden display's end test compares its own socket, not the number another display may take at once (engine/desk-test-race)
+- prompt: a text pasted while a list is open (it goes to the prompt), a recalled prompt and the first line of an attached paste no longer bring invisible control characters into what the model is sent (engine/chaos-refused-spidair)
+- lint: the spelling check leaves downloaded packages (`node_modules`) out, which had turned the nightly gate red (engine/chaos-refused-spidair)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
 - settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).
 - tests: 42 tests of the subagents, rpc, mcp and update crates that could not fail now fail when the code breaks; an update whose signed manifest does not name the archive is now tested to be refused (engine/test-audit-subagents-rpc)
+- two spidairs at once: the recall index, the herdr pane file and the MCP broker socket no longer lose to each other (engine/rescue-races)
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - tests: the usage fetch errors, rate-limit windows and env names, and the labelled lazy-tool trigger set run in Rust (engine/rescue-tests)
 - mcp: an error of an MCP server no longer carries the query string of its URL, where some servers take their key: it went to the model with a failed tool call, and into the /mcp panel's notice (engine/mcp-notice-url-secret)
+- files tab: the Contents search no longer lists what is in `.git` (engine/rescue-files-git)
+- usage limit: after a wait the chat says how long it really was (`Waited 1m 4s`, not `Waited 2m`) (engine/rescue-waited-time)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)
 - approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)
 - repository: the old Node version of spidair is removed; an archive of it is kept (docs/LEGACY-NODE.md). The `install.sh` of the engine no longer makes `spidair-node` (engine/retire-node).
 - `/changelog` shows what changed in spidair itself, newest day first, also on an installed release; it showed Pi's changelog, or nothing (engine/retire-node).
 - `/changelog` and `/usage`: a long line wraps instead of being cut at the right edge, and ↑↓ and Page Up/Down scroll the report (the keys scrolled the transcript behind it) (engine/retire-node).
 - local core provider: its script moved to `engine/adapters/gemini-direct/`; `/import-providers` (or `--install`) repairs a declaration that names the old place (engine/retire-node).
+- board: Done cards older than 7 days leave the row; `a` shows them; no file is moved (engine/rescue-board-archive)
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 - chat: a cancelled job says `cancelled`, a refused call says `not run`, and a check that failed behind a pipe (`pytest | tail`) is no longer plain green; what the model is sent is unchanged (engine/rescue-honest-endings)
 

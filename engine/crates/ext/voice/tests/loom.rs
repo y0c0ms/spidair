@@ -30,18 +30,19 @@ fn loom_a_run_ending_during_a_stop_aborts_at_most_once() {
     loom::model(|| {
         let gate = Arc::new(RunGate::new());
         gate.begin_run();
-        let aborter = {
+        let abort = || {
             let gate = Arc::clone(&gate);
             loom::thread::spawn(move || gate.abort_if_active())
         };
+        let (first, second) = (abort(), abort());
         let ender = {
             let gate = Arc::clone(&gate);
             loom::thread::spawn(move || gate.end_run())
         };
-        let aborted = aborter.join().unwrap();
+        let aborted = u32::from(first.join().unwrap()) + u32::from(second.join().unwrap());
         ender.join().unwrap();
-        assert!(gate.aborts() <= 1, "at most one abort");
-        assert_eq!(gate.aborts() == 1, aborted);
+        assert!(aborted <= 1, "at most one abort");
+        assert_eq!(gate.aborts(), aborted);
         assert!(!gate.active());
     });
 }

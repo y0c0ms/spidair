@@ -98,8 +98,9 @@ fn race_interrupt_during_ack() {
     turn.start_run();
     utter(&mut turn, 1, "open it");
     turn.apply(Event::Stop);
+    assert_eq!(turn.ack_cache_len(), 0, "the stop ends the acknowledgement");
     turn.apply(Event::AckDone { id: 1 });
-    assert!(turn.started().iter().all(|(_, s)| !s.is_empty()));
+    assert_eq!(turn.acks_to_session(), 0, "a stopped acknowledgement does not complete");
     assert_eq!(turn.ack_entries(), 0);
     assert!(turn.run_active());
     assert!(turn.check().is_ok());

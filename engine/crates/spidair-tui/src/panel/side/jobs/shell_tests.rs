@@ -91,6 +91,32 @@ fn wait_for_shell_line(side: &mut SidePanel, want: &str) {
     }
 }
 
+/// The shell's cursor is drawn while the keys go to the shell, and not while they go to the prompt.
+#[cfg(unix)]
+#[test]
+fn the_cursor_of_the_shell_shows_only_while_the_shell_has_the_keys() {
+    use ratatui::style::Modifier;
+    let dir = TempDir::new().expect("temp dir");
+    let mut shell = PanelTerminal::new("sh".to_owned(), dir.path().to_path_buf());
+    shell.start();
+    let reversed = |shell: &mut PanelTerminal, focused: bool| {
+        let mut buf = Buffer::empty(AREA);
+        shell.draw(AREA, &mut buf, &Theme::default(), focused);
+        buf.content
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::REVERSED))
+            .count()
+    };
+    let deadline = Instant::now() + SHELL_WAIT;
+    while shell.text().trim().is_empty() {
+        reversed(&mut shell, false);
+        assert!(Instant::now() < deadline, "the shell printed no prompt");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reversed(&mut shell, true), 1, "the cursor");
+    assert_eq!(reversed(&mut shell, false), 0);
+}
+
 #[test]
 fn enter_on_the_shell_focuses_it_and_it_takes_every_key() {
     let dir = TempDir::new().expect("temp dir");

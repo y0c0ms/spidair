@@ -188,8 +188,8 @@ fn footer_names_the_window_that_resets_soonest() {
         "opencode-go",
         "OpenCode Go",
         vec![
-            window("5h quota", 1, reset("2026-12-01T15:12:15Z").as_deref(), None),
             window("Weekly", 11, reset("2026-12-07T00:00:00Z").as_deref(), None),
+            window("5h quota", 1, reset("2026-12-01T15:12:15Z").as_deref(), None),
             window("Monthly", 5, reset("2026-12-30T20:33:02Z").as_deref(), None),
         ],
     );
@@ -214,8 +214,8 @@ fn footer_names_the_most_used_antigravity_family() {
         "google-antigravity",
         "Google Antigravity",
         vec![
-            window("Gemini", 60, reset("2026-12-16T20:34:29Z").as_deref(), None),
             window("Claude", 25, reset("2026-12-10T04:00:00Z").as_deref(), None),
+            window("Gemini", 60, reset("2026-12-16T20:34:29Z").as_deref(), None),
             window("Other models", 0, reset("2026-12-10T06:00:00Z").as_deref(), None),
         ],
     );

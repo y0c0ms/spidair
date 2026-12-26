@@ -149,7 +149,7 @@ impl RequestWait {
             WaitReason::Refused => format!("after a refusal{}", self.status_note()),
             WaitReason::Unavailable => "for the provider".to_owned(),
         };
-        let after = duration_text(waited);
+        let after = elapsed_text(waited);
         if resumed {
             format!("Waited {after} {what}. The turn continued.")
         } else {
@@ -201,6 +201,18 @@ fn duration_text(ms: u64) -> String {
         (0, 0) => format!("{minutes}m"),
         (0, h) => format!("{h}h {}m", minutes % 60),
         (d, h) => format!("{d}d {h}h"),
+    }
+}
+
+/// `45s`, `1m 4s`, `13m`, `2h 13m`, `4d 3h`: a time that has passed, as it was (to the second under an hour), where
+/// [`duration_text`] rounds a time still to come up.
+fn elapsed_text(ms: u64) -> String {
+    let secs = (ms + 500) / 1000;
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s}s"),
+        (m, 0) if m < 60 => format!("{m}m"),
+        (m, s) if m < 60 => format!("{m}m {s}s"),
+        _ => duration_text(secs / 60 * 60_000),
     }
 }
 
@@ -341,6 +353,33 @@ mod tests {
         ] {
             assert_eq!(duration_text(ms), want);
         }
+    }
+
+    #[test]
+    fn a_time_that_passed_is_said_as_it_was() {
+        for (ms, want) in [
+            (0, "0s"),
+            (4_400, "4s"),
+            (4_500, "5s"),
+            (59_000, "59s"),
+            (60_000, "1m"),
+            (64_000, "1m 4s"),
+            (59 * 60_000 + 59_000, "59m 59s"),
+            (HOUR, "1h 0m"),
+            (HOUR + 59_000, "1h 0m"),
+            (25 * HOUR, "1d 1h"),
+        ] {
+            assert_eq!(elapsed_text(ms), want, "{ms}");
+        }
+        let w = wait(WaitReason::UsageLimit, None, NOW);
+        assert_eq!(
+            w.outcome(true, 64_000),
+            "Waited 1m 4s for the usage limit. The turn continued."
+        );
+        assert_eq!(
+            w.outcome(false, 64_000),
+            "Stopped after 1m 4s of waiting for the usage limit."
+        );
     }
 
     #[test]

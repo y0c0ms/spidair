@@ -429,11 +429,14 @@ mod tests {
     #[test]
     fn a_failure_without_a_block_or_name_falls_back_to_the_last_lines_within_the_cap() {
         let out = format!("{}last words", "noise line here\n".repeat(200));
-        let s = shape_test_output(Family::Js, &out, 200);
-        assert!(s.chars().count() <= 200);
-        assert!(s.ends_with("last words") || s.ends_with("[auto-verify: output shortened]"));
-        let short = shape_test_output(Family::Js, &format!("{}\nend", "a\n".repeat(30)), SHAPE_CAP);
-        assert!(short.chars().count() > 0);
+        // The end of the output is what is kept, with the notice that says the rest is gone.
+        let s = shape_test_output(Family::Js, &out, SHAPE_CAP);
+        assert!(s.chars().count() <= SHAPE_CAP);
+        assert!(s.ends_with(&format!("noise line here\nlast words{NOTICE}")), "{s:?}");
+        // A cap smaller than those lines still holds, and says that it cut.
+        let cut = shape_test_output(Family::Js, &out, 200);
+        assert!(cut.chars().count() <= 200);
+        assert!(cut.ends_with(NOTICE), "{cut:?}");
     }
 
     #[test]
