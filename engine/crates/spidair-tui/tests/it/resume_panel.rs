@@ -420,7 +420,7 @@ fn ctrl_d_asks_once_and_then_deletes_the_fixture() {
 fn a_session_that_cannot_be_deleted_says_why() {
     let mut app = app(data(), "");
     press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
     app.handle_ui(
         UiRequest::ResumeDeleted {
             path: path_of("01a2b3c4-proj", "/work/proj"),
@@ -443,7 +443,7 @@ fn ctrl_d_on_the_sesync_tab_asks_and_deletes_the_tools_file() {
     assert!(text.contains("recover the history"), "the question names it:\n{text}");
     let path: std::path::PathBuf = "/sesync/c-omp.jsonl".into();
     assert_eq!(
-        press(&mut app, KeyCode::Enter),
+        press(&mut app, KeyCode::Char('Y')),
         Some(AppCommand::DeleteSesyncSession { path: path.clone() })
     );
     app.handle_ui(UiRequest::ResumeDeleted { path, result: Ok(()) }, Instant::now());
@@ -723,4 +723,23 @@ fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
         press(&mut app, KeyCode::Enter),
         Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
     );
+}
+
+/// The question says `y/N`: Enter is its No. Ctrl+Y is the editor's key, not a yes.
+#[test]
+fn enter_or_a_chord_on_the_delete_question_deletes_nothing() {
+    for tab in ['1', '3'] {
+        for (code, mods) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            (KeyCode::Char('y'), KeyModifiers::ALT),
+        ] {
+            let mut app = app(data(), "");
+            press_with(&mut app, KeyCode::Char(tab), KeyModifiers::ALT);
+            press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+            assert!(screen(&mut app).contains("y/N"), "tab {tab}");
+            assert_eq!(press_with(&mut app, code, mods), None, "tab {tab} {code:?} {mods:?}");
+            assert!(!screen(&mut app).contains("y/N"), "the question is gone: {code:?}");
+        }
+    }
 }

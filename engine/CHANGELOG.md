@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- panel and dialogs: a command typed in a side list leaves the prompt draft; Enter no longer deletes on the `y/N` question; text typed for a multi-select question is in the answer; pasted images are private files; a click in the Files tab means the button on screen; renaming an open note no longer makes two notes; the Notes title row shows its hint (engine/fix-m-a-data)
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)
 - approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)

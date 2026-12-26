@@ -456,3 +456,15 @@ fn tab_on_a_one_pane_tab_still_goes_to_the_prompt() {
         "no pane is named on a one-pane tab"
     );
 }
+
+/// `/model` typed in a side list as a search must not take the place of what is in the prompt.
+#[test]
+fn a_command_name_in_a_side_list_leaves_a_prompt_draft_alone() {
+    let mut app = running_app();
+    let now = Instant::now();
+    leave_welcome(&mut app);
+    app.editor_mut().set_text("half a sentence");
+    alt(&mut app, '4');
+    typed(&mut app, "/rename", now);
+    assert_eq!(app.editor_mut().text(), "half a sentence");
+}

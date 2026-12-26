@@ -224,6 +224,15 @@ pub enum ViewRequest {
         /// The line to put the cursor on, `None` for the top of the file.
         line: Option<u32>,
     },
+    /// The Notes tab gave a note a new title, and so maybe a new file: an edit pane that shows it follows.
+    NoteRenamed {
+        /// The file before.
+        from: PathBuf,
+        /// The file now.
+        to: PathBuf,
+        /// The new title.
+        title: String,
+    },
     /// Open one of the Notes tab's notes in the edit pane, in File mode and ready to edit, titled `title`. The side
     /// tab stays on Notes (the note is not a changed file, so the Files tab must not take the column).
     OpenNote {

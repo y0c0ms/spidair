@@ -5,11 +5,12 @@
 //! `space` on a checkbox line flips it in the pane's buffer (see `EditView::toggle_checkbox`), and `ctrl+s` writes the
 //! file; the Notes tab sees the new hint on its next scan, so nothing here has to tell it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::App;
 use crate::panel::side::notes::NotesView;
+use crate::panel::tabs::Current;
 use crate::widgets::Level;
 
 impl App {
@@ -25,6 +26,25 @@ impl App {
         } else {
             self.widgets
                 .notify("No notes folder for this session", Level::Info, now);
+        }
+    }
+
+    /// The Notes tab renamed `from` to `to`: a tab of the old file would save the note a second time under its old name,
+    /// so it goes, and the pane on show opens the new file. A tab with unsaved text is left as it is.
+    pub(super) fn follow_renamed_note(&mut self, from: &Path, to: PathBuf, title: String, now: Instant) {
+        if !self.edit.has(from) || self.edit.is_dirty(from) {
+            return;
+        }
+        let shown = self.main_view() == &Current::File(from.to_path_buf());
+        let typing_in_the_tab = self.side.focused();
+        self.close_file_tab(from, Current::Agent);
+        if shown {
+            self.open_note(to, title, now);
+        }
+        // The keys stay with the Notes tab, where the rename was typed.
+        if typing_in_the_tab {
+            self.side.set_focused(true);
+            self.edit.blur();
         }
     }
 
@@ -103,7 +123,7 @@ mod tests {
     }
 
     /// An app on that note folder, the Notes tab current and focused, the column drawn once.
-    fn app_with(dir: &std::path::Path) -> App {
+    fn app_with(dir: &Path) -> App {
         let mut app = App::new(Theme::default()).with_notes_dir(store::notes_dir(dir));
         screen(&mut app);
         // `alt+5` hands the focused Notes tab its keys (enter, n, d).
@@ -190,5 +210,75 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
             .collect();
         assert_eq!(names, ["ship-the-notes-tab.md"], "one note was written: {names:?}");
+    }
+
+    /// The titles of the files in the note folder, sorted by file name.
+    fn files(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = fs::read_dir(store::notes_dir(dir))
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| {
+                let text = fs::read_to_string(entry.path()).expect("read");
+                (entry.file_name().to_string_lossy().into_owned(), text)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn renaming_an_open_note_never_leaves_two_notes() {
+        let dir = session(&[("buy-milk.md", "# Buy Milk\n- [ ] milk\n")]);
+        let mut app = app_with(dir.path());
+        wait_for(&mut app, |app, _| !titles(app).is_empty());
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_for(&mut app, |_, drawn| drawn.contains("2 - [ ] milk"));
+        // An unsaved change, then a rename in the Notes tab: refused, the row stays open.
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        // Out of the pane (stop editing, back to the prompt), then to the Notes tab.
+        let to_notes = |app: &mut App| {
+            key(app, KeyCode::Esc, KeyModifiers::NONE);
+            key(app, KeyCode::Esc, KeyModifiers::NONE);
+            key(app, KeyCode::Char('5'), KeyModifiers::ALT);
+        };
+        to_notes(&mut app);
+        key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        for c in " now".chars() {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let drawn = wait_for(&mut app, |_, drawn| drawn.contains("ctrl+s first"));
+        assert_eq!(files(dir.path())[0].0, "buy-milk.md", "nothing moved:\n{drawn}");
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        // Saved, the rename goes through, and the pane shows the new file.
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        wait_for(&mut app, |app, _| !app.edit.dirty());
+        to_notes(&mut app);
+        key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        for c in " now".chars() {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let new = store::notes_dir(dir.path()).join("buy-milk-now.md");
+        wait_for(&mut app, |app, drawn| {
+            app.edit.path() == Some(new.as_path()) && drawn.contains("- [x] milk")
+        });
+        assert!(app.side.focused(), "the keys stay with the Notes tab");
+        assert_eq!(
+            app.edit.paths().collect::<Vec<_>>(),
+            [new.as_path()],
+            "no tab of the old file"
+        );
+        assert_eq!(
+            files(dir.path()),
+            [("buy-milk-now.md".to_owned(), "# Buy Milk now\n- [x] milk\n".to_owned())]
+        );
     }
 }

@@ -7,7 +7,7 @@
 
 use std::io;
 #[cfg(not(windows))]
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -294,8 +294,8 @@ fn run_read(program: &str, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
 /// The number of the next image file this process saves (`spidair-clipboard-<pid>-<n>`).
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
-/// Writes `image` to a new file in the temporary folder, named `spidair-clipboard-<pid>-<n>` with this process's next
-/// number, and returns its path.
+/// Writes `image` to a new file in the temporary folder, named `spidair-clipboard-<pid>-<n>-<random>` with this process's
+/// next number, readable by this user alone, and returns its path.
 ///
 /// # Errors
 /// The type is not one the prompt can send, or the file could not be written.
@@ -308,9 +308,21 @@ pub fn save(image: &ClipboardImage) -> io::Result<PathBuf> {
         other => return Err(io::Error::other(format!("no file type for {other}"))),
     };
     let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("spidair-clipboard-{}-{n}.{extension}", std::process::id()));
-    std::fs::write(&path, &image.bytes)?;
-    Ok(path)
+    private_file(
+        &format!("spidair-clipboard-{}-{n}-", std::process::id()),
+        extension,
+        &image.bytes,
+    )
+}
+
+/// A new file `<prefix><random>.<extension>` in the temporary folder holding `bytes`, and its path. It is created anew
+/// (a link planted under a name is never written through) and on Unix only this user can read it. It is left there: a
+/// prompt that was sent names it.
+pub(crate) fn private_file(prefix: &str, extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let suffix = format!(".{extension}");
+    let mut file = tempfile::Builder::new().prefix(prefix).suffix(&suffix).tempfile()?;
+    file.write_all(bytes)?;
+    Ok(file.into_temp_path().keep()?)
 }
 
 #[cfg(test)]
@@ -565,14 +577,47 @@ mod tests {
             let rest = name
                 .strip_prefix(&format!("spidair-clipboard-{}-", std::process::id()))
                 .unwrap_or_else(|| panic!("named for this process: {name}"));
-            rest.strip_suffix(".png")
-                .and_then(|n| n.parse::<u64>().ok())
-                .unwrap_or_else(|| panic!("numbered, as .png: {name}"))
+            let (number, _random) = rest
+                .split_once('-')
+                .unwrap_or_else(|| panic!("a random part follows: {name}"));
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"), "{name}");
+            number.parse::<u64>().unwrap_or_else(|_| panic!("numbered: {name}"))
         };
         let first = save(&image).expect("saved");
         let second = save(&image).expect("saved");
         assert!(number(&second) > number(&first), "{first:?} then {second:?}");
         std::fs::remove_file(&first).ok();
         std::fs::remove_file(&second).ok();
+    }
+
+    /// A pasted screenshot is for this user alone, under a name nobody can guess and put a link on.
+    #[test]
+    fn a_saved_image_is_a_private_file_with_a_random_name() {
+        let image = ClipboardImage {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        };
+        let (first, second) = (save(&image).unwrap(), save(&image).unwrap());
+        let viewed = crate::panel::image::write_temp_file(b"x", "png").unwrap();
+        for path in [&first, &second, &viewed] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let pid = std::process::id().to_string();
+            assert!(name.contains(&pid), "{name}");
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"), "{name}");
+            let random = name.trim_end_matches(".png").rsplit('-').next().unwrap();
+            assert!(random.len() >= 6, "{name}");
+        }
+        assert_eq!(std::fs::read(&first).unwrap(), [1, 2, 3]);
+        assert_eq!(std::fs::read(&viewed).unwrap(), b"x");
+        assert_ne!(first, second);
+        for path in [first, second, viewed] {
+            std::fs::remove_file(path).ok();
+        }
     }
 }

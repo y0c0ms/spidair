@@ -4,6 +4,7 @@
 //! time, and one that does not is drawn as still being read until it answers.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -28,6 +29,20 @@ pub enum There {
     Silent,
 }
 
+/// Asks the disk whether `path` is a folder. `None` for an error that does not say: a share whose host is gone answers
+/// with one, and it is still a folder to keep.
+fn look_at(path: &Path) -> Option<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(meta.is_dir()),
+        Err(e) => nothing_there(&e).then_some(false),
+    }
+}
+
+/// Whether the error says there is nothing at the path, rather than that the disk could not be asked.
+fn nothing_there(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 /// One folder: its last answer, and since when it is being asked again.
 #[derive(Debug, Default)]
 struct Known {
@@ -40,24 +55,24 @@ struct Known {
 /// The folders asked about. See the [module docs](self).
 pub(super) struct Folders {
     known: HashMap<PathBuf, Known>,
-    is_dir: fn(&Path) -> bool,
-    tx: Sender<(PathBuf, bool)>,
-    rx: Receiver<(PathBuf, bool)>,
+    look: fn(&Path) -> Option<bool>,
+    tx: Sender<(PathBuf, Option<bool>)>,
+    rx: Receiver<(PathBuf, Option<bool>)>,
 }
 
 impl Default for Folders {
     fn default() -> Self {
-        Self::asking(Path::is_dir)
+        Self::asking(look_at)
     }
 }
 
 impl Folders {
-    /// Folders asked about with `is_dir` (a stand-in for the disk in tests).
-    pub(super) fn asking(is_dir: fn(&Path) -> bool) -> Self {
+    /// Folders asked about with `look` (a stand-in for the disk in tests).
+    pub(super) fn asking(look: fn(&Path) -> Option<bool>) -> Self {
         let (tx, rx) = channel();
         Self {
             known: HashMap::new(),
-            is_dir,
+            look,
             tx,
             rx,
         }
@@ -73,10 +88,10 @@ impl Folders {
                 continue;
             }
             known.asked = Some(now);
-            let (tx, path, is_dir) = (self.tx.clone(), path.to_path_buf(), self.is_dir);
+            let (tx, path, ask_disk) = (self.tx.clone(), path.to_path_buf(), self.look);
             let look = move || {
                 let step = behind(format!("the folder {} of the Files tab", path.display()));
-                let answer = is_dir(&path);
+                let answer = ask_disk(&path);
                 drop(step);
                 tx.send((path, answer)).ok();
             };
@@ -132,15 +147,23 @@ impl Folders {
         changed
     }
 
-    fn answered(&mut self, path: PathBuf, answer: bool) -> bool {
+    fn answered(&mut self, path: PathBuf, answer: Option<bool>) -> bool {
         let known = self.known.entry(path).or_default();
-        let changed = known.silent || known.is_dir != Some(answer);
+        // An error that does not say is as good as no answer.
+        let silent = answer.is_none();
+        let changed = known.silent != silent || known.is_dir != answer;
         *known = Known {
-            is_dir: Some(answer),
+            is_dir: answer,
             asked: None,
-            silent: false,
+            silent,
         };
         changed
+    }
+
+    /// An answer that arrives on its own, as a slow disk's does.
+    #[cfg(test)]
+    pub(super) fn arrives(&self, path: &Path, answer: Option<bool>) {
+        self.tx.send((path.to_path_buf(), answer)).ok();
     }
 
     /// Whether a folder has yet to answer or to be given up: the view looks again soon.
@@ -154,11 +177,14 @@ mod tests {
     use super::*;
 
     /// `/mnt/share` never answers; `/gone` is not there.
-    fn disk(path: &Path) -> bool {
+    fn disk(path: &Path) -> Option<bool> {
         if path.starts_with("/mnt/share") {
             std::thread::park();
         }
-        path != Path::new("/gone")
+        if path == Path::new("/dead-host") {
+            return None;
+        }
+        Some(path != Path::new("/gone"))
     }
 
     #[test]
@@ -183,8 +209,43 @@ mod tests {
         folders.ask([share]);
         assert_eq!(folders.is_there(share), There::Silent);
         // The share is back.
-        folders.tx.send((share.to_path_buf(), true)).unwrap();
+        folders.tx.send((share.to_path_buf(), Some(true))).unwrap();
         assert!(folders.pump(now + LIMIT * 2));
         assert_eq!(folders.is_there(share), There::Yes);
+    }
+
+    /// A share whose host is gone answers with an error after a while: it stays a folder that does not answer, so a
+    /// pin of it can still be seen and removed.
+    #[test]
+    fn a_folder_the_disk_cannot_ask_stays_as_one_that_does_not_answer() {
+        let mut folders = Folders::asking(disk);
+        let host = Path::new("/dead-host");
+        folders.ask([host, Path::new("/gone")]);
+        let begun = Instant::now();
+        while folders.is_there(host) != There::Silent || folders.is_there(Path::new("/gone")) != There::No {
+            assert!(begun.elapsed() < Duration::from_secs(20), "both answer");
+            folders.pump(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!folders.waits());
+        folders.arrives(host, Some(true));
+        assert!(folders.pump(Instant::now()), "back");
+        assert_eq!(folders.is_there(host), There::Yes);
+        folders.arrives(host, None);
+        assert!(folders.pump(Instant::now()), "gone again");
+        folders.arrives(host, None);
+        assert!(!folders.pump(Instant::now()), "nothing new");
+    }
+
+    #[test]
+    fn only_a_missing_path_says_that_nothing_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "").unwrap();
+        assert_eq!(look_at(dir.path()), Some(true));
+        assert_eq!(look_at(&dir.path().join("f")), Some(false));
+        assert_eq!(look_at(&dir.path().join("no")), Some(false));
+        assert_eq!(look_at(&dir.path().join("f/below")), Some(false));
+        assert!(!nothing_there(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!nothing_there(&io::Error::other("the network path was not found")));
     }
 }

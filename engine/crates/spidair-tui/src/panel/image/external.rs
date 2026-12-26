@@ -10,16 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The number of the next image file this process writes.
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
-/// Writes `bytes` to a new file in the temporary folder, named `spidair-image-<pid>-<n>.<extension>` with this process's
-/// next number, and returns its path.
+/// Writes `bytes` to a new file in the temporary folder, named `spidair-image-<pid>-<n>-<random>.<extension>` with this
+/// process's next number, readable by this user alone, and returns its path.
 ///
 /// # Errors
 /// The file could not be written.
 pub fn write_temp_file(bytes: &[u8], extension: &str) -> io::Result<PathBuf> {
     let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("spidair-image-{}-{n}.{extension}", std::process::id()));
-    std::fs::write(&path, bytes)?;
-    Ok(path)
+    crate::clipboard_image::private_file(&format!("spidair-image-{}-{n}-", std::process::id()), extension, bytes)
 }
 
 /// Starts the system viewer on `path`. Does not wait for it: a thread reaps the viewer's process when it ends.

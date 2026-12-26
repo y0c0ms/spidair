@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tempfile.workspace = true
 stats_alloc = { workspace = true, optional = true }
 spidair-types.workspace = true
 spidair-image.workspace = true
@@ -84,7 +85,6 @@ spidair-budget = { path = "../spidair-budget" }
 spidair-testkit.workspace = true
 proptest.workspace = true
 insta.workspace = true
-tempfile.workspace = true
 # `test-util` pauses the clock so the approval deadline is tested in milliseconds, not in 30 s.
 tokio = { workspace = true, features = ["rt", "test-util"] }
 

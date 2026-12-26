@@ -434,6 +434,11 @@ fn is_note(path: &Path) -> bool {
 /// Writes the legacy file as one note into `dir`, leaving the legacy file alone. The note is named after the file's
 /// first heading, else its first open item, else "imported notes".
 fn import(dir: &Path, legacy: &Path) -> io::Result<()> {
+    import_with(dir, legacy, write_atomic)
+}
+
+/// [`import`], with the write of the note as a parameter: a test fails it.
+fn import_with(dir: &Path, legacy: &Path, write: impl FnOnce(&Path, &str) -> io::Result<()>) -> io::Result<()> {
     let text = String::from_utf8_lossy(&fs::read(legacy)?).into_owned();
     fs::create_dir_all(dir)?;
     let title = format::title(&text)
@@ -444,8 +449,11 @@ fn import(dir: &Path, legacy: &Path) -> io::Result<()> {
     } else {
         format::with_title(&text, &title)
     };
-    let path = unique_path(dir, &format::slug(&title), None)?;
-    write_atomic(&path, &body)
+    let written = unique_path(dir, &format::slug(&title), None).and_then(|path| write(&path, &body));
+    // The folder's being there says the import is done: a failed one takes its empty folder back.
+    written.inspect_err(|_| {
+        fs::remove_dir(dir).ok();
+    })
 }
 
 /// Does one change to the folder. Every branch leaves a readable file behind or fails whole. Returns the note it wrote.
@@ -562,5 +570,25 @@ impl Store {
         store.dir = Some(dir);
         store.notes = notes;
         store
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    /// A write that fails (a full disk) must not leave the folder behind: the folder's being there means "imported".
+    #[test]
+    fn a_failed_import_is_tried_again_at_the_next_scan() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("notes");
+        let legacy = temp.path().join("notes.md");
+        fs::write(&legacy, "- [ ] ship it\n").expect("legacy");
+        let failed = import_with(&dir, &legacy, |_, _| Err(io::Error::other("disk full")));
+        assert!(failed.is_err());
+        assert!(!dir.exists());
+        let (notes, imported) = scan(&dir, &legacy).expect("scan");
+        assert!(imported);
+        assert_eq!(notes.len(), 1);
     }
 }

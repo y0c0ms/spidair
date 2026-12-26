@@ -602,7 +602,7 @@ impl ResumePanel {
         }
     }
 
-    /// The answer to the delete question: `y` and Enter delete, anything else cancels.
+    /// The answer to the delete question (`y/N`): `y` deletes, anything else cancels, Enter included.
     fn answer_delete(&mut self, yes: bool) {
         if let Some((id, path, sesync)) = self.confirm.take().filter(|_| yes) {
             let command = if sesync {
@@ -1057,7 +1057,9 @@ impl Component for ResumePanel {
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         if self.confirm.is_some() {
-            let yes = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
+            // A chord (Ctrl+Y) is the editor's key, not an answer.
+            let chord = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            let yes = !chord && matches!(key.code, KeyCode::Char('y' | 'Y'));
             self.answer_delete(yes);
             return Handled::Consumed;
         }

@@ -1013,11 +1013,12 @@ impl App {
         // sends it to the prompt, which takes the focus. A box keeps every key, the `/` included.
         if slash::is_slash(key) && self.side.focused() && !self.side.modal() && self.dialogs.is_empty() {
             match self.side.slash_route() {
-                SlashRoute::View => {}
-                SlashRoute::Filter => {
+                // A command name takes the prompt over, so only from an empty one: beside a draft the `/` is the filter's.
+                SlashRoute::Filter if self.editor.is_empty() => {
                     self.hold_slash(key);
                     return true;
                 }
+                SlashRoute::View | SlashRoute::Filter => {}
                 SlashRoute::Prompt => {
                     self.give_prompt_keys();
                     return false;
@@ -1038,6 +1039,10 @@ impl App {
         let before = self.side.current_id();
         let was = self.side.collapsed();
         let was_focused = self.side.focused();
+        let unsaved: Vec<_> = self.edit.unsaved().map(Path::to_path_buf).collect();
+        if let Some(notes) = self.side.view_mut::<NotesView>() {
+            notes.set_unsaved(unsaved);
+        }
         let used = self.side.handle_key(key);
         // A key that gives the column the keys (alt+N, alt+0) takes them from the edit pane, as a click on the header
         // does: otherwise the frame names the editor and the editor keeps the next keys.

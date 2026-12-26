@@ -2609,3 +2609,56 @@ proptest::proptest! {
         }
     }
 }
+
+/// A dead share: the folder named `pinned` never answers on its own.
+fn dead_share(path: &Path) -> Option<bool> {
+    if path.ends_with("pinned") {
+        std::thread::park();
+    }
+    fs::metadata(path).ok().map(|meta| meta.is_dir())
+}
+
+/// A view with three pins, the first on a share that has not answered, drawn; then the share answers "nothing there",
+/// which nothing has taken yet.
+fn late_answer(d: &tempfile::TempDir) -> (FilesView, [PathBuf; 3]) {
+    let pins = ["pinned", "one", "two"].map(|name| d.path().join(name));
+    let mut v = view_at(d.path(), vec![]);
+    v.folders = folders::Folders::asking(dead_share);
+    v.set_pins(pins.to_vec());
+    let later = Instant::now() + folders::LIMIT * 2;
+    v.tick(later, true);
+    render(&mut v, 80, 12);
+    v.folders.arrives(&pins[0], Some(false));
+    (v, pins)
+}
+
+#[test]
+fn a_digit_and_a_right_click_mean_the_button_on_the_screen_when_an_answer_is_waiting() {
+    let d = tree(&[("pinned/p.txt", ""), ("one/a.txt", ""), ("two/b.txt", "")]);
+    let (mut v, pins) = late_answer(&d);
+    let at = v.roots.iter().position(|r| r.path == pins[1]).expect("one is listed");
+    let button = v
+        .items
+        .iter()
+        .position(|i| *i == roots::Item::Root(at))
+        .expect("one has a button");
+    let digit = char::from_digit(u32::try_from(button + 1).unwrap(), 10).expect("a digit button");
+    assert!(v.on_key(typed(digit)));
+    assert_eq!(
+        v.lit.as_deref(),
+        Some(pins[1].as_path()),
+        "the folder the button showed"
+    );
+
+    let (mut v, pins) = late_answer(&d);
+    let right = mouse(MouseEventKind::Down(MouseButton::Right), root_x_of(&v, &pins[1]), 0);
+    assert!(v.on_mouse(right, Rect::new(0, 0, 80, 16), Wheel::default()));
+    assert_eq!(
+        v.pins(),
+        [pins[0].clone(), pins[2].clone()],
+        "that pin went, and no other"
+    );
+    // The next tick takes the answer: the missing folder's button goes then.
+    v.tick(Instant::now(), true);
+    assert!(!v.roots.iter().any(|r| r.path == pins[0]));
+}
