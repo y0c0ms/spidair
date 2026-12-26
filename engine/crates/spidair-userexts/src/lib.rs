@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(
             engine_dir_from(
                 Some(OsString::from("/x/engine")),
-                Path::new("/x/engine/crates/spidair-userexts")
+                Path::new("/elsewhere/crates/spidair-userexts")
             ),
             PathBuf::from("/x/engine")
         );

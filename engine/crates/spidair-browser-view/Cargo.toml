@@ -22,3 +22,8 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+# The dump's line formats have tests: without this, nothing runs them.
+[[example]]
+name = "view_dump"
+test = true

@@ -308,11 +308,34 @@ mod tests {
 
     #[test]
     fn the_wall_clock_and_the_config_files_are_read_by_the_default_constructor() {
-        let a = PortedExt::new();
-        let b = PortedExt::default();
-        assert_eq!(a.name(), "loop-guard");
-        assert!(b.handles(EventName::ToolCall));
+        if std::env::var_os("LOOP_GUARD_CONFIG_CHILD").is_some() {
+            let ext = PortedExt::new();
+            assert_eq!((ext.cfg.block_at, ext.cfg.stop_at), (3, 9));
+            return;
+        }
+        let ext = PortedExt::default();
+        assert_eq!(ext.name(), "loop-guard");
+        assert!(ext.handles(EventName::ToolCall));
         assert!(wall_clock_ms() > 1.0e12, "Date.now is in milliseconds since 1970");
+        // The environment of a running process is not changed: a copy of this test binary reads the files with its own.
+        let dir = std::env::temp_dir().join(format!("loop-guard-default-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp folder");
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"loop-guard": {"blockAt": 3, "stopAt": 9}}"#).expect("write the config");
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "tests::the_wall_clock_and_the_config_files_are_read_by_the_default_constructor",
+            ])
+            .env("LOOP_GUARD_CONFIG_CHILD", "1")
+            .env("SPIDAIR_CONFIG", &config)
+            .env("SPIDAIR_USER_SETTINGS", dir.join("no-user-settings.json"))
+            .output()
+            .expect("run the child");
+        std::fs::remove_dir_all(&dir).expect("remove the temp folder");
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "the child failed: {report}");
+        assert!(report.contains("1 passed"), "the child ran no test: {report}");
     }
 
     #[test]
@@ -355,8 +378,12 @@ mod tests {
     #[test]
     fn a_thinking_delta_or_a_delta_that_is_not_text_is_ignored() {
         let mut ext = ext();
-        let (answer, effects) = send(&mut ext, EventName::MessageUpdate, delta("thinking_delta", loop_text()));
-        assert!(answer.is_null() && effects.is_empty());
+        // Enough of the looping text to abort many times over, had it been read as the reply.
+        for _ in 0..40 {
+            let (answer, effects) = send(&mut ext, EventName::MessageUpdate, delta("thinking_delta", loop_text()));
+            assert!(answer.is_null() && effects.is_empty());
+        }
+        assert!(ext.state().log().is_empty(), "{:?}", ext.state().log());
         let (_, effects) = send(
             &mut ext,
             EventName::MessageUpdate,
@@ -369,21 +396,32 @@ mod tests {
 
     #[test]
     fn message_start_begins_the_watch_only_for_an_assistant_message() {
-        let mut ext = ext();
-        for _ in 0..30 {
-            send(&mut ext, EventName::MessageUpdate, delta("text_delta", loop_text()));
+        // How many deltas of the loop a fresh message takes before the abort.
+        let mut deltas = 0;
+        let mut fresh = ext();
+        loop {
+            deltas += 1;
+            let (_, effects) = send(&mut fresh, EventName::MessageUpdate, delta("text_delta", loop_text()));
+            if effects.contains(&Effect::Abort {}) {
+                break;
+            }
+            assert!(deltas < 40, "the text loop never aborted");
         }
-        assert_ne!(ext.state().log().len(), 0);
-        send(&mut ext, EventName::MessageStart, json!({"message": {"role": "user"}}));
-        let kept = ext.state().log().len();
-        send(
-            &mut ext,
-            EventName::MessageStart,
-            json!({"message": {"role": "assistant"}}),
+        // One short of it, then a message_start of `role`, then the last delta.
+        let abort_after = |role: &str| {
+            let mut ext = ext();
+            for _ in 1..deltas {
+                send(&mut ext, EventName::MessageUpdate, delta("text_delta", loop_text()));
+            }
+            send(&mut ext, EventName::MessageStart, json!({"message": {"role": role}}));
+            let (_, effects) = send(&mut ext, EventName::MessageUpdate, delta("text_delta", loop_text()));
+            effects.contains(&Effect::Abort {})
+        };
+        assert!(abort_after("user"), "a user message_start keeps the watch");
+        assert!(
+            !abort_after("assistant"),
+            "an assistant message is watched from its first character"
         );
-        assert_eq!(ext.state().log().len(), kept, "the log is kept; the watch is replaced");
-        let (_, effects) = send(&mut ext, EventName::MessageUpdate, delta("text_delta", "short"));
-        assert_eq!(effects.len(), 0);
     }
 
     #[test]
@@ -535,28 +573,32 @@ mod tests {
 
     #[test]
     fn a_tool_result_is_an_error_by_javascript_truthiness() {
-        let mut ext = ext();
-        let call = json!({"toolCallId": "e", "toolName": "grep", "input": {"pattern": "("}});
-        for is_error in [json!("yes"), json!(1), json!([]), json!(true)] {
-            send(&mut ext, EventName::TurnStart, json!({}));
-            send(&mut ext, EventName::ToolCall, call.clone());
-            let (answer, effects) = send(
-                &mut ext,
-                EventName::ToolResult,
-                json!({"toolCallId": "e", "isError": is_error, "content": "bad"}),
-            );
-            assert!(answer.is_null() && effects.is_empty(), "tool_result returns nothing");
+        // A poll has no repeat streak, so only the error rung can speak of three failures.
+        let steered_for_failing = |is_error: Value| {
+            let mut ext = ext();
+            let mut sent = Vec::new();
+            for _ in 0..3 {
+                send(&mut ext, EventName::TurnStart, json!({}));
+                let call = json!({"toolCallId": "e", "toolName": "bash", "input": {"command": "pq status j"}});
+                send(&mut ext, EventName::ToolCall, call);
+                let (answer, effects) = send(
+                    &mut ext,
+                    EventName::ToolResult,
+                    json!({"toolCallId": "e", "isError": is_error.clone(), "content": "bad"}),
+                );
+                assert!(answer.is_null() && effects.is_empty(), "tool_result returns nothing");
+                let end = json!({"message": {"role": "assistant", "content": ""}});
+                sent.extend(send(&mut ext, EventName::TurnEnd, end).1);
+            }
+            sent.iter()
+                .any(|e| matches!(e, Effect::SendMessage { text, .. } if text.contains("failed the same way 3 times")))
+        };
+        for is_error in [json!("yes"), json!(1), json!([]), json!({}), json!(0.5), json!(true)] {
+            assert!(steered_for_failing(is_error.clone()), "{is_error} is an error");
         }
-        for not_error in [json!(""), json!(0), json!(null), json!(false), json!(Value::Null)] {
-            send(&mut ext, EventName::TurnStart, json!({}));
-            send(&mut ext, EventName::ToolCall, call.clone());
-            send(
-                &mut ext,
-                EventName::ToolResult,
-                json!({"toolCallId": "e", "isError": not_error}),
-            );
+        for not_error in [json!(""), json!(0), json!(0.0), json!(null), json!(false)] {
+            assert!(!steered_for_failing(not_error.clone()), "{not_error} is not an error");
         }
-        assert!(truthy(&json!({})) && !truthy(&json!(0.0)) && truthy(&json!(0.5)));
     }
 
     #[test]
@@ -576,12 +618,28 @@ mod tests {
     #[test]
     fn turn_start_clears_pending_calls_and_unhandled_events_do_nothing() {
         let mut ext = ext();
-        send(
+        // A result that arrives after the next turn began has no call any more: three such make no streak.
+        for i in 0..3 {
+            let id = format!("p{i}");
+            send(&mut ext, EventName::TurnStart, json!({}));
+            send(
+                &mut ext,
+                EventName::ToolCall,
+                json!({"toolCallId": id, "toolName": "read", "input": {"path": "x"}}),
+            );
+            send(&mut ext, EventName::TurnStart, json!({}));
+            send(
+                &mut ext,
+                EventName::ToolResult,
+                json!({"toolCallId": id, "isError": false, "content": "same"}),
+            );
+        }
+        let (_, effects) = send(
             &mut ext,
-            EventName::ToolCall,
-            json!({"toolCallId": "p", "toolName": "read", "input": {"path": "x"}}),
+            EventName::TurnEnd,
+            json!({"message": {"role": "assistant", "content": ""}}),
         );
-        send(&mut ext, EventName::TurnStart, json!({}));
+        assert_eq!(effects, vec![]);
         let (answer, effects) = send(&mut ext, EventName::AgentStart, json!({}));
         assert!(answer.is_null() && effects.is_empty());
         let (answer, effects) = send(&mut ext, EventName::MessageEnd, json!({}));

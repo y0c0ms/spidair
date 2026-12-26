@@ -68,7 +68,9 @@ async fn report_lists_only_connected_providers_with_their_windows() {
 async fn no_auth_file_means_an_empty_report_and_no_request() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let svc = UsageService::new(reqwest::Client::new(), dir.path().join("auth.json"), None);
+    // Every endpoint is the mock, so a request would be seen; then the login file goes.
+    let svc = service(&server, dir.path(), "{}", &[]);
+    std::fs::remove_file(dir.path().join("auth.json")).unwrap();
     let report = svc.report().await;
     assert_eq!(report.len(), 0);
     assert!(server.received_requests().await.unwrap_or_default().is_empty());
