@@ -1,0 +1,129 @@
+//! The cursor stays on its row when a read changes the list: the rows are numbered, and a file that another one took the
+//! place of would be staged or discarded by the next key. The row is remembered by what it is (a file of a group, a
+//! branch, a stash) and found again; when it is gone, the next one of the same list takes the cursor. A group header never
+//! gets it unless the cursor was on that header: `space` there takes the whole group.
+
+use std::path::PathBuf;
+
+use super::{GitView, Group, Row};
+
+/// What a row is, whatever its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Name {
+    Header(Group),
+    File(Group, String),
+    Branch(String),
+    Pick(String),
+    Remote(String),
+    Origin(String),
+    Stash(String),
+    Repo(PathBuf),
+    /// A row there is one of (the stashes' header, the picker's new-branch row).
+    Single(Row),
+}
+
+impl Name {
+    /// Whether `other` is a neighbour that may take this row's cursor: a file of the same group, another branch, and so on.
+    fn same_list(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(group, _), Self::File(there, _)) => group == there,
+            (Self::Branch(_), Self::Branch(_))
+            | (Self::Pick(_), Self::Pick(_))
+            | (Self::Remote(_), Self::Remote(_))
+            | (Self::Origin(_), Self::Origin(_))
+            | (Self::Stash(_), Self::Stash(_))
+            | (Self::Repo(_), Self::Repo(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Where the cursor stood before a read was applied: every row by name, the cursor's among them.
+#[derive(Debug)]
+pub(super) struct Anchor {
+    names: Vec<Name>,
+    at: usize,
+    /// The row was drawn at the last render, so the list keeps showing it.
+    drawn: bool,
+}
+
+impl GitView {
+    fn name_of(&self, row: Row) -> Name {
+        let branch = |index: usize| self.branch_name(index).unwrap_or_default();
+        match row {
+            Row::Header(group) => Name::Header(group),
+            Row::File { group, index } => Name::File(
+                group,
+                self.entry(group, index)
+                    .map(|entry| entry.path.clone())
+                    .unwrap_or_default(),
+            ),
+            Row::Branch(index) => Name::Branch(branch(index)),
+            Row::Pick(index) => Name::Pick(branch(index)),
+            Row::Remote { remote, index } => Name::Remote(self.remote_branch(remote, index).unwrap_or_default()),
+            Row::Origin { remote } => Name::Origin(
+                self.branches
+                    .as_ref()
+                    .and_then(|all| all.remotes.get(remote))
+                    .map(|group| group.name.clone())
+                    .unwrap_or_default(),
+            ),
+            Row::Stash(index) => Name::Stash(
+                self.stashes
+                    .get(index)
+                    .map(|stash| stash.hash.clone())
+                    .unwrap_or_default(),
+            ),
+            Row::Repo(index) => Name::Repo(self.repos.get(index).cloned().unwrap_or_default()),
+            Row::Branches | Row::Stashes | Row::NewBranch | Row::Blank => Name::Single(row),
+        }
+    }
+
+    /// Remembers the cursor's row, before the lists are replaced.
+    pub(super) fn cursor_anchor(&self) -> Option<Anchor> {
+        let rows = self.rows();
+        let row = *rows.get(self.cursor)?;
+        Some(Anchor {
+            names: rows.iter().map(|&row| self.name_of(row)).collect(),
+            at: self.cursor,
+            drawn: self.hits.iter().any(|&(_, hit)| hit == row),
+        })
+    }
+
+    /// Puts the cursor back on the row of `anchor`; when that row left its list, on the next one there, else the one
+    /// before, else the same file in its new group, else the first row that is no header.
+    pub(super) fn restore_cursor(&mut self, anchor: Option<Anchor>) {
+        let Some(Anchor { names, at, drawn }) = anchor else {
+            return;
+        };
+        let Some(on) = names.get(at) else {
+            return;
+        };
+        let now: Vec<Name> = self.rows().into_iter().map(|row| self.name_of(row)).collect();
+        let find = |name: &Name| now.iter().position(|other| other == name);
+        let found = find(on)
+            .or_else(|| {
+                // From the row itself on: it was not found, so the first hit is behind it.
+                let after = names.iter().skip(at);
+                let before = names.iter().take(at).rev();
+                after.chain(before).filter(|name| on.same_list(name)).find_map(find)
+            })
+            .or_else(|| {
+                let Name::File(_, path) = on else {
+                    return None;
+                };
+                now.iter()
+                    .position(|other| matches!(other, Name::File(_, there) if there == path))
+            })
+            .or_else(|| {
+                now.iter()
+                    .position(|other| !matches!(other, Name::Header(_) | Name::Single(_)))
+            });
+        if let Some(found) = found
+            && found != self.cursor
+        {
+            self.cursor = found;
+            self.follow |= drawn;
+        }
+    }
+}
