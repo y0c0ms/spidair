@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-guard",
+  "score": 91.4,
+  "caught": 869,
+  "missed": 82,
+  "timeout": 28,
+  "unviable": 41,
+  "run": "51559402575"
+}

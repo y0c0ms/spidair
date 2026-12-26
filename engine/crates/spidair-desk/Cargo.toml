@@ -1,0 +1,23 @@
+[package]
+name = "spidair-desk"
+description = "A hidden display with one real browser window on it: its pixels, its input, its clipboard and its pointer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+getrandom.workspace = true
+nix = { workspace = true, features = ["signal"] }
+x11rb = { workspace = true }
+
+[dev-dependencies]
+spidair-testkit.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

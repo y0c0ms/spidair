@@ -1,0 +1,14 @@
+---
+source: crates/spidair-tui/tests/it/chrome.rs
+expression: "render(&mut f, 30)"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 30, height: 1 },
+    content: [
+        "custom footer                 ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Magenta, bg: Reset, underline: Reset, modifier: NONE,
+        x: 13, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
