@@ -447,15 +447,23 @@ async fn partial_output_arrives_while_running() {
 
 #[tokio::test]
 async fn a_command_has_no_controlling_terminal() {
-    let out = run("ps -o tty= -p $$").await;
-    assert_eq!(text(&out).trim(), "?");
+    // The session id shows it on any runner: the shell leads its own session, so it has no terminal even where the
+    // test's own process has one.
+    let out = run("echo $$; ps -o sid= -p $$; ps -o tty= -p $$").await;
+    let t = text(&out);
+    let fields: Vec<&str> = t.split_whitespace().collect();
+    assert_eq!(fields, [fields[0], fields[0], "?"], "{t}");
 }
 
 #[tokio::test]
 async fn reading_the_terminal_fails_at_once() {
     let start = Instant::now();
-    let out = run("cat /dev/tty").await;
-    assert!(out.is_error, "{}", text(&out));
+    let out = run("echo $$; ps -o sid= -p $$; cat /dev/tty").await;
+    let t = text(&out);
+    assert!(out.is_error, "{t}");
+    // Failing on a runner without a terminal proves nothing: the shell must also be in a session of its own.
+    let fields: Vec<&str> = t.split_whitespace().take(2).collect();
+    assert_eq!(fields, [fields[0], fields[0]], "{t}");
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 

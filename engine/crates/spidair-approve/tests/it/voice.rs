@@ -358,15 +358,22 @@ async fn vm80_secret_third_try_allow_once_and_no_session() {
 
 #[tokio::test]
 async fn f20_question_echo_is_not_an_answer() {
-    // the agent's own reading of the class phrase, captured while the question plays
-    let line = Line::with(&[("confirm delete", 500), ("confirm delete", 9_000)]);
-    let (_lines, sink) = logs();
+    // the question's own speech ends at 1 000 ms and listening opens at 1 300: its echo of the class phrase at 1 500
+    // is ignored, so the "no" said after the echo window decides
+    let line = Line::with(&[("confirm delete", 1_500), ("no", 3_500)]);
+    let (lines, sink) = logs();
     let bridge = VoiceBridge::new(
         Arc::clone(&line) as Arc<dyn VoiceLine>,
         Arc::new(AtomicBool::new(false)),
         sink,
     );
-    assert_eq!(bridge.ask(rm_question()).await, Answer::AllowOnce);
+    assert_eq!(bridge.ask(rm_question()).await, Answer::Deny);
+    let outcomes: Vec<VoiceOutcome> = lock(&lines).iter().map(|l| l.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [VoiceOutcome::Deny],
+        "the echo is neither an answer nor a re-ask"
+    );
 }
 
 #[tokio::test]
@@ -385,12 +392,14 @@ async fn idle_bridge_holds_no_timer_without_a_pending_question() {
     assert_eq!(answer, Answer::AllowOnce);
     let during = line.waits();
     assert!(during > 0, "the question itself waits on the channel");
-    // decided: nothing waits any more, however long the bridge then sits idle
+    // decided: nothing waits any more. A timer or poll left behind would hold the line, so only this test does
+    drop(bridge);
     assert_eq!(
-        line.waits(),
-        during,
+        Arc::strong_count(&line),
+        1,
         "a decided question leaves no timer or poll behind"
     );
+    assert_eq!(line.waits(), during);
 }
 
 /// A voice line whose first question gets no answer: it records what is said and until when a waiting question sleeps.

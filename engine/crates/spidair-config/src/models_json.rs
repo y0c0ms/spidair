@@ -270,6 +270,25 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+        // The writes land, not only succeed: the file holds the one made after the others.
+        write(8, 50);
+        assert_eq!(read_whole(&path), "8-50");
+    }
+
+    #[test]
+    #[ignore = "bug: set_subagent reads models.json before it takes the write lock, so concurrent calls lose updates"]
+    fn concurrent_marks_of_different_models_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let ids: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+        let mark = |id: &String| set_subagent(&path, "p", id, Some(false)).expect("a concurrent mark");
+        std::thread::scope(|s| {
+            for own in ids.chunks(25) {
+                s.spawn(move || own.iter().for_each(mark));
+            }
+        });
+        let lost: Vec<&String> = ids.iter().filter(|m| subagent(&path, "p", m) != Some(false)).collect();
+        assert_eq!(lost, Vec::<&String>::new());
     }
 
     /// Whether `text` is one of the `t-i` values the concurrent test writes.

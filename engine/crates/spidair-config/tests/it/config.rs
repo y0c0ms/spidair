@@ -1149,11 +1149,16 @@ async fn a_provider_that_fails_on_a_refresh_keeps_the_models_it_had() {
 
 #[tokio::test]
 async fn discovery_is_off_without_the_catalog_variable() {
+    let server = wiremock::MockServer::start().await;
     let dir = Dir::new();
     dir.write("auth.json", &json!({ "omniroute": { "type": "api_key", "key": KEY } }));
+    // A catalog that lies in the agent dir is not read unless the variable names it.
+    let entry = json!({ "baseUrl": format!("{}/v1", server.uri()), "discovery": true });
+    dir.write("model-profiles.json", &json!({ "providers": { "omniroute": entry } }));
     let mut config = dir.config(&[]);
     config.discover_models().await;
     assert!(config.models().iter().all(|m| m.provider != "omniroute"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
 
 /// `enabled_ids` lists each model once, in pattern order, and keeps a pattern that matches nothing as written.

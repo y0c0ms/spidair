@@ -12,7 +12,7 @@ use common::recall;
 use common::replay::{self, Baseline, Report};
 use common::report::table;
 use common::session::{Kind, Session};
-use spidair_compact::SUMMARY_MAX_TOKENS;
+use spidair_compact::{CompactInput, SUMMARY_MAX_TOKENS, Source, compact};
 
 /// A copy of the fixture in a temp dir of its own per test (the recall index is written next to it).
 fn fixture(test: &str) -> Result<Session, Box<dyn Error>> {
@@ -53,6 +53,42 @@ fn standing_instructions_are_retained() -> Result<(), Box<dyn Error>> {
     let r = replayed("standing_instructions_are_retained")?;
     assert!(share(r.ours.older, 1) >= 0.9, "older {:?}", r.ours.older);
     assert_eq!(r.ours.newest[1], r.ours.newest[0], "newest {:?}", r.ours.newest);
+
+    // Retained as instructions, not only as words somewhere in the summary: each of the fixture's 28 rules (all
+    // dropped by the first compaction) is an entry of [Standing Instructions].
+    let s = fixture("standing_instructions_section")?;
+    let c = (0..s.entries.len())
+        .find(|&i| matches!(s.entries[i].kind, Kind::Compaction { .. }))
+        .ok_or("no compaction")?;
+    let Kind::Compaction {
+        first_kept: Some(kept), ..
+    } = s.entries[c].kind
+    else {
+        return Err("no first kept entry".into());
+    };
+    let path = s.lineage(c);
+    let cut = path.iter().position(|&i| i == kept).ok_or("kept entry off the path")?;
+    let msgs = s.messages(&path[..cut], &mut 0)?;
+    let dropped: Vec<Source<'_>> = msgs.iter().map(|(n, m)| Source { n: *n, message: m }).collect();
+    let summary = compact(&CompactInput {
+        dropped: &dropped,
+        ..CompactInput::default()
+    });
+    let section = summary
+        .split_once("[Standing Instructions]\n")
+        .and_then(|(_, rest)| rest.split("\n\n").next())
+        .ok_or("no instructions section")?;
+    let rules: Vec<&str> = path[..cut]
+        .iter()
+        .filter_map(|&i| match &s.entries[i].kind {
+            Kind::Message { user: Some(t), .. } if is_instruction(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules.len(), 28);
+    for rule in rules {
+        assert!(section.contains(&format!("- {rule} (#")), "{rule}\n{section}");
+    }
     Ok(())
 }
 

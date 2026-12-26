@@ -1042,6 +1042,7 @@ pub(crate) mod tests {
         let title = |t: &str| json!({"type": "title", "title": t, "pad": "    "}).to_string();
         fs::write(&path, jsonl(&[title("aaaa"), header("o"), user("first gecko")])).unwrap();
         let mut index = RecallIndex::open(&path).unwrap();
+        let before = fingerprint(&mut File::open(&path).unwrap()).unwrap();
         let text = fs::read_to_string(&path).unwrap().replace("aaaa", "bbbb");
         fs::write(&path, format!("{text}{}\n", user("then a newt"))).unwrap();
         index.refresh().unwrap();
@@ -1050,7 +1051,8 @@ pub(crate) mod tests {
             (vec![Some(0)], vec![Some(1)])
         );
         let mut f = File::open(&path).unwrap();
-        assert_ne!(fingerprint(&mut f).unwrap(), 0);
+        assert_eq!(fingerprint(&mut f).unwrap(), before, "a new title is not a new session");
+        assert_ne!(before, 0);
         fs::write(&path, "x".repeat(HEADER_SCAN + 10)).unwrap();
         assert_ne!(fingerprint(&mut File::open(&path).unwrap()).unwrap(), 0);
         fs::write(&path, "no newline").unwrap();
@@ -1089,7 +1091,7 @@ pub(crate) mod tests {
 
     #[test]
     fn recall_calls_and_results_stay_out_of_the_index() {
-        assert!(RECALL_TOOLS.iter().all(|n| is_recall_tool(n)));
+        assert!(["recall", "vcc_recall", "tuck_recall"].into_iter().all(is_recall_tool));
         assert!(!is_recall_tool("read"));
         let call = msg(
             &json!({"role": "assistant", "content": [{"type": "toolCall", "id": "r", "name": "vcc_recall", "arguments": {"query": "walrus"}}], "timestamp": 1}),

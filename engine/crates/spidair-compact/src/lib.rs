@@ -132,6 +132,7 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("\u{e9}\u{e9}\u{e9}\u{e9}"), 1, "characters, not bytes");
         assert_eq!(compact(&CompactInput::default()), "");
     }
 
@@ -210,11 +211,13 @@ mod tests {
             });
             msgs = chunk(100 * (round + 1), 20);
         }
-        let instructions = summary.split("[Todo]").next().unwrap_or("");
-        assert!(summary.contains(
-            "- Never run the full workspace build on this machine; only use eb for cargo.\n  This stays true. (#0)"
-        ));
-        assert!(!instructions.contains("module 5"), "{instructions}");
+        // The one rule, and none of the ordinary messages, is a standing instruction.
+        assert!(
+            summary.starts_with(
+                "[Standing Instructions]\n- Never run the full workspace build on this machine; only use eb for cargo.\n  This stays true. (#0)\n\n"
+            ),
+            "{summary}"
+        );
         assert!(estimate_tokens(&summary) <= SUMMARY_MAX_TOKENS);
         assert!(summary.contains("[Working Set]\n- src/m219.rs RW 300L"), "{summary}");
         assert!(summary.ends_with("do not redo completed work."));

@@ -857,7 +857,7 @@ mod tests {
             "Never run the full test suite on this machine (#2)",
         ));
         // Rules under [`NEAR_MIN_WORDS`] words merge only when their keys are equal.
-        assert!(!same("use eb", "use eb for cargo"));
+        assert!(!same("dont push", "dont, push"));
         // An ask/answer entry: the answer is the content, so a different answer is a different entry.
         assert!(!same(
             "(Q: Want me to run it?) A: hi (#1)",
@@ -994,6 +994,7 @@ mod tests {
             },
         );
         assert!(text.contains("MARKER-HERE"), "len {}", text.len());
+        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS, "len {}", text.len());
     }
 
     /// Many short earlier lines were budgeted as larger than they are, so none was dropped, and the final clip cut the end off.
@@ -1040,18 +1041,31 @@ mod tests {
     }
 
     #[test]
-    fn a_long_instruction_with_an_earlier_summary_still_fits_the_cap() {
+    fn sections_at_their_own_caps_shrink_to_fit_the_total_cap() {
+        // Each section is just under its own cap (100 tokens an item); together they are over the total cap, by more
+        // than the brief holds.
+        let list = |tag: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{tag}{i:02} {}", "x".repeat(393))).collect()
+        };
         let fresh = Sections {
-            instructions: vec![format!("{}end", "rule ".repeat(30_000))],
+            instructions: list("rule", 29),
+            user: list("user", 19),
+            brief: list("brief", 9),
+            decisions: list("done", 6),
             ..Default::default()
         };
         let prev = Sections {
-            earlier: vec![(String::new(), vec!["line".to_owned(); 10])],
+            earlier: vec![(String::new(), list("line", 29))],
             ..Default::default()
         };
         let text = summary(prev, fresh);
         let tokens = estimate_tokens(&text);
         assert!(tokens <= SUMMARY_MAX_TOKENS, "{tokens}");
+        assert_eq!(text.matches("brief0").count(), 0, "the brief goes first");
+        let users = text.matches("- user").count();
+        assert!((1..19).contains(&users), "then some user messages: {users}");
+        assert_eq!(text.matches("- rule").count(), 29);
+        assert_eq!(text.lines().filter(|l| l.starts_with("line")).count(), 29);
     }
 
     #[test]

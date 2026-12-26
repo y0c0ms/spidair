@@ -345,10 +345,10 @@ async fn a_start_with_a_cache_fetches_nothing_and_the_session_offers_the_cached_
     );
 }
 
-/// (c) No cache and an endpoint that only fails: one attempt, the built-in catalog, and the `catalog only` line — the
-/// state a start stays in for the session (nothing retries: `refresh_models` runs only when it is asked to).
+/// (c) No cache and an endpoint that only fails: one request for one refresh, the built-in catalog, and the
+/// `catalog only` line.
 #[tokio::test]
-async fn a_start_with_no_cache_and_a_failing_endpoint_tries_once_and_keeps_the_builtin_catalog() {
+async fn a_refresh_with_no_cache_and_a_failing_endpoint_asks_once_and_keeps_the_builtin_catalog() {
     let server = serving(503, "{}".to_owned()).await;
     let dir = dir_with_keys();
     let mut config = config_for(&dir, &server.uri());
@@ -373,8 +373,6 @@ async fn a_start_with_no_cache_and_a_failing_endpoint_tries_once_and_keeps_the_b
         !spidair_models::models_dev::cache_file(&dir.0).exists(),
         "a failed fetch writes no cache"
     );
-    // Nothing asks again on its own: the count is the same after the session would have run on.
-    assert_eq!(requests(&server).await, 1, "no retry in a loop");
 }
 
 /// (d) An empty catalogue at start — a cache file that parses but lists no model — is no better than none: exactly one
@@ -450,26 +448,40 @@ async fn a_models_json_override_wins_and_is_never_marked_stale() {
 #[tokio::test]
 async fn a_compat_override_merges_into_the_switches_and_turns_the_effort_default_off() {
     let server = serving(200, FIXTURE.to_owned()).await;
-    let dir = dir_with_keys();
-    dir.write(
-        "models.json",
-        &json!({"providers": {
-            "opencode-go": {"modelOverrides": {"gpt-6-luna": {"compat": {"supportsMidConvoEffort": false}}}},
+    let go_luna = |compat: serde_json::Value| {
+        json!({"providers": {
+            "opencode-go": {"modelOverrides": {"gpt-6-luna": {"compat": compat}}},
             "opencode": {"modelOverrides": {"gpt-6-sol": {"compat": {"sessionAffinityFormat": "openai-nosession"}}}}
-        }}),
-    );
-    let config = config_for(&dir, &server.uri());
-    let (models, errors) = config.refresh_models(&[]).await;
-    assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(
-        row(&models, "opencode-go", "gpt-6-luna").compat,
-        Some(json!({"supportsMidConvoEffort": false})),
-        "the operator's false wins over the default"
-    );
-    assert_eq!(
-        row(&models, "opencode", "gpt-6-sol").compat,
-        Some(json!({"sessionAffinityFormat": "openai-nosession"})),
-        "the override applies; OpenCode Zen gets no effort default"
-    );
-    assert_eq!(row(&models, "opencode", "gpt-6-sol").api, "openai-responses");
+        }})
+    };
+    for (overrides, expected) in [
+        (json!({"providers": {}}), json!({"supportsMidConvoEffort": true})),
+        (
+            go_luna(json!({"sessionAffinityFormat": "openai-nosession"})),
+            json!({"supportsMidConvoEffort": true, "sessionAffinityFormat": "openai-nosession"}),
+        ),
+        (
+            go_luna(json!({"supportsMidConvoEffort": false})),
+            json!({"supportsMidConvoEffort": false}),
+        ),
+    ] {
+        let dir = dir_with_keys();
+        dir.write("models.json", &overrides);
+        let config = config_for(&dir, &server.uri());
+        let (models, errors) = config.refresh_models(&[]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            row(&models, "opencode-go", "gpt-6-luna").compat,
+            Some(expected),
+            "{overrides}"
+        );
+        let zen = row(&models, "opencode", "gpt-6-sol");
+        assert_eq!(zen.api, "openai-responses");
+        let zen_override = overrides["providers"]["opencode"]["modelOverrides"]["gpt-6-sol"]["compat"].clone();
+        assert_eq!(
+            zen.compat,
+            (!zen_override.is_null()).then_some(zen_override),
+            "OpenCode Zen gets no effort default"
+        );
+    }
 }

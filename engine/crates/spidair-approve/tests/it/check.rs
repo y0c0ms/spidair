@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode, is_read_only};
+use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode};
 use spidair_types::BoxFuture;
 
 /// Answers every question with `answer` and counts the questions.
@@ -183,12 +183,18 @@ fn decide_reports_asks_with_summary() {
     assert_eq!(Path::new("/w").display().to_string(), "/w");
 }
 
-#[test]
-fn read_only_bash_is_allowed_in_every_mode_and_mutating_bash_is_not() {
-    for command in ["cat a | wc -l", "git log --oneline -5", "grep -r x . && ls"] {
-        assert!(is_read_only(command), "{command}");
+#[tokio::test]
+async fn read_only_bash_is_allowed_in_every_mode_and_mutating_bash_is_not() {
+    for mode in Mode::ALL {
+        let app = Approver::new("/w", mode);
+        let fake = Fake::new(Answer::AllowOnce);
+        for command in ["cat a | wc -l", "git log --oneline -5", "grep -r x . && ls"] {
+            run(&app, bash(command), Some(fake.as_ref())).await.unwrap();
+        }
+        assert_eq!(fake.asked(), 0, "{mode}");
+        run(&app, bash("rm x"), Some(fake.as_ref())).await.unwrap();
+        assert_eq!(fake.asked(), usize::from(mode != Mode::Yolo), "{mode}");
     }
-    assert!(!is_read_only("rm x"));
 }
 
 /// A question nobody answers in time is refused with that wait named, not as a denial by the user, and is not kept.

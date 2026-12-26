@@ -1291,10 +1291,33 @@ mod tests {
 
     #[test]
     fn from_env_builds_and_leaves_clean_text_borrowed() {
-        assert!(matches!(
-            Redactor::from_env().redact("nothing to hide here"),
-            Cow::Borrowed(_)
-        ));
+        // The environment and the current directory belong to the process, so the check runs in a child of this binary.
+        if std::env::var_os("SPIDAIR_FROM_ENV_CHILD").is_some() {
+            let r = Redactor::from_env();
+            assert!(matches!(r.redact("nothing to hide here"), Cow::Borrowed(_)));
+            assert_eq!(
+                r.redact("got fake-env-value-123 and fake-file-value-456"),
+                "got [REDACTED:FAKE_SERVICE_API_KEY] and [REDACTED:FAKE_FILE_API_KEY]"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = ["FAKE_FILE_API_KEY", "fake-file-value-456"].join("=");
+        std::fs::write(dir.path().join(".env"), entry).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "redact::tests::from_env_builds_and_leaves_clean_text_borrowed",
+            ])
+            .env("SPIDAIR_FROM_ENV_CHILD", "1")
+            .env("FAKE_SERVICE_API_KEY", "fake-env-value-123")
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     /// 77 % of the markers in the operator's sessions were Rust paths, and 16 edits wrote a marker into a file.
@@ -1658,6 +1681,8 @@ mod tests {
                 text.len() / 1_000_000,
                 t.elapsed()
             );
+            assert_eq!(changed, name == "mixed");
+            assert!(!out.contains("fake-known-value-") && !out.contains("ghp_"), "{name}");
         }
     }
 }

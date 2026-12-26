@@ -1305,7 +1305,7 @@ pub(crate) mod tests {
     #[test]
     fn a_hash_needs_seven_hex_digits_to_be_a_commit_hash() {
         assert_eq!(
-            commit("git commit -m \"fix: y\"", "[main abcde] other").as_deref(),
+            commit("git commit -m \"fix: y\"", "[main abc123] other").as_deref(),
             Some("fix: y")
         );
         assert_eq!(
