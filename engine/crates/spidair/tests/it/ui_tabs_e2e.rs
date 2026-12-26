@@ -1,0 +1,312 @@
+//! The side panel's tabs, buttons and clicks through the binary in a terminal: `alt+1`..`alt+9` and `alt+0` show each tab with
+//! its title and what it draws, a click on a tab icon shows it, the Files search field takes the keys and opens a file, the
+//! Git tab shows its groups, and the Settings tab saves a toggle to settings.json. The bytes sent are the keys and SGR mouse
+//! reports a terminal sends; the screen is read through the terminal parser. Unix (a pty) and Windows (ConPTY): the same test
+//! code on both.
+//!
+//! The helpers are the pty harness's (`interactive_pty`) and the side panel's (`side_focus_pty`, `side_tabs_pty`).
+#![cfg(any(unix, windows))]
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
+
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use spidair_testkit::mock_anthropic::Reply;
+use spidair_tui::panel::side::ViewIcon;
+
+use crate::interactive_pty::{BRANCH, ENTER, ENTER_GAP, Harness, MODEL, POLL, Term, WAIT};
+use crate::side_focus_pty::{browser_tab_on, click, git, glyph_cell, ruler, tab_cell};
+use crate::side_tabs_pty::shows_tab;
+
+/// The hello.pdf of the spidair-search fixtures: one page.
+const HELLO_PDF: &[u8] = include_bytes!("fixtures/hello.pdf");
+
+/// One side tab: its `alt+N` key digit, its icon, the title its header shows, and a line it draws (the session has no
+/// runs, notes, items or diagrams, so each tab shows its empty state or its fixed labels).
+struct Tab {
+    digit: u8,
+    icon: ViewIcon,
+    title: &'static str,
+    content: &'static str,
+}
+
+/// The tabs in strip order at 200 columns (the Browser tab on, as the session turns it on).
+const TABS: [Tab; 9] = [
+    Tab {
+        digit: b'1',
+        icon: ViewIcon::Agents,
+        title: "Agents",
+        content: "no subagents yet",
+    },
+    Tab {
+        digit: b'2',
+        icon: ViewIcon::Diagram,
+        title: "Diagrams",
+        content: "no diagrams yet",
+    },
+    Tab {
+        digit: b'3',
+        icon: ViewIcon::Files,
+        title: "Files",
+        content: "Contents",
+    },
+    Tab {
+        digit: b'4',
+        icon: ViewIcon::Git,
+        title: "Git",
+        content: "CHANGES",
+    },
+    Tab {
+        digit: b'5',
+        icon: ViewIcon::Notes,
+        title: "Notes",
+        content: "no notes yet",
+    },
+    Tab {
+        digit: b'6',
+        icon: ViewIcon::Todo,
+        title: "Todo",
+        content: "no items",
+    },
+    Tab {
+        digit: b'7',
+        icon: ViewIcon::Jobs,
+        title: "Jobs",
+        content: "no jobs or subagent runs yet",
+    },
+    Tab {
+        digit: b'8',
+        icon: ViewIcon::Board,
+        title: "Board",
+        content: "Needs you",
+    },
+    Tab {
+        digit: b'9',
+        icon: ViewIcon::Browser,
+        title: "Browser",
+        content: "Type a URL above",
+    },
+];
+
+/// Whether `screen` shows `tab`: its header names it and the tab draws its content.
+fn shows(screen: &str, tab: &Tab) -> bool {
+    shows_tab(screen, tab.icon, tab.title) && screen.contains(tab.content)
+}
+
+/// Waits until `ok` holds for the screen; panics with the screen after [`WAIT`].
+fn wait_screen(term: &Term, what: &str, ok: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let screen = term.screen();
+        if ok(&screen) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} within {WAIT:?}:\n{}\nspidair.log:\n{}",
+            ruler(&screen),
+            term.log_text()
+        );
+        thread::sleep(POLL);
+    }
+}
+
+/// Sends Enter until `ok` holds for the screen, every 500 ms, within [`WAIT`]: a Files list's Enter opens the selected file,
+/// and an Enter that lands before the list has taken the keys is retried. Opening a file that is open is harmless.
+fn enter_until(term: &mut Term, what: &str, ok: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    let mut next = Instant::now();
+    loop {
+        let screen = term.screen();
+        if ok(&screen) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what} within {WAIT:?}:\n{}", ruler(&screen));
+        if Instant::now() >= next {
+            term.send(ENTER);
+            next = Instant::now() + Duration::from_millis(500);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Waits until `ok` holds for the agent dir's settings.json; panics with its text after [`WAIT`].
+fn wait_settings(h: &Harness, what: &str, ok: impl Fn(&Value) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = std::fs::read_to_string(h.agent.join("settings.json")).unwrap_or_default();
+        if serde_json::from_str::<Value>(&text).is_ok_and(|v| ok(&v)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} within {WAIT:?}; settings.json: {text}"
+        );
+        thread::sleep(POLL);
+    }
+}
+
+/// A session against the mock, at `cols` columns: `files` committed to the repository (on the branch the harness makes),
+/// `settings` merged into the agent's settings before the start, one finished turn, and `changed.txt` written after it so
+/// the side column is wanted (as `side_focus_pty::session_at` does).
+fn session(files: &[(&str, &[u8])], cols: u16, settings: &Value) -> (Harness, Term) {
+    let h = Harness::new(vec![Reply::Text("ready".to_owned())]);
+    for (name, body) in files {
+        let path = h.cwd.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    git(&h.cwd, &["add", "-A"]);
+    git(&h.cwd, &["commit", "-q", "--allow-empty", "-m", "fixtures"]);
+    browser_tab_on(&h);
+    let path = h.agent.join("settings.json");
+    let mut merged: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    merged
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    std::fs::write(&path, merged.to_string()).unwrap();
+    let mut term = h.spawn_sized(&[], &[], cols, 36);
+    term.wait_for(MODEL);
+    term.type_line("hello");
+    term.wait_for("ready");
+    std::fs::write(h.cwd.join("changed.txt"), "changed\n").unwrap();
+    (h, term)
+}
+
+/// `alt+1`..`alt+9` each show their tab: the header names it and the tab draws its content.
+#[test]
+fn each_tab_key_shows_its_tab_with_its_title_and_content() {
+    let (_h, mut term) = session(&[], 200, &json!({}));
+    for tab in TABS {
+        term.send(&[0x1b, tab.digit]);
+        let what = format!("alt+{} shows the {} tab", char::from(tab.digit), tab.title);
+        wait_screen(&term, &what, |screen| shows(screen, &tab));
+    }
+    term.quit();
+}
+
+/// A left click on each tab icon in the strip shows its tab, with its title and content.
+#[test]
+fn a_click_on_each_tab_icon_shows_its_tab_with_its_title_and_content() {
+    let (_h, mut term) = session(&[], 200, &json!({}));
+    for tab in TABS {
+        let (column, row) = tab_cell(&term.screen(), tab.icon);
+        click(&mut term, column, row);
+        let what = format!("a click on the {} icon shows the {} tab", tab.title, tab.title);
+        wait_screen(&term, &what, |screen| shows(screen, &tab));
+    }
+    term.quit();
+}
+
+/// The Files search field takes the typed text and finds a file of the project; Enter opens the selected file in the main
+/// view.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows ConPTY: Esc clears the search query before Enter (the Linux pty keeps it); see the change record"
+)]
+fn files_search_takes_the_keys_finds_a_file_and_enter_opens_it() {
+    let (_h, mut term) = session(
+        &[("quarterly-report.txt", &b"quarterly body line\n"[..])],
+        200,
+        &json!({}),
+    );
+    term.send(&[0x1b, b'3']);
+    wait_screen(&term, "the Files tab shows", |screen| {
+        shows_tab(screen, ViewIcon::Files, "Files")
+    });
+    term.send(b"/quarter");
+    wait_screen(&term, "the search finds quarterly-report.txt", |screen| {
+        screen.contains("quarterly-report.txt")
+    });
+    // Esc hands the results to the list (the query stays), and Enter opens the selected file. Enter waits for the focus
+    // to move: a key read with the Esc would be Alt+Enter.
+    term.send(&[0x1b]);
+    wait_screen(&term, "Esc gives the list the keys", |screen| {
+        screen.contains("Files · list")
+    });
+    enter_until(&mut term, "Enter opens the file in the main view", |screen| {
+        screen.contains("quarterly body line")
+    });
+    term.quit();
+}
+
+/// The Git tab in a repository with a staged file and a changed tracked file: the branch line, and the STAGED and CHANGES
+/// groups.
+#[test]
+fn git_tab_shows_the_branch_and_the_staged_and_changes_groups() {
+    let (h, mut term) = session(&[("tracked.txt", &b"first\n"[..])], 200, &json!({}));
+    std::fs::write(h.cwd.join("tracked.txt"), "first\nsecond\n").unwrap();
+    std::fs::write(h.cwd.join("staged.txt"), "staged\n").unwrap();
+    git(&h.cwd, &["add", "staged.txt"]);
+    term.send(&[0x1b, b'4']);
+    wait_screen(&term, "the Git tab shows the branch, STAGED and CHANGES", |screen| {
+        screen.contains(BRANCH) && screen.contains("STAGED") && screen.contains("CHANGES")
+    });
+    term.quit();
+}
+
+/// `alt+0` shows the Settings tab; `/` filters its rows; Enter on the Workspace brief toggle turns it on, and the
+/// setting is saved to settings.json. (A click on a toggle is not handled by the Settings tab yet: see the change record.)
+#[test]
+fn settings_tab_opens_with_alt_zero_and_a_toggle_saves_settings_json() {
+    let (h, mut term) = session(&[], 200, &json!({}));
+    term.send(&[0x1b, b'0']);
+    wait_screen(&term, "the Settings tab shows", |screen| {
+        shows_tab(screen, ViewIcon::Settings, "Settings")
+    });
+    // Each Enter after typed text comes after a gap, as `Term::type_line` gives it (see there).
+    term.send(b"/Workspace brief");
+    thread::sleep(ENTER_GAP);
+    term.send(ENTER);
+    thread::sleep(ENTER_GAP);
+    term.send(ENTER);
+    // The brief row shows on for an unset key (the interactive default), so the first toggle saves it off.
+    wait_settings(&h, "workspaceBrief.enabled is saved as false", |v| {
+        v["workspaceBrief"]["enabled"] == json!(false)
+    });
+    term.quit();
+}
+
+/// A folder pinned from the Files tab's roots row: the `+ pin` button is clicked and the folder is saved in settings.json.
+#[test]
+#[ignore = "needs engine/files-pin-and-root"]
+fn files_plus_pin_click_pins_the_folder() {
+    let (h, mut term) = session(&[], 200, &json!({}));
+    term.send(&[0x1b, b'3']);
+    wait_screen(&term, "the roots row shows + pin", |screen| screen.contains("+ pin"));
+    let (column, row) = glyph_cell(&term.screen(), "+ pin").expect("the + pin button");
+    click(&mut term, column, row);
+    wait_settings(&h, "the session folder is pinned", |v| {
+        v["files"]["pins"]
+            .as_array()
+            .is_some_and(|pins| pins.iter().any(|p| p.as_str().is_some_and(|p| Path::new(p) == h.cwd)))
+    });
+    term.quit();
+}
+
+/// A PDF in the project, opened from the Files tab with the pdf pack on, shows its page count (`1/1` for hello.pdf).
+#[test]
+#[ignore = "needs engine/pdf-in-diagrams"]
+fn a_pdf_opened_from_the_files_tab_shows_its_page_count() {
+    let (_h, mut term) = session(&[("hello.pdf", HELLO_PDF)], 200, &json!({"packs": ["pdf"]}));
+    term.send(&[0x1b, b'3']);
+    wait_screen(&term, "the Files tab shows", |screen| {
+        shows_tab(screen, ViewIcon::Files, "Files")
+    });
+    term.send(b"/hello");
+    wait_screen(&term, "the search finds hello.pdf", |screen| {
+        screen.contains("hello.pdf")
+    });
+    term.send(&[0x1b]);
+    wait_screen(&term, "Esc gives the list the keys", |screen| {
+        screen.contains("Files · list")
+    });
+    enter_until(&mut term, "the PDF shows its page count 1/1", |screen| {
+        screen.contains("1/1")
+    });
+    term.quit();
+}
