@@ -1,11 +1,15 @@
 //! Platform specific process handling for the bash tool: shell lookup, own process group, group kill, exit codes
 //! and private output files.
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spidair_proctree::ProcessTree;
 use tokio::process::Command;
@@ -92,6 +96,49 @@ fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
     }
 }
 
+/// The process groups of the commands that have not ended, and of the killed ones whose SIGKILL is still due: each with
+/// that time once it has had its SIGTERM. The engine's exit ends them all (see [`finish_group_kills`]).
+#[cfg(unix)]
+static GROUPS: Mutex<BTreeMap<u32, Option<std::time::Instant>>> = Mutex::new(BTreeMap::new());
+
+#[cfg(unix)]
+fn groups() -> MutexGuard<'static, BTreeMap<u32, Option<std::time::Instant>>> {
+    GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A command runs in the group led by `pid`.
+#[cfg(unix)]
+pub(crate) fn group_started(pid: u32) {
+    groups().insert(pid, None);
+}
+
+/// The command of group `pid` ended on its own: what it left behind is not the engine's to end.
+#[cfg(unix)]
+pub(crate) fn group_ended(pid: u32) {
+    groups().remove(&pid);
+}
+
+/// Before the process ends (an exit, or a restart's exec): SIGTERM to every group still running a command, then SIGKILL to
+/// each one that lives past its grace. Waits for that, 2 s at most. Nobody else does it: the tasks that would are not run
+/// to their end once the engine's main returns.
+#[cfg(unix)]
+pub fn finish_group_kills() {
+    let at = std::time::Instant::now() + KILL_GRACE;
+    let due: Vec<FinalKill> = std::mem::take(&mut *groups())
+        .into_iter()
+        .map(|(pid, terminated)| {
+            if terminated.is_none() {
+                signal_group(pid, nix::sys::signal::Signal::SIGTERM);
+            }
+            FinalKill {
+                pid,
+                at: terminated.unwrap_or(at),
+            }
+        })
+        .collect();
+    drop(due);
+}
+
 /// The SIGKILL that follows a group's SIGTERM, sent when this is dropped. Dropped before its time (the runtime stops: the
 /// engine exits), it gives the group the rest of its grace first, so a command that ignores SIGTERM does not outlive the
 /// engine and one that cleans up on it still can.
@@ -120,11 +167,13 @@ impl Drop for FinalKill {
     fn drop(&mut self) {
         while std::time::Instant::now() < self.at {
             if !self.group_lives() {
+                groups().remove(&self.pid);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         signal_group(self.pid, nix::sys::signal::Signal::SIGKILL);
+        groups().remove(&self.pid);
     }
 }
 
@@ -138,6 +187,7 @@ pub fn kill_group(pid: u32, _tree: &ProcessTree) {
             pid,
             at: std::time::Instant::now() + KILL_GRACE,
         };
+        groups().insert(pid, Some(kill.at));
         rt.spawn(async move {
             tokio::time::sleep(KILL_GRACE).await;
             drop(kill);
@@ -190,6 +240,18 @@ fn git_bash_of_git_on_path() -> Option<PathBuf> {
     })?;
     Some(PathBuf::from(root).join(r"bin\bash.exe"))
 }
+
+/// Windows: the Job Object of each command ends its tree when the process ends, so no list is kept.
+#[cfg(windows)]
+pub(crate) fn group_started(_pid: u32) {}
+
+/// Windows: see [`group_started`].
+#[cfg(windows)]
+pub(crate) fn group_ended(_pid: u32) {}
+
+/// Windows: nothing to finish (see [`group_started`]).
+#[cfg(windows)]
+pub fn finish_group_kills() {}
 
 /// Starts the command in a new process group without a console window (pair it with a [`ProcessTree`]). Call before
 /// the spawn.

@@ -89,6 +89,8 @@ pub(super) fn child(cmd: &ChildCommand) -> (Child, mpsc::UnboundedReceiver<Child
         exit,
         tree: Arc::new(Mutex::new(ProcessTree::assign(None))),
         _kill: kill,
+        held: Arc::default(),
+        interrupt: mpsc::unbounded_channel().0,
     };
     (child, rx)
 }
