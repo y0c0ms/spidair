@@ -17,6 +17,8 @@ mod read;
 pub mod truncate;
 mod write;
 
+pub use edit::preview_edit;
+
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;

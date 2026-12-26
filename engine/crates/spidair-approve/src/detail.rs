@@ -1,9 +1,11 @@
 //! What the approval question shows under its title: the command of a shell call; for an edit, a unified diff of the
 //! file's current text against the text after the replacements; for a write, a diff against the file's current text
 //! (all `+` when the file is new); the call's summary for any other tool. A file that cannot be read as text (missing,
-//! over 1 MiB, not UTF-8) is said so in the detail. The file is read here, before the question, never after the answer.
+//! over 1 MiB, no regular file, not UTF-8) is said so in the detail. The file is read here, before the question, never
+//! after the answer. It is found and, for an edit, changed by the rules of the tools themselves.
 
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::Path;
 
 use serde_json::Value;
 use similar::TextDiff;
@@ -17,12 +19,12 @@ const MAX_DIFF_LINES: usize = 2000;
 const CONTEXT: usize = 2;
 
 /// The detail of the call to `tool` with `args` in a session in `cwd`, whose one-line `summary` is the fallback for
-/// other tools.
-pub(crate) fn detail(cwd: &Path, summary: &str, tool: &str, args: &Value) -> String {
+/// other tools. `home` is what `~` stands for in a path.
+pub(crate) fn detail(cwd: &Path, home: &Path, summary: &str, tool: &str, args: &Value) -> String {
     let lines: Vec<String> = match tool {
         "bash" => text_of(args, "command").lines().map(str::to_owned).collect(),
-        "edit" => cap(edit_lines(cwd, args)),
-        "write" => cap(write_lines(cwd, args)),
+        "edit" => cap(edit_lines(cwd, home, args)),
+        "write" => cap(write_lines(cwd, home, args)),
         _ => vec![summary.to_owned()],
     };
     let lines = if lines.is_empty() {
@@ -43,62 +45,59 @@ enum Current {
     Unreadable(String),
 }
 
-fn current(cwd: &Path, path: &str) -> Current {
-    let abs: PathBuf = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        cwd.join(path)
-    };
+fn current(cwd: &Path, home: &Path, path: &str) -> Current {
+    let abs = spidair_types::path::resolve(path, cwd, home);
     let meta = match std::fs::metadata(&abs) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Current::Missing,
         Err(e) => return Current::Unreadable(e.to_string()),
     };
-    if meta.len() > MAX_FILE {
+    // A pipe or a device says it is empty, then never ends or never answers.
+    if !meta.is_file() {
+        return Current::Unreadable("not a regular file".into());
+    }
+    // Read to one byte past the limit, not to the end: the size can lie (`/proc`) or grow meanwhile.
+    let mut bytes = Vec::new();
+    if let Err(e) = std::fs::File::open(&abs).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes)) {
+        return Current::Unreadable(e.to_string());
+    }
+    if bytes.len() as u64 > MAX_FILE {
         return Current::Unreadable("over 1 MiB".into());
     }
-    match std::fs::read(&abs).map(String::from_utf8) {
-        Ok(Ok(text)) => {
+    match String::from_utf8(bytes) {
+        Ok(text) => {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             Current::Text(text.replace("\r\n", "\n"))
         }
-        Ok(Err(_)) => Current::Unreadable("not UTF-8 text".into()),
-        Err(e) => Current::Unreadable(e.to_string()),
+        Err(_) => Current::Unreadable("not UTF-8 text".into()),
     }
 }
 
-/// `edit`: a header with the path, then the diff of the file against the file with each replacement applied in turn
-/// (the first match of each `oldText`, as the edit tool requires it unique). An `oldText` not found is counted.
-fn edit_lines(cwd: &Path, args: &Value) -> Vec<String> {
+/// `edit`: a header with the path, then the diff of the file against what the edit tool would make of it, or the error
+/// the tool would give.
+fn edit_lines(cwd: &Path, home: &Path, args: &Value) -> Vec<String> {
     let path = path_of(args);
-    let old = match current(cwd, &path) {
+    let old = match current(cwd, home, &path) {
         Current::Text(text) => text,
         Current::Missing => return vec![format!("edit `{path}`: the file does not exist, the edit would fail")],
         Current::Unreadable(why) => return vec![format!("edit `{path}`: the file cannot be read ({why})")],
     };
-    let mut new = old.clone();
-    let mut missing = 0;
-    for edit in edits(args) {
-        let (from, to) = (text_of(&edit, "oldText"), text_of(&edit, "newText"));
-        match new.find(&from) {
-            Some(at) if !from.is_empty() => new.replace_range(at..at + from.len(), &to),
-            _ => missing += 1,
-        }
+    match spidair_tools::preview_edit(&old, args.clone()) {
+        Ok((before, after)) => std::iter::once(format!("edit `{path}`:"))
+            .chain(unified(&before, &after))
+            .collect(),
+        Err(why) => std::iter::once(format!("edit `{path}`: the edit would fail"))
+            .chain(why.lines().map(str::to_owned))
+            .collect(),
     }
-    let mut out = vec![format!("edit `{path}`:")];
-    if missing > 0 {
-        out.push(format!("{missing} oldText not found in the file: the edit would fail"));
-    }
-    out.extend(unified(&old, &new));
-    out
 }
 
 /// `write`: a header with the path and the line count, then the diff of the file's current text against the content.
-fn write_lines(cwd: &Path, args: &Value) -> Vec<String> {
+fn write_lines(cwd: &Path, home: &Path, args: &Value) -> Vec<String> {
     let path = path_of(args);
     let content = text_of(args, "content");
     let header = format!("write `{path}` ({} lines):", content.lines().count());
-    match current(cwd, &path) {
+    match current(cwd, home, &path) {
         Current::Text(old) => std::iter::once(header).chain(unified(&old, &content)).collect(),
         Current::Missing => std::iter::once(format!("write `{path}` (new file, {} lines):", content.lines().count()))
             .chain(unified("", &content))
@@ -122,16 +121,6 @@ fn unified(old: &str, new: &str) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
-}
-
-/// The `edits` of an `edit` call: an array, a JSON string of one, or the legacy top-level `oldText`/`newText` pair.
-fn edits(args: &Value) -> Vec<Value> {
-    match args.get("edits") {
-        Some(Value::Array(items)) => items.clone(),
-        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
-        _ if args.get("oldText").is_some() || args.get("newText").is_some() => vec![args.clone()],
-        _ => Vec::new(),
-    }
 }
 
 fn text_of(v: &Value, key: &str) -> String {
@@ -165,7 +154,13 @@ mod tests {
     fn bash_shows_the_command() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            detail(dir.path(), "bash `rm x`", "bash", &json!({"command": "rm x"})),
+            detail(
+                dir.path(),
+                dir.path(),
+                "bash `rm x`",
+                "bash",
+                &json!({"command": "rm x"})
+            ),
             "rm x"
         );
     }
@@ -176,7 +171,7 @@ mod tests {
         let lines = format!("{}\n", (1..=20).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n"));
         file(&dir, "a.rs", &lines);
         let args = json!({"path": "a.rs", "edits": [{"oldText": "l10", "newText": "L10"}]});
-        let text = detail(dir.path(), "edit `a.rs`", "edit", &args);
+        let text = detail(dir.path(), dir.path(), "edit `a.rs`", "edit", &args);
         assert!(text.starts_with("edit `a.rs`:\n"), "{text}");
         assert!(text.contains("\n-l10\n+L10\n"), "{text}");
         assert!(text.contains("\n l8\n"), "context is kept: {text}");
@@ -188,12 +183,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         file(&dir, "a.rs", "x\n");
         let args = json!({"path": "a.rs", "edits": [{"oldText": "nope", "newText": "y"}]});
-        let text = detail(dir.path(), "edit `a.rs`", "edit", &args);
+        let text = detail(dir.path(), dir.path(), "edit `a.rs`", "edit", &args);
         assert!(
-            text.contains("1 oldText not found in the file: the edit would fail"),
+            text.starts_with("edit `a.rs`: the edit would fail\nCould not find the exact text in a.rs."),
             "{text}"
         );
-        assert!(text.ends_with("no change"), "{text}");
     }
 
     #[test]
@@ -201,7 +195,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let args = json!({"path": "gone.rs", "oldText": "x", "newText": "y"});
         assert_eq!(
-            detail(dir.path(), "edit `gone.rs`", "edit", &args),
+            detail(dir.path(), dir.path(), "edit `gone.rs`", "edit", &args),
             "edit `gone.rs`: the file does not exist, the edit would fail"
         );
     }
@@ -211,7 +205,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         file(&dir, "a.rs", "x\n");
         let args = json!({"path": "a.rs", "edits": "[{\"oldText\":\"x\",\"newText\":\"y\"}]"});
-        let text = detail(dir.path(), "s", "edit", &args);
+        let text = detail(dir.path(), dir.path(), "s", "edit", &args);
         assert!(text.contains("-x\n+y"), "{text}");
     }
 
@@ -220,7 +214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         file(&dir, "n.md", "a\nb\n");
         let args = json!({"path": "n.md", "content": "a\nc\n"});
-        let text = detail(dir.path(), "s", "write", &args);
+        let text = detail(dir.path(), dir.path(), "s", "write", &args);
         assert!(text.starts_with("write `n.md` (2 lines):\n"), "{text}");
         assert!(text.contains("\n-b\n+c"), "{text}");
     }
@@ -229,7 +223,7 @@ mod tests {
     fn write_of_a_new_file_shows_every_line_as_added() {
         let dir = tempfile::tempdir().unwrap();
         let args = json!({"path": "new.md", "content": "a\nb"});
-        let text = detail(dir.path(), "s", "write", &args);
+        let text = detail(dir.path(), dir.path(), "s", "write", &args);
         assert!(text.starts_with("write `new.md` (new file, 2 lines):\n"), "{text}");
         assert!(text.contains("\n+a\n+b"), "{text}");
     }
@@ -239,7 +233,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("bin"), [0xff, 0xfe, 0x00]).unwrap();
         let args = json!({"path": "bin", "content": "text"});
-        let text = detail(dir.path(), "s", "write", &args);
+        let text = detail(dir.path(), dir.path(), "s", "write", &args);
         assert!(
             text.contains("the current text is not shown (not UTF-8 text)"),
             "{text}"
@@ -247,14 +241,20 @@ mod tests {
         assert!(text.contains("+text"), "{text}");
         std::fs::create_dir(dir.path().join("d")).unwrap();
         let edit = json!({"path": "d", "oldText": "x", "newText": "y"});
-        assert!(detail(dir.path(), "s", "edit", &edit).starts_with("edit `d`: the file cannot be read ("));
+        assert!(detail(dir.path(), dir.path(), "s", "edit", &edit).starts_with("edit `d`: the file cannot be read ("));
     }
 
     #[test]
     fn other_tools_show_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            detail(dir.path(), "tool `subagent`", "subagent", &json!({"secret": "x"})),
+            detail(
+                dir.path(),
+                dir.path(),
+                "tool `subagent`",
+                "subagent",
+                &json!({"secret": "x"})
+            ),
             "tool `subagent`"
         );
     }
@@ -266,13 +266,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         file(&dir, "a.rs", "x\n");
         let write = json!({"path": "a.rs/b.rs", "content": "y"});
-        let text = detail(dir.path(), "s", "write", &write);
+        let text = detail(dir.path(), dir.path(), "s", "write", &write);
         assert!(
             text.contains("the current text is not shown (Not a directory"),
             "{text}"
         );
         let edit = json!({"path": "a.rs/b.rs", "oldText": "x", "newText": "y"});
-        let text = detail(dir.path(), "s", "edit", &edit);
+        let text = detail(dir.path(), dir.path(), "s", "edit", &edit);
         assert!(
             text.starts_with("edit `a.rs/b.rs`: the file cannot be read (Not a directory"),
             "{text}"
@@ -286,12 +286,18 @@ mod tests {
         file(&dir, "big.txt", &content);
         let args = json!({"path": "big.txt", "content": content});
         assert_eq!(
-            detail(dir.path(), "s", "write", &args),
+            detail(dir.path(), dir.path(), "s", "write", &args),
             "write `big.txt` (1 lines):\nno change"
         );
         content.push('x');
         file(&dir, "big.txt", &content);
-        let text = detail(dir.path(), "s", "write", &json!({"path": "big.txt", "content": "y"}));
+        let text = detail(
+            dir.path(),
+            dir.path(),
+            "s",
+            "write",
+            &json!({"path": "big.txt", "content": "y"}),
+        );
         assert!(text.contains("the current text is not shown (over 1 MiB)"), "{text}");
     }
 
@@ -302,26 +308,104 @@ mod tests {
         file(&dir, "a.rs", "x\n");
         let args = json!({"path": "a.rs", "edits": [{"oldText": "", "newText": "y"}]});
         assert_eq!(
-            detail(dir.path(), "s", "edit", &args),
-            "edit `a.rs`:\n1 oldText not found in the file: the edit would fail\nno change"
+            detail(dir.path(), dir.path(), "s", "edit", &args),
+            "edit `a.rs`: the edit would fail\noldText must not be empty in a.rs."
         );
     }
 
     #[test]
-    fn the_top_level_pair_is_an_edit_and_no_edits_change_nothing() {
+    fn the_top_level_pair_is_an_edit_and_half_a_pair_fails() {
         let dir = tempfile::tempdir().unwrap();
         file(&dir, "a.rs", "x\n");
-        let shown = |args: Value| detail(dir.path(), "s", "edit", &args);
+        let shown = |args: Value| detail(dir.path(), dir.path(), "s", "edit", &args);
         assert_eq!(
             shown(json!({"path": "a.rs", "oldText": "x", "newText": "y"})),
             "edit `a.rs`:\n@@ -1 +1 @@\n-x\n+y"
         );
-        assert_eq!(
-            shown(json!({"path": "a.rs", "newText": "y"})),
-            "edit `a.rs`:\n1 oldText not found in the file: the edit would fail\nno change",
-            "half a pair is an edit that fails"
+        for half in [json!({"path": "a.rs", "newText": "y"}), json!({"path": "a.rs"})] {
+            assert!(
+                shown(half.clone()).starts_with("edit `a.rs`: the edit would fail\n"),
+                "{half}"
+            );
+        }
+    }
+
+    /// The shapes the tool accepts, and the ones it refuses: the question shows what will happen.
+    #[test]
+    fn the_preview_of_an_edit_is_what_the_tool_does() {
+        let dir = tempfile::tempdir().unwrap();
+        file(&dir, "a.rs", "one\r\ntwo\r\ntwo\r\n");
+        let shown = |args: Value| detail(dir.path(), dir.path(), "s", "edit", &args);
+        let object = shown(json!({"path": "a.rs", "edits": {"oldText": "one", "newText": "1"}}));
+        assert!(object.contains("\n-one\n+1"), "one object is one edit: {object}");
+        let both = shown(json!({"path": "a.rs", "edits": [{"oldText": "one", "newText": "1"}],
+            "oldText": "two\r\ntwo", "newText": "2"}));
+        assert!(
+            both.contains("\n-two\n-two\n"),
+            "both forms apply, CRLF matches: {both}"
         );
-        assert_eq!(shown(json!({"path": "a.rs"})), "edit `a.rs`:\nno change");
+        let twice = shown(json!({"path": "a.rs", "oldText": "two", "newText": "2"}));
+        assert!(
+            twice.contains("would fail") && twice.contains("2 occurrences"),
+            "{twice}"
+        );
+        let chained = shown(json!({"path": "a.rs", "edits": [
+            {"oldText": "one", "newText": "three"}, {"oldText": "three", "newText": "4"}]}));
+        assert!(
+            chained.contains("would fail"),
+            "each edit is matched against the file: {chained}"
+        );
+        let nothing = shown(json!({"path": "a.rs", "edits": []}));
+        assert!(nothing.contains("at least one replacement"), "{nothing}");
+    }
+
+    /// `~` is the home folder, as for the tools: a file there is not shown as a new one.
+    #[test]
+    fn a_path_in_the_home_folder_is_compared_with_the_file_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, home) = (dir.path().join("work"), dir.path().join("home"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".bashrc"), "keep\n").unwrap();
+        for path in ["~/.bashrc", "@~/.bashrc"] {
+            let text = detail(&cwd, &home, "s", "write", &json!({"path": path, "content": "new\n"}));
+            assert!(!text.contains("new file"), "{text}");
+            assert!(text.contains("\n-keep\n+new"), "{text}");
+            let text = detail(
+                &cwd,
+                &home,
+                "s",
+                "edit",
+                &json!({"path": path, "oldText": "keep", "newText": "k"}),
+            );
+            assert!(text.contains("\n-keep\n+k"), "{text}");
+        }
+    }
+
+    /// A pipe nobody writes to would never open; `/dev/zero` would never end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_or_a_device_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for path in [pipe.to_str().unwrap(), "/dev/zero"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (cwd, args) = (dir.path().to_owned(), json!({"path": path, "content": "x"}));
+            std::thread::spawn(move || tx.send(detail(&cwd, &cwd, "s", "write", &args)));
+            let text = rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the preview returns");
+            assert!(
+                text.contains("the current text is not shown (not a regular file)"),
+                "{text}"
+            );
+        }
     }
 
     /// It was cut after 24 lines, and the last one is the one that matters here.
@@ -329,7 +413,10 @@ mod tests {
     fn a_long_command_is_shown_to_its_end() {
         let dir = tempfile::tempdir().unwrap();
         let command = format!("{}\nrm -rf ~/data", vec!["echo ok"; 3000].join("\n"));
-        assert_eq!(detail(dir.path(), "s", "bash", &json!({"command": command})), command);
+        assert_eq!(
+            detail(dir.path(), dir.path(), "s", "bash", &json!({"command": command})),
+            command
+        );
     }
 
     #[test]
@@ -337,7 +424,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let write = |lines: usize| {
             let content = vec!["l"; lines].join("\n");
-            detail(dir.path(), "s", "write", &json!({"path": "new.md", "content": content}))
+            detail(
+                dir.path(),
+                dir.path(),
+                "s",
+                "write",
+                &json!({"path": "new.md", "content": content}),
+            )
         };
         // The header, the hunk line and git's note about the end of the file are lines, too.
         let fits = write(MAX_DIFF_LINES - 3);

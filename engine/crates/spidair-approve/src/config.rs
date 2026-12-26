@@ -15,6 +15,10 @@ use crate::risk::{Risk, normalize};
 /// The rule id the question names.
 const RULE: &str = "config.models-write";
 
+/// The first line of the question about such a call.
+pub(crate) const WHY: &str =
+    "Changes the agent's own model or config file (config.models-write): only you can allow it.";
+
 /// The files of the agent dir that hold the models, their marks, the settings and the credentials.
 const FILES: [&str; 4] = ["models.json", "models-store.json", "settings.json", "auth.json"];
 
@@ -28,6 +32,10 @@ pub(crate) struct AgentFiles {
 impl AgentFiles {
     pub(crate) fn new(dir: PathBuf, home: Option<PathBuf>) -> Self {
         Self { dir, home }
+    }
+
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     /// `text` with `$HOME`, `${HOME}` and a leading `~` replaced by the home directory (when there is one).

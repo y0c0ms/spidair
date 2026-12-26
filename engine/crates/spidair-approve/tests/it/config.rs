@@ -263,3 +263,101 @@ fn model_question(model: &str, offers_session: bool) -> AskRequest {
         deny_focused: false,
     }
 }
+
+/// Keeps the question it was asked and refuses it.
+#[derive(Default)]
+struct Seen(std::sync::Mutex<Vec<AskRequest>>);
+
+impl AskBridge for Seen {
+    fn ask(&self, req: AskRequest) -> BoxFuture<'_, Answer> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(req);
+        Box::pin(async { Answer::Deny })
+    }
+}
+
+/// The dialog draws the detail, not the summary: the reason has to be in it, and Enter alone must not allow it.
+#[tokio::test]
+async fn the_question_of_a_config_change_says_why_and_starts_on_deny() {
+    let app = session(Mode::Yolo);
+    let seen = Seen::default();
+    let (tool, args) = edit_models();
+    app.check(tool, &args, Some(&seen)).await.expect_err("denied");
+    // A plain question, for comparison.
+    let plain = session(Mode::Ask);
+    plain
+        .check("bash", &json!({"command": "rm x"}), Some(&seen))
+        .await
+        .expect_err("denied");
+    let asked = seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let why = asked[0].detail.lines().next().unwrap_or_default();
+    assert!(why.contains("(config.models-write)"), "{why}");
+    assert!(
+        asked[0].detail.lines().count() > 1,
+        "the change is shown under the reason"
+    );
+    assert!(asked[0].deny_focused);
+    assert_eq!(asked[1].detail, "rm x");
+    assert!(!asked[1].deny_focused);
+}
+
+/// Away mode: nobody can answer, so nothing waits for an answer.
+#[tokio::test]
+async fn while_away_a_call_that_would_ask_is_refused_without_a_question() {
+    let app = session(Mode::Cached);
+    app.restore_grants(&[("bash".to_owned(), "cargo".to_owned())]);
+    app.away_latch().store(true, Ordering::SeqCst);
+    let fake = Fake::new(Answer::AllowOnce);
+    let rm = json!({"command": "rm x"});
+    for bridge in [Some(fake.as_ref() as &dyn AskBridge), None] {
+        let refused = app.check("bash", &rm, bridge).await.expect_err("refused");
+        assert!(
+            refused.starts_with("Away mode is on and nobody can answer: bash `rm x`"),
+            "{refused}"
+        );
+    }
+    let (tool, args) = edit_models();
+    app.check(tool, &args, Some(fake.as_ref()))
+        .await
+        .expect_err("a config change too");
+    let mut question = AskRequest {
+        tool: "subagent".into(),
+        pattern: "m".into(),
+        summary: "a subagent on m".into(),
+        detail: String::new(),
+        offers_session: true,
+        deny_focused: false,
+    };
+    let refused = app.confirm(question.clone(), fake.as_ref()).await.expect_err("refused");
+    assert!(refused.contains("a subagent on m"), "{refused}");
+    assert_eq!(fake.asked(), 0, "no question was put");
+    // What was granted or needs no leave runs as before.
+    app.check("bash", &json!({"command": "cargo test"}), Some(fake.as_ref()))
+        .await
+        .expect("granted");
+    app.check("bash", &json!({"command": "ls"}), Some(fake.as_ref()))
+        .await
+        .expect("reads only");
+    app.restore_grants(&[("subagent".to_owned(), "m".to_owned())]);
+    question.offers_session = true;
+    app.confirm(question, fake.as_ref()).await.expect("granted");
+}
+
+/// `~` in a question's path is the home folder the session was given.
+#[tokio::test]
+async fn a_question_reads_the_file_in_the_session_home() {
+    let home = std::env::temp_dir().join(format!("spidair-approve-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("rc"), "keep\n").expect("rc");
+    let app = Approver::new("/w", Mode::Ask).with_agent_dir(AGENT, Some(home.clone()));
+    let seen = Seen::default();
+    let write = json!({"path": "~/rc", "content": "new\n"});
+    app.check("write", &write, Some(&seen)).await.expect_err("denied");
+    let detail = seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .detail
+        .clone();
+    std::fs::remove_dir_all(&home).ok();
+    assert!(detail.contains("\n-keep\n+new"), "{detail}");
+}

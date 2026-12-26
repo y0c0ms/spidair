@@ -170,7 +170,10 @@ fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
 /// The approval state a process starts with from its environment, after the mode: the grants in [`GRANTS_ENV`], which
 /// an engine that handed a session over sets. Nothing when the variable is absent.
 pub(crate) fn inherited_grants(env: &Env) -> Result<Vec<(String, String)>> {
-    let Some(text) = env.get(GRANTS_ENV) else {
+    // The variable stays in the environment of an engine that restarted, and its subagents inherit that: the answers
+    // were given to the session, not to them.
+    let child = crate::subagents::spawn_depth(env) > 0;
+    let Some(text) = env.get(GRANTS_ENV).filter(|_| !child) else {
         return Ok(Vec::new());
     };
     serde_json::from_str(&text).map_err(|e| {
@@ -408,5 +411,22 @@ mod tests {
             "{err}"
         );
         assert!(Args::try_parse_from(["spidair", "--approve", "always"]).is_err());
+    }
+
+    /// The variable of a restart stays in that engine's environment: a subagent of it inherits the variable and must
+    /// not take over the operator's answers.
+    #[test]
+    fn a_subagent_does_not_inherit_the_session_grants() {
+        let grants = r#"[["bash","cargo"]]"#;
+        let env = Env::fixed([(GRANTS_ENV, grants)]);
+        assert_eq!(inherited_grants(&env).unwrap(), [("bash".into(), "cargo".into())]);
+        let env = Env::fixed([(GRANTS_ENV, grants), ("SPIDAIR_SUBAGENT_DEPTH", "0")]);
+        assert_eq!(
+            inherited_grants(&env).unwrap().len(),
+            1,
+            "depth 0 is the session itself"
+        );
+        let env = Env::fixed([(GRANTS_ENV, grants), ("SPIDAIR_SUBAGENT_DEPTH", "1")]);
+        assert_eq!(inherited_grants(&env).unwrap().len(), 0, "a child starts without them");
     }
 }

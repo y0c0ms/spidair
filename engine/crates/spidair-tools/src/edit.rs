@@ -180,6 +180,20 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
     Ok(Ok(ToolOutput::text(text).with_details(details)))
 }
 
+/// What the `edit` tool would make of `raw`, the file as read, for the call `args`: the text before and after, both with
+/// LF line ends and no BOM, or the tool's own refusal. For the approval question, which shows the change before it runs.
+pub fn preview_edit(raw: &str, args: Value) -> std::result::Result<(String, String), String> {
+    let mut args: EditArgs = serde_json::from_value(prepare_args(args)).map_err(|e| e.to_string())?;
+    if args.edits.is_empty() {
+        return Err("edits must contain at least one replacement.".into());
+    }
+    check_no_op_edits(&args.edits, &args.path)?;
+    let before = normalize_to_lf(raw.strip_prefix('\u{feff}').unwrap_or(raw));
+    resolve_edits(&mut args.edits, &before)?;
+    let (after, _) = apply_edits(&before, &args.edits, &args.path)?;
+    Ok((before, after))
+}
+
 /// Reads the escaped control characters of each `oldText` the file does not match as written (see `escape`). A
 /// single edit is labelled `oldText`, several `edits[i].oldText`.
 fn resolve_edits(edits: &mut [Edit], content: &str) -> std::result::Result<(), String> {
@@ -220,6 +234,21 @@ mod tests {
 
     fn edit1(old: &str, new: &str) -> Value {
         json!({"path": "f.txt", "edits": [{"oldText": old, "newText": new}]})
+    }
+
+    /// The approval question shows this before the edit runs.
+    #[test]
+    fn the_preview_gives_the_text_before_and_after_or_the_refusal() {
+        let raw = "\u{feff}a\r\nb\r\n";
+        let done = preview_edit(raw, edit1("b", "c"));
+        assert_eq!(done, Ok(("a\nb\n".to_owned(), "a\nc\n".to_owned())));
+        let missing = preview_edit(raw, edit1("z", "c")).unwrap_err();
+        assert!(
+            missing.starts_with("Could not find the exact text in f.txt."),
+            "{missing}"
+        );
+        let empty = preview_edit(raw, json!({"path": "f.txt", "edits": []}));
+        assert_eq!(empty, Err("edits must contain at least one replacement.".to_owned()));
     }
 
     #[tokio::test]

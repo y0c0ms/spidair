@@ -4860,6 +4860,7 @@ dependencies = [
  "shlex 1.3.0",
  "similar",
  "spidair-guard",
+ "spidair-tools",
  "spidair-types",
  "spidair-voice",
  "tempfile",

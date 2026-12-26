@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- approvals: "for this session" on `sudo`, `env`, a shell, an interpreter or `A=1 cmd` covers that exact command only, and the choice says what it covers; a change to `models.json` says why it asks and starts on Deny; in away mode an approval is refused at once and filed in the Inbox; the preview of an edit or write reads `~`, shows the edit tool's own result and never opens a pipe or device; subagents no longer take over your session grants after a restart (engine/fix-m-approve)
 - tests: the open details of a Board card over a rescan (engine/rescue-board-test)
 
 ## 2026-12-25

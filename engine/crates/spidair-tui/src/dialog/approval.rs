@@ -29,7 +29,7 @@ const HINTS_ONCE: &[(&str, &str)] = &[("y", "once"), ("n", "deny"), ("enter", "s
 #[derive(Debug, Clone)]
 pub struct ApprovalDialog {
     pub(super) chrome: Chrome,
-    labels: Vec<&'static str>,
+    labels: Vec<String>,
     /// Whether "allow for this session" is one of the labels.
     session: bool,
     selected: usize,
@@ -41,10 +41,11 @@ impl ApprovalDialog {
     /// when `request.deny_focused`.
     pub fn new(request: &AskRequest) -> Self {
         let description = (!request.detail.is_empty()).then(|| request.detail.clone());
+        let once = "Allow once".to_owned();
         let (labels, hints) = if request.offers_session {
-            (vec!["Allow once", "Allow for this session", "Deny"], HINTS_SESSION)
+            (vec![once, session_label(request), "Deny".to_owned()], HINTS_SESSION)
         } else {
-            (vec!["Allow once", "Deny"], HINTS_ONCE)
+            (vec![once, "Deny".to_owned()], HINTS_ONCE)
         };
         let selected = if request.deny_focused { labels.len() - 1 } else { 0 };
         Self {
@@ -59,6 +60,18 @@ impl ApprovalDialog {
     /// `Some` once a choice was made or the question dismissed.
     pub fn outcome(&self) -> Option<DialogOutcome> {
         self.outcome.clone()
+    }
+}
+
+/// What "for this session" will cover: for the shell, every command of one program or the one command asked about.
+fn session_label(request: &AskRequest) -> String {
+    let pattern = &request.pattern;
+    if request.tool != "bash" {
+        "Allow for this session".to_owned()
+    } else if pattern.contains(char::is_whitespace) {
+        "Allow this exact command for this session".to_owned()
+    } else {
+        format!("Allow every `{pattern}` command for this session")
     }
 }
 
@@ -197,6 +210,20 @@ mod tests {
         let mut d = ApprovalDialog::new(&with_session);
         d.handle_key(key(KeyCode::Enter));
         assert_eq!(d.outcome(), Some(DialogOutcome::Selected(2)));
+    }
+
+    /// A shell grant is for a program or for one command: the choice says which before it is taken.
+    #[test]
+    fn the_session_choice_says_what_it_covers() {
+        let label = |tool: &str, pattern: &str| {
+            let mut req = request();
+            (req.tool, req.pattern) = (tool.into(), pattern.into());
+            ApprovalDialog::new(&req).labels[1].clone()
+        };
+        assert_eq!(label("bash", "cargo"), "Allow every `cargo` command for this session");
+        assert_eq!(label("bash", "sudo ls"), "Allow this exact command for this session");
+        assert_eq!(label("edit", "src"), "Allow for this session");
+        assert_eq!(label("subagent", "a model"), "Allow for this session");
     }
 
     #[test]

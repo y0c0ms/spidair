@@ -94,15 +94,85 @@ fn is_plain_dollar(rest: &[char], quoted: bool) -> bool {
     !rest.first().is_some_and(special)
 }
 
+/// First words that run another program or code given to them: a grant for one would cover anything.
+const LAUNCHERS: &[&str] = &[
+    "!",
+    "{",
+    ".",
+    "source",
+    "eval",
+    "exec",
+    "command",
+    "builtin",
+    "coproc",
+    "sudo",
+    "doas",
+    "su",
+    "env",
+    "xargs",
+    "parallel",
+    "nohup",
+    "nice",
+    "ionice",
+    "timeout",
+    "time",
+    "stdbuf",
+    "setsid",
+    "watch",
+    "flock",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "systemd-run",
+    "strace",
+    "ssh",
+    "find",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "busybox",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "python",
+    "node",
+    "bun",
+    "deno",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "awk",
+    "npx",
+    "uvx",
+    "bunx",
+];
+
 /// The approval key pattern of a bash command: the program of its first command when it is a single simple command,
 /// else the whole command text (so a grant for `ls` never covers `ls && rm`, nor one for `echo` a `echo $(rm x)` or a
-/// `echo x > file`).
+/// `echo x > file`). The whole text too where the first word says little: an assignment (`A=1 cargo test`) or a
+/// launcher (`sudo`, `env`, a shell or an interpreter).
 pub(crate) fn pattern(command: &str) -> String {
     let segs = segments(command);
     match segs.as_slice() {
-        [only] if !command.contains(['`', '<', '>']) && !command.contains("$(") => first_word(only),
+        [only] if !command.contains(['`', '<', '>']) && !command.contains("$(") => {
+            let first = first_word(only);
+            if says_little(&first) { command.to_owned() } else { first }
+        }
         _ => command.to_owned(),
     }
+}
+
+/// Whether the first word `word` is an assignment or a launcher, also named by path or with a version (`python3.12`).
+fn says_little(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word);
+    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    word.split_once('=').is_some_and(|(var, _)| !var.contains('/'))
+        || LAUNCHERS.contains(&name)
+        || LAUNCHERS.contains(&unversioned)
 }
 
 fn first_word(segment: &str) -> String {
@@ -227,5 +297,27 @@ mod tests {
         assert_eq!(pattern(""), "");
         assert_eq!(pattern("echo $(rm -rf build)"), "echo $(rm -rf build)");
         assert_eq!(pattern("echo x > file"), "echo x > file");
+    }
+
+    #[test]
+    fn a_grant_for_a_launcher_or_behind_an_assignment_is_for_the_exact_command() {
+        for command in [
+            "sudo ls",
+            "env ls",
+            "bash x.sh",
+            "/usr/bin/env ls",
+            "python3 a.py",
+            "python3.12 a.py",
+            ". ./env.sh",
+            "find . -delete",
+            "xargs rm",
+            "! rm x",
+            "FOO=1 cargo test",
+        ] {
+            assert_eq!(pattern(command), command);
+        }
+        assert_eq!(pattern("cargo test a=b"), "cargo");
+        assert_eq!(pattern("./a=b/tool x"), "./a=b/tool");
+        assert_eq!(pattern("shellcheck x"), "shellcheck");
     }
 }

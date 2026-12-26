@@ -170,6 +170,17 @@ impl GuardHook {
         }
     }
 
+    /// Files an Inbox question for a call that needed approval while away mode was on. Away mode off: nothing to file,
+    /// the answer was the operator's own.
+    fn file_unasked(&self, tool: &str, refused: &str) {
+        let Some(inbox) = self.inbox.as_ref().filter(|_| self.approver.away()) else {
+            return;
+        };
+        if let Err(e) = inbox(format!("A {tool} call did not run. {}", self.redact(refused))) {
+            crate::ext_host::log_line(&format!("approval: the Inbox question for {tool} was not filed: {e}"));
+        }
+    }
+
     fn allowed_calls(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -239,7 +250,8 @@ impl ToolHook for GuardHook {
             // A call the operator allowed in a guard question is the operator's answer: no second question for it. Only a
             // change of the agent's own files is a question of its own, which the guard's does not mention.
             if !asked || self.approver.changes_agent_file(&tool, &args) {
-                self.approver.check(&tool, &args, self.bridge.as_deref()).await?;
+                let checked = self.approver.check(&tool, &args, self.bridge.as_deref()).await;
+                checked.inspect_err(|refused| self.file_unasked(&tool, refused))?;
             }
             for member in &self.extra {
                 member.gate(&id, &tool, &args).await?;
@@ -787,6 +799,25 @@ mod tests {
             "{}",
             texts[1]
         );
+    }
+
+    /// Away mode: an approval (not only a guard question) is refused at once, and the Inbox names the call.
+    #[tokio::test]
+    async fn away_mode_files_an_inbox_question_for_an_approval_too() {
+        let filed = Arc::new(Mutex::new(Vec::new()));
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, Some(&filed));
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("rm x"))
+            .await
+            .expect_err("denied by the operator");
+        assert_eq!(filed.lock().unwrap().len(), 0, "the operator answered: nothing to file");
+        hook.approver.away_latch().store(true, Ordering::SeqCst);
+        let refused = run_call(hook.as_ref(), "call-2", "bash", &bash_call("rm y"))
+            .await
+            .expect_err("refused");
+        assert!(refused.starts_with("Away mode is on"), "{refused}");
+        assert_eq!(questions.asked(), 1, "nobody is asked while away");
+        let texts = filed.lock().unwrap().clone();
+        assert!(texts.len() == 1 && texts[0].contains("`rm y`"), "{texts:?}");
     }
 
     /// Print and rpc have no question channel: a destructive call is refused as before, and nothing is filed (away mode

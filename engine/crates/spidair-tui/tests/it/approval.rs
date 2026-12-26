@@ -80,7 +80,7 @@ async fn write_mode_shell_call_opens_the_dialog_with_the_command() {
     asked(&mut app, &mut gate).await;
     assert!(shows(&mut app, "Allow bash?"), "the dialog's title names the tool");
     assert!(shows(&mut app, "rm old.txt"), "the command is on screen");
-    for choice in ["Allow once", "Allow for this session", "Deny"] {
+    for choice in ["Allow once", "Allow every `rm` command for this session", "Deny"] {
         assert!(shows(&mut app, choice), "{choice} is offered");
     }
     press(&mut app, KeyCode::Char('y'));
