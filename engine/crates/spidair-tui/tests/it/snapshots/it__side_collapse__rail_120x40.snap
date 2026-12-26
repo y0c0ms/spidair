@@ -1,0 +1,44 @@
+---
+source: crates/spidair-tui/tests/it/side_collapse.rs
+expression: "region(&buf, column_x(&app, w))"
+---
+┃«
+┃A2
+┃D•
+┃F
+┃G
+┃N
+┃T
+┃J2
+┃K
+┃C
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+
+──╮
+  │
+──╯

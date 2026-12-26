@@ -1,0 +1,46 @@
+# gitleaks for the security job (.github/workflows/security.yml): gitleaks dir and gitleaks git, --config engine/.gitleaks.toml.
+# The scans cover the repository as published: its tree, and its full history (the public repository starts from one
+# snapshot, and every later commit is scanned too). Production code carries no allowlist entry: a flagged value in a
+# source file is either changed or marked on its own line with `gitleaks:allow` and the reason (redact.rs and tab.rs
+# test lines). The entries below are whole test files and recorded fixtures, each named by what it holds.
+title = "spidair"
+
+[extend]
+useDefault = true
+
+# The Gemini answer page is a recorded fixture: its citation markup and the page metadata key name (BardVeMetadataKey,
+# not a credential) are what the search tab parses.
+[[allowlists]]
+description = "Gemini answer fixture: a recorded page (citation markup and the page metadata key name)"
+paths = ['''(^|/)crates/spidair-search/tests/fixtures/gemini/answer-grounded\.html$''']
+rules = ["generic-api-key"]
+
+# The extension test fixtures below carry key-shaped text on purpose (a detector input) or words the rules read as a
+# credential. Each entry names the file and the text, so a real key in the same file is still reported.
+[[allowlists]]
+description = "swarm-watch fixtures: recorded run transcripts; 'intercom' is the channel name, the flagged text is subagent output"
+condition = "AND"
+paths = ['''(^|/)extensions/swarm-watch/fixtures/''']
+regexTarget = "line"
+regexes = ['''intercom''']
+
+[[allowlists]]
+description = "secret-guard tests: a deliberately key-shaped fake value (the test checks that a literal after a key is a secret)"
+condition = "AND"
+paths = ['''(^|/)extensions/secret-guard/detect\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''"aB3[A-Za-z0-9_-]*"\.repeat\(2\)''']
+
+[[allowlists]]
+description = "workspace-brief tests: the AWS documentation example key shape (a detector test input, not a credential)"
+condition = "AND"
+paths = ['''(^|/)extensions/workspace-brief/brief\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''AKIA''']
+
+# The guard's vendored gitleaks data (engine/crates/spidair-guard): gitleaks' own false-positive samples, which the guard's
+# tests feed to the redactor to prove they stay untouched, and the vendored rule file itself (its rule regexes and the
+# example values in its comments). Both are data copied from gitleaks v8.30.1, not credentials.
+[[allowlists]]
+description = "spidair-guard: vendored gitleaks false-positive samples and rule file (test data copied from gitleaks, not credentials)"
+paths = ['''(^|/)crates/spidair-guard/src/gitleaks-false-positives\.txt$''', '''(^|/)crates/spidair-guard/src/gitleaks\.toml$''']
