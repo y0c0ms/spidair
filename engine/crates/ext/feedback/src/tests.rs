@@ -168,9 +168,8 @@ fn the_first_event_loads_the_registrations() {
 #[test]
 fn handles_only_session_start_and_tool_result() {
     let ext = PortedExt::new();
-    assert!(ext.handles(EventName::SessionStart));
-    assert!(ext.handles(EventName::ToolResult));
-    assert!(!ext.handles(EventName::Input));
+    let handled: Vec<EventName> = EventName::ALL.into_iter().filter(|name| ext.handles(*name)).collect();
+    assert_eq!(handled, [EventName::SessionStart, EventName::ToolResult]);
     assert_eq!(ext.name(), "feedback");
 }
 

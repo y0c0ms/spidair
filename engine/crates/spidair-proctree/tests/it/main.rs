@@ -5,17 +5,6 @@ use std::process::{Command, Stdio};
 
 use spidair_proctree::ProcessTree;
 
-/// A child that sleeps; on Unix the tree does nothing, so the test ends the child itself.
-#[cfg(unix)]
-fn sleeping_child() -> std::io::Result<std::process::Child> {
-    Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-}
-
 #[test]
 fn assign_none_then_kill_release_drop_do_not_panic() {
     let mut tree = ProcessTree::assign(None);
@@ -23,46 +12,25 @@ fn assign_none_then_kill_release_drop_do_not_panic() {
     tree.release();
 }
 
-// The callers end a cancelled command with `killpg`: that reaches the child only when `new_session` made it the
-// leader of its own process group. Without setsid it stays in the test runner's group, and killpg would hit the wrong
-// processes (or nothing).
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn new_session_makes_the_child_lead_its_own_process_group() {
-    let mut cmd = tokio::process::Command::new("sleep");
-    cmd.arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    spidair_proctree::new_session(&mut cmd);
-    let mut child = cmd.spawn().expect("spawn the sleeping child");
-    let pid = child.id().expect("a child pid");
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read the child's stat");
-    let after = stat.rsplit_once(')').expect("a stat line has a command name").1;
-    let pgrp: u32 = after
-        .split_whitespace()
-        .nth(2)
-        .expect("the stat line has a process group")
-        .parse()
-        .expect("a process group id");
-    // End the child before the assertion, so a failure leaves no 30 s sleep behind.
-    child.kill().await.expect("kill the child");
-    child.wait().await.expect("reap the child");
-    assert_eq!(pgrp, pid, "the child must lead its own process group");
-}
-
 #[cfg(unix)]
 #[test]
 fn unix_tree_is_a_no_op_and_the_callers_kill_the_child() -> std::io::Result<()> {
-    let mut child = sleeping_child()?;
+    // The child waits for a line, then ends with a code of its own: a child that something killed has none.
+    let mut child = Command::new("sh")
+        .args(["-c", "read line; exit 7"])
+        .stdin(Stdio::piped())
+        .spawn()?;
     let mut tree = ProcessTree::assign(Some(child.id()));
     tree.kill();
     tree.release();
-    child.kill()?;
-    child.wait()?;
+    std::io::Write::write_all(&mut child.stdin.take().expect("piped"), b"go\n")?;
+    assert_eq!(child.wait()?.code(), Some(7), "the tree left the child alone");
     Ok(())
 }
 
+// The callers end a cancelled command with `killpg`: that reaches the child only when `new_session` made it the
+// leader of its own process group. Without setsid it stays in the test runner's group, and killpg would hit the wrong
+// processes (or nothing).
 #[cfg(unix)]
 #[tokio::test]
 async fn new_session_makes_the_child_its_own_group_leader() -> std::io::Result<()> {

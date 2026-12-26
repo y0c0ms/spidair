@@ -161,8 +161,8 @@ mod tests {
 
     #[test]
     fn fast_again_restores_one_tab_at_a_time() {
-        let mut b = Backoff::new(2);
-        for s in [4.0, 4.0, 4.0, 25.0, 25.0, 25.0] {
+        let mut b = Backoff::new(3);
+        for s in [4.0, 4.0, 4.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0] {
             b.record(s);
         }
         assert_eq!(b.active(), 1);
@@ -170,6 +170,10 @@ mod tests {
         b.record(5.0);
         assert_eq!(b.record(5.0), Change::Grow);
         assert_eq!(b.active(), 2);
+        b.record(5.0);
+        b.record(5.0);
+        assert_eq!(b.record(5.0), Change::Grow);
+        assert_eq!(b.active(), 3);
         for _ in 0..3 {
             assert_eq!(b.record(5.0), Change::Keep, "already at max");
         }

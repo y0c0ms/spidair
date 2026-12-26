@@ -194,8 +194,7 @@ fn unicode_and_ascii_boot_scene_paints_nothing() {
         for t_ms in [0.0, 1200.0, 3000.0, 6000.0] {
             let mut buf = Buffer::empty(Rect::new(0, 0, 40, 30));
             paint_with(&mut buf, &pose_at(t_ms, 30), &Theme::default(), &console, tier);
-            let chars = all_chars(&buf);
-            assert!(chars.iter().all(|&c| c == ' '), "{tier:?} at {t_ms} ms: {chars:?}");
+            assert_eq!(buf, Buffer::empty(Rect::new(0, 0, 40, 30)), "{tier:?} at {t_ms} ms");
         }
     }
 }

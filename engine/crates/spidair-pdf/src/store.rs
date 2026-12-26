@@ -758,12 +758,27 @@ mod tests {
 
     #[test]
     fn a_turned_and_cropped_page_keeps_its_marks_where_they_were_drawn() {
-        for turn in [90, 180, 270] {
+        // The ends of the line, shown from (100, 200) to (200, 260), in the page's own space: the crop box is
+        // [50 70 550 700] and `/Rotate` turns the page clockwise.
+        for (turn, ends) in [
+            (90, [250.0, 170.0, 310.0, 270.0]),
+            (180, [450.0, 270.0, 350.0, 330.0]),
+            (270, [350.0, 600.0, 290.0, 500.0]),
+        ] {
             let crop = vec![50.into(), 70.into(), 550.into(), 700.into()];
             let (_dir, path) = dir_with(&[("Rotate", turn.into()), ("CropBox", crop.into())]);
             save(&path, &path, &all_kinds(), &[], None).expect("saved");
-            for (was, is) in all_kinds().iter().zip(&marks_in(&path)) {
+            let back = marks_in(&path);
+            assert_eq!(back.len(), 6, "turned {turn}");
+            for (was, is) in all_kinds().iter().zip(&back) {
                 assert!(was.looks_like(is), "turned {turn}: {was:?} came back as {is:?}");
+            }
+            let doc = Document::load(&path).expect("reads");
+            let annots = doc.get_page_annotations(doc.get_pages()[&1]).expect("annotations");
+            let line = numbers(&doc, annots[2], b"L").expect("the line's ends");
+            assert_eq!(line.len(), 4);
+            for (is, want) in line.iter().zip(ends) {
+                assert!((is - want).abs() < 0.02, "turned {turn}: {line:?}");
             }
         }
     }
@@ -889,22 +904,25 @@ mod tests {
 
     #[test]
     fn a_signature_is_found_with_its_name_and_whether_it_closes_the_file() {
-        let (_dir, path) = dir_with(&[]);
-        assert_eq!(signed(&fs::read(&path).expect("reads")), None);
-        let mut doc = Document::load(&path).expect("reads");
-        let params = dictionary! { "Type" => "TransformParams", "P" => 1 };
-        let reference = dictionary! { "TransformMethod" => "DocMDP", "TransformParams" => params };
-        doc.add_object(dictionary! {
-            "Type" => "Sig",
-            "Name" => text_string("Ana Dias"),
-            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 10.into()],
-            "Contents" => Object::string_literal("x"),
-            "Reference" => vec![Object::Dictionary(reference)],
-        });
-        doc.save(&path).expect("saved");
-        let found = signed(&fs::read(&path).expect("reads")).expect("signed");
-        assert_eq!(found.names, ["Ana Dias"]);
-        assert!(found.closed);
+        // `DocMDP` level 1 closes the file; level 2 still allows forms to be filled in.
+        for (level, closed) in [(1, true), (2, false)] {
+            let (_dir, path) = dir_with(&[]);
+            assert_eq!(signed(&fs::read(&path).expect("reads")), None);
+            let mut doc = Document::load(&path).expect("reads");
+            let params = dictionary! { "Type" => "TransformParams", "P" => level };
+            let reference = dictionary! { "TransformMethod" => "DocMDP", "TransformParams" => params };
+            doc.add_object(dictionary! {
+                "Type" => "Sig",
+                "Name" => text_string("Ana Dias"),
+                "ByteRange" => vec![0.into(), 10.into(), 20.into(), 10.into()],
+                "Contents" => Object::string_literal("x"),
+                "Reference" => vec![Object::Dictionary(reference)],
+            });
+            doc.save(&path).expect("saved");
+            let found = signed(&fs::read(&path).expect("reads")).expect("signed");
+            assert_eq!(found.names, ["Ana Dias"]);
+            assert_eq!(found.closed, closed, "level {level}");
+        }
     }
 
     #[cfg(unix)]

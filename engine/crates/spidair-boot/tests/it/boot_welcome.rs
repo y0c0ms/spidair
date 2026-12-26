@@ -372,7 +372,10 @@ fn a_resume_title_with_a_variation_selector_paints_at_every_width() {
     }]);
     for w in 20_u16..=160 {
         for h in [14_u16, 20, 40] {
-            let _ = painted(w, h, &data);
+            let s = text(&painted(w, h, &data));
+            if w >= 100 && h == 40 {
+                assert!(s.contains("TICKET"), "the title at {w}x{h}:\n{s}");
+            }
         }
     }
 }
