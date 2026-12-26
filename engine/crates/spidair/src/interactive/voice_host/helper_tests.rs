@@ -175,3 +175,104 @@ async fn the_panel_follows_the_start_and_the_end_of_a_run() {
     assert_eq!(shown(&mut ui), [SpeechEvent::AgentIdle]);
     live.close();
 }
+
+/// A provider whose answer never comes: the run it starts stays active.
+#[derive(Default)]
+struct Hanging(Mutex<Vec<tokio::sync::mpsc::Sender<AssistantEvent>>>);
+
+impl spidair_types::Provider for Hanging {
+    fn stream(
+        &self,
+        _req: spidair_types::StreamRequest,
+        _cancel: spidair_types::CancelToken,
+    ) -> tokio::sync::mpsc::Receiver<AssistantEvent> {
+        let (held, answer) = tokio::sync::mpsc::channel(1);
+        self.0.lock().unwrap().push(held);
+        answer
+    }
+}
+
+fn say(live: &mut Live, words: &str) {
+    live.apply(Event::Transcript {
+        kind: "final".into(),
+        text: words.into(),
+        voiced_ms: Some(2000),
+    });
+}
+
+#[tokio::test]
+async fn a_spoken_command_is_carried_out_and_never_reaches_the_agent() {
+    let (mut live, mut ui) = session();
+    let (commands, mut sent) = unbounded_channel();
+    live.link.commands = commands.downgrade();
+    say(&mut live, "Stop.");
+    assert_eq!(
+        shown(&mut ui)[1..],
+        [SpeechEvent::Notice("Nothing to stop.".to_owned())]
+    );
+    say(&mut live, "Faster.");
+    assert_eq!(shown(&mut ui)[1..], [SpeechEvent::Speed(panel_speed(1.25))]);
+    assert!((live.speed - 1.25).abs() < f64::EPSILON, "{}", live.speed);
+    say(&mut live, "What are you doing?");
+    assert!(
+        live.talk.run_state(false, 1.0, Instant::now()).speech_playing,
+        "the status sentence is being said"
+    );
+    say(&mut live, "Be quiet.");
+    assert!(!live.talk.run_state(false, 1.0, Instant::now()).speech_playing);
+    // The progress words are set, and the voice says so.
+    for (words, every) in [("Work quietly.", None), ("Every minute.", Some(60))] {
+        say(&mut live, words);
+        assert!(
+            live.talk.run_state(false, 1.0, Instant::now()).speech_playing,
+            "{words}: it answers"
+        );
+        assert_eq!(live.talk.asked_every(), every, "{words}");
+    }
+    say(&mut live, "Show files.");
+    let opened = std::iter::from_fn(|| ui.try_recv().ok()).find_map(|request| match request {
+        UiRequest::OpenView { name, by_operator, .. } => Some((name, by_operator)),
+        _ => None,
+    });
+    assert_eq!(opened, Some(("files".to_owned(), true)));
+    assert!(sent.try_recv().is_err(), "nothing went to the agent");
+    live.close();
+}
+
+/// "cancel that" while a run goes aborts it; a tool that ran and ended is no longer what the run is doing.
+#[tokio::test]
+async fn a_spoken_cancel_aborts_the_run_and_the_status_follows_the_tool() {
+    let (mut live, mut ui) = session();
+    let (commands, mut sent) = unbounded_channel();
+    live.link.commands = commands.downgrade();
+    live.link.agent = Agent::new(spidair_agent::AgentConfig::new(
+        Arc::new(Hanging::default()),
+        spidair_types::Model::default(),
+    ));
+    let agent = live.link.agent.clone();
+    tokio::spawn(async move { agent.prompt(spidair_types::UserMessage::new("go")).await });
+    while live.link.agent.is_idle() {
+        tokio::task::yield_now().await;
+    }
+    let now = Instant::now();
+    live.agent_event(&AgentEvent::ToolExecutionStart {
+        tool_call_id: "c".into(),
+        tool_name: "bash".into(),
+        args: serde_json::json!({}),
+    });
+    assert_eq!(
+        live.talk.run_state(true, 1.0, now).current_tool.as_deref(),
+        Some("bash")
+    );
+    live.agent_event(&AgentEvent::ToolExecutionEnd {
+        tool_call_id: "c".into(),
+        tool_name: "bash".into(),
+        result: spidair_types::ToolOutput::text("done"),
+        duration_ms: None,
+    });
+    assert_eq!(live.talk.run_state(true, 1.0, now).current_tool, None);
+    say(&mut live, "Cancel that.");
+    assert_eq!(sent.try_recv().ok(), Some(AppCommand::Abort));
+    shown(&mut ui);
+    live.close();
+}

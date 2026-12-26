@@ -322,8 +322,15 @@ impl App {
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
             UiRequest::RestartCheck { text } => self.set_restart_check(text),
-            UiRequest::OpenView { name, reply } => {
+            UiRequest::OpenView {
+                name,
+                by_operator,
+                reply,
+            } => {
                 let answer = self.open_view_named(&name);
+                if by_operator {
+                    self.side.ask();
+                }
                 let _ = reply.send(answer);
             }
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.

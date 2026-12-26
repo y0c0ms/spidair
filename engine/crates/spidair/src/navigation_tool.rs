@@ -46,7 +46,14 @@ impl Tool for OpenViewTool {
         Box::pin(async move {
             let name = args["view"].as_str().unwrap_or_default().to_owned();
             let (reply, answer) = oneshot::channel();
-            if ui.send(UiRequest::OpenView { name, reply }).is_err() {
+            if ui
+                .send(UiRequest::OpenView {
+                    name,
+                    by_operator: false,
+                    reply,
+                })
+                .is_err()
+            {
                 return Ok(ToolOutcome::Done(ToolOutput::error("the side panel is not on screen")));
             }
             let text = answer

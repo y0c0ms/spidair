@@ -6,6 +6,8 @@ use spidair_tui::voice::strip::SpeechEvent;
 use spidair_types::{VOICE_NOTE, is_spoken};
 use spidair_voice::ack::{FAILED_PHRASE, HELD_UP_PHRASE, PROGRESS_PHRASES, SLOW_PHRASES, TOOL_PHRASES, WAITING_PHRASE};
 
+use ext_voice::Control;
+
 use super::{Act, HOLD, Manners, Talk, voice_prompt};
 
 fn talk() -> Talk {
@@ -540,4 +542,106 @@ fn a_run_that_ends_with_nothing_to_say_is_over_on_the_panel() {
     talk.played(1, "done", t, &mut out);
     assert!(shown(&out).contains(&&SpeechEvent::SpeechDone));
     assert!(!shown(&out).contains(&&SpeechEvent::Thinking));
+}
+
+/// What a control phrase or a navigation phrase asked, in the order it was asked.
+fn commands(acts: &[Act]) -> (Vec<Control>, Vec<&str>) {
+    let mut controls = Vec::new();
+    let mut views = Vec::new();
+    for act in acts {
+        match act {
+            Act::Command(control) => controls.push(*control),
+            Act::Open(name) => views.push(name.as_str()),
+            _ => {}
+        }
+    }
+    (controls, views)
+}
+
+#[test]
+fn a_control_phrase_and_a_view_name_are_not_sent_to_the_agent() {
+    let now = Instant::now();
+    for (words, control) in [
+        ("What are you doing?", Control::WhatAreYouDoing),
+        ("Faster.", Control::Faster),
+    ] {
+        let out = utter(&mut talk(), words, now);
+        assert_eq!(commands(&out), (vec![control], vec![]), "{words}");
+        assert_eq!(sent(&out), Vec::<&str>::new(), "{words}");
+        assert!(
+            shown(&out).iter().any(|e| matches!(e, SpeechEvent::Heard(_))),
+            "{words}: it shows what it heard"
+        );
+        assert!(
+            !shown(&out).contains(&&SpeechEvent::Thinking),
+            "{words}: no answer is coming"
+        );
+    }
+    let out = utter(&mut talk(), "Show files.", now);
+    assert_eq!(commands(&out), (vec![], vec!["files"]));
+    assert_eq!(sent(&out), Vec::<&str>::new());
+    // Not the name of a view: it is for the agent, as is a control word inside a sentence.
+    for words in ["Show me the diff.", "Make it faster."] {
+        let out = utter(&mut talk(), words, now);
+        assert_eq!(commands(&out), (vec![], vec![]), "{words}");
+        assert_eq!(sent(&out), [words], "{words}");
+    }
+}
+
+#[test]
+fn the_run_state_of_a_control_phrase_follows_the_tool_the_speech_and_the_progress_words() {
+    let now = Instant::now();
+    let mut talk = talk();
+    let idle = talk.run_state(false, 1.0, now);
+    assert!(!idle.run_active && !idle.speech_playing && idle.current_tool.is_none());
+    assert_eq!(
+        (idle.speed_quarters, idle.progress_secs, idle.progress_default_secs),
+        (4, Some(30), 30)
+    );
+    assert_eq!(
+        (
+            talk.run_state(false, 9.0, now).speed_quarters,
+            talk.run_state(false, 0.1, now).speed_quarters
+        ),
+        (8, 3)
+    );
+    taken(&mut talk, "go", now);
+    talk.tool_start("bash", now, &mut Vec::new());
+    let busy = talk.run_state(true, 1.25, now + ms(7000));
+    assert_eq!(
+        (busy.current_tool.as_deref(), busy.elapsed_secs, busy.speed_quarters),
+        (Some("bash"), Some(7), 5)
+    );
+    assert!(busy.speech_playing, "the acknowledgement of the tool is being said");
+    assert_eq!(talk.run_state(false, 1.0, now).current_tool, None, "no run, no tool");
+    let mut out = Vec::new();
+    talk.hush(&mut out);
+    assert!(out.iter().any(|a| matches!(a, Act::Stop { .. })), "{out:?}");
+    assert!(!talk.run_state(true, 1.0, now).speech_playing);
+    talk.tool_end();
+    assert_eq!(talk.run_state(true, 1.0, now).current_tool, None);
+    talk.tool_start("read", now, &mut Vec::new());
+    talk.agent_end(false, now, &mut Vec::new());
+    assert_eq!(talk.run_state(true, 1.0, now).current_tool, None, "the run ended");
+}
+
+#[test]
+fn work_quietly_stops_the_progress_words_and_update_me_brings_them_back() {
+    let now = Instant::now();
+    let mut talk = talk();
+    taken(&mut talk, "go", now);
+    let mut out = Vec::new();
+    talk.say_line("Nothing is running.".to_owned(), now, &mut out);
+    assert_eq!(said(&out), ["Nothing is running."]);
+    talk.hush(&mut Vec::new());
+    talk.set_progress(None);
+    assert_eq!(talk.run_state(true, 1.0, now).progress_secs, None);
+    let mut out = Vec::new();
+    talk.tick(now + ms(600_000), &mut out);
+    assert_eq!(said(&out), Vec::<&str>::new());
+    talk.set_progress(Some(60));
+    let state = talk.run_state(true, 1.0, now);
+    assert_eq!((state.progress_secs, state.progress_default_secs), (Some(60), 30));
+    talk.tick(now + ms(600_000), &mut out);
+    assert!(said(&out).iter().any(|line| PROGRESS_PHRASES.contains(line)), "{out:?}");
 }

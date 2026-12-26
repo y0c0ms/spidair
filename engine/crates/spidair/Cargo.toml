@@ -22,6 +22,7 @@ default = []
 gemini = ["spidair-search/gemini"]
 
 [dependencies]
+ext-voice = { path = "../ext/voice" }
 serde.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true

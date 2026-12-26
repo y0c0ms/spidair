@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- voice: spoken commands work ("stop", "what are you doing", "faster", "work quietly", "show files"): they are carried out and not sent to the model (engine/rescue-voice-commands)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
 - settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).

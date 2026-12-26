@@ -103,3 +103,25 @@ fn every_built_in_side_tab_has_a_perf_budget_in_each_render_and_app_table() {
         }
     }
 }
+
+/// "show files" said by the operator opens the column in a narrow window too; the model's `open_view` does not take
+/// the screen from the chat.
+#[test]
+fn a_view_the_operator_asked_for_by_voice_shows_in_a_narrow_window() {
+    for (by_operator, shown) in [(false, false), (true, true)] {
+        let mut app = App::new(Theme::default());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(62, 24)).expect("terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        app.handle_ui(
+            crate::app::UiRequest::OpenView {
+                name: "todo".into(),
+                by_operator,
+                reply,
+            },
+            std::time::Instant::now(),
+        );
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert_eq!(app.side.takes_over(), shown, "by_operator {by_operator}");
+    }
+}
