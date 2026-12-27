@@ -2998,6 +2998,34 @@ mod tests {
         assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
     }
 
+    /// Cancelling the job of a reply interrupts the turn the reply started, and the child stays for the next reply. Only the
+    /// runs of a spawn are suspended, as at the engine's exit.
+    #[tokio::test]
+    async fn cancelling_a_replys_job_interrupts_its_turn_and_suspends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = r.registry().snapshot()[0].id.clone();
+        let reply = json!({"action": "reply", "id": id, "message": "slow", "async": true});
+        let ToolOutcome::Pending(job) = call(&tool, reply, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let mut rx = r.registry().subscribe();
+        let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        job.cancel.cancel();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+        assert!(!text(&out).contains("engine exit"), "{}", text(&out));
+        r.stop_all().await;
+    }
+
     /// The turn's cancel does not reach a spawn's job: the run keeps working.
     #[tokio::test]
     async fn an_abort_of_the_call_leaves_its_runs_running() {

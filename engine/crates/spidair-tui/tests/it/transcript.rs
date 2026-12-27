@@ -947,12 +947,3 @@ fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
     let shown = bash_shown("pytest | tail -3", ToolOutput::text("5 passed in 0.1s"));
     assert!(!shown.contains("pipe"), "{shown}");
 }
-
-/// What a run's transcript and a replaced one take over from this one.
-#[test]
-fn low_motion_is_off_until_it_is_set() {
-    let mut t = Transcript::new();
-    assert!(!t.low_motion());
-    t.set_low_motion(true);
-    assert!(t.low_motion() && t.fresh_like().low_motion());
-}

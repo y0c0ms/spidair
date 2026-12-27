@@ -22,6 +22,7 @@ use crate::commands::CommandData;
 use crate::dialog::{ApprovalDialog, AskDialog, Confirm, Dialog, DialogOutcome, Input, Report, Select};
 use crate::panel::side::settings::SettingsSide;
 use crate::theme::Token;
+use crate::transcript::Transcript;
 use crate::widgets::Level;
 use tokio::sync::oneshot;
 
@@ -282,14 +283,12 @@ impl App {
 
     /// Replaces the transcript with `events`, shown as a live run would have shown them.
     fn replace_transcript(&mut self, events: &[AgentEvent], now: Instant) {
-        self.transcript = self.transcript.fresh_like();
+        self.transcript = Transcript::with_icon_mode(self.transcript.icon_mode());
         self.transcript.set_tools_expanded(self.toggles.tools_expanded);
         self.transcript.set_show_thinking(self.toggles.show_thinking);
         for event in events {
             self.transcript.push(event, now);
         }
-        // An open search looks in the new conversation.
-        self.find_edit(|_| true, now);
     }
 
     /// Queues `dialog` with the reply its answer goes to.

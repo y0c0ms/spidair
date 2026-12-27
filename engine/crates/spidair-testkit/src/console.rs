@@ -76,27 +76,25 @@ impl ConsoleInput {
             return String::new();
         }
         let width = usize::try_from(info.dwSize.X).unwrap_or(0);
-        // Row by row: a character outside the basic plane (the logo's sextants) takes two units for its one cell, so in one read
-        // of the whole screen every such character moved the rows below it by one (Windows 11, 27 Dec 2026).
-        (0..info.dwSize.Y)
-            .map(|y| {
-                let mut row = vec![0_u16; width];
-                let mut read = 0_u32;
-                // SAFETY: `row` holds `width` UTF-16 units, the length passed; `read` is a valid out pointer.
-                let ok = unsafe {
-                    ReadConsoleOutputCharacterW(
-                        self.output,
-                        row.as_mut_ptr(),
-                        u32::try_from(row.len()).unwrap_or(0),
-                        COORD { X: 0, Y: y },
-                        &raw mut read,
-                    )
-                };
-                let read = if ok == 0 { 0 } else { usize::try_from(read).unwrap_or(0) };
-                String::from_utf16_lossy(row.get(..read).unwrap_or(&row))
-                    .trim_end()
-                    .to_owned()
-            })
+        let height = usize::try_from(info.dwSize.Y).unwrap_or(0);
+        let mut cells = vec![0_u16; width * height];
+        let mut read = 0_u32;
+        // SAFETY: `cells` holds `width * height` UTF-16 units, the length passed; `read` is a valid out pointer.
+        let ok = unsafe {
+            ReadConsoleOutputCharacterW(
+                self.output,
+                cells.as_mut_ptr(),
+                u32::try_from(cells.len()).unwrap_or(0),
+                COORD { X: 0, Y: 0 },
+                &raw mut read,
+            )
+        };
+        if ok == 0 {
+            return String::new();
+        }
+        cells
+            .chunks(width.max(1))
+            .map(|row| String::from_utf16_lossy(row).trim_end().to_owned())
             .filter(|row| !row.is_empty())
             .collect::<Vec<_>>()
             .join(" | ")

@@ -377,10 +377,8 @@ fn compacting_twice_then_restarting_sends_a_valid_request() {
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 1);
     h.mock.expect_bust("a compaction");
-    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop. It is pasted, as a terminal
-    // sends such a text: typed, it is 96,000 keys, and a loaded machine worked on those for longer than a wait of this test lasts.
-    term.send(format!("\x1b[200~between {}\x1b[201~", "lorem ipsum ".repeat(8000)).as_bytes());
-    term.type_line("");
+    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop.
+    term.type_line(&format!("between {}", "lorem ipsum ".repeat(8000)));
     term.wait_for("between answer");
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 2);

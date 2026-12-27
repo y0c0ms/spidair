@@ -1,7 +1,6 @@
 //! One run of the agent loop (Pi's `runLoop`): turns, streaming, tool batches.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use spidair_provider::is_context_overflow;
@@ -506,7 +505,7 @@ async fn stream_into(
 /// A call of the batch: already decided, or running on its own task.
 enum Slot {
     Ready(ToolOutput),
-    Running(JoinHandle<(ToolOutput, Option<u64>)>, Answered),
+    Running(JoinHandle<(ToolOutput, Option<u64>)>),
 }
 
 /// The tool of `tools` that a call of `name` is for.
@@ -572,16 +571,13 @@ async fn execute_batch(
                     cancel: batch.child_token(),
                     updates: ToolUpdates::default(),
                 };
-                let answered = Answered::default();
-                let task = tokio::spawn(run_call(
+                Slot::Running(tokio::spawn(run_call(
                     agent.clone(),
                     tool,
                     call.clone(),
                     ctx,
                     cancel.clone(),
-                    answered.clone(),
-                ));
-                Slot::Running(task, answered)
+                )))
             }
             (text, _) => {
                 let out = ToolOutput::error(text.unwrap_or_default());
@@ -596,7 +592,7 @@ async fn execute_batch(
     for (call, slot) in calls.iter().zip(slots) {
         let (out, duration_ms) = match slot {
             Slot::Ready(out) => (out, None),
-            Slot::Running(task, answered) => await_call(agent, call, task, &answered, &batch).await,
+            Slot::Running(task) => await_call(agent, call, task, &batch).await,
         };
         outs.push(out);
         durations.push(duration_ms);
@@ -618,28 +614,15 @@ async fn execute_batch(
 }
 
 /// How long a tool has, once the run is aborted, to return on its own (its partial result is kept) before its task is
-/// dropped: a tool that ignores its cancel token (a request to a server that never answers) must not hold the turn. It is the
-/// tool's time only: what the engine does with a result (the hook that hides secrets) can take as long on a busy machine.
+/// dropped: a tool that ignores its cancel token (a request to a server that never answers) must not hold the turn.
 const ABORT_GRACE: Duration = Duration::from_millis(500);
 
-/// How a call ends: with its tool's own result, or cut loose. The first to claim it decides, so a call ends once.
-#[derive(Clone, Default)]
-struct Answered(Arc<AtomicBool>);
-
-impl Answered {
-    /// True for the first caller only.
-    fn claim(&self) -> bool {
-        !self.0.swap(true, Ordering::SeqCst)
-    }
-}
-
-/// Waits for the task of a running call. When the run is aborted first, the tool gets [`ABORT_GRACE`] to return, then its
-/// task is aborted and the call ends as "Operation aborted". A tool that returned in time keeps its result.
+/// Waits for the task of a running call. When the run is aborted first, the call gets [`ABORT_GRACE`] to return, then its
+/// task is aborted and the call ends as "Operation aborted".
 async fn await_call(
     agent: &Agent,
     call: &ToolCall,
     mut task: JoinHandle<(ToolOutput, Option<u64>)>,
-    answered: &Answered,
     cancel: &CancelToken,
 ) -> (ToolOutput, Option<u64>) {
     let joined = |result: Result<(ToolOutput, Option<u64>), tokio::task::JoinError>| {
@@ -656,9 +639,6 @@ async fn await_call(
     }
     if let Ok(result) = tokio::time::timeout(ABORT_GRACE, &mut task).await {
         return joined(result);
-    }
-    if !answered.claim() {
-        return joined(task.await);
     }
     task.abort();
     let out = ToolOutput::error("Operation aborted");
@@ -763,7 +743,6 @@ async fn run_call(
     call: ToolCall,
     mut ctx: ToolContext,
     run: CancelToken,
-    answered: Answered,
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
     let cancel = ctx.cancel.clone();
@@ -782,7 +761,6 @@ async fn run_call(
             r = &mut fut => break r,
         }
     };
-    let in_time = answered.claim();
     while let Ok(partial) = rx.try_recv() {
         forward(partial);
     }
@@ -810,8 +788,6 @@ async fn run_call(
         None => out,
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
-    if in_time {
-        emit_end(&agent, &call, &out, duration_ms);
-    }
+    emit_end(&agent, &call, &out, duration_ms);
     (out, duration_ms)
 }

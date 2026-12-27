@@ -397,23 +397,3 @@ fn every_way_to_nest_a_command_has_the_limit() {
     let want = ways.iter().map(|&(name, most, _)| (name, most, "shell.too-deep"));
     assert_eq!(counted.collect::<Vec<_>>(), want.collect::<Vec<_>>());
 }
-
-/// What the second reading of the guard found in the old reader (`delta-8c02d6b0-2#1`, `#2`, `#3`, `#7` to `#10`): marks of its
-/// own in the text, an escaped character in front of a `#`, a blank that is no blank to bash, and a `)` of a `case`.
-#[test]
-fn the_faults_of_the_old_reader_are_gone() {
-    table(&[
-        ("echo \\;#; git reset --hard", HARD),
-        ("echo a\\ #b; git reset --hard", HARD),
-        ("echo \\ #; git reset --hard", ASKED),
-        ("echo \u{e001};git reset --hard", HARD),
-        ("rm $'\\uE000' -rf ~", HOME),
-        ("cat $'\\uE000' .env", SECRET),
-        ("cat <<'E'\nE \n'\nE\ngit reset --hard\n'", ASKED),
-        ("cat <<E\nx\nE \nE\ngit reset --hard", HARD),
-        ("echo \"$(case x in x) git reset --hard;; esac)\"", HARD),
-        ("echo \"a\u{a0}b\">f; git reset --hard", HARD),
-        ("echo a\u{3000}b >f", None),
-        ("sort -m .env", SECRET),
-    ]);
-}

@@ -110,13 +110,7 @@ fn alt_four_in_a_folder_outside_any_repository_names_the_folder() {
     // judged is one where the column has arrived.
     let mut shown = shown;
     let deadline = Instant::now() + Duration::from_secs(10);
-    // Every word of the sentence: a letter of the welcome screen stood right before "repository." on Windows (27 Dec 2026).
-    let arrived = |shown: &str| {
-        ["not", "inside", "repository."]
-            .iter()
-            .all(|word| shown.split_whitespace().any(|w| w == *word))
-    };
-    while !arrived(&shown) && Instant::now() < deadline {
+    while !shown.split_whitespace().any(|w| w == "inside") && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(30));
         app.tick_side(Instant::now());
         shown = screen(&mut app, 120, 40);

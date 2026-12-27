@@ -26,6 +26,8 @@ pub(crate) const COLS: u16 = 120;
 pub(crate) const ROWS: u16 = 36;
 /// How long any single step may take before the test fails.
 pub(crate) const WAIT: Duration = Duration::from_secs(15);
+/// The gap between typed text and the Enter that submits it (longer than a Windows console's paste window).
+pub(crate) const ENTER_GAP: Duration = Duration::from_millis(150);
 /// How often the screen is read while waiting.
 pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// The built-in Anthropic model the footer shows.
@@ -449,40 +451,14 @@ impl Term {
 
     /// Types `text` and presses Enter.
     pub(crate) fn type_line(&mut self, text: &str) {
-        self.type_text(text);
-        self.send(ENTER);
-    }
-
-    /// Types `text`. On Windows it returns once the app has read it: the console gives no key its time, so an Enter in one read
-    /// with the text before it is the line end of a paste, and does not submit.
-    pub(crate) fn type_text(&mut self, text: &str) {
-        #[cfg(windows)]
-        let before = self.keys_read();
         self.send(text.as_bytes());
         #[cfg(windows)]
-        self.wait_until_read(before + 2 * text.chars().count());
-    }
-
-    /// The key presses and releases the app has read so far, by its input trace.
-    #[cfg(windows)]
-    fn keys_read(&self) -> usize {
-        self.log_text().lines().filter_map(events_of_a_read).sum()
-    }
-
-    /// Waits until the app has read `count` key presses and releases.
-    #[cfg(windows)]
-    fn wait_until_read(&self, count: usize) {
-        let deadline = Instant::now() + WAIT;
-        while self.keys_read() < count {
-            assert!(
-                Instant::now() < deadline,
-                "{} of {count} keys read:\n{}\nspidair.log:\n{}",
-                self.keys_read(),
-                self.screen(),
-                self.log_text()
-            );
-            thread::sleep(POLL);
+        {
+            // Enter comes after the text has been read: sent with it, a Windows console reads both as one paste (its paste
+            // window is 100 ms), and the line is not submitted.
+            thread::sleep(ENTER_GAP);
         }
+        self.send(ENTER);
     }
 
     /// Waits until the screen has not changed for `quiet`; panics when it keeps changing for [`WAIT`].
@@ -638,12 +614,6 @@ fn write_input(input: &Mutex<Box<dyn Write + Send>>, bytes: &[u8]) {
     let mut input = input.lock().unwrap_or_else(PoisonError::into_inner);
     input.write_all(bytes).unwrap();
     input.flush().unwrap();
-}
-
-/// How many events a read had, from its line in the input trace: `… burst of 16 events is 14 messages`.
-#[cfg(windows)]
-fn events_of_a_read(line: &str) -> Option<usize> {
-    line.split_once("burst of ")?.1.split_once(" events")?.0.parse().ok()
 }
 
 /// What a terminal answers to the queries in `chunk` (the output just parsed into `screen`): the cursor position

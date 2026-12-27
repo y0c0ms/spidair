@@ -629,8 +629,7 @@ fn bug_offline_upload_says_to_export_instead() {
     term.type_line("/bug it broke");
     term.wait_for("Include the session transcript?");
     term.send(ENTER);
-    term.wait_for("Upload to Pi's makers");
-    term.send(b"\x1b[B");
+    term.wait_for("Upload Report");
     term.send(ENTER);
     term.wait_for("Uploading bug reports requires online mode. Use Export as Zip instead.");
     let zips = std::fs::read_dir(&h.cwd).unwrap().flatten().count();
@@ -675,6 +674,7 @@ fn bug_export_zips_the_session_transcript_into_the_working_dir() {
     term.wait_for("Include the session transcript?");
     term.send(ENTER);
     term.wait_for("Export as Zip");
+    term.send(b"\x1b[B");
     term.send(ENTER);
     term.wait_for("Bug report exported to:");
     let zip = std::fs::read_dir(&h.cwd)

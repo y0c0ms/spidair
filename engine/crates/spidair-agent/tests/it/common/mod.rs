@@ -315,7 +315,7 @@ pub(crate) fn run_error(events: &[AgentEvent]) -> Option<String> {
 }
 
 /// Waits (5 s at most) for an event matching `pred`.
-pub(crate) async fn until(rx: &mut AgentEvents, mut pred: impl FnMut(&AgentEvent) -> bool) -> AgentEvent {
+pub(crate) async fn until(rx: &mut AgentEvents, pred: impl Fn(&AgentEvent) -> bool) -> AgentEvent {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let ev = rx.recv().await.expect("agent dropped");

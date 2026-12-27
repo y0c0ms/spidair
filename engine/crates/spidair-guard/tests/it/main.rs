@@ -5,6 +5,7 @@ mod command;
 mod findings;
 mod kill;
 mod learned;
+mod redaction;
 mod redteam;
 mod referenced;
 mod rescue;

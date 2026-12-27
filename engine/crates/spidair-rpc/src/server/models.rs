@@ -309,6 +309,27 @@ mod tests {
         agent
     }
 
+    /// The interactive mode asks before it applies a level: the check says which level a change would set, or why it is
+    /// refused, and sets nothing.
+    #[test]
+    fn a_level_is_checked_without_being_applied() {
+        let agent = agent_with(
+            Model {
+                reasoning: true,
+                api: "anthropic-messages".into(),
+                ..Model::default()
+            },
+            Some(ThinkingLevel::Medium),
+        );
+        let before = agent.config().thinking;
+        for level in [ThinkingLevel::Low, ThinkingLevel::High] {
+            assert_eq!(checked_thinking(&agent, level), Ok(level));
+        }
+        let refused = checked_thinking(&agent, ThinkingLevel::Off).expect_err("refused");
+        assert!(refused.starts_with("Thinking can't be turned off"), "{refused}");
+        assert_eq!(agent.config().thinking, before);
+    }
+
     #[test]
     fn a_change_to_or_from_off_is_refused_once_the_effort_is_fixed() {
         let anthropic = Model {

@@ -8,10 +8,6 @@ const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
 /// The names `PowerShell` has for `Remove-Item`.
 const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
-/// The names `cmd` has for its deletes, which take a whole tree with `/s`.
-const CMD_REMOVERS: [&str; 4] = ["rd", "rmdir", "del", "erase"];
-/// The `PowerShell` commands that erase a disk or a volume.
-const PS_FORMATTERS: [&str; 3] = ["format-volume", "clear-disk", "initialize-disk"];
 const FORMATTERS: [&str; 4] = ["newfs", "wipefs", "sgdisk", "mkswap"];
 /// Stands for the folder `mktemp -d` makes: a new one, so its removal loses nothing.
 const MKTEMP: &str = "/tmp/__mktemp__";
@@ -97,43 +93,7 @@ pub(super) fn powershell(args: &[String]) -> Check {
         };
         words.iter().any(|w| PS_REMOVERS.contains(w)) && words.iter().any(recurse)
     });
-    when(encoded || removes, "rm.powershell-recursive")?;
-    let formats = script
-        .split(|c: char| c.is_whitespace() || ";|&{}()\"'".contains(c))
-        .any(|w| PS_FORMATTERS.contains(&w));
-    when(formats, "mkfs.device")
-}
-
-/// The script of a `cmd` call: what follows its own switches, one of which is `/c`, `/k` or `/r` (`//c` in Git Bash, which
-/// makes a path of a single slash). `None` when it starts no script.
-pub(super) fn cmd_script(args: &[String]) -> Option<String> {
-    let switch = |a: &&String| a.starts_with('/') && a.trim_start_matches('/').chars().nth(1).is_none_or(|c| c == ':');
-    let switches = args.iter().take_while(switch).count();
-    let runs = args.iter().take(switches).any(|a| {
-        let letter = a.trim_start_matches('/');
-        ["c", "k", "r"].iter().any(|run| letter.eq_ignore_ascii_case(run))
-    });
-    runs.then(|| args.get(switches..).unwrap_or_default().join(" "))
-}
-
-/// `cmd /c`: a delete with `/s` (`rd /s`, `del /s`), or a `format` of a drive, in one statement of the script. `cmd` drops a
-/// caret, reads its switches in any case and also glued to the name (`rd/s/q`).
-pub(super) fn cmd_exe(script: &str) -> Check {
-    let script = script.replace('^', "").to_ascii_lowercase();
-    for statement in script.split(['&', '|', '\n']) {
-        let mut remover = false;
-        let mut format = false;
-        for word in statement.split(|c: char| c.is_whitespace() || "()@\"',;=".contains(c)) {
-            let mut parts = word.split('/');
-            let name = parts.next().unwrap_or_default();
-            remover = remover || CMD_REMOVERS.contains(&name);
-            format = format || matches!(name, "format" | "format.com");
-            when(remover && parts.any(|switch| switch == "s"), "rm.cmd-recursive")?;
-            let drive = name.len() == 2 && name.ends_with(':');
-            when(format && drive, "mkfs.device")?;
-        }
-    }
-    Ok(())
+    when(encoded || removes, "rm.powershell-recursive")
 }
 
 /// Rules for a command that is not a wrapper, shell or child runner.
