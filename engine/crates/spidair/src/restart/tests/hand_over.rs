@@ -155,7 +155,7 @@ fn plan_mode_goes_over_a_restart_as_it_is() {
         who: Who::Operator,
     };
     for plan in [Some(true), Some(false), None] {
-        let env = restart_env(&meta, None, plan);
+        let env = restart_env(&meta, None, plan, None);
         let read = |key: &str| {
             let (_, value) = env.iter().find(|(name, _)| name == key)?;
             value.as_ref().map(|value| value.to_str().unwrap().to_owned())
@@ -163,6 +163,29 @@ fn plan_mode_goes_over_a_restart_as_it_is() {
         assert_eq!(plan_at_start(read), plan);
     }
     assert_eq!(plan_at_start(|_| Some("maybe".into())), None);
+}
+
+/// The new engine works in the folder of the old one, whatever the session records and wherever a launcher starts it.
+#[test]
+fn the_folder_goes_over_a_restart() {
+    let meta = Meta {
+        from: "a".into(),
+        to: "b".into(),
+        from_version: "1".into(),
+        to_version: "2".into(),
+        preflight: Duration::ZERO,
+        reason: None,
+        who: Who::Operator,
+    };
+    let given = |folder: Option<&Path>| {
+        let env = restart_env(&meta, None, None, folder);
+        folder_at_start(|key| {
+            let (_, value) = env.iter().find(|(name, _)| name == key)?;
+            value.as_ref().map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    assert_eq!(given(Some(Path::new("/work/here"))), Some(PathBuf::from("/work/here")));
+    assert_eq!(given(None), None);
 }
 
 /// The plan mode the engine has when it hands over, not the one it had when it started.

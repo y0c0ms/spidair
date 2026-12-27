@@ -25,9 +25,15 @@ const TYPING_PAUSE: Duration = Duration::from_secs(1);
 
 impl App {
     /// The key as the text it types: on Windows a character that `AltGr` made (reported as Ctrl+Alt) is the character,
-    /// unless its chord is bound (see [`keys::altgr_text_key`]). Elsewhere the key is unchanged.
+    /// unless its chord is bound (see [`keys::altgr_text_key`]). The byte `0x08`, which some terminals send for Backspace
+    /// and is read as Ctrl+H, is Backspace in every text field, unless ctrl+h is bound. Elsewhere the key is unchanged.
     pub(super) fn typed_key(&self, key: KeyEvent) -> KeyEvent {
         let bound = self.keymap.action(key).is_some() || keys::panel_bound(key);
+        let ctrl_h = key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL;
+        // The program in the Jobs shell gets the byte as it was sent.
+        if ctrl_h && !bound && !self.side.takes_quit_keys() {
+            return KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, key.kind);
+        }
         keys::altgr_text_key(key, cfg!(windows), bound)
     }
 
@@ -74,7 +80,7 @@ impl App {
         if self.find_takes_keys() && self.find_key(key, now) {
             return None;
         }
-        if self.toggle_focus_key(key) {
+        if self.toggle_focus_key(key, now) {
             return None;
         }
         // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
@@ -106,7 +112,7 @@ impl App {
 
     /// Tab between the side column and the open file view: true when it moved the focus. The buffer being edited
     /// keeps Tab (it is text), so the toggle waits for the view's Nav stage, and a dialog in front keeps the key.
-    fn toggle_focus_key(&mut self, key: KeyEvent) -> bool {
+    fn toggle_focus_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let tab = key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE;
         if !tab
             || !self.edit.is_open()
@@ -119,6 +125,14 @@ impl App {
             self.edit.blur();
             self.side.set_focused(true);
         } else {
+            // From the prompt Tab is the prompt's (a command's completion). From the side column the view has the first
+            // say (a box, or a Tab of its own such as the Files tab's search field).
+            if !self.side.focused() || self.side.modal() {
+                return false;
+            }
+            if self.side_key(key, now) {
+                return true;
+            }
             self.edit.focus();
             self.side.set_focused(false);
         }
@@ -378,7 +392,13 @@ impl App {
     /// Pasted text: the edit pane while it edits (its `i`), else the browser or a box of the side column that has the keys, else the overlay in
     /// front, else the front dialog or the editor (a big paste is then offered as a file).
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        if self.edit.on_paste(text) {
+        // Pasted text goes to who has the keys, as typed text does.
+        if self.find_takes_keys() {
+            self.find_paste(text, now);
+            return None;
+        }
+        // A dialog or an overlay in front of the edit pane has the keys: its buffer must not take their paste.
+        if self.dialogs.is_empty() && !self.overlay_open() && self.edit.on_paste(text) {
             return None;
         }
         // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is read

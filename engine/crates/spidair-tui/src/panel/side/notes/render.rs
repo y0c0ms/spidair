@@ -183,15 +183,12 @@ pub(super) fn draw_hint(rect: Rect, note: &Note, base: Style, buf: &mut Buffer, 
 
 /// Draws the empty state: the one inviting line under the `+` row.
 pub(super) fn render_empty(area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-    let dim = cx.theme.fg(Token::Dim);
-    let y = area.y.saturating_add(1);
-    if y >= area.bottom() {
-        return;
-    }
-    let line = Line::styled(EMPTY, dim);
-    for (y, wrapped) in (y..area.bottom()).zip(text::wrap(&line, usize::from(area.width))) {
-        buf.set_line(area.x, y, &wrapped, area.width);
-    }
+    let under = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    super::super::draw_empty(under, buf, cx.theme, EMPTY);
 }
 
 /// How long ago a note was written, as the list shows it: `now`, `3m`, `2h`, `4d`.

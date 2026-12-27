@@ -461,6 +461,12 @@ mod tests {
         let mut back_sorted = back;
         back_sorted.sort_unstable();
         assert_eq!(forwards, back_sorted);
+        // Two tools that score the same: the name decides, not the place in the list.
+        let tied = [
+            def("beta_tool", "Shared words.", &[]),
+            def("alpha_tool", "Shared words.", &[]),
+        ];
+        assert_eq!(nearest_names("shared", &tied), ["alpha_tool", "beta_tool"]);
     }
 
     #[test]
@@ -485,6 +491,10 @@ mod tests {
         assert!(hits.iter().all(|index| *index < defs.len()));
         // Every tool carries the word, so no score clears the floor: the cap holds for the loaded list too.
         assert!(rank("tool", &defs).len() < MAX_MATCHES);
+        // Among many tools that do not carry the word, all eight clear the floor, and the cap holds for them too.
+        let mut many = defs;
+        many.extend((0..20).map(|i| def(&format!("other_{i}"), "Something else.", &["path"])));
+        assert_eq!(rank("tool", &many).len(), MAX_MATCHES);
     }
 
     #[test]
@@ -543,6 +553,10 @@ mod tests {
         let defs = web();
         let indices = plain.nearest("web", &defs);
         assert_eq!(indices.first().map(|i| defs[*i].name.as_str()), Some("web_search"));
+        // Here the boost decides: one word in the name, counted three times, beats two in the description.
+        let pair = [def("zeta", "alpha alpha", &[]), def("alpha", "other words", &[])];
+        assert_eq!(index.nearest("alpha", &pair), [1, 0]);
+        assert_eq!(plain.nearest("alpha", &pair), [0, 1]);
     }
 
     #[test]

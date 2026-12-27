@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
-use crate::interactive_pty::{ENTER, Harness, MODEL, Term, WAIT};
+use crate::interactive_pty::{ENTER, Harness, MODEL, Term, WAIT, user_texts};
 
 /// The sizes every seed runs at: the smallest the layout must survive, a small one, the default and a large one.
 const SIZES: [(u16, u16); 4] = [(20, 6), (40, 12), (80, 24), (213, 48)];
@@ -235,6 +235,15 @@ fn shape(body: &serde_json::Value) -> String {
         .join("\n")
 }
 
+/// The user texts of a request body that hold a control character (other than a line break or a tab), escaped.
+fn control_texts(body: &serde_json::Value) -> Vec<String> {
+    user_texts(body)
+        .iter()
+        .filter(|text| text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
+        .map(|text| format!("  {:?}", text.chars().take(400).collect::<String>()))
+        .collect()
+}
+
 /// Runs one seed at one size: the splash, a random storm, then the no-panic check. Panics with the seed, the size and
 /// the last actions when the app dies or prints a panic.
 fn chaos_run(seed: u64, size: (u16, u16), steps: usize) {
@@ -289,6 +298,18 @@ fn chaos_run(seed: u64, size: (u16, u16), steps: usize) {
         actions.join("\n"),
         shrinks.join("\n"),
         log_tail
+    );
+    // A request the API would refuse breaks a real conversation. The mock's drop fails on one too, but names neither the
+    // seed nor what led to it.
+    let refusals = h.mock.refusals();
+    let odd: Vec<String> = requests.iter().flat_map(control_texts).collect();
+    assert!(
+        refusals.is_empty(),
+        "the API would refuse {} request(s) (seed {seed} at {size:?}):\n{}\ntexts with a control character:\n{}\nactions:\n{}\nspidair.log, last 40 lines:\n{log_tail}",
+        refusals.len(),
+        refusals.join("\n"),
+        odd.join("\n"),
+        actions.join("\n"),
     );
     assert!(
         !term.raw().contains("panicked"),

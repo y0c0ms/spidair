@@ -41,6 +41,7 @@ pub use frame::{
     Run, border_line, fit_items, parse_editor_frame,
 };
 pub use history::History;
+pub(crate) use keys::clean_paste;
 use text::{Pos, Row};
 
 use crate::component::{Component, Handled};
@@ -277,7 +278,7 @@ impl Editor {
         }
     }
 
-    /// Replaces the text (cursor at the end) as one undo step.
+    /// Replaces the text (cursor at the end) as one undo step. Control characters are dropped (see `without_controls`).
     pub fn set_text(&mut self, text: &str) {
         self.push_undo();
         self.browsing = None;
@@ -302,13 +303,13 @@ impl Editor {
     /// Inserts `text` at the cursor as typed text (one undo step): not a paste, so no marker and nothing for paste-file.
     pub fn insert_text(&mut self, text: &str) {
         self.push_undo();
-        self.edit(self.cursor, self.cursor, text);
+        self.edit(self.cursor, self.cursor, &without_controls(text));
     }
 
     /// Forgets `text` as a paste for paste-file: it stays in the prompt and is not offered again on submit.
     pub fn forget_paste(&mut self, text: &str) {
         // The record holds the paste as it was inserted: line ends and tabs rewritten.
-        let text = keys::clean_paste(text);
+        let text = clean_paste(text);
         if let Some(at) = self.live_pastes.iter().position(|p| *p == text) {
             let kept = self.live_pastes.remove(at);
             self.kept_inline.push(kept);
@@ -382,7 +383,7 @@ impl Editor {
 
     /// Replaces the whole text without touching history browsing; cursor at the start or end.
     fn load_text(&mut self, text: &str, at_start: bool) {
-        self.lines = text.split('\n').map(Line::new).collect();
+        self.lines = without_controls(text).split('\n').map(Line::new).collect();
         self.cursor = if at_start {
             Pos::default()
         } else {
@@ -698,6 +699,15 @@ impl Component for Editor {
     }
 }
 
+/// `text` without control characters, line breaks and tabs kept: what the prompt holds is sent as it is, and a control
+/// character in it is not drawn, so nobody would see what goes out. Every text that is not typed passes here (a recalled
+/// prompt, a dialog's line, a queued message taken back) or through `keys::clean_paste`.
+fn without_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
+}
+
 /// Draws one visual row of the prompt text at `(x, y)` in at most `width` cells: the bytes `mark` of `text` in the
 /// accent colour (`styles[1]`), the rest in `styles[0]`.
 fn draw_row(
@@ -840,6 +850,7 @@ mod hostile {
                 let at = editor.cursor_offset();
                 prop_assert!(at <= text.len(), "cursor {at} past the text of {} bytes", text.len());
                 prop_assert!(text.is_char_boundary(at), "cursor {at} inside a character of {text:?}");
+                prop_assert_eq!(&without_controls(&text), &text, "a control character in the prompt");
             }
         }
     }

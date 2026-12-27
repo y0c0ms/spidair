@@ -34,7 +34,7 @@ const MIN_LABEL: usize = 14;
 /// The tree's line while there is no run at all. It names what produces one: for a session's first frame an Agents tab
 /// saying "nothing here" says nothing about how anything ever gets here (the browser tab's `Type a URL above (F6) to
 /// open the browser.` is the pattern).
-pub(super) const EMPTY: &str = "no subagents yet · a run appears here when the agent spawns one";
+pub(super) const EMPTY: &str = "no subagents yet · a run appears here when the agent starts one for a part of the work";
 
 /// Columns of the rail on a `total` columns wide screen, `width_pct` percent of it.
 pub(super) fn width(total: u16, width_pct: u16) -> u16 {
@@ -223,10 +223,7 @@ pub(super) fn render_tree(
     }
     let scroll = scroll.min(lines.len().saturating_sub(height));
     if rows.is_empty() {
-        // Cut with the column's ellipsis, as every other line that can be too long for its column is.
-        let hint = Line::styled(EMPTY, theme.fg(Token::Dim));
-        let cut = crate::text::truncate(&hint, usize::from(rect.width), "…");
-        buf.set_line(rect.x, rect.y, &cut, rect.width);
+        super::side::draw_empty(rect, buf, theme, EMPTY);
     }
     let mut targets = Vec::new();
     for (entry, y) in lines.iter().skip(scroll).take(height).zip(rect.y..) {

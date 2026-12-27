@@ -246,7 +246,11 @@ async fn web_search_job_result_is_stored_and_get_search_content_reads_it() {
         panic!("get_search_content is inline");
     };
     let found = blocks_text(&found.content);
-    assert!(found.contains("Markdown in Rust"), "{found}");
+    assert!(found.contains("Text matches (case-insensitive): 1 matches."), "{found}");
+    assert!(
+        found.contains("Markdown in Rust https://example.test/markdown-in-rust A guide."),
+        "{found}"
+    );
 
     // An id the store does not hold is an error the model can read.
     let ToolOutcome::Done(missing) = get

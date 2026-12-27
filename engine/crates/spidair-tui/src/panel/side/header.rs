@@ -806,42 +806,43 @@ mod tests {
     #[test]
     fn meta_at_60_and_120_columns_shows_whole_tags_only() {
         let theme = Theme::default();
-        for total in [60, 120] {
-            for meta in ["docs.rs", "docs.rs ● driving"] {
-                let list = slots();
-                let area = Rect::new(0, 0, total, 1);
-                let mut buf = Buffer::empty(area);
-                let header = Header {
-                    title: "Browser",
-                    meta,
-                    icon: ViewIcon::Browser,
-                    slots: &list,
-                    selected: 2,
-                    keys: false,
-                    names: &[],
-                };
-                let look = Look {
-                    mode: IconMode::Ascii,
-                    clock: Clock {
-                        ms: 0,
-                        low_motion: true,
-                    },
-                    theme: &theme,
-                };
-                let hits = draw(area, &mut buf, &header, look);
-                let line = row(&buf, 0);
-                let strip_x = hits.slots.first().map_or(hits.button.x, |(_, r)| r.x);
-                let left: String = (0..strip_x).map(|x| buf[(x, 0)].symbol().to_string()).collect();
-                assert!(!left.contains('…'), "{total} columns: no cut tag in {left:?}");
-                let (_, after) = left
-                    .split_once("Browser")
-                    .unwrap_or_else(|| panic!("no name in {line:?}"));
-                let shown = after.trim();
-                assert!(
-                    shown.is_empty() || meta == shown || meta.starts_with(&format!("{shown} ")),
-                    "{total} columns: {shown:?} is not a whole-tag prefix of {meta:?}"
-                );
-            }
+        // At 44 columns the second tag does not fit beside the name, so it goes whole.
+        for (total, meta, expected) in [
+            (60, "docs.rs", "docs.rs"),
+            (60, "docs.rs ● driving", "docs.rs ● driving"),
+            (120, "docs.rs", "docs.rs"),
+            (120, "docs.rs ● driving", "docs.rs ● driving"),
+            (44, "docs.rs ● driving", "docs.rs"),
+        ] {
+            let list = slots();
+            let area = Rect::new(0, 0, total, 1);
+            let mut buf = Buffer::empty(area);
+            let header = Header {
+                title: "Browser",
+                meta,
+                icon: ViewIcon::Browser,
+                slots: &list,
+                selected: 2,
+                keys: false,
+                names: &[],
+            };
+            let look = Look {
+                mode: IconMode::Ascii,
+                clock: Clock {
+                    ms: 0,
+                    low_motion: true,
+                },
+                theme: &theme,
+            };
+            let hits = draw(area, &mut buf, &header, look);
+            let line = row(&buf, 0);
+            let strip_x = hits.slots.first().map_or(hits.button.x, |(_, r)| r.x);
+            let left: String = (0..strip_x).map(|x| buf[(x, 0)].symbol().to_string()).collect();
+            assert!(!left.contains('…'), "{total} columns: no cut tag in {left:?}");
+            let (_, after) = left
+                .split_once("Browser")
+                .unwrap_or_else(|| panic!("no name in {line:?}"));
+            assert_eq!(after.trim(), expected, "{total} columns: the meta of {line:?}");
         }
     }
 
@@ -927,6 +928,9 @@ mod tests {
     /// Narrow, the unicode strip falls back to the initials: one letter a tab, and no name.
     #[test]
     fn narrow_unicode_tabs_are_initials() {
+        let names: Vec<String> = ["Agents", "Diagrams", "Browser", "Files", "Todo"]
+            .map(str::to_owned)
+            .to_vec();
         let list = slots();
         let theme = Theme::default();
         let look = Look {
@@ -946,7 +950,7 @@ mod tests {
             slots: &list,
             selected: 0,
             keys: false,
-            names: &[],
+            names: &names,
         };
         draw(area, &mut buf, &header, look);
         let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();

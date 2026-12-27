@@ -328,17 +328,26 @@ mod limit_tests {
 
     #[test]
     fn a_listing_that_stalls_is_killed_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
         let mut command = Command::new("sh");
         // `sleep 30; :` keeps the shell alive with `sleep` as its child holding the pipe, as a stalled PowerShell's
         // children would; a bare `sleep 30` lets dash exec it, which hid the bug.
-        command.args(["-c", "sleep 30; :"]);
+        command.args(["-c", "echo $$ > \"$0\"; sleep 30; :"]).arg(&pid_file);
         let start = Instant::now();
-        assert_eq!(stdout_within(command, Duration::from_millis(300)), None);
+        assert_eq!(stdout_within(command, Duration::from_secs(2)), None);
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(10),
             "the stalled child was not waited out: {:?}",
             start.elapsed()
         );
+        let pid = std::fs::read_to_string(&pid_file).expect("the shell wrote its pid");
+        // `kill -0` succeeds for a running process and for one not yet reaped.
+        let alive = Command::new("sh")
+            .args(["-c", "kill -0 \"$0\" 2>/dev/null", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "the stalled child {pid} is still there");
     }
 
     #[test]

@@ -25,8 +25,8 @@ use serde_json::Value;
 use spidair_provider::is_context_overflow;
 use spidair_types::{
     AgentEvent, AssistantMessage, CancelToken, CompactionSummaryMessage, ContentBlock, CustomMessage, Extra,
-    LOCAL_SUMMARY, Message, REFUSED_PROMPT_KEY, Refusal, RepairSpec, StopReason, UserContent, block_of, ids,
-    is_content_refusal, is_note, note, replace_block,
+    LOCAL_SUMMARY, Message, REFUSED_PROMPT_KEY, Refusal, RepairSpec, StopReason, ThinkingLevel, UserContent, block_of,
+    ids, is_content_refusal, is_note, note, replace_block,
 };
 
 use crate::agent::{Agent, State};
@@ -88,10 +88,23 @@ pub(crate) struct Healing {
 struct Unconfirmed {
     /// What the session is told once they are confirmed, in order.
     events: Vec<AgentEvent>,
-    /// The messages the repairs changed, as they were, by index.
+    /// The messages the repairs changed, as they were, by their index in the conversation now.
     originals: BTreeMap<usize, Message>,
-    /// What the local summary replaced: the messages before the first kept one, and where the usage counted from.
-    replaced: Option<(Vec<Message>, usize)>,
+    /// What the local summary replaced.
+    replaced: Option<Replaced>,
+}
+
+/// The conversation as the local summary found it.
+#[derive(Debug)]
+struct Replaced {
+    /// The messages before the first kept one.
+    before: Vec<Message>,
+    /// Where the usage counted from.
+    usage_from: usize,
+    /// The session's fixed request effort: replacing the messages lets the next request fix it anew.
+    request_thinking: Option<ThinkingLevel>,
+    /// The messages repaired before the summary, by their index in the conversation before it.
+    originals: BTreeMap<usize, Message>,
 }
 
 /// What a refused response leads to.
@@ -119,13 +132,17 @@ enum Verdict {
 }
 
 /// Phrases of a 400 that no change of the conversation cures: the account, a header, a parameter of the request.
-const NOT_CONTENT: [&str; 9] = [
+const NOT_CONTENT: [&str; 12] = [
     "credit balance",
     "billing",
     "api key",
     "api_key",
     "missingsessionid",
-    "header",
+    // A header of the request. Not the word alone: a damaged file is refused for its "invalid image header".
+    "` header",
+    "missing header",
+    "invalid header",
+    "request header",
     "extra inputs are not permitted",
     "unsupported parameter",
     "unknown parameter",
@@ -139,7 +156,9 @@ fn is_about_the_request(message: &AssistantMessage) -> bool {
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    message.refusal().is_none() && !text.contains("messages.") && NOT_CONTENT.iter().any(|phrase| text.contains(phrase))
+    // Anthropic writes `messages.3`, OpenAI-style servers `messages[3]` or `input[3]`.
+    let names_a_message = ["messages.", "messages[", "input["].iter().any(|at| text.contains(at));
+    message.refusal().is_none() && !names_a_message && NOT_CONTENT.iter().any(|phrase| text.contains(phrase))
 }
 
 /// Ends the doubt about the repairs of a run: `accepted` says that the provider answered a request that holds them. Then
@@ -158,18 +177,25 @@ pub(crate) fn settle(agent: &Agent, healing: &mut Healing, accepted: bool) {
             }
             return;
         }
-        if let Some((mut before, usage_from)) = unconfirmed.replaced {
+        // The repairs made after the summary are by index in the summarised conversation: those go back first.
+        restore(&mut st.messages, unconfirmed.originals);
+        if let Some(mut was) = unconfirmed.replaced {
             // The summary took the place of these; what the run added since follows them.
-            before.extend(st.messages.drain(..).skip(1));
-            st.messages = before;
-            st.usage_from = usage_from;
-        }
-        for (index, original) in unconfirmed.originals {
-            if let Some(message) = st.messages.get_mut(index) {
-                *message = original;
-            }
+            was.before.extend(st.messages.drain(..).skip(1));
+            st.messages = was.before;
+            st.usage_from = was.usage_from;
+            st.request_thinking = was.request_thinking;
+            restore(&mut st.messages, was.originals);
         }
     });
+}
+
+fn restore(messages: &mut [Message], originals: BTreeMap<usize, Message>) {
+    for (index, original) in originals {
+        if let Some(message) = messages.get_mut(index) {
+            *message = original;
+        }
+    }
 }
 
 /// Decides what a failed response leads to, for the run `healing` describes.
@@ -220,9 +246,16 @@ fn drop_refused_prompt(st: &mut State) {
     let Some(first) = new_prompt(&st.messages) else {
         return;
     };
-    st.messages.truncate(first);
+    // Job results and notices that joined the prompt's turn are not the prompt: they wait for the next one. A job's result
+    // counts as delivered since the turn took it, so nothing else would bring it again.
+    let with_it = st.messages.split_off(first);
     st.usage_from = st.usage_from.min(first);
     st.emit(&AgentEvent::SessionDrop { first });
+    for message in with_it {
+        if matches!(&message, Message::Custom(c) if c.custom_type != NOTICE_TYPE) {
+            st.add_rider(message);
+        }
+    }
 }
 
 /// The conversation's decision for a refusal: about the new prompt, the first step not tried yet that has something to
@@ -422,7 +455,12 @@ fn apply(agent: &Agent, step: Step, plan: Plan, reason: &str, unconfirmed: &mut 
                     first_kept,
                     summary: summary.clone(),
                 });
-                unconfirmed.replaced = Some((st.messages[..first_kept].to_vec(), st.usage_from));
+                unconfirmed.replaced = Some(Replaced {
+                    before: st.messages[..first_kept].to_vec(),
+                    usage_from: st.usage_from,
+                    request_thinking: st.request_thinking,
+                    originals: std::mem::take(&mut unconfirmed.originals),
+                });
                 st.messages[first_kept..].to_vec()
             });
             let mut messages = vec![Message::CompactionSummary(CompactionSummaryMessage {

@@ -22,6 +22,8 @@ use crate::theme::Token;
 
 /// The label column's width, with its gap.
 const LABEL_W: u16 = 13;
+/// What a Board without a card says under its rows.
+const EMPTY: &str = "no cards yet · one per docs/engine/changes/*.md";
 /// A card's width and height (its border included).
 const CARD_W: u16 = 24;
 const CARD_H: u16 = 4;
@@ -114,21 +116,19 @@ fn draw_rows(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<
         draw_status(view, area, buf, cx);
     }
     // An empty Board says why, under the rows: it reads the project's change records, and this folder may have none.
-    // A tall panel has room for more bands than there are rows.
     let used = u16::try_from(bands.min(Row::ALL.len())).unwrap_or(0) * CARD_H;
     if empty && used + 1 < area.height {
+        let under = Rect {
+            y: area.y + used + 1,
+            height: area.height - used - 1,
+            ..area
+        };
         let note = if view.root.is_some() {
-            "No cards here. The Board reads docs/engine/changes/*.md of the folder this session runs in."
+            EMPTY
         } else {
             "Reading the cards..."
         };
-        buf.set_stringn(
-            area.x,
-            area.y + used + 1,
-            note,
-            usize::from(area.width),
-            cx.theme.fg(Token::Dim),
-        );
+        super::super::draw_empty(under, buf, cx.theme, note);
     }
 }
 
@@ -317,6 +317,17 @@ fn draw_label(view: &BoardView, row: usize, area: Rect, shown: Range<usize>, buf
         label_w,
     );
     let count = fit(&format!("{before}{len}{after}"), usize::from(label_w));
+    // The old Done cards are said, not dropped: how many, and the key that shows or hides them.
+    let (old, shown_too) = view.older();
+    if Row::ALL[row] == Row::Done && old > 0 {
+        let note = if shown_too {
+            "a: hide old".to_owned()
+        } else {
+            format!("a: {old} older")
+        };
+        let line = Line::styled(fit(&note, usize::from(label_w)), cx.theme.fg(Token::Dim));
+        buf.set_line(area.x, area.y + 3, &line, label_w);
+    }
     buf.set_line(
         area.x,
         area.y + 2,

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use spidair::config::{Config, Env, PROFILE_VAR};
+use spidair::config::{AgentDir, Config, Env, PROFILE_VAR};
 use spidair::mcp_tools;
 use spidair::tools::web_tools;
 use spidair_agent::{Agent, JOB_TOOL_NAME};
@@ -22,7 +22,7 @@ use spidair_subagents::agents;
 use spidair_subagents::discovery;
 use spidair_subagents::model::{Report, RunStatus};
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
-use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
+use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of};
 use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
@@ -63,14 +63,38 @@ pub(crate) fn spawn_depth(env: &Env) -> u32 {
 
 /// [`subagent_settings_found`] from the config files alone, before the limit a parent passed down (`LIMIT_ENV`).
 fn config_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<PathBuf>) {
-    let env_config = env.get("SPIDAIR_CONFIG");
-    if env_config.is_some() || discovery::locate(None, exe).is_some() {
-        return discovery::settings_found(env_config.as_deref(), exe);
+    // A file named by hand is the whole answer.
+    if let Some(named) = env.get("SPIDAIR_CONFIG") {
+        return discovery::settings_found(Some(&named), exe);
     }
-    let user = config_path(env);
-    let settings = from_file(&user);
-    let searched = (settings != Settings::default()).then_some(user);
+    let file = discovery::locate(None, exe).unwrap_or_else(|| config_path(env));
+    let settings = with_own_keys(discovery::namespace(&file), own_namespace(env));
+    let searched = (settings != Settings::default()).then_some(file);
     (settings, searched)
+}
+
+/// The `subagents` namespace of the agent dir's `settings.json`, the user's own file.
+fn own_namespace(env: &Env) -> Option<serde_json::Value> {
+    let dir = AgentDir::locate_in(env).ok()?;
+    discovery::namespace(&dir.path().join("settings.json"))
+}
+
+/// The settings of the config file's namespace with the keys of the user's `settings.json` over it (#63: a key set
+/// there had no effect). `defaultModel` is the config file's when it has one: the `/model` panel writes it there.
+fn with_own_keys(config: Option<serde_json::Value>, own: Option<serde_json::Value>) -> Settings {
+    let object = |value: Option<serde_json::Value>| match value {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let (mut merged, mut own) = (object(config), object(own));
+    if merged.contains_key("defaultModel") {
+        own.remove("defaultModel");
+    }
+    merged.extend(own);
+    if merged.is_empty() {
+        return Settings::default();
+    }
+    Settings::from_json(&serde_json::Value::Object(merged))
 }
 
 /// The spidair config file the subagent settings come from and the `/model` panel's subagent list writes:
@@ -648,8 +672,9 @@ mod tests {
         std::fs::write(&file, json!([1]).to_string()).unwrap();
         assert!(
             save_default_model(&file, "c/o").is_err(),
-            "a file that is not an object is not clobbered"
+            "a file that is not an object is refused"
         );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1]", "and is not clobbered");
     }
 
     #[test]
@@ -744,6 +769,25 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
         }
+        std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+        std::fs::write(
+            dir.path().join("agents/finder.md"),
+            "---\nname: finder\ndescription: test\ntools: read, web_search\n---\nYou find.\n",
+        )
+        .unwrap();
+        let (runner, _) = subagent_runner(
+            &config,
+            &env,
+            dir.path(),
+            Settings::default(),
+            0,
+            child_hook(Vec::new(), None),
+        );
+        let finder = agents::find(runner.agents(), "finder").unwrap();
+        assert_eq!(
+            finder.tools.as_deref(),
+            Some(&["read", "web_search", "todo", "usage"].map(str::to_owned)[..])
+        );
         std::fs::write(dir.path().join("web-search.json"), r#"{"toolActivation": "off"}"#).unwrap();
         let off = engine_tool_names(&config, &env);
         assert!(!off.iter().any(|n| n == "web_search"), "{off:?}");
@@ -935,6 +979,51 @@ mod tests {
         assert_eq!(with_profile(child_hook(Vec::new(), None), None)(&agent).await.env, []);
     }
 
+    /// Looks every 10 ms until `done`.
+    #[cfg(unix)]
+    async fn until(done: impl Fn() -> bool) {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The runner's own child, a script here, starts with the parent's profile in its environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_runners_child_starts_with_the_parents_resolved_profile() {
+        use spidair_subagents::runner::LaunchRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::compact_host::tests::config(dir.path());
+        config.set_profile(Some("headless".to_owned()));
+        let seen = dir.path().join("profile");
+        // Written beside and renamed, so the file is whole when it is there. The child's arguments are ignored.
+        let script = format!(
+            "printf %s \"$SPIDAIR_PROFILE\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            seen.display()
+        );
+        let settings = Settings {
+            child_command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+            ..Settings::default()
+        };
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
+        let (runner, _) = subagent_runner(&config, &env, dir.path(), settings, 0, child_hook(Vec::new(), None));
+        runner
+            .launch(LaunchRequest {
+                agent: None,
+                task: "report".to_owned(),
+                cwd: dir.path().to_path_buf(),
+                worktree: false,
+                model: None,
+                thinking: None,
+                budget: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), until(|| seen.is_file()))
+            .await
+            .expect("the child ran");
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "headless");
+    }
+
     /// The subagent check reads `models.json` at each call (see `model_reader`): a mark the operator writes after the
     /// engine started is what the next call sees, and so is a mark taken off.
     #[test]
@@ -1010,3 +1099,6 @@ mod inbox_snapshot_tests {
         assert_eq!(question.map(|r| r.id), Some("run-bbbb2222".to_owned()));
     }
 }
+
+#[cfg(test)]
+mod own_settings_tests;

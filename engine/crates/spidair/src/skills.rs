@@ -404,6 +404,11 @@ mod tests {
             .as_deref(),
             Some("lab-skill")
         );
+        // The load order decides which folder wins a skill name.
+        assert_eq!(
+            skill_dirs(&lab_env, &fx.cwd, Some(fx.root()))[1..],
+            [fx.root().join("skills"), fx.root().join("skills-cluster")]
+        );
     }
 
     #[test]

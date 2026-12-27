@@ -862,18 +862,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_mismatch_returns_an_error_and_writes_nothing() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut session = big_session(dir.path());
-        let path = session.path().to_owned();
-        let mut messages = session.build_context().expect("context").messages;
-        messages.pop();
-        let before = std::fs::read(&path).expect("read");
-        assert!(compact_session(&mut session, &messages).is_err());
-        assert_eq!(std::fs::read(&path).expect("read"), before, "no line written");
-    }
-
-    #[test]
     fn a_mismatch_names_the_first_differing_message_by_kind() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut session = big_session(dir.path());
@@ -933,6 +921,17 @@ pub(crate) mod tests {
             "{line}"
         );
         assert!(!line.contains("secret notice text") && !line.contains("aaaa"), "{line}");
+        assert!(line.contains("6 vs 7 messages"), "{line}");
+        // The two messages at the first difference are told apart by their hashes.
+        let (_, hashes) = line.split_once("hashes at #2: ").expect("hashes");
+        let (ours, theirs) = hashes.split_once(" vs ").expect("two hashes");
+        for hash in [ours, theirs] {
+            assert!(
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{line}"
+            );
+        }
+        assert_ne!(ours, theirs, "{line}");
     }
 
     #[test]
@@ -945,6 +944,12 @@ pub(crate) mod tests {
         let outcome = compact_session(&mut session, &reordered).expect("the same messages in another order compact");
         assert_eq!(compaction_count(&path), 1, "one entry written");
         assert!(matches!(outcome.messages.first(), Some(Message::CompactionSummary(_))));
+        // The session's order was summarised, not the agent's: the same session compacted as it is gives this summary.
+        let other = tempfile::tempdir().expect("temp dir");
+        let mut unswapped = big_session(other.path());
+        let context = unswapped.build_context().expect("context").messages;
+        let expected = compact_session(&mut unswapped, &context).expect("compact").summary;
+        assert_eq!(outcome.summary, expected);
         let reopened = Session::open(&path).expect("reopen");
         assert_eq!(
             reopened.build_context().expect("context").messages,
@@ -1175,6 +1180,13 @@ pub(crate) mod tests {
                 "request {n} is sent with {sent} output tokens"
             );
         }
+        // The retry is the request after the compaction, the first one smaller than the request before it.
+        let retry = requests
+            .windows(2)
+            .find(|pair| pair[1].body.len() < pair[0].body.len())
+            .expect("a retry after the compaction");
+        let body: Value = retry[1].body_json().expect("json body");
+        assert_eq!(body["max_tokens"].as_u64(), Some(MODEL_OUTPUT), "the retry's limit");
     }
 
     #[tokio::test]

@@ -587,8 +587,12 @@ mod tests {
     #[test]
     fn wait_times_out_empty() {
         let (_out, mut inbox) = build(false).unwrap();
-        let batch = inbox.wait(Some(Duration::from_millis(10))).unwrap();
+        let timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let batch = inbox.wait(Some(timeout)).unwrap();
         assert!(batch.is_empty());
+        let waited = started.elapsed();
+        assert!(waited >= timeout, "returned after {waited:?}");
     }
 }
 

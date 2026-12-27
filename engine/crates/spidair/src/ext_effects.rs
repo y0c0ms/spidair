@@ -110,6 +110,7 @@ impl Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ext_host::tests::test_log;
     use crate::ext_host::{ExtHost, Output, Queued};
     use serde_json::{Value, json};
     use spidair_agent::{Agent, AgentConfig, ToolHook};
@@ -283,15 +284,40 @@ mod tests {
         assert!(notes.first("b"));
     }
 
+    /// A program that makes the directory `path`, the trace that it ran.
+    fn makes_dir(path: &std::path::Path) -> (String, Vec<String>) {
+        let path = path.display().to_string();
+        #[cfg(unix)]
+        return ("mkdir".to_owned(), vec![path]);
+        #[cfg(windows)]
+        return ("cmd".to_owned(), vec!["/C".to_owned(), "mkdir".to_owned(), path]);
+    }
+
     #[test]
     fn a_run_process_that_runs_is_silent() {
-        let lines: Vec<String> = run(vec![process_of(exits_zero(), 2000)]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("ran");
+        let lines: Vec<String> = run(vec![process_of(makes_dir(&marker), 2000)]);
         assert!(lines.is_empty(), "{lines:?}");
+        assert!(marker.is_dir(), "the program ran");
+    }
+
+    /// Asserts that the log holds the failure line of `program` with `args`, with `reason` after it.
+    fn assert_failure_logged(log: &std::path::Path, program: &str, args: &[String], reason: &str) {
+        let line = format!(
+            "spidair: [ext probe] run_process failed: {program} {}: {reason}",
+            args.join(" ")
+        );
+        let logged = std::fs::read_to_string(log).expect("the log");
+        assert!(logged.contains(&line), "{line} in {logged}");
     }
 
     #[test]
     fn a_failing_run_process_is_logged_and_not_shown() {
-        let out = run_lines(vec![process_of(exits_one(), 2000)]);
+        let log = test_log();
+        let (program, args) = exits_one();
+        let out = run_lines(vec![process_of((program.clone(), args.clone()), 2000)]);
+        assert_failure_logged(&log, &program, &args, "exit status 1");
         assert!(out.notes.is_empty(), "{:?}", out.notes);
         assert!(
             out.statuses.is_empty(),
@@ -302,7 +328,14 @@ mod tests {
 
     #[test]
     fn a_missing_run_process_program_is_logged_and_not_shown() {
+        let log = test_log();
         let out = run_lines(vec![process("/nonexistent/spidair-no-such-bin", &[], 2000)]);
+        assert_failure_logged(
+            &log,
+            "/nonexistent/spidair-no-such-bin",
+            &[],
+            "cannot start /nonexistent/spidair-no-such-bin",
+        );
         assert!(out.notes.is_empty(), "{:?}", out.notes);
         assert!(out.statuses.is_empty(), "{:?}", out.statuses);
     }

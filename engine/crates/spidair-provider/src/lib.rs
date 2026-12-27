@@ -160,14 +160,40 @@ impl From<Secret> for BearerToken {
     }
 }
 
+/// A redirect is followed only on the same server (or from its `http` to its `https`): reqwest drops `authorization` on
+/// the way to another one, but not `x-api-key`, `x-goog-api-key` or a model's own key header, and a 307 sends the
+/// conversation again. Any other redirect is answered as the status it is.
+fn same_server_redirects(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if follows(attempt.previous(), attempt.url()) {
+        attempt.follow()
+    } else {
+        attempt.stop()
+    }
+}
+
+/// Whether the redirect to `next` is followed, after the requests to `previous`: the same server, and not for ever.
+fn follows(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    let same = previous.last().is_some_and(|from| {
+        let upgrade = from.scheme() == "http" && next.scheme() == "https";
+        from.host_str() == next.host_str() && (upgrade || from.origin() == next.origin())
+    });
+    same && previous.len() <= MAX_REDIRECTS
+}
+
+const MAX_REDIRECTS: usize = 4;
+
 /// The shared HTTP client.
 fn client() -> Result<reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let built = spidair_http::build_client(|builder| builder.connect_timeout(Duration::from_secs(30)))
-        .map_err(|e| Error::Config(format!("http client: {e}")))?;
+    let built = spidair_http::build_client(|builder| {
+        builder
+            .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(same_server_redirects))
+    })
+    .map_err(|e| Error::Config(format!("http client: {e}")))?;
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
@@ -476,5 +502,74 @@ mod tests {
     fn the_fuzz_decoder_counts_the_events_it_accepts() {
         let chunks: [&[u8]; 2] = [b"data: [DONE]\n\n", b"data: [DONE]\n\n"];
         assert_eq!(fuzz::decode_sse(fuzz::Api::OpenAi, &chunks), Ok(2));
+    }
+
+    /// A server on this machine that answers each request with `answer` and counts them.
+    fn server(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().expect("address").port());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let serve = |mut stream: std::net::TcpStream| {
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(answer(&String::from_utf8_lossy(&request[..n])).as_bytes());
+            };
+            listener.incoming().flatten().for_each(serve);
+        });
+        (url, hits)
+    }
+
+    /// A key in a header of the provider's own name would travel with the redirect: only the same server is followed.
+    #[tokio::test]
+    async fn a_redirect_to_another_server_is_not_followed() {
+        let redirect = |to: &str| {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+        };
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned();
+        let (other, taken) = server({
+            let ok = ok.clone();
+            move |_| ok.clone()
+        });
+        let (away, moved) = (redirect(&format!("{other}/v1")), redirect("/here"));
+        let (own, asked) = server(move |request| match request.split(' ').nth(1) {
+            Some("/away") => away.clone(),
+            Some("/moved") => moved.clone(),
+            _ => ok.clone(),
+        });
+        let send = |path: &str| {
+            let request = client().expect("client").post(format!("{own}{path}"));
+            request.header("x-api-key", "key").body("conversation").send()
+        };
+        assert_eq!(send("/away").await.expect("answered").status().as_u16(), 307);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(send("/moved").await.expect("answered").status().as_u16(), 200);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_redirect_is_followed_on_the_same_server_and_its_https_and_a_few_times_only() {
+        let url = |text: &str| reqwest::Url::parse(text).expect("url");
+        let from = |text: &str, to: &str| follows(&[url(text)], &url(to));
+        assert!(from("https://api.example.test/v1", "https://api.example.test/v2"));
+        assert!(from("http://api.example.test/v1", "https://api.example.test/v1"));
+        for (one, other) in [
+            ("https://api.example.test/", "http://api.example.test/"),
+            ("https://api.example.test/", "https://other.example.test/"),
+            ("https://api.example.test/", "https://api.example.test:8443/"),
+            ("http://api.example.test:80/", "http://api.example.test:81/"),
+            ("http://api.example.test/", "https://other.example.test/"),
+        ] {
+            assert!(!from(one, other), "{one} -> {other}");
+        }
+        let here = url("https://api.example.test/");
+        assert!(follows(&vec![here.clone(); MAX_REDIRECTS], &here));
+        assert!(!follows(&vec![here.clone(); MAX_REDIRECTS + 1], &here));
+        assert!(!follows(&[], &here));
     }
 }

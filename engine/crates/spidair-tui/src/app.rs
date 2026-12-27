@@ -183,6 +183,8 @@ pub struct App {
     /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
     draw_clock: Option<Instant>,
     dialogs: VecDeque<(Dialog, Reply)>,
+    /// The approval whose dialog went because its call stopped waiting (see [`App::drop_abandoned`]).
+    gone_approval: Option<(ApprovalId, bool)>,
     /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
@@ -310,6 +312,7 @@ impl App {
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
             dialogs: VecDeque::new(),
+            gone_approval: None,
             outbox: Vec::new(),
             overlay: None,
             voice: voice::VoiceUi::default(),
@@ -812,8 +815,11 @@ impl App {
     /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
-        if m.kind == MouseEventKind::Down(MouseButton::Left) && self.selection.take().is_some() {
-            self.dirty = true;
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.bar_grab = None;
+            if self.selection.take().is_some() {
+                self.dirty = true;
+            }
         }
         if self.overlay_open() {
             return self.overlay_mouse(m);
@@ -981,6 +987,7 @@ impl App {
         self.find_image_caps();
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
+        let abandoned = self.drop_abandoned();
         let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
@@ -994,6 +1001,7 @@ impl App {
             ("browser", browser),
             ("widgets", widgets),
             ("typing-hold", held),
+            ("abandoned", abandoned),
             ("find-read", found),
             ("running", self.running),
             ("voice", self.voice_moved(now)),

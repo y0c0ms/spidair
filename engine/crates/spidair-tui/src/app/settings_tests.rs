@@ -432,3 +432,22 @@ fn a_pinned_folder_moves_and_goes_by_keys_and_the_files_tab_has_the_list_at_once
     assert_eq!(sent(&mut app), [saved(&["/b", "/a", "/c"], json!(["/b", "/c"]))]);
     assert_eq!(files(&app), ["/b", "/c"].map(PathBuf::from));
 }
+
+/// A paste while the filter line has the keys is typed into it, as its letters would be: it used to go into the prompt.
+#[test]
+fn a_paste_goes_into_the_settings_filter() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("bootAnimation\r".into()), Instant::now());
+    assert_eq!(app.editor.text(), "", "nothing reaches the prompt");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).expect("test terminal");
+    term.draw(|frame| app.draw(frame)).expect("draw");
+    let buf = term.backend().buffer();
+    let shown: String = (0..40)
+        .map(|y| (0..160).map(|x| buf[(x, y)].symbol()).chain(["\n"]).collect::<String>())
+        .collect();
+    assert!(
+        shown.contains("/ bootAnimation"),
+        "the filter holds the paste:\n{shown}"
+    );
+}

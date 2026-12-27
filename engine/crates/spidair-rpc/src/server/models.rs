@@ -31,9 +31,10 @@ pub(crate) async fn set_model(cx: &Context, id: Option<&str>, provider: &str, mo
         Ok(built) => built,
         Err(message) => return cx.fail(id, "set_model", &message),
     };
-    let before = cx.agent.config().thinking;
-    let thinking = clamp(&model, before);
-    let changed = (thinking != before).then_some(thinking);
+    let thinking = clamp(&model, cx.agent.config().thinking);
+    // Compared with the choice the session file holds, not with the level sent: a model that lacks the choice sends
+    // another one.
+    let changed = (thinking != cx.agent.chosen_thinking()).then_some(thinking);
     if let Err(message) = cx.host.record_model(&model.provider, &model.id, changed).await {
         return cx.fail(id, "set_model", &message);
     }
@@ -140,11 +141,12 @@ pub fn fixed_effort_refusal(model: &Model, fixed: bool, before: ThinkingLevel, l
 /// level, and the command answered success for a level that no request sent (operator rule #53).
 async fn apply_thinking(cx: &Context, level: ThinkingLevel) -> Result<(), String> {
     let (before, chosen) = (cx.agent.config().thinking, cx.agent.chosen_thinking());
-    set_thinking_unless_fixed(&cx.agent, level)?;
-    if level == before {
+    let applied = set_thinking_unless_fixed(&cx.agent, level)?;
+    // Against the choice, not the level sent: they differ on a model that lacks the choice.
+    if applied == chosen {
         return Ok(());
     }
-    let recorded = cx.host.record_thinking(level).await;
+    let recorded = cx.host.record_thinking(applied).await;
     if recorded.is_err() && set_thinking_unless_fixed(&cx.agent, before).is_ok() {
         // On a model that lacks the chosen level both are kept.
         cx.agent.set_thinking_as(chosen, before);

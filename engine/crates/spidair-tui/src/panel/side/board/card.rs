@@ -110,6 +110,9 @@ pub struct Card {
     pub history: Vec<String>,
     /// The `## Answers` lines, without their `- `.
     pub answers: Vec<String>,
+    /// The day (`YYYY-MM-DD`) the card last changed, from its History lines, its `Merged:` line or the date that starts
+    /// its id; `None` when none of them has one.
+    pub dated: Option<String>,
     /// True when the file differs from the committed one (an uncommitted move or edit; see [`unsaved_paths`]).
     pub unsaved: bool,
     /// The digest of the file's text when it was read: a write names it, and a file changed since is not written.
@@ -127,6 +130,7 @@ pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
     let mut rank = None;
     let mut branch = None;
     let mut release = None;
+    let mut dated = day(id);
     let mut history = Vec::new();
     let mut answers = Vec::new();
     let mut section = "";
@@ -140,6 +144,7 @@ pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
             continue;
         }
         if section == "history" {
+            dated = dated.max(day(line.trim_start_matches(['-', ' '])));
             push_entry(&mut history, line);
             continue;
         }
@@ -165,6 +170,7 @@ pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
             "summary" => value.clone_into(&mut summary),
             "rank" => rank = value.parse().ok(),
             "branch" => branch = (!value.is_empty()).then(|| value.to_owned()),
+            "Merged" => dated = dated.max(day(value)),
             "release" => release = (!value.is_empty()).then(|| value.to_owned()),
             _ => {}
         }
@@ -181,9 +187,20 @@ pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
         release,
         history,
         answers,
+        dated,
         unsaved: false,
         digest: super::write::digest(text_as_read),
     })
+}
+
+/// The `YYYY-MM-DD` that `text` starts with.
+fn day(text: &str) -> Option<String> {
+    let start = text.get(..10)?;
+    let shaped = start.bytes().enumerate().all(|(at, byte)| match at {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    });
+    shaped.then(|| start.to_owned())
 }
 
 /// Adds a History or Answers line to `entries` without its `- `; a blank line adds nothing.
@@ -362,6 +379,8 @@ mod tests {
         let c = card("# T\nstatus: done\nbranch:\nrelease: 0.2.11\n").expect("a card");
         assert_eq!(c.branch, None);
         assert_eq!(c.release.as_deref(), Some("0.2.11"));
+        let c = card("# T\nstatus: done\nrelease:\n").expect("a card");
+        assert_eq!(c.release, None);
     }
 
     #[test]
@@ -383,6 +402,7 @@ mod tests {
             release: None,
             history: Vec::new(),
             answers: Vec::new(),
+            dated: None,
             unsaved: false,
             digest: 0,
         };
@@ -423,6 +443,20 @@ mod tests {
             "one card: the .txt and the file without a status are not cards"
         );
         assert_eq!(cards[0].title, "A");
+        // New text of the same length under the old modification time: the stamp is the same, so the file is not reread.
+        let a = dir.path().join("2026-12-20-a.md");
+        let modified = std::fs::metadata(&a).and_then(|m| m.modified()).expect("mtime");
+        std::fs::write(&a, "# Z\nstatus: backlog\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&a)
+            .and_then(|file| file.set_modified(modified))
+            .expect("restore the mtime");
+        assert_eq!(
+            store.refresh(dir.path(), &none)[0].title,
+            "A",
+            "an unchanged stamp is served from the cache"
+        );
         std::fs::write(
             dir.path().join("2026-12-20-a.md"),
             "# A\nstatus: review\nsummary: moved\n",
