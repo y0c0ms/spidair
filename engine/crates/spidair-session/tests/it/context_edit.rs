@@ -107,31 +107,41 @@ fn aborted_and_failed_answers_are_not_usage() {
 
 #[test]
 fn an_answer_without_tokens_is_not_usage() {
-    let mut empty = answer("a", Some("u"), "stop", 0);
+    let mut empty = answer("a", None, "stop", 0);
     empty["message"]["usage"] = json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0});
-    let path = write_session(&[user_entry("u", None), empty, edit("e", "a", "u")]);
+    empty["id"] = json!("b");
+    empty["parentId"] = json!("e");
+    let path = write_session(&[
+        user_entry("u", None),
+        answer("a", Some("u"), "stop", 100),
+        edit("e", "a", "u"),
+        empty,
+    ]);
     assert!(
         Session::open(&path).unwrap().context_edit_follows_usage(),
-        "no usable usage, and an edit exists: the context is estimated whole either way"
+        "the answer without tokens does not restart the count after the edit"
     );
 }
 
 #[test]
 fn a_usage_without_total_counts_its_parts() {
-    let mut parts = answer("a", None, "stop", 0);
+    let mut parts = answer("a", Some("e"), "stop", 0);
     parts["message"]["usage"] = json!({"input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "totalTokens": 0});
-    let path = write_session(&[parts, edit("e", "a", "a")]);
-    assert!(Session::open(&path).unwrap().context_edit_follows_usage());
+    let path = write_session(&[user_entry("u", None), edit("e", "u", "u"), parts]);
+    assert!(
+        !Session::open(&path).unwrap().context_edit_follows_usage(),
+        "the parts are a usage, and it follows the edit"
+    );
 }
 
 #[test]
 fn only_the_active_path_counts() {
-    // The edit is on a branch that is not the leaf's path: it does not follow the usage on the leaf's path.
+    // The edit is written after the usage, but on a branch that is not the leaf's path.
     let path = write_session(&[
         user_entry("u", None),
         answer("a", Some("u"), "stop", 100),
-        edit("e", "u", "u"),
-        answer("b", Some("a"), "stop", 200),
+        edit("e", "a", "u"),
+        user_entry("v", Some("a")),
     ]);
     assert!(!Session::open(&path).unwrap().context_edit_follows_usage());
 }

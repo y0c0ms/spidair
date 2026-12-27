@@ -39,12 +39,19 @@ const FINDINGS: &str = "SPIDAIR_RACE_FINDINGS";
 /// decide (the order of a `HashMap`, a `select!` that is not `biased`), and fails.
 const TWICE: &str = "SPIDAIR_RACE_TWICE";
 
-/// The seed every exploration starts from: `SPIDAIR_RACE_SEED` when it is a number, else a fixed one.
+/// The seed every exploration starts from: `SPIDAIR_RACE_SEED` when it is set, else a fixed one. A value that is no
+/// number panics: a typo in the nightly run would else explore the fixed seed again, and nobody would hear of it.
 pub fn seed() -> u64 {
-    std::env::var("SPIDAIR_RACE_SEED")
-        .ok()
-        .and_then(|seed| seed.parse().ok())
-        .unwrap_or(SEED)
+    seed_from(std::env::var("SPIDAIR_RACE_SEED").ok())
+}
+
+fn seed_from(given: Option<String>) -> u64 {
+    let Some(given) = given else {
+        return SEED;
+    };
+    given
+        .parse()
+        .unwrap_or_else(|e| panic!("SPIDAIR_RACE_SEED={given:?} is not a number: {e}"))
 }
 
 /// Schedules per exploration: `SPIDAIR_RACE_SCHEDULES` when it is a number (`gate.sh race` sets 20,000), else 300.
@@ -337,6 +344,14 @@ mod tests {
         // The nightly run gives one: then it is that one.
         let given = std::env::var("SPIDAIR_RACE_SEED").map(|seed| seed.parse::<u64>().expect("a number"));
         assert_eq!(seed(), given.unwrap_or(20_261_224));
+    }
+
+    #[test]
+    #[should_panic(expected = "SPIDAIR_RACE_SEED=\"2026x\" is not a number")]
+    fn a_seed_that_is_no_number_is_said() {
+        assert_eq!(seed_from(None), 20_261_224);
+        assert_eq!(seed_from(Some("7".into())), 7);
+        seed_from(Some("2026x".into()));
     }
 
     #[test]

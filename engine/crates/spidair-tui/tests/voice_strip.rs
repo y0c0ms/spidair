@@ -83,9 +83,16 @@ fn voice_on(app: &mut App) {
 fn the_voice_panel_is_drawn_above_the_prompt_with_the_side_panel_open() {
     // VM-90: layout A; the strip is drawn with the side panel open.
     let mut app = App::new(Theme::default());
+    // The app takes the side panel's keys once it has drawn a screen.
+    draw(&mut app);
     voice_on(&mut app);
     press(&mut app, KeyCode::Char('4'), ALT);
     let shown = screen(&mut app);
+    assert_eq!(app.side().current_id(), Some("git"));
+    assert!(
+        shown.contains('┃') && shown.contains("Git"),
+        "the side column is on screen:\n{shown}"
+    );
     assert!(shown.contains("Listening..."), "the call row shows the state:\n{shown}");
     assert!(
         shown.contains("[mute mic]") && shown.contains("[stop speaking]"),
@@ -221,8 +228,10 @@ fn esc_closes_the_picker_and_gives_the_keys_back_to_the_prompt() {
     press(&mut app, KeyCode::Char('s'), ALT);
     press(&mut app, KeyCode::Esc, NONE);
     assert!(!app.voice_controls().picker_open());
-    press(&mut app, KeyCode::Char('o'), NONE);
-    assert!(screen(&mut app).contains('o'));
+    for c in "zoq".chars() {
+        press(&mut app, KeyCode::Char(c), NONE);
+    }
+    assert_eq!(app.editor_mut().text(), "zoq");
 }
 
 #[test]
@@ -234,12 +243,12 @@ fn the_mic_with_voice_off_needs_the_endpoints_and_sixty_columns() {
     let mut configured = App::new(Theme::default()).with_voice_configured(true);
     assert!(find(&mut configured, MIC).is_some(), "the mic with the endpoints set");
     let mut narrow = App::new(Theme::default()).with_voice_configured(true);
-    let mut term = Terminal::new(TestBackend::new(59, HEIGHT)).expect("terminal");
-    term.draw(|f| narrow.draw(f)).expect("draw");
-    let buf = term.backend().buffer().clone();
-    let shown: String = (0..HEIGHT)
-        .flat_map(|y| (0..59).map(move |x| (x, y)))
-        .map(|(x, y)| buf[(x, y)].symbol().to_owned())
-        .collect();
-    assert!(!shown.contains(MIC), "no mic on a 59-column prompt line");
+    let mut shown_at = |width: u16| -> String {
+        let mut term = Terminal::new(TestBackend::new(width, HEIGHT)).expect("terminal");
+        term.draw(|f| narrow.draw(f)).expect("draw");
+        let buf = term.backend().buffer();
+        buf.content.iter().map(ratatui::buffer::Cell::symbol).collect()
+    };
+    assert!(!shown_at(59).contains(MIC), "no mic on a 59-column prompt line");
+    assert!(shown_at(60).contains(MIC), "the mic on a 60-column prompt line");
 }

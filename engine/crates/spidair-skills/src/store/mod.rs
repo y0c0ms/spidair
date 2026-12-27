@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::load::load_dirs;
+use crate::load::load_within;
 
 /// One public repository the shop reads. `roots` are the folders (relative to the repository) that hold skill folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,14 +219,11 @@ pub fn skills_in_clone(source: &Source, clone: &Path, commit: &str) -> Vec<ShopS
         return Vec::new();
     };
     let dirs: Vec<PathBuf> = source.roots.iter().map(|root| clone.join(root)).collect();
-    load_dirs(&dirs)
+    load_within(&dirs, Some(&clone_real))
         .into_iter()
         .filter(|skill| skill.path.file_name().is_some_and(|f| f == "SKILL.md"))
         .filter_map(|skill| {
             let folder = skill.path.parent()?;
-            if !fs::canonicalize(folder).ok()?.starts_with(&clone_real) {
-                return None;
-            }
             let path = folder.strip_prefix(clone).ok()?;
             Some(ShopSkill {
                 source: source.repo.to_owned(),
@@ -567,6 +564,23 @@ mod tests {
         let found = skills_in_clone(&source(&["skills"]), &clone, "c0ffee");
         let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["skills/own"], "a link out of the clone is not indexed");
+    }
+
+    /// The walk itself stays inside: an outside skill met first would take the name of a real one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_clone_is_not_walked_so_it_hides_no_skill_of_the_repository() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let clone = dir.path().join("clone");
+        let outside = dir.path().join("outside");
+        for skill in [outside.join("x"), clone.join("skills/pdf")] {
+            fs::create_dir_all(&skill).expect("mkdir");
+            fs::write(skill.join("SKILL.md"), PDF).expect("write");
+        }
+        std::os::unix::fs::symlink(&outside, clone.join("skills/a")).expect("link");
+        let found = skills_in_clone(&source(&["skills"]), &clone, "c0ffee");
+        let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["skills/pdf"]);
     }
 
     #[test]

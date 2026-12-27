@@ -87,13 +87,7 @@ impl PanelText {
     /// Reads the cells of `area` from `buf` (an empty area clears the copy: no panel is shown).
     pub(super) fn capture(&mut self, buf: &Buffer, area: Rect) {
         self.area = area;
-        self.rows = (area.y..area.bottom())
-            .map(|y| {
-                (area.x..area.right())
-                    .map(|x| buf[(x, y)].symbol().to_owned())
-                    .collect()
-            })
-            .collect();
+        self.rows = (area.y..area.bottom()).map(|y| symbols(buf, area, y)).collect();
     }
 
     /// The symbol at relative `(column, row)`, `""` outside.
@@ -103,6 +97,21 @@ impl PanelText {
             .and_then(|r| r.get(column))
             .map_or("", String::as_str)
     }
+}
+
+/// The symbols of row `y` across `area`. A wide character covers the cells after it: they add nothing to the text.
+fn symbols(buf: &Buffer, area: Rect, y: u16) -> Vec<String> {
+    let mut covered = 0;
+    let symbol = |x| {
+        if covered > 0 {
+            covered -= 1;
+            return String::new();
+        }
+        let symbol = buf[(x, y)].symbol();
+        covered = crate::text::width(symbol).saturating_sub(1);
+        symbol.to_owned()
+    };
+    (area.x..area.right()).map(symbol).collect()
 }
 
 impl App {
@@ -553,12 +562,12 @@ mod tests {
         app.transcript.scroll_to_bottom();
         app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
         app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
-        draw(&mut app);
+        // Copied before the frame that drops the history, so the two copies are from either side of the drop.
         let before = copied(&mut app);
         assert!(before.contains("reply"), "{before:?}");
-        app.transcript.scroll_to_top();
-        app.transcript.scroll_to_bottom();
+        let held = app.transcript.len();
         draw(&mut app);
+        assert!(app.transcript.len() < held, "the stored history was dropped");
         assert_eq!(copied(&mut app), before, "the copy after the drop takes other text");
     }
 }

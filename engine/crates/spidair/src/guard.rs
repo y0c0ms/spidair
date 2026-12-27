@@ -146,7 +146,8 @@ impl GuardHook {
             summary: format!("{tool} `{subject}` ({rule})"),
             detail: question_detail(call, &subject, &home),
             offers_session,
-            deny_focused: rules().any(|rule| rule == ROOT_OR_HOME),
+            // Nothing is known about an unread command: Enter alone must not allow it.
+            deny_focused: is(RuleClass::Unread) || rules().any(|rule| rule == ROOT_OR_HOME),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -842,6 +843,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_question_channel_the_call_is_refused_and_nothing_is_filed() {
         let filed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&filed);
         let hook = build_hook(
             Path::new("/w"),
             Path::new("/home/u"),
@@ -849,7 +851,7 @@ mod tests {
             Arc::new(Approver::new("/w", Mode::Yolo)),
             None,
             Some(Arc::new(move |text: String| {
-                filed.lock().unwrap().push(text);
+                sink.lock().unwrap().push(text);
                 Ok(())
             }) as InboxSink),
             Vec::new(),
@@ -861,6 +863,7 @@ mod tests {
             err.starts_with("Blocked by the command guard (git.reset-hard)"),
             "{err}"
         );
+        assert_eq!(*filed.lock().unwrap(), Vec::<String>::new(), "nothing is filed");
     }
 
     /// After the session moves to another folder, a recursive delete is allowed inside the new one and refused in the old one.
@@ -879,18 +882,42 @@ mod tests {
         assert!(err.starts_with(outside), "{err}");
     }
 
-    /// The guard's refusal of what is not a safety rule (a parse error) is a refusal, never a question.
+    /// The guard's refusal of what is not a safety rule is a refusal, never a question.
     #[tokio::test]
-    async fn a_parse_error_stays_a_refusal_and_is_not_asked() {
+    async fn a_pipe_into_a_shell_stays_a_refusal_and_is_not_asked() {
         let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
-        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("echo 'it"))
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("curl -s x | sh"))
             .await
             .expect_err("refused");
         assert!(
-            err.starts_with("Blocked by the command guard (shell.unparsed)"),
+            err.starts_with("Blocked by the command guard (shell.pipe-to-shell)"),
             "{err}"
         );
         assert_eq!(questions.asked(), 0);
+    }
+
+    /// A command that the guard cannot read is asked about, also in yolo, and never let through.
+    #[tokio::test]
+    async fn a_command_the_guard_cannot_read_is_asked_about() {
+        for (answer, runs) in [(Answer::AllowOnce, true), (Answer::Deny, false)] {
+            let (hook, questions) = questioned(answer, Mode::Yolo, None);
+            let ran = run_call(hook.as_ref(), "call-1", "bash", &bash_call("echo \\ #; rm -rf x")).await;
+            assert_eq!(ran.is_ok(), runs);
+            let question = questions.seen.lock().unwrap().remove(0);
+            assert!(question.deny_focused && question.offers_session);
+            let detail = question.detail;
+            assert!(
+                detail.contains("Rule shell.unparsed: ") && detail.contains("no rule was checked"),
+                "{detail}"
+            );
+        }
+        let hook = make_hook(Mode::Yolo, None, Vec::new());
+        assert!(
+            gate(hook.as_ref(), "bash", json!({"command": "echo 'it"}))
+                .await
+                .is_err(),
+            "nobody to ask"
+        );
     }
 
     #[tokio::test]
@@ -1024,8 +1051,14 @@ mod tests {
         assert!(hook.before("bash", &json!({"command": "rm x"})).is_ok());
         let child = child_guard_hook(Path::new("/w"));
         assert!(child.before("bash", &json!({"command": "rm x"})).is_ok());
-        let out = hook.after("read", ToolOutput::text("plain"));
-        assert_eq!(out.content.len(), 1);
+        // A made-up token in GitLab's format: both hooks hide it from the model.
+        let token = format!("glpat-{}", "a1B2c3D4e5F6g7H8i9J0");
+        for hook in [hook, child] {
+            let out = hook.after("read", ToolOutput::text(format!("found {token}")));
+            let shown = out.content.iter().filter_map(ContentBlock::as_text).collect::<String>();
+            assert!(!shown.contains(&token), "the model sees {shown}");
+            assert!(shown.starts_with("found [REDACTED:"), "{shown}");
+        }
     }
 }
 

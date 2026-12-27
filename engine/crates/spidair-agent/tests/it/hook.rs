@@ -394,6 +394,63 @@ async fn abort_while_gated_cancels_the_call_without_running_it() {
     assert_eq!(result_text(&r), "Operation aborted");
 }
 
+/// `until_cancel`: runs until it is cancelled, then says so.
+struct UntilCancel;
+
+impl Tool for UntilCancel {
+    fn definition(&self) -> ToolDef {
+        def("until_cancel")
+    }
+
+    fn execute(&self, _id: String, _args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            ctx.cancel.cancelled().await;
+            Ok(ToolOutcome::Done(ToolOutput::text("stopped by the operator")))
+        })
+    }
+}
+
+/// Takes longer over each result than a tool has to answer an Esc, as hiding the secrets does on a busy machine.
+struct SlowAfter;
+
+impl ToolHook for SlowAfter {
+    fn before(&self, _tool: &str, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+        std::thread::sleep(Duration::from_millis(900));
+        out
+    }
+}
+
+/// The time a tool gets to answer an Esc is its own: a result it gave in that time is kept, however long the hook works on it, and
+/// the call ends once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_hook_does_not_lose_the_answer_to_an_esc() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "until_cancel", json!({}))]),
+        text("went on"),
+    ]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(UntilCancel)];
+    cfg.tool_hook = Some(Arc::new(SlowAfter));
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.start(UserMessage::new("go"));
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    agent.interrupt_tools();
+    let mut ends = 0;
+    until(&mut rx, |e| {
+        ends += usize::from(kind(e) == "tool_execution_end");
+        kind(e) == "agent_end"
+    })
+    .await;
+    assert_eq!(result_text(&result_of(&agent, "c1")), "stopped by the operator");
+    assert_eq!(ends, 1, "the call ended once");
+    assert_eq!(mock.count(), 2, "and the run went on");
+}
+
 /// Logs `before_call` and `after_call` in the order the agent calls them. Blocks `danger` in `before_call`.
 #[derive(Default)]
 struct Log(std::sync::Mutex<Vec<String>>);

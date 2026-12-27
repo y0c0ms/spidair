@@ -1,7 +1,7 @@
 //! Scenario group 10: key storms inside the modal surfaces: the ask questionnaire, the plan approval (the Plan tab's
 //! `a`/`d`/`c`), the overwrite confirm box, and the filters of the side tabs (Files, Git, Inbox). Random keys (arrows,
 //! Enter, Tab, Space, Backspace, Esc, letters and digits, Alt chords) are sent in bulk. The app must stay up with no
-//! panic, and the confirm box must not overwrite a file without a yes.
+//! panic, and the confirm box must not overwrite a file without a yes (its storm has no key that can answer yes).
 //!
 //! Unix only (pseudo-terminals). Slow: several sessions and a few hundred keys each (run with the pty group).
 #![cfg(unix)]
@@ -20,6 +20,11 @@ use crate::side_focus_pty::session;
 const DIALOG_KEYS: &[&[u8]] = &[
     b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\r", b"\t", b" ", b"\x7f", b"\x1b", b"a", b"d", b"c", b"n", b"1",
     b"2", b"9", b"x", b"/", b"\x1b1", b"\x1b9",
+];
+
+/// The keys of the overwrite confirm that cannot answer yes: no `y`, and no arrow or Tab, which move off its default No.
+const NO_KEYS: &[&[u8]] = &[
+    b"n", b"\x1b", b"\r", b" ", b"\x7f", b"a", b"d", b"c", b"1", b"2", b"9", b"x",
 ];
 
 /// Keys for the side tabs' filters: the same keys, and text that a search takes.
@@ -155,16 +160,15 @@ fn a_key_storm_on_the_overwrite_confirm_keeps_the_app_up() {
     term.send(ENTER);
     term.wait_for("Overwrite 1 files changed outside the agent?");
 
-    // The storm can reach `Yes` (arrows, then Enter), so the file may be restored. What it must never be is the turn's
-    // own content put back over the user's change without the restore having run.
+    // Every answer the storm can give is no, so the user's content stays.
     let mut rng = Rng::new(31_337);
-    storm(&mut term, &mut rng, DIALOG_KEYS, &[], 200, "the overwrite confirm");
+    storm(&mut term, &mut rng, NO_KEYS, &[], 200, "the overwrite confirm");
     assert_up(&h, &mut term, "after the confirm storm");
     let after = std::fs::read_to_string(h.cwd.join("a.txt")).ok();
-    assert_ne!(
+    assert_eq!(
         after.as_deref(),
-        Some("two\n"),
-        "the turn's content came back without a restore"
+        Some("by the user\n"),
+        "the file was overwritten without a yes"
     );
     term.quit();
 }

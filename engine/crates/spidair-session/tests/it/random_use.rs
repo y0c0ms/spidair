@@ -69,8 +69,9 @@ fn round(seed: u64) {
             3 => handles[which] = Session::open(&path).unwrap_or_else(|e| panic!("{what}: open: {e}")),
             4 => {
                 let to = ids[rng.below(ids.len())].clone();
-                // A handle knows the entries of the other one from its next append on.
-                let _ = handles[which].branch(&to);
+                // A handle knows the entries of the other one from its next append on: it can go to those only.
+                let known = handles[which].entry(&to).is_ok();
+                assert_eq!(handles[which].branch(&to).is_ok(), known, "{what}: branch");
             }
             5 => {
                 // A power cut: the last newline is lost, or a part of a line is left. No handle outlives it.

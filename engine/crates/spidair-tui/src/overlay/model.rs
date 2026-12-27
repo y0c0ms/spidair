@@ -298,27 +298,23 @@ impl Component for ModelPanel {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let mut options = Self::options(theme);
-        options.max_rows = pane::fit_rows(&self.state, area.width, area.height, 0);
-        let lines = pane::body_lines(&self.state, area.width, &options);
-        for (i, line) in lines.iter().take(usize::from(area.height)).enumerate() {
-            let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
-            buf.set_line(area.x, y, line, area.width);
-        }
-        // The panel's own status: `refreshing…` and the sources that failed, on the blank rows above the highlighted
-        // model's footer (the body's last line). It is written last, so a full list cannot push it out of the panel.
+        // The panel's own status: `refreshing…` and the sources that failed. Its rows are kept free of the list, above
+        // the highlighted model's footer (the body's last line).
         let status = self.status();
-        let first = usize::from(area.height).saturating_sub(status.len() + 1);
-        for (i, text) in status.iter().enumerate() {
-            let y = area.y + u16::try_from(first + i).unwrap_or(u16::MAX);
-            if y >= area.bottom() {
-                break;
-            }
-            let style = if i == 0 && self.refreshing {
-                theme.fg(Token::Accent)
+        options.max_rows = pane::fit_rows(&self.state, area.width, area.height, status.len());
+        let mut lines = pane::body_lines(&self.state, area.width, &options);
+        let footer = lines.len().saturating_sub(1);
+        let styled = status.into_iter().map(|text| {
+            let token = if text == REFRESHING {
+                Token::Accent
             } else {
-                theme.fg(Token::Muted)
+                Token::Muted
             };
-            buf.set_line(area.x, y, &ratatui::text::Line::styled(text.clone(), style), area.width);
+            ratatui::text::Line::styled(text, theme.fg(token))
+        });
+        lines.splice(footer..footer, styled);
+        for (y, line) in (area.y..area.bottom()).zip(&lines) {
+            buf.set_line(area.x, y, line, area.width);
         }
     }
 
@@ -350,6 +346,11 @@ impl Component for ModelPanel {
             Some(PaneAction::Add) => self.outcome = Some(PanelOutcome::RunCommand("/login")),
             None => {}
         }
+        Handled::Consumed
+    }
+
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        self.state = pane::paste(self.state.clone(), text);
         Handled::Consumed
     }
 }
@@ -650,17 +651,25 @@ mod tests {
     /// names each source that failed.
     #[test]
     fn a_refresh_keeps_the_cursor_on_the_same_model() {
-        let mut panel = ModelPanel::new(&data(), "gpt-5");
+        // No filter: the other models stay listed, so the cursor can land elsewhere. gpt-5 is openai's second row.
+        let mut panel = ModelPanel::new(&data(), "");
         panel.state.pane = Pane::Right;
+        panel.state.group = 1;
+        panel.state.row = 1;
         let before = pane::highlighted(&panel.state).row.map(|r| rows::key(&r.value));
         assert_eq!(before.as_deref(), Some("openai/gpt-5"));
         panel.handle_key(KeyEvent::new(
             KeyCode::Char('r'),
             crossterm::event::KeyModifiers::CONTROL,
         ));
-        // The gateway answered with gpt-5 under a provider that sorts first, and a second source failed.
+        // The answer holds models that sort before gpt-5, so its row moves; a second source failed.
         panel.apply_refresh(
-            vec![model("zzz", "other", None), model("openai", "gpt-5", Some(true))],
+            vec![
+                model("aaa", "other", None),
+                model("openai", "a-first", None),
+                model("openai", "gpt-4o", None),
+                model("openai", "gpt-5", Some(true)),
+            ],
             vec!["openai: 401".into()],
         );
         assert!(!panel.refreshing());
@@ -695,6 +704,13 @@ mod tests {
         assert_eq!(panel.hint(), HINT);
         assert!(HINT.contains("ctrl+d"), "ctrl+d opens the subagent list");
         assert!(HINT.contains("ctrl+r refresh"), "the footer says ctrl+r refreshes");
+        let right = KeyEvent::new(KeyCode::Right, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(panel.state.pane, Pane::Left);
+        panel.handle_key(right);
+        assert_eq!(panel.state.pane, Pane::Right, "the group has a row");
+        let mut empty = ModelPanel::new(&CommandData::default(), "");
+        empty.handle_key(right);
+        assert_eq!(empty.state.pane, Pane::Left, "no row to go to");
         assert!(panel.take_outcome().is_none());
     }
 }

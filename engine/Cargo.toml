@@ -5,7 +5,7 @@ exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 rust-version = "1.96"  # the grep-* family and mermaid-text need more than 1.89; verified on stable 1.100
 license = "MIT"
@@ -20,6 +20,7 @@ spidair-agent = { path = "crates/spidair-agent" }
 spidair-tools = { path = "crates/spidair-tools" }
 spidair-anim = { path = "crates/spidair-anim" }
 spidair-text = { path = "crates/spidair-text" }
+spidair-bash = { path = "crates/spidair-bash" }
 spidair-subagents = { path = "crates/spidair-subagents" }
 spidair-rpc = { path = "crates/spidair-rpc" }
 spidair-search = { path = "crates/spidair-search" }
@@ -97,7 +98,7 @@ tokio-tungstenite = { version = "0.28.0", default-features = false }
 mermaid-text = "=0.58.0"
 unicode-segmentation = "1.13.3"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-# Code block highlighting (spidair-tui): tree-sitter runtime and the fixed grammar set (all MIT). Queries are the
+# Code block highlighting (spidair-tui), and the reader of bash commands (spidair-bash: tree-sitter and its bash grammar): tree-sitter runtime and the fixed grammar set (all MIT). Queries are the
 # grammars' own highlights.scm; no regex engine, no bincode.
 tree-sitter = "0.26.13"
 tree-sitter-rust = "0.24.2"
@@ -226,6 +227,24 @@ opt-level = 1
 # 0 it falls behind real time while a reply plays, so the rig tests lose frames; opt-level 1 keeps it real time.
 [profile.dev.package.spidair-voice-io]
 opt-level = 1
+
+# Every tool result is searched for secrets, with some two hundred patterns that are compiled when they are first needed. At opt-level 0
+# the first result of a session took 1.5 s for it and an interrupted wait 0.12 s, on a free machine; on a busy one the answer to an Esc
+# came seconds late, and the tests of the one second it may take were red in 7 merge gates (26 December).
+[profile.dev.package.regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
 
 # The image codecs scale a refused photo to the size a provider takes. At opt-level 0 one 5 MB PNG takes 30-47 s on a CI runner:
 # poison_corpus's random test draws it twice in some runs and then went over its 60 s limit (7 red merge gates, 21-23 December).

@@ -310,6 +310,7 @@ fn a_mode_change_draws_a_finished_call_in_the_new_set() {
 #[test]
 fn the_glyph_and_the_border_take_the_state_colour() {
     let theme = Theme::default();
+    let border = |buf: &Buffer| buf.content.iter().find(|cell| cell.symbol() == "╭").map(|cell| cell.fg);
     let mut t = Transcript::new();
     let now = Instant::now();
     t.push(&start("b", "bash", json!({ "command": "x" })), now);
@@ -319,6 +320,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Accent)),
         "running: spinner accent"
     );
+    assert_eq!(border(&buf), Some(theme.color(Token::Accent)));
     t.push(&end("b", "bash", ToolOutput::text("done")), now);
     let buf = draw(&mut t, 40, 4);
     assert_eq!(
@@ -326,6 +328,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Success)),
         "done: green"
     );
+    assert_eq!(border(&buf), Some(theme.color(Token::Success)));
     let mut bad = Transcript::new();
     bad.push(&start("b", "bash", json!({ "command": "x" })), now);
     bad.push(&end("b", "bash", ToolOutput::error("boom")), now);
@@ -334,6 +337,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Error)),
         "failed: red"
     );
+    assert_eq!(border(&draw(&mut bad, 40, 4)), Some(theme.color(Token::Error)));
     // A subagent's glyph is its indigo, and its header row takes the state colour of the arrow.
     let mut sub = Transcript::new();
     sub.push(&start("s", "subagent", json!({ "agent": "a", "task": "t" })), now);
@@ -492,7 +496,12 @@ fn a_running_bash_card_shows_its_budget_bar_and_time_on_its_bottom_border() {
         now,
     );
     t.tick(now + Duration::from_millis(500));
-    assert!(!screen(&mut t, 90, 6).contains("running"));
+    let early = shown(&mut t, 90, 6).last().cloned().unwrap_or_default();
+    assert!(early.starts_with(" ╰"), "{early:?}");
+    assert!(
+        !early.contains('━') && !early.contains("esc"),
+        "no live state yet: {early:?}"
+    );
     t.tick(now + Duration::from_secs(12));
     let out = shown(&mut t, 90, 6);
     assert_eq!(
@@ -665,4 +674,67 @@ fn a_bash_call_with_a_long_command_and_output_is_no_taller_than_nodes_collapsed_
     let output = numbered_lines(5000);
     t.push(&end("b", "bash", ToolOutput::text(output)), now);
     assert!(t.height(80) <= NODE_BASH_COLLAPSED_ROWS, "{} rows", t.height(80));
+}
+
+/// A resumed or rewound conversation is shown as the settings say: with low motion its thinking line stands still.
+#[test]
+fn a_replaced_transcript_keeps_low_motion() {
+    use spidair_tui::app::{App, UiRequest};
+    use spidair_tui::panel::settings::PanelSettings;
+    use spidair_types::AssistantEvent;
+    let t0 = Instant::now();
+    let mut app = App::new(Theme::default())
+        .with_boot_animation(false)
+        .with_panel_settings(PanelSettings::default().with_low_motion(true));
+    app.handle_ui(UiRequest::ReplaceTranscript(Vec::new()), t0);
+    for event in [
+        AssistantEvent::ThinkingStart { content_index: 0 },
+        AssistantEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Checking.".into(),
+        },
+    ] {
+        app.handle_agent(
+            &AgentEvent::MessageUpdate {
+                assistant_message_event: event,
+            },
+            t0,
+        );
+    }
+    let line = |app: &mut App, at: Instant| {
+        app.tick(at);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let buf = term.backend().buffer();
+        (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .find(|row| row.contains("thinking"))
+            .expect("the thinking line")
+    };
+    let first = line(&mut app, t0 + Duration::from_millis(10));
+    let later = line(&mut app, t0 + Duration::from_millis(310));
+    assert_eq!(first, later);
+}
+
+/// A search left open over a rewind looks in the conversation that is there now.
+#[test]
+fn an_open_search_looks_in_the_replaced_transcript() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use spidair_tui::app::{App, UiRequest};
+    let t0 = Instant::now();
+    let mut app = App::new(Theme::default()).with_boot_animation(false);
+    let press = |app: &mut App, code, mods| app.handle_terminal(Event::Key(KeyEvent::new(code, mods)), t0);
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    for c in "needle".chars() {
+        press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    let found = AgentEvent::MessageEnd {
+        message: Box::new(Message::User(UserMessage::new("a needle here"))),
+    };
+    app.handle_ui(UiRequest::ReplaceTranscript(vec![found]), t0);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    term.draw(|frame| app.draw(frame)).unwrap();
+    let buf = term.backend().buffer();
+    let shown: String = buf.content.iter().map(ratatui::buffer::Cell::symbol).collect();
+    assert!(shown.contains("1/1"), "{shown}");
 }

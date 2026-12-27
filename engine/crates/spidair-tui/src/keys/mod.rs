@@ -312,8 +312,10 @@ pub enum PanelAction {
     Pull,
     /// b (Git tab): the branches pane. The view takes it.
     Branches,
-    /// g (Git tab): switch to the branch under the cursor. The view takes it.
+    /// S (Git tab): switch to the branch under the cursor. The view takes it.
     SwitchBranch,
+    /// g (Git tab): the commit graph. The view takes it.
+    Graph,
     /// l (Git tab): expand or collapse `origin` and its branches. The view takes it.
     Expand,
     /// Enter (Git tab): the file's diff in the edit view. The view takes it.
@@ -322,22 +324,12 @@ pub enum PanelAction {
     Refresh,
     /// / (Git tab): filter the rows. The view takes it.
     Filter,
-    /// Space (Notes tab): toggle the item done. The view takes it.
-    ToggleNote,
     /// n (Notes tab): a new note, in an input row at the foot of the tab. The view takes it.
     NewNote,
-    /// e (Notes tab): edit the item under the cursor. The view takes it.
-    EditNote,
-    /// J or K (Notes tab): reorder the item down or up. The view takes it.
-    MoveNote,
-    /// d (Notes tab): delete the item under the cursor. The view takes it.
+    /// r (Notes tab): rename the note under the cursor. The view takes it.
+    RenameNote,
+    /// d (Notes tab): delete the note under the cursor (twice). The view takes it.
     DeleteNote,
-    /// u (Notes tab): undo the tab's last change. The view takes it.
-    UndoNote,
-    /// s (Notes tab): put the item's text in the prompt. The view takes it.
-    NoteToPrompt,
-    /// y (Notes tab): copy the notes file's path. The view takes it.
-    CopyPath,
     /// o (Agents tab): open the selected run's transcript in the main area, as one of its tabs (Enter does too). The view
     /// takes it.
     OpenRun,
@@ -515,9 +507,15 @@ pub const PANEL: &[PanelRow] = &[
         description: "Git: the branches pane (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::SwitchBranch,
+        action: PanelAction::Graph,
         context: PanelContext::Git,
         keys: &["g"],
+        description: "Git: the commit graph (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::SwitchBranch,
+        context: PanelContext::Git,
+        keys: &["shift+s"],
         description: "Git: switch to the branch under the cursor (the view takes it)",
     },
     PanelRow {
@@ -553,14 +551,8 @@ pub const PANEL: &[PanelRow] = &[
     PanelRow {
         action: PanelAction::Move,
         context: PanelContext::Notes,
-        keys: &["j", "down", "k", "up"],
-        description: "Notes: move the cursor (the view takes it)",
-    },
-    PanelRow {
-        action: PanelAction::ToggleNote,
-        context: PanelContext::Notes,
-        keys: &["space"],
-        description: "Notes: toggle the item done (the view takes it)",
+        keys: &["j", "down", "k", "up", "g", "shift+g"],
+        description: "Notes: move the cursor, to the first or the last note (the view takes it)",
     },
     PanelRow {
         action: PanelAction::NewNote,
@@ -569,46 +561,28 @@ pub const PANEL: &[PanelRow] = &[
         description: "Notes: a new note, in an input row at the foot of the tab (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::EditNote,
-        context: PanelContext::Notes,
-        keys: &["e"],
-        description: "Notes: edit the item under the cursor (the view takes it)",
-    },
-    PanelRow {
-        action: PanelAction::Expand,
+        action: PanelAction::OpenDiff,
         context: PanelContext::Notes,
         keys: &["enter"],
-        description: "Notes: expand or collapse a multi-line item (the view takes it)",
+        description: "Notes: open the note in the edit pane (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::MoveNote,
+        action: PanelAction::RenameNote,
         context: PanelContext::Notes,
-        keys: &["shift+j", "shift+k"],
-        description: "Notes: reorder the item down or up (the view takes it)",
+        keys: &["r"],
+        description: "Notes: rename the note under the cursor (the view takes it)",
     },
     PanelRow {
         action: PanelAction::DeleteNote,
         context: PanelContext::Notes,
         keys: &["d"],
-        description: "Notes: delete the item under the cursor (the view takes it)",
+        description: "Notes: delete the note under the cursor (twice) (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::UndoNote,
+        action: PanelAction::Filter,
         context: PanelContext::Notes,
-        keys: &["u"],
-        description: "Notes: undo the tab's last change (the view takes it)",
-    },
-    PanelRow {
-        action: PanelAction::NoteToPrompt,
-        context: PanelContext::Notes,
-        keys: &["s"],
-        description: "Notes: put the item's text in the prompt (the view takes it)",
-    },
-    PanelRow {
-        action: PanelAction::CopyPath,
-        context: PanelContext::Notes,
-        keys: &["y"],
-        description: "Notes: copy the notes file's path (the view takes it)",
+        keys: &["/"],
+        description: "Notes: filter the notes by title (the view takes it)",
     },
 ];
 
@@ -980,13 +954,10 @@ mod tests {
             Some(PanelAction::NewNote)
         );
         assert_eq!(
-            panel_action(ev(KeyCode::Char('J'), KeyModifiers::SHIFT), n),
-            Some(PanelAction::MoveNote)
+            panel_action(ev(KeyCode::Char('r'), none), n),
+            Some(PanelAction::RenameNote)
         );
-        assert_eq!(
-            panel_action(ev(KeyCode::Char('y'), none), n),
-            Some(PanelAction::CopyPath)
-        );
+        assert_eq!(panel_action(ev(KeyCode::Char('u'), none), n), None);
         // Not panel keys in the other contexts, where they belong to the editor or the table.
         assert_eq!(panel_action(ev(KeyCode::Char('c'), none), PanelContext::Focused), None);
         assert_eq!(panel_action(ev(KeyCode::Char('n'), none), PanelContext::Diagrams), None);

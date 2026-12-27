@@ -21,7 +21,7 @@ on:
   push:
     # ci/<branch>: the merge gate. merge-lead pushes the export of a squashed branch there, waits for this run, and merges
     # into the private main only when it is green (the full suite runs on these runners instead of the operator's PC).
-    branches: [main, 'ci/**']
+    branches: [main]
   workflow_call:
   # merge-lead starts the gate this way when GitHub began no run for its push.
   workflow_dispatch:
@@ -583,6 +583,10 @@ jobs:
       - name: nextest group windows-file-io
         working-directory: engine
         run: cargo nextest run --profile windows-file-io --locked -p spidair-session -p spidair-types -p spidair-checkpoint --no-fail-fast
+      # The release installer as a Windows user runs it: Git Bash, no Python, the zip, the junctions, the launcher (#67).
+      - name: install.sh on Windows
+        working-directory: engine
+        run: bash tools/test_install_windows.sh
 
   e2e-smoke-linux:
     name: e2e smoke, side tabs at rest (ubuntu-24.04)

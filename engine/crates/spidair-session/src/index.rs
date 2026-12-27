@@ -450,7 +450,7 @@ pub(crate) fn save(
     let tmp = spidair_types::temp_beside(&target);
     let result = serde_json::to_vec(&idx)
         .map_err(std::io::Error::from)
-        .and_then(|bytes| fs::write(&tmp, bytes))
+        .and_then(|bytes| std::io::Write::write_all(&mut spidair_types::create_like(&tmp, path)?, &bytes))
         .and_then(|()| replace_file(&tmp, &target));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -528,7 +528,7 @@ mod tests {
             json!({"input": 0, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
         ));
         assert!(counts(
-            json!({"input": 3, "output": 0, "cacheRead": 3, "cacheWrite": 0, "totalTokens": 0})
+            json!({"input": 0, "output": 0, "cacheRead": 3, "cacheWrite": 0, "totalTokens": 0})
         ));
         assert!(counts(
             json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 3, "totalTokens": 0})

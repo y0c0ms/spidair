@@ -150,9 +150,21 @@ fn a_short_paste_is_still_pasted_text_after_a_restart() {
     assert_eq!(sent(&mut restarted(dir.path(), &handover)), "press /loop to stop");
 }
 
-/// Text typed while the new build loaded is not overwritten by the draft, and the draft's file stays.
+/// What the app shows, as one string.
+fn shown(app: &mut App) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
+    term.draw(|frame| app.draw(frame)).unwrap();
+    term.backend()
+        .buffer()
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect()
+}
+
+/// Keys typed while the new build loaded do not cost the draft: it goes ahead of them, as one in the variable does.
 #[test]
-fn a_draft_file_does_not_replace_what_was_typed_since() {
+fn a_draft_file_comes_ahead_of_what_was_typed_since() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
     paste(&mut app, "old draft");
@@ -161,6 +173,55 @@ fn a_draft_file_does_not_replace_what_was_typed_since() {
     let mut next = app_in(dir.path()).with_restart_draft_file(Some(file.clone()));
     next.editor.set_text("typed since");
     next.prefill_restart_draft();
-    assert_eq!(next.editor.text(), "typed since");
+    assert_eq!(next.editor.text(), "old draft\n\ntyped since");
+    assert!(!Path::new(&file).exists(), "it is in the prompt");
+}
+
+/// A paste made since has a marker whose number the draft may use too: the draft stays in its file, and the file is named.
+#[test]
+fn a_draft_that_cannot_join_a_paste_made_since_is_kept_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    paste(&mut app, "old draft");
+    let handover = app.carry_draft(hand_over());
+    let file = var(&handover, RESTART_DRAFT_FILE_ENV).expect("a draft file");
+    let mut next = app_in(dir.path()).with_restart_draft_file(Some(file.clone()));
+    paste(&mut next, "pasted since");
+    next.prefill_restart_draft();
+    assert_eq!(next.editor.text(), "pasted since");
     assert!(Path::new(&file).exists());
+    let shown = shown(&mut next);
+    assert!(
+        shown.contains("The draft from before the restart was not put into the prompt"),
+        "{shown}"
+    );
+    assert!(shown.contains("restart-draft-"), "{shown}");
+}
+
+/// Only a file that a restart wrote is removed, whatever the variable names.
+#[test]
+fn a_file_that_no_restart_wrote_is_not_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    paste(&mut app, "a draft");
+    let handover = app.carry_draft(hand_over());
+    let written = var(&handover, RESTART_DRAFT_FILE_ENV).expect("a draft file");
+    let other = dir.path().join("notes.json");
+    std::fs::copy(&written, &other).unwrap();
+    let mut next = app_in(dir.path()).with_restart_draft_file(Some(other.to_str().unwrap().to_owned()));
+    next.prefill_restart_draft();
+    assert!(other.exists());
+}
+
+/// Windows starts no process with a variable of 32,768 characters.
+#[test]
+fn a_draft_too_long_for_a_windows_variable_travels_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    let long = "word ".repeat(8_000);
+    app.editor.set_text(long.trim_end());
+    let handover = app.carry_draft(hand_over());
+    assert_eq!(var(&handover, RESTART_DRAFT_ENV), None);
+    assert!(var(&handover, RESTART_DRAFT_FILE_ENV).is_some());
+    assert_eq!(sent(&mut restarted(dir.path(), &handover)), long.trim_end());
 }

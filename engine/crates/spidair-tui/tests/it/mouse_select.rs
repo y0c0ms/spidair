@@ -47,6 +47,11 @@ fn app_with(text: &str, now: Instant) -> App {
 
 /// A run panel with one running lead (its task is the row the tests look for).
 fn with_run(app: &mut App, now: Instant) {
+    with_run_task(app, "map the crate", now);
+}
+
+/// As [`with_run`], with the lead's task.
+fn with_run_task(app: &mut App, task: &str, now: Instant) {
     let run = RunNode {
         pid: None,
         id: "runner-zz".into(),
@@ -54,7 +59,7 @@ fn with_run(app: &mut App, now: Instant) {
         agent: "runner".into(),
         model: None,
         thinking: None,
-        task: "map the crate".into(),
+        task: task.into(),
         status: RunStatus::Running,
         depth: 0,
         cwd: PathBuf::from("/w"),
@@ -192,6 +197,21 @@ fn panel_drag_copies_only_panel_text_not_the_divider() {
     assert!(!text.contains(['│', '┃']), "the border is not copied: {text:?}");
 }
 
+/// A wide character covers two cells: the copy has it once, with no space after it.
+#[test]
+fn a_copy_of_wide_text_from_the_panel_adds_no_spaces() {
+    let now = Instant::now();
+    let mut app = app_with(PARAGRAPH, now);
+    with_run_task(&mut app, "日本語 task", now);
+    let buf = draw(&mut app, WIDE);
+    let run_row = row_of(&buf, "task");
+    press(&mut app, PANEL_X + 2, run_row, now);
+    drag(&mut app, WIDE.0 - 1, run_row, now);
+    release(&mut app, WIDE.0 - 1, run_row, now);
+    let text = copied(&mut app).expect("the panel text is copied");
+    assert!(text.contains("日本語 task"), "{text:?}");
+}
+
 #[test]
 fn selection_started_in_chat_copies_no_panel_text() {
     let now = Instant::now();
@@ -266,10 +286,15 @@ fn a_selection_dragged_over_the_divider_copies_no_border() {
     with_run(&mut app, now);
     let buf = draw(&mut app, WIDE);
     let run_row = row_of(&buf, "map the crate");
-    press(&mut app, PANEL_X + 2, run_row, now);
+    // From the task's first word back onto the divider: the copy starts at the body's first cell, after the divider.
+    let word = col_of(&buf, run_row, "map");
+    let body: String = (PANEL_X + 1..=word + 2).map(|x| buf[(x, run_row)].symbol()).collect();
+    assert!(body.ends_with("map"), "{body:?}");
+    press(&mut app, word + 2, run_row, now);
     drag(&mut app, PANEL_X, run_row, now);
     release(&mut app, PANEL_X, run_row, now);
     let text = copied(&mut app).unwrap_or_default();
+    assert_eq!(text, body);
     assert!(
         !text.contains(['│', '┃', '┃']),
         "the divider's columns are not copied: {text:?}"
@@ -370,7 +395,8 @@ fn a_prompt_drag_over_a_wrapped_line_keeps_the_line_and_the_click_on_a_border_st
 
     // A press on the frame's top border selects nothing: no highlight, no copy.
     press(&mut app, 5, first - 1, now);
-    release(&mut app, 5, last, now);
+    drag(&mut app, 10, last, now);
+    release(&mut app, 10, last, now);
     assert_eq!(copied(&mut app), None, "the border press copies nothing");
 
     // From the first char of the line to the right edge of its last row: a drag past the end of the line stops at it.

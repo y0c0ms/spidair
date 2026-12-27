@@ -325,6 +325,7 @@ mod tests {
 
         // Turned off now: the prompt built before still lists it, and the panel says so.
         fx.host.set(&fx.cwd, "pdf", SkillScope::Session, false);
+        assert!(!control.take_refresh(), "a switch asks for no rebuild by itself");
         let data = fx.host.data(&fx.cwd, None);
         assert!(control.listed("pdf") && !Fixture::row(&data, "pdf").on);
         assert!(
@@ -357,28 +358,68 @@ mod tests {
             "---\nname: docx\ndescription: Word files.\n---\nBody.\n",
         )
         .expect("write");
-        let index = store::Index {
-            fetched: "2026-12-21T10:00:00Z".into(),
-            skills: vec![ShopSkill {
-                source: "anthropics/skills".into(),
-                commit: "not-the-head".into(),
-                path: "skills/docx".into(),
-                name: "docx".into(),
-                description: "Word files.".into(),
-                license: "Apache-2.0".into(),
-                files: vec!["SKILL.md".into()],
-            }],
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=spidair test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(&clone)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
-        store::write_index(&store, &index).expect("index");
-        let notice = fx
-            .host
-            .install(&fx.cwd, "anthropics/skills#skills/docx")
-            .notice
-            .expect("a note");
-        assert!(!notice.is_empty(), "the refusal says why");
-        assert!(
-            !skills::user_dir(fx.env()).join("docx").exists(),
-            "nothing is installed: {notice}"
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "skills"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let install_indexed_at = |commit: &str| {
+            let index = store::Index {
+                fetched: "2026-12-21T10:00:00Z".into(),
+                skills: vec![ShopSkill {
+                    source: "anthropics/skills".into(),
+                    commit: commit.into(),
+                    path: "skills/docx".into(),
+                    name: "docx".into(),
+                    description: "Word files.".into(),
+                    license: "Apache-2.0".into(),
+                    files: vec!["SKILL.md".into()],
+                }],
+            };
+            store::write_index(&store, &index).expect("index");
+            fx.host
+                .install(&fx.cwd, "anthropics/skills#skills/docx")
+                .notice
+                .expect("a note")
+        };
+        let installed = skills::user_dir(fx.env()).join("docx/SKILL.md");
+
+        assert_eq!(
+            install_indexed_at("not-the-head"),
+            "the index is older than the clone: refresh the index (ctrl+r) first"
+        );
+        assert!(!installed.exists(), "nothing is installed");
+
+        assert_eq!(
+            install_indexed_at(&head),
+            "Installed docx. It joins the system prompt's listing at the next compaction."
+        );
+        assert_eq!(
+            fs::read_to_string(&installed).expect("the installed skill"),
+            "---\nname: docx\ndescription: Word files.\n---\nBody.\n"
         );
     }
 

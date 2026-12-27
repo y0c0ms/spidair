@@ -209,6 +209,9 @@ fn sticks_out(old: &SixelKey, new: &SixelKey) -> bool {
 
 /// Kitty image ids: every submitted frame takes a new one, so a re-transmit never reuses the id on the terminal.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// One count of jobs for all views: a sixel picture is known on screen by its job, and a view that takes over another's
+/// place must not have a job of the same number.
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 /// A panel image: set the source, render it into a rect. Decoding happens off the UI thread.
 pub struct ImageView {
@@ -606,7 +609,7 @@ impl ImageView {
             return;
         }
         self.submitted = Some(key);
-        self.last_ticket += 1;
+        self.last_ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let slot = self.slot.get_or_insert_with(|| spawn_worker(&self.failed));
         slot.submit(Job {
             ticket: self.last_ticket,

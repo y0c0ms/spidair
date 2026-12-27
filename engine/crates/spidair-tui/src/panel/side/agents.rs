@@ -322,14 +322,15 @@ mod tests {
         for width in [36, 60] {
             // A row is named by what its run is doing, not by the agent: three distinguishable tasks.
             let mut runs = three();
-            runs[0].task = "explore the tree".into();
-            runs[0].children[0].task = "review the diff".into();
-            runs[1].task = "build the parser".into();
+            // No word of a task is an agent name, so a row named by its agent is seen.
+            runs[0].task = "map the tree".into();
+            runs[0].children[0].task = "read the diff".into();
+            runs[1].task = "fix the parser".into();
             let mut p = panel_with(&runs);
             let text = joined(&screen(&mut p, width, 12));
-            assert!(text.contains("explore"), "{width} cols:\n{text}");
-            assert!(text.contains("review"), "{width} cols:\n{text}");
-            assert!(text.contains("build"), "{width} cols:\n{text}");
+            assert!(text.contains("map the tree"), "{width} cols:\n{text}");
+            assert!(text.contains("read the diff"), "{width} cols:\n{text}");
+            assert!(text.contains("fix the parser"), "{width} cols:\n{text}");
             assert!(!text.contains("spidair-"), "{width} cols:\n{text}");
         }
     }
@@ -392,13 +393,14 @@ mod tests {
         assert_eq!(view(&mut p).runs.selected(), Some("run-b"), "a drag selects nothing");
     }
 
-    /// The first frame of a session: the empty tab says what puts a run there, cut with the column's ellipsis.
+    /// The first frame of a session: the empty tab says what puts a run there, the whole sentence at every width.
     #[test]
     fn empty_state_names_what_puts_a_run_there_at_both_widths() {
         for width in [36, 60] {
             let mut p = panel_with(&[]);
             let text = joined(&screen(&mut p, width, 12));
-            assert!(text.contains("no subagents yet · a run a"), "{width} cols:\n{text}");
+            assert!(text.contains("no subagents yet"), "{width} cols:\n{text}");
+            assert!(text.contains("the work"), "to its last word, {width} cols:\n{text}");
         }
         let mut p = panel_with(&[]);
         insta::assert_snapshot!("agents_empty_60", joined(&screen(&mut p, 60, 8)));
@@ -467,6 +469,7 @@ mod tests {
         let mut p = panel_with(&runs);
         let text = joined(&screen(&mut p, 60, 14));
         assert!(!text.contains("reading src/panel.rs"), "no activity log:\n{text}");
+        assert!(!text.contains("doing run-"), "nor the selected run's activity:\n{text}");
         assert!(!text.contains("click a run"), "{text}");
     }
 
@@ -588,6 +591,9 @@ mod tests {
         let done = vec![node("run-z", "build", RunStatus::Done, 0, Vec::new())];
         view.set_runs(&done, now + Duration::from_secs(1));
         assert!(!view.is_empty());
+        // The first tick ends the new row's fade; after that nothing moves.
         let _ = view.tick(now + Duration::from_secs(2), true);
+        assert!(!view.tick(now + Duration::from_secs(3), true), "no run is running");
+        assert_eq!(view.next_deadline(now + Duration::from_secs(3), true), None);
     }
 }

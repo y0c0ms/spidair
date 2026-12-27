@@ -34,6 +34,15 @@ def bash(script, **env):
                           capture_output=True, text=True)
 
 
+class WindowsInstaller(unittest.TestCase):
+    def test_the_release_installer_runs_on_windows_in_the_merge_gate(self):
+        # gate.sh runs on Linux only: without this step the Windows half of install.sh is run by nobody (0.2.12 found it broken).
+        job = jobs("ci")["windows-file-io"]
+        self.assertIn("runs-on: windows-", job)
+        self.assertIn("run: bash tools/test_install_windows.sh", job)
+        self.assertIn("windows-file-io", jobs("ci")["required-checks"])
+
+
 class Permissions(unittest.TestCase):
     def test_a_caller_grants_what_the_jobs_of_the_called_workflow_ask_for(self):
         # GitHub refuses the whole run before its first job otherwise: the release would not start.

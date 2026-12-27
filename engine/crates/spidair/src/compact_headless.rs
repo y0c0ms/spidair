@@ -168,7 +168,7 @@ mod tests {
     use serde_json::json;
     use spidair::config::CompactionSettings;
     use spidair_agent::{Compaction, LifecycleHook};
-    use spidair_compact::{KEEP_TOKENS, pi_context_tokens, pi_message_tokens};
+    use spidair_compact::{KEEP_TOKENS, pi_message_tokens};
     use spidair_session::{Entry, Session};
     use spidair_todo::{TOOL_NAME, TodoState};
     use spidair_types::{
@@ -417,7 +417,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (guard, _) = headless(big_session(dir.path()), CompactionSettings::default());
         assert!(guard.checks_each_response());
-        let messages = vec![Message::User(UserMessage::new("hi"))];
-        assert_eq!(guard.tokens(&messages), pi_context_tokens(&messages));
+        // Pi takes the last answer's usage and estimates only what came after it: 8 characters are 2 tokens.
+        let answer = AssistantMessage {
+            content: vec![ContentBlock::text("ok")],
+            usage: Usage {
+                total_tokens: 50_000,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        let messages = vec![
+            Message::User(UserMessage::new("hi")),
+            Message::Assistant(answer),
+            Message::User(UserMessage::new("12345678")),
+        ];
+        assert_eq!(guard.tokens(&messages), 50_002);
     }
 }

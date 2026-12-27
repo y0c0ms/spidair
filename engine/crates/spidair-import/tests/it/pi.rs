@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use spidair_import::{Found, Harness, HarnessId, Paths, Secret, detect, read};
+use spidair_import::{Existing, Found, Harness, HarnessId, Part, Paths, Secret, Status, detect, plan, read};
 
 const KEY: &str = "FAKE-KEY-PI-0001";
 const INLINE: &str = "FAKE-KEY-PI-INLINE-0002";
@@ -262,4 +262,91 @@ fn header_and_url_templates_are_reported_not_sent_literally() {
         "{:?}",
         templated.dropped
     );
+}
+
+/// The key status of each row of `h` as the import plans it into an empty agent directory with `google` built in.
+fn key_statuses(h: &Harness) -> Vec<(String, Option<Status>)> {
+    let builtin = ["google".to_owned()].into();
+    let empty = serde_json::Map::new();
+    let existing = Existing {
+        auth: &empty,
+        providers: &empty,
+        builtin: &builtin,
+    };
+    plan(&h.rows, &existing)
+        .into_iter()
+        .map(|row| {
+            let key = row.parts.into_iter().find(|(part, _)| *part == Part::Key);
+            (row.id, key.map(|(_, status)| status))
+        })
+        .collect()
+}
+
+#[test]
+fn a_builtin_key_for_a_templated_url_is_not_offered() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    fs::write(
+        d.join("auth.json"),
+        format!(r#"{{"google":{{"type":"api_key","key":"{KEY}"}},"router":{{"type":"api_key","key":"{INLINE}"}}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        d.join("models.json"),
+        r#"{"providers":{"google":{"baseUrl":"$PROXY","api":"openai-completions"},
+            "router":{"baseUrl":"$ROUTER","api":"openai-completions"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        key_statuses(&pi(&paths(t.path()))),
+        [
+            ("google".to_owned(), Some(Status::NotOffered("built in here".into()))),
+            // Not built in: nothing sends it anywhere but where the user's own definition says.
+            ("router".to_owned(), Some(Status::New)),
+        ]
+    );
+}
+
+#[test]
+fn a_builtin_key_whose_override_drops_something_else_is_offered() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    fs::write(
+        d.join("auth.json"),
+        format!(r#"{{"google":{{"type":"api_key","key":"{KEY}"}}}}"#),
+    )
+    .unwrap();
+    fs::write(d.join("models.json"), r#"{"providers":{"google":{"weird":1}}}"#).unwrap();
+    assert_eq!(
+        key_statuses(&pi(&paths(t.path()))),
+        [("google".to_owned(), Some(Status::New))]
+    );
+}
+
+/// Pi reads a key of its `auth.json` by the rules spidair has (`$NAME` is a variable, `$$` a dollar, a leading `!` a command:
+/// Pi's `resolveConfigValue`), so the import copies it as it stands: escaping it would send the name instead of the key.
+#[test]
+fn a_pi_key_keeps_the_meaning_it_has_in_pi() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(
+        agent(t.path()).join("auth.json"),
+        r#"{"named":{"type":"api_key","key":"$PI_KEY"},"dollar":{"type":"api_key","key":"ab$$cd"}}"#,
+    )
+    .unwrap();
+    let mut auth = serde_json::Map::new();
+    let h = pi(&paths(t.path()));
+    for row in &h.rows {
+        let key = row.key.as_ref().expect("a key").0.clone();
+        auth.insert(row.id.clone(), serde_json::json!({"type": "api_key", "key": key}));
+    }
+    let spidair = t.path().join("spidair-agent");
+    fs::create_dir_all(&spidair).unwrap();
+    fs::write(spidair.join("auth.json"), serde_json::to_string(&auth).unwrap()).unwrap();
+    let cfg = spidair_config::Config::load(
+        spidair_config::AgentDir::new(&spidair),
+        spidair_config::Env::fixed([("PI_KEY", KEY)]),
+    )
+    .expect("config");
+    assert_eq!(cfg.auth_for("named").unwrap().expect("key").token().0, KEY);
+    assert_eq!(cfg.auth_for("dollar").unwrap().expect("key").token().0, "ab$cd");
 }

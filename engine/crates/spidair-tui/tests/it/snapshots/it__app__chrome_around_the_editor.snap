@@ -4,7 +4,7 @@ assertion_line: 194
 expression: "screen(&mut app, 40, 12)"
 ---
  HEADER
-spidair v0.2.11  ·  /hotkeys
+spidair v0.2.12  ·  /hotkeys
 
 
  Warning: hello

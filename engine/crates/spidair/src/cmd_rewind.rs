@@ -354,7 +354,8 @@ mod tests {
         let plan = lock(&rewind.store).plan(1).unwrap();
         let lines = diff_lines(&rewind.store, &plan);
         assert_eq!(lines.len(), DIFF_LINES + 1);
-        assert!(lines[DIFF_LINES].starts_with("… "), "{:?}", lines.last());
+        // The whole diff is two header lines, the hunk line, the removed "one" and the added lines: 54 past the cut.
+        assert_eq!(lines[DIFF_LINES], "… 54 more lines");
         assert!(lines[0].starts_with("--- before a.txt"), "{lines:?}");
     }
 }

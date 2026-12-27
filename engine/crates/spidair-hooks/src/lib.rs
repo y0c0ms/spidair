@@ -17,15 +17,21 @@
 //! events, `tool_response` for `PostToolUse`, `prompt` for `UserPromptSubmit`, `stop_hook_active` = false for
 //! `Stop`). Exit 0 with a JSON object on stdout reads `continue`, `stopReason`, `decision`, `reason` and
 //! `hookSpecificOutput` (`permissionDecision`, `permissionDecisionReason`, `additionalContext`). Exit 2 blocks, with
-//! stderr as the reason. Anything else (other exit codes, a signal, invalid JSON, a spawn failure, a timeout) is a
-//! non-blocking error: the turn goes on and the problem goes to the notifier.
+//! stderr as the reason.
+//!
+//! A refusal always holds: a `block`, `deny`, `ask` or `continue: false` that was read counts whatever the exit code, a timeout or
+//! a program the hook left running. When the answer cannot be read (a timeout, a signal, a command that does not start, output
+//! that is still held open, longer than 64 KiB, broken JSON, an unknown decision), `PreToolUse` and `UserPromptSubmit` refuse and
+//! the problem goes to the notifier. Any other end (another exit code, text that is no JSON) is the hook's own error: it goes
+//! to the notifier and the turn goes on.
 //!
 //! Differences from Claude Code, all deliberate for this round:
 //! - matchers: `""` or `"*"` match every tool; otherwise `|`-separated exact tool names (Claude takes a regex);
-//! - `timeout` is in seconds, default 30, at least 1 (Claude's default is 60);
+//! - `timeout` is in seconds, default 30, at least 1 (Claude's default is 60), and a hook that runs into it refuses (Claude
+//!   goes on);
 //! - `permissionDecision: "ask"` is a deny with the reason (there is no user to ask in headless mode);
 //! - `updatedInput` (rewriting tool arguments) is not supported: the tool hook has no argument rewrite yet;
-//! - `PostToolUse` `tool_input` is the input of the last `PreToolUse` of that tool (the tool hook gets no args);
+//! - `PostToolUse` `tool_input` is the input of the same call, kept for the latest 1024 calls (an older background job gets `null`);
 //! - `continue: false` ends the run before its next request (through the error path), at a tool or prompt event;
 //! - a hook process is bounded by its timeout, output is kept to 64 KiB per stream, and stdin never blocks a turn.
 //!

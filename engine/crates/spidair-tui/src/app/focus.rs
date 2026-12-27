@@ -5,37 +5,31 @@
 
 use std::time::Instant;
 
-use super::run_keys::Focus;
 use super::{App, AppCommand, DOUBLE_ESCAPE, STOP_WINDOW};
+use crate::keyboard::KeyOwner;
 
 impl App {
-    /// Whether a box or a panel has the keys instead of the prompt: a dialog, an overlay, the find bar, the edit pane, the
-    /// side column (the browser in it too), or the run panel's focus.
+    /// Whether something else than the prompt has the keys: a dialog, an overlay or the find bar in front, the file pane, or
+    /// the side column (the browser in it too).
     pub(super) fn keys_elsewhere(&self) -> bool {
         !self.dialogs.is_empty()
             || self.overlay.is_some()
             || self.find_takes_keys()
-            || self.edit.is_focused()
-            || self.side.focused()
-            || self.rail.focus == Focus::Panel
+            || !self.keyboard.is(KeyOwner::Prompt)
     }
 
-    /// Who holds the keys when it is not the prompt, as the prompt frame names it: `editor`, `side panel · Git`,
-    /// or `run panel`. `None` while the prompt has them.
+    /// Who holds the keys when it is not the prompt, as the prompt frame names it: `editor` or `side panel · Git`. `None` while
+    /// the prompt has them.
     pub(super) fn key_owner(&self) -> Option<String> {
-        if self.edit.is_open() && self.edit.is_focused() {
-            return Some("editor".to_owned());
+        match self.keyboard.owner() {
+            KeyOwner::Prompt => None,
+            KeyOwner::File => Some("editor".to_owned()),
+            KeyOwner::Side => {
+                let title = self.side.current_title().unwrap_or("side panel");
+                let pane = self.side.current_pane().map(|pane| format!(" · {pane}"));
+                Some(format!("side panel · {title}{}", pane.unwrap_or_default()))
+            }
         }
-        if self.side.focused() {
-            let title = self.side.current_title().unwrap_or("side panel");
-            let pane = self
-                .side
-                .current_pane()
-                .map(|pane| format!(" · {pane}"))
-                .unwrap_or_default();
-            return Some(format!("side panel · {title}{pane}"));
-        }
-        (self.rail.focus == Focus::Panel).then(|| "run panel".to_owned())
     }
 
     /// Esc the prompt gets (it has already closed a command list if one was open). While the run's request waits for a

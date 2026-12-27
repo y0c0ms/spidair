@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spidair_types::{Error, Result};
 
@@ -73,26 +73,40 @@ pub(crate) fn held_by_another_process(path: &Path) -> Result<bool> {
     Ok(claim(path)?.is_none())
 }
 
-/// Tries of [`hold`] while the exclusive lock is taken, and the pause between two: 0.3 s in all.
-const HOLD_TRIES: u32 = 30;
+/// How long [`hold`] waits while the exclusive lock is taken, and the pause between two tries.
+const HOLD_WAIT: Duration = Duration::from_millis(300);
 const HOLD_PAUSE: Duration = Duration::from_millis(10);
+/// How long an open waits for a rewrite of the file to end (see [`hold_for_open`]): a session of a hundred megabytes is written and
+/// synced in a few seconds, on a slow disk too.
+const OPEN_WAIT: Duration = Duration::from_secs(15);
 
 /// Takes the shared hold of the session file `path`. The exclusive lock may be another spidair's check whether the file is
 /// open elsewhere (see [`held_by_another_process`]), which lasts a moment: the hold waits for that. One that stays is a
 /// delete or a rewrite, and the hold is refused.
 pub(crate) fn hold(path: &Path) -> Result<Hold> {
-    for _ in 1..HOLD_TRIES {
+    hold_within(path, HOLD_WAIT)
+}
+
+/// [`hold`] for a session that is being opened: another spidair may be migrating the file or bringing an import up to date, and
+/// the open waits for the end of that.
+pub(crate) fn hold_for_open(path: &Path) -> Result<Hold> {
+    hold_within(path, OPEN_WAIT)
+}
+
+fn hold_within(path: &Path, wait: Duration) -> Result<Hold> {
+    let until = Instant::now() + wait;
+    loop {
         if let Some(hold) = try_hold(path)? {
             return Ok(hold);
         }
+        if Instant::now() >= until {
+            return Err(Error::Session(format!(
+                "{} is being deleted or rewritten by another spidair",
+                path.display()
+            )));
+        }
         thread::sleep(HOLD_PAUSE);
     }
-    try_hold(path)?.ok_or_else(|| {
-        Error::Session(format!(
-            "{} is being deleted or rewritten by another spidair",
-            path.display()
-        ))
-    })
 }
 
 /// One try of [`hold`]: `None` while the exclusive lock is taken. The lock file is opened again each time, since a delete
@@ -180,7 +194,12 @@ mod tests {
         let first = hold(&path).expect("first");
         let second = hold(&path).expect("second");
         assert!(claim(&path).expect("claim").is_none());
-        drop((first, second));
+        // The other session still holds it, and it is this process's own hold.
+        drop(first);
+        assert!(claim(&path).expect("claim").is_none());
+        assert!(!held_by_another_process(&path).expect("checked"));
+        drop(second);
+        assert!(claim(&path).expect("claim").is_some());
     }
 
     /// A hold of this process changes while another thread asks whether another process holds the file. The answer is

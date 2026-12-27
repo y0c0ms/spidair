@@ -1,6 +1,5 @@
 ---
 source: crates/spidair-tui/tests/it/app.rs
-assertion_line: 94
 expression: "screen(&mut app, 100, 30)"
 ---
                                                                       ░┃  D D…  100%  A  D  F  +6 »
@@ -27,9 +26,9 @@ expression: "screen(&mut app, 100, 30)"
    cargo nextest run                                                  █┃
    # Summary: 42 tests run: 42 passed                                 █┃
  ────────────────────────────────────                                 █┃
-                                                                      █┃ ←/→ other diagrams · o ope…
+                                                                      █┃ ←/→ other diagrams · …
  See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █┃ ───────────────────────────
- for the plan.                                                        █┃ alt+0 settings · alt+1-9 t…
+ for the plan.                                                        █┃ alt+0 settings · …
 ╭─ claude-demo | / ~/src/spidair | $0.000 ─────────────────────────────────────────────────────────╮
 │                                                                                                  │
 ╰─ @ 7s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

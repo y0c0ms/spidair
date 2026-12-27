@@ -211,8 +211,36 @@ mod tests {
         Env::fixed(vars)
     }
 
-    #[test]
-    fn a_bust_tells_the_agent_what_busted_and_asks_for_the_cause() {
+    /// Keeps each request's messages as JSON and answers "ok" at once.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    impl spidair_types::Provider for Recording {
+        fn stream(
+            &self,
+            req: spidair_types::StreamRequest,
+            _cancel: CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(&req.messages).unwrap());
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let message = spidair_types::AssistantMessage {
+                content: vec![spidair_types::ContentBlock::text("ok")],
+                ..spidair_types::AssistantMessage::default()
+            };
+            tx.try_send(spidair_types::AssistantEvent::Done {
+                reason: spidair_types::StopReason::Stop,
+                message: Box::new(message),
+            })
+            .unwrap();
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bust_tells_the_agent_what_busted_and_asks_for_the_cause() {
         let text = "Prompt cache will be busted: tool list changed (added a). About 9 tokens will be reprocessed.";
         let Message::Custom(m) = agent_notice(text) else {
             panic!("a custom message");
@@ -227,6 +255,23 @@ mod tests {
         };
         assert!(body.contains(text), "{body}");
         assert!(body.contains("critical") && body.contains("propose a fix"), "{body}");
+
+        // The notifier hands the same notice to the agent, which sends it with its next request.
+        let provider = Arc::new(Recording::default());
+        let slot = AgentSlot::default();
+        let agent = spidair_agent::Agent::new(spidair_agent::AgentConfig::new(provider.clone(), Model::default()));
+        assert!(slot.set(agent.clone()).is_ok());
+        let warn: BustNotifier = Arc::new(|_: &str, _: BustCause| {});
+        let notify = with_agent_notice(Some(warn), slot).expect("a notifier");
+        notify(text, BustCause::PrefixChange);
+        // The notice is queued by a task the notifier spawned.
+        tokio::task::yield_now().await;
+        agent.prompt(Message::User(spidair_types::UserMessage::new("go"))).await;
+        let requests = provider.0.lock().unwrap();
+        assert!(
+            requests[0].contains("[engine notice]") && requests[0].contains(text),
+            "{requests:?}"
+        );
     }
 
     #[test]

@@ -482,7 +482,7 @@ impl EditView {
     /// The rule under the title: in the accent while the pane has the keys, muted while the prompt has them (the two
     /// rules say which box the next key goes to).
     fn draw_rule(&self, rect: Rect, buf: &mut Buffer, theme: &Theme) {
-        let token = if self.open && self.focused {
+        let token = if self.is_focused() {
             Token::Accent
         } else {
             Token::BorderMuted
@@ -699,7 +699,7 @@ impl EditView {
             );
         }
         if let Some(area) = &mut self.area {
-            if area.text().is_empty() {
+            if area.is_empty() {
                 buf.set_stringn(
                     rect.x,
                     rect.y,
