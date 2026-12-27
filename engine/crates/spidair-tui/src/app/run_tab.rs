@@ -91,7 +91,7 @@ impl RunTranscript {
         let mut events = Vec::new();
         let rewound = self.tail.read(&mut events);
         if rewound {
-            self.transcript = Transcript::with_icon_mode(self.transcript.icon_mode());
+            self.transcript = self.transcript.fresh_like();
             self.questions.clear();
             self.reported = false;
             self.cost = 0.0;
@@ -201,12 +201,13 @@ impl App {
             .and_then(|agents| agents.runs.node(&id))
             .map(|node| node.agent.clone())
             .unwrap_or_default();
-        let icons = self.transcript.icon_mode();
+        let (icons, low_motion) = (self.transcript.icon_mode(), self.transcript.low_motion());
         let run = self
             .run_transcripts
             .entry(id.clone())
             .or_insert_with(|| RunTranscript::new(session, agent));
         run.transcript.set_icon_mode(icons);
+        run.transcript.set_low_motion(low_motion);
         self.tabs.open_run(id, label);
         let view = self.tabs.current().clone();
         self.show_main(view);

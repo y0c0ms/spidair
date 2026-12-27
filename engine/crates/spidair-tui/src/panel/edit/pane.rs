@@ -699,7 +699,7 @@ impl EditView {
             );
         }
         if let Some(area) = &mut self.area {
-            if area.text().is_empty() {
+            if area.is_empty() {
                 buf.set_stringn(
                     rect.x,
                     rect.y,
