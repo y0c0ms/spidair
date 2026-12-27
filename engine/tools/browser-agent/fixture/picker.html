@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<!--
+  Element-picker fixture for picker-e2e.mjs. Everything is fixed-position, so the CSS coordinates are known
+  (viewport 1200x800 at device scale 1: CSS px = frame px, from the viewport's top-left corner):
+    input#q (text)        left 100, top 100, width 300, height 40   -> centre (250, 120)
+    form#search-form > button.pure-button "Search"
+                          left 500, top 300, width 200, height 60   -> centre (600, 330)
+    a#docs (link)         left 100, top 400, width 200, height 30   -> centre (200, 415)
+    div#plain (plain div) left 100, top 500, width 200, height 80   -> centre (200, 540)
+  div#dot               left 0, top 760, 20x20, moving along the bottom (transform animation: keeps the page repainting)
+  window.__clicks counts the clicks the page itself receives (a click event on the document); the button's
+  form submit is prevented, so a click on it only counts, and the #clicks line shows the same count.
+-->
+<head>
+<meta charset="utf-8">
+<title>Browser agent picker fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; font-family: sans-serif; background: #fff; }
+  input#q { position: fixed; left: 100px; top: 100px; width: 300px; height: 40px; box-sizing: border-box; font-size: 20px; }
+  form#search-form { position: fixed; left: 500px; top: 300px; width: 200px; height: 60px; margin: 0; }
+  form#search-form button.pure-button { width: 200px; height: 60px; font-size: 20px; }
+  a#docs { position: fixed; left: 100px; top: 400px; width: 200px; height: 30px; font-size: 20px; }
+  div#plain { position: fixed; left: 100px; top: 500px; width: 200px; height: 80px; background: #eee; }
+  #clicks { position: fixed; left: 100px; top: 700px; font-size: 20px; }
+  /* A small dot moving along the bottom, far from the button (x 100..300 of the page's 1200 px at most): the page keeps repainting, so the screencast keeps sending frames, as animated.html does */
+  #dot { position: fixed; left: 0; top: 760px; width: 20px; height: 20px; background: #c00; animation: dot 3s linear infinite alternate; }
+  @keyframes dot { from { transform: translateX(0); } to { transform: translateX(1000px); } }
+</style>
+</head>
+<body>
+  <input id="q" type="text" aria-label="query" autocomplete="off">
+  <form id="search-form" class="search">
+    <button class="pure-button" type="submit">Search</button>
+  </form>
+  <a id="docs" href="#docs">Docs</a>
+  <div id="plain">plain</div>
+  <div id="clicks">clicks 0</div>
+  <div id="dot"></div>
+<script>
+  window.__clicks = 0;
+  document.addEventListener("click", () => {
+    window.__clicks += 1;
+    document.getElementById("clicks").textContent = "clicks " + window.__clicks;
+  });
+  document.getElementById("search-form").addEventListener("submit", (event) => event.preventDefault());
+</script>
+</body>
+</html>
