@@ -56,7 +56,7 @@ fn view_at(dir: &Path, changes: Vec<Change>) -> FilesView {
 /// Points the view at a fixed folder for a snapshot, and drops any folder read still in flight: a temp path changes
 /// every run, and a late listing would put it back.
 fn freeze(view: &mut FilesView, shown: &str) {
-    view.list_gen += 1;
+    view.list_gen = view.new_ticket();
     view.dir = PathBuf::from(shown);
 }
 
@@ -67,7 +67,7 @@ fn read_here(view: &mut FilesView) {
     let open = view.open.clone();
     let listing = walk::read(&dir, view.listing.sort_mode(), dir.parent().is_some(), &open).expect("read");
     view.apply_listing(dir, listing, None);
-    view.list_gen += 1;
+    view.list_gen = view.new_ticket();
 }
 
 /// Ticks `view` until the folder read it started itself has landed.
@@ -1124,7 +1124,7 @@ fn a_folder_still_being_read_is_not_called_empty() {
     let mut v = view_at(d.path(), vec![]);
     v.go(d.path().join("sub"));
     // The read never answers: its ticket is not the last one asked for.
-    v.list_gen += 1;
+    v.list_gen = v.new_ticket();
     let shown = screen(&render(&mut v, 44, 16));
     assert!(!shown.contains("(empty folder)"), "{shown}");
     assert!(
@@ -2693,7 +2693,7 @@ proptest::proptest! {
                     if let Ok(listing) = walk::read(&dir, v.listing.sort_mode(), up, &v.open) {
                         v.apply_listing(dir, listing, None);
                     }
-                    v.list_gen += 1;
+                    v.list_gen = v.new_ticket();
                 }
                 Event::Index => {
                     land_index(&mut v);
@@ -2768,6 +2768,32 @@ fn a_paste_is_cut_to_what_a_field_can_mean() {
     assert_eq!(v.edit.text.len(), 4096);
 }
 
+/// Back to a folder whose first read is still on its way, then on to a third: the read of the second folder, which comes last, is
+/// not taken for the third's.
+#[test]
+fn a_late_read_of_a_folder_that_was_left_is_dropped() {
+    let d = tree(&[("one/a.txt", ""), ("two/b.txt", ""), ("three/c.txt", "")]);
+    let [one, two, three] = ["one", "two", "three"].map(|name| d.path().join(name));
+    let mut v = view_at(d.path(), vec![]);
+    v.show(one.clone());
+    v.show(two.clone());
+    let ticket = v.list_gen;
+    v.show(one);
+    v.show(three.clone());
+    assert_ne!(v.list_gen, ticket, "each read has a number of its own");
+    loaded(&mut v);
+    let read = Read {
+        ticket,
+        path: two.clone(),
+        listing: Box::new(walk::read(&two, v.listing.sort_mode(), true, &v.open).expect("read")),
+        error: None,
+    };
+    v.tx.send(read).expect("the view listens");
+    v.tick(Instant::now(), true);
+    assert_eq!(v.dir(), three);
+    assert_eq!(all_rows(&v), [three.join("c.txt").display().to_string()]);
+}
+
 /// The listing of a folder whose share is gone never comes: one thread waits for it, nothing animates, and a hidden
 /// tab asks for no wake-up.
 #[test]
@@ -2776,6 +2802,7 @@ fn a_folder_that_never_lists_is_read_once_and_costs_nothing_hidden() {
     let mut v = view_at(d.path(), vec![]);
     let sub = d.path().join("sub");
     v.dir = sub.clone();
+    v.tickets = 7;
     v.reading.insert(sub.clone(), 7);
     v.list_gen = 99;
     v.refresh();

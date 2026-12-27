@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- Files tab: going quickly back and forth between folders on a slow disk no longer shows a folder you have left or moves the selection (engine/files-ticket)
 - tests: the test of two compactions no longer fails on a busy machine (no user-visible change) (engine/flaky-compact-paste)
 - tests: the Windows terminal tests no longer press Enter before the app has read the line (no user-visible change) (engine/flaky-windows-enter)
 - editing and scrolling: one undo per tick or paste; jumps show lines from their start and in colour; cursor moves cost nothing; wide text copies without spaces; the scrollbar reaches the start; a resumed conversation keeps low motion (engine/fix-m-a-editor)

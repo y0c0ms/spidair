@@ -269,6 +269,9 @@ pub struct FilesView {
     rx: Receiver<Read>,
     tx: Sender<Read>,
     list_gen: u64,
+    /// The last ticket given out. Going back to a folder makes the ticket of its older read the wanted one again, so the next ticket
+    /// cannot be counted from [`FilesView::list_gen`]: it would be one that another read still has.
+    tickets: u64,
     /// A folder read is in flight, since when, and whether the frame that says so was asked for.
     loading: bool,
     /// The folders a read is in flight for, with its ticket.
@@ -427,6 +430,7 @@ impl FilesView {
             rx,
             tx,
             list_gen: 0,
+            tickets: 0,
             loading: false,
             reading: HashMap::new(),
             read_again: false,
@@ -747,7 +751,7 @@ impl FilesView {
             self.read_again = true;
             return;
         }
-        self.list_gen += 1;
+        self.list_gen = self.new_ticket();
         // A read that replaces one still in flight is the same wait to the eye.
         if !self.loading {
             self.loading_since = Instant::now();
@@ -775,6 +779,12 @@ impl FilesView {
                 error,
             });
         });
+    }
+
+    /// A ticket that no other folder read has.
+    fn new_ticket(&mut self) -> u64 {
+        self.tickets += 1;
+        self.tickets
     }
 
     /// Shows `dir`: the start of a visit, so the selection goes and the folder is read on a thread.
