@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tests: the test of two compactions no longer fails on a busy machine (no user-visible change) (engine/flaky-compact-paste)
 - sessions: opening one waits while another spidair rewrites it, instead of failing after 0.3 s; an import from Pi or omp says how many messages it had to leave out; the sign-in lock of a spidair that died is free at once for `codex_answer` too (engine/review-8ed204f2)
 - tools: a save by `edit` or `write` keeps the temp file as closed as the old one, keeps a file's group, and no longer empties a file it has to write in place (engine/fix-delta-save)
 - tests: the weekly mutation run no longer calls exclusions out of date that are not, and its baselines hold the scores of 27 Dec (engine/mutants-weekly)
