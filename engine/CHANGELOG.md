@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tests: seven faults that a second reading found in the old reader of the command guard are gone with the new one, and are tests now (engine/causes-close)
 - tools: a save by `edit` or `write` keeps the temp file as closed as the old one, keeps a file's group, and no longer empties a file it has to write in place (engine/fix-delta-save)
 - rpc: a thinking level that the session cannot save is not applied, also when a prompt was starting just then (engine/fix-d8-thinking)
 - mcp: an access token echoed in a server's error is no longer shown in /mcp or sent to the model (engine/fix-d8-mcp)
