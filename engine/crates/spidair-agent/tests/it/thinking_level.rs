@@ -4,6 +4,7 @@
 //! the effort its conversation was sent with.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::common;
 
@@ -264,4 +265,22 @@ fn a_change_moves_the_fixed_effort_only_where_it_keeps_the_cache() {
             "{keeps} {effort:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn no_request_goes_out_while_requests_are_held_and_an_abort_does_not_wait() {
+    let mock = Mock::new(vec![text("hi")]);
+    let agent = agent(&mock);
+    let held = agent.hold_requests().await;
+    agent.start(UserMessage::new("go"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mock.requests.lock().expect("lock").len(), 0);
+    agent.abort();
+    tokio::time::timeout(Duration::from_secs(5), agent.wait_idle())
+        .await
+        .expect("the abort ends the run while the requests are held");
+    assert_eq!(mock.requests.lock().expect("lock").len(), 0);
+    drop(held);
+    agent.prompt(UserMessage::new("again")).await;
+    assert_eq!(mock.requests.lock().expect("lock").len(), 1);
 }

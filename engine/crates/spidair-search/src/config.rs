@@ -759,6 +759,7 @@ mod tests {
         let v6 = Cidr::from_str("fd00::/8").unwrap();
         assert!(v6.contains("fd00::5".parse().unwrap()));
         assert!(!v6.contains("fe00::5".parse().unwrap()));
+        assert!(!v6.contains("fe80::1".parse().unwrap()));
     }
 
     #[test]
@@ -878,6 +879,11 @@ mod tests {
 
         // Off: gone from both, and a provider turned on again takes its place in the order.
         set_provider_enabled(dir.path(), "searxng", false).unwrap();
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("web-search.json")).unwrap()).unwrap();
+        let chain = json!(["duckduckgo", "parallel-mcp"]);
+        assert_eq!(file.pointer("/searchRouting/providers"), Some(&chain));
+        assert_eq!(file.pointer("/webSearch/allowedProviders"), Some(&chain));
         let providers = set_provider_enabled(dir.path(), "searxng", true).unwrap();
         assert_eq!(
             providers,
@@ -952,6 +958,7 @@ mod tests {
 
     fn keep_parsing(path: &Path, done: &std::sync::atomic::AtomicBool) {
         while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::yield_now();
             // Windows may refuse a read while the rename runs; only what was read is judged.
             let Ok(text) = std::fs::read_to_string(path) else {
                 continue;
@@ -969,13 +976,16 @@ mod tests {
         let dir = with_web_search(r#"{"searchRouting":{"providers":["searxng","duckduckgo"]}}"#);
         let path = dir.path().join("web-search.json");
         let done = AtomicBool::new(false);
+        let mut refused = Vec::new();
         std::thread::scope(|scope| {
             scope.spawn(|| keep_parsing(&path, &done));
             for i in 0..500 {
-                let _ = set_provider_enabled(dir.path(), "duckduckgo", i % 2 == 0);
+                refused.extend(set_provider_enabled(dir.path(), "duckduckgo", i % 2 == 0).err());
             }
             done.store(true, Ordering::Relaxed);
         });
+        // Windows may refuse a rename over a file that is being read.
+        assert!(refused.is_empty() || cfg!(windows), "{refused:?}");
     }
 
     #[cfg(unix)]
@@ -1058,16 +1068,6 @@ mod tests {
                 provider.help()
             );
         }
-    }
-
-    #[test]
-    fn a_cidr_range_holds_its_whole_prefix_and_nothing_beyond() {
-        let range = Cidr::from_str("10.0.0.0/8").unwrap();
-        assert!(range.contains("10.200.1.1".parse().unwrap()));
-        assert!(!range.contains("11.0.0.1".parse().unwrap()));
-        let v6 = Cidr::from_str("fd00::/8").unwrap();
-        assert!(v6.contains("fd12:3456::1".parse().unwrap()));
-        assert!(!v6.contains("fe80::1".parse().unwrap()));
     }
 
     #[test]

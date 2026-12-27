@@ -3,6 +3,7 @@
 //! the text the model wrote), the harness that runs the guard, and the background jobs of this session (the harness's
 //! descendants). A bracketed pattern (`[r]sync`) does not match its own text, so it passes.
 
+use super::split::Line;
 use super::{Blocked, Check, Cmd, strs, when};
 use regex::Regex;
 #[cfg(target_os = "linux")]
@@ -33,53 +34,96 @@ struct Proc {
     cmdline: String,
 }
 
-/// The pattern of `pkill`, `pgrep` or `killall`, with the options that decide what it matches. `None` for other
-/// commands and for a call with no pattern.
-fn target(cmd: &Cmd<'_>) -> Option<Target> {
+/// The long options with a value in the next word.
+const PK_VALUES: [&str; 14] = [
+    "signal",
+    "pgroup",
+    "group",
+    "parent",
+    "session",
+    "terminal",
+    "euid",
+    "uid",
+    "ns",
+    "nslist",
+    "pidfile",
+    "older",
+    "cgroup",
+    "runstates",
+];
+const KILLALL_VALUES: [&str; 6] = ["signal", "user", "older-than", "younger-than", "ns", "context"];
+
+/// What a `pkill`, `pgrep` or `killall` says.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Call {
+    /// The patterns: one for `pkill`, every name for `killall`.
+    targets: Vec<Target>,
+    /// It picks the processes of a user.
+    by_user: bool,
+}
+
+/// The patterns of a `pkill`, `pgrep` or `killall`, with the options that decide what they match. `None` for other commands.
+fn call(cmd: &Cmd<'_>) -> Option<Call> {
     // Options that take a value (`pkill -u root`, `killall -s HUP`); the rest are flags.
-    let (valued, pk) = match cmd.head {
-        "pkill" | "pgrep" => ("ugGPstd", true),
-        "killall" => ("suyo", false),
+    let (valued, long_valued, pk) = match cmd.head {
+        "pkill" | "pgrep" => ("ugUGPstdFrO", &PK_VALUES[..], true),
+        "killall" => ("suyo", &KILLALL_VALUES[..], false),
         _ => return None,
     };
-    let (mut full, mut regex, mut pattern) = (false, false, None);
+    let (mut full, mut regex, mut by_user) = (false, false, false);
+    let mut patterns = Vec::new();
     let mut words = strs(cmd.args);
     let mut options = true;
     while let Some(w) = words.next() {
         if !options {
-            pattern = pattern.or(Some(w));
+            patterns.push(w);
         } else if w == "--" {
             options = false;
         } else if let Some(long) = w.strip_prefix("--") {
             full |= pk && long == "full";
             regex |= !pk && long == "regexp";
-        } else if let Some(letters) = w
-            .strip_prefix('-')
-            .filter(|l| l.starts_with(|c: char| c.is_ascii_lowercase()))
-        {
-            // A signal name or number (`-KILL`, `-9`) is not an option of this group.
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            by_user |= matches!(name, "euid" | "uid" | "user");
+            if value.is_none() && long_valued.contains(&name) {
+                words.next();
+            }
+        } else if let Some(letters) = w.strip_prefix('-').filter(|l| is_group(l)) {
+            by_user |= letters.contains(['u', 'U']);
             if group(letters, pk, valued, &mut full, &mut regex) {
                 words.next();
             }
         } else if !w.starts_with('-') {
-            pattern = pattern.or(Some(w));
+            patterns.push(w);
         }
     }
-    let pattern = pattern?;
-    if pk || regex {
-        Some(Target {
-            source: pattern.to_string(),
-            full,
-            typed: full || !pk,
-        })
-    } else {
-        // `killall NAME` matches the name exactly.
-        Some(Target {
-            source: format!("^{}$", regex::escape(pattern)),
-            full: false,
-            typed: false,
-        })
+    if pk {
+        patterns.truncate(1);
     }
+    let target = |pattern: &str| {
+        // `killall NAME` matches the name exactly.
+        let exact = !pk && !regex;
+        Target {
+            source: if exact {
+                format!("^{}$", regex::escape(pattern))
+            } else {
+                pattern.to_owned()
+            },
+            full,
+            typed: !exact && (full || !pk),
+        }
+    };
+    Some(Call {
+        targets: patterns.into_iter().map(target).collect(),
+        by_user,
+    })
+}
+
+/// A signal name or number (`-KILL`, `-9`) is no group of options; one letter is an option.
+fn is_group(letters: &str) -> bool {
+    let first = letters.chars().next().unwrap_or('-');
+    first.is_ascii_lowercase() || (letters.len() == 1 && first.is_ascii_alphabetic())
 }
 
 /// Sets the flags of one option group (`-fu root`). True when the group's last letter takes the next word as its value.
@@ -95,9 +139,26 @@ fn group(letters: &str, pk: bool, valued: &str, full: &mut bool, regex: &mut boo
     false
 }
 
-/// `pkill` and `killall` (see [`target`]) and the rule for their pattern.
+/// `pkill` and `killall` (see [`call`]) and the rule for their patterns. With a user and no pattern they end every process of
+/// the user.
 pub(super) fn check(cmd: &Cmd<'_>, typed: &str) -> Check {
-    target(cmd).map_or(Ok(()), |t| matches(&t, typed))
+    let Some(call) = call(cmd) else { return Ok(()) };
+    when(call.by_user && call.targets.is_empty(), "kill.all-processes")?;
+    call.targets.iter().try_for_each(|target| matches(target, typed))
+}
+
+/// `kill $(pgrep PATTERN)`: the pgrep pattern is a kill pattern. `subs`: the substitutions of the command.
+pub(super) fn substituted(cmd: &Cmd<'_>, subs: &[Line], typed: &str) -> Check {
+    if cmd.head != "kill" {
+        return Ok(());
+    }
+    let commands = subs
+        .iter()
+        .flat_map(Line::stages)
+        .filter_map(|stage| Cmd::of(&stage.words));
+    let calls = commands.filter(|cmd| cmd.head == "pgrep").filter_map(|cmd| call(&cmd));
+    let mut targets = calls.flat_map(|call| call.targets);
+    targets.try_for_each(|target| matches(&target, typed))
 }
 
 /// `kill -9 -1`: the process id -1 stands for every process of the user. The first `-1` can also be the signal
@@ -123,8 +184,10 @@ pub(super) fn everyone(args: &[String]) -> Check {
 /// `pgrep PATTERN | xargs kill`: the pgrep pattern is a kill pattern.
 pub(super) fn pipe(cmd: &Cmd<'_>, next: Option<&Cmd<'_>>, typed: &str) -> Check {
     let feeds_kill = next.is_some_and(|n| n.head == "xargs" && strs(n.args).any(|a| a == "kill"));
-    match target(cmd) {
-        Some(t) if cmd.head == "pgrep" && feeds_kill => matches(&t, typed),
+    match call(cmd) {
+        Some(call) if cmd.head == "pgrep" && feeds_kill => {
+            call.targets.iter().try_for_each(|target| matches(target, typed))
+        }
         _ => Ok(()),
     }
 }

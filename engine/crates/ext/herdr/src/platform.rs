@@ -4,11 +4,15 @@
 //! on the file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Atomic replace of `dir/file`: write `<file>.<pid>.tmp`, then rename it over the target, so a reader never sees a
-/// half-written record.
+/// Writes of pane files made in this process, for their temp names.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Atomic replace of `dir/file`: write `<file>.<pid>.<write>.tmp`, then rename it over the target, so a reader never
+/// sees a half-written record and two writers never share a temp file.
 pub(crate) fn write_pane_file(dir: &Path, file: &str, pid: u32, contents: &str) {
     let _ = write_atomic(dir, file, pid, contents);
 }
@@ -16,9 +20,35 @@ pub(crate) fn write_pane_file(dir: &Path, file: &str, pid: u32, contents: &str) 
 fn write_atomic(dir: &Path, file: &str, pid: u32, contents: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join(file);
-    let tmp = dir.join(format!("{file}.{pid}.tmp"));
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{file}.{pid}.{write}.tmp"));
     fs::write(&tmp, contents)?;
     fs::rename(&tmp, &path)
+}
+
+/// [`write_pane_file`] for what only the user may read: the file, and the directory if it is made here.
+pub(crate) fn write_private_file(dir: &Path, file: &str, pid: u32, contents: &str) {
+    let _ = write_private(dir, file, pid, contents);
+}
+
+fn write_private(dir: &Path, file: &str, pid: u32, contents: &str) -> io::Result<()> {
+    let mut make = fs::DirBuilder::new();
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    make.recursive(true).create(dir)?;
+    let tmp = dir.join(format!("{file}.{pid}.tmp"));
+    // One left by a crash may have another mode.
+    let _ = fs::remove_file(&tmp);
+    options
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?
+        .write_all(contents.as_bytes())?;
+    fs::rename(&tmp, dir.join(file))
 }
 
 /// Removes `dir/file`. A missing file is not an error.
@@ -144,4 +174,36 @@ pub(crate) fn process(pid: u32) -> Process {
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     Process::Running { image }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    /// How many of 300 writes of `text` to the pane file in `dir` failed.
+    fn failed_writes(dir: &Path, start: &Barrier, text: &str) -> usize {
+        start.wait();
+        (0..300)
+            .filter(|_| write_atomic(dir, "a.json", 7, text).is_err())
+            .count()
+    }
+
+    /// Two threads of one process writing one pane file: with the pid alone in the temp name, one rename found the other's
+    /// temp file gone.
+    #[test]
+    fn two_writes_of_one_pane_file_at_once_both_succeed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (start, path) = (Barrier::new(2), dir.path());
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| failed_writes(path, &start, "one"));
+            let two = scope.spawn(|| failed_writes(path, &start, "two"));
+            assert_eq!(one.join().expect("writer"), 0, "a write failed");
+            assert_eq!(two.join().expect("writer"), 0, "a write failed");
+        });
+        let left = fs::read_to_string(path.join("a.json")).expect("the file");
+        assert!(left == "one" || left == "two", "{left:?}");
+        assert_eq!(fs::read_dir(path).expect("dir").count(), 1, "no temp file is left");
+    }
 }

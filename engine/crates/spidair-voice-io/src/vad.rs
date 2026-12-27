@@ -296,8 +296,7 @@ mod p3_red {
     }
 
     #[test]
-    fn vm14_twenty_seconds_of_talk_gives_two_utterances_first_ends_at_18s() {
-        // 20 s of voiced frames: the first utterance is capped at 18 s and the rest starts the next one.
+    fn vm14_talk_past_the_ten_minute_cap_gives_two_utterances_first_ends_at_the_cap() {
         // 10 min and 2 s of talk, in 32 ms frames.
         let frames = vec![true; 18_813];
         let decisions = run(SILENCE_MS, &frames);

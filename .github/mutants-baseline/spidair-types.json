@@ -1,9 +1,9 @@
 {
   "crate": "spidair-types",
-  "score": 99.4,
-  "caught": 638,
-  "missed": 4,
-  "timeout": 6,
-  "unviable": 47,
-  "run": "51609560415"
+  "score": 100.0,
+  "caught": 731,
+  "missed": 0,
+  "timeout": 5,
+  "unviable": 54,
+  "run": "52085080554"
 }

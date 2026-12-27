@@ -128,7 +128,10 @@ def write_changed_diff(path):
 
 
 def list_mutants(args):
-    out = subprocess.run(["cargo", "mutants", "--list", *args], check=True, capture_output=True, text=True, cwd=ENGINE).stdout
+    # Without colour: dtolnay/rust-toolchain sets CARGO_TERM_COLOR=always, and a coloured name matches no exclusion (run 52085080554
+    # called 16 of them stale).
+    out = subprocess.run(["cargo", "mutants", "--list", *args], check=True, capture_output=True, text=True, cwd=ENGINE,
+                         env={**os.environ, "CARGO_TERM_COLOR": "never"}).stdout
     return [line for line in out.splitlines() if line.strip()]
 
 
@@ -318,6 +321,40 @@ def shard_command(args, shard, shards, out):
             "--no-shuffle", "--in-place", "--test-tool", "nextest", "--timeout-multiplier", "3", "--output", str(out)]
 
 
+# Programs the workspace build makes beside the engine and that tests of a crate start. A build of that crate alone does not make them: the
+# test of the PDF tab then fails the baseline of every shard (runs 52011664178 and 52023857986), and those of the fake MCP server skip, so
+# that their mutants survive.
+HELPERS = {"spidair": ("spidair-pdf", "spidair-mcp")}
+
+
+def helper_command(crate, engine=None):
+    """The cargo command that builds the helpers of `crate`'s tests, or None. A tree from before a helper existed has no such package."""
+    packages = [p for p in HELPERS.get(crate, ()) if ((engine or ENGINE) / "crates" / p / "Cargo.toml").is_file()]
+    return ["cargo", "build", "--locked", "--bins", *(a for p in packages for a in ("-p", p))] if packages else None
+
+
+# The tests of these crates run in a PID namespace of their own: a mutant of code that kills process trees can signal every process of the
+# user, the runner's agent among them (run 51976541766: the runner of spidair-proctree was lost twice, and nothing of it was measured).
+OWN_PIDS = ("spidair-proctree",)
+# The target runner of those tests (cargo splits the variable at spaces and knows no quoting, hence a script). `sh` stays process 1 of the
+# namespace, which takes no signal, and the test is its child with the usual handling of signals.
+OWN_PIDS_RUNNER = """#!/bin/sh
+exec unshare --user --map-current-user --pid --fork --mount-proc --kill-child sh -c '"$@"; exit $?' sh "$@"
+"""
+
+
+def shard_environment(crate, scratch):
+    """The environment of a shard's tests. A failed test is tried once more: a flaky one would fail the run without a mutant, or count as
+    having caught a mutant."""
+    env = {**os.environ, "NEXTEST_RETRIES": "1"}
+    if crate in OWN_PIDS and sys.platform == "linux":
+        runner = pathlib.Path(scratch) / "own-pids.sh"
+        runner.write_text(OWN_PIDS_RUNNER)
+        runner.chmod(0o755)
+        env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"] = str(runner)
+    return env
+
+
 def contained(argv, on_runner, memory="11G"):
     """argv in a scope with a memory limit, on a GitHub runner (16 GB). A mutant that makes a loop push without end fills the machine within a
     test's time limit, and the runner is lost with all results of its shard. In the scope the kernel kills the largest process of the
@@ -338,15 +375,17 @@ def run():
         diff = pathlib.Path(os.environ["RUNNER_TEMP"]) / "changed.diff"
         write_changed_diff(diff)
     args, _, _ = with_linux_code_only(selection(label, load_baselines(), diff, os.environ.get("REGEX", "")))
+    if helpers := helper_command(label):
+        print(" ".join(helpers), flush=True)
+        subprocess.run(helpers, cwd=ENGINE, check=True)
     # `timeout` and a log file, not a pipe: a test child that keeps an output pipe open would hold a pipe's reader past every
     # limit (subagents 0/5, run 49112537926).
     argv = shard_command(args, shard, shards, out)
     argv = contained(argv, os.environ.get("GITHUB_ACTIONS") == "true")
     print(" ".join(argv), flush=True)
-    # A failed test is tried once more: a flaky one would fail the run without a mutant, or count as having caught a mutant.
     with log.open("wb") as sink:
         code = subprocess.run(argv, cwd=ENGINE, stdout=sink, stderr=subprocess.STDOUT, check=False,
-                              env={**os.environ, "NEXTEST_RETRIES": "1"}).returncode
+                              env=shard_environment(label, os.environ["RUNNER_TEMP"])).returncode
     print("\n".join(log.read_text(errors="replace").splitlines()[-300:]), flush=True)
     # 2: a mutant was missed, 3: one timed out. Those are results. Anything else is a failure of the run itself.
     sys.exit(0 if code in (0, 2, 3) else code)

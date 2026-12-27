@@ -4,7 +4,7 @@
 //! nothing there. On Windows, `taskkill /T` reaches the live part of a tree, but not a grandchild whose parent has
 //! already exited. A Job Object with `KILL_ON_JOB_CLOSE` reaches those too. On any other platform it is a no-op.
 //!
-//! The crate also owns the Win32 process FFI, so `pid_alive` (Windows only) lives here beside it: it tells a live
+//! The crate also owns the Win32 process FFI, so `pid_alive` lives here beside it: it tells a live
 //! process from a stale pid, which is what keeps a crashed run's worktree lock from being honoured forever.
 
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
@@ -34,6 +34,18 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
 
 #[cfg(windows)]
 pub use win::pid_alive;
+
+/// Whether the process `pid` exists. A pid that cannot be probed counts as alive.
+#[cfg(unix)]
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
 
 /// Reads the environment variable `key` and removes it from this process's environment, so the children this process
 /// starts do not inherit it. Call it at the start of `main`, before any thread exists: removing a variable races with
@@ -318,6 +330,16 @@ mod tests {
         assert!(!env.contains(&prefix), "a child sees none of them: {env}");
         assert!(env.contains(&other), "a child keeps the other name");
         assert!(take_env_prefix(&prefix).is_empty(), "taken once: nothing is left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_is_alive_until_it_was_waited_for() {
+        assert!(pid_alive(std::process::id()));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(!pid_alive(child.id()));
+        assert!(pid_alive(u32::MAX), "no pid that can be asked about: taken as alive");
     }
 
     /// Whether `pid` is a live process (a zombie has ended, so it does not count).

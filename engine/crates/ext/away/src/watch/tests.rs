@@ -47,7 +47,12 @@ fn files_reports_the_modification_time_in_epoch_milliseconds() {
     fs::write(root.path().join("a.txt"), "a").expect("write");
     let found = files(root.path(), None);
     assert_eq!(found.len(), 1);
-    assert!(found[0].mtime > 1.6e12, "epoch ms, got {}", found[0].mtime);
+    // 1.6e12 ms is 2020, 1e14 ms is the year 5138: seconds and microseconds both fall outside.
+    assert!(
+        found[0].mtime > 1.6e12 && found[0].mtime < 1e14,
+        "epoch ms, got {}",
+        found[0].mtime
+    );
     assert_eq!(found[0].path, root.path().join("a.txt"));
 }
 
@@ -82,15 +87,34 @@ fn tail_of_a_missing_file_is_empty() {
 fn git_heads_of_a_repo_are_its_branch_heads_sorted_and_joined() {
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q"]);
-    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "first"]);
-    git(dir.path(), &["branch", "side"]);
+    let mut commits: Vec<String> = ["one", "two", "three"]
+        .into_iter()
+        .map(|message| {
+            git(dir.path(), &["commit", "-q", "--allow-empty", "-m", message]);
+            let head = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["rev-parse", "HEAD"])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&head.stdout).trim().to_string()
+        })
+        .collect();
+    // The default branch stays on the last commit. Branches whose names run against the ids: git lists by name.
+    let last = commits[2].clone();
+    commits.sort_unstable_by(|a, b| b.cmp(a));
+    for (name, id) in ["a", "b", "c"].into_iter().zip(&commits) {
+        git(dir.path(), &["branch", name, id]);
+    }
     let repo = dir.path().to_string_lossy().into_owned();
-
     let heads = git_heads(&repo).expect("a readable repo has heads");
-    let ids: Vec<&str> = heads.split(',').collect();
-    assert_eq!(ids.len(), 2, "one id per branch: {heads}");
-    assert!(ids.windows(2).all(|w| w[0] <= w[1]), "sorted: {heads}");
-    assert_eq!(ids[0], ids[1], "both branches point at the one commit");
+    let mut expected = commits.clone();
+    expected.push(last);
+    expected.sort_unstable();
+    assert_eq!(heads, expected.join(","), "one id per branch, sorted");
 }
 
 #[test]

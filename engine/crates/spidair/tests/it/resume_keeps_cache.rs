@@ -512,4 +512,15 @@ fn assert_mid_convo_upgrade(first: &Value, saved_messages: &[Value], messages: &
         without_cache_control(&messages[2]),
         "message 1 of origin/main's last request"
     );
+    // Every saved message, in order, once the effort markers (the one addition between them) are taken out.
+    let is_effort_marker =
+        |m: &&Value| m["role"] == "system" && m["content"] == json!([]) && m.get("output_config").is_some();
+    let kept: Vec<Value> = messages
+        .iter()
+        .filter(|m| !is_effort_marker(m))
+        .take(saved_messages.len())
+        .map(without_cache_control)
+        .collect();
+    let saved: Vec<Value> = saved_messages.iter().map(without_cache_control).collect();
+    assert_eq!(kept, saved, "the saved messages are the prefix of the resumed request");
 }

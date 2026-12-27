@@ -12,6 +12,7 @@
 //! - One session of this machine at a time has the microphone (`voice-owner.json` in the agent directory): two sessions that
 //!   listen would both act on one sentence.
 
+use ext_voice::{Act as ControlAct, Control, decide};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
@@ -121,6 +122,13 @@ impl Link {
 
     fn notice(&self, text: &str) {
         self.show(SpeechEvent::Notice(text.to_owned()));
+    }
+
+    /// Sends `command` to the session's command loop, unless it has ended.
+    fn command(&self, command: AppCommand) {
+        if let Some(commands) = self.commands.upgrade() {
+            commands.send(command).ok();
+        }
     }
 }
 
@@ -533,6 +541,8 @@ impl Live {
                 Act::Stop { generation } => self.helper.send(&Command::Stop { generation }),
                 Act::Show(event) => self.link.show(event),
                 Act::Send(text) => self.send_prompt(&text),
+                Act::Command(control) => self.control(control, Instant::now()),
+                Act::Open(name) => self.open_view(name),
                 Act::Distrust => self.helper.send(&Command::DistrustCanceller),
                 Act::Log(line) => log(&line),
             }
@@ -616,6 +626,48 @@ impl Live {
         false
     }
 
+    /// Carries out a control phrase: decided from the state of the run, with no model call.
+    fn control(&mut self, control: Control, now: Instant) {
+        let state = self.talk.run_state(!self.link.agent.is_idle(), self.speed, now);
+        let mut acts = Vec::new();
+        for act in decide(control, &state) {
+            match act {
+                ControlAct::StopSpeech => self.talk.hush(&mut acts),
+                ControlAct::AbortRun => self.link.command(AppCommand::Abort),
+                // A question on screen is answered through its own path; the phrases never see one.
+                ControlAct::DenyQuestion => {}
+                ControlAct::Say(line) => self.talk.say_line(line, now, &mut acts),
+                ControlAct::Notice(text) => self.link.notice(&text),
+                // The panel's speed chip says it, and the next sentence is heard at it.
+                ControlAct::SetSpeed(quarters) => {
+                    self.speed = f64::from(quarters) / 4.0;
+                    self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
+                }
+                ControlAct::SetProgress(every) => {
+                    self.talk.set_progress(every);
+                    let said = every.map_or_else(
+                        || "All right, no progress words.".to_owned(),
+                        |every| format!("All right, progress every {every} seconds."),
+                    );
+                    self.talk.say_line(said, now, &mut acts);
+                }
+            }
+        }
+        self.run(acts);
+    }
+
+    /// Shows the side view a navigation phrase named.
+    fn open_view(&mut self, name: String) {
+        // The answer is for the model's tool; a spoken phrase sees the view open.
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let request = UiRequest::OpenView {
+            name,
+            by_operator: true,
+            reply,
+        };
+        self.link.ui.send(request).ok();
+    }
+
     /// Sends the user's words as a prompt (a steer while the agent runs).
     fn send_prompt(&mut self, text: &str) {
         let noted = self.note_queued
@@ -640,9 +692,7 @@ impl Live {
                 "steer"
             }
         ));
-        if let Some(commands) = self.link.commands.upgrade() {
-            commands.send(command).ok();
-        }
+        self.link.command(command);
     }
 
     /// A helper fault: its kind names the failure (the detail is the helper's and is not shown). True when voice turns off.
@@ -697,6 +747,7 @@ impl Live {
                 }
             }
             AgentEvent::ToolExecutionStart { tool_name, .. } => self.talk.tool_start(tool_name, now, &mut acts),
+            AgentEvent::ToolExecutionEnd { .. } => self.talk.tool_end(),
             AgentEvent::RequestWait { wait } if wait.reason != WaitReason::Unavailable => {
                 self.talk.held_up(true, now, &mut acts);
             }

@@ -137,6 +137,8 @@ mod tests {
             Some(PathBuf::from("/d/chapters/a.tex"))
         );
         assert_eq!(tex_source("Input:1:/x/fig.pdf\n", Path::new("/d")), None);
+        let two = "Input:1:/x/main.tex\nInput:2:/x/chapter.tex\n";
+        assert_eq!(tex_source(two, Path::new("/d")), Some(PathBuf::from("/x/main.tex")));
     }
 
     #[test]
@@ -185,9 +187,22 @@ mod tests {
     #[test]
     fn a_pdf_without_a_synctex_file_has_no_source_reference() {
         let dir = tempfile::tempdir().expect("a temp dir");
+        let pdf = dir.path().join("thesis.pdf");
+        // The source is there and holds the quote: only the SyncTeX file is missing.
+        fs::write(
+            dir.path().join("thesis.tex"),
+            "\\section{Results}\nEnergy per request falls\n",
+        )
+        .expect("written");
+        assert_eq!(reference_for(&pdf, "Energy per request"), None);
+        let file = fs::File::create(dir.path().join("thesis.synctex.gz")).expect("created");
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(b"SyncTeX Version:1\nInput:1:thesis.tex\n")
+            .expect("written");
+        enc.finish().expect("finished");
         assert_eq!(
-            reference_for(&dir.path().join("thesis.pdf"), "Energy per request"),
-            None
+            reference_for(&pdf, "Energy per request"),
+            Some("thesis.tex:2".to_owned())
         );
     }
 }

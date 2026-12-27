@@ -13,6 +13,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use spidair_tui::Theme;
 use spidair_tui::app::App;
+use spidair_tui::overlay::Overlay;
+use spidair_tui::overlay::login::LoginPanel;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message, StopReason, ToolOutput, UserMessage};
 
 const WIDTH: u16 = 100;
@@ -160,7 +162,12 @@ fn the_bar_takes_the_typed_keys() {
     assert_eq!(app.editor_mut().text(), "draft");
     // Ctrl+O would expand the tools; here it is swallowed and the query keeps its text.
     key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
-    assert!(screen(&mut app).contains("1/2"));
+    let shown = screen(&mut app);
+    assert!(shown.contains("1/2"), "{shown}");
+    assert!(
+        !shown.contains("Tool output:"),
+        "ctrl+o did not reach the app:\n{shown}"
+    );
 }
 
 #[test]
@@ -296,7 +303,11 @@ fn a_match_in_a_collapsed_call_widens_it() {
     key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
     type_text(&mut app, "buried", now);
     let widened = screen(&mut app);
-    assert!(widened.contains("buried"), "the current match widened it:\n{widened}");
+    // The whole output line: the bar's own query field holds "buried" too.
+    assert!(
+        widened.contains("line 4 holds the buried word"),
+        "the current match widened it:\n{widened}"
+    );
     assert!(widened.contains("1/1"));
 }
 
@@ -338,6 +349,12 @@ fn the_buttons_take_a_click() {
     assert!(bar_row(&mut app).contains("2/2"), "v: the next match");
     press(&mut app, x("^"), now);
     assert!(bar_row(&mut app).contains("1/2"), "^: the previous match");
+    // Column 0 is the bar's icon: no button.
+    press(&mut app, 0, now);
+    assert!(
+        bar_row(&mut app).contains("1/2"),
+        "a press beside the buttons is swallowed"
+    );
     press(&mut app, x("Done"), now);
     assert!(!screen(&mut app).contains("1/2"), "Done closes the bar");
 }
@@ -363,4 +380,78 @@ fn ctrl_f_in_the_edit_pane_searches_the_open_file() {
     assert!(bar_row(&mut app).contains("2/2"));
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
     assert!(!screen(&mut app).contains("2/2"));
+}
+
+/// A paste while the bar has the keys is the query's, its line ends as spaces: it used to go into the prompt.
+#[test]
+fn a_paste_goes_into_the_query() {
+    let (mut app, now) = needle_app();
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    app.handle_terminal(Event::Paste("needle\r".into()), now);
+    assert!(bar_row(&mut app).contains("needle"), "{}", bar_row(&mut app));
+    assert!(
+        bar_row(&mut app).contains("1/"),
+        "it is searched: {}",
+        bar_row(&mut app)
+    );
+    assert_eq!(app.editor_mut().text(), "", "nothing reaches the prompt");
+}
+
+/// The bar opened from a file being edited: the paste is the query's and the file is not changed.
+#[test]
+fn a_paste_into_the_query_does_not_edit_the_open_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "alpha\nbeta needle\n").expect("write");
+    let mut app = App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf());
+    let now = Instant::now();
+    let _ = buffer(&mut app, WIDTH, HEIGHT);
+    type_text(&mut app, &format!("/edit {}", path.display()), now);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+    wait_for(&mut app, "beta needle");
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    app.handle_terminal(Event::Paste("needle".into()), now);
+    assert!(bar_row(&mut app).contains("1/1"), "{}", bar_row(&mut app));
+    let shown = screen(&mut app);
+    assert_eq!(
+        shown.matches("needle").count(),
+        2,
+        "the query and the file's own:\n{shown}"
+    );
+}
+
+/// A query wider than its field shows the part the caret is in, and the caret is on its cell.
+#[test]
+fn a_long_query_scrolls_with_its_caret() {
+    let (mut app, now) = needle_app();
+    key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL, now);
+    type_text(&mut app, &format!("start{}", "abcdefghij".repeat(12)), now);
+    type_text(&mut app, "TAIL", now);
+    assert!(bar_row(&mut app).contains("TAIL"), "{}", bar_row(&mut app));
+    key(&mut app, KeyCode::Home, KeyModifiers::NONE, now);
+    let row = bar_row(&mut app);
+    assert!(row.contains("start") && !row.contains("TAIL"), "{row}");
+}
+
+/// A panel open in front of the file being edited takes its own paste: the unsaved buffer behind it does not.
+#[test]
+fn a_paste_reaches_the_open_file_only_with_no_panel_in_front() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "alpha\n").expect("write");
+    let mut app = App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf());
+    let now = Instant::now();
+    let _ = buffer(&mut app, WIDTH, HEIGHT);
+    type_text(&mut app, &format!("/edit {}", path.display()), now);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+    wait_for(&mut app, "alpha");
+    key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
+    app.handle_terminal(Event::Paste("pasted-once ".into()), now);
+    assert!(screen(&mut app).contains("pasted-once alpha"), "{}", screen(&mut app));
+    app.open_overlay(Overlay::Login(LoginPanel::new(&[], &[])));
+    app.handle_terminal(Event::Paste("behind".into()), now);
+    app.open_overlay(Overlay::Login(LoginPanel::new(&[], &[])));
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
+    assert!(!screen(&mut app).contains("behind"), "{}", screen(&mut app));
 }

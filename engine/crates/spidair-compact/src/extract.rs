@@ -266,10 +266,14 @@ impl Walk {
                     Some(Item::Assistant { text: q, .. }) if q.trim_end().ends_with('?') => Some(question(q)),
                     _ => None,
                 };
-                if let Some(q) = asked {
+                let mut cut_answer = false;
+                if let Some(q) = &asked {
                     let body = cut(text, INSTRUCTION_ENTRY_TOKENS, *n);
+                    cut_answer = body != *text;
                     self.instructions.push(format!("(Q: {q}) A: {body} (#{n})"));
-                } else if is_instruction(text) {
+                }
+                // A long answer is cut to its start: a rule further on is kept as any other message's would be.
+                if (asked.is_none() || cut_answer) && is_instruction(text) {
                     self.instructions.push(format!("{} (#{n})", rule_text(text, *n)));
                 }
             }
@@ -1039,6 +1043,24 @@ pub(crate) mod tests {
         assert_eq!(commit(heredoc, "").as_deref(), Some("docs: c"));
         assert_eq!(commit("git log", "[x abc1234] y"), None);
         assert_eq!(commit("git commit -F msg.txt", "nothing"), None);
+    }
+
+    /// An answer longer than its cap is cut to its start. A rule further on is kept, as it would be in any message.
+    #[test]
+    fn a_long_answer_keeps_its_rules() {
+        let long = format!("{}Never push to main.", "The design is fine as it stands. ".repeat(10));
+        let s = fresh(&[said("Shall I continue?"), user(&long)]);
+        assert_eq!(s.instructions.len(), 2, "{:?}", s.instructions);
+        assert!(s.instructions[0].starts_with("(Q: Shall I continue?) A: The design"));
+        assert!(
+            s.instructions[1].contains("Never push to main."),
+            "{:?}",
+            s.instructions
+        );
+        let plain = fresh(&[said("Shall I continue?"), user(&"It is fine. ".repeat(30))]);
+        assert_eq!(plain.instructions.len(), 1, "{:?}", plain.instructions);
+        let short = fresh(&[said("Shall I?"), user("Yes, never push to main.")]);
+        assert_eq!(short.instructions.len(), 1, "{:?}", short.instructions);
     }
 
     #[test]

@@ -216,6 +216,8 @@ pub struct PdfView {
     marks: Marks,
     /// Why the notes file does not read, when it does not: it is then not written either.
     notes_error: Option<String>,
+    /// Why the last save was refused: the one message that a new read of the changed file does not take away.
+    refused: Option<String>,
     /// The notes file as it was read, until the helper has said which marks are in the PDF.
     noted: Option<highlight::Notes>,
     /// The shapes button: the shape a drag draws, and the menu.
@@ -307,6 +309,7 @@ impl PdfView {
             marks: Marks::default(),
             notes_error: None,
             noted: None,
+            refused: None,
             shapes: Shapes::default(),
             drag: None,
             typing: None,
@@ -747,13 +750,18 @@ impl PdfView {
             let h = layout.slots[page].rows * u32::from(layout.cell.1);
             // A window over the helper's limits (a very long page, a high zoom) is drawn smaller and stretched.
             let small = layout::render_factor(w, h);
+            // The width is cut to whole pixels, so the factor is taken from that width: else the picture comes out taller
+            // than the page's rows, and marks land beside the text.
+            let narrow = layout::shrunk(w, small).max(1);
+            #[expect(clippy::cast_possible_truncation, reason = "a factor from 0 to 1: an f32 holds it")]
+            let small = (f64::from(narrow) / f64::from(w.max(1))) as f32;
             let request = Request::Render {
                 path: path.clone(),
                 page: u32::try_from(page).unwrap_or(0),
                 scale: scale * small,
                 x: layout::shrunk(key.pan, small),
                 y: 0,
-                w: layout::shrunk(w, small),
+                w: narrow,
                 h: layout::shrunk(h, small),
                 annots: Vec::new(),
                 marks: Vec::new(),
@@ -1193,9 +1201,10 @@ impl PdfView {
         if busy || self.stamp.is_some_and(|old| old == stamp) {
             return false;
         }
-        let said = self.error.take();
+        // Why a save was refused (the file changed, say) stays until the next key. Any other message is of the file as it
+        // was: a half written file that does not read, above all.
+        let said = self.error.take().filter(|e| self.refused.as_ref() == Some(e));
         self.read_document(&path);
-        // What was said before (a save that was refused because the file changed, say) stays until the next key.
         self.error = said.or_else(|| self.error.take());
         true
     }
@@ -2400,11 +2409,13 @@ mod coverage_tests {
             Rect::default(),
             wheel
         ));
+        assert_eq!(view.pan, PAN_CELLS * u32::from(cell_px().0));
         assert!(view.on_mouse(
             mouse(MouseEventKind::ScrollLeft, 5, 5, KeyModifiers::NONE),
             Rect::default(),
             wheel
         ));
+        assert_eq!(view.pan, 0);
         assert!(!view.on_mouse(
             mouse(MouseEventKind::Moved, 5, 5, KeyModifiers::NONE),
             Rect::default(),
@@ -2433,16 +2444,43 @@ mod coverage_tests {
 
     #[test]
     fn a_page_scrolled_out_of_the_column_is_taken_off_the_screen() {
-        let mut view = with_pages();
-        view.set_image_caps(ImageMode::Off, Caps::default());
-        let key = view.key_for(0, 38, cell_px());
-        view.install(key, 1.0, b"x".to_vec());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 80, image::Rgb([250, 250, 248]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("a PNG");
+        let caps = Caps {
+            kitty: true,
+            sixel: false,
+            color: true,
+            truecolor: true,
+        };
+        let mut view = PdfView::new();
+        view.set_image_caps(ImageMode::On, caps);
+        view.open_test_document(Path::new("/t/thesis.pdf"), 2, png.into_inner());
+        // The picture is decoded on its own thread.
+        let start = Instant::now();
+        let shown = loop {
+            paint(&mut view, 40, 12);
+            let written = String::from_utf8_lossy(&view.take_kitty_write().unwrap_or_default()).into_owned();
+            if written.contains("a=p,") {
+                break written;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "the first page is placed");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let id = shown
+            .split("a=p,i=")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .expect("the placed image");
         view.top = 60;
         paint(&mut view, 40, 12);
-        assert_eq!(view.take_kitty_write(), None, "a text image leaves no escape behind");
-        assert!(!view.take_full_repaint());
+        let written = String::from_utf8_lossy(&view.take_kitty_write().unwrap_or_default()).into_owned();
+        assert!(
+            written.contains(&format!("a=d,d=i,i={id},")),
+            "the first page's placement is removed: {written:?}"
+        );
         view.hide_images();
-        assert_eq!(view.take_kitty_write(), None);
     }
 
     #[test]
@@ -2508,6 +2546,13 @@ mod coverage_tests {
             view.deadline_shown(Instant::now(), true).is_none(),
             "nothing to poll for"
         );
+        // A worker to ask: the next draws leave the page alone until its view changes.
+        view.worker = Some(Worker::spawn(PathBuf::from("/no/such/helper")));
+        paint(&mut view, 40, 12);
+        assert!(!view.asked.contains_key(&0), "the same view is not asked for again");
+        view.zoom = 150;
+        paint(&mut view, 40, 12);
+        assert!(view.asked.contains_key(&0), "another zoom is");
     }
 
     #[test]
@@ -2769,6 +2814,16 @@ mod pen_tests {
         paint(&mut view, 40, 12);
         assert!(view.on_key(typed('p')));
         drag_a_stroke(&mut view);
+        // A second stroke well below, which the eraser does not touch.
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), 5, 8),
+            (MouseEventKind::Drag(MouseButton::Left), 9, 9),
+            (MouseEventKind::Up(MouseButton::Left), 9, 9),
+        ] {
+            assert!(view.on_mouse(mouse(kind, column, row), Rect::default(), Wheel::default()));
+        }
+        assert_eq!(view.marks.all().len(), 2);
+        let far = view.marks.all()[1].id.clone();
         assert!(view.on_key(typed('e')));
         assert!(view.on_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), 6, 2),
@@ -2780,7 +2835,8 @@ mod pen_tests {
             Rect::default(),
             Wheel::default()
         ));
-        assert!(view.marks.all().is_empty(), "the eraser on the stroke removes it");
+        let left: Vec<&str> = view.marks.all().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(left, [far.as_str()], "only the stroke under the eraser is removed");
     }
 
     #[test]
@@ -2826,6 +2882,8 @@ mod pen_tests {
         view.picker_open = false;
         assert!(view.on_key(typed('x')), "x with the picker closed is the export key");
         assert_eq!(view.hex_entry, None, "the export does not type a colour");
+        // No helper runs here, so the export that was asked for says so.
+        assert_eq!(view.error(), Some("no PDF is open"));
     }
 
     #[test]

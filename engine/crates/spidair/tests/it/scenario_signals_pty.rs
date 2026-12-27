@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use spidair_testkit::mock_anthropic::Reply;
 
-use crate::interactive_pty::{Harness, MODEL, Term};
+use crate::interactive_pty::{Harness, MODEL, Term, wait_for_requests};
 
 /// How long the app may take to exit after a signal.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
@@ -116,6 +116,9 @@ fn stop_run(sig: &str, expect: u32, after_stream_starts: bool) {
     term.type_line("write the long answer");
     if after_stream_starts {
         term.wait_for("streamed words");
+    } else {
+        // The request is the sign that the app has taken the submit; a signal before that has nothing to save.
+        wait_for_requests(&h.mock, 1);
     }
     signal(&term, sig);
     let code = wait_exit(&mut term);
@@ -124,6 +127,13 @@ fn stop_run(sig: &str, expect: u32, after_stream_starts: bool) {
         "SIG{sig} (stream started: {after_stream_starts}) exits with {expect}, got {code}"
     );
     assert_sessions_valid(&h);
+    let files = session_files(&h);
+    assert_eq!(files.len(), 1, "one session file after SIG{sig}: {files:?}");
+    let saved = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(
+        saved.contains("write the long answer"),
+        "the submitted prompt is not in the session after SIG{sig}:\n{saved}"
+    );
     assert_terminal_restored(&term.raw());
     assert!(!term.raw().contains("panicked"), "a panic on the terminal on SIG{sig}");
     let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap_or_default();

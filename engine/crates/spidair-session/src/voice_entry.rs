@@ -25,8 +25,7 @@ pub fn is_spoken(message: &UserMessage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Session;
-    use serde_json::Value;
+    use crate::{Entry, Session};
     use spidair_types::Message;
 
     /// VM-112: a spoken prompt is stored in the session file as a user entry carrying the marker, a typed prompt is not,
@@ -47,18 +46,19 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"voice\""), "the marker is in the session file: {text}");
         let reopened = Session::open(&path).unwrap();
-        let messages: Vec<Value> = reopened
+        let read: Vec<(String, bool)> = reopened
             .entries()
             .unwrap()
-            .iter()
-            .filter_map(|e| serde_json::to_value(e).ok())
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(m) => match m.message {
+                    Message::User(u) => Some((u.content.text(), is_spoken(&u))),
+                    _ => None,
+                },
+                _ => None,
+            })
             .collect();
-        let spoken = messages
-            .iter()
-            .filter(|v| v.to_string().contains("check the pods"))
-            .count();
-        assert_eq!(spoken, 1, "the spoken prompt is one entry: {messages:?}");
-        assert_eq!(json!(VOICE_MARKER), json!("voice"));
+        assert_eq!(read, [("check the pods".to_owned(), true), ("typed".to_owned(), false)]);
     }
 
     /// VM-112: a spoken prompt is read back as spoken, a typed one as not.

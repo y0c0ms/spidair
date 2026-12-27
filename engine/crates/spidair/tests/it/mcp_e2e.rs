@@ -265,8 +265,8 @@ async fn mcp_refresh_prints_the_name_and_count_only() {
     configure(&env, &server, &[]);
     let out = env.spidair(&["mcp", "refresh", "fake"]);
     assert!(out.success, "{}", out.stderr);
-    let line = out.stdout.trim_end();
-    assert!(line.starts_with("fake: ") && line.ends_with(" tools"), "{line}");
+    // The fake server offers five tools. No tool name is printed.
+    assert_eq!(out.stdout.trim_end(), "fake: 5 tools");
     assert!(!out.stdout.contains(MARKER) && !out.stderr.contains(MARKER));
     let missing = env.spidair(&["mcp", "refresh", "nope"]);
     assert!(!missing.success);

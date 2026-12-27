@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-use crate::component::Component;
+use crate::component::{Component, Handled};
 use crate::overlay::{Overlay, Panel, PanelOutcome};
 use crate::prompt_frame::icons::Glyphs;
 use crate::theme::Theme;
@@ -186,9 +186,13 @@ impl App {
     }
 
     /// Pasted text while the overlay is open: the panel takes it.
-    pub(super) fn overlay_paste(&mut self, text: &str) -> Option<AppCommand> {
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.handle_paste(text);
+    pub(super) fn overlay_paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
+        if self
+            .overlay
+            .as_mut()
+            .is_some_and(|open| open.handle_paste(text) == Handled::Ignored)
+        {
+            self.not_pasted("this panel takes no text", now);
         }
         self.dirty = true;
         self.overlay_outcome()

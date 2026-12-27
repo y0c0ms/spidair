@@ -368,6 +368,15 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(run(&server, TIMEOUT).await.unwrap(), []);
+        let requests = server.received_requests().await.unwrap();
+        // `host` and `accept-encoding` are the transport's own.
+        let sent: Vec<&str> = requests[0]
+            .headers
+            .keys()
+            .map(reqwest::header::HeaderName::as_str)
+            .filter(|name| !matches!(*name, "host" | "accept-encoding"))
+            .collect();
+        assert_eq!(sent, ["accept"]);
     }
 
     #[tokio::test]
@@ -424,6 +433,16 @@ mod tests {
             .await;
         let hits = run(&server, TIMEOUT).await.unwrap();
         assert_eq!(hits[0].title, "after the retry");
+
+        // A gateway that stays down gets two requests, not more.
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(2)
+            .mount(&down)
+            .await;
+        let err = run(&down, TIMEOUT).await.unwrap_err();
+        assert!(matches!(&err, SearchError::Http(m) if m.contains("502")), "{err}");
     }
 
     #[tokio::test]

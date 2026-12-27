@@ -1,6 +1,7 @@
 //! The browser feed: a background thread runs the browser view client ([`spidair_browser_view::ViewClient`]) on its own
-//! current-thread runtime and hands its events to the UI over a std channel. The UI never waits on the socket: each
-//! tick it takes what has arrived with [`BrowserFeed::drain`], which keeps only the newest frame.
+//! current-thread runtime and hands its events to the UI over a std channel. The UI never waits on the socket and never asks
+//! on a timer: the thread wakes it when something came ([`BrowserFeed::wake_with`]), and the UI takes it with
+//! [`BrowserFeed::drain`]. A browser nobody uses costs nothing.
 //!
 //! The UI sends its commands through the feed: that the browser's own window is watched ([`BrowserFeed::watch_window`]), that
 //! the operator uses it himself ([`BrowserFeed::take_over`]) and that the agent may go on ([`BrowserFeed::resume`]).
@@ -12,8 +13,9 @@
 
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 
-use spidair_browser_view::{DaemonInfo, Error as ViewError, ViewClient, ViewEvent};
+use spidair_browser_view::{DaemonInfo, Error as ViewError, Frame, ViewClient, ViewEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// What the UI asks of the client thread.
@@ -42,7 +44,7 @@ pub enum BrowserRequest {
     /// Mount this feed, replacing any feed already mounted. The column opens when the agent drives the browser.
     Open(BrowserFeed),
     /// The browser runs on this hidden display: the Browser tab shows it.
-    Desk(std::sync::Arc<spidair_desk::Desk>),
+    Desk(Arc<spidair_desk::Desk>),
     /// The hidden display has something new: pixels, a copy, a closed window.
     DeskNews,
     /// Unmount the feed and close the column. The daemon and the agent keep running.
@@ -54,10 +56,15 @@ pub enum BrowserRequest {
     OpenFailed(String),
 }
 
+/// Makes the UI thread look at the feed.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 /// The UI side of the browser view stream. See the [module docs](self).
 pub struct BrowserFeed {
     events: Receiver<ViewEvent>,
     commands: UnboundedSender<FeedCommand>,
+    /// Set once the UI runs; the client thread calls it.
+    wake: Arc<OnceLock<Wake>>,
 }
 
 impl fmt::Debug for BrowserFeed {
@@ -73,18 +80,37 @@ impl BrowserFeed {
     pub fn connect(info: DaemonInfo) -> Self {
         let (event_tx, events) = mpsc::channel();
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let wake: Arc<OnceLock<Wake>> = Arc::default();
+        let waking = Arc::clone(&wake);
         // If the thread cannot start, its closure is dropped with `event_tx`: the feed then reads as ended.
         std::thread::Builder::new()
             .name("browser-feed".to_owned())
-            .spawn(move || run(&info, &event_tx, command_rx))
+            .spawn(move || {
+                let news = || _ = waking.get().map(|wake| wake());
+                run(&info, &event_tx, command_rx, &news);
+                // The end is news too, and the feed reads as ended only once the sender is gone.
+                drop(event_tx);
+                news();
+            })
             .ok();
-        Self { events, commands }
+        Self { events, commands, wake }
     }
 
     /// A feed on existing channels: `events` carries the stream's events, `commands` receives the UI's commands. Dropping
     /// the event sender ends the feed.
     pub fn from_channels(events: Receiver<ViewEvent>, commands: UnboundedSender<FeedCommand>) -> Self {
-        Self { events, commands }
+        Self {
+            events,
+            commands,
+            wake: Arc::default(),
+        }
+    }
+
+    /// Has the client thread call `wake` after each piece of news and at the end. It is called once now, for what came before.
+    /// The first `wake` stays.
+    pub fn wake_with(&self, wake: &Wake) {
+        self.wake.set(Arc::clone(wake)).ok();
+        wake();
     }
 
     /// Takes everything that arrived since the last call, without waiting. Frames are coalesced to the newest one.
@@ -133,7 +159,12 @@ fn view_url(port: u16) -> String {
 }
 
 /// The client thread: connect, then forward events and commands until the stream ends or the feed is dropped.
-fn run(info: &DaemonInfo, events: &Sender<ViewEvent>, mut commands: UnboundedReceiver<FeedCommand>) {
+fn run(
+    info: &DaemonInfo,
+    events: &Sender<ViewEvent>,
+    mut commands: UnboundedReceiver<FeedCommand>,
+    news: &(dyn Fn() + Sync),
+) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return;
     };
@@ -141,7 +172,7 @@ fn run(info: &DaemonInfo, events: &Sender<ViewEvent>, mut commands: UnboundedRec
         let Ok(mut client) = ViewClient::connect(&view_url(info.port), &info.token).await else {
             return;
         };
-        pump(&mut client, events, &mut commands).await;
+        pump(&mut client, events, &mut commands, news).await;
     });
 }
 
@@ -155,8 +186,15 @@ async fn send(client: &ViewClient, command: FeedCommand) -> spidair_browser_view
 }
 
 /// Forwards the client's events to the UI and the UI's commands to the client, until either side is gone. A command the
-/// client refuses (an input with a non-finite coordinate) is dropped; a closed connection ends the pump.
-async fn pump(client: &mut ViewClient, events: &Sender<ViewEvent>, commands: &mut UnboundedReceiver<FeedCommand>) {
+/// client refuses (an input with a non-finite coordinate) is dropped; a closed connection ends the pump. Of a frame the UI
+/// uses the page's address only, so a frame goes on when the address is another one: a moving page wakes nobody.
+async fn pump(
+    client: &mut ViewClient,
+    events: &Sender<ViewEvent>,
+    commands: &mut UnboundedReceiver<FeedCommand>,
+    news: &(dyn Fn() + Sync),
+) {
+    let mut address: Option<String> = None;
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -169,9 +207,17 @@ async fn pump(client: &mut ViewClient, events: &Sender<ViewEvent>, commands: &mu
             }
             item = client.next_event() => match item {
                 Ok(Some(event)) => {
+                    if let ViewEvent::Frame(Frame { url, .. }) | ViewEvent::Nav { url, .. } = &event {
+                        let same = address.as_ref() == Some(url);
+                        if same && matches!(event, ViewEvent::Frame(_)) {
+                            continue;
+                        }
+                        address = Some(url.clone());
+                    }
                     if events.send(event).is_err() {
                         return;
                     }
+                    news();
                 }
                 // Clean close, or a broken stream (the error is not shown; the feed reads as ended).
                 Ok(None) | Err(_) => return,
@@ -183,7 +229,7 @@ async fn pump(client: &mut ViewClient, events: &Sender<ViewEvent>, commands: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidair_browser_view::{CaptionPhase, Frame};
+    use spidair_browser_view::CaptionPhase;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     fn frame(seq: u64) -> ViewEvent {
@@ -347,6 +393,65 @@ mod tests {
         assert!(!news.ended);
         drop(daemon);
         until(&mut feed, |news| news.ended).await;
+    }
+
+    /// Nobody asks the feed on a timer: each piece of news and the end wake the UI, a page that only moves does not, and what
+    /// came before the UI ran is not forgotten.
+    #[tokio::test]
+    async fn news_and_the_end_wake_the_ui_and_a_moving_page_does_not() {
+        use futures::SinkExt as _;
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut feed = BrowserFeed::connect(DaemonInfo {
+            port,
+            token: "tok".to_owned(),
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut daemon = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let (called, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+        let wake: Wake = Arc::new(move || {
+            called.send(()).ok();
+        });
+        feed.wake_with(&wake);
+        wakes.try_recv().expect("once at the start, for what came before");
+        let soon = Duration::from_secs(5);
+        let status = |driving: bool| Message::text(format!(r#"{{"v":1,"type":"status","driving":{driving}}}"#));
+        daemon.send(status(true)).await.unwrap();
+        tokio::time::timeout(soon, wakes.recv())
+            .await
+            .expect("news wakes the UI");
+        assert_eq!(feed.drain().events.len(), 1);
+        for seq in 1..=20 {
+            let frame = format!(
+                r#"{{"v":1,"type":"frame","seq":{seq},"tabId":1,"url":"https://a.test/","title":"","ts":0,"width":1,"height":1,"jpeg":"/9j/4AAQ"}}"#
+            );
+            daemon.send(Message::text(frame)).await.unwrap();
+        }
+        daemon.send(status(false)).await.unwrap();
+        // The client may hand out the status before the picture: only what comes is counted, not its order.
+        let mut told = Vec::new();
+        let mut times = 0;
+        let mut ended = false;
+        let mut daemon = Some(daemon);
+        while !ended {
+            tokio::time::timeout(soon, wakes.recv())
+                .await
+                .expect("each piece of news and the end wake the UI");
+            times += 1;
+            let news = feed.drain();
+            told.extend(news.events);
+            ended = news.ended;
+            daemon = daemon.filter(|_| told.len() < 2);
+        }
+        assert!(daemon.is_none(), "it ended only when the daemon went");
+        let frames = told.iter().filter(|event| matches!(event, ViewEvent::Frame(_))).count();
+        assert_eq!((told.len(), frames), (2, 1), "one address and one status: {told:?}");
+        assert!(
+            times <= 3,
+            "a moving page does not wake the UI for each picture: {times}"
+        );
     }
 
     /// What the feed brings once `ready`, within five seconds.

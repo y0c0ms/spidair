@@ -3,9 +3,13 @@ shards and the comparison with the baselines (no cargo needed).
 Run: python3 -m unittest discover -s tools -p test_mutants.py
 """
 import json
+import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import mutants as m
 
@@ -76,6 +80,16 @@ class Exclusions(unittest.TestCase):
         self.assertEqual([p for p, count in entries if not count], [])
 
 
+    def test_the_mutant_names_are_read_without_colour_where_ci_asks_for_it(self):
+        with tempfile.TemporaryDirectory() as tools:
+            cargo = pathlib.Path(tools) / "cargo"
+            cargo.write_text('#!/bin/sh\n[ "$CARGO_TERM_COLOR" = never ] || printf "\\033[33m"\necho "crates/x.rs:1:1: replace f"\n')
+            cargo.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "CARGO_TERM_COLOR": "always"}):
+                if os.name == "posix":
+                    self.assertEqual(m.list_mutants([]), ["crates/x.rs:1:1: replace f"])
+
+
 class UnbuiltCode(unittest.TestCase):
     def lines(self, source):
         return sorted(m.unbuilt_lines(source)[0])
@@ -122,6 +136,27 @@ class Shards(unittest.TestCase):
         self.assertEqual(m.contained(["cargo"], False), ["cargo"])
 
     PLANNED = [{"crate": "spidair-types", "shard": k, "shards": 2} for k in range(2)]
+
+    def test_the_programs_the_tests_of_spidair_start_are_built_before_its_shard(self):
+        # A build of spidair alone makes neither; the gate's workspace build makes both (crates/spidair/tests/it: ui_tabs_e2e, mcp_e2e).
+        self.assertEqual(m.helper_command("spidair"), ["cargo", "build", "--locked", "--bins", "-p", "spidair-pdf", "-p", "spidair-mcp"])
+        self.assertIsNone(m.helper_command("spidair-agent"))
+        with tempfile.TemporaryDirectory() as older:   # a branch from before the helpers
+            self.assertIsNone(m.helper_command("spidair", pathlib.Path(older)))
+
+    def test_the_tests_of_the_process_killer_run_in_a_pid_namespace_of_their_own(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            runner = m.shard_environment("spidair-proctree", scratch).get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER")
+            self.assertNotIn("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", m.shard_environment("spidair-tools", scratch))
+            if sys.platform != "linux":
+                return
+            self.assertNotIn(" ", runner)   # cargo splits the variable at spaces
+            # A machine that refuses a user namespace cannot show it; there the run fails at its first test instead of reaching outside.
+            if subprocess.run(["unshare", "--user", "--map-current-user", "--pid", "--fork", "true"], capture_output=True).returncode == 0:
+                said = subprocess.run([runner, "sh", "-c", "echo $$ $(ls -d /proc/[0-9]* | wc -l)"], capture_output=True, text=True, check=True)
+                pid, seen = map(int, said.stdout.split())
+                self.assertEqual(pid, 2)
+                self.assertLess(seen, 8, "only the processes of the test are there")
 
     def test_a_shard_is_complete_only_when_every_mutant_has_an_outcome(self):
         done = {"total_mutants": 3, "caught": 1, "missed": 1, "unviable": 1}
@@ -186,15 +221,6 @@ class Workflow(unittest.TestCase):
         conditions = [line.strip() for line in text.splitlines() if line.startswith("    if:")]
         self.assertGreaterEqual(len(conditions), 4)
         self.assertEqual([c for c in conditions if "always()" in c], [])
-
-    def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
-        # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.
-        workflows = m.ENGINE.parent / ".github" / "workflows"
-        gate, shard_file = (workflows / "ci.yml").read_text(), (workflows / "mutants-shard.yml").read_text()
-        job = gate[gate.index("\n  test-linux:\n"):gate.index("\n  test-linux-docs:\n")]
-        prepared = [line.strip() for line in job.splitlines() if line.strip().startswith("run: ") and "gate.sh" not in line]
-        self.assertIn("run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", prepared)
-        self.assertEqual([line for line in prepared if line not in shard_file], [])
 
 
 if __name__ == "__main__":

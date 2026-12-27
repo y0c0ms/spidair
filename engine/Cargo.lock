@@ -1314,6 +1314,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-ext",
+ "spidair-types",
  "tempfile",
 ]
 
@@ -4772,7 +4773,9 @@ dependencies = [
  "clap",
  "ext-builtin",
  "ext-pdf",
+ "ext-voice",
  "flate2",
+ "futures",
  "getrandom 0.3.4",
  "image",
  "nix 0.32.0",
@@ -4831,6 +4834,7 @@ dependencies = [
  "spidair-voice",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "vt100",
  "wiremock",
 ]
@@ -4842,12 +4846,14 @@ dependencies = [
  "ext-voice",
  "serde_json",
  "shuttle",
+ "spidair-hooks",
  "spidair-image",
  "spidair-lazy",
  "spidair-provider",
  "spidair-testkit",
  "spidair-types",
  "spidair-voice",
+ "tempfile",
  "time",
  "tokio",
 ]
@@ -4869,6 +4875,7 @@ dependencies = [
  "serde_json",
  "shlex 1.3.0",
  "similar",
+ "spidair-bash",
  "spidair-guard",
  "spidair-tools",
  "spidair-types",
@@ -4885,6 +4892,15 @@ dependencies = [
  "serde_json",
  "spidair-types",
  "tokio",
+]
+
+[[package]]
+name = "spidair-bash"
+version = "0.2.11"
+dependencies = [
+ "proptest",
+ "tree-sitter",
+ "tree-sitter-bash",
 ]
 
 [[package]]
@@ -5021,7 +5037,7 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_json",
- "shlex 1.3.0",
+ "spidair-bash",
  "spidair-types",
  "tempfile",
  "toml",
@@ -5120,6 +5136,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-http",
+ "spidair-proctree",
  "spidair-types",
  "tempfile",
  "tokio",
@@ -5145,8 +5162,8 @@ name = "spidair-plan"
 version = "0.2.11"
 dependencies = [
  "serde_json",
- "shlex 1.3.0",
  "spidair-agent",
+ "spidair-bash",
  "spidair-lazy",
  "spidair-types",
  "tokio",
@@ -5190,6 +5207,7 @@ version = "0.2.11"
 dependencies = [
  "serde_json",
  "spidair-agent",
+ "spidair-bash",
  "spidair-types",
  "tokio",
 ]

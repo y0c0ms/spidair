@@ -313,6 +313,11 @@ async fn a_session_crosses_the_threshold_compacts_recalls_and_resumes_in_pi() {
     // The question: the model calls recall, then answers. (3) and (4) are checked on the requests.
     rpc.prompt("p4", QUESTION);
 
+    // The totals count the whole session, the turns the compaction took out of the conversation too.
+    rpc.send(&json!({"id": "s1", "type": "get_session_stats"}));
+    let totals = rpc.response("s1");
+    assert_eq!(totals["data"]["userMessages"], 4, "{totals}");
+
     // (2b) a manual compaction over RPC has nothing beyond the kept tail to drop: it is refused and writes no entry.
     rpc.send(&json!({"id": "c1", "type": "compact"}));
     let compact = rpc.response("c1");

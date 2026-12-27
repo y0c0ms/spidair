@@ -194,3 +194,76 @@ async fn a_late_refusal_keeps_the_prompt_and_the_work_after_it() {
     }
     assert!(!dropped);
 }
+
+/// A server that refuses a field of an old message names it in its own way, and an image with a bad header is content.
+#[tokio::test]
+async fn a_refusal_that_names_a_message_or_a_file_header_is_repaired() {
+    for refusal in [
+        "400 {\"error\":{\"message\":\"Unknown parameter: 'messages[2].reasoning_content'.\"}}",
+        "400 {\"error\":{\"message\":\"Unknown parameter: 'input[3].foo'.\"}}",
+        "400 {\"error\":{\"message\":\"invalid image header\"}}",
+    ] {
+        let (mock, agent) = with_two_turns(vec![Reply::Fail(refusal.into()), text("ok")]).await;
+        agent.prompt(UserMessage::new("third question")).await;
+        assert_eq!(mock.count(), 4, "repaired and sent again: {refusal}");
+    }
+    let (mock, agent) = with_two_turns(vec![Reply::Fail(
+        "400 {\"error\":{\"message\":\"Unexpected value(s) for the `anthropic-beta` header.\"}}".into(),
+    )])
+    .await;
+    agent.prompt(UserMessage::new("third question")).await;
+    assert_eq!(mock.count(), 3, "a header of the request: nothing to repair");
+    assert_history_is_whole(&agent);
+}
+
+/// Taking the local summary back restores the effort the session had fixed, else the next request rewrites the cache.
+#[tokio::test]
+async fn a_summary_that_is_taken_back_keeps_the_sessions_effort() {
+    let (mock, agent) = with_two_turns(Vec::new()).await;
+    agent.set_request_thinking(Some(spidair_types::ThinkingLevel::High));
+    for _ in 0..3 {
+        mock.push(Reply::Fail(NAMES_NOTHING.into()));
+    }
+    agent.prompt(UserMessage::new("third question")).await;
+    assert_eq!(mock.count(), 5);
+    assert_eq!(agent.request_thinking(), Some(spidair_types::ThinkingLevel::High));
+}
+
+/// A block repaired after the summary is named by its place in the summarised conversation. When all of it is taken
+/// back, each message is where it was again.
+#[tokio::test]
+async fn a_repair_after_the_summary_is_taken_back_in_its_place() {
+    let (mock, agent) = with_two_turns(vec![calls(vec![call("c1", "echo", json!({"word": "tool-says"}))])]).await;
+    mock.push(Reply::Fail(NAMES_NOTHING.into()));
+    mock.push(Reply::Fail(NAMES_NOTHING.into()));
+    // Of the summarised conversation [summary, prompt, call, result]: the result.
+    mock.push(Reply::Refuse(
+        "400 {\"error\":{\"message\":\"Could not process the block\"}}".into(),
+        spidair_types::Refusal {
+            message: 3,
+            block: Some(0),
+        },
+    ));
+    mock.push(Reply::Fail(NAMES_NOTHING.into()));
+    let mut events = agent.subscribe();
+    agent.prompt(UserMessage::new("third question")).await;
+    assert_eq!(mock.count(), 7, "three repairs were tried");
+    assert_eq!(session_changes(&mut events), 0);
+    assert_history_is_whole(&agent);
+    let roles = common::roles(&agent.messages());
+    assert_eq!(
+        roles[..7],
+        [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "toolResult"
+        ],
+        "{roles:?}"
+    );
+    let result = common::result_of(&agent, "c1");
+    assert!(common::result_text(&result).contains("tool-says"), "{result:?}");
+}

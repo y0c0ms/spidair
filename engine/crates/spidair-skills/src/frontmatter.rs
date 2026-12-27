@@ -1,6 +1,7 @@
 //! SKILL.md frontmatter: the `---` block at the top. `name`, `description` and `disable-model-invocation` are read as
 //! YAML, as Pi's skill loader does (its `yaml` package). The `triggers` line is read as the Node skill-inject does.
 
+use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The fields Pi's skill loader reads from the frontmatter. A value of the wrong type reads as absent.
@@ -29,9 +30,17 @@ pub(crate) fn split(text: &str) -> (Option<&str>, &str) {
     (Some(front), body)
 }
 
+/// The longest frontmatter that is read; real ones are a few KB.
+const MAX_FRONT: usize = 64 * 1024;
+/// The deepest nesting that is read.
+const MAX_DEPTH: usize = 32;
+
 /// The YAML fields of a frontmatter block. None when the YAML is invalid or has more than one document (Pi skips the
 /// skill then).
 pub(crate) fn fields(front: &str) -> Option<Fields> {
+    if !bounded(front) {
+        return None;
+    }
     let docs = YamlLoader::load_from_str(front).ok()?;
     if docs.len() > 1 {
         return None;
@@ -49,6 +58,26 @@ pub(crate) fn fields(front: &str) -> Option<Fields> {
         disable_model_invocation: map.get(&Yaml::String("disable-model-invocation".into()))
             == Some(&Yaml::Boolean(true)),
     })
+}
+
+/// Whether a tree may be built from `front`. A skill comes from a repository: an alias copies what it names (a few
+/// hundred bytes can ask for gigabytes) and every level of nesting is a level of the stack, so neither is taken.
+fn bounded(front: &str) -> bool {
+    if front.len() > MAX_FRONT {
+        return false;
+    }
+    let mut events = Parser::new_from_str(front);
+    let mut depth = 0_usize;
+    loop {
+        match events.next_token().map(|(event, _)| event) {
+            Ok(Event::SequenceStart(..) | Event::MappingStart(..)) if depth < MAX_DEPTH => depth += 1,
+            Ok(Event::SequenceEnd | Event::MappingEnd) => depth = depth.saturating_sub(1),
+            // Too deep, an alias, or no YAML at all.
+            Ok(Event::SequenceStart(..) | Event::MappingStart(..) | Event::Alias(..)) | Err(_) => return false,
+            Ok(Event::StreamEnd) => return true,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// The triggers: every non-empty quoted string on the `triggers:` line, for example `triggers: ["kubectl", "deploy"]`.
@@ -77,6 +106,28 @@ pub(crate) fn triggers(front: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
+    /// Both would take the process down: nine lines of aliases ask for a billion nodes, deep nesting for the stack.
+    #[test]
+    fn frontmatter_that_would_use_up_memory_or_the_stack_is_refused() {
+        let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for n in 1..9 {
+            let of = format!("*a{}", n - 1);
+            writeln!(bomb, "a{n}: &a{n} [{}]", [of.as_str(); 10].join(", ")).expect("to a string");
+        }
+        assert_eq!(fields(&bomb), None);
+        assert_eq!(fields(&format!("{}x", "- ".repeat(20_000))), None);
+        assert_eq!(fields(&format!("description: {}", "x".repeat(MAX_FRONT))), None);
+        // 64 KB to the byte is still read (the numbers are written out: a test by the constant would move with it).
+        assert!(fields(&format!("description: {}", "x".repeat(65_536 - 13))).is_some());
+        assert_eq!(fields(&format!("description: {}", "x".repeat(65_537 - 13))), None);
+        let nested = |depth: usize| format!("{}x", "- ".repeat(depth));
+        assert!(fields(&nested(MAX_DEPTH)).is_some());
+        assert_eq!(fields(&nested(MAX_DEPTH + 1)), None);
+        assert!(fields("a: [b, {c: d}]\ndescription: e").is_some());
+    }
+
     use super::*;
 
     #[test]

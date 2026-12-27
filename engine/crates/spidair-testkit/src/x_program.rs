@@ -13,8 +13,8 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, PropMode, Rectangle,
-    SelectionNotifyEvent, Window, WindowClass,
+    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, PropMode,
+    Rectangle, SelectionNotifyEvent, Window, WindowClass,
 };
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as _;
@@ -392,6 +392,16 @@ impl XProgram {
         }
     }
 
+    /// Up to 4,000 bytes of `property` from byte `from`, and how many bytes come after them.
+    fn piece(&self, property: Atom, from: usize) -> (Vec<u8>, u32) {
+        let at = u32::try_from(from / 4).unwrap();
+        let reply = self
+            .conn
+            .get_property(false, self.window, property, AtomEnum::ANY, at, 1000);
+        let reply = reply.unwrap().reply().unwrap();
+        (reply.value, reply.bytes_after)
+    }
+
     /// Asks for the clipboard's text as `target` (`UTF8_STRING`, `TARGETS`); `None` when its owner has none of that kind.
     pub fn clipboard(&self, target: &str) -> Option<Vec<u8>> {
         let property = self.atom("PASTED");
@@ -410,10 +420,16 @@ impl XProgram {
             _ => None,
         });
         (answer != x11rb::NONE).then(|| {
-            let reply = self
-                .conn
-                .get_property(true, self.window, property, AtomEnum::ANY, 0, 1000);
-            reply.unwrap().reply().unwrap().value
+            // Read in pieces of 4,000 bytes until none is left, then taken away.
+            let (mut all, mut left) = self.piece(property, 0);
+            while left > 0 {
+                let (more, after) = self.piece(property, all.len());
+                all.extend(more);
+                left = after;
+            }
+            self.conn.delete_property(self.window, property).unwrap();
+            self.conn.flush().unwrap();
+            all
         })
     }
 }

@@ -8,6 +8,7 @@
 //! follows for the engine's own logins. Messages name the provider, never a token.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -35,6 +36,8 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 /// clock is the lock directory's mtime, and the holder touches it before the token request, so the longest step made
 /// under the lock ([`NETWORK_TIMEOUT`]) can never age it into staleness (the invariant `spidair/src/oauth.rs` asserts).
 const LOCK_STALE: Duration = Duration::from_mins(2);
+/// The file in the lock directory that holds the pid of its holder, as `spidair/src/oauth.rs` writes it.
+const OWNER_FILE: &str = "owner";
 /// How long [`Lock::acquire`] waits for a live lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// What the model is told when a login is there but unusable (no account id, rejected, a refresh refused): the tools
@@ -270,10 +273,17 @@ fn expires_ms(value: &Value) -> Option<i64> {
 
 /// Pi's lock on `path`: the directory `<realpath>.lock`. A lock untouched for [`LOCK_STALE`] is stale and taken over;
 /// a live one is waited for at most [`LOCK_WAIT`].
-struct Lock(PathBuf);
+pub(super) struct Lock {
+    dir: PathBuf,
+    /// What the owner file says when this lock holds it; `None` when it could not be written.
+    owner: Option<String>,
+}
+
+/// The locks this process has taken here, for a name of its own for each.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 impl Lock {
-    fn acquire(path: &Path) -> Result<Self, SearchError> {
+    pub(super) fn acquire(path: &Path) -> Result<Self, SearchError> {
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let dir = PathBuf::from(format!("{}.lock", real.display()));
         let deadline = Instant::now() + LOCK_WAIT;
@@ -287,13 +297,23 @@ impl Lock {
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
         }
-        Ok(Self(dir))
+        // Best effort: without the file the lock is judged by its clock alone.
+        let owner = format!(
+            "{}\ncodex {}",
+            std::process::id(),
+            TAKEN.fetch_add(1, Ordering::Relaxed)
+        );
+        let written = std::fs::write(dir.join(OWNER_FILE), &owner);
+        Ok(Self {
+            dir,
+            owner: written.is_ok().then_some(owner),
+        })
     }
 
     /// Says the holder is alive: the lock directory's mtime is the staleness clock, so it is set to now before the
     /// token request, the longest step made under the lock.
-    fn keep_fresh(&self) -> Result<(), SearchError> {
-        open_dir(&self.0)
+    pub(super) fn keep_fresh(&self) -> Result<(), SearchError> {
+        open_dir(&self.dir)
             .map_err(|e| store_error(&e))?
             .set_modified(SystemTime::now())
             .map_err(|e| store_error(&e))?;
@@ -308,8 +328,12 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
-                // The engine's own copy of this lock leaves an `owner` file inside the folder.
-                let _ = std::fs::remove_file(dir.join("owner"));
+                // One taker at a time, and judged again, as the engine's copy of this lock does: the same guard file.
+                let _takeover = spidair_types::lock_for_write(dir).ok();
+                if !is_stale(dir) {
+                    return Ok(false);
+                }
+                let _ = std::fs::remove_file(dir.join(OWNER_FILE));
                 let _ = std::fs::remove_dir(dir);
                 Ok(std::fs::create_dir(dir).is_ok())
             }
@@ -326,12 +350,27 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        let owner = self.dir.join(OWNER_FILE);
+        // Taken over while this holder slept or hung: the lock there now is another's.
+        if self.owner.is_some() && std::fs::read_to_string(&owner).ok() != self.owner {
+            return;
+        }
+        let _ = std::fs::remove_file(owner);
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
-/// A lock directory last touched more than [`LOCK_STALE`] ago (its holder died or stopped touching it; Pi's `stale`).
+/// A lock directory whose holder is gone, by the rule of `spidair/src/oauth.rs`, which takes the same lock: its owner pid is not
+/// running, or it was last touched more than [`LOCK_STALE`] ago. A live owner pid is not enough to keep it: a holder that hangs
+/// is taken over, and a pid can be another program's by then.
 fn is_stale(dir: &Path) -> bool {
+    if let Some(pid) = std::fs::read_to_string(dir.join(OWNER_FILE))
+        .ok()
+        .and_then(|text| text.lines().next()?.trim().parse::<u32>().ok())
+        && !spidair_proctree::pid_alive(pid)
+    {
+        return true;
+    }
     std::fs::metadata(dir)
         .and_then(|m| m.modified())
         .ok()

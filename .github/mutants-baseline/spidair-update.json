@@ -1,9 +1,9 @@
 {
   "crate": "spidair-update",
-  "score": 99.5,
-  "caught": 219,
-  "missed": 1,
+  "score": 100.0,
+  "caught": 222,
+  "missed": 0,
   "timeout": 0,
   "unviable": 42,
-  "run": "51609560415"
+  "run": "52085080554"
 }
