@@ -263,20 +263,12 @@ impl Area {
         let cursor = self.state.cursor();
         let width = self.state.line_width(row);
         self.state.set_selection((0, row), (width, row));
-        // Putting text over a selection deletes it and inserts: one step for the two.
-        self.state.begin_undo_seq();
         let changed = self.state.insert_str(held(&new));
-        self.state.end_undo_seq();
         self.state.set_cursor(cursor, false);
         if changed {
             self.changed();
         }
         changed
-    }
-
-    /// Whether the text has nothing in it, without copying it.
-    pub fn is_empty(&self) -> bool {
-        self.state.rope().len_bytes() == 0
     }
 
     /// The number of lines of the rope, in O(1): a trailing `\n` ends the last line and also starts an empty one, so
@@ -410,9 +402,7 @@ impl Area {
         match outcome {
             TextOutcome::Continue => KeyOutcome::Ignored,
             TextOutcome::Unchanged => KeyOutcome::Used,
-            // The cursor or the view moved: a frame is due, and the text is the same one.
-            TextOutcome::Changed => KeyOutcome::Edited,
-            TextOutcome::TextChanged => {
+            TextOutcome::Changed | TextOutcome::TextChanged => {
                 self.changed();
                 KeyOutcome::Edited
             }
@@ -428,13 +418,11 @@ impl Area {
             return false;
         }
         let text = line_ends(text);
-        self.state.begin_undo_seq();
         let inserted = if self.single_line {
             self.state.insert_str(text.replace('\n', " "))
         } else {
             self.state.insert_str(text)
         };
-        self.state.end_undo_seq();
         if inserted {
             self.changed();
         }
@@ -461,8 +449,6 @@ impl Area {
     pub fn set_scroll_top(&mut self, top: usize) {
         let top = u32::try_from(top.min(self.line_count().saturating_sub(1))).unwrap_or(u32::MAX);
         self.state.set_offset((0, top));
-        // A view that started inside a wrapped line starts the new top line at its start.
-        self.state.set_sub_row_offset(0);
     }
 
     /// Where the cursor is on screen, given the rect the area was last rendered into.
@@ -498,21 +484,6 @@ impl Area {
         }
         self.clamp_cursor();
         self.clamp_scroll();
-        let top = self.scroll_top();
-        self.draw_text(text_rect, buf, style);
-        // The widget scrolls to the cursor as it draws: the rows it brought in have no colours yet, so draw them again.
-        if self.scroll_top() != top {
-            self.draw_text(text_rect, buf, style);
-        }
-        show_held(text_rect, buf);
-        // After the text: its layout of this frame says which screen row starts which line.
-        if gutter > 0 {
-            self.render_gutter(Rect { width: gutter, ..rect }, buf, style);
-        }
-    }
-
-    /// The text of one frame, coloured for the rows that are at the top now.
-    fn draw_text(&mut self, text_rect: Rect, buf: &mut Buffer, style: &AreaStyle) {
         self.paint(text_rect.height);
         // Long lines wrap at word boundaries to the pane's width: a line wider than the pane is never cut off, and a
         // narrower pane (a wider side panel) re-wraps it. `Shift` scrolled the text sideways instead, hiding the rest.
@@ -523,6 +494,11 @@ impl Area {
             .text_wrap(TextWrap::Word(WRAP_MARGIN))
             .text_style(self.colours.iter().map(|c| Style::new().fg(style.shades.of(*c))))
             .render(text_rect, buf, &mut self.state);
+        show_held(text_rect, buf);
+        // After the text: its layout of this frame says which screen row starts which line.
+        if gutter > 0 {
+            self.render_gutter(Rect { width: gutter, ..rect }, buf, style);
+        }
     }
 
     /// Sets the state's text styles for the `height` rows from the top one, from the syntax: only those rows are
@@ -1024,95 +1000,6 @@ mod tests {
         // rat-text patches the selection on top of the base style, so inside a selection the foreground is the text
         // style's: the background is what the syntax never touches.
         assert_eq!(buf[(1, 0)].fg, style.text.fg.expect("a text colour"));
-    }
-
-    #[test]
-    fn a_replaced_line_is_one_undo_step() {
-        let mut area = Area::with_text("- [ ] a\n");
-        assert!(area.edit_line(0, |_| Some("- [x] a".to_owned())));
-        assert!(area.undo());
-        assert_eq!(area.text(), "- [ ] a\n", "one undo gives the line back");
-    }
-
-    #[test]
-    fn a_replaced_line_keeps_its_crlf_end() {
-        let mut area = Area::with_text("- [ ] a\r\nb\r\n");
-        assert!(area.edit_line(0, |line| Some(line.replace("[ ]", "[x]"))));
-        assert_eq!(area.text(), "- [x] a\r\nb\r\n");
-    }
-
-    /// A paste over a selection is one step too: one undo gives the selected text back.
-    #[test]
-    fn a_paste_over_a_selection_is_one_undo_step() {
-        let mut area = Area::with_text("old\n");
-        assert!(area.select_span(0, 0, 3));
-        assert!(area.handle_paste("new"));
-        assert_eq!(area.text(), "new\n");
-        assert!(area.undo());
-        assert_eq!(area.text(), "old\n");
-    }
-
-    #[test]
-    fn a_scroll_to_a_line_shows_it_from_its_start() {
-        let long = "word ".repeat(30);
-        let mut area = Area::with_text(&format!("start {long}\n{long}end\n"));
-        area.set_cursor(0, 150);
-        let rect = Rect::new(0, 0, 20, 3);
-        let mut buf = Buffer::empty(rect);
-        area.render(rect, &mut buf, &AreaStyle::default());
-        area.set_scroll_top(0);
-        let mut buf = Buffer::empty(rect);
-        area.render(rect, &mut buf, &AreaStyle::default());
-        assert!(row(&buf, 0).contains("start"), "{:?}", row(&buf, 0));
-    }
-
-    /// A jump brings rows into view as they are drawn: they have their colours in that frame.
-    #[test]
-    fn rows_a_cursor_move_brings_into_view_are_coloured_at_once() {
-        let (mut area, first) = drew(&"fn main() {}\n".repeat(300), "rs", 40, 6);
-        let keyword = first[(1, 0)].fg;
-        area.goto_line(200);
-        let rect = Rect::new(0, 0, 40, 6);
-        let mut buf = Buffer::empty(rect);
-        let style = AreaStyle {
-            line_numbers: false,
-            ..AreaStyle::default()
-        };
-        area.render(rect, &mut buf, &style);
-        for y in 0..6 {
-            assert_eq!(buf[(1, y)].fg, keyword, "row {y}: {:?}", row(&buf, y));
-        }
-    }
-
-    /// Moving the cursor changes no text, so the text is not taken again; every edit is.
-    #[test]
-    fn a_cursor_move_parses_nothing_and_every_edit_does() {
-        let (mut area, _) = drew("fn main() {}\nlet x = 1;\n", "rs", 20, 4);
-        let rect = Rect::new(0, 0, 20, 4);
-        let frame = |area: &mut Area| {
-            area.render(rect, &mut Buffer::empty(rect), &AreaStyle::default());
-            area.parses()
-        };
-        let before = frame(&mut area);
-        for code in [KeyCode::Right, KeyCode::Down, KeyCode::End, KeyCode::Home] {
-            area.handle_key(key(code));
-        }
-        assert_eq!(frame(&mut area), before, "moves");
-        let mut parses = before;
-        for code in [
-            KeyCode::Char('x'),
-            KeyCode::Backspace,
-            KeyCode::Delete,
-            KeyCode::Enter,
-            KeyCode::Tab,
-        ] {
-            area.handle_key(key(code));
-            let now = frame(&mut area);
-            assert_eq!(now, parses + 1, "{code:?}");
-            parses = now;
-        }
-        area.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        assert_eq!(frame(&mut area), parses + 1, "undo");
     }
 
     #[test]

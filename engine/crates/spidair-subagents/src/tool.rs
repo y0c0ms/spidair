@@ -2998,6 +2998,47 @@ mod tests {
         assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
     }
 
+    /// The agent drops the result of an aborted job after half a second. A later step of a chain is waited for in that
+    /// result's own future: it is suspended all the same, and not left working for nobody.
+    #[tokio::test]
+    async fn an_aborted_chain_whose_result_is_dropped_suspends_the_step_at_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        let args = json!({"chain": [{"model": "a/m", "thinking": "off", "task": "x"}, {"model": "a/m", "thinking": "off", "task": "slow"}]});
+        let ToolOutcome::Pending(job) = call(&tool, args, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let mut result = job.result;
+        let mut rx = r.registry().subscribe();
+        let second = rx.wait_for(|_| {
+            let runs = r.registry().snapshot();
+            runs.len() == 2 && runs.iter().any(|n| n.status == RunStatus::Running)
+        });
+        tokio::select! {
+            _ = &mut result => panic!("the chain ended"),
+            running = tokio::time::timeout(LONG, second) => drop(running.unwrap().unwrap()),
+        }
+        let step = r
+            .registry()
+            .snapshot()
+            .into_iter()
+            .find(|n| n.status == RunStatus::Running)
+            .unwrap()
+            .id;
+        job.cancel.cancel();
+        drop(result);
+        let suspended = rx.wait_for(|_| {
+            r.registry()
+                .get(&step)
+                .is_some_and(|n| n.status == RunStatus::Interrupted)
+        });
+        tokio::time::timeout(LONG, suspended)
+            .await
+            .expect("the step at work is suspended")
+            .unwrap();
+    }
+
     /// The turn's cancel does not reach a spawn's job: the run keeps working.
     #[tokio::test]
     async fn an_abort_of_the_call_leaves_its_runs_running() {

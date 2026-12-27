@@ -47,11 +47,6 @@ fn app_with(text: &str, now: Instant) -> App {
 
 /// A run panel with one running lead (its task is the row the tests look for).
 fn with_run(app: &mut App, now: Instant) {
-    with_run_task(app, "map the crate", now);
-}
-
-/// As [`with_run`], with the lead's task.
-fn with_run_task(app: &mut App, task: &str, now: Instant) {
     let run = RunNode {
         pid: None,
         id: "runner-zz".into(),
@@ -59,7 +54,7 @@ fn with_run_task(app: &mut App, task: &str, now: Instant) {
         agent: "runner".into(),
         model: None,
         thinking: None,
-        task: task.into(),
+        task: "map the crate".into(),
         status: RunStatus::Running,
         depth: 0,
         cwd: PathBuf::from("/w"),
@@ -195,21 +190,6 @@ fn panel_drag_copies_only_panel_text_not_the_divider() {
     assert!(!text.contains('├'), "no divider is copied: {text:?}");
     assert!(!text.contains("alpha"), "chat text is not copied: {text:?}");
     assert!(!text.contains(['│', '┃']), "the border is not copied: {text:?}");
-}
-
-/// A wide character covers two cells: the copy has it once, with no space after it.
-#[test]
-fn a_copy_of_wide_text_from_the_panel_adds_no_spaces() {
-    let now = Instant::now();
-    let mut app = app_with(PARAGRAPH, now);
-    with_run_task(&mut app, "日本語 task", now);
-    let buf = draw(&mut app, WIDE);
-    let run_row = row_of(&buf, "task");
-    press(&mut app, PANEL_X + 2, run_row, now);
-    drag(&mut app, WIDE.0 - 1, run_row, now);
-    release(&mut app, WIDE.0 - 1, run_row, now);
-    let text = copied(&mut app).expect("the panel text is copied");
-    assert!(text.contains("日本語 task"), "{text:?}");
 }
 
 #[test]

@@ -371,6 +371,22 @@ mod tests {
         }
     }
 
+    /// `~name` is the home folder of the user `name`, not a file of the operator's.
+    #[test]
+    fn a_path_in_another_users_home_is_not_the_operators_file() {
+        let mut files = files();
+        files.protect(vec![PathBuf::from("/home/user/settings.json")]);
+        let changes = |command: &str| {
+            changes_file(
+                &files,
+                Path::new("/w"),
+                &classify("bash", &json!({ "command": command })),
+            )
+        };
+        assert!(changes("echo x > /home/user/settings.json"));
+        assert!(!changes("echo x > ~ser/settings.json"));
+    }
+
     /// A script that writes another file and only mentions an agent file cannot be told from one that writes it (the
     /// path may be built, split or passed on): it is still asked about.
     #[test]

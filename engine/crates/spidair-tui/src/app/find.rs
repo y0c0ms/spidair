@@ -133,7 +133,7 @@ impl App {
 
     /// Runs a key's `edit` on the query, and hands the searched view the query again when the text changed (a caret
     /// move does not search again).
-    pub(super) fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {
+    fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {
         if !self.find.as_mut().is_some_and(|find| edit(&mut find.bar)) {
             return;
         }

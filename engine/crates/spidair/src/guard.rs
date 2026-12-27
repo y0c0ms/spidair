@@ -767,6 +767,44 @@ mod tests {
         assert_eq!(questions.asked(), 2, "the answer is not remembered");
     }
 
+    /// The two refusals before a question are counted for each command: another command starts its own count.
+    #[tokio::test]
+    async fn another_secret_command_starts_its_own_count_of_tries() {
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, None);
+        for (id, command) in [
+            ("call-1", "cat .env"),
+            ("call-2", "cat .env"),
+            ("call-3", "cat .env.local"),
+        ] {
+            run_call(hook.as_ref(), id, "bash", &bash_call(command))
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(questions.asked(), 0, "the first try of the second command asks nothing");
+    }
+
+    /// What the operator decided about a question is one line in `spidair.log`, without the command.
+    #[tokio::test]
+    async fn a_decision_on_a_question_is_logged_without_the_command() {
+        let log = crate::ext_host::tests::test_log();
+        let (hook, _questions) = questioned(Answer::Deny, Mode::Ask, None);
+        run_call(
+            hook.as_ref(),
+            "call-1",
+            "bash",
+            &bash_call("rm -rf /srv/only-in-this-log-test"),
+        )
+        .await
+        .expect_err("denied");
+        let written = std::fs::read_to_string(log).expect("the log");
+        let lines: Vec<&str> = written
+            .lines()
+            .filter(|line| line.contains("spidair: guard "))
+            .collect();
+        assert!(lines.iter().any(|line| line.contains(": deny (at ")), "{written}");
+        assert!(!written.contains("only-in-this-log-test"), "{written}");
+    }
+
     /// A secret the operator denies on the third try is refused, and the question comes again on the next try.
     #[tokio::test]
     async fn a_denied_secret_question_is_refused_and_asked_again_on_the_next_try() {

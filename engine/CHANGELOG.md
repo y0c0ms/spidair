@@ -9,18 +9,11 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
-- input on Windows: a paste that a busy machine hands over in pieces is no longer sent before its end when a line end arrives in two parts (engine/paste-late-lf)
-- tests: the test of two compactions no longer fails on a busy machine (no user-visible change) (engine/flaky-compact-paste)
-- tests: the Windows terminal tests no longer press Enter before the app has read the line (no user-visible change) (engine/flaky-windows-enter)
-- editing and scrolling: one undo per tick or paste; jumps show lines from their start and in colour; cursor moves cost nothing; wide text copies without spaces; the scrollbar reaches the start; a resumed conversation keeps low motion (engine/fix-m-a-editor)
 - sessions: opening one waits while another spidair rewrites it, instead of failing after 0.3 s; an import from Pi or omp says how many messages it had to leave out; the sign-in lock of a spidair that died is free at once for `codex_answer` too (engine/review-8ed204f2)
-- tests: seven faults that a second reading found in the old reader of the command guard are gone with the new one, and are tests now (engine/causes-close)
-- tests: the test of the browser display that ends no longer mistakes the next display for its own (no user-visible change) (engine/flaky-display-file)
 - tools: a save by `edit` or `write` keeps the temp file as closed as the old one, keeps a file's group, and no longer empties a file it has to write in place (engine/fix-delta-save)
 - tests: the weekly mutation run no longer calls exclusions out of date that are not, and its baselines hold the scores of 27 Dec (engine/mutants-weekly)
 - images and search: a zoomed PDF page is drawn on sixel terminals; a search pasted with a CR line end opens the result (engine/fix-m-a-image)
 - settings: a change of a settings file no longer gives up with "in use by another process" while other sessions take their turns; only a holder that has stopped is reported (engine/settings-wait)
-- privacy: the workspace brief no longer sends secrets written in JSON or under longer names; `/bug` says who an upload reaches and exports by default; a skill file cannot exhaust memory, and indexing stays inside a cloned repository (engine/fix-m-content)
 - rpc: a thinking level that the session cannot save is not applied, also when a prompt was starting just then (engine/fix-d8-thinking)
 - mcp: an access token echoed in a server's error is no longer shown in /mcp or sent to the model (engine/fix-d8-mcp)
 - llama-swap: a process listing that stalls is stopped with everything it started (engine/fix-d8-procs)
