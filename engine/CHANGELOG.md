@@ -11,6 +11,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 ## 2026-12-27
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
 - guard (Windows): `rd /s`, `del /s` and `format` through `cmd`, and PowerShell's `Format-Volume` and `Clear-Disk`, are asked about before they run; a `cmd //c "rd /s /q folder"` deleted a folder without a question (engine/guard-cmd)
+- tests: the console tests pass on a real Windows 11 too (no user-visible change) (engine/win-native-tests)
 - input on Windows: a paste that a busy machine hands over in pieces is no longer sent before its end when a line end arrives in two parts (engine/paste-late-lf)
 - install (Windows): `install.sh` works in Git Bash on a PC without Python, also the first time and in a user folder with a quote in its name; it stopped with "no release was found" (engine/win-install, #67)
 - Files tab: going quickly back and forth between folders on a slow disk no longer shows a folder you have left or moves the selection (engine/files-ticket)

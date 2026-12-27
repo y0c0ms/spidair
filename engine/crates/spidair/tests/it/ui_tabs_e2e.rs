@@ -20,6 +20,8 @@ use crate::interactive_pty::{BRANCH, ENTER, Harness, MODEL, POLL, Term, WAIT, bi
 use crate::side_focus_pty::{browser_tab_on, click, git, glyph_cell, ruler, tab_cell};
 use crate::side_tabs_pty::shows_tab;
 
+/// How long a button has to stay in its place before it is clicked: several frames of the column that slides in.
+const SETTLE: Duration = Duration::from_millis(300);
 /// The hello.pdf of the spidair-search fixtures: one page.
 const HELLO_PDF: &[u8] = include_bytes!("fixtures/hello.pdf");
 
@@ -181,6 +183,30 @@ fn session(files: &[(&str, &[u8])], cols: u16, settings: &Value) -> (Harness, Te
     (h, term)
 }
 
+/// The cell `find` names once it stays where it is: the side column slides in, and a click on the place its button had in a frame
+/// before the last one hits nothing.
+fn settled(term: &Term, find: impl Fn(&str) -> (u16, u16)) -> (u16, u16) {
+    let mut cell = find(&term.screen());
+    loop {
+        thread::sleep(SETTLE);
+        let now = find(&term.screen());
+        if now == cell {
+            return cell;
+        }
+        cell = now;
+    }
+}
+
+/// Types `keys` (`/` and a query) in the Files tab and waits until the field has the keys and its one result is found. The file
+/// alone says nothing: the tree lists it before the search. An Esc and an Enter written right behind the query are read with it
+/// on Windows, and one read of many keys is a paste there.
+fn search(term: &mut Term, keys: &[u8], file: &str) {
+    term.send(keys);
+    wait_screen(term, &format!("the search finds {file}"), |screen| {
+        screen.contains("Files · search") && screen.contains("1 match in") && screen.contains(file)
+    });
+}
+
 /// `alt+1`..`alt+9` each show their tab: the header names it and the tab draws its content.
 #[test]
 fn each_tab_key_shows_its_tab_with_its_title_and_content() {
@@ -199,7 +225,7 @@ fn a_click_on_each_tab_icon_shows_its_tab_with_its_title_and_content() {
     let (_h, mut term) = session(&[], 200, &json!({}));
     // Agents is shown at the start, so it is clicked last: each click has to change the tab.
     for tab in TABS.into_iter().skip(1).chain(TABS.into_iter().take(1)) {
-        let (column, row) = tab_cell(&term.screen(), tab.icon);
+        let (column, row) = settled(&term, |screen| tab_cell(screen, tab.icon));
         click(&mut term, column, row);
         let what = format!("a click on the {} icon shows the {} tab", tab.title, tab.title);
         wait_screen(&term, &what, |screen| shows(screen, &tab));
@@ -210,10 +236,6 @@ fn a_click_on_each_tab_icon_shows_its_tab_with_its_title_and_content() {
 /// The Files search field takes the typed text and finds a file of the project; Enter opens the selected file in the main
 /// view.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows ConPTY: Esc clears the search query before Enter (the Linux pty keeps it); see the change record"
-)]
 fn files_search_takes_the_keys_finds_a_file_and_enter_opens_it() {
     let (_h, mut term) = session(
         &[("quarterly-report.txt", &b"quarterly body line\n"[..])],
@@ -224,10 +246,7 @@ fn files_search_takes_the_keys_finds_a_file_and_enter_opens_it() {
     wait_screen(&term, "the Files tab shows", |screen| {
         shows_tab(screen, ViewIcon::Files, "Files")
     });
-    term.send(b"/quarter");
-    wait_screen(&term, "the search finds quarterly-report.txt", |screen| {
-        screen.contains("quarterly-report.txt")
-    });
+    search(&mut term, b"/quarter", "quarterly-report.txt");
     // Esc hands the results to the list (the query stays), and Enter opens the selected file. Enter waits for the focus
     // to move: a key read with the Esc would be Alt+Enter.
     term.send(&[0x1b]);
@@ -282,7 +301,7 @@ fn files_plus_pin_click_pins_the_folder() {
     let (h, mut term) = session(&[], 200, &json!({}));
     term.send(&[0x1b, b'3']);
     wait_screen(&term, "the roots row shows + pin", |screen| screen.contains("+ pin"));
-    let (column, row) = glyph_cell(&term.screen(), "+ pin").expect("the + pin button");
+    let (column, row) = settled(&term, |screen| glyph_cell(screen, "+ pin").expect("the + pin button"));
     click(&mut term, column, row);
     wait_settings(&h, "the session folder is pinned", |v| {
         v["files"]["pins"]
@@ -294,10 +313,6 @@ fn files_plus_pin_click_pins_the_folder() {
 
 /// A PDF in the project, opened from the Files tab with the pdf pack on, is drawn in the Diagrams tab.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "on Windows the Esc after the search leaves the whole list and Enter opens no file (card pdf-tab-windows)"
-)]
 fn a_pdf_opened_from_the_files_tab_draws_its_page() {
     // The pages come from the `spidair-pdf` helper beside the engine: a build of the whole workspace makes it, one of this
     // crate alone does not. The Linux gate builds it, so there a missing helper is a failure and not a skip.
@@ -316,10 +331,7 @@ fn a_pdf_opened_from_the_files_tab_draws_its_page() {
     wait_screen(&term, "the Files tab shows", |screen| {
         shows_tab(screen, ViewIcon::Files, "Files")
     });
-    term.send(b"/hello");
-    wait_screen(&term, "the search finds hello.pdf", |screen| {
-        screen.contains("hello.pdf")
-    });
+    search(&mut term, b"/hello", "hello.pdf");
     term.send(&[0x1b]);
     wait_screen(&term, "Esc gives the list the keys", |screen| {
         screen.contains("Files · list")
@@ -335,20 +347,13 @@ fn a_pdf_opened_from_the_files_tab_draws_its_page() {
 /// With the pdf pack on, a PDF opened from the Files tab is shown by the Diagrams tab, which hosts the pack's view. Without the
 /// pack the Files tab stays and a notice names the pack. (What the view draws needs the helper program: see the test above.)
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows ConPTY: Esc clears the search query before Enter, as in files_search_takes_the_keys_finds_a_file_and_enter_opens_it"
-)]
 fn a_pdf_opens_in_the_diagrams_tab_when_the_pdf_pack_is_on() {
     let (_h, mut term) = session(&[("hello.pdf", HELLO_PDF)], 200, &json!({"packs": ["pdf"]}));
     term.send(&[0x1b, b'3']);
     wait_screen(&term, "the Files tab shows", |screen| {
         shows_tab(screen, ViewIcon::Files, "Files")
     });
-    term.send(b"/hello");
-    wait_screen(&term, "the search finds hello.pdf", |screen| {
-        screen.contains("hello.pdf")
-    });
+    search(&mut term, b"/hello", "hello.pdf");
     term.send(&[0x1b]);
     wait_screen(&term, "Esc gives the list the keys", |screen| {
         screen.contains("Files · list")

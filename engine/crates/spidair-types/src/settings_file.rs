@@ -113,6 +113,7 @@ fn change_text_within<R, E: From<ChangeError>>(
     let lock = Lock::take(&target, kind, wait)
         .map_err(write_error)?
         .ok_or_else(|| ChangeError::Busy { path: path.to_owned() })?;
+    let held = Instant::now();
     let now = match crate::open_shared(&target).and_then(io::read_to_string) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -128,7 +129,15 @@ fn change_text_within<R, E: From<ChangeError>>(
     if let Some(text) = new.filter(|text| Some(text) != now.as_ref()) {
         write_over(&target, &text, kind).map_err(write_error)?;
     }
+    let read_to_written = held.elapsed();
     drop(lock);
+    if held.elapsed() > Duration::from_millis(400) {
+        eprintln!(
+            "SLOW-SAVE held {} ms, written after {}",
+            held.elapsed().as_millis(),
+            read_to_written.as_millis()
+        );
+    }
     Ok(result)
 }
 
@@ -254,15 +263,28 @@ fn write_over(target: &Path, text: &str, kind: FileKind) -> io::Result<()> {
     if kind != FileKind::Document || old.is_some() {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
+    let t0 = Instant::now();
+    let mut t = [0_u128; 4];
     let written = options.open(&tmp).and_then(|mut file| {
+        t[0] = t0.elapsed().as_millis();
         file.write_all(text.as_bytes())?;
+        t[1] = t0.elapsed().as_millis();
         if let Some(old) = old.filter(|_| kind != FileKind::Secret) {
             file.set_permissions(old)?;
         }
         file.sync_all()?;
+        t[2] = t0.elapsed().as_millis();
         drop(file);
-        replace_file(&tmp, target)
+        let done = replace_file(&tmp, target);
+        t[3] = t0.elapsed().as_millis();
+        done
     });
+    if t0.elapsed() > Duration::from_millis(400) {
+        eprintln!(
+            "SLOW-PHASES opened {} written {} flushed {} renamed {}",
+            t[0], t[1], t[2], t[3]
+        );
+    }
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
