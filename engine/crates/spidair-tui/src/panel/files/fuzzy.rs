@@ -269,14 +269,20 @@ mod tests {
 
     #[test]
     fn a_file_name_match_ranks_before_a_loose_match() {
-        let entries = index_of(&["src/predicted_bust.rs", "docs/approval-flow.md", "a/b/approval.rs"]);
+        let entries = index_of(&[
+            "src/predicted_bust.rs",
+            "a/p/p/r/o/v/a/l.txt",
+            "docs/approval-flow.md",
+            "a/b/approval.rs",
+        ]);
         let found = rank("approval", &entries, |_| true);
         assert_eq!(
             names(&entries, &found),
-            ["a/b/approval.rs", "docs/approval-flow.md"],
-            "two name matches: the shorter path first"
+            ["a/b/approval.rs", "docs/approval-flow.md", "a/p/p/r/o/v/a/l.txt"],
+            "two name matches, the shorter path first, then the loose one"
         );
         assert_eq!(found[0].tier, Tier::Name);
+        assert_eq!(found[2].tier, Tier::Loose);
     }
 
     #[test]

@@ -365,18 +365,27 @@ pub(crate) fn field(
     let inner = room - 2;
     buf.set_stringn(x, y, "[", 1, frame_style);
     buf.set_stringn(x + u16::try_from(room - 1).unwrap_or(0), y, "]", 1, frame_style);
-    // The first character from which the cursor still fits in the field.
-    let start = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .find(|&index| UnicodeWidthStr::width(slice_or_empty(&text, index..cursor)) < inner)
-        .unwrap_or(cursor);
+    let start = field_start(&text, cursor, inner);
     let shown = slice_or_empty(&text, start..);
     buf.set_stringn(x + 1, y, shown, inner, Style::new().add_modifier(text_style));
     let column = UnicodeWidthStr::width(slice_or_empty(&text, start..cursor));
     if column < inner {
         caret(buf, x + 1 + u16::try_from(column).unwrap_or(0), y, theme);
     }
+}
+
+/// The first byte from which the text up to the cursor fits in `inner` columns. Walked back from the cursor, so a long
+/// text is measured once and not once for every character cut from its front.
+fn field_start(text: &str, cursor: usize, inner: usize) -> usize {
+    let (mut start, mut used) = (cursor, 0);
+    for (index, c) in slice_or_empty(text, 0..cursor).char_indices().rev() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used >= inner {
+            break;
+        }
+        start = index;
+    }
+    start
 }
 
 /// Marks the cursor's cell: the selected background, and the character under it stays.
@@ -730,12 +739,19 @@ impl FilesView {
             }
             return (format!("{spin} searching {}… {counts}", self.scope_name()), Token::Dim);
         }
-        let text = if live.is_some_and(search::Running::capped) {
+        let text = if live.is_some_and(search::Running::stopped) {
+            format!("{counts} · stopped")
+        } else if live.is_some_and(search::Running::capped) {
             format!("{counts} · stopped at {}", walk::thousands(search::MAX_HITS))
         } else {
             counts
         };
         (text, Token::Dim)
+    }
+
+    /// Whether a contents search is what shows, and it still streams.
+    fn searching_contents(&self) -> bool {
+        self.showing() == Showing::Contents && self.live.as_ref().is_some_and(search::Running::running)
     }
 
     /// The second hint row of the tree: the pin key that applies (`x` with the folder it unpins, or `+`), the moves of a
@@ -766,7 +782,7 @@ impl FilesView {
                         self.scope_name()
                     )
                 },
-                if self.showing() == Showing::Names && self.names_busy() {
+                if self.showing() == Showing::Names && self.names_busy() || self.searching_contents() {
                     "enter opens · ↑↓ results · esc stops the search".to_owned()
                 } else if self.showing() == Showing::Names && self.index.truncated {
                     "open a subfolder to search the rest · enter opens".to_owned()
@@ -780,7 +796,11 @@ impl FilesView {
             match self.showing() {
                 Showing::Contents => [
                     "tab names · esc gives the keys back · enter opens the line".to_owned(),
-                    "esc stops the search mid-stream".to_owned(),
+                    if self.searching_contents() {
+                        "in the search field, esc stops the search".to_owned()
+                    } else {
+                        String::new()
+                    },
                 ],
                 Showing::Names => [
                     self.names_status(cx),

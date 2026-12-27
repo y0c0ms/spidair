@@ -402,6 +402,11 @@ mod tests {
         );
         assert_eq!(role_of(&node("spidair-worker", "x", vec![])), Role::Worker);
         assert_eq!(
+            role_of(&node("spidair-worker", "x", vec![child("spidair-worker")])),
+            Role::Lead,
+            "children make a lead whatever the agent name"
+        );
+        assert_eq!(
             role_of(&node("spidair-manager", "x", vec![child("spidair-lead")])),
             Role::Manager
         );

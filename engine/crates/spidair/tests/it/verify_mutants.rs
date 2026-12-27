@@ -118,7 +118,9 @@ fn command_key_times_out_after_ten_seconds() {
     let started = std::time::Instant::now();
     let err = key(&dir.config(&[]), "tiny").unwrap_err().to_string();
     assert!(err.contains("!command"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(14));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= std::time::Duration::from_secs(10), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(14), "{elapsed:?}");
 }
 
 #[test]

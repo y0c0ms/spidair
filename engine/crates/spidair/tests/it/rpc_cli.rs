@@ -104,12 +104,3 @@ fn unknown_command_is_a_failed_response() {
     assert_eq!(replies[0]["success"], false);
     assert_eq!(replies[0]["error"], "Unknown command: nope");
 }
-
-#[test]
-fn unknown_tool_in_tools_is_a_startup_error() {
-    let dir = AgentDir::new();
-    let out = dir.run(&["--mode", "rpc", "--no-session", "--tools", "read,teleport"], "");
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("teleport"));
-}

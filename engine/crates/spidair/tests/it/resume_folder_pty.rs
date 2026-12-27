@@ -2,7 +2,8 @@
 //! records (its tools read its files, the footer shows it), and a folder that no longer exists keeps the start in the
 //! launch folder, with one line saying so. A running engine's `/resume` of such a session moves the run into the
 //! session's folder in process: its conversation is drawn, its bash tool runs there, and the next prompt goes to the
-//! session's own file.
+//! session's own file. A session brought over from another tool moves nothing before the operator says yes, and a restart
+//! keeps the answer.
 //!
 //! Unix only (pseudo-terminals). The session is written into the harness's store under the folder it records; the
 //! folder of the launch is the harness's own working dir.
@@ -17,6 +18,7 @@ use spidair_session::{Session, default_session_dir};
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_types::{Message, UserMessage};
 
+use crate::imported_session_folder::{IMPORTED, imported_session};
 use crate::interactive_pty::{ENTER, Harness, MODEL};
 
 /// The file the session's folder holds and the session's bash tool reads: its text is what the mock is shown back.
@@ -169,4 +171,79 @@ fn resume_from_the_panel_opens_a_session_of_another_folder_there() {
         })
         .count();
     assert_eq!(files, 1, "no second session file is started in the folder");
+}
+
+/// What the start asks before it moves into the folder of an imported session.
+const QUESTION: &str = "Move into the session's folder?";
+
+/// `--session` of an imported session: the run starts in the launch folder and asks. Enter is no: the tools work in the
+/// launch folder, and a restart neither moves the run nor asks again.
+#[test]
+fn an_imported_session_moves_nothing_on_a_no_and_a_restart_keeps_the_answer() {
+    let h = Harness::new(vec![
+        read_the_marker(),
+        Reply::Text("after the restart".into()),
+        read_the_marker(),
+    ]);
+    let (_root, folder) = folder_with_marker();
+    imported_session(&h.agent, &folder);
+    let mut term = h.spawn(&["--session", IMPORTED]);
+    term.wait_for(QUESTION);
+    term.send(ENTER);
+    term.wait_for("The run stays in this folder");
+    term.type_line("read the marker");
+    term.wait_for("the marker is read");
+    assert!(!a_request_carries(&h, MARKER), "the tool ran in the launch folder");
+
+    term.type_line(&format!("/restart {}", h.second_build().display()));
+    term.wait_for("engine restarted:");
+    term.type_line("go on");
+    term.wait_for("after the restart");
+    assert!(!term.screen().contains(QUESTION), "{}", term.screen());
+    term.type_line("read the marker again");
+    term.wait_until_gone("Working");
+    crate::interactive_pty::wait_for_requests(&h.mock, 5);
+    assert!(!a_request_carries(&h, MARKER), "still in the launch folder");
+    term.quit();
+}
+
+/// The same start with a yes: the run works in the session's folder, also after a restart.
+#[test]
+fn an_imported_session_moves_the_run_on_a_yes_and_a_restart_stays_there() {
+    let h = Harness::new(vec![read_the_marker(), Reply::Text("after the restart".into())]);
+    let (_root, folder) = folder_with_marker();
+    imported_session(&h.agent, &folder);
+    let mut term = h.spawn(&["--session", IMPORTED]);
+    term.wait_for(QUESTION);
+    assert!(
+        term.screen().contains(&folder.display().to_string()),
+        "{}",
+        term.screen()
+    );
+    term.send(b"\x1b[A");
+    term.send(ENTER);
+    term.wait_for("The run moved to");
+    term.type_line("read the marker");
+    term.wait_for("the marker is read");
+    assert!(a_request_carries(&h, MARKER), "the tool ran in the session's folder");
+    term.type_line(&format!("/restart {}", h.second_build().display()));
+    term.wait_for("engine restarted:");
+    term.wait_for(&folder.display().to_string());
+    assert!(!term.screen().contains(QUESTION), "{}", term.screen());
+    term.type_line("go on");
+    term.wait_for("after the restart");
+    term.quit();
+}
+
+/// The home folder is never the answer to a question: the run says why it stays.
+#[test]
+fn an_imported_session_of_the_home_folder_opens_here_without_a_question() {
+    let h = Harness::new(vec![Reply::Text("unused".into())]);
+    let home = h.agent.parent().unwrap().join("home");
+    imported_session(&h.agent, &home);
+    let mut term = h.spawn(&["--session", IMPORTED]);
+    term.wait_for("the home directory");
+    term.wait_for(&h.cwd.display().to_string());
+    assert!(!term.screen().contains(QUESTION), "{}", term.screen());
+    term.quit();
 }

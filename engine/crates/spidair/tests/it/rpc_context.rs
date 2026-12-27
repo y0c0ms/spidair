@@ -322,4 +322,9 @@ async fn skill_comes_from_the_package_root_without_a_brief() {
         Some(prompt + 1),
         "the skill text follows the prompt: {texts:?}"
     );
+    let system = system(&requests[0]);
+    assert!(
+        !system.contains("<skills>"),
+        "injection on empties the listing: {system}"
+    );
 }

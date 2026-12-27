@@ -179,7 +179,7 @@ impl EditView {
         self.path = Some(key);
         self.index = None;
         self.open = true;
-        self.focused = true;
+        self.keys.take(super::KeyOwner::File);
         self.focus = super::Focus::Nav;
         self.reset_file();
         self.mode = mode;

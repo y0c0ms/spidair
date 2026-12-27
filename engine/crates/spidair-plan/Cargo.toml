@@ -9,8 +9,8 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
-shlex.workspace = true
 spidair-agent.workspace = true
+spidair-bash.workspace = true
 spidair-lazy.workspace = true
 spidair-types.workspace = true
 

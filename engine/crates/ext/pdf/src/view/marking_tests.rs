@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use spidair_pdf::annot::{Annot, Shape};
 use spidair_pdf::store::Signed;
 use spidair_pdf::wire::{PageSize, Reply};
+use spidair_tui::panel::cell::cell_px;
 use spidair_tui::panel::side::{RenderCtx, SideView};
 use spidair_tui::panel::wheel::Wheel;
 use spidair_tui::prompt_frame::icons::IconMode;
@@ -164,6 +165,14 @@ fn each_shape_is_drawn_by_a_drag_and_shift_makes_it_regular() {
         let mut view = view_in(&dir);
         choose(&mut view, tool);
         drag(&mut view, (10, 5), (40, 9));
+        let shape = &only(&view).shape;
+        assert!(
+            matches!(
+                (tool, shape),
+                (Tool::Rectangle, Shape::Rect { .. }) | (Tool::Ellipse, Shape::Ellipse { .. })
+            ),
+            "{tool:?} draws its own shape: {shape:?}"
+        );
         let (w, h) = size(only(&view));
         assert!(w > h * 1.5, "{tool:?} is as wide as the drag: {w} x {h}");
         let mut view = view_in(&dir);
@@ -175,6 +184,7 @@ fn each_shape_is_drawn_by_a_drag_and_shift_makes_it_regular() {
     let mut view = view_in(&dir);
     choose(&mut view, Tool::Line);
     drag_with(&mut view, (10, 5), (40, 6), KeyModifiers::SHIFT);
+    assert!(matches!(only(&view).shape, Shape::Line { arrow: false, .. }));
     assert!(size(only(&view)).1 < 0.01, "a line with shift is level");
 }
 
@@ -210,6 +220,9 @@ fn the_colour_the_width_and_the_fill_go_on_the_next_shape() {
     assert_eq!(mark.color, crate::ink::DEFAULT_COLOURS[4]);
     assert!(mark.filled);
     assert_eq!(view.pen.width_px, 5);
+    // 5 pixels at the fitted width: the 612 pt page is 58 cells wide.
+    let points = 5.0 * 612.0 / f32::from(58 * cell_px().0);
+    assert!((mark.width - points).abs() < 0.01, "{} is not {points}", mark.width);
 }
 
 #[test]

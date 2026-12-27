@@ -13,6 +13,9 @@ use crate::panel::files::render::home_dir;
 use crate::panel::side::ViewRequest;
 use crate::text::slice_or_empty;
 
+/// The most characters a paste puts in the path field.
+const PATH_PASTE: usize = 4096;
+
 impl FilesView {
     /// A key in the path field: typing, moving, completing, going.
     pub(super) fn path_key(&mut self, key: KeyEvent) -> bool {
@@ -130,7 +133,8 @@ impl FilesView {
         if text.is_empty() {
             return false;
         }
-        for c in body.chars().filter(|c| !c.is_control()) {
+        // No path is longer than the system takes: the rest of a paste by mistake is left out.
+        for c in body.chars().filter(|c| !c.is_control()).take(PATH_PASTE) {
             self.edit.insert(c);
         }
         self.error = None;

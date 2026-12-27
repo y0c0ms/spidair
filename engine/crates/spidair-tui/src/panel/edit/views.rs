@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::EditView;
+use crate::keyboard::Keyboard;
 use crate::panel::changes::Change;
 use crate::panel::changes_local::EditBaselines;
 use crate::widgets::Level;
@@ -34,6 +35,8 @@ pub struct EditViews {
     changes: Vec<Change>,
     /// Where that list came from (see [`EditView::set_change_source`]), kept too.
     change_source: Option<(PathBuf, Option<EditBaselines>)>,
+    /// Who has the keys, for the panes opened later too.
+    keys: Keyboard,
 }
 
 impl EditViews {
@@ -46,7 +49,16 @@ impl EditViews {
             repo: None,
             changes: Vec::new(),
             change_source: None,
+            keys: Keyboard::default(),
         }
+    }
+
+    /// [`EditViews::new`], where every pane shares the app's [`Keyboard`].
+    pub(crate) fn sharing(keys: Keyboard) -> Self {
+        let mut views = Self::new();
+        views.views[0].share_keys(keys.clone());
+        views.keys = keys;
+        views
     }
 
     /// How many files are open (the tabs but the Agent's).
@@ -171,12 +183,12 @@ impl EditViews {
             return false;
         };
         for (i, view) in self.views.iter_mut().enumerate() {
-            if i == index {
-                view.reveal();
-            } else {
+            if i != index {
                 view.close();
             }
         }
+        // Last: the pane that closes gives the keys back.
+        self.views[index].reveal();
         self.current = index;
         self.last = Some(path.to_path_buf());
         true
@@ -195,7 +207,7 @@ impl EditViews {
         let Some(index) = self.view_index(path) else {
             return false;
         };
-        self.views.remove(index);
+        self.views.remove(index).close();
         if index < self.current {
             self.current -= 1;
         } else if index == self.current {
@@ -247,6 +259,7 @@ impl EditViews {
     /// A fresh pane carrying the folder and the changed files the app last gave the others.
     fn push_view(&mut self) -> usize {
         let mut view = EditView::new();
+        view.share_keys(self.keys.clone());
         if let Some(repo) = &self.repo {
             view.set_repo(repo.clone());
         }

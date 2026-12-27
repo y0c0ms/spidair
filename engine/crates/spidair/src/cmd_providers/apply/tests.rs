@@ -361,6 +361,12 @@ fn apply_google_runs_the_core_only_when_it_was_found_and_chosen() {
         Some(CoreResult::Unavailable("the local core adapter was not found".into())),
         "the core is there but no adapter is installed"
     );
+    let unchosen = GoogleChoice {
+        local_core: false,
+        ..choice
+    };
+    let done = apply_google(&h.agent, &h.paths, &found, &unchosen).expect("applied");
+    assert_eq!(done.core, None, "the core was found but not chosen");
 }
 
 #[test]

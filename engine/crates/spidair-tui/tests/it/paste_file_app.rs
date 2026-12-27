@@ -362,3 +362,47 @@ fn two_big_pastes_are_offered_one_after_the_other_and_both_saved() {
     assert_eq!(enter(&mut app, now), Some(AppCommand::Prompt(expected)));
     assert_eq!(fs::read_to_string(&two).unwrap(), second);
 }
+
+/// A paste's bytes as a log or a terminal recording holds them: a bell, colours, a NUL and a DEL.
+const CONTROLS: &str = "\u{7}\u{1b}[31mred\u{1b}[0m\0nul\u{7f}";
+
+#[test]
+fn an_attached_paste_leaves_no_control_character_in_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with(cfg(false), Some(dir.path().to_owned()));
+    let text = format!("{CONTROLS}\r\n{}", lines(30));
+    paste(&mut app, &text, Instant::now());
+    let prompt = app.editor_mut().text();
+    assert!(prompt.ends_with("first line: \"[31mred[0mnul\"]"), "{prompt:?}");
+    assert_eq!(
+        fs::read_to_string(saved_file(dir.path(), 1)).unwrap(),
+        text,
+        "the file keeps what was pasted"
+    );
+}
+
+#[test]
+fn a_text_pasted_into_the_offer_reaches_the_prompt_without_control_characters() {
+    let mut app = app_with(cfg(true), None);
+    let now = Instant::now();
+    paste(&mut app, &lines(30), now);
+    assert_eq!(app.dialogs(), 1);
+    paste(&mut app, &format!("one\n{CONTROLS}"), now);
+    assert_eq!(app.editor_mut().text(), "one\n[31mred[0mnul");
+}
+
+/// Terminals send a pasted line end as a carriage return (Konsole, xterm, VTE). A big paste of such lines is offered when it
+/// is pasted, as one with newlines is: it used to count as one line and went into the prompt.
+#[test]
+fn a_big_paste_with_carriage_returns_is_offered_when_it_is_pasted() {
+    for end in ["\r", "\r\n"] {
+        let mut app = app_with(cfg(true), None);
+        let now = Instant::now();
+        paste(&mut app, &lines(30).replace('\n', end), now);
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("Pasted 30 lines"),
+            "the offer for lines that end in {end:?}:\n{shown}"
+        );
+    }
+}

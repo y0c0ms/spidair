@@ -91,6 +91,10 @@ mod tests {
         let kept = fit_items(items, 12);
         let texts: Vec<&str> = kept.iter().map(|i| i.segments[0].text.as_str()).collect();
         assert_eq!(texts, ["model", "aaaa"]);
+        // The rank decides before the place: the earlier item of the higher rank goes.
+        let kept = fit_items(vec![item(0, "model"), item(3, "aaaa"), item(2, "bbbb")], 12);
+        let texts: Vec<&str> = kept.iter().map(|i| i.segments[0].text.as_str()).collect();
+        assert_eq!(texts, ["model", "bbbb"]);
     }
 
     #[test]

@@ -160,6 +160,7 @@ mod rpc_mode;
 mod send;
 mod session_folder;
 mod session_lookup;
+mod session_page;
 mod settings_rows;
 mod settings_voice;
 mod setup;
@@ -238,6 +239,9 @@ async fn run_mode(
     }
     // The first line of every start: which build this is (`spidair.log` says it, as `--version` does).
     ext_host::log_line(&format!("start {}", build_identity::version_string()));
+    if let Some(text) = args.folder_notice.as_ref().filter(|_| !interactive::wanted(&args)) {
+        writeln!(std::io::stderr(), "spidair: {text}").ok();
+    }
     if args.mode == Some(args::Mode::Rpc) {
         return rpc_mode::run(&args, extra).await;
     }

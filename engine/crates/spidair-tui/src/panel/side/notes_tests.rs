@@ -234,6 +234,11 @@ fn a_complete_note_recedes_and_the_open_and_editing_glyphs_are_one_cell() {
     assert_ne!(open, complete);
     assert!(complete.ends_with("8d 5/5"));
     assert_eq!(
+        buf.cell(ratatui::layout::Position::new(3, 4)).expect("cell").style().fg,
+        Some(Theme::default().color(Token::Text)),
+        "the open note's title is not"
+    );
+    assert_eq!(
         buf.cell(ratatui::layout::Position::new(3, 10))
             .expect("cell")
             .style()
@@ -524,6 +529,8 @@ fn the_wheel_and_a_click_select_and_the_wheel_clamps() {
     };
     assert!(view.on_mouse(wheel, area, Wheel::default()));
     assert_eq!(view.selected, 2, "one wheel event is one row");
+    assert!(view.on_mouse(wheel, area, Wheel::default()));
+    assert_eq!(view.selected, 2, "the wheel stops at the last note");
     let up = MouseEvent {
         kind: MouseEventKind::ScrollUp,
         ..press
@@ -532,6 +539,8 @@ fn the_wheel_and_a_click_select_and_the_wheel_clamps() {
     assert_eq!(view.selected, 1);
     assert!(view.on_mouse(up, area, Wheel::default()));
     assert_eq!(view.selected, 0);
+    assert!(view.on_mouse(up, area, Wheel::default()));
+    assert_eq!(view.selected, 0, "and at the first one");
 }
 
 #[test]
@@ -914,7 +923,13 @@ fn new_note_opens_the_input_row_once_and_needs_a_folder() {
     let (_dir, mut view) = view_of(design_notes());
     assert!(view.new_note());
     assert!(matches!(view.input.as_ref().map(|input| &input.kind), Some(Kind::New)));
+    type_text(&mut view, "abc");
     assert!(view.new_note(), "a second ctrl+n keeps the row already open");
+    assert_eq!(
+        view.input.as_ref().map(|input| input.area.text()).as_deref(),
+        Some("abc"),
+        "with what was typed into it"
+    );
     let mut empty = NotesView::new();
     assert!(!empty.new_note(), "no folder: nothing to write a note into");
     assert!(empty.input.is_none());
@@ -974,4 +989,17 @@ fn the_note_written_in_the_folder_before_is_not_looked_for_in_the_next_one() {
     let other = tempfile::tempdir().expect("tempdir");
     view.set_cwd(other.path().to_path_buf());
     assert_eq!(view.store.take_written(), None);
+}
+
+/// The title row has its label above it and its keys below it: each on a row of its own.
+#[test]
+fn the_title_row_shows_its_label_and_its_keys() {
+    let (_dir, mut view) = view_of(design_notes());
+    view.on_key(key(KeyCode::Char('n')));
+    type_text(&mut view, "milk");
+    let shown = screen(&render(&mut view, 44, 20));
+    let rows: Vec<&str> = shown.lines().map(str::trim).collect();
+    let at = rows.iter().position(|row| *row == "new note:").expect(&shown);
+    assert_eq!(rows[at + 1], "milk", "{shown}");
+    assert_eq!(rows[at + 2], "enter save · esc cancel", "{shown}");
 }

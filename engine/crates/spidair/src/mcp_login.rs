@@ -305,13 +305,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_user_is_asked_first_and_a_no_signs_in_to_nothing() {
-        let (tool, ui, dir) = tool(&servers());
+        // A sign-in would ask this server for its OAuth metadata first.
+        let server = wiremock::MockServer::start().await;
+        let (tool, ui, _dir) = tool(&json!({"atlassian": {"url": format!("{}/mcp", server.uri())}}));
         let answer = tokio::spawn(answer_confirm(ui, false));
         let err = tool.run("atlassian", &ctx()).await.expect_err("declined");
         let title = answer.await.expect("ui task");
         assert_eq!(title, "Sign in to MCP server atlassian?");
         assert!(err.contains("declined"), "{err}");
-        assert!(!dir.path().join("auth").exists(), "no token store written");
+        let requests = server.received_requests().await.expect("recorded");
+        assert!(requests.is_empty(), "nothing is signed in to: {requests:?}");
     }
 
     #[tokio::test]

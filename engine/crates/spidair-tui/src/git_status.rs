@@ -294,14 +294,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runner_kills_a_child_that_outlives_the_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let started = Instant::now();
-        let out = run(Path::new("sleep"), &["5"], Path::new("."), Duration::from_millis(100));
+        // The child leaves its process id, then becomes the sleep that outlives the timeout.
+        let script = "echo $$ > pid; exec sleep 5";
+        let out = run(Path::new("sh"), &["-c", script], dir.path(), Duration::from_millis(500));
         assert_eq!(out, None);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "took {:?}",
             started.elapsed()
         );
+        // `run` reaps what it kills, so the process is gone when it returns.
+        let pid = fs::read_to_string(dir.path().join("pid")).expect("the child's pid");
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill runs");
+        assert!(!alive.success(), "the child {} still runs", pid.trim());
     }
 
     #[test]
@@ -410,6 +421,7 @@ mod tests {
     #[test]
     fn git_is_resolved_once_to_a_full_path_when_it_is_on_path() {
         let found = git_program();
-        assert!(found.is_absolute() || found == Path::new(GIT_NAME), "{found:?}");
+        // These tests run git, so it is on PATH.
+        assert!(found.is_absolute(), "{found:?}");
     }
 }

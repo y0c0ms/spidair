@@ -10,6 +10,9 @@ const LINE_MAX: usize = 500;
 /// The lines of the program's output logged in one minute; the rest is counted.
 const LINES_A_MINUTE: usize = 200;
 const MINUTE: Duration = Duration::from_mins(1);
+/// The program's output is not logged while the log file holds this much: at [`LINES_A_MINUTE`] a program that prints in a
+/// loop would still add to it for ever. Nothing rotates the file; it is the user's to delete.
+const FILE_MAX: u64 = 50 * 1024 * 1024;
 
 /// The log of one program.
 pub(super) struct ProgramLog {
@@ -26,6 +29,8 @@ pub(super) struct Minute {
     start: Option<Instant>,
     logged: usize,
     left_out: usize,
+    /// The log has said that the file is full.
+    said_full: bool,
 }
 
 impl Minute {
@@ -53,13 +58,29 @@ impl ProgramLog {
         spidair_types::append_log_line(path, &format!("external {}: {text}", self.name)).ok();
     }
 
-    /// The same for a line the program printed: at most [`LINES_A_MINUTE`].
+    /// The same for a line the program printed: at most [`LINES_A_MINUTE`], and none while the file holds [`FILE_MAX`].
     pub(super) fn output(&self, line: &str) {
         self.output_at(line, Instant::now());
     }
 
     fn output_at(&self, line: &str, now: Instant) {
-        let admitted = self.minute.lock().unwrap_or_else(PoisonError::into_inner).admit(now);
+        let full = self
+            .file
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|file| file.len() >= FILE_MAX);
+        let (admitted, say_full) = {
+            let mut minute = self.minute.lock().unwrap_or_else(PoisonError::into_inner);
+            let say_full = full && !minute.said_full;
+            minute.said_full = full;
+            (if full { None } else { minute.admit(now) }, say_full)
+        };
+        if say_full {
+            self.say(&format!(
+                "the log file is over {} MB: what the program prints is left out until the file is smaller",
+                FILE_MAX / 1024 / 1024
+            ));
+        }
         let Some(left_out) = admitted else { return };
         if left_out > 0 {
             self.say(&format!(
@@ -137,5 +158,45 @@ mod tests {
                 "and on"
             ]
         );
+    }
+
+    #[test]
+    fn a_full_log_file_takes_no_more_of_the_programs_output() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = log(&dir);
+        let path = dir.path().join("log");
+        let file = std::fs::File::create(&path).expect("log");
+        let now = Instant::now();
+        let text = || {
+            let bytes = std::fs::read(&path).expect("read");
+            String::from_utf8_lossy(&bytes).trim_start_matches('\0').to_owned()
+        };
+        // One byte short of the cap: still logged.
+        file.set_len(FILE_MAX - 1).expect("size");
+        log.output_at("the last one", now);
+        assert!(text().contains("external p: the last one"));
+        file.set_len(FILE_MAX).expect("size");
+        log.output_at("one too many", now);
+        log.output_at("and another", now);
+        log.say("exited");
+        let got = text();
+        let said: Vec<&str> = got
+            .lines()
+            .filter_map(|l| l.split_once("external p: ").map(|(_, t)| t))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "the log file is over 50 MB: what the program prints is left out until the file is smaller",
+                "exited"
+            ]
+        );
+        // Emptied by the user: logged again, and full is said again.
+        file.set_len(0).expect("size");
+        log.output_at("back", now);
+        assert!(text().ends_with("external p: back\n"), "{}", text());
+        file.set_len(FILE_MAX).expect("size");
+        log.output_at("full again", now);
+        assert!(text().contains("the log file is over 50 MB"), "{}", text());
     }
 }

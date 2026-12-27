@@ -37,6 +37,7 @@ mod heal;
 mod hook;
 mod jobs;
 mod lazy;
+mod level_gate;
 mod sanitize;
 mod turn;
 mod usage_limit;
