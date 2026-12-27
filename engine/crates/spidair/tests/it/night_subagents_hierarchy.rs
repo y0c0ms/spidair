@@ -120,6 +120,11 @@ async fn a_manager_started_by_the_top_session_is_offered_subagent_and_starts_a_w
         .filter(|b| role(b) == "night-mgr")
         .any(|b| user_text(b).contains("NIGHT-DEV-REPORT"));
     assert!(manager_saw_worker, "the manager's worker result did not reach it");
+    let top_saw_manager = requests
+        .iter()
+        .filter(|b| role(b) == "night-top")
+        .any(|b| user_text(b).contains("NIGHT-MGR-REPORT"));
+    assert!(top_saw_manager, "the manager's result did not reach the top session");
     assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
 }
 

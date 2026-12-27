@@ -56,7 +56,7 @@ pub(super) fn process_argvs() -> Vec<Vec<String>> {
 }
 
 /// Runs `command` and returns its stdout when it exits successfully within `limit`; past the limit the child is
-/// killed. A failed spawn, a non-zero exit or the limit gives `None`. Stdout is read on its own thread, so a full pipe
+/// killed, with every process it started. A failed spawn, a non-zero exit or the limit gives `None`. Stdout is read on its own thread, so a full pipe
 /// cannot block the child while the wait polls.
 #[cfg(any(windows, test))]
 pub(super) fn stdout_within(mut command: std::process::Command, limit: std::time::Duration) -> Option<Vec<u8>> {
@@ -86,14 +86,15 @@ pub(super) fn stdout_within(mut command: std::process::Command, limit: std::time
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             _ => {
-                let _ = child.kill();
+                // The whole tree, read while the child lives: a process it started would run on for its full time.
+                spidair_proctree::kill(&spidair_proctree::tree_pids(child.id()));
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    // Past the limit the reader is not waited for: a grandchild (PowerShell's or the shell's own children) can hold the
-    // pipe open long after the child is killed, and joining would wait for it. The detached thread ends at the pipe's EOF.
+    // Past the limit the reader is not waited for: a process that left the tree (its parent already gone) can hold the
+    // pipe open, and joining would wait for it. The detached thread ends at the pipe's EOF.
     status.filter(std::process::ExitStatus::success)?;
     reader.join().ok()
 }
@@ -327,18 +328,37 @@ mod limit_tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_listing_that_stalls_is_killed_at_the_limit() {
+    fn a_listing_that_stalls_is_killed_at_the_limit_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
         let mut command = Command::new("sh");
-        // `sleep 30; :` keeps the shell alive with `sleep` as its child holding the pipe, as a stalled PowerShell's
-        // children would; a bare `sleep 30` lets dash exec it, which hid the bug.
-        command.args(["-c", "sleep 30; :"]);
+        // The shell waits on a child that holds the pipe, as a stalled PowerShell's children would.
+        command.args(["-c", "sleep 30 & echo $$ $! > \"$0\"; wait"]).arg(&pids);
         let start = Instant::now();
-        assert_eq!(stdout_within(command, Duration::from_millis(300)), None);
+        assert_eq!(stdout_within(command, Duration::from_secs(2)), None);
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(10),
             "the stalled child was not waited out: {:?}",
             start.elapsed()
         );
+        let pids = std::fs::read_to_string(&pids).expect("the shell wrote the pids");
+        let pids: Vec<&str> = pids.split_whitespace().collect();
+        assert_eq!(pids.len(), 2, "{pids:?}");
+        // `kill -0` succeeds for a running process and for one not yet reaped: the orphan's new parent gets a moment.
+        let alive = |pid: &str| {
+            Command::new("sh")
+                .args(["-c", "kill -0 \"$0\" 2>/dev/null", pid])
+                .status()
+                .unwrap()
+                .success()
+        };
+        for pid in pids {
+            let gone = (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                !alive(pid)
+            });
+            assert!(gone, "process {pid} of the stalled listing is still there");
+        }
     }
 
     #[test]

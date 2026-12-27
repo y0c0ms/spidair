@@ -183,6 +183,9 @@ mod tests {
         assert_eq!(tone("--json"), Some(Token::SyntaxKeyword));
         assert_eq!(tone("\"a b\""), Some(Token::SyntaxString));
         assert_eq!(tone("cat"), Some(Token::SyntaxFunction));
+        assert_eq!(tone(";"), Some(Token::SyntaxOperator));
+        assert_eq!(tone("2>"), Some(Token::SyntaxOperator));
+        assert_eq!(tone("|"), Some(Token::SyntaxOperator));
         assert_eq!(toks.iter().map(|(t, _)| t.as_str()).collect::<String>(), line);
     }
 }

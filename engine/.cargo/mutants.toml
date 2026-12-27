@@ -27,9 +27,6 @@ exclude_re = [
     'inbox\.rs:\d+:30: replace \+ with \* in Session::add_reply',  # 1
     # save_message: inbox_message ignores custom messages (its `_` arm), so the guard that skips them changes nothing.
     'saver\.rs:.*replace match guard .* with true in save_message',  # 1
-    # Session::catch_up: when no record was added and the leaf was at the end, the leaf is already the last record,
-    # so assigning it again changes nothing.
-    'session\.rs:\d+:41: replace > with >= in Session::catch_up',  # 1
     # uuid_bytes: the `|` operands share no bit (0x70 with a 4-bit value, 0x80 with a 6-bit value, and an even byte
     # with bit 0), so `^` gives the same byte.
     'session_id\.rs:.*replace \| with \^ in uuid_bytes',  # 3
@@ -130,8 +127,6 @@ exclude_re = [
     'session\.rs:\d+:30: replace \+ with \* in Session::context_entries',  # 1
     # holders_from: an entry of these two kinds gives exactly one message, so `at` is 0.
     'session\.rs:.*replace match guard \*at == 0 with true in Session::holders_from',  # 1
-    # Runner::reply: `ended` is set together with taking the child, so a child that is there means that the run has not ended.
-    'runner\.rs:\d+:50: replace && with \|\| in Runner::reply',  # 1
     # key_path: on Linux it replaces `/` with `/`.
     'risk\.rs:.*replace == with != in key_path',  # 1
     # converse: `speak` always sets the deadline first, so this start value is never read.

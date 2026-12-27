@@ -15,4 +15,4 @@ expression: "screen(&render(&mut v, 44, 14))"
 
  ↵ open   @ attach
 2 matches in engine · 7 paths
-enter opens · shift+enter sets the root · a…
+enter opens · … · esc gives the keys back

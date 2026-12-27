@@ -29,7 +29,8 @@ const MAX_LINKS: usize = 40;
 /// Who may read the file, and what may stay beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
-    /// The user's settings: the file keeps its permissions, a new one is the owner's alone (a setting may be a token).
+    /// The user's settings: the file keeps its permissions, a new one is the owner's alone (a setting may be a token). Its
+    /// lock file, `<file>.wlock`, stays beside it, as that of a [`Secret`](Self::Secret) does.
     Settings,
     /// Keys and logins: the owner's alone at every write, whatever the permissions were.
     Secret,
@@ -368,10 +369,84 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.wlock");
         let first = File::create(&path).unwrap();
-        assert!(locks(&first, &path).unwrap());
+        assert!(is_file_at(&first, &path));
         fs::remove_file(&path).unwrap();
-        assert!(!locks(&first, &path).unwrap(), "nothing is there");
+        assert!(!is_file_at(&first, &path), "nothing is there");
         let _second = File::create(&path).unwrap();
-        assert!(!locks(&first, &path).unwrap(), "another file is there");
+        assert!(!is_file_at(&first, &path), "another file is there");
+    }
+
+    /// Adds `key` to the file, holding its lock for `hold`; false when the save was refused.
+    fn add(file: &Path, key: &str, hold: Duration, wait: Duration) -> bool {
+        let saved = change_text_within(file, FileKind::Settings, wait, |old| {
+            thread::sleep(hold);
+            Ok::<_, ChangeError>((Some(format!("{}{key}\n", old.unwrap_or_default())), ()))
+        });
+        match saved {
+            Ok(()) => true,
+            Err(ChangeError::Busy { .. }) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Sessions that save without a pause leave the lock free for a moment between two saves. Whoever waits has its turn then, and
+    /// is not refused because others came first again and again.
+    #[test]
+    fn a_waiting_writer_has_its_turn_while_others_save_without_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = &dir.path().join("settings.json");
+        let ended = &std::sync::atomic::AtomicBool::new(false);
+        let hold = Duration::from_millis(10);
+        let refused = thread::scope(|scope| {
+            for writer in 0..2 {
+                scope.spawn(move || {
+                    while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                        add(file, &format!("busy-{writer}"), hold, LOCK_WAIT);
+                    }
+                });
+            }
+            thread::sleep(hold);
+            let refused = (0..10).filter(|n| !add(file, &format!("turn-{n}"), Duration::ZERO, Duration::from_secs(1)));
+            let refused = refused.count();
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            refused
+        });
+        assert_eq!(refused, 0, "of 10 saves");
+    }
+
+    /// Under more writers than the wait allows for, each save is in the file or its writer was told that it is not.
+    #[test]
+    fn a_save_is_in_the_file_or_its_writer_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = &dir.path().join("settings.json");
+        let hold = Duration::from_millis(5);
+        let told: Vec<(String, bool)> = thread::scope(|scope| {
+            let writers: Vec<_> = (0..6)
+                .map(|writer| {
+                    let save = move |n: usize| {
+                        let key = format!("{writer}-{n}");
+                        let saved = add(file, &key, hold, Duration::from_millis(15));
+                        (key, saved)
+                    };
+                    scope.spawn(move || (0..25).map(save).collect::<Vec<_>>())
+                })
+                .collect();
+            writers.into_iter().flat_map(|writer| writer.join().unwrap()).collect()
+        });
+        let text = fs::read_to_string(file).unwrap();
+        let mut there: Vec<&str> = text.lines().collect();
+        let mut saved: Vec<&str> = told
+            .iter()
+            .filter(|(_, saved)| *saved)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        there.sort_unstable();
+        saved.sort_unstable();
+        assert_eq!(there, saved);
+        assert!(saved.len() < told.len(), "control: some saves were refused");
+        assert!(
+            add(file, "after", hold, LOCK_WAIT),
+            "a writer that gave up holds nothing"
+        );
     }
 }

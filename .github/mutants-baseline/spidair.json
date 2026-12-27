@@ -1,11 +1,11 @@
 {
   "crate": "spidair",
-  "score": 88.9,
-  "caught": 280,
-  "missed": 35,
+  "score": 96.8,
+  "caught": 454,
+  "missed": 15,
   "timeout": 0,
-  "unviable": 60,
-  "run": "51625067760",
+  "unviable": 65,
+  "run": "52085080554",
   "files": [
     "crates/spidair/src/approve.rs",
     "crates/spidair/src/approval_forward.rs",

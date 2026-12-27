@@ -272,20 +272,35 @@ fn f6_opens_a_column_that_is_shut() {
     assert_eq!(app.side.current_id(), Some("browser"));
 }
 
+/// A connected browser that says nothing sets no timer: the UI thread sleeps as long as it would without one. Its news wake
+/// the thread, whichever of the two was there first.
 #[test]
-fn a_connected_browser_is_looked_at_again_soon() {
+fn a_connected_browser_sets_no_timer_and_is_given_the_wake() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let feed = || {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        ((events, commands), BrowserFeed::from_channels(rx, tx))
+    };
     let mut app = app(false);
-    let (_events, rx) = std::sync::mpsc::channel();
-    let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
-    app.browser_request(BrowserRequest::Open(BrowserFeed::from_channels(rx, tx)));
     let now = Instant::now() + std::time::Duration::from_secs(60);
     app.tick(now);
-    let (at, _) = app.next_wake(now).unwrap();
-    assert!(
-        at > now && at <= now + super::super::BROWSER_POLL,
-        "{:?}",
-        at.checked_duration_since(now)
-    );
+    let without = app.next_wake(now);
+    let (_first, opened) = feed();
+    app.browser_request(BrowserRequest::Open(opened));
+    app.tick(now);
+    assert_eq!(app.next_wake(now), without);
+
+    let times = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&times);
+    app.wake_for_browser(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(times.load(Ordering::SeqCst), 1, "the feed that was there");
+    let (_second, opened) = feed();
+    app.browser_request(BrowserRequest::Open(opened));
+    assert_eq!(times.load(Ordering::SeqCst), 2, "one that comes later");
 }
 
 /// The tabs hear what the terminal shows once one that draws pictures is on the screen.
@@ -324,6 +339,18 @@ fn the_tab_learns_that_the_terminal_shows_no_pictures_when_it_is_shown() {
     assert_eq!(keys(&off), 1, "nothing is asked with pictures off");
 }
 
+/// Kills the app when the test ends, passed or not: a test that fails on a timeout leaves no process behind.
+#[cfg(target_os = "linux")]
+struct Killed(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Killed {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 /// A copy of this test runs the app on a terminal of its own, which the first one plays: the tab is on the screen, and the
 /// terminal gets its mouse back at the end, the reports of every move included.
 #[cfg(target_os = "linux")]
@@ -356,7 +383,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
         ws_ypixel: 0,
     };
     let pty = nix::pty::openpty(Some(&size), None).unwrap();
-    let mut child = std::process::Command::new("setsid")
+    let child = std::process::Command::new("setsid")
         .args(["--ctty", "--wait"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "--nocapture"])
@@ -368,6 +395,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let mut child = Killed(child);
     let mut terminal = std::fs::File::from(pty.master);
     let mut keys = terminal.try_clone().unwrap();
     let (tx, output) = std::sync::mpsc::channel();
@@ -389,7 +417,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     keys.write_all(b"\x03").unwrap();
     until("\x1b[?1003l");
-    assert!(child.wait().unwrap().success());
+    assert!(child.0.wait().unwrap().success());
 }
 
 /// The app with a page in its Browser tab.

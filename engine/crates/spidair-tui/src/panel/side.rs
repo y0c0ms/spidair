@@ -70,6 +70,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub use icons::ViewIcon;
 
+use crate::keyboard::{KeyOwner, Keyboard};
 use crate::panel::image::{Caps, ImageMode};
 use crate::panel::motion;
 use crate::panel::wheel::Wheel;
@@ -94,7 +95,7 @@ pub const DEFAULT_WIDTH_PCT: u16 = 30;
 const WIDTH_STEP_PCT: u16 = 4;
 /// The id of the Settings tab, which `alt+0` selects.
 const SETTINGS_ID: &str = "settings";
-/// The key hint at the foot of the column while the prompt has the keys (never wrapped: cut with an ellipsis when the
+/// The key hint at the foot of the column while the prompt has the keys (never wrapped: whole items are dropped when the
 /// column is narrower). It names the one key that gives the column the keys without a mouse.
 const HINT: &str = "alt+0 settings · alt+1-9 tabs · alt+\\ hide";
 /// The hint while the column has the keys: `Esc` is the way back, so it comes first.
@@ -223,6 +224,15 @@ pub enum ViewRequest {
         path: PathBuf,
         /// The line to put the cursor on, `None` for the top of the file.
         line: Option<u32>,
+    },
+    /// The Notes tab gave a note a new title, and so maybe a new file: an edit pane that shows it follows.
+    NoteRenamed {
+        /// The file before.
+        from: PathBuf,
+        /// The file now.
+        to: PathBuf,
+        /// The new title.
+        title: String,
     },
     /// Open one of the Notes tab's notes in the edit pane, in File mode and ready to edit, titled `title`. The side
     /// tab stays on Notes (the note is not a changed file, so the Files tab must not take the column).
@@ -552,17 +562,14 @@ pub enum MouseOutcome {
 }
 
 /// The side panel. See the [module docs](self).
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the panel's flags are independent: focus, low motion, a drag and the `?` list"
-)]
 pub struct SidePanel {
     views: Vec<Box<dyn SideView>>,
     /// The views hosted by another tab (see [`SideView::host`]). They have no tab of their own: the host draws them while
     /// its selected entry shows them. Not in [`SidePanel::view_ids`], not in the strip.
     hosted: Vec<Box<dyn SideView>>,
     current: usize,
-    focused: bool,
+    /// Whether the column has the keys is [`KeyOwner::Side`] here.
+    keys: Keyboard,
     width_pct: u16,
     unseen: HashSet<&'static str>,
     slide: Option<Slide>,
@@ -671,12 +678,12 @@ impl SidePanel {
         let Some(index) = self.views.iter().position(|v| v.id() == SETTINGS_ID) else {
             return false;
         };
-        if self.focused && self.current == index {
-            self.focused = false;
+        if self.focused() && self.current == index {
+            self.keys.give_back(KeyOwner::Side);
             return true;
         }
         self.expand_on_ask();
-        self.focused = true;
+        self.keys.take(KeyOwner::Side);
         self.select_index(index)
     }
 
@@ -693,7 +700,7 @@ impl SidePanel {
         self.expand_on_ask();
         // Choosing a tab hands it the keys: its own letters (`n` in Notes, `/` in Files, `space` in Git) must reach
         // the view, not the prompt. Esc (or alt+0) gives them back — and the tab stays on screen, empty or not.
-        self.focused = true;
+        self.keys.take(KeyOwner::Side);
         self.select_index(index)
     }
 
@@ -704,7 +711,7 @@ impl SidePanel {
             return false;
         };
         self.expand_on_ask();
-        self.focused = true;
+        self.keys.take(KeyOwner::Side);
         self.select_index(index)
     }
 
@@ -716,7 +723,7 @@ impl SidePanel {
             views,
             hosted: Vec::new(),
             current: 0,
-            focused: false,
+            keys: Keyboard::default(),
             width_pct: DEFAULT_WIDTH_PCT,
             unseen: HashSet::new(),
             slide: None,
@@ -946,7 +953,7 @@ impl SidePanel {
         if self.shows_rail() {
             self.expand_on_ask();
             if self.takes_over() {
-                self.focused = true;
+                self.keys.take(KeyOwner::Side);
             }
         } else {
             self.set_collapsed(true);
@@ -1007,7 +1014,7 @@ impl SidePanel {
     /// the panel coming back clears the current view's unseen mark.
     fn after_shape(&mut self, was: bool) {
         if self.shows_rail() {
-            self.focused = false;
+            self.keys.give_back(KeyOwner::Side);
             self.dragging = false;
             self.lose_focus();
         } else if was && let Some(v) = self.views.get(self.current) {
@@ -1047,16 +1054,22 @@ impl SidePanel {
 
     /// Whether the panel has the keys.
     pub fn focused(&self) -> bool {
-        self.focused
+        self.keys.is(KeyOwner::Side)
+    }
+
+    /// Shares the app's [`Keyboard`], in place of the panel's own.
+    pub(crate) fn share_keys(&mut self, keys: Keyboard) {
+        self.keys = keys;
     }
 
     /// Gives the panel (`true`) or takes back (`false`) the keys. A column that is given the keys was asked for: it stays
     /// on screen when the keys leave again (see [`SidePanel::asked`]).
     pub fn set_focused(&mut self, focused: bool) {
-        self.focused = focused;
         if focused {
+            self.keys.take(KeyOwner::Side);
             self.ask();
         } else {
+            self.keys.give_back(KeyOwner::Side);
             self.lose_focus();
         }
     }
@@ -1110,7 +1123,7 @@ impl SidePanel {
     }
 
     /// The operator asked for the column this session (a key or a click): it is theirs now, not the saved layout's.
-    fn ask(&mut self) {
+    pub(crate) fn ask(&mut self) {
         self.shape.asked = Asked::Operator;
     }
 
@@ -1185,7 +1198,7 @@ impl SidePanel {
     /// While the current view is [`SideView::modal`] the panel is focused and the view gets every key first, `Esc` and
     /// `alt+0` included: its box keeps the keys until it closes.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if !self.focused {
+        if !self.focused() {
             self.help = false;
         }
         let modal = self.modal();
@@ -1195,7 +1208,7 @@ impl SidePanel {
         // The panel's own chrome stays its own whether or not a view has the keys: alt+1..9 (tabs),
         // alt+-/= (width), alt+0 (focus). Choosing a tab hands the view the keys, and a view must never swallow the key
         // that changes tabs or gives the keys back. A view that takes the alt digits (a focused terminal) keeps them.
-        let view_takes_digits = self.focused
+        let view_takes_digits = self.focused()
             && matches!(key.code, KeyCode::Char('0'..='9'))
             && self.active().is_some_and(SideView::takes_alt_digits);
         if key.modifiers.contains(KeyModifiers::ALT)
@@ -1204,7 +1217,7 @@ impl SidePanel {
         {
             return used;
         }
-        if self.focused {
+        if self.focused() {
             // The `?` overlay has the keys until it closes: `Esc` or `?` closes it, the rest is kept from the view.
             if self.help {
                 self.help = !matches!(key.code, KeyCode::Esc | KeyCode::Char('?'));
@@ -1214,7 +1227,7 @@ impl SidePanel {
             // leaves the field, the next hands the keys back to the prompt. On a takeover it hands them back too, and the
             // takeover stays on screen (its foot names the way back to the chat).
             if key.code == KeyCode::Esc && !self.view_takes_esc() {
-                self.focused = false;
+                self.keys.give_back(KeyOwner::Side);
                 return true;
             }
             if self.view_key(key) {
@@ -1238,14 +1251,14 @@ impl SidePanel {
 
     /// Whether the `?` overlay is drawn: it belongs to the focused panel.
     fn help_open(&self) -> bool {
-        self.focused && self.help
+        self.focused() && self.help
     }
 
     /// The foot hint: who has the keys. A takeover names the way back to the chat, whether or not the column has the keys;
     /// a view that takes `Esc` gets its own inner hint instead, so its `Esc` reaches it first. The column with the keys
     /// names its focused pane's keys.
     fn chrome_hint(&self, takeover: bool) -> String {
-        match (takeover, self.focused) {
+        match (takeover, self.focused()) {
             (true, _) if self.view_takes_esc() => HINT_INNER_ESC.to_owned(),
             // A view that has Esc and the tab keys (the browser) names its own way back.
             (true, true) if self.keeps_its_keys() => self.focused_hint(),
@@ -1346,30 +1359,38 @@ impl SidePanel {
         self.active_mut()?.take_request()
     }
 
-    /// Pasted text, to the current view. Returns whether it took the text (`false` when it does not take pastes).
+    /// Pasted text, to the current view. Returns whether it took the text. A text field of a view that has no paste of its own
+    /// gets it as typed characters, in one line.
     pub fn paste(&mut self, text: &str) -> bool {
-        match self.active_mut() {
-            Some(v) => v.on_paste(text),
-            None => false,
+        let Some(view) = self.active_mut() else { return false };
+        if view.on_paste(text) {
+            return true;
         }
+        if !view.takes_text() {
+            return false;
+        }
+        for c in text.trim_end().chars().map(|c| if c.is_control() { ' ' } else { c }) {
+            view.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        true
     }
 
     /// Whether a text field of the current view has the keys: the panel is focused and [`SideView::takes_text`] says so.
     #[must_use]
     pub fn takes_text(&self) -> bool {
-        self.focused && self.active().is_some_and(SideView::takes_text)
+        self.focused() && self.active().is_some_and(SideView::takes_text)
     }
 
     /// Whether the current view has a box open and must keep every key: the panel is focused and
     /// [`SideView::modal`] says so.
     #[must_use]
     pub fn modal(&self) -> bool {
-        self.focused && self.active().is_some_and(SideView::modal)
+        self.focused() && self.active().is_some_and(SideView::modal)
     }
 
     /// Whether the focused view has the keys for `ctrl+c` and `ctrl+d` (see [`SideView::takes_quit_keys`]).
     pub fn takes_quit_keys(&self) -> bool {
-        self.focused && self.active().is_some_and(SideView::takes_quit_keys)
+        self.focused() && self.active().is_some_and(SideView::takes_quit_keys)
     }
 
     /// The current view's box ([`ViewOverlay`]) to draw over the whole screen; `None` while the rail shows (there is
@@ -1387,7 +1408,7 @@ impl SidePanel {
         let takeover = self.takes_over();
         // The foot names the inner `Esc` instead of the keys while the view takes `Esc` (see `focused_hint`): then the
         // view draws its own key line.
-        let foot_keys = self.focused && !takeover && !self.view_takes_esc();
+        let foot_keys = self.focused() && !takeover && !self.view_takes_esc();
         if let Some(view) = self.active_mut() {
             view.set_foot_keys(foot_keys);
         }
@@ -1434,7 +1455,7 @@ impl SidePanel {
             Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
         };
         if chrome {
-            draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused);
+            draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused());
         }
 
         let names: Vec<String> = self.views.iter().map(|v| v.title().to_owned()).collect();
@@ -1496,7 +1517,7 @@ impl SidePanel {
             icon: view.icon(),
             slots,
             selected: self.current,
-            keys: self.focused,
+            keys: self.focused(),
             names,
         };
         let drawn = header::draw(header_row, buf, &hdr, look);
@@ -1737,7 +1758,28 @@ fn pane_direction(key: KeyEvent) -> Option<bool> {
     }
 }
 
-/// One foot hint row at `y`: `text` in `token`, cut with `…` when the column is narrower than the text. Every side view
+/// What an empty tab says: `text` is `what is missing · how it fills`. The first part is on its own row in the muted
+/// colour, the second under it in the dim one, wrapped to `width`. Every tab's empty state is drawn from this, so a new
+/// user reads the whole sentence at any width.
+pub(crate) fn empty_lines(text: &str, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let (what, how) = text.split_once(" · ").unwrap_or((text, ""));
+    let width = usize::from(width);
+    let mut lines = text::wrap(&Line::styled(what.to_owned(), theme.fg(Token::Muted)), width);
+    if !how.is_empty() {
+        lines.extend(text::wrap(&Line::styled(how.to_owned(), theme.fg(Token::Dim)), width));
+    }
+    lines
+}
+
+/// Draws [`empty_lines`] at the top of `area`.
+pub(crate) fn draw_empty(area: Rect, buf: &mut Buffer, theme: &Theme, text: &str) {
+    for (y, line) in (area.y..area.bottom()).zip(empty_lines(text, area.width, theme)) {
+        buf.set_line(area.x, y, &line, area.width);
+    }
+}
+
+/// One foot hint row at `y`: `text` in `token`, by whole items when the column is narrower than the text (see
+/// [`text::fit_hint`]). Every side view
 /// draws its keys through this, so all of them read the same way (`key action · key action`, lowercase keys, `P` for a
 /// shifted key as the key prints, `esc …` last, at most two rows) and truncate the same way. Rows outside `area` are
 /// dropped.
@@ -1745,9 +1787,8 @@ pub fn foot_row(area: Rect, y: u16, buf: &mut Buffer, theme: &Theme, text: &str,
     if y < area.y || y >= area.bottom() {
         return;
     }
-    let line = Line::styled(text.to_owned(), theme.fg(token));
-    let cut = text::truncate(&line, usize::from(area.width), "…");
-    buf.set_line(area.x, y, &cut, area.width);
+    let line = Line::styled(text::fit_hint(text, usize::from(area.width)), theme.fg(token));
+    buf.set_line(area.x, y, &line, area.width);
 }
 
 /// `rows` as the dim foot of `area`: the last row of `rows` on the last row of `area` (see [`foot_row`]). The rows that

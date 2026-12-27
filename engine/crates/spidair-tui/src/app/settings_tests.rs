@@ -353,6 +353,17 @@ fn new_rows_keep_an_open_number_edit() {
     assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(45))]);
 }
 
+/// A number that is being typed takes a paste too: its digits.
+#[test]
+fn a_paste_goes_into_an_open_number_edit() {
+    let mut app = open_tab(vec![width_row(true, json!(60))]);
+    press(&mut app, KeyCode::Enter);
+    app.handle_terminal(Event::Paste("45\n".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "", "not into the prompt");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(45))]);
+}
+
 /// A whole-number row refuses a fraction: its reader would drop it, or refuse to start on it.
 #[test]
 fn a_whole_number_row_refuses_a_fraction() {
@@ -411,6 +422,28 @@ fn a_release_the_host_found_turns_the_check_button_into_the_install() {
     assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
 }
 
+/// A paste into the tab's filter is the filter's, not the prompt's.
+#[test]
+fn a_paste_into_the_filter_filters_the_rows() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("About tui.bootAnimation\n".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "");
+    // The first Enter ends the filter, the second flips the one row that is left.
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let save = SaveKey::Setting {
+        path: vec!["tui".into(), "bootAnimation".into()],
+    };
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save,
+            value: json!(false)
+        }]
+    );
+}
+
 /// The keys of a pinned folder's row save the whole list with the list it was, and the Files tab shows the new one at once.
 #[test]
 fn a_pinned_folder_moves_and_goes_by_keys_and_the_files_tab_has_the_list_at_once() {
@@ -431,4 +464,23 @@ fn a_pinned_folder_moves_and_goes_by_keys_and_the_files_tab_has_the_list_at_once
     press(&mut app, KeyCode::Enter);
     assert_eq!(sent(&mut app), [saved(&["/b", "/a", "/c"], json!(["/b", "/c"]))]);
     assert_eq!(files(&app), ["/b", "/c"].map(PathBuf::from));
+}
+
+/// A paste while the filter line has the keys is typed into it, as its letters would be: it used to go into the prompt.
+#[test]
+fn a_paste_goes_into_the_settings_filter() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("bootAnimation\r".into()), Instant::now());
+    assert_eq!(app.editor.text(), "", "nothing reaches the prompt");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).expect("test terminal");
+    term.draw(|frame| app.draw(frame)).expect("draw");
+    let buf = term.backend().buffer();
+    let shown: String = (0..40)
+        .map(|y| (0..160).map(|x| buf[(x, y)].symbol()).chain(["\n"]).collect::<String>())
+        .collect();
+    assert!(
+        shown.contains("/ bootAnimation"),
+        "the filter holds the paste:\n{shown}"
+    );
 }

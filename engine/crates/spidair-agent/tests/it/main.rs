@@ -12,6 +12,7 @@ mod compaction;
 mod heal_scope;
 mod heal_steps;
 mod hook;
+mod hook_inputs;
 mod lazy;
 mod lifecycle;
 mod overflow_retry;

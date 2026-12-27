@@ -86,6 +86,51 @@ pub fn clip(line: &Line<'_>, max: usize) -> Line<'static> {
     truncate(line, max, "")
 }
 
+/// A key hint (`key action · key action`) in at most `max` columns: whole items, never half a word. The items that do not
+/// fit are dropped from the end and `…` stands for them where it fits. A last item that is the way out (`esc close`)
+/// stays; one that opens the list of every key (`? keys`) stays while two items stay with it. A text without ` · ` is cut
+/// with `…`.
+pub fn fit_hint(hint: &str, max: usize) -> String {
+    const SEP: &str = " · ";
+    if width(hint) <= max {
+        return hint.to_owned();
+    }
+    let mut items: Vec<&str> = hint.split(SEP).collect();
+    let last = items.pop_if(|last| last.starts_with("esc") || last.starts_with('?'));
+    let way_out = last.filter(|last| last.starts_with("esc"));
+    // The last item that stays after an ellipsis, with the fewest items worth keeping before it.
+    if let Some(last) = last {
+        let fewest = if way_out.is_some() { 1 } else { 2 };
+        for kept in (fewest..=items.len()).rev() {
+            let short = [&items[..kept], &["…", last]].concat().join(SEP);
+            if width(&short) <= max {
+                return short;
+            }
+        }
+    }
+    // Else as many items as fit, each count with `…` for the rest, or without it where only that fits (never at the cost
+    // of the way out).
+    for kept in (1..=items.len()).rev() {
+        let kept = &items[..kept];
+        let marked = way_out.is_none().then(|| [kept, &["…"]].concat());
+        let plain = [kept, way_out.as_slice()].concat();
+        for short in marked.into_iter().chain([plain]) {
+            let short = short.join(SEP);
+            if width(&short) <= max {
+                return short;
+            }
+        }
+    }
+    let first = way_out.or_else(|| items.first().copied()).unwrap_or(hint);
+    if width(first) <= max {
+        return first.to_owned();
+    }
+    match max {
+        0 => String::new(),
+        _ => format!("{}…", prefix_within(first, max - 1)),
+    }
+}
+
 /// Word-wraps `line` to `max` columns (at least 1), Pi's `wrapTextWithAnsi`: `\n` (and `\r\n`, `\r`) starts a new
 /// line; breaks fall between words (runs of spaces or of other graphemes; each CJK character is a word of its own);
 /// the spaces at a break are dropped and wrapped lines lose trailing spaces; a word longer than a line is split by
@@ -297,6 +342,27 @@ mod tests {
     use ratatui::style::{Color, Modifier, Stylize};
 
     use super::*;
+
+    #[test]
+    fn a_hint_drops_whole_items_and_keeps_the_way_out() {
+        let hint = "esc back to prompt · ↑↓ move · enter open · / filter · ? keys";
+        assert_eq!(fit_hint(hint, 80), hint);
+        assert_eq!(fit_hint(hint, 44), "esc back to prompt · ↑↓ move · … · ? keys");
+        assert_eq!(fit_hint(hint, 30), "esc back to prompt · ↑↓ move");
+        assert_eq!(fit_hint(hint, 20), "esc back to prompt");
+        assert_eq!(
+            fit_hint("↑↓ move · enter choose · x remove · esc close", 34),
+            "↑↓ move · … · esc close"
+        );
+        assert_eq!(
+            fit_hint("alt+0 settings · alt+1-9 tabs · alt+\\ hide", 36),
+            "alt+0 settings · alt+1-9 tabs · …"
+        );
+        assert_eq!(fit_hint("one long sentence", 9), "one long…");
+        for max in 0..60 {
+            assert!(width(&fit_hint(hint, max)) <= max, "{max}");
+        }
+    }
 
     fn texts(lines: &[Line<'_>]) -> Vec<String> {
         lines.iter().map(ToString::to_string).collect()
@@ -618,8 +684,17 @@ mod hostile {
 
     #[test]
     fn wrap_with_room_zero_breaks_one_grapheme_per_line() {
-        assert_wrap_fits("\u{4e2d}\u{6587}wordywordy", 0);
-        assert_wrap_fits(" wordywordywordywo", 0);
+        for text in ["\u{4e2d}\u{6587}wordywordy", " wordywordywordywo"] {
+            assert_wrap_fits(text, 0);
+            // Every grapheme but the space at the break gets a line of its own, in order.
+            let lines: Vec<String> = wrap(&Line::raw(text), 0)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let want: Vec<String> = text.chars().filter(|c| *c != ' ').map(String::from).collect();
+            assert_eq!(lines, want, "{text:?}");
+        }
     }
 
     proptest! {

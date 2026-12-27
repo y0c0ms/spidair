@@ -21,7 +21,7 @@ on:
   push:
     # ci/<branch>: the merge gate. merge-lead pushes the export of a squashed branch there, waits for this run, and merges
     # into the private main only when it is green (the full suite runs on these runners instead of the operator's PC).
-    branches: [main, 'ci/**']
+    branches: [main]
   workflow_call:
   # merge-lead starts the gate this way when GitHub began no run for its push.
   workflow_dispatch:

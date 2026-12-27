@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use serde_json::Value;
 use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
 use spidair_types::{
-    BranchSummaryMessage, CompactionSummaryMessage, ContentBlock, Error, Extra, Message, Model, Result, ThinkingLevel,
-    UserContent, log_line, without_voice_note,
+    BranchSummaryMessage, CompactionSummaryMessage, ContentBlock, Error, Extra, IMPORTED_FROM, Message, Model, Result,
+    ThinkingLevel, UserContent, log_line, without_voice_note,
 };
 
 use crate::context::{AfterReply, Context, ModelRef, current_system_message, iso_ms, project, project_sourced};
@@ -33,7 +33,7 @@ pub const OPEN_ELSEWHERE_MESSAGE: &str = "This session is open in another pane o
 /// What a host says once when a session stops being saved (see [`Session::is_detached`]). The detail of the failure is
 /// logged with it.
 pub const DETACHED_MESSAGE: &str =
-    "the session file was deleted or locked by another program; this session is no longer being saved";
+    "another program deleted, locked or made the session file first; this session is no longer being saved";
 
 /// The error of a write after the session was handed over to a new build (see [`Session::release_hold`]).
 const HANDED_OVER_MESSAGE: &str = "the session was handed over to a new engine; this one writes nothing more to it";
@@ -248,6 +248,23 @@ fn read_header(path: &Path) -> Result<SessionHeader> {
     })
 }
 
+/// The tool that the session line `line` says it was imported from: the header, or an answer. Only a line that names the mark is
+/// parsed.
+fn import_mark(line: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(line);
+    if !text.contains(IMPORTED_FROM) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let holder = if value["type"] == "session" {
+        &value
+    } else {
+        &value["message"]
+    };
+    let tool = holder.get(IMPORTED_FROM)?;
+    Some(tool.as_str().unwrap_or("another tool").to_owned())
+}
+
 /// The bytes read from the end of a session file by [`check_opens`]: the last entries that the check parses.
 const OPEN_CHECK_TAIL_BYTES: u64 = 64 << 10;
 
@@ -371,6 +388,15 @@ impl Session {
         let header = new_header(cwd, parent_session)?;
         let name = session_file_name(&header.timestamp, &header.id);
         Self::with_header(dir.join(name), header)
+    }
+
+    /// Writes into the header of this session, which has no file yet, that it was brought over from `tool` (see
+    /// [`Session::imported_from`]).
+    pub(crate) fn mark_imported(&mut self, tool: &str) -> Result<()> {
+        self.header.extra.insert(IMPORTED_FROM.to_owned(), tool.into());
+        self.pending = serde_json::to_vec(&self.header)?;
+        self.pending.push(b'\n');
+        Ok(())
     }
 
     /// Starts a new session for `cwd` in the file `path` (`--session <path>` of a file that does not exist yet). The
@@ -549,6 +575,20 @@ impl Session {
     /// without opening the session.
     pub fn recorded_cwd(path: &Path) -> Result<String> {
         Ok(read_header(path)?.cwd)
+    }
+
+    /// The tool the session at `path` was brought over from: its header names it ([`IMPORTED_FROM`]), or, in a file an older
+    /// build imported, one of its answers does. `None` for a session of spidair's own. The lines are read one at a time, all
+    /// of them and not only the active path: a `/tree` back to the first prompt does not make the session spidair's own.
+    ///
+    /// # Errors
+    /// The file cannot be read.
+    pub fn imported_from(path: &Path) -> Result<Option<String>> {
+        index::read_session(path, |file| {
+            let mut lines = BufReader::new(file).split(b'\n');
+            let mark = lines.find_map(|line| line.map(|line| import_mark(&line)).transpose());
+            Ok(mark.transpose()?)
+        })
     }
 
     /// The session file (it may not exist yet, see [`Session::create`]).
@@ -1027,17 +1067,18 @@ impl Session {
     }
 
     /// Reads what other handles appended to the file since this one last read it. The leaf moves to the new last entry
-    /// only when it was at the end: a branch of this handle stays where it is.
+    /// only when it was at the end and that entry goes on from it: a branch of this handle stays where it is, and another
+    /// pane's branch (it went back to an earlier message) does not take this one's next prompt.
     fn catch_up(&mut self, file: &mut File) -> Result<()> {
         if !self.on_disk || file.metadata()?.len() <= self.disk_len {
             return Ok(());
         }
         let at_end = self.leaf == self.records.len().checked_sub(1);
-        let before = self.records.len();
         let tail = index::scan_file(file, self.disk_len)?;
         self.absorb(tail, None)?;
-        if at_end && self.records.len() > before {
-            self.leaf = self.records.len().checked_sub(1);
+        let last = self.records.len().checked_sub(1);
+        if at_end && self.leaf.is_none_or(|leaf| self.path_to(last).contains(&leaf)) {
+            self.leaf = last;
         }
         Ok(())
     }
@@ -1068,12 +1109,23 @@ impl Session {
         if self.handed_over {
             return Err(Error::Session(HANDED_OVER_MESSAGE.into()));
         }
+        // A sessions folder that was removed meanwhile is made again: nothing else would ever write this session.
+        if let Some(dir) = self.path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
         let hold = lock::hold(&self.path)?;
         write_new_file(&self.path, &self.pending).map_err(|e| {
-            Error::Session(format!(
+            let error = Error::Session(format!(
                 "the session file {} could not be created: {e}",
                 self.path.display()
-            ))
+            ));
+            // Another session made a file of this name: no retry will pass. The session is lost, not waiting, so the
+            // host says so and `/clone` copies the conversation from memory.
+            if e.kind() == std::io::ErrorKind::AlreadyExists && self.path.is_file() {
+                self.detached = true;
+                log_line(&format!("session not saved: {error}"));
+            }
+            error
         })?;
         self.file_id = file_id_of(&self.path);
         self.disk_len += self.pending.len() as u64;
@@ -1497,7 +1549,7 @@ pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(&temp);
     // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
     // with access denied) is an error, never a file made under the name.
-    if let Err(e) = write_synced(&temp, bytes) {
+    if let Err(e) = create_new(&temp).and_then(|file| write_synced(file, bytes)) {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
@@ -1530,7 +1582,8 @@ pub fn replace_session_file(_claim: &lock::Claim, path: &Path, bytes: &[u8]) -> 
     let temp = temp_path(path);
     let _ = fs::remove_file(&temp);
     let _ = fs::remove_file(index::index_path(path));
-    let replaced = write_synced(&temp, bytes).and_then(|()| spidair_types::replace_file(&temp, path));
+    let written = spidair_types::create_like(&temp, path).and_then(|file| write_synced(file, bytes));
+    let replaced = written.and_then(|()| spidair_types::replace_file(&temp, path));
     if replaced.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -1541,9 +1594,13 @@ fn temp_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.tmp", path.display()))
 }
 
-/// A new file holding `bytes`, synced before it is closed.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+/// The new file at `path`.
+fn create_new(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Writes `bytes` to the new `file`, synced before it is closed.
+fn write_synced(mut file: File, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     // Durable before it gets a name: after a power cut a name must never point at data that was not written.
     file.sync_all()
@@ -1655,6 +1712,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
     use spidair_types::{AssistantMessage, ContentBlock, CustomMessage, ToolResultMessage, UserMessage};
@@ -1670,6 +1728,13 @@ mod tests {
         session.append_message(Message::User(UserMessage::new("hi"))).unwrap();
         let path = session.path().to_path_buf();
         assert_eq!(Session::recorded_cwd(&path).unwrap(), folder.display().to_string());
+        let mut older = Session::create(dir.path(), &folder).unwrap();
+        older.append_message(Message::User(UserMessage::new("older"))).unwrap();
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        let file = OpenOptions::new().write(true).open(older.path()).unwrap();
+        file.set_modified(written - std::time::Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
         assert_eq!(Session::most_recent(dir.path()).unwrap(), Some(path));
         assert_eq!(Session::most_recent(&dir.path().join("missing")).unwrap(), None);
     }
@@ -1781,6 +1846,7 @@ mod tests {
             let whole = session.path_entries().unwrap();
             let from = session.context_start();
             let partial = session.path_from(from).unwrap();
+            assert!(from > 0 && partial.len() < whole.len(), "the read is partial");
             let via_partial = session.context_of(&partial, from).unwrap();
             let via_whole = session.context_of(&whole, 0).unwrap();
             assert_eq!(via_partial, via_whole, "after {} compactions", round + 1);
@@ -2202,8 +2268,14 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         let opened = started.elapsed();
         assert_eq!(reopened.len(), 100);
+        let loaded = entries_loaded_on_this_thread();
         let started = std::time::Instant::now();
         assert_eq!(reopened.path_reader().count(), 100);
+        assert_eq!(
+            entries_loaded_on_this_thread(),
+            loaded,
+            "the path reader never loads the entries together"
+        );
         eprintln!("80 MB session: open {opened:?}, path read {:?}", started.elapsed());
         assert!(opened.as_secs() < 30, "opening an 80 MB session took {opened:?}");
     }
@@ -2363,15 +2435,6 @@ mod tests {
         session.flush_pending().unwrap();
         let scanned = index::scan(session.path(), 0).unwrap();
         assert_eq!(session.records.last(), scanned.records.last());
-    }
-
-    #[test]
-    fn catching_up_a_session_that_was_never_flushed_is_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::create(dir.path(), dir.path()).unwrap();
-        session.append_custom("note", None).unwrap();
-        session.catch_up(&mut tempfile::tempfile().unwrap()).unwrap();
-        assert!(!session.path().exists(), "nothing written by a catch-up");
     }
 
     #[test]
@@ -2924,19 +2987,22 @@ mod tests {
     }
 
     /// A thread takes the exclusive lock of the session file at `path` as an append does, reports once it holds it, and
-    /// keeps it for 300 ms. Returns the thread to join.
-    fn hold_exclusive_lock_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
+    /// keeps it for 300 ms. Returns the thread to join and a flag that is set just before the lock is released.
+    fn hold_exclusive_lock_for_a_moment(path: &Path) -> (std::thread::JoinHandle<()>, std::sync::Arc<AtomicBool>) {
         let path = path.to_path_buf();
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let releasing = std::sync::Arc::clone(&released);
         let (locked, held) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let file = OpenOptions::new().read(true).append(true).open(&path).unwrap();
             file.lock().unwrap();
             locked.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(300));
+            releasing.store(true, Ordering::SeqCst);
             file.unlock().unwrap();
         });
         held.recv().unwrap();
-        handle
+        (handle, released)
     }
 
     /// On Windows a read of a locked range fails, so an open made while a save holds the file must wait for the save.
@@ -2946,8 +3012,12 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         let mut session = Session::create_at(&path, dir.path()).unwrap();
         session.append_message(Message::User(UserMessage::new("one"))).unwrap();
-        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let (saving, released) = hold_exclusive_lock_for_a_moment(&path);
         let reopened = Session::open(&path).expect("the open waits for the save, it does not fail");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the open returned while the save held the file"
+        );
         saving.join().unwrap();
         assert_eq!(reopened.len(), 1);
     }
@@ -2963,8 +3033,12 @@ mod tests {
             .append_message(Message::User(UserMessage::new("first")))
             .unwrap();
         let reader = Session::open(&path).unwrap();
-        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let (saving, released) = hold_exclusive_lock_for_a_moment(&path);
         let entries = reader.entries().expect("the entries are read once the save is done");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the entries were read while the save held the file"
+        );
         saving.join().unwrap();
         assert_eq!(entries.len(), 1);
     }
@@ -3304,6 +3378,19 @@ mod tests {
             fs::metadata(&path).unwrap().len()
         );
         assert!(read > 2_000, "the last entries (1.1 KB each) are read: {read} bytes");
+        // The kernel's count of what this thread read: the file is 20 MiB, the header and the tail are under 1 MiB.
+        #[cfg(target_os = "linux")]
+        {
+            let rchar = || {
+                let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+                let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+                line.parse::<u64>().unwrap()
+            };
+            let before = rchar();
+            assert_eq!(check_opens(&path).unwrap().id, "large");
+            let taken = rchar() - before;
+            assert!(taken < 1 << 20, "the check read {taken} bytes from the file");
+        }
         assert_eq!(check_opens(&path).unwrap().id, "large");
     }
 

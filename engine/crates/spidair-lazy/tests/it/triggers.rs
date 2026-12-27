@@ -111,21 +111,21 @@ fn every_positive_loads_its_bundle() {
     assert_eq!(missed, Vec::<&str>::new());
 }
 
-/// Node's labelled test reports the false activations of the negatives without asserting none. Two are known: "png" in
-/// a prompt about an encoder (the phrase is there for pasted screenshots), and "web" in "web app" (the engine takes a
-/// bundle's id as a phrase of its own, which Node's list did not).
+/// Negatives that load a bundle today and should not: "png" in a prompt about an encoder (the phrase is there for pasted
+/// screenshots), and "web" in "web app" (the engine takes a bundle's id as a phrase of its own, which Node's list did not).
+const KNOWN_FALSE_LOADS: [&str; 2] = [
+    "The web app login form double-submits; fix the handler.",
+    "Why does the png encoder in tools/ use a fixed buffer?",
+];
+
+/// Node's labelled test reports the false activations of the negatives without asserting none. A fix of a known one passes;
+/// a new one fails.
 #[test]
 fn only_the_two_known_negatives_load_a_bundle() {
     let falsely: Vec<&str> = NEGATIVE
         .iter()
         .copied()
-        .filter(|prompt| !loads(prompt).is_empty())
+        .filter(|prompt| !loads(prompt).is_empty() && !KNOWN_FALSE_LOADS.contains(prompt))
         .collect();
-    assert_eq!(
-        falsely,
-        [
-            "The web app login form double-submits; fix the handler.",
-            "Why does the png encoder in tools/ use a fixed buffer?"
-        ]
-    );
+    assert_eq!(falsely, Vec::<&str>::new());
 }

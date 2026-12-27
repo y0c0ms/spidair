@@ -50,12 +50,16 @@ pub fn settings_found(env_config: Option<&str>, exe: Option<&Path>) -> (Settings
 }
 
 fn settings_in(path: &Path) -> Settings {
-    let namespace = std::fs::read_to_string(path)
+    namespace(path).map_or_else(Settings::default, |ns| Settings::from_json(&ns))
+}
+
+/// The `subagents` namespace of the JSON file at `path`; `None` when it cannot be read or has none.
+pub fn namespace(path: &Path) -> Option<Value> {
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
         .filter(Value::is_object)
-        .and_then(|config| config.get("subagents").cloned());
-    namespace.map_or_else(Settings::default, |ns| Settings::from_json(&ns))
+        .and_then(|config| config.get("subagents").cloned())
 }
 
 #[cfg(test)]
@@ -156,6 +160,14 @@ mod tests {
         assert_eq!(s.mode, crate::settings::Mode::Lead);
         assert_eq!(s.max_active_runs, 2);
         assert_eq!(s.depth_limit(), 3);
+    }
+
+    #[test]
+    fn a_config_file_saved_with_a_byte_order_mark_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spidair.config.json");
+        std::fs::write(&file, "\u{feff}{\"subagents\": {\"maxActiveRuns\": 2}}").unwrap();
+        assert_eq!(settings_in(&file).max_active_runs, 2);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::{Panel, PanelOutcome};
+use super::{Panel, PanelOutcome, scrolled};
 use crate::app::AppCommand;
 use crate::component::{Component, Handled};
 use crate::theme::{Theme, Token};
@@ -85,6 +85,8 @@ pub struct McpPanel {
     outcomes: VecDeque<PanelOutcome>,
     /// Why the last key did nothing, or the host's notice; cleared by the next key.
     notice: Option<String>,
+    /// Rows paged away from the cursor's (see [`scrolled`]).
+    scroll: isize,
 }
 
 impl Default for McpPanel {
@@ -101,6 +103,7 @@ impl McpPanel {
             cursor: 0,
             outcomes: VecDeque::from([PanelOutcome::Send(AppCommand::McpData)]),
             notice: None,
+            scroll: 0,
         }
     }
 
@@ -140,6 +143,7 @@ impl McpPanel {
         };
         let (name, enabled) = (row.name.clone(), row.state == McpState::Disabled);
         self.send(AppCommand::McpSetEnabled { server: name, enabled });
+        self.working();
     }
 
     /// `r`: a disabled server is not reconnected; turn it on first.
@@ -153,6 +157,7 @@ impl McpPanel {
         }
         let name = row.name.clone();
         self.send(AppCommand::McpReconnect(name));
+        self.working();
     }
 
     /// `l`: only an HTTP server has a sign-in.
@@ -166,9 +171,18 @@ impl McpPanel {
         }
         let name = row.name.clone();
         self.send(AppCommand::McpSignIn(name));
+        self.working();
+    }
+
+    /// The row of an action just sent says `working…`; the host's rows, with its answer, replace this.
+    fn working(&mut self) {
+        if let Some(row) = self.data.as_mut().and_then(|data| data.servers.get_mut(self.cursor)) {
+            row.busy = true;
+        }
     }
 
     fn move_cursor(&mut self, down: bool) {
+        self.scroll = 0;
         let len = self.rows().len();
         if down {
             self.cursor = (self.cursor + 1).min(len.saturating_sub(1));
@@ -228,16 +242,7 @@ impl McpPanel {
                 out.extend(row.tools.iter().map(|tool| (plain(format!("    {tool}"), text), false)));
             }
         }
-        if let Some(n) = &self.notice {
-            out.push((plain(String::new(), text), false));
-            out.push((plain(format!("  {n}"), muted), false));
-        }
         out
-    }
-
-    /// The row the cursor is on in `lines`, so the view can scroll to it.
-    fn cursor_line(&self) -> usize {
-        self.lines(None).iter().position(|(_, on)| *on).unwrap_or(0)
     }
 }
 
@@ -269,13 +274,11 @@ impl Component for McpPanel {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let lines = self.lines(Some(theme));
-        let rows = usize::from(area.height);
-        let cursor = self.cursor_line();
-        let top = (cursor + 1).saturating_sub(rows);
-        for (i, (line, _)) in lines.iter().skip(top).take(rows).enumerate() {
-            let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
-            buf.set_line(area.x, y, line, area.width);
-        }
+        let notice = self
+            .notice
+            .as_ref()
+            .map(|n| Line::styled(format!("  {n}"), theme.fg(Token::Muted)));
+        scrolled::draw(area, buf, &lines, notice.as_ref(), &mut self.scroll);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
@@ -284,6 +287,8 @@ impl Component for McpPanel {
             return Handled::Consumed;
         }
         match key.code {
+            KeyCode::PageUp => self.scroll -= scrolled::PAGE,
+            KeyCode::PageDown => self.scroll += scrolled::PAGE,
             KeyCode::Esc => self.outcomes.push_back(PanelOutcome::Close),
             KeyCode::Up => self.move_cursor(false),
             KeyCode::Down => self.move_cursor(true),

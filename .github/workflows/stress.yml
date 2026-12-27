@@ -1,0 +1,183 @@
+name: stress (temporary, ci/flaky branches only)
+# Runs named tests many times on real runners, quiet and under load. Not part of main: a throwaway branch carries it.
+on:
+  push:
+    branches: ["ci/flaky*"]
+permissions: {}
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          shared-key: windows-tests-build
+          save-if: false
+      - working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-tests"
+          cargo nextest archive --workspace --locked --features spidair/gemini --archive-file "$RUNNER_TEMP/windows-tests/windows-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  stress-windows:
+    needs: build-windows
+    name: "windows ${{ matrix.group.name }}, ${{ matrix.load }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [quiet, busy]
+        group: [{"name": "saves", "count": 15, "filter": "test(/changes_of_the_settings_at_the_same_time|highlights_added_at_the_same_time|stars_set_at_the_same_time|concurrent_saves_of_one_llama|concurrent_marks_of|writers_at_the_same_time_lose|a_save_is_in_the_file|marks_set_at_the_same_time/)"}, {"name": "typed", "count": 25, "filter": "test(/saved_setting_overrides_the_profile_default_for_the_brief|settings_tab_opens_with_alt_zero|a_crlf_paste_in_late_pieces|a_click_on_each_tab_icon/)"}, {"name": "tui", "count": 25, "filter": "test(/news_and_the_end_wake|background_events_never_move|a_late_read_of_a_folder|a_crlf_paste_cut|an_enter_typed_after/)"}]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/windows-tests
+      - working-directory: engine
+        env:
+          FILTER: ${{ matrix.group.filter }}
+          COUNT: ${{ matrix.group.count }}
+          LOAD: ${{ matrix.load }}
+        run: |
+          if [ "$LOAD" = busy ]; then
+            for i in 1 2 3 4 5; do (while :; do :; done) & done
+            for i in 1 2 3; do (while :; do dd if=/dev/zero of="$RUNNER_TEMP/load$i" bs=64k count=8 conv=fsync 2>/dev/null; done) & done
+          fi
+          code=0
+          cargo nextest run --archive-file "$RUNNER_TEMP/windows-tests/windows-tests.tar.zst" -E "$FILTER" --retries 0 --no-fail-fast --stress-count "$COUNT" > "$RUNNER_TEMP/out.txt" 2>&1 || code=$?
+          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/out.txt" > out.txt
+          grep -E "panicked at|in use by|requests not made|sent: \[" out.txt | sort | uniq -c | sort -rn | head -40 || true
+          echo "== per test: passes, failures, seconds (min / max of all)"
+          grep -E "^ +(PASS|FAIL|TIMEOUT|TRY).*\[" out.txt | grep -v "^ *Summary" | sed -E 's/^ +([A-Z]+) \[ *([0-9.]+)s\] *(\([^)]*\))? *(.*)$/\1 \2 \4/' | awk '{k=$1; t=$2; $1="";$2=""; n[$0]; if(k=="PASS")p[$0]++; else f[$0]++; if(!( $0 in mi)||t<mi[$0])mi[$0]=t; if(t>ma[$0])ma[$0]=t} END{for(x in n) printf "STRESS %s: %d passed, %d failed, %s to %s s\n", x, p[x], f[x], mi[x], ma[x]}'
+          tail -5 out.txt
+          exit $code
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: false
+      - working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-tests"
+          cargo nextest archive -p spidair -p spidair-agent -p spidair-tui -p spidair-desk --locked --features spidair/gemini --archive-file "$RUNNER_TEMP/linux-tests/linux-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-tests
+          path: ${{ runner.temp }}/linux-tests/linux-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: clippy of the touched crates
+        working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo clippy --locked -p spidair -p spidair-agent -p spidair-tui -p spidair-desk --all-targets --features spidair/gemini -- -D warnings
+      - name: the suites of the touched crates, once
+        working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo nextest run --locked -p spidair-agent -p spidair-tui -p spidair-desk --no-fail-fast --retries 0
+  stress-linux:
+    needs: build-linux
+    name: "linux ${{ matrix.group.name }}, ${{ matrix.load }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [quiet, busy]
+        group: [{"name": "pty", "count": 25, "filter": "test(/a_single_esc_interrupts|esc_ends_a_job_wait|compacting_twice_then|the_report_of_a_run_the_operator/)"}, {"name": "display", "count": 80, "filter": "binary(display)"}, {"name": "late", "count": 40, "filter": "test(/a_slow_hook_does_not|background_events_never_move|a_late_read_of_a_folder|without_the_core_nothing/)"}]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-tests
+          path: ${{ runner.temp }}/linux-tests
+      - working-directory: engine
+        env:
+          FILTER: ${{ matrix.group.filter }}
+          COUNT: ${{ matrix.group.count }}
+          LOAD: ${{ matrix.load }}
+        run: |
+          if [ "$LOAD" = busy ]; then
+            for i in 1 2 3 4 5; do (while :; do :; done) & done
+            for i in 1 2 3; do (while :; do dd if=/dev/zero of="$RUNNER_TEMP/load$i" bs=64k count=8 conv=fsync 2>/dev/null; done) & done
+          fi
+          code=0
+          cargo nextest run --archive-file "$RUNNER_TEMP/linux-tests/linux-tests.tar.zst" -E "$FILTER" --retries 0 --no-fail-fast --stress-count "$COUNT" > "$RUNNER_TEMP/out.txt" 2>&1 || code=$?
+          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/out.txt" > out.txt
+          grep -E "panicked at|in use by|requests not made|sent: \[" out.txt | sort | uniq -c | sort -rn | head -40 || true
+          echo "== per test: passes, failures, seconds (min / max of all)"
+          grep -E "^ +(PASS|FAIL|TIMEOUT|TRY).*\[" out.txt | grep -v "^ *Summary" | sed -E 's/^ +([A-Z]+) \[ *([0-9.]+)s\] *(\([^)]*\))? *(.*)$/\1 \2 \4/' | awk '{k=$1; t=$2; $1="";$2=""; n[$0]; if(k=="PASS")p[$0]++; else f[$0]++; if(!( $0 in mi)||t<mi[$0])mi[$0]=t; if(t>ma[$0])ma[$0]=t} END{for(x in n) printf "STRESS %s: %d passed, %d failed, %s to %s s\n", x, p[x], f[x], mi[x], ma[x]}'
+          tail -5 out.txt
+          exit $code

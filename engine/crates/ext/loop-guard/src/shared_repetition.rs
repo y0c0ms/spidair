@@ -440,9 +440,14 @@ mod tests {
         }
         let found = found.expect("the text loop is found at a check");
         assert_eq!(found.kind, "sentence");
-        // Between checks nothing is reported, and an empty delta keeps nothing.
+        // Between checks nothing is reported, even text that holds a loop: four lines are 248 characters, under 500.
         let mut quiet = TextLoopWatch::default();
-        assert!(quiet.push("short", CHUNK_REPEATS, SENTENCE_REPEATS).is_none());
+        assert!(quiet.push(&line.repeat(4), CHUNK_REPEATS, SENTENCE_REPEATS).is_none());
+        // Five more pass 500, and the check finds it.
+        assert!(quiet.push(&line.repeat(5), CHUNK_REPEATS, SENTENCE_REPEATS).is_some());
+        // An empty delta and a table row keep nothing.
+        let mut quiet = TextLoopWatch::default();
+        assert!(quiet.push("", CHUNK_REPEATS, SENTENCE_REPEATS).is_none());
         assert!(
             quiet
                 .push("| table row only |\n", CHUNK_REPEATS, SENTENCE_REPEATS)

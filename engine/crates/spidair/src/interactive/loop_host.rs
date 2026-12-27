@@ -702,7 +702,7 @@ mod tests {
 
     use super::super::apply;
     use super::super::relay::relay_until_stopped;
-    use super::super::tests::{Gated, controls, drain, next_request, test_relay, user_texts};
+    use super::super::tests::{Gated, Shrinker, controls, drain, next_request, test_relay, user_texts};
     use super::*;
 
     /// A loop over the `loop` block `settings` (settings.json's `loop` value), over the mock provider: the requests it
@@ -722,7 +722,9 @@ mod tests {
                 gate: gate.clone(),
                 started,
             });
-            let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+            let mut config = AgentConfig::new(provider, Model::default());
+            config.compaction = Some(Arc::new(Shrinker));
+            let agent = Agent::new(config);
             let (base, ui) = controls(agent, Vec::new());
             let controls = Controls {
                 looping: Arc::new(Mutex::new(Loop::new(settings))),
@@ -1157,6 +1159,14 @@ mod tests {
         assert_eq!(run.exit_code, Some(0), "{run:?}");
         assert!(run.output.contains("cannot find crate"), "{run:?}");
         assert!(!run.timed_out && run.start_error.is_none());
+        // A relative file name is read in the given directory.
+        std::fs::write(dir.path().join("marker.txt"), "only-in-that-dir").unwrap();
+        let read = Condition {
+            command: in_the_condition_shell("cat marker.txt", "type marker.txt").to_owned(),
+            until: true,
+        };
+        let run = run_condition(dir.path(), &read, 5_000).await;
+        assert_eq!(run.output, "only-in-that-dir", "{run:?}");
         // `loop.conditionTimeoutMs = 0` waits as long as the command takes.
         let slow = Condition {
             command: "sleep 0.2; exit 1".to_owned(),
@@ -1323,8 +1333,8 @@ mod tests {
         assert!(looping.stand_aside().is_some());
     }
 
-    #[test]
-    fn compact_mode_compacts_before_it_submits() {
+    #[tokio::test]
+    async fn compact_mode_compacts_before_it_submits() {
         let mut looping = Loop::new(&json!({"mode": "compact"}));
         let (notice, action) = looping.command("", 0.0);
         assert!(notice.is_some());
@@ -1336,6 +1346,17 @@ mod tests {
         let (notice, action) = looping.after_yield(false, None, "", 0.0);
         assert_eq!(notice, None);
         assert_eq!(action, Action::CompactThenSubmit(LOOP_PROMPT.to_owned()));
+
+        // The host does as the action says: the next round goes out over the compacted conversation.
+        let mut h = Harness::new(&json!({"mode": "compact"}));
+        assert!(apply(&h.controls, AppCommand::Loop(String::new())).await);
+        assert_eq!(next_request(&mut h.requests).await, [LOOP_PROMPT]);
+        let _ = h.said();
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        after_run(&h.controls, &[ended("round one", StopReason::Stop)], None).await;
+        assert_eq!(next_request(&mut h.requests).await, ["summary", "tail", LOOP_PROMPT]);
+        assert_eq!(h.said().notices, ["Compacted from 360000 tokens"]);
     }
 
     #[test]

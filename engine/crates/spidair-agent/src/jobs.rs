@@ -283,10 +283,14 @@ async fn after_hook(agent: &Agent, id: &str, out: ToolOutput) -> ToolOutput {
             .jobs
             .iter()
             .find(|j| j.info.id == id && j.info.status == JobStatus::Running)?;
-        Some((st.cfg.tool_hook.clone()?, job.info.tool_name.clone()))
+        Some((
+            st.cfg.tool_hook.clone()?,
+            job.info.tool_call_id.clone(),
+            job.info.tool_name.clone(),
+        ))
     });
-    let Some((hook, tool)) = found else { return out };
-    tokio::task::spawn_blocking(move || hook.after(&tool, out))
+    let Some((hook, call, tool)) = found else { return out };
+    tokio::task::spawn_blocking(move || hook.after_result(&call, &tool, out))
         .await
         .unwrap_or_else(|e| ToolOutput::error(format!("the job's result was lost in a hook: {e}")))
 }
