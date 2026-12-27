@@ -1,6 +1,6 @@
 //! [`ShellHooks`]: the configured commands, run at the agent's tool and lifecycle points.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
@@ -70,9 +70,14 @@ pub struct ShellHooks {
     notifier: Notifier,
     /// Set by a `continue: false` at a tool event: the run ends before its next request.
     stop: Mutex<Option<String>>,
-    /// The last `PreToolUse` input per tool name, for `PostToolUse` (the tool hook gets no arguments).
-    inputs: Mutex<HashMap<String, Value>>,
+    /// The call id, tool and input of the latest calls that have a `PostToolUse` hook, oldest first: the result comes
+    /// without the arguments, and calls of one tool run at the same time.
+    inputs: Mutex<VecDeque<(String, String, Value)>>,
 }
+
+/// The inputs kept for `PostToolUse`: enough for the calls of a turn and the background jobs that outlive it. The oldest go
+/// first, and a result without its input gets `null`.
+const KEPT_INPUTS: usize = 1024;
 
 impl ShellHooks {
     /// Hooks from `config`, run with `cwd` as their working directory and `session_id` in their input.
@@ -88,7 +93,7 @@ impl ShellHooks {
             session_id: session_id.into(),
             notifier,
             stop: Mutex::new(None),
-            inputs: Mutex::new(HashMap::new()),
+            inputs: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -114,7 +119,7 @@ impl ShellHooks {
     }
 
     /// Runs the commands of `event` (those whose matcher selects `tool`) with `fields` added to the input. Returns
-    /// the replies in order; a halting event stops at its first blocking reply.
+    /// the replies in order; an event that can be refused stops at its first refusing reply.
     fn fire(&self, event: Event, tool: Option<&str>, fields: Value) -> Vec<Reply> {
         let mut input = Map::new();
         input.insert("session_id".to_owned(), json!(self.session_id));
@@ -199,9 +204,20 @@ impl ShellHooks {
     }
 }
 
-impl ToolHook for ShellHooks {
-    fn before(&self, tool: &str, args: &Value) -> Result<(), String> {
-        locked(&self.inputs).insert(tool.to_owned(), args.clone());
+impl ShellHooks {
+    /// The `PreToolUse` hooks of the call `call` (empty when the caller names none), whose input is kept for its result.
+    fn check(&self, call: &str, tool: &str, args: &Value) -> Result<(), String> {
+        let answered = Event::PostToolUse
+            .groups(&self.config)
+            .iter()
+            .any(|g| g.selects(Some(tool)));
+        if answered {
+            let mut inputs = locked(&self.inputs);
+            if inputs.len() == KEPT_INPUTS {
+                inputs.pop_front();
+            }
+            inputs.push_back((call.to_owned(), tool.to_owned(), args.clone()));
+        }
         let replies = self.fire(
             Event::PreToolUse,
             Some(tool),
@@ -210,8 +226,14 @@ impl ToolHook for ShellHooks {
         self.refusal(replies).map_or(Ok(()), Err)
     }
 
-    fn after(&self, tool: &str, mut out: ToolOutput) -> ToolOutput {
-        let input = locked(&self.inputs).get(tool).cloned().unwrap_or(Value::Null);
+    /// The `PostToolUse` hooks of a result of the call `call`, with that call's input. The tool is compared too: a tool that
+    /// runs another one (`use_tool`) asks about both under one id.
+    fn answer(&self, call: &str, tool: &str, mut out: ToolOutput) -> ToolOutput {
+        let input = locked(&self.inputs)
+            .iter()
+            .rev()
+            .find(|(id, name, _)| id == call && name == tool)
+            .map_or(Value::Null, |(_, _, input)| input.clone());
         let response = serde_json::to_value(&out).unwrap_or(Value::Null);
         let fields = json!({"tool_name": tool, "tool_input": input, "tool_response": response});
         for reply in self.fire(Event::PostToolUse, Some(tool), fields) {
@@ -226,6 +248,24 @@ impl ToolHook for ShellHooks {
             }
         }
         out
+    }
+}
+
+impl ToolHook for ShellHooks {
+    fn before(&self, tool: &str, args: &Value) -> Result<(), String> {
+        self.check("", tool, args)
+    }
+
+    fn before_call(&self, tool_call_id: &str, tool: &str, args: &Value) -> Result<(), String> {
+        self.check(tool_call_id, tool, args)
+    }
+
+    fn after(&self, tool: &str, out: ToolOutput) -> ToolOutput {
+        self.answer("", tool, out)
+    }
+
+    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
+        self.answer(tool_call_id, tool, out)
     }
 }
 

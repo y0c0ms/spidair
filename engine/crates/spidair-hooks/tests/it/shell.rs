@@ -694,3 +694,36 @@ fn an_answer_of_exactly_what_is_kept_is_read() {
         assert_eq!(h.before("bash", &json!({})).is_ok(), allowed, "{len} bytes");
     }
 }
+
+#[test]
+fn the_inputs_of_the_latest_calls_are_kept_and_older_ones_go() {
+    let dir = tmp();
+    let seen = dir.path().join("post.json");
+    let post = script(
+        dir.path(),
+        "post.sh",
+        &format!("cat > {}\n", fwd(&seen)),
+        &dump_stdin("post.json"),
+    );
+    let (h, _) = hooks(dir.path(), &one("PostToolUse", "bash", &[post]));
+    let input_of = |id: &str, tool: &str| {
+        h.after_result(id, tool, ToolOutput::text("done"));
+        let payload: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+        payload["tool_input"].clone()
+    };
+    h.before_call("c0", "bash", &json!({"n": 0})).unwrap();
+    // A tool that runs another one asks about both under one id.
+    h.before_call("c0", "other", &json!({"n": "other"})).unwrap();
+    // Calls no `PostToolUse` hook selects take no room.
+    for n in 0..1100 {
+        h.before_call(&format!("w{n}"), "write", &json!({})).unwrap();
+    }
+    for n in 1..1024 {
+        h.before_call(&format!("c{n}"), "bash", &json!({"n": n})).unwrap();
+    }
+    assert_eq!(input_of("c0", "bash"), json!({"n": 0}));
+    assert_eq!(input_of("c1", "bash"), json!({"n": 1}));
+    h.before_call("c1024", "bash", &json!({"n": 1024})).unwrap();
+    assert_eq!(input_of("c0", "bash"), Value::Null);
+    assert_eq!(input_of("c1", "bash"), json!({"n": 1}));
+}

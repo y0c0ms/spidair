@@ -31,7 +31,7 @@
 //!   goes on);
 //! - `permissionDecision: "ask"` is a deny with the reason (there is no user to ask in headless mode);
 //! - `updatedInput` (rewriting tool arguments) is not supported: the tool hook has no argument rewrite yet;
-//! - `PostToolUse` `tool_input` is the input of the last `PreToolUse` of that tool (the tool hook gets no args);
+//! - `PostToolUse` `tool_input` is the input of the same call, kept for the latest 1024 calls (an older background job gets `null`);
 //! - `continue: false` ends the run before its next request (through the error path), at a tool or prompt event;
 //! - a hook process is bounded by its timeout, output is kept to 64 KiB per stream, and stdin never blocks a turn.
 //!

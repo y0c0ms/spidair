@@ -38,6 +38,8 @@ pub(crate) struct Captured {
     pub(crate) cut: bool,
     /// The stream reached its end. False when a program the command left behind still holds it open.
     pub(crate) closed: bool,
+    /// Reading it failed: what the command wrote is not known.
+    pub(crate) failed: bool,
 }
 
 /// Runs `command` through the platform shell in `cwd` with `input` on stdin, for at most `timeout`.
@@ -89,9 +91,9 @@ fn capture(mut pipe: impl Read + Send + 'static) -> Arc<Mutex<Captured>> {
     let sink = Arc::clone(&shared);
     thread::spawn(move || {
         let mut chunk = [0u8; 8192];
-        loop {
+        let failed = loop {
             match pipe.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break false,
                 Ok(n) => {
                     let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
                     let room = CAP - kept.bytes.len();
@@ -99,10 +101,12 @@ fn capture(mut pipe: impl Read + Send + 'static) -> Arc<Mutex<Captured>> {
                     kept.cut |= n > room;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => break true,
             }
-        }
-        sink.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        };
+        let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.failed = failed;
+        kept.closed = !failed;
     });
     shared
 }
@@ -114,9 +118,88 @@ fn collect(stream: Option<Arc<Mutex<Captured>>>, until: Instant) -> Captured {
     };
     loop {
         let kept = stream.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if kept.closed || Instant::now() >= until {
+        if kept.closed || kept.failed || Instant::now() >= until {
             return kept;
         }
         thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use std::io::{self, Read};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::{Finished, capture, collect};
+    use crate::reply::{self, Problem};
+
+    /// Gives `text`, then fails.
+    struct Broken(&'static [u8]);
+
+    impl Read for Broken {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("the pipe broke"));
+            }
+            let text = std::mem::take(&mut self.0);
+            into[..text.len()].copy_from_slice(text);
+            Ok(text.len())
+        }
+    }
+
+    /// Is interrupted once, then gives `text` and ends.
+    struct Interrupted(bool, &'static [u8]);
+
+    impl Read for Interrupted {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.0, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let text = std::mem::take(&mut self.1);
+            into[..text.len()].copy_from_slice(text);
+            Ok(text.len())
+        }
+    }
+
+    /// The answer of a command that exited with 0 and whose stdout is what `pipe` gives.
+    fn answer(pipe: impl Read + Send + 'static) -> Result<bool, String> {
+        let status = Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/C", "exit 0"][..] } else { &[] })
+            .status()
+            .expect("a command");
+        let start = Instant::now();
+        let stdout = collect(Some(capture(pipe)), start + Duration::from_secs(20));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "a failed read is not waited out"
+        );
+        let done = Finished {
+            status: Some(status),
+            stdout,
+            stderr: super::Captured::default(),
+            timed_out: false,
+        };
+        match reply::read(&done, Duration::from_secs(30)) {
+            Ok(reply) => Ok(reply.refuses()),
+            Err(Problem::Unreadable(why)) => Err(why),
+            Err(Problem::Failed(why)) => panic!("the hook's own error: {why}"),
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_is_no_answer() {
+        assert_eq!(answer(Broken(b"")), Err("stdout could not be read".to_owned()));
+        assert_eq!(
+            answer(Broken(br#"{"decision":"bl"#)),
+            Err("stdout could not be read".to_owned())
+        );
+        // A whole object was read: it is the answer.
+        assert_eq!(answer(Broken(br#"{"decision":"block"}"#)), Ok(true));
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        assert_eq!(answer(Interrupted(false, br#"{"decision":"block"}"#)), Ok(true));
     }
 }

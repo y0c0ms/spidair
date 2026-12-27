@@ -646,7 +646,7 @@ async fn await_call(
 /// Emits one partial result of a call as its `tool_execution_update` (through the tool hook, if any).
 fn forward_update(agent: &Agent, hook: Option<&Arc<dyn ToolHook>>, call: &ToolCall, partial: ToolOutput) {
     let partial = match hook {
-        Some(hook) => hook.after(&call.name, partial),
+        Some(hook) => hook.after_result(&call.id, &call.name, partial),
         None => partial,
     };
     agent.with(|st| {
@@ -781,7 +781,7 @@ async fn run_call(
         Err(e) => ToolOutput::error(e.to_string()),
     };
     let out = match hook {
-        Some(hook) => hook.after(&call.name, out),
+        Some(hook) => hook.after_result(&call.id, &call.name, out),
         None => out,
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();

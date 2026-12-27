@@ -77,6 +77,9 @@ fn parse(stdout: &Captured) -> Result<Reply, Problem> {
     if let Ok(Value::Object(map)) = &value {
         return fields(map).map_err(Problem::Unreadable);
     }
+    if stdout.failed {
+        return unreadable("stdout could not be read".to_owned());
+    }
     if !stdout.closed {
         return unreadable(
             "a program it started still holds its output open (start such a program with `>/dev/null 2>&1`)".to_owned(),
@@ -178,6 +181,7 @@ mod tests {
             bytes: stdout.as_bytes().to_vec(),
             cut: false,
             closed: true,
+            failed: false,
         }
     }
 

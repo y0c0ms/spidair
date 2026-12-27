@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- hooks: a PostToolUse command gets the input of the call it answers, not of the latest call of that tool (engine/fix-d8-hooks)
+- hooks: a hook whose output cannot be read refuses a tool call instead of allowing it (engine/fix-d8-hooks)
 - tests: a mutation run of the code that kills process trees runs its tests in a PID namespace, so it keeps its machine (engine/mutants-proctree)
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
 
