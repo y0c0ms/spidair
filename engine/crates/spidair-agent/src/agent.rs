@@ -109,6 +109,8 @@ pub(crate) struct State {
     /// The level the user chose, while the current model lacks it and `cfg.thinking` is the one it sends instead (see
     /// [`Agent::set_thinking_as`]); `None` when `cfg.thinking` is the choice.
     chosen_thinking: Option<ThinkingLevel>,
+    /// Held while a chosen level is being saved (see [`Agent::hold_requests`]).
+    pub(crate) level_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl State {
@@ -306,6 +308,7 @@ impl Agent {
             request_barrier: None,
             request_thinking: None,
             chosen_thinking: None,
+            level_gate: Arc::default(),
         };
         Self {
             inner: Arc::new(Inner {

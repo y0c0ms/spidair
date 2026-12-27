@@ -149,7 +149,8 @@ impl Host for SlowRecord {
     fn record_thinking(&self, _level: ThinkingLevel) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
             if self.prompts {
-                self.agent.prompt(UserMessage::new("sent just before")).await;
+                self.agent.start(UserMessage::new("sent just before"));
+                wait_for_a_request(&self.agent).await;
             }
             if self.fails {
                 Err("the disk is full".into())
@@ -157,6 +158,16 @@ impl Host for SlowRecord {
                 Ok(())
             }
         })
+    }
+}
+
+/// Long enough for a run that just started to reach its request, which must not go out while the level is being saved.
+async fn wait_for_a_request(agent: &Agent) {
+    for _ in 0..50 {
+        if agent.request_thinking().is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -181,6 +192,7 @@ async fn high_on_a_slow_record(
         .await;
     let lines = rig.client.read_until(|v| v["command"] == "set_thinking_level").await;
     let reply = lines.last().cloned().unwrap_or_default();
+    agent.wait_idle().await;
     (reply, agent.config().thinking, agent.request_thinking())
 }
 
@@ -192,11 +204,12 @@ async fn a_level_set_while_a_prompt_starts_is_the_level_its_request_sends() {
 }
 
 #[tokio::test]
-async fn a_level_that_was_not_recorded_but_sent_stays_the_level_in_force() {
+async fn a_level_that_cannot_be_recorded_is_not_sent_and_the_old_one_is_back() {
     let (reply, level, sent) = high_on_a_slow_record(true, true).await;
     assert_eq!(reply["success"], false, "{reply}");
-    // The effort of the session is fixed at the new level: the one shown is the one its requests send.
-    assert_eq!((level, sent), (ThinkingLevel::High, Some(ThinkingLevel::High)));
+    assert_eq!(reply["error"], "the disk is full", "{reply}");
+    // The prompt's request waited for the record: it went out at the old level.
+    assert_eq!((level, sent), (ThinkingLevel::Medium, Some(ThinkingLevel::Medium)));
 }
 
 #[tokio::test]

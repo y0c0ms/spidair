@@ -320,7 +320,10 @@ fn request_effort(agent: &Agent) -> ThinkingLevel {
 /// `turn` is the 1-based number of the turn within the run.
 async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> AssistantMessage {
     let started = Instant::now();
+    // Not while a level is being saved: kept until this request's level is read.
+    let free = agent.requests_free(cancel).await;
     let thinking = request_effort(agent);
+    drop(free);
     let (mut req, messages, provider, hook, usage_from) = agent.with(|st| {
         let cfg = &st.cfg;
         let tools = agent.declared_tools(cfg);
