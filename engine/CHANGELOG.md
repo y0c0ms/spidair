@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tests: the test of the browser display that ends no longer mistakes the next display for its own (no user-visible change) (engine/flaky-display-file)
 - tools: a save by `edit` or `write` keeps the temp file as closed as the old one, keeps a file's group, and no longer empties a file it has to write in place (engine/fix-delta-save)
 - tests: the weekly mutation run no longer calls exclusions out of date that are not, and its baselines hold the scores of 27 Dec (engine/mutants-weekly)
 - images and search: a zoomed PDF page is drawn on sixel terminals; a search pasted with a CR line end opens the result (engine/fix-m-a-image)
