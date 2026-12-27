@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-rpc",
+  "score": 98.9,
+  "caught": 182,
+  "missed": 2,
+  "timeout": 39,
+  "unviable": 67,
+  "run": "51609560415"
+}

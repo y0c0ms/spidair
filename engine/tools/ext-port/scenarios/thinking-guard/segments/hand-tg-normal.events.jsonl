@@ -1,0 +1,8 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}

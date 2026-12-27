@@ -1,0 +1,11 @@
+{
+  "name": "spidair-pi-ref",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pi, as the reference the engine is compared with: session files (spidair-session pi_compat), the Port gaps table (port-gaps.py) and the vendored agent files (spidair-subagents). Nothing here ships.",
+  "license": "MIT",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "pi-subagents": "0.89.2"
+  }
+}
