@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-27
+- tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
+
 ## 2026-12-26
 - history and sessions: a repair of a refused request takes itself back exactly; a refused prompt keeps the job results that came with it; Esc and Alt+Up keep the hidden messages of the queue; a pane stays on its own branch and says when it is not saved; a tool's own `cache_control` key is left alone (engine/fix-m-history)
 - panel and dialogs: a command typed in a side list leaves the prompt draft; Enter no longer deletes on the `y/N` question; text typed for a multi-select question is in the answer; pasted images are private files; a click in the Files tab means the button on screen; renaming an open note no longer makes two notes; the Notes title row shows its hint (engine/fix-m-a-data)

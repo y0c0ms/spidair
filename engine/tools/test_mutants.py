@@ -123,6 +123,13 @@ class Shards(unittest.TestCase):
 
     PLANNED = [{"crate": "spidair-types", "shard": k, "shards": 2} for k in range(2)]
 
+    def test_the_programs_the_tests_of_spidair_start_are_built_before_its_shard(self):
+        # A build of spidair alone makes neither; the gate's workspace build makes both (crates/spidair/tests/it: ui_tabs_e2e, mcp_e2e).
+        self.assertEqual(m.helper_command("spidair"), ["cargo", "build", "--locked", "--bins", "-p", "spidair-pdf", "-p", "spidair-mcp"])
+        self.assertIsNone(m.helper_command("spidair-agent"))
+        with tempfile.TemporaryDirectory() as older:   # a branch from before the helpers
+            self.assertIsNone(m.helper_command("spidair", pathlib.Path(older)))
+
     def test_a_shard_is_complete_only_when_every_mutant_has_an_outcome(self):
         done = {"total_mutants": 3, "caught": 1, "missed": 1, "unviable": 1}
         self.assertEqual(m.status_of(done, "success"), "complete")
