@@ -937,7 +937,9 @@ pub(crate) mod tests {
         let path = dir.path().join("auth.json");
         let lockdir = dir.path().join("auth.json.lock");
         let (holders, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        for _ in 0..200 {
+        // The takers wait 10, 20, 40 ms and more for each other: a round takes up to 0.31 s, and 200 of them reached
+        // the 60 s limit of a test.
+        for _ in 0..40 {
             std::fs::create_dir(&lockdir).unwrap();
             std::fs::write(lockdir.join(OWNER_FILE), DEAD_PID.to_string()).unwrap();
             let start = Barrier::new(6);

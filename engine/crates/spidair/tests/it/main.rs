@@ -13,6 +13,7 @@ mod afk_note_pty;
 mod archive_workflow;
 mod board_pty;
 mod browser_exit_pty;
+mod browser_idle_pty;
 mod browser_setup;
 mod browser_tab_pty;
 mod build_watch;

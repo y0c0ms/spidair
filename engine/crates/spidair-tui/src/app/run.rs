@@ -44,6 +44,8 @@ pub(super) enum Msg {
     AgentDone,
     /// The UI request channel closed.
     UiDone,
+    /// The agent's browser connection has news: the next tick takes it.
+    BrowserNews,
     /// Reading the terminal failed (the input thread, where there is one).
     #[cfg(not(unix))]
     Input(io::Error),
@@ -213,6 +215,10 @@ impl App {
         }
         let input = inbox::start_input(tx)?;
         forward_plans(self.attach_plan(), tx.clone());
+        let news = tx.clone();
+        self.wake_for_browser(Arc::new(move || {
+            news.send(Msg::BrowserNews);
+        }));
         self.prefill_restart_draft();
         let mut pacer = Pacer::default();
         let mut first_drawn = false;
@@ -523,7 +529,8 @@ impl App {
                 self.handle_plan(req, Instant::now());
                 false
             }
-            Msg::AgentDone | Msg::UiDone => false,
+            // The browser's news is taken by the tick before the next draw.
+            Msg::AgentDone | Msg::UiDone | Msg::BrowserNews => false,
             // `Inbox::wait` returns a read failure as its error; it never reaches here.
             #[cfg(not(unix))]
             Msg::Input(_) => false,

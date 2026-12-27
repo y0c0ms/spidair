@@ -94,4 +94,6 @@ image.workspace = true
 proptest.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
+futures.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }  # the browser daemon of a test
 rusqlite.workspace = true

@@ -9,7 +9,9 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tests: the test of a stale login lock no longer runs into its time limit and stops merges that have nothing to do with it (engine/win-stale-lock)
 - logins and keys: a refreshed login is not lost when `auth.json` cannot be written; `/login google-antigravity` asks before it replaces a sign-in; a redirect to another server no longer takes the API key along; passwords in MCP URLs are not shown; a bad update address is an error and the token stays on its own server (engine/fix-m-auth)
+- idle: with a browser daemon on the machine (`~/.browsermcp`), an idle spidair no longer wakes up 10 times a second; without the Browser tab it does not connect to it at all (engine/browser-feed-idle)
 - tests: a mutation run of the code that kills process trees runs its tests in a PID namespace, so it keeps its machine (engine/mutants-proctree)
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
 

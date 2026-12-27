@@ -125,7 +125,7 @@ use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
 use crate::keyboard::Keyboard;
 use crate::keys::Keymap;
-use crate::panel::browser_feed::BrowserFeed;
+use crate::panel::browser_feed::{BrowserFeed, Wake};
 use crate::panel::cell;
 use crate::panel::changes_local;
 use crate::panel::edit::EditViews;
@@ -154,8 +154,6 @@ const QUIT_WINDOW: Duration = Duration::from_secs(2);
 const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
 /// Esc twice within this at the prompt, empty, while a run goes on, stops the run; the frame shows the hint after the first.
 const STOP_WINDOW: Duration = Duration::from_secs(1);
-/// How often the browser feed is polled while its column is not shown (a `hello` opens the column within this).
-const BROWSER_POLL: Duration = Duration::from_millis(100);
 
 /// The interactive UI: transcript, editor, dialogs, widgets and footer. See the [module docs](self).
 pub struct App {
@@ -261,6 +259,8 @@ pub struct App {
     input_area: Rect,
     panel: PanelSettings,
     browser_feed: Option<BrowserFeed>,
+    /// How a feed wakes the UI thread; `None` until that thread runs (see [`App::wake_for_browser`]).
+    browser_wake: Option<Wake>,
     /// The terminal capabilities the host sets with [`App::with_browser_caps`]; `None` probes the terminal instead.
     browser_caps: Option<Caps>,
     /// Plan mode shared with the agent's gate and `propose_plan`; `None` when the app has no plan mode.
@@ -360,6 +360,7 @@ impl App {
             input_area: Rect::default(),
             panel: PanelSettings::default(),
             browser_feed: None,
+            browser_wake: None,
             browser_caps: None,
             plan: None,
             plan_requests: None,
@@ -936,7 +937,6 @@ impl App {
 
     /// The next deadline and the source that set it (the trace names the source of each wait).
     pub(super) fn next_wake(&self, now: Instant) -> Option<(Instant, &'static str)> {
-        let browser = self.browser_feed.as_ref().map(|_| now + BROWSER_POLL);
         let side = self.side_deadlines(now);
         let sources = [
             ("transcript", self.transcript.next_deadline(now)),
@@ -946,7 +946,6 @@ impl App {
             ("prompt", self.prompt.next_deadline(now)),
             ("overlay-fade", self.overlay_fade.next_deadline()),
             ("first-frame", self.first_frame.next_deadline()),
-            ("browser", browser),
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),

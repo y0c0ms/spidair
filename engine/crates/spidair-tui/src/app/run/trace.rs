@@ -68,7 +68,26 @@ pub(super) fn label(msg: &super::Msg) -> String {
         Msg::Plan(_) => "plan".into(),
         Msg::AgentDone => "agent-done".into(),
         Msg::UiDone => "ui-done".into(),
+        Msg::BrowserNews => "browser-news".into(),
         #[cfg(not(unix))]
         Msg::Input(_) => "input".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use super::super::Msg;
+    use super::label;
+
+    /// The trace is how a wake-up without a reason is found: each line says which message came, a key with what it was.
+    #[test]
+    fn a_trace_line_names_the_message() {
+        assert_eq!(label(&Msg::BrowserNews), "browser-news");
+        assert_eq!(label(&Msg::AgentDone), "agent-done");
+        assert_eq!(label(&Msg::UiDone), "ui-done");
+        let key = label(&Msg::Term(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))));
+        assert!(key.starts_with("term Key(") && key.contains("Tab"), "{key}");
     }
 }
