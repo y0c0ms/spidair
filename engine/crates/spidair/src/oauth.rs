@@ -359,7 +359,7 @@ fn is_stale(dir: &Path) -> bool {
     if let Some(pid) = std::fs::read_to_string(dir.join(OWNER_FILE))
         .ok()
         .and_then(|text| text.lines().next()?.trim().parse::<u32>().ok())
-        && !holder_alive(pid)
+        && !spidair_proctree::pid_alive(pid)
     {
         return true;
     }
@@ -380,24 +380,6 @@ impl Drop for Lock {
         let _ = std::fs::remove_file(owner);
         let _ = std::fs::remove_dir(&self.dir);
     }
-}
-
-/// Whether the process `pid` exists. A pid that cannot be probed counts as alive.
-#[cfg(unix)]
-fn holder_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return true;
-    };
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-        Ok(()) | Err(nix::errno::Errno::EPERM) => true,
-        Err(_) => false,
-    }
-}
-
-/// Whether the process `pid` exists (the Win32 probe lives in `spidair-proctree`).
-#[cfg(windows)]
-fn holder_alive(pid: u32) -> bool {
-    spidair_proctree::pid_alive(pid)
 }
 
 /// `dir` open for its timestamps: `File::open` on a directory works on unix, while Windows refuses it without

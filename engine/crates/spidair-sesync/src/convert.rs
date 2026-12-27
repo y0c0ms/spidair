@@ -62,6 +62,8 @@ pub struct Imported {
     pub body: String,
     /// Message entries in the body.
     pub messages: usize,
+    /// Messages of a role spidair does not know: they are not in the body.
+    pub left_out: usize,
 }
 
 /// The tools whose session files [`convert`] reads: Pi-shaped ones and Claude Code's transcript. Others (`opencode`, a
@@ -111,6 +113,7 @@ fn from_pi(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, Str
     let header = pi_header(text).ok_or_else(|| "not a session: no `session` header line".to_owned())?;
     let mut entries: Vec<Value> = Vec::new();
     let mut dropped: HashMap<String, Option<String>> = HashMap::new();
+    let mut left_out = 0;
     for (i, line) in text.lines().enumerate() {
         let Some(value) = parse(line) else {
             continue;
@@ -118,6 +121,7 @@ fn from_pi(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, Str
         if let Some(role) = value.pointer("/message/role").and_then(Value::as_str)
             && !KNOWN_ROLES.contains(&role)
         {
+            left_out += 1;
             if let Some(id) = value.get("id").and_then(Value::as_str) {
                 let parent = value.get("parentId").and_then(Value::as_str).map(str::to_owned);
                 dropped.insert(id.to_owned(), parent);
@@ -136,7 +140,8 @@ fn from_pi(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, Str
         }
     }
     reparent(&mut entries, &dropped);
-    finish(header, entries, tool)
+    let imported = finish(header, entries, tool)?;
+    Ok(Imported { left_out, ..imported })
 }
 
 /// Points each kept entry past the entries the import dropped: a parent that was dropped is replaced by that entry's
@@ -884,6 +889,7 @@ fn finish(mut header: Map<String, Value>, mut entries: Vec<Value>, tool: &str) -
             .filter(|e| e.get("type").and_then(Value::as_str) == Some("message"))
             .count(),
         body,
+        left_out: 0,
     })
 }
 
@@ -938,6 +944,23 @@ mod tests {
         file.write_all(imported.body.as_bytes()).expect("write");
         file.sync_all().expect("sync");
         spidair_session::Session::open(&path).expect("a session spidair opens")
+    }
+
+    #[test]
+    fn messages_of_a_role_nobody_knows_are_counted() {
+        let line = |role: &str, id: &str| {
+            format!(r#"{{"type":"message","id":"{id}","message":{{"role":"{role}","content":"hi"}}}}"#)
+        };
+        let header = r#"{"type":"session","id":"s1","cwd":"/w"}"#;
+        let text = [
+            header.to_owned(),
+            line("user", "a"),
+            line("hookMessage", "b"),
+            line("later", "c"),
+        ];
+        let imported = convert("pi", &text.join("\n")).unwrap();
+        assert_eq!((imported.messages, imported.left_out), (1, 2));
+        assert_eq!(convert("pi", &text[..2].join("\n")).unwrap().left_out, 0);
     }
 
     #[test]

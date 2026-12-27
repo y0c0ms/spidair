@@ -3,6 +3,8 @@
 //! temporary `auth.json` and a local server, and no test prints a token.
 
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -376,35 +378,79 @@ async fn a_refresh_token_whose_new_access_token_has_no_account_id_keeps_the_stor
     assert_eq!(stored[PROVIDER]["accountId"], ACCOUNT);
 }
 
+/// The lock of the sign-in file in `dir`, as a holder with the pid `owner` left it when it last touched it `ago`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stale_lock_left_by_the_engines_copy_with_an_owner_file_is_taken_over() {
-    let server = MockServer::start().await;
-    let dir = agent_dir(-60 * 1000, true);
+fn left_lock(dir: &TempDir, owner: u32, ago: Duration) -> PathBuf {
     let lock = dir.path().join("auth.json.lock");
     std::fs::create_dir_all(&lock).unwrap();
-    std::fs::write(lock.join("owner"), "12345").unwrap();
-    let old = std::time::SystemTime::now() - Duration::from_secs(180);
-    std::fs::File::open(&lock).unwrap().set_modified(old).unwrap();
-    Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    std::fs::write(lock.join("owner"), owner.to_string()).unwrap();
+    let touched = std::time::SystemTime::now() - ago;
+    std::fs::File::open(&lock).unwrap().set_modified(touched).unwrap();
+    lock
+}
+
+/// The engine's sign-in takes the same lock and names its pid in it. A holder that died is taken over at once; one that lives is
+/// taken over only when it has not touched the lock for two minutes; and a live one is waited for.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lock_of_a_dead_or_hung_holder_is_taken_over_and_a_live_one_waited_for() {
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let (dead, live) = (gone.id(), std::process::id());
+    let (now, long_ago) = (Duration::ZERO, Duration::from_secs(180));
+    for (owner, ago, taken) in [(dead, now, true), (live, long_ago, true), (live, now, false)] {
+        let server = MockServer::start().await;
+        let dir = agent_dir(-60 * 1000, true);
+        let lock = left_lock(&dir, owner, ago);
+        let fresh = ResponseTemplate::new(200).set_body_json(json!({
             "access_token": access_with("refreshed"),
-            "refresh_token": "refresh-lock",
+            "refresh_token": REFRESH_NEW,
             "expires_in": 3600,
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/codex/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
-        .mount(&server)
-        .await;
-    let answer = tokio::time::timeout(Duration::from_secs(3), ask_on(&server, &dir))
-        .await
-        .expect("the stale lock does not keep the tool waiting")
-        .expect("refreshed");
-    assert_eq!(answer.text, "The current LTS is 6.0.");
+        }));
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(fresh)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
+            .mount(&server)
+            .await;
+        let what = format!("owner alive: {}, touched {ago:?} ago", owner == live);
+        let answer = tokio::time::timeout(Duration::from_secs(3), ask_on(&server, &dir)).await;
+        assert_eq!(answer.is_ok(), taken, "{what}");
+        assert_eq!(
+            lock.join("owner").exists(),
+            !taken,
+            "{what}: a live holder's lock is left alone"
+        );
+    }
+}
+
+/// The holder touches the lock before its longest step, so the two minutes count from there.
+#[cfg(unix)]
+#[test]
+fn a_holder_that_goes_on_makes_its_lock_fresh_again() {
+    let dir = agent_dir(60 * 60 * 1000, true);
+    let lock = auth::Lock::acquire(&dir.path().join("auth.json")).expect("free");
+    let folder = dir.path().join("auth.json.lock");
+    let old = std::time::SystemTime::now() - Duration::from_secs(100);
+    std::fs::File::open(&folder).unwrap().set_modified(old).unwrap();
+    lock.keep_fresh().unwrap();
+    let age = std::fs::metadata(&folder).unwrap().modified().unwrap().elapsed();
+    assert!(age.unwrap_or_default() < Duration::from_secs(50));
+}
+
+/// A holder that slept past the two minutes and goes on does not remove the lock of the one that took over.
+#[test]
+fn a_codex_holder_that_was_taken_over_leaves_the_new_lock_alone() {
+    let dir = agent_dir(60 * 60 * 1000, true);
+    let lock = auth::Lock::acquire(&dir.path().join("auth.json")).expect("free");
+    let owner = dir.path().join("auth.json.lock/owner");
+    std::fs::write(&owner, "4242\n7").unwrap();
+    drop(lock);
+    assert_eq!(std::fs::read_to_string(&owner).unwrap(), "4242\n7");
 }
 
 /// Esc while the token server answers: it has rotated the token, so the new one must reach the file all the same.

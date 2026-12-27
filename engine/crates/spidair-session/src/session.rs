@@ -371,6 +371,37 @@ fn dedupe(records: Vec<Record>) -> (Vec<Record>, usize) {
     (kept, dropped)
 }
 
+/// Whether the session file at `path` is in a format of an earlier version.
+fn is_old_format(path: &Path) -> Result<bool> {
+    Ok(read_header(path)?.version.unwrap_or(1) < CURRENT_VERSION)
+}
+
+/// Migrates the session file at `path` to the current format. The rewrite replaces the file, so no session may have it open; another
+/// spidair that migrates it right now is waited for, and has then done the work.
+fn migrate_alone(path: &Path) -> Result<()> {
+    let claim = if let Some(claim) = lock::claim(path)? {
+        Some(claim)
+    } else {
+        drop(lock::hold_for_open(path)?);
+        if !is_old_format(path)? {
+            return Ok(());
+        }
+        lock::claim(path)?
+    };
+    let claim = claim.ok_or_else(|| {
+        Error::Session(format!(
+            "this session is open in a running spidair; not changed ({})",
+            path.display()
+        ))
+    })?;
+    if is_old_format(path)? {
+        migrate_file(path, read_header(path)?.version.unwrap_or(1))?;
+        let _ = fs::remove_file(index::index_path(path));
+    }
+    drop(claim);
+    Ok(())
+}
+
 fn not_found(id: &str) -> Error {
     Error::Session(format!("entry {id} not found"))
 }
@@ -437,23 +468,14 @@ impl Session {
 
     /// Opens an existing session file; the leaf is its last entry. Old format versions are migrated in place.
     pub fn open(path: &Path) -> Result<Self> {
-        let header = read_header(path)?;
-        let version = header.version.unwrap_or(1);
-        if version < CURRENT_VERSION {
-            // The rewrite replaces the file, so no session may have it open.
-            let claim = lock::claim(path)?.ok_or_else(|| {
-                Error::Session(format!(
-                    "this session is open in a running spidair; not changed ({})",
-                    path.display()
-                ))
-            })?;
-            migrate_file(path, version)?;
-            let _ = fs::remove_file(index::index_path(path));
-            drop(claim);
+        if is_old_format(path)? {
+            migrate_alone(path)?;
         }
+        // A rewrite that is under way is waited for first: who has the file after it has the session open.
+        drop(lock::hold_for_open(path)?);
         // Checked before this handle takes its own hold: another process holding the file is a claim refused by it.
         let open_elsewhere = lock::held_by_another_process(path)?;
-        let hold = lock::hold(path)?;
+        let hold = lock::hold_for_open(path)?;
         // Taken before the file is read: a replacement after this point is seen at the next append.
         let file_id = file_id_of(path);
         let loaded = index::load(path);
@@ -3003,6 +3025,67 @@ mod tests {
         });
         held.recv().unwrap();
         (handle, released)
+    }
+
+    /// A session of the current format is not rewritten by an open: the bytes stay, also while another handle has it open.
+    #[test]
+    fn a_session_of_the_current_format_is_opened_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Session::create(dir.path(), dir.path()).unwrap();
+        first.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let before = fs::read(first.path()).unwrap();
+        let file = file_id_of(first.path());
+        assert_eq!(Session::open(first.path()).unwrap().len(), 1);
+        let path = first.path().to_path_buf();
+        drop(first);
+        drop(Session::open(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(file_id_of(&path), file, "the same file, not a new one in its place");
+    }
+
+    /// Replaces the session at `path` by `new` under `claim`, after more than a second.
+    fn rewrite_slowly(claim: lock::Claim, path: PathBuf, new: String) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            replace_session_file(&claim, &path, new.as_bytes()).unwrap();
+        })
+    }
+
+    /// Another spidair rewrites the file (a migration, an import brought up to date) for longer than a check whether it is open
+    /// lasts: the open waits, reads the new file, and does not call the session open elsewhere.
+    #[test]
+    fn an_open_waits_for_a_rewrite_that_takes_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let line = |value: Value| format!("{value}\n");
+        let entry = |id: &str, parent: Option<&str>, text: &str| {
+            line(
+                serde_json::json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-12-20T10:00:00.000Z",
+                "message": {"role": "user", "content": text, "timestamp": 1}}),
+            )
+        };
+        let header = |version: u64| {
+            line(
+                serde_json::json!({"type": "session", "version": version, "id": "s", "timestamp": "2026-12-20T10:00:00.000Z",
+                "cwd": dir.path()}),
+            )
+        };
+        let new = format!(
+            "{}{}{}",
+            header(CURRENT_VERSION),
+            entry("a", None, "one"),
+            entry("b", Some("a"), "two")
+        );
+        // An old format is migrated by whoever comes first; a current one is only replaced.
+        for old in [header(2), header(CURRENT_VERSION)] {
+            fs::write(&path, format!("{old}{}", entry("a", None, "one"))).unwrap();
+            let claim = lock::claim(&path).unwrap().expect("nobody has it open");
+            let rewriting = rewrite_slowly(claim, path.clone(), new.clone());
+            let session = Session::open(&path).expect("the open waits for the rewrite");
+            rewriting.join().unwrap();
+            assert_eq!(session.len(), 2, "the new file is what is open");
+            assert!(!session.is_open_elsewhere());
+        }
     }
 
     /// On Windows a read of a locked range fails, so an open made while a save holds the file must wait for the save.

@@ -134,7 +134,10 @@ pub(crate) fn load(path: &Path) -> State {
 fn write_lock(path: &Path) -> Option<spidair_types::WriteLock> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let _ = std::fs::create_dir_all(dir);
-    spidair_types::lock_for_write(path).ok()
+    // Without the lock the state is still read and written whole, but two processes may take the same slot.
+    spidair_types::lock_for_write(path)
+        .inspect_err(|e| log_line(&format!("no lock on the DuckDuckGo state {}: {e}", path.display())))
+        .ok()
 }
 
 fn note_save_error(path: &Path, result: std::io::Result<()>) {
@@ -367,6 +370,10 @@ mod tests {
         let lines = LINES.lock().unwrap();
         assert!(
             lines.iter().any(|l| l.starts_with("cannot save DuckDuckGo state to ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("no lock on the DuckDuckGo state ")),
             "{lines:?}"
         );
     }
