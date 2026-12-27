@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/transcript_markdown.rs
+expression: "md(\"    indented code\\n\\nnext\", 80)"
+---
+  indented code
+───────────────
+
+next

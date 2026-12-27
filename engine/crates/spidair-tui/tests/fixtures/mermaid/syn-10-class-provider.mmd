@@ -1,0 +1,14 @@
+classDiagram
+    class Provider {
+        +name() String
+        +stream(req) EventStream
+    }
+    class AnthropicProvider {
+        -api_key String
+        +stream(req) EventStream
+    }
+    class OpenAiProvider {
+        +stream(req) EventStream
+    }
+    Provider <|.. AnthropicProvider
+    Provider <|.. OpenAiProvider
