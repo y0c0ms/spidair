@@ -303,9 +303,45 @@ fn first_turn_round(seed: u64) {
     );
 }
 
+/// The first turn again, killed once the model has the request and its reply is still streaming: the prompt is on disk
+/// by then, so there is a file, and it opens.
+fn first_turn_after_the_request_round() {
+    let h = Harness::new(vec![Reply::Slow {
+        text: "streamed words ".repeat(120),
+        chunk_delay: Duration::from_millis(25),
+    }]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line(FIRST_PROMPT);
+    request_with(&h, FIRST_PROMPT);
+    term.wait_for("streamed words");
+    let deadline = Instant::now() + STEP;
+    while !session_files(&h.agent)
+        .iter()
+        .any(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains(FIRST_PROMPT)))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the first prompt never reached a session file"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    kill9(&mut term);
+    drop(term);
+
+    let file = the_session_file(&h.agent);
+    assert!(
+        complete_lines(&file).iter().any(|line| line.contains(FIRST_PROMPT)),
+        "the killed session lost its prompt"
+    );
+    let resumed = h.spawn(&["--session", file.to_str().unwrap()]);
+    resumed.wait_for(FIRST_PROMPT);
+}
+
 #[test]
 fn night_sessions_kill_in_the_first_turn_leaves_an_openable_file() {
     for round in 0..rounds() {
         first_turn_round(5000 + round);
     }
+    first_turn_after_the_request_round();
 }

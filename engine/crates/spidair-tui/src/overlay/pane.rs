@@ -308,6 +308,15 @@ pub fn handle_key<T: Clone>(mut state: PaneState<T>, key: KeyEvent) -> PaneStep<
     PaneStep { state, action }
 }
 
+/// Pasted `text` extends the filter, on one line, as its letters typed would; it is never read as keys.
+#[must_use]
+pub fn paste<T>(mut state: PaneState<T>, text: &str) -> PaneState<T> {
+    state.filter.push_str(&crate::text::one_line(text));
+    state.group = 0;
+    state.row = 0;
+    state
+}
+
 /// Colours of the renderer. The default is no colour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -893,6 +902,16 @@ mod tests {
         let groups = visible_groups(&state);
         assert_eq!(groups[0].rows.len(), 3, "a label match shows every row");
 
+        // A word of the row's search text that its label does not hold.
+        let mut hidden_word = fixture();
+        hidden_word.groups[0].rows[0].search = "alpha anthropic".into();
+        hidden_word.filter = "anthropic".into();
+        let found: Vec<&str> = visible_groups(&hidden_word)
+            .iter()
+            .flat_map(|g| g.rows.iter().map(|r| r.label.as_str()))
+            .collect();
+        assert_eq!(found, ["alpha"]);
+
         state.filter = "zzz".into();
         assert_eq!(visible_groups(&state).len(), 0);
         assert!(highlighted(&state).group.is_none());
@@ -962,6 +981,8 @@ mod tests {
     #[test]
     fn render_aligns_columns_and_marks_the_cursor_row() {
         let mut state = fixture();
+        // A second row with columns, its label and first cell shorter than gamma's.
+        state.groups[0].rows[1].columns = Some(vec!["8k".into(), "off".into()]);
         state.pane = Pane::Right;
         state.row = 2;
         let lines = body_lines(&state, 80, &options());
@@ -969,6 +990,18 @@ mod tests {
         let gamma = rows.iter().find(|r| r.contains("gamma")).expect("gamma row");
         assert!(gamma.contains("›"), "cursor on gamma: {gamma}");
         assert!(gamma.contains("200k  on"), "columns are joined: {gamma}");
+        let beta = rows.iter().find(|r| r.contains("beta")).expect("beta row");
+        // The cell a text starts at: every character of these rows is one cell wide.
+        let cell_of = |row: &str, text: &str| {
+            row.rfind(text)
+                .and_then(|at| row.get(..at))
+                .map(|head| head.chars().count())
+        };
+        assert_eq!(
+            cell_of(beta, "off"),
+            cell_of(gamma, "on"),
+            "the second column lines up:\n{beta}\n{gamma}"
+        );
     }
 
     #[test]

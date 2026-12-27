@@ -122,8 +122,16 @@ fn import_panel_pick_screen_120x40() {
 fn import_panel_result_screen_120x40() {
     let mut app = opened();
     to_pick(&mut app);
+    // The panel takes `Applied` only once the apply was asked for: the action row, then replace.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('r'));
     update(&mut app, ImportUpdate::Applied(done()));
-    assert_snapshot!(screen(&mut app));
+    let text = screen(&mut app);
+    assert!(text.contains("mistral  added"), "the result is shown:\n{text}");
+    assert_snapshot!(text);
 }
 
 fn done() -> ApplyDone {
@@ -280,4 +288,60 @@ fn a_failed_step_shows_its_text() {
     assert!(press(&mut app, KeyCode::Enter).is_some());
     update(&mut app, ImportUpdate::Failed("Pi: auth.json is not valid JSON".into()));
     assert!(screen(&mut app).contains("Pi: auth.json is not valid JSON"));
+}
+
+/// A result longer than the panel is read with the arrows and by the page; in a list they move the cursor and the
+/// window follows it again.
+#[test]
+fn a_long_result_is_read_on_and_a_list_follows_its_cursor() {
+    let mut app = opened();
+    press(&mut app, KeyCode::Enter);
+    let mut data = pick();
+    data.rows = (0..30).map(|i| row(&format!("p{i:02}"), "key copied")).collect();
+    update(&mut app, ImportUpdate::Picked(data));
+    let first = screen(&mut app);
+    press(&mut app, KeyCode::PageDown);
+    assert_ne!(screen(&mut app), first, "a page further");
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(screen(&mut app), first);
+    press(&mut app, KeyCode::PageDown);
+    press(&mut app, KeyCode::Down);
+    assert!(screen(&mut app).contains("p00"), "the cursor's window again");
+    press(&mut app, KeyCode::PageDown);
+    press(&mut app, KeyCode::Up);
+    assert!(screen(&mut app).contains("p00"), "after Up too");
+
+    // Down to the action row, past the last of the 30.
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    let lines = (0..60).map(|i| format!("result {i:02}")).collect();
+    update(&mut app, ImportUpdate::Applied(ApplyDone { lines, ..done() }));
+    let top = screen(&mut app);
+    assert!(top.contains("result 00"), "{top}");
+    press(&mut app, KeyCode::Down);
+    let down = screen(&mut app);
+    assert!(!down.contains("result 00") && down.contains("result 01"), "{down}");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(screen(&mut app), top);
+    press(&mut app, KeyCode::PageDown);
+    let paged = screen(&mut app);
+    assert!(
+        !paged.contains("result 04") && paged.contains("result 05"),
+        "a page is five rows: {paged}"
+    );
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(screen(&mut app), top);
+
+    // Page Up goes back one page, and the arrows go on from there a row at a time.
+    press(&mut app, KeyCode::PageDown);
+    press(&mut app, KeyCode::PageDown);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(screen(&mut app), paged, "one page back, not to the top");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Up);
+    let back = screen(&mut app);
+    assert!(!back.contains("result 05") && back.contains("result 06"), "{back}");
 }

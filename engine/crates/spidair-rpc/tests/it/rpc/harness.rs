@@ -123,6 +123,8 @@ pub(crate) struct Recording {
     /// Each recorded thinking level change.
     pub(crate) levels: Mutex<Vec<ThinkingLevel>>,
     pub(crate) refuse: bool,
+    /// Set by a test to make the level records fail from then on.
+    pub(crate) refuse_level: std::sync::atomic::AtomicBool,
 }
 
 impl Recording {
@@ -133,6 +135,7 @@ impl Recording {
             switches: Mutex::new(Vec::new()),
             levels: Mutex::new(Vec::new()),
             refuse: false,
+            refuse_level: false.into(),
         }
     }
 }
@@ -168,6 +171,9 @@ impl Host for Recording {
 
     fn record_thinking(&self, level: ThinkingLevel) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            if self.refuse_level.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the session refused the level".into());
+            }
             self.levels
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -284,6 +290,12 @@ impl Client {
             lines: BufReader::new(read).lines(),
             write,
         }
+    }
+
+    /// Writes `bytes` as they are.
+    pub(crate) async fn send_bytes(&mut self, bytes: &[u8]) {
+        self.write.write_all(bytes).await.expect("write");
+        self.write.flush().await.expect("flush");
     }
 
     /// Writes one command line (a newline is added).

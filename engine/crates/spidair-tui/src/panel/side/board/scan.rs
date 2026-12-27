@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use super::card::{CHANGES_DIR, Card, CardStore, Row, repo_root, unsaved_paths};
-use super::{BoardView, Cursor};
+use super::{BoardView, Cursor, cutoff_day};
 
 /// How often the Board looks for the answer of a scan under way.
 pub(super) const POLL: Duration = Duration::from_millis(30);
@@ -113,6 +113,7 @@ impl BoardView {
     /// card is gone close. Returns true when the cards changed.
     pub(super) fn show(&mut self, cards: Vec<Card>) -> bool {
         let changed = cards != self.cards;
+        self.old.cutoff = cutoff_day();
         self.cards = cards;
         self.keep_selection();
         if let Some(id) = self.opened.clone()

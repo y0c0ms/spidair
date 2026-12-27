@@ -13,7 +13,7 @@ base64.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shlex.workspace = true
+spidair-bash.workspace = true
 spidair-types.workspace = true
 toml.workspace = true
 

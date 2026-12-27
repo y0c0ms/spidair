@@ -407,10 +407,13 @@ mod tests {
         rewind.begin_turn("second").unwrap();
         edit(&rewind, &work, "a.txt", "three\n");
         rewind.finish_turn().unwrap();
+        rewind.begin_turn("third").unwrap();
+        edit(&rewind, &work, "a.txt", "four\n");
+        rewind.finish_turn().unwrap();
         let (_, _) = run(Some(&rewind), &["2", "y"]).await;
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "two\n");
         let turns = rewind.store.lock().unwrap().list();
-        assert_eq!(turns.len(), 1);
+        assert_eq!(turns.len(), 1, "the third turn is dropped with the second");
         assert_eq!(turns[0].prompt, "first");
     }
 

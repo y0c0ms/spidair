@@ -1,11 +1,11 @@
 {
   "crate": "spidair-tui",
-  "score": 90.0,
-  "caught": 1669,
-  "missed": 186,
-  "timeout": 8,
+  "score": 97.9,
+  "caught": 1781,
+  "missed": 38,
+  "timeout": 3,
   "unviable": 171,
-  "run": "51625067760",
+  "run": "52085080554",
   "files": [
     "crates/spidair-tui/src/find/**",
     "crates/spidair-tui/src/keys/**",

@@ -30,9 +30,9 @@ expression: text
             │                               │                                                             ││
             │                               │                                                             ││
             │                               │                                                             ││
-            │                               │                                                             ││
-            │models.dev: fetched now (opencode-go 45, opencode 146)                                       ││
-            │openai: 401                    ╰─────────────────────────────────────────────────────────────╯│
+            │                               ╰─────────────────────────────────────────────────────────────╯│
+            │models.dev: fetched now (opencode-go 45, opencode 146)                                        │
+            │openai: 401                                                                                   │
             │  gpt-5 · ★ favorite · sub: off · 400k ctx · 100k out · reasoning · vision · $1.25/$10 per 1M │
             │──────────────────────────────────────────────────────────────────────────────────────────────│
             │enter select · alt+s star · ctrl+d sub · ctrl+r refresh · ctrl+a provider · esc close         │

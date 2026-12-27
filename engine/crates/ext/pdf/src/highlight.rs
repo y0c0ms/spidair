@@ -338,7 +338,7 @@ mod tests {
             note: None,
         };
         let text = ask_text("a.pdf", &h, None);
-        assert!(text.ends_with(&format!("{}…\"", "x".repeat(QUOTE_CHARS))), "{text}");
+        assert_eq!(text, format!("[a.pdf p1 p1.t1] \"{}…\"", "x".repeat(QUOTE_CHARS)));
     }
 
     #[test]

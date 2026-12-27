@@ -73,24 +73,74 @@ impl ToolCall {
     }
 }
 
-/// `value` with every `null` object entry removed, at every depth; array elements are visited, not dropped.
+/// `value` without the `null`s that `schema` (the tool's argument schema) reads as "not given".
 ///
 /// A model told to fill every property of a tool's schema (a strict schema requires them all) sends `null` for an
-/// optional one it has no value for, and the schema means absence by omission. The agent hands its tools, its hook
-/// gate and the dispatcher's schema check the arguments this returns, so `null` reads as absent there as well.
+/// optional one it has no value for, and the schema means absence by omission. Only such a `null` is removed: one of a
+/// property the schema names, does not require and does not allow to be `null`. A nullable property (an MCP tool clears a
+/// value with it), a required one, and whatever lies under an object the schema does not describe stay as sent. The agent
+/// hands its tools, its hook gate and the dispatcher's schema check the arguments this returns.
 #[must_use]
-pub fn without_nulls(value: Value) -> Value {
+pub fn without_nulls(value: Value, schema: &Value) -> Value {
+    let schema = described(schema);
     match value {
-        Value::Object(entries) => Value::Object(
-            entries
-                .into_iter()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| (k, without_nulls(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(without_nulls).collect()),
+        Value::Object(entries) => {
+            let required = |key: &str| {
+                let names = schema.get("required").and_then(Value::as_array);
+                names.is_some_and(|names| names.iter().any(|name| name == key))
+            };
+            let kept = entries.into_iter().filter_map(|(key, value)| {
+                let Some(property) = schema.get("properties").and_then(|p| p.get(&key)) else {
+                    return Some((key, value));
+                };
+                if value.is_null() {
+                    return (required(&key) || allows_null(property)).then_some((key, value));
+                }
+                Some((key, without_nulls(value, property)))
+            });
+            Value::Object(kept.collect())
+        }
+        Value::Array(items) => match schema.get("items") {
+            Some(item) => Value::Array(items.into_iter().map(|v| without_nulls(v, item)).collect()),
+            None => Value::Array(items),
+        },
         other => other,
     }
+}
+
+/// The schema that describes a value: the one branch of an `anyOf`/`oneOf` that is not `null`, else `schema` itself.
+fn described(schema: &Value) -> &Value {
+    let Some(branches) = ["anyOf", "oneOf"]
+        .iter()
+        .find_map(|key| schema.get(*key).and_then(Value::as_array))
+    else {
+        return schema;
+    };
+    let mut others = branches.iter().filter(|b| !allows_null(b));
+    match (others.next(), others.next()) {
+        (Some(only), None) => described(only),
+        _ => schema,
+    }
+}
+
+/// Whether `schema` takes `null`.
+fn allows_null(schema: &Value) -> bool {
+    let named = |kind: &Value| kind == "null";
+    let typed = match schema.get("type") {
+        Some(Value::Array(kinds)) => kinds.iter().any(named),
+        Some(kind) => named(kind),
+        None => false,
+    };
+    typed
+        || schema.get("const").is_some_and(Value::is_null)
+        || schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(Value::is_null))
+        || ["anyOf", "oneOf"].iter().any(|key| {
+            let branches = schema.get(*key).and_then(Value::as_array);
+            branches.is_some_and(|branches| branches.iter().any(allows_null))
+        })
 }
 
 /// One block of message content, tagged by `type` like Pi.
@@ -196,15 +246,39 @@ mod tests {
     }
 
     #[test]
-    fn nulls_are_dropped_at_every_depth_and_arrays_keep_their_places() {
+    fn only_a_null_the_schema_reads_as_absent_is_dropped() {
+        let schema = json!({"type": "object", "required": ["id", "must"], "properties": {
+            "id": {"type": "string"},
+            "must": {"type": "string"},
+            "limit": {"type": "integer"},
+            "assignee": {"type": ["string", "null"]},
+            "due": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "state": {"enum": ["open", null]},
+            "gone": {"const": null},
+            "nothing": {"type": "null"},
+            "patch": {"type": "object"},
+            "nested": {"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]},
+            "list": {"type": "array", "items": {"type": "object", "properties": {"b": {"type": "string"}}}},
+            "plain": {"type": "array"},
+            "either": {"oneOf": [{"type": "object", "properties": {"c": {"type": "string"}}}, {"type": "string"}]},
+        }});
+        let sent = json!({
+            "id": "x", "must": null, "limit": null, "assignee": null, "due": null, "state": null, "gone": null,
+            "nothing": null, "patch": {"due": null}, "nested": {"a": null}, "list": [{"b": null}, null],
+            "plain": [{"b": null}], "either": {"c": null}, "unknown": null,
+        });
         assert_eq!(
-            without_nulls(json!({"a": null, "b": 1, "c": {"d": null, "e": "x"}, "f": [{"g": null}, null, 2]})),
-            json!({"b": 1, "c": {"e": "x"}, "f": [{}, null, 2]})
+            without_nulls(sent, &schema),
+            json!({
+                "id": "x", "must": null, "assignee": null, "due": null, "state": null, "gone": null, "nothing": null,
+                "patch": {"due": null}, "nested": {}, "list": [{}, null], "plain": [{"b": null}],
+                "either": {"c": null}, "unknown": null,
+            })
         );
         // An empty object stays an argument object: `{}` is no arguments, not other arguments.
-        assert_eq!(without_nulls(json!({"action": null})), json!({}));
-        assert_eq!(without_nulls(Value::Null), Value::Null);
-        assert_eq!(without_nulls(json!([null])), json!([null]));
+        let optional = json!({"properties": {"action": {"type": "string"}}});
+        assert_eq!(without_nulls(json!({"action": null}), &optional), json!({}));
+        assert_eq!(without_nulls(Value::Null, &optional), Value::Null);
     }
 
     #[test]

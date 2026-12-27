@@ -557,7 +557,16 @@ mod tests {
             arrow: true,
         });
         assert_eq!(line.handles().len(), 2);
-        close(line.resized(1, [50.0, 48.0], true).bounds(), [0.0, 0.0, 49.0, 49.0]);
+        // The end that was pulled moves and the other stays: the arrow's head is at `to`.
+        let Shape::Line { from, to, .. } = line.resized(1, [50.0, 48.0], true).shape else {
+            panic!("still a line");
+        };
+        assert_eq!(from, [0.0, 0.0]);
+        assert!((to[0] - 49.0).abs() < 0.01 && (to[1] - 49.0).abs() < 0.01, "{to:?}");
+        let Shape::Line { from, to, .. } = line.resized(0, [-20.0, 0.0], false).shape else {
+            panic!("still a line");
+        };
+        assert_eq!((from, to), ([-20.0, 0.0], [100.0, 0.0]));
         assert_eq!(line.figures().len(), 2, "the line and its head");
         assert!(line.hit([50.0, 2.0], 2.0) && !line.hit([50.0, 20.0], 2.0));
     }
@@ -567,7 +576,8 @@ mod tests {
         let ink = annot(Shape::Ink {
             strokes: tick([0.0, 0.0, 40.0, 20.0]),
         });
-        close(ink.resized(2, [80.0, 40.0], false).bounds(), [0.0, 0.0, 80.0, 40.0]);
+        // Off the diagonal: both sides still grow by one factor, how far along the diagonal it is (3800 / 2000).
+        close(ink.resized(2, [80.0, 30.0], false).bounds(), [0.0, 0.0, 76.0, 38.0]);
         let text = annot(Shape::Text {
             at: [100.0, 100.0],
             size: 12.0,

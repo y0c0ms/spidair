@@ -122,3 +122,18 @@ async fn the_output_of_a_run_is_one_json_object_per_line() {
         "{lines:#?}"
     );
 }
+
+/// One byte that is not UTF-8 is one bad line: the server answers it and goes on.
+#[tokio::test]
+async fn a_line_that_is_not_utf8_does_not_end_the_server() {
+    let (mut rig, _mock) = mock_rig(Vec::new()).await;
+    rig.client.send_bytes(b"\xff{\n").await;
+    let failed = rig.client.next().await;
+    assert_eq!(
+        (&failed["command"], &failed["success"]),
+        (&"parse".into(), &false.into()),
+        "{failed}"
+    );
+    let state = rig.client.call(r#"{"id":"s","type":"get_state"}"#).await;
+    assert_eq!(state["success"], true, "{state}");
+}

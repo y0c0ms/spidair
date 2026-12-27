@@ -209,6 +209,7 @@ fn first_words(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spidair_tui::app::UiRequest;
 
     const MIN: u64 = 60;
 
@@ -312,8 +313,16 @@ mod tests {
         assert!(cut.ends_with('\u{2026}') && cut.chars().count() <= 101, "{cut}");
     }
 
-    #[test]
-    fn one_question_per_idle_period_and_none_while_queued_or_disabled() {
+    /// Answers the idle question with "send as is".
+    async fn send_as_is(ui: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) {
+        let Some(UiRequest::Select { reply, .. }) = ui.recv().await else {
+            panic!("the first prompt asks")
+        };
+        reply.send(Some(0)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_question_per_idle_period_and_none_while_queued_or_disabled() {
         let asked = PromptFacts {
             asked: true,
             ..idle_of(30)
@@ -329,6 +338,36 @@ mod tests {
         assert_eq!(step(&asked), Step::Send);
         assert_eq!(step(&queued), Step::Send);
         assert_eq!(step(&disabled), Step::Send);
+
+        // The same through the host: a second prompt after the same old response asks nothing.
+        let model = Model {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-5-5".into(),
+            cost: spidair_types::ModelCost {
+                input: 3.0,
+                ..Default::default()
+            },
+            ..Model::default()
+        };
+        let old = spidair_types::AssistantMessage {
+            timestamp: 10,
+            usage: spidair_types::Usage {
+                total_tokens: 500_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let agent = agent_with(model, vec![Message::Assistant(old)]);
+        let (controls, mut ui) = crate::interactive::tests::controls(agent, Vec::new());
+        let answer = send_as_is(&mut ui);
+        let (first, ()) = tokio::join!(before_prompt(&controls, None), answer);
+        assert!(first, "sent as is");
+        let second = tokio::time::timeout(Duration::from_secs(5), before_prompt(&controls, None))
+            .await
+            .expect("the second prompt waits for no question");
+        assert!(second);
+        let sent = crate::interactive::tests::drain(&mut ui);
+        assert!(!sent.iter().any(|r| matches!(r, UiRequest::Select { .. })), "{sent:?}");
     }
 
     #[test]
@@ -395,8 +434,20 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn after_a_compaction_the_kept_usage_is_no_response_and_no_switch_warning_follows() {
+    /// An agent on `model` holding `messages`; its provider is never asked.
+    fn agent_with(model: Model, messages: Vec<Message>) -> spidair_agent::Agent {
+        let (started, _) = tokio::sync::mpsc::unbounded_channel();
+        let provider = std::sync::Arc::new(crate::interactive::tests::Gated {
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            started,
+        });
+        let agent = spidair_agent::Agent::new(spidair_agent::AgentConfig::new(provider, model));
+        agent.replace_messages(messages);
+        agent
+    }
+
+    #[tokio::test]
+    async fn after_a_compaction_the_kept_usage_is_no_response_and_no_switch_warning_follows() {
         // The issue's session: 431279 tokens of usage, a model switch and a compaction, then the prompt "hi".
         let messages = compacted(10_000_000, 431_279);
         assert_eq!(last_response(&messages), None, "no size from before the compaction");
@@ -414,8 +465,23 @@ mod tests {
             },
             ..Model::default()
         };
-        let context = last_response(&messages).map_or(0, |(_, tokens)| tokens);
-        assert_eq!(spidair_provider::model_switch_warning(&from, &to, context, false), None);
+        let agent = agent_with(from, messages);
+        let (controls, mut ui) = crate::interactive::tests::controls(agent, vec![to]);
+        let switch = spidair_tui::app::AppCommand::SetModel {
+            provider: "anthropic".into(),
+            model_id: "claude-opus-5-5".into(),
+        };
+        assert!(crate::interactive::apply(&controls, switch).await);
+        let sent = crate::interactive::tests::drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::Notify { text, .. } if text == "Model: anthropic/claude-opus-5-5")),
+            "the switch happened: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|r| matches!(r, UiRequest::CacheBust { .. })),
+            "no warning follows a compaction: {sent:?}"
+        );
     }
 
     #[test]

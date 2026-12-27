@@ -67,6 +67,14 @@ impl Transcript {
             self.drawn_bar = Some(bar);
             return;
         }
+        // The top of the track is the start, however far it is: the rows above are counted only so far.
+        if cell == 0 {
+            self.scroll_to_top();
+            bar.above = 0;
+            bar.below = span;
+            self.drawn_bar = Some(bar);
+            return;
+        }
         let target = cell * span / track;
         let delta = i64::try_from(target).unwrap_or(i64::MAX) - i64::try_from(bar.above).unwrap_or(i64::MAX);
         self.scroll_by(i32::try_from(delta).unwrap_or(if delta < 0 { i32::MIN } else { i32::MAX }));
@@ -200,5 +208,15 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let (t, _) = rendered(3, area);
         assert_eq!(t.scrollbar_grab(39, 0), None);
+    }
+
+    /// The rows above are counted only so far: the top of the track is the start all the same.
+    #[test]
+    fn the_top_of_the_track_is_the_start_of_a_long_conversation() {
+        let area = Rect::new(0, 0, 40, 10);
+        let (mut t, _) = rendered(5000, area);
+        let grab = t.scrollbar_grab(39, 9).expect("the thumb is at the bottom");
+        t.scrollbar_drag(0, grab);
+        assert_eq!(first_line(&mut t, area), 0);
     }
 }

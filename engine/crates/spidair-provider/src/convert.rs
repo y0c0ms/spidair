@@ -28,6 +28,41 @@ pub(crate) enum Prepared {
     ToolResult(ToolResultMessage),
 }
 
+/// The request message a prepared message was made from: what a refusal that names an element of the body is traced back to.
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    /// Its index in the request; `None` for a message the transform made up (the result of a call that has none).
+    pub(crate) message: Option<usize>,
+    /// Where the prepared blocks differ from the message's: the message's block each one is, `None` for one the transform
+    /// added. `None` when they are the message's blocks, in order.
+    blocks: Option<Vec<Option<usize>>>,
+}
+
+impl Source {
+    fn made_up() -> Self {
+        Self {
+            message: None,
+            blocks: None,
+        }
+    }
+
+    pub(crate) fn of(message: usize) -> Self {
+        Self {
+            message: Some(message),
+            blocks: None,
+        }
+    }
+
+    /// The request message and block that prepared block `index` is.
+    pub(crate) fn block(&self, index: usize) -> Option<(usize, usize)> {
+        let block = match &self.blocks {
+            None => index,
+            Some(blocks) => blocks.get(index).copied().flatten()?,
+        };
+        Some((self.message?, block))
+    }
+}
+
 /// The system prompt: the request's, then the text of any system messages (Pi folds later system messages into
 /// the first one for models without mid-conversation system messages).
 pub(crate) fn system_text(req: &StreamRequest) -> String {
@@ -46,18 +81,22 @@ pub(crate) fn system_text(req: &StreamRequest) -> String {
     parts.join("\n\n")
 }
 
-fn replace_images(blocks: &[ContentBlock], placeholder: &str) -> Vec<ContentBlock> {
+/// `blocks` with one `placeholder` text where images were, and the index in `blocks` of each block of the result.
+fn replace_images_from(blocks: &[ContentBlock], placeholder: &str) -> (Vec<ContentBlock>, Vec<Option<usize>>) {
     let mut out: Vec<ContentBlock> = Vec::new();
-    for b in blocks {
+    let mut from = Vec::new();
+    for (index, b) in blocks.iter().enumerate() {
         if matches!(b, ContentBlock::Image(_)) {
             if out.last().and_then(ContentBlock::as_text) != Some(placeholder) {
                 out.push(ContentBlock::text(placeholder));
+                from.push(Some(index));
             }
         } else {
             out.push(b.clone());
+            from.push(Some(index));
         }
     }
-    out
+    (out, from)
 }
 
 /// Pi's `transformMessages`: drops images for text-only models, thinking from other models, failed assistant
@@ -75,25 +114,34 @@ pub(crate) fn transform(req: &StreamRequest, normalize_id: &dyn Fn(&str) -> Stri
 pub(crate) fn transform_marked(
     req: &StreamRequest,
     normalize_id: &dyn Fn(&str) -> String,
-) -> (Vec<Prepared>, Vec<usize>) {
+) -> (Vec<Prepared>, Vec<usize>, Vec<Source>) {
     let model = &req.model;
     let images = model.supports_images();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     let mut marks = Vec::with_capacity(req.messages.len() + 1);
+    // One for each of `out`.
+    let mut from: Vec<Source> = Vec::new();
     let mut pending: Vec<(String, String)> = Vec::new();
     // Calls closed with a synthetic error result: the index of that result in `out`.
     let mut synthetic: HashMap<String, usize> = HashMap::new();
-    for m in &req.messages {
+    for (index, m) in req.messages.iter().enumerate() {
         marks.push(out.len());
         match m {
             Message::User(u) => {
                 close_pending(&mut out, &mut pending, &mut synthetic);
+                let mut source = Source::of(index);
                 let (blocks, plain) = match &u.content {
                     UserContent::Text(t) => (vec![ContentBlock::text(t.clone())], true),
                     UserContent::Blocks(b) if images => (b.clone(), false),
-                    UserContent::Blocks(b) => (replace_images(b, NO_VISION_USER), false),
+                    UserContent::Blocks(b) => {
+                        let (blocks, kept) = replace_images_from(b, NO_VISION_USER);
+                        source.blocks = Some(kept);
+                        (blocks, false)
+                    }
                 };
+                from.resize_with(out.len(), Source::made_up);
+                from.push(source);
                 out.push(Prepared::User(blocks, plain));
             }
             Message::Assistant(a) => {
@@ -103,6 +151,8 @@ pub(crate) fn transform_marked(
                 }
                 let a = transform_assistant(a, model, normalize_id, &mut ids);
                 pending = a.tool_calls().map(|c| (c.id.clone(), c.name.clone())).collect();
+                from.resize_with(out.len(), Source::made_up);
+                from.push(Source::of(index));
                 out.push(Prepared::Assistant(a));
             }
             Message::ToolResult(r) => {
@@ -110,18 +160,33 @@ pub(crate) fn transform_marked(
                 if let Some(id) = ids.get(&r.tool_call_id) {
                     r.tool_call_id.clone_from(id);
                 }
+                let mut source = Source::of(index);
                 if !images {
-                    r.content = replace_images(&r.content, NO_VISION_TOOL);
+                    let (content, kept) = replace_images_from(&r.content, NO_VISION_TOOL);
+                    r.content = content;
+                    source.blocks = Some(kept);
                 }
                 if let Some(at) = pending.iter().position(|(id, _)| *id == r.tool_call_id) {
                     pending.remove(at);
+                    from.resize_with(out.len(), Source::made_up);
+                    from.push(source);
                     out.push(Prepared::ToolResult(r));
                 } else if let Some(at) = synthetic.remove(&r.tool_call_id) {
+                    // A late result takes the place of its call's made-up one, earlier in the request.
+                    from.resize_with(out.len(), Source::made_up);
+                    from[at] = source;
                     out[at] = Prepared::ToolResult(r);
                 } else {
                     // No call before it: user text. The calls still open are closed first, so no user text lands between a
                     // call and its results (a late result of one of them still replaces its placeholder).
                     close_pending(&mut out, &mut pending, &mut synthetic);
+                    // The words in front of it are not the result's.
+                    let kept = source
+                        .blocks
+                        .unwrap_or_else(|| (0..r.content.len()).map(Some).collect());
+                    source.blocks = Some(std::iter::once(None).chain(kept).collect());
+                    from.resize_with(out.len(), Source::made_up);
+                    from.push(source);
                     out.push(orphan_result_as_user(r));
                 }
             }
@@ -130,7 +195,8 @@ pub(crate) fn transform_marked(
     }
     close_pending(&mut out, &mut pending, &mut synthetic);
     marks.push(out.len());
-    (out, marks)
+    from.resize_with(out.len(), Source::made_up);
+    (out, marks, from)
 }
 
 fn close_pending(out: &mut Vec<Prepared>, pending: &mut Vec<(String, String)>, synthetic: &mut HashMap<String, usize>) {
@@ -887,7 +953,7 @@ mod tests {
             UserMessage::new("between").into(),
             result_for("x", "ok"),
         ];
-        let (out, marks) = transform_marked(&req, &safe_id);
+        let (out, marks, _) = transform_marked(&req, &safe_id);
         assert_eq!(out.len(), 3);
         let Prepared::ToolResult(answer) = &out[1] else {
             panic!()
@@ -920,7 +986,7 @@ mod tests {
             result_for("z", "stray"),
             result_for("y", "two"),
         ];
-        let (out, marks) = transform_marked(&req, &safe_id);
+        let (out, marks, _) = transform_marked(&req, &safe_id);
         assert_eq!(out.len(), 4);
         let Prepared::ToolResult(second) = &out[2] else {
             panic!()
@@ -1235,7 +1301,7 @@ mod tests {
             ],
             ..StreamRequest::default()
         };
-        let (prepared, marks) = transform_marked(&req, &safe_id);
+        let (prepared, marks, _) = transform_marked(&req, &safe_id);
         assert_eq!(prepared.len(), 2);
         assert_eq!(marks, [0, 1, 1, 2], "the dropped turn takes no prepared index");
     }

@@ -17,7 +17,7 @@ const CANCEL: &str = "Cancel";
 const NO_INPUT: &str = "(no input)";
 
 impl AskDialog {
-    pub(super) fn submit_body(&self, theme: &Theme) -> Built {
+    pub(super) fn submit_body(&self, width: usize, theme: &Theme) -> Built {
         let mut out = Built::default();
         out.push(Line::default());
         out.push(self.tab_bar(theme));
@@ -33,21 +33,22 @@ impl AskDialog {
             match self.tabs[i].answer.as_ref() {
                 Some(answer) => {
                     out.push(Line::styled(format!(" ● {}", label_of(question, i)), muted));
-                    let text = answer_text(answer);
-                    out.push(Line::from(vec![
+                    let line = Line::from(vec![
                         Span::styled("   → ", muted),
-                        Span::styled(text, theme.fg(Token::Text)),
-                    ]));
+                        Span::styled(answer_text(answer), theme.fg(Token::Text)),
+                    ]);
+                    out.lines.extend(crate::text::wrap(&line, width));
                 }
                 None => missing.push(label_of(question, i)),
             }
         }
         out.push(Line::default());
-        out.push(if missing.is_empty() {
+        let end = if missing.is_empty() {
             Line::styled(READY, muted)
         } else {
             Line::styled(format!("{INCOMPLETE}{}", missing.join(", ")), theme.fg(Token::Warning))
-        });
+        };
+        out.lines.extend(crate::text::wrap(&end, width));
         for (i, label) in [SUBMIT, CANCEL].into_iter().enumerate() {
             let active = self.choice == i;
             let pointer = if active {
@@ -61,6 +62,9 @@ impl AskDialog {
                 theme.fg(Token::Text)
             };
             out.hits.push((out.y(), Hit::Choice(i)));
+            if active {
+                out.focus = Some(out.y());
+            }
             out.push(Line::from(vec![
                 pointer,
                 Span::raw(format!("{}{NUMBER_SEPARATOR}", i + 1)),

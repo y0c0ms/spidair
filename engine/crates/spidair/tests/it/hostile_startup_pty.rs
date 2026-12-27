@@ -81,6 +81,11 @@ fn startup_with_hostile_state(size: (u16, u16), resized: (u16, u16)) {
     // every size, cut or not, and is the sign that the editor is up.
     term.send(format!("»{CORPUS}").as_bytes());
     term.wait_for("claud");
+    // The Resume row is drawn from 56 columns. Only the session found by its first message starts with `«rename`: the
+    // draft and the session's name start with `»`.
+    if size.0 >= 56 {
+        term.wait_for("«rename");
+    }
     term.send(ENTER);
     wait_for_requests(&h.mock, 1);
     // The first turn ends before the second prompt is typed: a prompt sent during a turn is queued, not submitted.

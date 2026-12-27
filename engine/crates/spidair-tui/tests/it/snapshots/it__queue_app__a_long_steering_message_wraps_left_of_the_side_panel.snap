@@ -4,7 +4,7 @@ expression: "screen(&mut app, 100, 24)"
 ---
             🬃          🬇              s p i d a i r                    ┃  A Agents    A1 D  F  +6 »
       🬞     🬠🬏🬇🬃 🬁🬀 🬇🬃🬞🬐     🬏        ─────────────                    ┃ ───────────────────────────
-       🬀🬞🬠🬌🬯 🬦🬏 🬇🬃🬇🬃 🬞🬓 🬮🬍🬐🬏🬁         v0.2.11                          ┃   └── ⠋ - map the crate
+       🬀🬞🬠🬌🬯 🬦🬏 🬇🬃🬇🬃 🬞🬓 🬮🬍🬐🬏🬁         v0.2.12                          ┃   └── ⠋ - map the crate
          🬀🬞🬁🬬🬱🬇🬭🬏  🬞🬭🬃🬵🬝🬀🬏🬁           0 extensions · 0 context files   ┃
    🬋 🬏🬞🬃  🬭🬲🬭🬅🬪🬳🬱🬭🬭🬵🬶🬜🬈🬭🬷🬭  🬇🬏🬞 🬋                                      ┃
       🬆🬋🬎🬡🬏 🬂🬨🬪🬻🬬🬸🬴🬝🬺🬜🬕🬂 🬞🬒🬎🬋🬊        /hotkeys · ctrl+l model · esc in ┃
@@ -16,9 +16,9 @@ expression: "screen(&mut app, 100, 24)"
          🬏🬷🬀🬞 🬉🬂🬎🬎🬎🬎🬂🬄 🬏🬁🬲🬞                                            ┃
        🬏🬁🬁🬇🬞 🬉🬀 🬇🬃🬇🬃 🬁🬄 🬏🬃🬀🬀🬞                                          ┃
       🬁     🬠🬀🬇🬃 🬞🬏 🬇🬃🬁🬐     🬀                                         ┃
-            🬃          🬇                                               ┃ ↑↓ move · enter open · spa…
+            🬃          🬇                                               ┃ ↑↓ move · enter open · …
  ─ Resume ────────────────────────   ─ Todo ────────────────────────── ┃ ───────────────────────────
- no earlier sessions                 none open                         ┃ alt+0 settings · alt+1-9 t…
+ no earlier sessions                 none open                         ┃ alt+0 settings · …
  Steering: steering steering steering steering steering steering
  steering steering steering steering steering steering steering
  steering steering steering steering steering steering steering…

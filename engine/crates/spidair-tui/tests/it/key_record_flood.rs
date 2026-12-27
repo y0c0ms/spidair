@@ -2,7 +2,7 @@
 //! the app one record at a time: what the reader hands on when a read holds no line end. Timing: `cargo test -p spidair-tui
 //! --test it --release -- --ignored --nocapture key_records_of_a_64_kb_paste`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use spidair_tui::Theme;
@@ -47,26 +47,26 @@ fn apply_records(xs: usize) {
     for record in records {
         app.handle_terminal(record, now);
     }
+    let took = started.elapsed();
     println!(
         "applied {} key records one at a time: {} us",
         records_len,
-        started.elapsed().as_micros()
+        took.as_micros()
     );
+    assert!(took < Duration::from_secs(10), "seconds, not more: {took:?}");
     assert_eq!(app.editor_mut().text(), payload);
 }
 
 #[test]
-#[ignore = "timing; run with --release"]
 fn a_64_kb_paste_is_applied_as_one_editor_buffer_in_milliseconds() {
     let payload = format!("{}\nline two", "x".repeat(64 * 1024 - 9));
     let mut app = App::new(Theme::default());
     let now = Instant::now();
     let started = Instant::now();
     app.handle_terminal(Event::Paste(payload.clone()), now);
-    println!(
-        "applied a 64 KB paste as one event: {} us",
-        started.elapsed().as_micros()
-    );
+    let took = started.elapsed();
+    println!("applied a 64 KB paste as one event: {} us", took.as_micros());
+    assert!(took < Duration::from_secs(1), "milliseconds, not seconds: {took:?}");
     let shown = app.editor_mut().text();
     assert!(
         shown.len() < 1024,

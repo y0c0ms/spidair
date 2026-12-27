@@ -23,6 +23,7 @@ git.stash-drop: git stash drop deletes stashed changes. Check 'git stash list' f
 git.stash-clear: git stash clear deletes ALL stashed changes. Ask the user to run it if intended.
 git.worktree-remove-force: git worktree remove --force can delete uncommitted changes. Drop --force.
 rm.powershell-recursive: PowerShell Remove-Item -Recurse, or an encoded command that cannot be checked. Delete explicit files, or ask the user.
+rm.cmd-recursive: rd /s and del /s delete a whole folder tree. Delete explicit files, or ask the user.
 rm.git-metadata: Git metadata and hooks are protected. Ask the user before modifying them.
 rm.recursive-force-root-or-home: rm -rf of the root or home directory is always blocked.
 rm.recursive-force-home-cwd: rm -rf while working in the home directory. Change to a project directory first.
@@ -34,13 +35,13 @@ find.exec-rm-recursive-force: find -exec rm -rf is dangerous. Use an explicit fi
 xargs.rm-recursive-force-dynamic: xargs rm -rf with dynamic input is dangerous. Use an explicit file list.
 parallel.rm-recursive-force-dynamic: parallel rm -rf with dynamic input is dangerous. Use explicit files.
 dd.device-write: dd to a /dev device can destroy a disk. Ask the user to run device writes.
-mkfs.device: Formatting or wiping a /dev device erases it. Ask the user to run it manually.
+mkfs.device: Formatting or wiping a disk erases it. Ask the user to run it manually.
 shred.target: shred destroys the target permanently. Use rm, or ask the user to run shred.
 redirect.block-device: Writing to a disk device can destroy it. Ask the user to run device writes.
 shell.pipe-to-shell: Piping into a shell runs unchecked text. Save it to a file, read it, then run it.
 kill.all-processes: kill -1 signals every process of the user, this session included. Kill one process by its PID.
 kill.self-match: pkill -f or killall -r would kill a process running now: this shell, the harness or a background job. Check first: pgrep -af PATTERN, then kill <PID>; or bracket the first char: pkill -f \"[r]sync ...\"
-shell.unparsed: The command has unbalanced quotes and cannot be checked. Fix the quoting.
+shell.unparsed: The guard cannot tell for sure how bash reads this command, so no rule was checked. Write it in a simpler way, or look at it closely before you allow it.
 shell.too-deep: The command nests shells too deeply to be checked. Flatten it.
 input.redaction-marker: The new text holds a redaction marker in place of a value the redactor hid, and the file would lose the real one. Nothing was written. Change only the lines around that value with edit, or ask the user.
 input.malformed: The call has no command or path string and cannot be checked. Send it as a string.
@@ -57,7 +58,9 @@ pub enum RuleClass {
     Destructive,
     /// The call shows or sends a secret: refused on the first two identical attempts, asked on the third.
     Secret,
-    /// A parse error or a check the guard cannot make: refused.
+    /// The guard cannot tell what the call does (see `shell.unparsed`): the operator is asked, allow once or deny.
+    Unread,
+    /// A check the guard cannot make: refused.
     Refuse,
 }
 
@@ -81,6 +84,8 @@ pub fn rule_class(rule: &str) -> RuleClass {
         RuleClass::Secret
     } else if DESTRUCTIVE.iter().any(|prefix| rule.starts_with(prefix)) {
         RuleClass::Destructive
+    } else if rule == super::UNREAD {
+        RuleClass::Unread
     } else {
         RuleClass::Refuse
     }
@@ -93,6 +98,7 @@ pub(super) fn severity(rule: &str) -> u8 {
         RuleClass::Destructive if rule == "rm.recursive-force-root-or-home" => 1,
         RuleClass::Secret => 2,
         RuleClass::Destructive => 3,
+        RuleClass::Unread => 4,
     }
 }
 

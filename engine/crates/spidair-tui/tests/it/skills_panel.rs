@@ -98,6 +98,17 @@ fn screen_text(app: &mut App) -> String {
         .collect()
 }
 
+/// The first row of a [`screen_text`] that holds `needle`.
+fn row_with(screen: &str, needle: &str) -> String {
+    screen
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(100)
+        .map(|row| row.iter().collect::<String>())
+        .find(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("no row with {needle:?}: {screen}"))
+}
+
 fn answer(app: &mut App, data: SkillsData) {
     app.handle_ui(UiRequest::SetSkills(Box::new(data)), Instant::now());
 }
@@ -116,10 +127,10 @@ fn skills_opens_the_popup_on_the_manage_tab_and_asks_for_the_skills() {
         "the active skills: {screen}"
     );
     assert!(screen.contains("1 on · 1 off"), "the count in the title: {screen}");
-    assert!(
-        screen.contains("at compaction") || screen.contains("[ ]"),
-        "the switches: {screen}"
-    );
+    let tdd = row_with(&screen, "  tdd ");
+    assert!(tdd.contains("[ ]"), "tdd is switched off for this session: {tdd}");
+    let pdf = row_with(&screen, "▸ pdf ");
+    assert!(pdf.contains("(on)"), "pdf has no switch set and is on: {pdf}");
 }
 
 #[test]
@@ -169,12 +180,24 @@ fn the_shop_lists_the_index_and_searches_it_by_name_and_description() {
         "{screen}"
     );
     assert!(screen.contains("installed"), "the installed one is marked: {screen}");
+    assert!(screen.contains("  pdf "), "both are listed: {screen}");
     for c in "word".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     let screen = screen_text(&mut app);
     assert!(screen.contains("docx"), "matched by description: {screen}");
-    assert!(!screen.contains("Read and write PDF"), "filtered out: {screen}");
+    assert!(!screen.contains("  pdf "), "filtered out: {screen}");
+
+    for _ in 0.."word".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    // "docx" is in the name only, not in the description or the source.
+    for c in "docx".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let screen = screen_text(&mut app);
+    assert!(screen.contains("▸ docx "), "matched by name: {screen}");
+    assert!(!screen.contains("  pdf "), "filtered out: {screen}");
 }
 
 #[test]
@@ -278,7 +301,8 @@ fn the_prompt_column_says_per_prompt_with_injection_on_and_no_for_a_user_only_sk
     let screen = screen_text(&mut app);
     assert!(screen.contains("per prompt"), "an injected skill: {screen}");
     assert!(!screen.contains("at compaction"), "no listing to wait for: {screen}");
-    assert!(screen.contains("deploy") && screen.contains("(/name only)"), "{screen}");
+    let deploy = row_with(&screen, "deploy (/name only)");
+    assert!(deploy.contains(" no ") && !deploy.contains("per prompt"), "{deploy}");
 }
 
 #[test]
@@ -300,7 +324,8 @@ fn the_prompt_column_without_injection_is_no_for_a_user_only_skill_that_is_on() 
         !screen.contains("at compaction"),
         "the listing never holds it: {screen}"
     );
-    assert!(screen.contains("no"), "{screen}");
+    let deploy = row_with(&screen, "deploy (/name only)");
+    assert!(deploy.contains(" no ") && !deploy.contains("yes"), "{deploy}");
 }
 
 #[test]
@@ -319,7 +344,7 @@ fn the_confirm_names_the_licence_and_lists_the_files_flagging_scripts_and_non_ma
         "{screen}"
     );
     assert!(
-        screen.contains("look first: scripts/extract.py (script, not .md), notes.txt (not .md)"),
+        screen.contains("look first (2): scripts/extract.py (script, not .md), notes.txt (not .md)"),
         "{screen}"
     );
 }
@@ -339,4 +364,36 @@ fn the_confirm_warns_when_no_licence_was_found() {
         screen.contains("no licence file in the skill or its repository"),
         "{screen}"
     );
+}
+
+/// The files to look at are on screen when the install asks, whole, on a small terminal and far down the list.
+#[test]
+fn the_install_warning_is_whole_and_on_screen_on_a_small_terminal() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    let mut data = shop_data();
+    let mut row = data.shop[0].clone();
+    data.shop = (0..12)
+        .map(|i| {
+            let mut other = row.clone();
+            (other.id, other.name) = (format!("id-{i}"), format!("skill-{i}"));
+            other
+        })
+        .collect();
+    row.license = String::new();
+    row.files = vec!["SKILL.md".into(), "a.txt".into(), "b.txt".into(), "scripts/x.sh".into()];
+    data.shop[4] = row;
+    answer(&mut app, data);
+    press(&mut app, KeyCode::Tab);
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    term.draw(|frame| app.draw(frame)).unwrap();
+    let buf = term.backend().buffer();
+    let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+    for part in ["scripts/x.sh", "look first (3)", "read the terms before", "esc cancels"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
 }

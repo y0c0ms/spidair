@@ -50,6 +50,9 @@ mod tests {
             context_window: 400_000,
             max_tokens: 128_000,
             reasoning: true,
+            api: "external".into(),
+            subagent: Some(true),
+            stale: true,
             input: vec![InputModality::Text, InputModality::Image],
             cost: ModelCost {
                 input: 1.25,
@@ -70,9 +73,9 @@ mod tests {
                 vision: true,
                 input_price: 1_250_000,
                 output_price: 10_000_000,
-                external: false,
-                subagent: None,
-                stale: false,
+                external: true,
+                subagent: Some(true),
+                stale: true,
             }
         );
     }

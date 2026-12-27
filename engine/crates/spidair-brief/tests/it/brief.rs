@@ -170,6 +170,7 @@ fn ignored_dirs_binaries_and_nul_files_leave_the_tree() {
     assert!(!block.contains("bin.dat"));
     assert!(!block.contains("data.txt"));
     assert!(!block.contains(".venv311"));
+    assert!(!block.contains("out.js") && !block.contains("a.pyc"), "{block}");
 }
 
 #[test]
@@ -240,6 +241,25 @@ fn secret_content_is_listed_by_name_and_never_printed() {
     assert!(!block.contains("hunter2"));
     assert!(!block.contains("BEGIN"));
     assert_eq!(included(&block), ["app.py", "short.txt"]);
+}
+
+/// JSON puts a quote between the name and the colon, and a name often goes on past the word.
+#[test]
+fn secrets_in_json_and_in_longer_names_are_found() {
+    let value = "Zz9".repeat(5);
+    let dir = ws(&[
+        ("config.json", &format!("{{\n  \"password\": \"{value}\"\n}}\n")),
+        ("keys.json", &format!("{{\"api_key\":\"{value}\"}}")),
+        ("run.sh", &format!("export AWS_SECRET_ACCESS_KEY={value}\n")),
+        ("prod.yaml", &format!("DB_PASSWORD_PROD: {value}\n")),
+        // A word that only starts like one of them is no secret.
+        ("train.py", "tokenizer = AutoTokenizer.from_pretrained(name)\n"),
+    ]);
+    let block = build_block("", dir.path());
+    let secret = line_after(&block, "Not included (looks like a secret): ").expect("secret line");
+    assert_eq!(secret, "config.json, keys.json, prod.yaml, run.sh");
+    assert!(!block.contains(&value));
+    assert_eq!(included(&block), ["train.py"]);
 }
 
 #[test]
@@ -613,6 +633,7 @@ fn broken_symlink_is_skipped() {
     std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling")).expect("symlink");
     let block = build_block("", dir.path());
     assert!(block.contains("Tree:\n  a.py (2 B)\n"), "{block}");
+    assert!(!block.contains("dangling"), "{block}");
 }
 
 /// A cloned repository can hold a link to any file of the machine, and the block goes to the model with the first prompt.

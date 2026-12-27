@@ -563,6 +563,12 @@ mod tests {
                 .all(|w| w[1].starts_with(&w[0]) && w[1].len() > w[0].len())
         );
         assert!(BASH_OUTPUT.starts_with(&updates[0]));
+        // Every update stops at the end of a line.
+        assert!(updates.iter().all(|u| {
+            BASH_OUTPUT
+                .strip_prefix(u.as_str())
+                .is_some_and(|rest| rest.starts_with('\n'))
+        }));
     }
 
     #[test]

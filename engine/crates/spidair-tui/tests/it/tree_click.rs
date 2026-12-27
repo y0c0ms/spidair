@@ -205,14 +205,17 @@ fn drag_from_a_row_copies_panel_text_and_keeps_the_selected_run() {
     let now = Instant::now();
     let mut app = app(now);
     let buf = draw(&mut app);
+    // The drag starts on the lead's row, which is not the selected one.
+    let lead = line_of(&buf, "runner-zz");
     let worker = line_of(&buf, "w-1");
-    press(&mut app, BORDER + 8, worker, now);
-    drag(&mut app, BORDER + 20, worker + 1, now);
-    release(&mut app, BORDER + 20, worker + 1, now);
+    assert_eq!(worker, lead + 1, "the worker's row is under the lead's");
+    press(&mut app, BORDER + 8, lead, now);
+    drag(&mut app, WIDE.0 - 2, worker, now);
+    release(&mut app, WIDE.0 - 2, worker, now);
     let buf = draw(&mut app);
     assert_eq!(selected(&buf).as_deref(), Some("w-1"), "a drag selects nothing");
     assert!(
-        !row(&buf, 0).contains("run spidair"),
+        !row(&buf, 0).contains("run runner-zz") && !row(&buf, 0).contains("run w-1"),
         "and opens no tab: {}",
         row(&buf, 0)
     );
@@ -230,11 +233,12 @@ fn press_on_the_divider_resizes_and_selects_nothing() {
     let mut app = app(now);
     let buf = draw(&mut app);
     let before = selected(&buf);
-    // A press on the divider on the worker's row, dragged left: the panel grows; the selection stays.
-    let worker = line_of(&buf, "w-1");
-    press(&mut app, BORDER, worker, now);
-    drag(&mut app, BORDER - 10, worker, now);
-    release(&mut app, BORDER - 10, worker, now);
+    assert_eq!(before.as_deref(), Some("w-1"));
+    // A press on the divider on the lead's row (not the selected one), dragged left: the panel grows, the selection stays.
+    let lead = line_of(&buf, "runner-zz");
+    press(&mut app, BORDER, lead, now);
+    drag(&mut app, BORDER - 10, lead, now);
+    release(&mut app, BORDER - 10, lead, now);
     let buf = draw(&mut app);
     assert!(
         (0..WIDE.0)
@@ -243,6 +247,11 @@ fn press_on_the_divider_resizes_and_selects_nothing() {
         "the divider moved left"
     );
     assert_eq!(selected(&buf), before, "no run was selected by the divider press");
+    assert!(
+        !row(&buf, 0).contains("run runner-zz"),
+        "and opens no tab: {}",
+        row(&buf, 0)
+    );
 }
 
 #[test]
@@ -251,12 +260,18 @@ fn click_without_drag_on_the_divider_selects_nothing() {
     let mut app = app(now);
     let buf = draw(&mut app);
     let before = selected(&buf);
-    let worker = line_of(&buf, "w-1");
-    press(&mut app, BORDER, worker, now);
-    release(&mut app, BORDER, worker, now);
+    assert_eq!(before.as_deref(), Some("w-1"));
+    // The lead's row is not the selected one.
+    let lead = line_of(&buf, "runner-zz");
+    press(&mut app, BORDER, lead, now);
+    release(&mut app, BORDER, lead, now);
     let buf = draw(&mut app);
     assert_eq!(selected(&buf), before, "a click on the divider selects nothing");
-    assert!(!row(&buf, 0).contains("run spidair"), "and opens no tab");
+    assert!(
+        !row(&buf, 0).contains("run runner-zz"),
+        "and opens no tab: {}",
+        row(&buf, 0)
+    );
 }
 
 #[test]

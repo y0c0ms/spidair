@@ -163,8 +163,6 @@ enum OnAbort {
     Interrupt,
 }
 
-/// The parent's remainder at this moment; no remainder means no limits from the parent.
-/// The error for an agent name no definition has, listing the valid names.
 /// When a call's runs are expected under its job (see `Registry::expect_delivery`): once the call has its job and its
 /// reply, if it has one, was taken. Until then a run's last report is the one from before the reply,
 /// and an exit would hand that over as the answer.
@@ -208,6 +206,7 @@ impl Delivery {
     }
 }
 
+/// The error for an agent name no definition has, listing the valid names.
 fn unknown_agent(name: &str, defs: &[AgentDef]) -> String {
     let valid: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     format!("unknown agent {name}; valid: {}", valid.join(", "))
@@ -319,6 +318,7 @@ fn model_rejection(
     ))
 }
 
+/// The parent's remainder at this moment; no remainder means no limits from the parent.
 fn parent_remaining(remaining: Option<&Remaining>) -> Limits {
     remaining.map_or(Limits::NONE, |remaining| remaining())
 }
@@ -542,9 +542,18 @@ impl SubagentTool {
             budget.may_spawn(budget.depth() + 1),
             budget.limit(),
         );
+        // A reply is sent in the job: a run that does not take it says so there, so it is not "started" yet.
+        let (done, or_refusal) = if plan.send.is_some() {
+            (
+                "Started delivering your reply to",
+                ", or why the run did not take the reply",
+            )
+        } else {
+            ("Started", "")
+        };
         let receipt = format!(
-            "Started {} ({}). The result arrives as a message. Control: subagent action=status|steer|reply|interrupt|stop \
-             id=<id>.{withheld}",
+            "{done} {} ({}). The result arrives as a message{or_refusal}. Control: subagent \
+             action=status|steer|reply|interrupt|stop id=<id>.{withheld}",
             plan.launched.join(", "),
             agents.join(", ")
         );
@@ -2660,6 +2669,12 @@ mod tests {
         let ToolOutcome::Pending(job) = returned else {
             panic!("expected Pending")
         };
+        assert!(
+            job.receipt
+                .starts_with(&format!("Started delivering your reply to {id} (delegate)")),
+            "a reply that is refused later must not have been called started: {}",
+            job.receipt
+        );
         let mut rx = r.registry().subscribe();
         let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();

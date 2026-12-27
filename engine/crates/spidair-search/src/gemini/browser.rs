@@ -1,6 +1,6 @@
 //! The headless Chrome behind the pool: launch with its own profile, consent cookie, tab setup, close.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -131,12 +131,20 @@ fn lease_profile(profile: &Path) -> std::io::Result<ProfileLease> {
         .truncate(false)
         .write(true)
         .open(profile.join(".spidair-profile.lock"))?;
-    if lock.try_lock().is_ok() {
-        return Ok(ProfileLease {
-            path: profile.to_path_buf(),
-            _lock: Some(lock),
-            _temp: None,
-        });
+    match lock.try_lock() {
+        Ok(()) => {
+            return Ok(ProfileLease {
+                path: profile.to_path_buf(),
+                _lock: Some(lock),
+                _temp: None,
+            });
+        }
+        // Another browser has it, which is what the temporary one is for.
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(e)) => spidair_types::log_line(&format!(
+            "the browser profile {} cannot be locked ({e}): a temporary one is used, without its cookies",
+            profile.display()
+        )),
     }
     let temp = tempfile::tempdir()?;
     Ok(ProfileLease {

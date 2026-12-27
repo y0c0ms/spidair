@@ -1,13 +1,17 @@
 //! File system rules: recursive deletes, `find -delete`, `xargs`/`parallel` children, device writes, `rsync --delete`.
 
 use super::split::{DYNAMIC, Line};
-use super::{Blocked, Check, Cmd, Shell, Valued, expand_home, is_assign, long, normalize, secret, short, when};
+use super::{Blocked, Check, Cmd, Shell, Valued, abbreviated, expand_home, is_assign, normalize, secret, short, when};
 use std::path::{Component, Path};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
 /// The names `PowerShell` has for `Remove-Item`.
 const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
+/// The names `cmd` has for its deletes, which take a whole tree with `/s`.
+const CMD_REMOVERS: [&str; 4] = ["rd", "rmdir", "del", "erase"];
+/// The `PowerShell` commands that erase a disk or a volume.
+const PS_FORMATTERS: [&str; 3] = ["format-volume", "clear-disk", "initialize-disk"];
 const FORMATTERS: [&str; 4] = ["newfs", "wipefs", "sgdisk", "mkswap"];
 /// Stands for the folder `mktemp -d` makes: a new one, so its removal loses nothing.
 const MKTEMP: &str = "/tmp/__mktemp__";
@@ -73,7 +77,7 @@ pub(super) fn is_device(t: &str) -> bool {
 
 fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     let (opts, _) = cmd.split_opts();
-    cmd.head == "rm" && (long(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
+    cmd.head == "rm" && (abbreviated(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
 }
 
 /// `powershell` and `pwsh`: a recursive `Remove-Item` in one statement of the script, or a script given encoded.
@@ -93,11 +97,47 @@ pub(super) fn powershell(args: &[String]) -> Check {
         };
         words.iter().any(|w| PS_REMOVERS.contains(w)) && words.iter().any(recurse)
     });
-    when(encoded || removes, "rm.powershell-recursive")
+    when(encoded || removes, "rm.powershell-recursive")?;
+    let formats = script
+        .split(|c: char| c.is_whitespace() || ";|&{}()\"'".contains(c))
+        .any(|w| PS_FORMATTERS.contains(&w));
+    when(formats, "mkfs.device")
+}
+
+/// The script of a `cmd` call: what follows its own switches, one of which is `/c`, `/k` or `/r` (`//c` in Git Bash, which
+/// makes a path of a single slash). `None` when it starts no script.
+pub(super) fn cmd_script(args: &[String]) -> Option<String> {
+    let switch = |a: &&String| a.starts_with('/') && a.trim_start_matches('/').chars().nth(1).is_none_or(|c| c == ':');
+    let switches = args.iter().take_while(switch).count();
+    let runs = args.iter().take(switches).any(|a| {
+        let letter = a.trim_start_matches('/');
+        ["c", "k", "r"].iter().any(|run| letter.eq_ignore_ascii_case(run))
+    });
+    runs.then(|| args.get(switches..).unwrap_or_default().join(" "))
+}
+
+/// `cmd /c`: a delete with `/s` (`rd /s`, `del /s`), or a `format` of a drive, in one statement of the script. `cmd` drops a
+/// caret, reads its switches in any case and also glued to the name (`rd/s/q`).
+pub(super) fn cmd_exe(script: &str) -> Check {
+    let script = script.replace('^', "").to_ascii_lowercase();
+    for statement in script.split(['&', '|', '\n']) {
+        let mut remover = false;
+        let mut format = false;
+        for word in statement.split(|c: char| c.is_whitespace() || "()@\"',;=".contains(c)) {
+            let mut parts = word.split('/');
+            let name = parts.next().unwrap_or_default();
+            remover = remover || CMD_REMOVERS.contains(&name);
+            format = format || matches!(name, "format" | "format.com");
+            when(remover && parts.any(|switch| switch == "s"), "rm.cmd-recursive")?;
+            let drive = name.len() == 2 && name.ends_with(':');
+            when(format && drive, "mkfs.device")?;
+        }
+    }
+    Ok(())
 }
 
 /// Rules for a command that is not a wrapper, shell or child runner.
-pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Vars) -> Check {
+pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Check {
     let (_, pos) = cmd.split_opts();
     let to_device = pos.iter().any(|t| is_device(t));
     let of_device = cmd.args.iter().any(|a| a.strip_prefix("of=").is_some_and(is_device));
@@ -121,7 +161,7 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Vars) -> Check
 /// The rule that blocks a recursive delete of `target`; `None` when everything it stands for is inside cwd or a temp dir.
 /// The word is read as the shell will expand it: `vars` (see [`certain`]), brace lists, `~`, and the folders the command
 /// may run in.
-fn classify(target: &str, sh: &Shell<'_>, vars: &secret::Vars) -> Option<Blocked> {
+fn classify(target: &str, sh: &Shell<'_>, vars: &secret::Known) -> Option<Blocked> {
     let target = secret::expand(target, vars);
     let unknown = || Some("rm.recursive-force-dynamic-target".into());
     for word in expand_braces(&target) {
@@ -187,7 +227,7 @@ fn is_glob(name: &str) -> bool {
 
 /// Whether the glob `pattern` matches `name`. As in the shell, only a written `.` matches a leading one. A bracket is taken
 /// to match any character: when unsure, it matches.
-fn glob_matches(pattern: &[char], name: &[char]) -> bool {
+pub(super) fn glob_matches(pattern: &[char], name: &[char]) -> bool {
     if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
         return false;
     }
@@ -248,14 +288,14 @@ fn brace_list(word: &str) -> Option<Vec<String>> {
 /// The variables whose value a later command surely sees: set once in the whole line, to a text or to a new folder of
 /// `mktemp -d`, by a command of its own that no condition, pipe or parenthesis holds, and not used before. A name that
 /// stands anywhere else as a word (`for d in`, `read d`) is not certain.
-pub(super) fn certain(line: &Line) -> secret::Vars {
-    let mut vars = secret::Vars::new();
-    let words: Vec<&String> = line.pipelines.iter().flatten().flat_map(|stage| &stage.words).collect();
+pub(super) fn certain(line: &Line) -> secret::Known {
+    let mut vars = secret::Known::new();
+    let words: Vec<&String> = line.stages().flat_map(|stage| &stage.words).collect();
     let mut before = 0;
     for (pipe, place) in line.pipelines.iter().zip(&line.places) {
         let count: usize = pipe.iter().map(|stage| stage.words.len()).sum();
-        let plain = place.groups.is_empty() && !place.after_success && !place.after_failure;
-        if let ([stage], true) = (&pipe[..], plain)
+        let surely = place.groups.is_empty() && place.surely;
+        if let ([stage], true) = (&pipe[..], surely)
             && stage.words.iter().all(|w| is_assign(w))
         {
             let assigned = stage.words.iter().filter_map(|w| w.split_once('='));
@@ -268,7 +308,7 @@ pub(super) fn certain(line: &Line) -> secret::Vars {
 }
 
 /// The value of an assignment whose command has the substitutions `subs`: the folder of a `mktemp -d` has a name to go by.
-fn known_value<'a>(value: &'a str, subs: &[String]) -> &'a str {
+fn known_value<'a>(value: &'a str, subs: &[Line]) -> &'a str {
     match subs {
         [sub] if value == DYNAMIC && makes_temp_dir(sub) => MKTEMP,
         _ => value,
@@ -291,11 +331,11 @@ fn is_used(name: &str, words: &[&String]) -> bool {
 }
 
 /// Whether a substitution is one `mktemp` that makes a folder.
-fn makes_temp_dir(sub: &str) -> bool {
-    let words: Vec<&str> = sub.split_whitespace().collect();
-    let plain = !sub.contains([';', '|', '&', '\n', '(', '`']);
-    let folder = |w: &&str| *w == "--directory" || (w.starts_with('-') && !w.starts_with("--") && w.contains('d'));
-    plain && words.first() == Some(&"mktemp") && words.iter().any(folder)
+fn makes_temp_dir(sub: &Line) -> bool {
+    let [pipe] = &sub.pipelines[..] else { return false };
+    let [stage] = &pipe[..] else { return false };
+    let folder = |w: &String| w == "--directory" || (w.starts_with('-') && !w.starts_with("--") && w.contains('d'));
+    stage.subs.is_empty() && stage.words.first().is_some_and(|w| w == "mktemp") && stage.words.iter().any(folder)
 }
 
 /// The command line `parallel 'rm -rf {}' ::: a b` runs through a shell, when its command is written as one word.

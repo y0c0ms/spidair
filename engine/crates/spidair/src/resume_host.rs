@@ -431,13 +431,32 @@ pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) ->
     };
     let dir = default_session_dir(agent_dir, &folder);
     if let Ok(Some(existing)) = Session::find(&dir, &imported.id) {
-        return refresh_copy(&existing, &imported.body, source);
+        let copy = refresh_copy(&existing, &imported.body, source)?;
+        return Ok(ImportedSession {
+            notice: copy.notice.or_else(|| left_out_notice(imported.left_out)),
+            ..copy
+        });
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{}_{}.jsonl", stamp(&imported.timestamp), imported.id));
     // A new file only: an existing one is never overwritten (it may be a session another spidair has open).
     spidair_session::write_new_file(&path, imported.body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(ImportedSession { path, notice: None })
+    Ok(ImportedSession {
+        path,
+        notice: left_out_notice(imported.left_out),
+    })
+}
+
+/// What an import says about the messages it could not bring over; `None` when it brought all of them.
+fn left_out_notice(left_out: usize) -> Option<String> {
+    let messages = match left_out {
+        0 => return None,
+        1 => "1 message".to_owned(),
+        n => format!("{n} messages"),
+    };
+    Some(format!(
+        "{messages} of a kind spidair does not know stayed out of the copy; the original file has them."
+    ))
 }
 
 /// The file an import answers, and what the operator should know about it when the import did not write it as the source
@@ -446,7 +465,8 @@ pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) ->
 pub(crate) struct ImportedSession {
     /// The session's file in the store.
     pub path: PathBuf,
-    /// Why the copy was left as it is (the source has changed since it was made); `None` when it is the source's conversion.
+    /// Why the copy was left as it is (the source has changed since it was made), or how many messages are not in it; `None` when
+    /// it is the source's whole conversation.
     pub notice: Option<String>,
 }
 
@@ -527,6 +547,32 @@ mod tests {
 
     use super::*;
 
+    /// A message of a role spidair does not know cannot come along: the import says so, the first time and on a second import.
+    #[test]
+    fn an_import_says_how_many_messages_it_left_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().join("pi.jsonl");
+        let at = "2026-11-20T10:00:00.000Z";
+        let message = |id: &str, parent: Option<&str>, role: &str| {
+            serde_json::json!({"type": "message", "id": id, "parentId": parent, "timestamp": at,
+                "message": {"role": role, "content": "hi", "timestamp": 1}})
+        };
+        let lines = [
+            serde_json::json!({"type": "session", "version": 3, "id": "odd", "timestamp": at, "cwd": dir.path()}),
+            message("a", None, "user"),
+            message("b", Some("a"), "hookMessage"),
+            message("c", Some("b"), "user"),
+        ];
+        fs::write(&source, lines.map(|line| line.to_string()).join("\n")).expect("source");
+        for _ in 0..2 {
+            let imported = import(dir.path(), dir.path(), &source, "pi").expect("imported");
+            let notice = imported.notice.expect("it says so");
+            assert!(notice.starts_with("1 message of a kind"), "{notice}");
+            let session = Session::open(&imported.path).expect("opens");
+            assert_eq!(session.user_messages().expect("read").len(), 2);
+        }
+    }
+
     /// One session file of the store: a header for `cwd`, a user message, an answer with tokens and a model change.
     fn session_file(dir: &Path, id: &str, cwd: &str, title: &str, tokens: u64) -> PathBuf {
         fs::create_dir_all(dir).expect("sessions dir");
@@ -586,8 +632,9 @@ mod tests {
         let agent = tempfile::tempdir().expect("agent dir");
         let here = agent.path().join("sessions").join("--work-proj--");
         let other = agent.path().join("sessions").join("--work-other--");
-        session_file(&here, "s-old", "/work/proj", "fix the parser", 1_500);
-        let newest = session_file(&other, "s-new", "/work/other", "write the docs", 400);
+        session_file(&other, "s-old", "/work/other", "fix the parser", 1_500);
+        // In the folder that sorts last by path, so only the mtime puts it first.
+        let newest = session_file(&here, "s-new", "/work/proj", "write the docs", 400);
         // The newest file's mtime decides the order, whatever the name says.
         let later = SystemTime::now() + std::time::Duration::from_mins(1);
         fs::File::options()
@@ -603,7 +650,7 @@ mod tests {
         assert_eq!(data.sesync, None, "sesync is off in these reads");
         let first = &data.sessions[0];
         assert_eq!(first.id, "s-new", "newest first");
-        assert_eq!(first.cwd, "/work/other");
+        assert_eq!(first.cwd, "/work/proj");
         assert_eq!(first.title, "write the docs");
         assert_eq!(first.messages, 2);
         assert_eq!((first.tokens, first.model.as_str()), (400, "claude-sonnet-4"));

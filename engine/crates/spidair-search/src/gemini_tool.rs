@@ -225,6 +225,11 @@ mod tests {
         })
         .browser_missing()
         {
+            assert!(
+                !std::env::var("SPIDAIR_REQUIRE_BROWSER").is_ok_and(|v| v == "1"),
+                "no Chrome/Chromium found and SPIDAIR_REQUIRE_BROWSER=1"
+            );
+            eprintln!("note: no Chrome/Chromium found, a browser given by name is not checked");
             return;
         }
         assert_eq!(

@@ -1008,7 +1008,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod race;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     mod guards;
@@ -1021,6 +1021,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("settings.json"), text).unwrap();
         dir
+    }
+
+    /// The log the tests read. [`set_spidair_log`] takes the first path of the process only, so every test shares it.
+    pub(crate) fn test_log() -> PathBuf {
+        static FRESH: std::sync::Once = std::sync::Once::new();
+        FRESH.call_once(|| {
+            let path = std::env::temp_dir().join(format!("spidair-test-{}.log", std::process::id()));
+            // A file left by an earlier process with this id would hold the lines the tests look for.
+            std::fs::remove_file(&path).ok();
+            set_spidair_log(path);
+        });
+        SPIDAIR_LOG.get().expect("set above").clone()
     }
 
     /// A guard that refuses every call, to see that it runs before the extensions.
@@ -1136,6 +1148,19 @@ mod tests {
         assert_eq!(
             abort_log_line("loop-guard"),
             "[ext loop-guard] aborted the run (ctx.abort)"
+        );
+        // Applying an abort effect writes that line to the log.
+        let log = test_log();
+        let host = Arc::new(ExtHost::new(Arc::new(RefuseAll), &[], Vec::new()));
+        lock(&host.pending).push(Queued::Effect {
+            extension: "loop-guard".to_owned(),
+            effect: Effect::Abort {},
+        });
+        apply_pending(&host, &quiet_agent());
+        let logged = std::fs::read_to_string(&log).expect("the log");
+        assert!(
+            logged.contains("spidair: [ext loop-guard] aborted the run (ctx.abort)"),
+            "{logged}"
         );
     }
 
@@ -1334,7 +1359,8 @@ mod tests {
     /// applied by the host like any other effect.
     #[tokio::test]
     async fn an_afk_call_from_the_model_turns_away_mode_on() {
-        let host = Arc::new(ExtHost::new(Arc::new(Allow), &[], Vec::new()));
+        // The terminal host: the other modes have no status line.
+        let host = Arc::new(ExtHost::for_tui(Arc::new(Allow), &[], Vec::new()));
         let latch = Arc::new(AtomicBool::new(false));
         host.set_away_latch(&latch);
         let afk = host.tools().into_iter().next().expect("the afk tool");
@@ -1381,7 +1407,16 @@ mod tests {
             status: None,
         });
         host.set_todo_store(store);
-        apply_pending(&host, &agent);
+        let mut shown = Statuses::default();
+        host.apply(&agent, &mut shown);
+        assert!(
+            shown
+                .0
+                .iter()
+                .any(|(key, text)| key == spidair_loop::AWAY_STATUS && text.is_some()),
+            "the away status is set: {:?}",
+            shown.0
+        );
         host.emit(EventName::AgentSettled, json!({"aborted": false}));
         assert!(
             lock(&host.pending).iter().any(|item| matches!(
@@ -1485,6 +1520,22 @@ mod tests {
 
     impl Output for Quiet {
         fn note(&mut self, _line: &str) {}
+
+        fn append_entry(&mut self, _entry_type: &str, _data: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Keeps the status lines it is asked to set, as (key, text).
+    #[derive(Default)]
+    struct Statuses(Vec<(String, Option<String>)>);
+
+    impl Output for Statuses {
+        fn note(&mut self, _line: &str) {}
+
+        fn set_status(&mut self, key: &str, text: Option<&str>) {
+            self.0.push((key.to_owned(), text.map(str::to_owned)));
+        }
 
         fn append_entry(&mut self, _entry_type: &str, _data: Value) -> Result<()> {
             Ok(())

@@ -7,6 +7,7 @@
 use std::thread;
 use std::time::Duration;
 
+use crate::interactive_pty::ESC;
 use crate::side_focus_pty::session;
 
 /// Resizes in the storm.
@@ -21,8 +22,17 @@ fn file_and_diff_views_survive_forty_resizes_between_20x6_and_213x48() {
     // A change to the open file, so the diff view has something to show.
     std::fs::write(h.cwd.join("notes.txt"), "first line\nsecond line\nthird line\n").unwrap();
     thread::sleep(Duration::from_millis(300));
-    // `t` shows the diff of the open file (the file view's key for it).
+    // The pane lists the changed files when a file is opened, so the open file is opened again: with its diff.
+    term.send(ESC);
+    term.wait_settled(Duration::from_millis(300));
+    term.type_line("/edit notes.txt");
+    term.wait_for("DIFF notes.txt");
+    term.wait_for("third line");
+    // `t` is the pane's switch between the file and its diff.
     term.send(b"t");
+    term.wait_for("VIEW notes.txt");
+    term.send(b"t");
+    term.wait_for("DIFF notes.txt");
     term.wait_settled(Duration::from_millis(300));
     assert!(term.is_running(), "the app exited on the diff key:\n{}", term.screen());
 
@@ -46,9 +56,10 @@ fn file_and_diff_views_survive_forty_resizes_between_20x6_and_213x48() {
     let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap_or_default();
     assert!(!log.contains("panicked"), "a panic in spidair.log:\n{log}");
     let screen = term.screen();
+    // Only the pane shows these: the Files tree names `notes.txt` but not its diff.
     assert!(
-        screen.contains("first line") || screen.contains("third line") || screen.contains("notes.txt"),
-        "the open file is still on the screen at {LARGE:?}:\n{screen}"
+        screen.contains("DIFF notes.txt") && screen.contains("third line"),
+        "the diff of the open file is still on the screen at {LARGE:?}:\n{screen}"
     );
     term.quit();
 }

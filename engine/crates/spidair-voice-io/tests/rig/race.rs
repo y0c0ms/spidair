@@ -126,7 +126,8 @@ fn p2_race_sink_suspended_mid_playback_reports_device_lost() {
 #[test]
 fn p2_race_source_stalled_emits_error_not_silence() {
     let dir = tempfile::tempdir().expect("a temp folder");
-    let pcm_dir = sentence_folder(dir.path(), 1500);
+    // A short sentence: a helper that makes up one frame on each 100 ms tick of its loop would play it out in a second.
+    let pcm_dir = sentence_folder(dir.path(), 300);
     let fifo = dir.path().join("mic.fifo");
     let made = Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
     assert!(made.success(), "mkfifo failed");
@@ -170,7 +171,8 @@ fn p2_race_source_stalled_emits_error_not_silence() {
 
     // While the source is stalled the sink does not advance: a sentence queued now does not play out on invented frames.
     rig.send(&json!({"cmd": "play", "gen": 1, "pcm_ref": "s1"}));
-    let during = rig.drain(Duration::from_millis(1500));
+    // Four seconds: on invented frames the sentence would have played by now.
+    let during = rig.drain(Duration::from_secs(4));
     assert!(
         !during.iter().any(|v| v["ev"] == "played"),
         "a stalled source must not play silence on invented frames: {during:?}"

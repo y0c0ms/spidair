@@ -224,7 +224,9 @@ mod tests {
     async fn answer_needs_text_and_an_open_thread() {
         let (_dir, session) = shared_session();
         let tool = AnswerTool { session };
-        assert!(run(&tool, json!({"text": "  "})).await.is_error);
+        let blank = run(&tool, json!({"text": "  "})).await;
+        assert!(blank.is_error);
+        assert_eq!(text_of(&blank), "answer needs a non-empty text");
         let out = run(&tool, json!({"text": "use the cache"})).await;
         assert!(out.is_error, "nothing is open, so nothing is sent");
         assert!(text_of(&out).starts_with("no open thread"), "{}", text_of(&out));

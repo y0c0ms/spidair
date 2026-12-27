@@ -2,6 +2,7 @@
 //! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
 
 mod command;
+mod findings;
 mod kill;
 mod learned;
 mod redteam;

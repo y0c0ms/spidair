@@ -31,6 +31,7 @@ spidair-guard = 1720           # budget: spidair-guard 1628 -> 1720: the heredoc
 spidair-approve = 840          # budget: spidair-approve 800 -> 840: the voice bridge (voice.rs: VoiceBridge over VoiceLine, VoiceLog; measured 839). approval modes: classify, read-only shell check, decide, grants, bridge (no UI)
 spidair-hooks = 1200           # shell hooks (settings `hooks`: commands at tool and lifecycle events)
 spidair-plan = 1000
+spidair-bash = 1600            # new crate: the reader of bash commands (tree-sitter-bash and the check of its tokens): ~1300 production lines + 20%, rounded up
 spidair-rolebash = 910         # new: role-bash (policy.rs and the ToolHook gate; 754 production lines measured on its branch, + 20%, rounded up)
 spidair-budget = 1000          # turn, token and cost budgets (pure logic; the loop adapter lives in spidair-agent)
 spidair-loop = 803             # new crate: the /loop continuation engine (crates/spidair-loop): 669 production lines + 20%, rounded up

@@ -22,6 +22,7 @@ default = []
 gemini = ["spidair-search/gemini"]
 
 [dependencies]
+ext-voice = { path = "../ext/voice" }
 serde.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
@@ -93,4 +94,6 @@ image.workspace = true
 proptest.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
+futures.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }  # the browser daemon of a test
 rusqlite.workspace = true

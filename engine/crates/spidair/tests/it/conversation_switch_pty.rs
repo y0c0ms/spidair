@@ -251,3 +251,16 @@ fn a_bundle_named_during_a_run_is_loaded_there_and_a_resume_keeps_its_place() {
     assert_continues(&requests[1], &requests[2]);
     again.quit();
 }
+
+/// `/clone` as the first thing in a new session: it has a model and a level, and no file before the first message.
+#[test]
+fn a_new_session_can_be_cloned_before_the_first_message() {
+    let h = Harness::new(vec![Reply::Text("the first answer".into())]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("/clone");
+    term.wait_for("Cloned to");
+    term.type_line("hello");
+    term.wait_for("the first answer");
+    term.quit();
+}

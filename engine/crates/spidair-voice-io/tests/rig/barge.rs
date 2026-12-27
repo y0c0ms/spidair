@@ -115,17 +115,30 @@ fn f1_linked_reference_confirms_a_barge_in_within_300_ms() {
 #[test]
 fn f6_echo_only_reply_with_a_healthy_reference_confirms_nothing() {
     let dir = tempfile::tempdir().expect("a temp folder");
-    let mic = echo_clip(dir.path());
+    // Longer than the shared echo clip: the sink moves only with mic frames, and a loaded runner plays the reply late.
+    let mic = fixtures::write_wav(
+        &dir.path().join("echo-mic.wav"),
+        &fixtures::room_noise(30_000, 0.0056, 41),
+        fixtures::RATE,
+    );
     let mut rig = open_run(dir.path(), &mic, "aux", 0.0, 2);
     let result = probe(&mut rig, dir.path());
     let erle = result["erle_db"].as_f64().unwrap_or(f64::NAN);
     assert!(erle >= 20.0, "barge-in is armed by a passing probe: ERLE {erle:.1} dB");
     rig.send(&json!({"cmd": "play", "gen": 1, "pcm_ref": "s1"}));
-    let events = rig.drain(Duration::from_secs(5));
+    let mut events = rig.drain(Duration::from_secs(5));
+    if of_kind(&events, "played").is_empty() {
+        events.extend(rig.wait_for("played", WAIT));
+        events.extend(rig.drain(Duration::from_secs(1)));
+    }
     assert!(
         of_kind(&events, "barge_confirm").is_empty(),
         "F6: the agent's own voice confirms nothing: {:?}",
         of_kind(&events, "barge_confirm")
+    );
+    assert!(
+        !of_kind(&events, "played").is_empty(),
+        "control: the reply played: {events:?}"
     );
     assert!(rig.finish(WAIT), "the helper did not exit after close");
 }

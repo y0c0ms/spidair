@@ -118,12 +118,20 @@ mod tests {
 
     #[test]
     fn two_bands_and_two_colours_separate_with_dollar_and_dash() {
-        // Top band black, bottom band white (6 rows each), 2 columns.
-        let img = RgbImage::from_fn(2, 12, |_, y| if y < 6 { Rgb([0, 0, 0]) } else { Rgb([255, 255, 255]) });
+        // 2 columns, 12 rows: the top band is black on the left and white on the right, the bottom band all white.
+        let img = RgbImage::from_fn(2, 12, |x, y| {
+            if x == 0 && y < 6 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        });
         let out = encode(&img);
-        assert!(out.starts_with("\x1bPq\"1;1;2;12#0;2;0;0;0#0~~-"), "{out}");
-        assert!(out.contains("#215;2;100;100;100#215~~\x1b\\"), "{out}");
-        assert!(!out.ends_with("-\x1b\\"), "no band end after the last band: {out}");
+        // `$` returns to the band's start between its two colours, `-` ends the first band, and none ends the last.
+        assert_eq!(
+            out,
+            "\x1bPq\"1;1;2;12#0;2;0;0;0#0~?#215;2;100;100;100$#215?~-#215~~\x1b\\"
+        );
     }
 
     #[test]
