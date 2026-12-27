@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- import: a key that another tool sends to a templated proxy URL is no longer copied for the official provider (engine/fix-d8-keys)
 - tests: a mutation run of the code that kills process trees runs its tests in a PID namespace, so it keeps its machine (engine/mutants-proctree)
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
 

@@ -166,9 +166,12 @@ fn endpoint_problem(id: &str, ep: &Endpoint) -> Option<String> {
 
 fn row_parts(row: &ImportRow, ex: &Existing<'_>) -> Vec<(Part, Status)> {
     let mut parts = Vec::new();
-    let builtin_endpoint = row.endpoint.is_some() && ex.builtin.contains(&row.id);
+    // A built-in id that the source sends to another server, also one whose URL was a template and was left out: its key is
+    // that server's, and here it would go to the provider's own host.
+    let elsewhere = ex.builtin.contains(&row.id)
+        && (row.endpoint.is_some() || row.dropped.iter().any(|f| f == "baseUrl" || f == "options.baseURL"));
     if let Some(key) = &row.key {
-        let status = if builtin_endpoint {
+        let status = if elsewhere {
             Status::NotOffered("built in here".into())
         } else {
             key_status(ex.auth, &row.id, &key.0)
