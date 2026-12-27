@@ -177,3 +177,22 @@ fn an_unchanged_secret_file_is_not_read_again() {
     assert_eq!(secrets.learn_files(std::slice::from_ref(&file)), 1);
     assert_eq!(secrets.redact(SECOND), "[REDACTED:API_TOKEN]");
 }
+
+/// Folders are looked for in commands inside commands, as deep as the guard follows them.
+#[test]
+fn referenced_dirs_are_found_in_nested_commands_up_to_the_limit() {
+    let base = tempfile::tempdir().unwrap();
+    let inner = base.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    let found = |depth: usize| {
+        let cd = format!("cd {}", display(&inner));
+        let command = (0..depth).fold(cd, |cmd, _| format!("echo $({cmd})"));
+        let dirs = referenced_dirs("bash", &json!({ "command": command }), &cx(Path::new("/w")));
+        dirs.contains(&inner)
+    };
+    assert_eq!(
+        (0..=9).take_while(|&depth| found(depth)).count(),
+        7,
+        "none to six levels"
+    );
+}

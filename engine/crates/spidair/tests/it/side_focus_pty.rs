@@ -493,7 +493,16 @@ fn a_divider_drag_resizes_the_files_view() {
         "the Files rule spans the column's new width:\n{}",
         ruler(&screen)
     );
-    // And the search field above it was laid out again: it starts in the newly won columns, and its buttons end the row.
+    // The folder path bar, two rows above the sort row, starts at the column's new left edge and names the folder.
+    let path_row = u16::try_from(search_row.saturating_sub(2)).expect("a row");
+    let cells = row_cells(&screen, path_row);
+    let path: String = cells[usize::from(after) + 2..].iter().collect();
+    assert!(
+        !path.starts_with(' ') && path.contains("cwd"),
+        "the folder path follows the new width:\n{}",
+        ruler(&screen)
+    );
+    // And the search field above the sort row was laid out again: it starts in the newly won columns, and its buttons end the row.
     let field_row = u16::try_from(search_row.saturating_sub(1)).expect("a row");
     let field: String = row_cells(&screen, field_row).iter().collect();
     let start = field.find("search in").map(|at| field[..at].chars().count());

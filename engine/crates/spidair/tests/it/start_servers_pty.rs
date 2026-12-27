@@ -4,7 +4,8 @@
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use spidair_testkit::mock_anthropic::Reply;
@@ -54,7 +55,10 @@ fn a_silent_mcp_server_does_not_hold_the_app() {
 /// A slow new server: the first message waits for it, and its tools are on the menu as if they had been there at the start.
 #[test]
 fn the_first_message_has_the_tools_of_a_server_that_was_slow_to_start() {
-    let h = Harness::new(vec![Reply::Text("hello there".into())]);
+    let h = Harness::new(vec![
+        Reply::Text("hello there".into()),
+        Reply::Text("second start answer".into()),
+    ]);
     mcp_server(&h, "slow", 4, true);
     let mut term = h.spawn(&[]);
     term.wait_within(MODEL, PICTURE);
@@ -67,9 +71,27 @@ fn the_first_message_has_the_tools_of_a_server_that_was_slow_to_start() {
     assert!(tools.contains("mcp__slow__echo"), "{tools}");
     term.quit();
     // The next start has the tools from the cache: the same menu, and nothing to wait for.
-    let h2 = h.spawn(&[]);
+    let mut h2 = h.spawn(&[]);
     h2.wait_within(MODEL, PICTURE);
-    assert!(!h2.screen().contains("connecting to"), "{}", h2.screen());
+    h.mock.new_session();
+    h2.type_line("again");
+    // The server takes 4 s to answer, so a start that waits for it shows one of these lines before the reply.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let screen = h2.screen();
+        assert!(
+            !screen.contains("connecting to") && !screen.contains("waits for"),
+            "the second start waits for the server:\n{screen}"
+        );
+        if screen.contains("second start answer") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no answer to the second start:\n{screen}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let second = wait_for_requests(&h.mock, 2).remove(1);
+    let tools = second["tools"].to_string();
+    assert!(tools.contains("mcp__slow__echo"), "{tools}");
 }
 
 /// `/resume` while a server that has to be asked is still silent: its tools were on the menu, but no turn accounted for the ones the

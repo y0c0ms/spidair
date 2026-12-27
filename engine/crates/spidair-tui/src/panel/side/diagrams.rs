@@ -29,9 +29,9 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use spidair_types::ImageContent;
 
@@ -51,11 +51,12 @@ const SCROLL_COLS: i32 = 4;
 const MORE_LEFT: &str = "◂";
 const MORE_RIGHT: &str = "▸";
 /// Shown in the body when nothing has been opened.
-const NONE_TEXT: &str = "no diagrams yet · a mermaid fence in an answer opens here";
+const NONE_TEXT: &str =
+    "no diagrams yet · a mermaid diagram or an image in an answer opens here: ask the agent to draw one";
 /// The dim line at the foot of the body, under the chart.
-const HINT_PLAIN: &str = "←/→ other diagrams";
+const HINT_PLAIN: &str = "←/→ other diagrams · ctrl+drag pans";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
-const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll";
+const HINT: &str = "←/→ other diagrams · ctrl+drag pans · shift+←/→ h/l scroll";
 /// The dim line at the foot of an image's body: the step keys and zoom (an image has no full screen).
 const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · +/- zoom";
 /// The same line for an image wider than the body: it names the horizontal pan keys too.
@@ -129,6 +130,10 @@ impl Entry {
 /// The side panel's Diagrams view. See the [module docs](self).
 pub struct DiagramsView {
     viewer: Viewer,
+    /// Where the pointer was at the last move of a ctrl+drag that pans the shown item.
+    drag: Option<(u16, u16)>,
+    /// The zoom buttons of the last frame's foot row.
+    buttons: Vec<(Rect, ZoomChange)>,
     /// Every entry, oldest first (the newest is last).
     entries: Vec<Entry>,
     /// Index into `entries` of the shown entry; `None` before anything was opened.
@@ -149,6 +154,8 @@ impl DiagramsView {
     pub fn with_config(config: ViewerConfig) -> Self {
         Self {
             viewer: Viewer::new(config),
+            drag: None,
+            buttons: Vec::new(),
             entries: Vec::new(),
             current: None,
             images: ImageMode::Auto,
@@ -362,6 +369,21 @@ impl DiagramsView {
         }
     }
 
+    /// Draws the zoom buttons at the left of the last row of `area` and returns the rest of it, for the hint.
+    fn zoom_buttons(&mut self, area: Rect, buf: &mut Buffer, theme: &crate::theme::Theme) -> Rect {
+        if area.height == 0 || area.width < BUTTONS_MIN_WIDTH {
+            return area;
+        }
+        let mut x = area.x;
+        for (text, change) in BUTTONS {
+            let width = u16::try_from(text.len()).unwrap_or(u16::MAX);
+            buf.set_string(x, area.bottom() - 1, text, theme.fg(Token::Accent));
+            self.buttons.push((Rect::new(x, area.bottom() - 1, width, 1), change));
+            x += width + 1;
+        }
+        Rect::new(x, area.y, area.right() - x, area.height)
+    }
+
     /// Moves the shown image's zoom by `change` in the shared level table.
     fn zoom_image(image: &mut Image, change: ZoomChange) {
         let next = zoom::next(image.zoom, change);
@@ -423,6 +445,15 @@ impl Default for DiagramsView {
         Self::with_config(ViewerConfig::default())
     }
 }
+
+/// The zoom buttons of the foot row, with what each does (`fit` is the size the diagram opens at).
+const BUTTONS: [(&str, ZoomChange); 3] = [
+    ("[-]", ZoomChange::Out),
+    ("[+]", ZoomChange::In),
+    ("[fit]", ZoomChange::Reset),
+];
+/// The narrowest body whose foot holds the buttons beside some of the hint.
+const BUTTONS_MIN_WIDTH: u16 = 24;
 
 /// The hint line at the foot of a body of `area` (the panel's shared [`super::foot`]).
 fn foot(area: Rect, buf: &mut Buffer, theme: &crate::theme::Theme, text: &str) {
@@ -510,6 +541,7 @@ impl SideView for DiagramsView {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        self.buttons.clear();
         let area = match self.drawing {
             Some(lines) if area.height > 0 => {
                 let progress = Line::styled(drawing_text(lines), cx.theme.fg(Token::Dim));
@@ -529,16 +561,14 @@ impl SideView for DiagramsView {
                 } else {
                     HINT_PLAIN
                 };
-                foot_with_markers(area, buf, cx.theme, hint, self.viewer.hidden_cols());
+                let rest = self.zoom_buttons(area, buf, cx.theme);
+                foot_with_markers(rest, buf, cx.theme, hint, self.viewer.hidden_cols());
             }
             Some(Shown::Image(_)) => self.render_image(area, buf, cx),
             // The panel draws the hosted view in this tab (see `SideView::hosted_shown`), so nothing is drawn here.
             Some(Shown::Hosted(_)) => {}
             _ => {
-                // Cut with the column's ellipsis, as every other hint row is.
-                let none = Line::styled(NONE_TEXT, cx.theme.fg(Token::Dim));
-                let cut = text::truncate(&none, usize::from(area.width), "…");
-                buf.set_line(area.x, area.y, &cut, area.width);
+                super::draw_empty(area, buf, cx.theme, NONE_TEXT);
             }
         }
     }
@@ -578,10 +608,51 @@ impl SideView for DiagramsView {
         true
     }
 
-    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
+    fn grabs_press(&self, ev: MouseEvent, _area: Rect) -> bool {
+        ev.kind == MouseEventKind::Down(MouseButton::Left) && ev.modifiers.contains(KeyModifiers::CONTROL)
+    }
+
+    fn on_mouse(&mut self, ev: MouseEvent, area: Rect, wheel: Wheel) -> bool {
         if let Some(change) = zoom::from_wheel(ev) {
             self.zoom(change);
             return true;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(ev.column, ev.row);
+                if let Some(&(_, change)) = self.buttons.iter().find(|(button, _)| button.contains(at)) {
+                    self.zoom(change);
+                    return true;
+                }
+                // Held with ctrl, the press takes hold of the picture.
+                if self.grabs_press(ev, area) {
+                    self.drag = Some((ev.column, ev.row));
+                    return true;
+                }
+                return false;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some((column, row)) = self.drag else {
+                    return false;
+                };
+                // The picture follows the pointer: the view moves the other way.
+                let cols = i32::from(column) - i32::from(ev.column);
+                let lines = i32::from(row) - i32::from(ev.row);
+                self.scroll(
+                    |v| {
+                        v.scroll_cols(cols);
+                        v.scroll_by(lines);
+                    },
+                    |i| {
+                        i.scroll_cols(cols);
+                        i.scroll_by(lines);
+                    },
+                );
+                self.drag = Some((ev.column, ev.row));
+                return true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => return self.drag.take().is_some(),
+            _ => {}
         }
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
@@ -685,7 +756,9 @@ impl DiagramsView {
             } else {
                 IMAGE_HINT
             };
-            foot_with_markers(area, buf, cx.theme, &format!("{} · {hint}", image.label), hidden);
+            let text = format!("{} · {hint}", image.label);
+            let rest = self.zoom_buttons(area, buf, cx.theme);
+            foot_with_markers(rest, buf, cx.theme, &text, hidden);
         }
     }
 }
@@ -792,14 +865,13 @@ mod tests {
         for total in [36, 60] {
             let mut p = panel();
             let rows = draw(&mut p, total);
-            let line = &rows[2];
+            let words: Vec<&str> = rows.iter().flat_map(|row| row.split_whitespace()).collect();
+            let text = words.join(" ");
+            assert!(text.contains("no") && text.contains("diagrams"), "{total}: {rows:#?}");
+            // A column of 10 cells and 10 rows cannot hold it all; at 18 cells it reads to its last word.
             assert!(
-                line.contains("no diag") && line.trim_end().ends_with('…'),
-                "{total}: the empty line is cut with the ellipsis: {line:?}"
-            );
-            assert!(
-                NONE_TEXT.contains("mermaid fence in an answer opens here"),
-                "and it names what opens a diagram"
+                total < 60 || text.contains("draw one"),
+                "{total}: it says how to get one, to the last word: {rows:#?}"
             );
             assert_eq!(view(&mut p).meta(), "", "no meta without diagrams");
         }
@@ -808,6 +880,8 @@ mod tests {
     #[test]
     fn right_and_left_step_newest_first_and_keep_each_scroll() {
         let mut p = panel();
+        // A third, oldest entry: with two, a step either way lands on the same one.
+        view(&mut p).open(id_of(REDIRECT));
         view(&mut p).open(id_of(TALL));
         draw(&mut p, 60);
         view(&mut p).on_key(key(KeyCode::Down));
@@ -825,12 +899,12 @@ mod tests {
             "Right goes to the older one"
         );
         assert_eq!(scroll_of(&mut p), 2, "TALL keeps its scroll");
-        assert_eq!(view(&mut p).meta(), "2/2 · 100%");
+        assert_eq!(view(&mut p).meta(), "2/3 · 100%");
 
         assert!(view(&mut p).on_key(key(KeyCode::Left)));
         assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
         assert_eq!(scroll_of(&mut p), 0);
-        assert_eq!(view(&mut p).meta(), "1/2 · 100%");
+        assert_eq!(view(&mut p).meta(), "1/3 · 100%");
     }
 
     #[test]
@@ -900,6 +974,8 @@ mod tests {
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
         v.open(id_of(FLOW));
         assert_eq!(v.viewer_mut().count(), 2, "an opened diagram is not listed twice");
+        assert_eq!(v.count(), 2, "nor in the tab's list");
+        assert_eq!(v.meta(), "2/2 · 100%", "the first one is shown again at its place");
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(FLOW)));
         assert!(v.select(id_of(TALL)));
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
@@ -921,6 +997,8 @@ mod tests {
             width.map(|w| w + DIVIDER_COLS),
             "the chart plus the divider"
         );
+        v.show_image(&png_image(8));
+        assert_eq!(v.wanted_width(60), None, "an image asks for no width");
     }
 
     /// The flowchart of the panel review example: its `Redirect to sign-in` box is the widest row.
@@ -1008,7 +1086,7 @@ mod tests {
     fn hint_line_is_the_foot_of_the_body_and_dim() {
         let (_p, buf) = screen_of(REDIRECT, 120, 14);
         let theme = Theme::default();
-        let hint = HINT_PLAIN;
+        let hint = "←/→ other diagrams";
         let y = (0..14).find(|&y| row_text(&buf, y).contains(hint)).expect("hint row");
         // Rows of a 14-row column: 0 header, 1 rule, 2..=11 body, 12 rule, 13 key hint. The hint is the last body row.
         assert_eq!(
@@ -1244,7 +1322,12 @@ mod tests {
     #[test]
     fn no_hint_without_a_diagram() {
         let mut p = panel();
-        let rows = draw(&mut p, 60);
+        // Wide enough that a hint would be drawn whole.
+        let rows = draw(&mut p, 200);
         assert!(!rows.iter().any(|r| r.contains("other diagrams")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("←/→")), "{rows:#?}");
     }
 }
+
+#[cfg(test)]
+mod pan_tests;

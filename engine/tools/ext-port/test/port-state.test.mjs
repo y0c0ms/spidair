@@ -79,8 +79,12 @@ test("a field written by untranslated code is unavailable, so guards that read i
 });
 
 test("report carries the TODO percentage and grouped reasons", () => {
-  const { report } = portFixture("guard");
-  assert.equal(report.todoLines, report.todoCount);
-  assert.equal(typeof report.todoPercent, "number");
-  assert.ok(Array.isArray(report.handTodo));
+  const { report } = portFixture("unchanged");
+  // Six placeholder lines (3, 5, 8 and the helper on 11 to 13) of the 14 lines of the file.
+  assert.equal(report.todoLines, 6);
+  assert.equal(report.todoCount, 6);
+  assert.equal(report.todoPercent, 42.9);
+  // The reason with the most lines is first; each says where.
+  assert.deepEqual(report.handTodo.map((r) => [r.statements, r.lines, r.at]), [[1, 3, [11]], [1, 1, [3]], [1, 1, [5]], [1, 1, [8]]]);
+  assert.equal(report.handTodo[3].reason, "reads untranslated state or binding: n");
 });

@@ -27,4 +27,4 @@ expression: "screen(&mut p, 60, 26, t0)"
 ┃                                                           
 ┃ enter detail · o open · c stop · / filter · f finished    
 ┃ ──────────────────────────────────────────────────────────
-┃ esc back to prompt · ↑↓ j k move · enter full detail · o …
+┃ esc back to prompt · ↑↓ j k move · … · ? keys

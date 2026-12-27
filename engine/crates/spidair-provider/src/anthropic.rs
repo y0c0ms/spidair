@@ -23,8 +23,8 @@ use tokio::sync::mpsc;
 use crate::Auth;
 use crate::cache::{Control, long_retention_for};
 use crate::convert::{
-    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, kept_blocks, mapped_level, output_limit,
-    parse_arguments, safe_id, system_text, thinking_budget, transform_marked,
+    MIN_ANSWER_TOKENS, Prepared, Source, clamp_level, clamp_to_context, compat_bool, kept_blocks, mapped_level,
+    output_limit, parse_arguments, safe_id, system_text, thinking_budget, transform_marked,
 };
 use crate::http::{Cx, Handler, HttpRequest, OnReject};
 use crate::native_tools::ToolChanges;
@@ -181,8 +181,7 @@ fn build(
         supported: compat_bool(model, "supportsStrictTools").unwrap_or(false),
         disable_preferred,
     };
-    let (prepared, marks) = transform_marked(req, &normalize_id);
-    let req_index = prepared_request_index(&marks, prepared.len());
+    let (prepared, marks, sources) = transform_marked(req, &normalize_id);
     let native = native_tool_changes(model) && !req.tools.is_empty();
     let tool_opts = ToolOpts {
         oauth,
@@ -201,7 +200,7 @@ fn build(
     let (wire, origins) = messages(
         req,
         &prepared,
-        &req_index,
+        &sources,
         &opts,
         &converted.inserts,
         effort_messages(req).map(|level| (req, level)),
@@ -461,11 +460,11 @@ fn user_blocks(blocks: &[ContentBlock]) -> Vec<(Value, usize)> {
 
 /// The messages as the API takes them; the tool changes in `inserts` go in as mid-conversation system messages, each after
 /// the last message its anchored turn sent (see [`place`]). With each message, the origin of each of its elements (see
-/// [`Origin`]); `req_index[i]` is the request message prepared message `i` was made from.
+/// [`Origin`]); `sources[i]` is the request message prepared message `i` was made from.
 fn messages(
     req: &StreamRequest,
     msgs: &[Prepared],
-    req_index: &[usize],
+    sources: &[Source],
     opts: &Opts,
     inserts: &[Insert],
     efforts: Option<(&StreamRequest, ThinkingLevel)>,
@@ -483,10 +482,11 @@ fn messages(
                 let text = blocks.first().and_then(ContentBlock::as_text).unwrap_or_default();
                 if !text.trim().is_empty() {
                     out.push(json!({"role": "user", "content": text}));
-                    out_origins.push(vec![Some(Origin::Block {
-                        message: req_index[i],
-                        block: 0,
-                    })]);
+                    out_origins.push(vec![
+                        sources[i]
+                            .block(0)
+                            .map(|(message, block)| Origin::Block { message, block }),
+                    ]);
                     ends[i] = Some(out.len());
                 }
             }
@@ -494,13 +494,8 @@ fn messages(
                 let (content, origins): (Vec<Value>, Vec<Option<Origin>>) = user_blocks(blocks)
                     .into_iter()
                     .map(|(value, block)| {
-                        (
-                            value,
-                            Some(Origin::Block {
-                                message: req_index[i],
-                                block,
-                            }),
-                        )
+                        let origin = sources[i].block(block);
+                        (value, origin.map(|(message, block)| Origin::Block { message, block }))
                     })
                     .unzip();
                 if !content.is_empty() {
@@ -516,7 +511,7 @@ fn messages(
                             .and_then(|(req, _)| recorded_effort(req, a))
                             .map(|level| (out.len(), level)),
                     );
-                    out_origins.push(assistant_origins(req, req_index[i], &from_blocks));
+                    out_origins.push(assistant_origins(req, sources[i].message, &from_blocks));
                     out.push(message);
                     ends[i] = Some(out.len());
                 }
@@ -529,7 +524,7 @@ fn messages(
                         _ => None,
                     })
                     .collect();
-                let (value, origins) = tool_results(&results, &req_index[i..i + results.len()]);
+                let (value, origins) = tool_results(&results, &sources[i..i + results.len()]);
                 out.push(value);
                 out_origins.push(origins);
                 for end in &mut ends[i..i + results.len()] {
@@ -556,14 +551,20 @@ fn messages(
 
 /// The origins of an assistant turn's elements: element `j` of its prepared content is block `kept[j]` of the request's
 /// message, the blocks the request keeps (see [`kept_blocks`]).
-fn assistant_origins(req: &StreamRequest, message: usize, from_blocks: &[usize]) -> Vec<Option<Origin>> {
-    let kept = match req.messages.get(message) {
-        Some(Message::Assistant(original)) => kept_blocks(original, &req.model),
-        _ => Vec::new(),
-    };
+fn assistant_origins(req: &StreamRequest, message: Option<usize>, from_blocks: &[usize]) -> Vec<Option<Origin>> {
+    let original = message.and_then(|message| match req.messages.get(message)? {
+        Message::Assistant(original) => Some((message, kept_blocks(original, &req.model))),
+        _ => None,
+    });
     from_blocks
         .iter()
-        .map(|&j| kept.get(j).map(|&block| Origin::Block { message, block }))
+        .map(|&j| {
+            let (message, kept) = original.as_ref()?;
+            kept.get(j).map(|&block| Origin::Block {
+                message: *message,
+                block,
+            })
+        })
         .collect()
 }
 
@@ -598,18 +599,6 @@ fn with_inserts(
         }
     }
     (result, result_origins)
-}
-
-/// The request message each prepared message was made from: `marks[r]..marks[r + 1]` are the prepared messages of request
-/// message `r` (see [`transform_marked`]).
-fn prepared_request_index(marks: &[usize], prepared: usize) -> Vec<usize> {
-    let mut index = vec![0; prepared];
-    for (r, span) in marks.windows(2).enumerate() {
-        for slot in index.iter_mut().take(span[1]).skip(span[0]) {
-            *slot = r;
-        }
-    }
-    index
 }
 
 /// Where each tool change goes: the group of changes at each point of the wire, group `g` being the point before wire
@@ -671,11 +660,11 @@ fn push_insert(out: &mut Vec<Value>, system: Value) {
 
 /// Consecutive tool results as one user message; images of error results follow all results. With each element, its origin:
 /// a result is the request message `req_msgs` gives it (its output is the result); the images after the results have none.
-fn tool_results(results: &[&ToolResultMessage], req_msgs: &[usize]) -> (Value, Vec<Option<Origin>>) {
+fn tool_results(results: &[&ToolResultMessage], sources: &[Source]) -> (Value, Vec<Option<Origin>>) {
     let mut content = Vec::new();
     let mut origins = Vec::new();
     let mut after = Vec::new();
-    for (r, &message) in results.iter().zip(req_msgs) {
+    for (r, source) in results.iter().zip(sources) {
         let has_images = r.content.iter().any(|b| matches!(b, ContentBlock::Image(_)));
         let split = r.is_error && has_images;
         let blocks = if split {
@@ -690,7 +679,7 @@ fn tool_results(results: &[&ToolResultMessage], req_msgs: &[usize]) -> (Value, V
             "is_error": r.is_error,
         }));
         let nested = if split { Vec::new() } else { nested_blocks(&r.content) };
-        origins.push(Some(Origin::Result { message, nested }));
+        origins.push(source.message.map(|message| Origin::Result { message, nested }));
     }
     origins.extend(std::iter::repeat_n(None, after.len()));
     content.extend(after);
@@ -1115,7 +1104,8 @@ mod tests {
     use crate::recorded;
     use proptest::prelude::*;
     use spidair_types::{
-        ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolAnchor, ToolDef, UserMessage,
+        ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolAnchor, ToolCall, ToolDef,
+        UserMessage,
     };
 
     fn model() -> Model {
@@ -1165,6 +1155,73 @@ mod tests {
         );
     }
 
+    /// A refusal names an element of the body, and the repair replaces the block it is traced back to: in the request's
+    /// numbering, also where the transform moved a result, put words in front of one, or put one text for two images.
+    #[test]
+    fn a_body_element_is_traced_to_the_request_message_and_block_it_is() {
+        let call = AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new("t1", "shot", json!({})))],
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        };
+        let result = |id: &str, blocks: Vec<ContentBlock>| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "shot".into(),
+                content: blocks,
+                ..ToolResultMessage::default()
+            })
+        };
+        let image = || ContentBlock::image("AAAA", "image/png");
+        let origins = |messages: Vec<Message>, model: Model| {
+            let req = StreamRequest {
+                model,
+                messages,
+                ..StreamRequest::default()
+            };
+            let (prepared, _, sources) = transform_marked(&req, &normalize_id);
+            let opts = Opts {
+                oauth: false,
+                cache: None,
+                allow_empty_signature: false,
+            };
+            super::messages(&req, &prepared, &sources, &opts, &[], None).1
+        };
+        let block = |message, block| Some(Origin::Block { message, block });
+
+        // A late result: it goes where its call's made-up one was, before the user message that came in between.
+        let late = origins(
+            vec![
+                Message::Assistant(call),
+                Message::User(UserMessage::new("meanwhile")),
+                result("t1", vec![ContentBlock::text("done")]),
+            ],
+            model(),
+        );
+        assert!(
+            matches!(late[1][0], Some(Origin::Result { message: 2, .. })),
+            "{late:?}"
+        );
+        assert_eq!(late[2], [block(1, 0)]);
+
+        // A result without a call: the first element is our own words.
+        let orphan = origins(vec![result("gone", vec![image(), ContentBlock::text("x")])], model());
+        assert_eq!(orphan[0], [None, block(0, 0), block(0, 1)]);
+
+        // A model that takes no images: one text stands for the two, and the text after them is still block 2.
+        let mut blind = model();
+        blind.input = vec![spidair_types::InputModality::Text];
+        let seen = origins(
+            vec![Message::User(UserMessage::new(vec![
+                image(),
+                image(),
+                ContentBlock::text("what is this"),
+            ]))],
+            blind,
+        );
+        assert_eq!(seen[0], [block(0, 0), block(0, 2)]);
+    }
+
     /// The one `tool_result` of a result with `content`, and the origin of each element of its content.
     fn sent_result(content: Vec<ContentBlock>, is_error: bool) -> (Value, Vec<Option<usize>>) {
         let result = ToolResultMessage {
@@ -1174,7 +1231,7 @@ mod tests {
             is_error,
             ..ToolResultMessage::default()
         };
-        let (turn, origins) = tool_results(&[&result], &[0]);
+        let (turn, origins) = tool_results(&[&result], &[Source::of(0)]);
         let nested = match &origins[0] {
             Some(Origin::Result { nested, .. }) => nested.clone(),
             other => panic!("a result's origin: {other:?}"),
@@ -2085,7 +2142,7 @@ mod tests {
         let out = messages(
             &StreamRequest::default(),
             &prepared,
-            &vec![0; prepared.len()],
+            &vec![Source::of(0); prepared.len()],
             &opts,
             &inserts,
             None,
@@ -2135,7 +2192,7 @@ mod tests {
         let out = messages(
             &StreamRequest::default(),
             &prepared,
-            &vec![0; prepared.len()],
+            &vec![Source::of(0); prepared.len()],
             &opts,
             &inserts,
             None,
@@ -2170,7 +2227,7 @@ mod tests {
         let out = messages(
             &StreamRequest::default(),
             &prepared,
-            &vec![0; prepared.len()],
+            &vec![Source::of(0); prepared.len()],
             &opts,
             &inserts,
             None,

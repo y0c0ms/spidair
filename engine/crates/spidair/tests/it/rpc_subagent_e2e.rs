@@ -35,8 +35,9 @@ const DUMMY_KEY: &str = "mock-key-not-a-secret";
 pub(super) const MODEL: &str = "claude-sonnet-4-5";
 /// Wrapper run as `sh -c SCRIPT <root> <spidair> <child args...>`: `$0` is the root dir, `$1` the binary.
 /// The child runs the interactive profile: these tests check the child's first request as the interactive run sends
-/// it (no workspace brief on the task, which a headless child would add).
-pub(super) const WRAPPER: &str = r#"export HOME="$0/home" SPIDAIR_AGENT_DIR="$0/agent" SPIDAIR_PROFILE=interactive; unset ANTHROPIC_API_KEY ANTHROPIC_OAUTH_TOKEN; bin="$1"; shift; exec "$bin" "$@""#;
+/// it (no workspace brief on the task, which a headless child would add). It notes the spawn depth it was given in
+/// `child-depth` under the root.
+pub(super) const WRAPPER: &str = r#"export HOME="$0/home" SPIDAIR_AGENT_DIR="$0/agent" SPIDAIR_PROFILE=interactive; unset ANTHROPIC_API_KEY ANTHROPIC_OAUTH_TOKEN; echo "${SPIDAIR_SUBAGENT_DEPTH-unset}" > "$0/child-depth"; bin="$1"; shift; exec "$bin" "$@""#;
 
 /// Temporary directories and the runner for one test. Removed on drop.
 pub(super) struct Env {
@@ -231,10 +232,11 @@ async fn subagent_child_events_end_at_settled_and_the_child_is_reaped() {
 #[tokio::test]
 async fn subagent_child_starts_with_the_depth_env() {
     let env = Env::new(vec![Reply::Text(MOCK_TEXT.into())]).await;
-    // A runner at depth 1 gives its children SPIDAIR_SUBAGENT_DEPTH=2. The child does not read it in rpc mode yet, so
-    // this only shows that it starts and completes a run with the variable set.
+    // A runner at depth 1 gives its children SPIDAIR_SUBAGENT_DEPTH=2.
     let runner = env.runner(1);
     let (_id, segment) = env.run_hi(&runner).await;
     assert_eq!(segment.status, RunStatus::Done, "segment: {segment:?}");
     assert!(segment.text.contains(MOCK_TEXT));
+    let depth = std::fs::read_to_string(env.root.path().join("child-depth")).unwrap();
+    assert_eq!(depth, "2\n", "the child's spawn depth");
 }

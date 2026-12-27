@@ -17,6 +17,9 @@ use super::{FilesView, Focus, Mode};
 use crate::panel::files::search;
 use crate::panel::side::ViewRequest;
 
+/// The most characters a paste puts in the search field.
+const QUERY_PASTE: usize = 500;
+
 impl FilesView {
     /// A key in the search field: typing, the motions of the results, `tab`, `enter` and `esc`. False for a key the
     /// field does not use (the panel's).
@@ -26,6 +29,9 @@ impl FilesView {
                 self.open_pending = false;
                 self.focus = Focus::None;
                 self.stop_names();
+                if let Some(live) = self.live.as_mut().filter(|live| live.running()) {
+                    live.halt();
+                }
                 if std::mem::take(&mut self.search_from_prompt) {
                     self.request = Some(ViewRequest::GivePromptKeys);
                 }
@@ -85,7 +91,8 @@ impl FilesView {
         if body.is_empty() && !enter {
             return false;
         }
-        for c in body.chars() {
+        // A log pasted by mistake is no search: the field takes its start.
+        for c in body.chars().take(QUERY_PASTE) {
             self.query.insert(if c == '\n' || c == '\r' { ' ' } else { c });
         }
         self.query_changed();

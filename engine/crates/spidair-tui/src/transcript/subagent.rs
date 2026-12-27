@@ -477,6 +477,12 @@ mod tests {
             IconMode::Nerd,
         );
         assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Done"));
+        // Progress that lacks a figure gives no figures at all.
+        let args = json!({ "agent": "scout", "task": "t" });
+        let details = json!({ "results": [{ "progress": { "toolCount": 1, "durationMs": 5 } }] });
+        let info = subagent_info(Some(&details), &args);
+        let rows = subagent_call_rows(&args, CallState::Ok, Some(&info), false, false, IconMode::Nerd);
+        assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Done"));
     }
 
     // Port of subagent-row.test.ts: "formatting: tokens and durations".

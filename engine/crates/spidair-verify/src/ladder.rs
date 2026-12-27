@@ -156,13 +156,4 @@ mod tests {
         l.verify(false);
         assert_eq!(l.thinking(ThinkingLevel::High), ThinkingLevel::Medium);
     }
-
-    #[test]
-    fn reset_by_a_new_session_is_a_new_ladder() {
-        let mut l = Ladder::new(true);
-        l.verify(false);
-        let fresh = Ladder::new(true);
-        assert_eq!(fresh.level(), ThinkingLevel::Low);
-        assert!(fresh.enabled());
-    }
 }

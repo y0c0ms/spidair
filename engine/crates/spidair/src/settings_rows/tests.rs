@@ -127,6 +127,8 @@ fn every_row_shows_its_default_when_absent() {
     assert_eq!(find(&rows, "panel.maxWidthPct").value, json!(60));
     assert_eq!(find(&rows, "panel.images").value, json!("auto"));
     assert_eq!(find(&rows, "panel.autoOpenBrowser").value, json!(true));
+    assert_eq!(find(&rows, "paste-file.enabled").value, json!(true));
+    assert_eq!(find(&rows, "paste-file.ask").value, json!(true));
     assert_eq!(find(&rows, "paste-file.minLines").value, json!(25));
     assert_eq!(find(&rows, "approval.mode").value, json!("yolo"));
     assert_eq!(find(&rows, "cache-control.retention").value, json!("long"));
@@ -294,6 +296,7 @@ fn an_invalid_saved_value_shows_the_default_with_a_warning() {
     assert!(width.warn.as_deref().unwrap_or_default().contains("500"));
     assert!(find(&rows, "panel.images").warn.is_some());
     let mode = find(&rows, "approval.mode");
+    assert_eq!(mode.value, json!("yolo"));
     assert!(
         mode.warn.as_deref().unwrap_or_default().contains("always-ask"),
         "{mode:?}"
@@ -486,7 +489,7 @@ fn write_extension(extensions: &Path, id: &str) {
     std::fs::write(
         dir.join("settings.schema.json"),
         r#"{"type":"object","properties":{
-            "every":{"type":"integer","minimum":1,"default":3,"x-row":{"label":"Every","group":"Web search","step":2}},
+            "every":{"type":"integer","minimum":1,"default":3,"x-row":{"label":"Every","group":"Approval","step":2}},
             "hidden":{"type":"boolean"}}}"#,
     )
     .unwrap();
@@ -527,7 +530,9 @@ fn an_enabled_extension_adds_its_declared_rows_to_the_group_it_names_and_its_plu
     let session = session_values(None);
     let merged = for_agent_dir(dir.path(), &extensions, &session, IconMode::Unicode);
     let at = merged.iter().position(|r| r.id == row.id).unwrap_or_default();
-    assert_eq!(merged[at - 1].group, "Web search", "listed inside the group it names");
+    // The group is not the last of the tab, so a row put at the end would not have these neighbours.
+    assert_eq!(merged[at - 1].id, "approval.mode", "listed inside the group it names");
+    assert_eq!(merged[at + 1].id, "cache-control.retention", "before the next group");
 }
 
 #[test]
@@ -569,6 +574,7 @@ fn the_theme_row_lists_the_built_ins_and_the_saved_theme_with_a_warning_when_unk
         json!("dark"),
         "the launcher's name is dark"
     );
+    assert!(find(&launcher, "theme").warn.is_none(), "the launcher's name is known");
     std::fs::write(dir.path().join("settings.json"), r#"{"theme":"neon"}"#).unwrap();
     let unknown = for_agent_dir(
         dir.path(),

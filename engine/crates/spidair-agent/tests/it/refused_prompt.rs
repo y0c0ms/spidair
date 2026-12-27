@@ -3,7 +3,7 @@
 
 use crate::common::{Mock, Reply, kind, text};
 use spidair_agent::{Agent, AgentConfig};
-use spidair_types::{Message, REFUSED_PROMPT_KEY, UserMessage};
+use spidair_types::{CustomMessage, Message, REFUSED_PROMPT_KEY, UserContent, UserMessage};
 
 /// The provider's refusal of a request that carries a control character (the sanitize pass finds it in the new prompt).
 const REFUSAL: &str = "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.2.content.0.text: contains a control character\"}}";
@@ -68,4 +68,26 @@ async fn a_refused_new_prompt_is_not_in_the_next_request() {
             .all(|m| !matches!(m, Message::Assistant(a) if a.extra.contains_key(REFUSED_PROMPT_KEY))),
         "no refused response stays in the conversation"
     );
+}
+
+/// What joined the refused prompt's turn (a background job's result, a notice) is not the prompt: the next request has it.
+#[tokio::test]
+async fn what_waited_with_a_refused_prompt_is_sent_with_the_next_one() {
+    let mock = Mock::new(vec![
+        text("earlier answer"),
+        Reply::Fail(REFUSAL.to_owned()),
+        text("answered"),
+    ]);
+    let agent = Agent::new(AgentConfig::new(mock.clone(), crate::common::model()));
+    agent.prompt(UserMessage::new("earlier")).await;
+    agent.notice(Message::Custom(CustomMessage {
+        custom_type: "job_result".into(),
+        content: UserContent::Text("the report".into()),
+        ..CustomMessage::default()
+    }));
+    agent.prompt(UserMessage::new("a soh \u{1} the user typed")).await;
+    agent.prompt(UserMessage::new("the edited prompt")).await;
+    let sent = serde_json::to_string(&mock.request(2).messages).unwrap();
+    assert_eq!(sent.matches("the report").count(), 1, "{sent}");
+    assert!(!sent.contains('\u{1}') && !sent.contains("\\u0001"), "{sent}");
 }

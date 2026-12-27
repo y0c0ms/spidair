@@ -15,6 +15,10 @@
 #   ~/.local/lib/spidair/previous -> versions/<version> the rollback target, kept for `spidair update --rollback`
 #   ~/.local/bin/spidair -> ../lib/spidair/current/spidair
 #
+# On Windows (Git Bash) the links are directory junctions (`New-Item -ItemType Junction`, which needs neither Developer
+# Mode nor admin, where a directory symlink does), and the launchers are `.cmd` shims (`spidair.cmd`)
+# that run `current\spidair.exe`; the archive is the zip, and the binaries are `spidair.exe` and `spidair-pdf.exe`.
+#
 # A dev build (its `--version` says `(dev, <commit>, built <date>)`) is named `<version>-<commit>`, so a later dev build
 # of the same version does not overwrite it. The prune keeps the newest versions by modification time, plus whatever
 # `current` and `previous` point to, plus every version a running process executes from (Linux: `/proc/<pid>/exe`; a
@@ -51,6 +55,54 @@ home=${HOME:?HOME is not set}
 lib="$home/.local/lib/spidair"
 bin="$home/.local/bin"
 mkdir -p "$lib/versions" "$bin"
+
+is_windows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac; }
+if is_windows; then
+  binary=spidair.exe; helper=spidair-pdf.exe; archive_suffix=.zip
+else
+  binary=spidair; helper=spidair-pdf; archive_suffix=.tar.gz
+fi
+
+# Windows helpers: PowerShell does the link work (`cmd`'s quoting of a path with spaces does not survive Git Bash).
+winpath() { cygpath -w "$1"; }
+ps_run() { powershell.exe -NoProfile -NonInteractive -Command "$1" >/dev/null; }
+# link_dir <target> <link>: a directory link. <target> is relative to the link's directory, as `ln -s` takes it.
+link_dir() {
+  if is_windows; then
+    ps_run "New-Item -ItemType Junction -Path '$(winpath "$2")' -Target '$(winpath "$(dirname "$2")/$1")' | Out-Null" \
+      || die "cannot make the junction $2"
+  else
+    ln -s "$1" "$2"
+  fi
+}
+# unlink_dir <link>: removes a directory link and not what it points to (a junction, by .NET's non-recursive delete).
+unlink_dir() {
+  if is_windows; then ps_run "[System.IO.Directory]::Delete('$(winpath "$1")')" 2>/dev/null || true; fi
+}
+# replace_link <target> <link>: points <link> at <target> through a temporary link renamed over it. Windows cannot rename
+# over a junction, so the old one is removed first: a crash between the two leaves no `current` until this script runs
+# again (it points `current` at the version it installs).
+replace_link() {
+  local tmp="$2.tmp.$$"
+  link_dir "$1" "$tmp"
+  if is_windows; then unlink_dir "$2"; fi
+  mv -T "$tmp" "$2"
+}
+# link_version <link>: the version folder a link names, nothing when it is not a link.
+link_version() {
+  if is_windows; then
+    # Git Bash's readlink does not read a junction; Python's os.readlink does.
+    python3 -c 'import os, sys
+try:
+    print(os.path.basename(os.readlink(sys.argv[1])))
+except OSError:
+    pass' "$1"
+  else
+    readlink "$1" 2>/dev/null | sed 's#^versions/##' || true
+  fi
+}
+# write_shim <name> <command line>: the Windows launcher `<bin>/<name>.cmd` (CRLF, as cmd reads it).
+write_shim() { printf '@echo off\r\n%s %%*\r\n' "$2" > "$bin/$1.cmd"; }
 
 # The server, the repository and the token belong together (`update` in the engine's settings.json), as in the engine's own updater. The
 # settings' token goes to the settings' server only: with another one (SPIDAIR_UPDATE_URL, --base-url) the settings are not used. The
@@ -90,16 +142,16 @@ place() {
   case "$source" in
     *.tar.gz) tar -xzf "$source" -C "$staging" ;;
     *.zip) python3 -m zipfile -e "$source" "$staging" ;;
-    *) cp "$source" "$staging/spidair"
+    *) cp "$source" "$staging/$binary"
        # A build's directory holds the PDF and voice helpers beside the binary (cargo build -p spidair-pdf
        # -p spidair-voice-io): they go along.
-       if [ -f "$(dirname "$source")/spidair-pdf" ]; then cp "$(dirname "$source")/spidair-pdf" "$staging/spidair-pdf"; fi
+       if [ -f "$(dirname "$source")/$helper" ]; then cp "$(dirname "$source")/$helper" "$staging/$helper"; fi
        if [ -f "$(dirname "$source")/spidair-voice-io" ]; then cp "$(dirname "$source")/spidair-voice-io" "$staging/spidair-voice-io"; fi ;;
   esac
-  # The archive holds `spidair` at its root (release.yml builds it so); a directory build is found too.
+  # The archive holds the binary at its root (release.yml builds it so); a directory build is found too.
   local candidate
-  candidate=$(find "$staging" -type f -name spidair -perm -u+x | head -1)
-  [ -n "$candidate" ] || candidate=$(find "$staging" -type f -name spidair | head -1)
+  candidate=$(find "$staging" -type f -name "$binary" -perm -u+x | head -1)
+  [ -n "$candidate" ] || candidate=$(find "$staging" -type f -name "$binary" | head -1)
   [ -n "$candidate" ] || die "the archive has no spidair binary"
   chmod 755 "$candidate"
   line=$("$candidate" --version 2>/dev/null | awk 'NR==1') || die "the new binary does not run"
@@ -117,24 +169,24 @@ place() {
     rm -rf "$target"
   fi
   mv "$staging" "$target"; staging=''
-  local old tmp_link
-  old=$(readlink "$lib/current" 2>/dev/null | sed 's#^versions/##' || true)
-  tmp_link="$lib/.current.tmp.$$"
-  ln -s "versions/$dirname" "$tmp_link"
-  mv -T "$tmp_link" "$lib/current"
+  local old
+  old=$(link_version "$lib/current")
+  replace_link "versions/$dirname" "$lib/current"
   if [ -n "$old" ] && [ "$old" != "$dirname" ] && [ -d "$lib/versions/$old" ]; then
-    local prev_link="$lib/.previous.tmp.$$"
-    ln -s "versions/$old" "$prev_link"
-    mv -T "$prev_link" "$lib/previous"
+    replace_link "versions/$old" "$lib/previous"
   fi
-  ln -sfn ../lib/spidair/current/spidair "$bin/spidair"
+  if is_windows; then
+    write_shim spidair "\"%~dp0..\\lib\\spidair\\current\\$binary\""
+  else
+    ln -sfn ../lib/spidair/current/spidair "$bin/spidair"
+  fi
   if [ "$old" = "$dirname" ]; then
     echo "reinstalled spidair $dirname"
   else
     echo "installed spidair $dirname (previous: ${old:-none})"
   fi
-  echo "  $lib/versions/$dirname/spidair"
-  if [ -f "$lib/versions/$dirname/spidair-pdf" ]; then echo "  $lib/versions/$dirname/spidair-pdf"; fi
+  echo "  $lib/versions/$dirname/$binary"
+  if [ -f "$lib/versions/$dirname/$helper" ]; then echo "  $lib/versions/$dirname/$helper"; fi
   if [ -f "$lib/versions/$dirname/spidair-voice-io" ]; then echo "  $lib/versions/$dirname/spidair-voice-io"; fi
   echo "  $bin/spidair -> current"
   case ":$PATH:" in
@@ -197,9 +249,9 @@ PY
 
 # The newest stable release (or the named one) from the API: prints "<version> <asset name> <asset path>".
 pick_release() {
-  INSTALL_TOKEN=$token python3 - "$BASE_URL" "$REPO" "$VERSION" <<'PY'
+  INSTALL_TOKEN=$token python3 - "$BASE_URL" "$REPO" "$VERSION" "$archive_suffix" <<'PY'
 import json, os, sys, urllib.request
-base, repo, wanted = sys.argv[1:4]
+base, repo, wanted, suffix = sys.argv[1:5]
 token = os.environ["INSTALL_TOKEN"]
 if base.rstrip("/") == "https://github.com":
     listing = f"https://api.github.com/repos/{repo}/releases?per_page=50"
@@ -227,9 +279,9 @@ if wanted:
     release = matches[0]
 version = release["tag_name"].removeprefix("v")
 assets = {asset["name"]: asset for asset in release.get("assets") or []}
-name = next((n for n in assets if n.startswith(f"spidair-{version}-") and n.endswith(".tar.gz")), None)
+name = next((n for n in assets if n.startswith(f"spidair-{version}-") and n.endswith(suffix)), None)
 if not name:
-    sys.exit(f"release v{version} has no spidair-{version}-*.tar.gz")
+    sys.exit(f"release v{version} has no spidair-{version}-*{suffix}")
 # The API answers with the instance's ROOT_URL host; the caller asked this base URL, so only the path is used.
 path = assets[name]["browser_download_url"].split("://", 1)[-1]
 path = "/" + path.split("/", 1)[1] if "/" in path else path
@@ -239,7 +291,7 @@ PY
 
 if [ -n "$FROM" ]; then
   # A directory is the binary it holds: `--from dist` and `--from target/release`.
-  [ -d "$FROM" ] && FROM="$FROM/spidair"
+  [ -d "$FROM" ] && FROM="$FROM/$binary"
   [ -f "$FROM" ] || die "no such file: $FROM"
   place "$FROM" "$VERSION"
   prune

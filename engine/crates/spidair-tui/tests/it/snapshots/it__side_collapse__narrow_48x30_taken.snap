@@ -1,13 +1,12 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
-assertion_line: 664
 expression: taken
 ---
  2·D Diagrams      A2 D  F  G  N  T  J2 K  C  »
 ────────────────────────────────────────────────
-no diagrams yet · a mermaid fence in an answer …
-
-
+no diagrams yet
+a mermaid diagram or an image in an answer opens
+here: ask the agent to draw one
 
 
 

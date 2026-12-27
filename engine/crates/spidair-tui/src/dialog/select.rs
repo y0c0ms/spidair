@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{Chrome, DialogOutcome, option_row};
 use crate::component::{Component, Handled};
+use crate::editor::clean_paste;
 use crate::theme::{Theme, Token};
 
 /// Rows of the list window (Pi's `maxVisible`).
@@ -323,12 +324,14 @@ impl Component for Select {
     }
 
     fn handle_paste(&mut self, text: &str) -> Handled {
+        // The line may become the prompt's text, so it is cleaned as a paste into the prompt is.
+        let text = clean_paste(text);
         let text = text.trim();
         if text.is_empty() {
             return Handled::Consumed;
         }
         let filter = format!("{}{text}", self.filter);
-        if text.contains(['\n', '\r']) || self.matching(&filter).is_empty() {
+        if text.contains('\n') || self.matching(&filter).is_empty() {
             self.give_line(text.to_owned());
         } else {
             self.set_filter(filter);
@@ -419,6 +422,18 @@ mod tests {
             (None, Some(1)),
             "a choice's name still filters"
         );
+    }
+
+    #[test]
+    fn a_pasted_line_is_cleaned_as_a_paste_into_the_prompt_is() {
+        let mut s = Select::new("The cache expired", CHOICES);
+        s.handle_paste("line1\nline2\r\n\u{7}\u{1b}[31mred\u{1b}[0m\0nul\u{7f}");
+        assert_eq!(s.take_line().as_deref(), Some("line1\nline2\n[31mred[0mnul"));
+        s.handle_paste("com\u{7}pact");
+        assert_eq!((s.filter(), s.selected()), ("compact", Some(1)), "a filter too");
+        s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.handle_paste("\u{7}\0");
+        assert_eq!((s.take_line(), s.filter()), (None, ""), "nothing is left of it");
     }
 
     #[test]

@@ -155,15 +155,18 @@ fn empty_state_has_no_meta_or_badge_and_says_no_items() {
     let mut p = panel(None);
     let buf = render(&mut p, 60, 10);
     assert!(
-        row(&buf, 2).contains("no items · the agent adds them with its todo tool"),
+        row(&buf, 2).contains("no items") && row(&buf, 3).contains("the agent keeps its task list here"),
         "body names what fills the list: {}",
-        row(&buf, 2)
+        row(&buf, 3)
     );
     let mut p = panel(Some(TodoState::default()));
     let buf = render(&mut p, 36, 10);
-    let line = row(&buf, 2);
-    assert!(line.contains("no items · the agent add"), "an empty list too: {line}");
-    assert!(line.trim_end().ends_with('…'), "cut with the column's ellipsis: {line}");
+    let rows: Vec<String> = (0..10).map(|y| row(&buf, y)).collect();
+    assert!(rows[2].contains("no items"), "an empty list too: {rows:#?}");
+    assert!(
+        rows.iter().any(|row| row.trim_end().ends_with("steps")),
+        "the whole sentence, wrapped: {rows:#?}"
+    );
 }
 
 #[test]
@@ -455,6 +458,10 @@ fn the_legend_names_the_question_keys_while_a_question_is_open() {
         (0..14).any(|y| row(&buf, y).contains("↑↓ scroll")),
         "the list's key without questions"
     );
+    assert!(
+        !(0..14).any(|y| row(&buf, y).contains("enter send")),
+        "and not the question's"
+    );
 }
 
 #[test]
@@ -467,10 +474,7 @@ fn an_empty_needs_you_draws_nothing_and_the_list_is_as_before() {
     let mut empty = panel(None);
     empty.view_mut::<TodoView>().expect("the view").set_questions(&[]);
     let line = row(&render(&mut empty, 60, 10), 2);
-    assert!(
-        line.contains("no items · the agent adds them with its todo tool"),
-        "the empty line: {line}"
-    );
+    assert!(line.contains("no items"), "the empty line: {line}");
 }
 
 #[test]
@@ -616,4 +620,32 @@ fn keys_that_are_not_the_questions_scroll_the_list_as_before() {
         "a question without options has nothing to pick"
     );
     assert_eq!(view.offset, 20);
+}
+
+#[test]
+fn a_paste_goes_into_the_answer_being_typed() {
+    let mut view = TodoView::default();
+    view.set_questions(&[question("q2", &[], None)]);
+    assert!(!view.on_paste("north"), "no answer is being typed");
+    view.on_key(key(KeyCode::Char('e')));
+    assert!(view.on_paste("north\r\nby\twest\r"));
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::AnswerQuestion {
+            id: "q2".into(),
+            answer: "north by west".into()
+        })
+    );
+}
+
+#[test]
+fn a_tab_with_a_question_and_no_items_does_not_say_it_is_empty() {
+    let mut p = panel(None);
+    p.view_mut::<TodoView>()
+        .expect("the view")
+        .set_questions(&[question("q1", &["yes"], None)]);
+    let buf = render(&mut p, 60, 20);
+    let text: String = (0..20).map(|y| row(&buf, y)).collect();
+    assert!(!text.contains("no items"), "{text}");
 }

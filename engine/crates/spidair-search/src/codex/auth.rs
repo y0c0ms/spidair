@@ -308,6 +308,11 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
+                // One taker at a time, and judged again, as the engine's copy of this lock does: the same guard file.
+                let _takeover = spidair_types::lock_for_write(dir).ok();
+                if !is_stale(dir) {
+                    return Ok(false);
+                }
                 // The engine's own copy of this lock leaves an `owner` file inside the folder.
                 let _ = std::fs::remove_file(dir.join("owner"));
                 let _ = std::fs::remove_dir(dir);

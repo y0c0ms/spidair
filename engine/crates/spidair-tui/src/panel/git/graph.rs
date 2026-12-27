@@ -123,6 +123,8 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
     let mut args: Vec<String> = vec!["log".to_owned(), "--topo-order".to_owned()];
     // Every branch: local and remote branches, tags and HEAD (a detached HEAD too), but not `refs/stash`: `--all`
     // listed each stash and its "index on ..." commit as history (2026-12-09, ~100 of them in this repo).
+    // On a branch without a commit `HEAD` names nothing: the other branches' history is shown all the same.
+    args.push("--ignore-missing".to_owned());
     match &query.filter {
         Filter::All | Filter::Mine => args.extend(["--branches", "--remotes", "--tags", "HEAD"].map(str::to_owned)),
         Filter::Current => args.push("HEAD".to_owned()),
@@ -369,9 +371,18 @@ mod tests {
     fn a_log_line_is_its_hashes_parents_refs_author_time_and_subject() {
         let out = "aaa111\u{1f}aaa\u{1f}bbb222 ccc333\u{1f}HEAD -> main\u{1f}test\u{1f}1765000000\u{1f}merge x\n";
         let commits = parse(out, &[]);
-        assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].parents, vec!["bbb222", "ccc333"]);
-        assert_eq!(commits[0].refs, vec![Ref::Head, Ref::Local("main".to_owned())]);
-        assert_eq!(commits[0].subject, "merge x");
+        assert_eq!(
+            commits,
+            vec![Commit {
+                hash: "aaa111".to_owned(),
+                short: "aaa".to_owned(),
+                parents: vec!["bbb222".to_owned(), "ccc333".to_owned()],
+                refs: vec![Ref::Head, Ref::Local("main".to_owned())],
+                author: "test".to_owned(),
+                when: 1_765_000_000,
+                subject: "merge x".to_owned(),
+                lit: false,
+            }]
+        );
     }
 }

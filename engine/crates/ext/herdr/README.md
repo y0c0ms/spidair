@@ -3,6 +3,8 @@
 Port of `~/projects/spidair-dev/extensions/herdr` (`index.ts`, `reporter.ts`). Inside herdr it reports the spidair
 state (`idle`, `working`, `blocked`), the resume command and the presentation (title, display name, context and cache
 tokens) to the herdr binary, and writes a pane file that the sesync bridge reads. Outside herdr it does nothing.
+While an answer to a spoken message is written, its spoken line goes to a second file (`src/spoken.rs`,
+`docs/engine/changes/2026-12-26-spoken-live.md`).
 
 Started from `node engine/tools/ext-port/port.mjs extensions/herdr --out engine/crates/ext/herdr` (draft: 341 TODO
 lines). Hand-owned since then. **Do not re-run `port.mjs` over this directory**: it overwrites `src/lib.rs`.

@@ -212,6 +212,13 @@ impl spidair_rpc::Host for RpcHost {
         })
     }
 
+    fn session_history(&self) -> BoxFuture<'_, Option<Vec<Message>>> {
+        Box::pin(async move {
+            // A history that cannot be read leaves the conversation to count.
+            self.saver.as_ref()?.history().await.ok().flatten()
+        })
+    }
+
     fn new_session(&self) -> BoxFuture<'_, std::result::Result<ServeInfo, String>> {
         Box::pin(async move {
             let Some(saver) = &self.saver else {

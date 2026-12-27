@@ -236,6 +236,9 @@ mod tests {
         let saved_shell = startup(&settings, None);
         assert_eq!(saved_shell.program, saved);
         assert_eq!(saved_shell.source, Source::Saved);
+        let unset = startup(&json!({}), None);
+        assert_eq!(unset.program, detected().default);
+        assert_eq!(unset.source, Source::Detected);
     }
 
     /// The Jobs group as the Settings tab lists it, for the snapshot: each row's label, value, warning and help.

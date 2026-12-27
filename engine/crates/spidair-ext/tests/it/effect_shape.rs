@@ -10,7 +10,48 @@ fn all() -> Vec<(Effect, Value)> {
     cases.extend(ui_and_host_calls());
     cases.push(file_issue_call());
     cases.extend(run_process_calls());
+    cases.extend(notice_and_withdrawal());
     cases
+}
+
+fn notice_and_withdrawal() -> Vec<(Effect, Value)> {
+    vec![
+        (
+            Effect::SystemNotice {
+                text: "note".to_string(),
+            },
+            json!({ "kind": "system_notice", "text": "note" }),
+        ),
+        (
+            Effect::WithdrawQueued {
+                texts: vec!["one".to_string()],
+            },
+            json!({ "kind": "withdraw_queued", "texts": ["one"] }),
+        ),
+    ]
+}
+
+/// The place of a variant in the table. A new variant does not compile until it is named here.
+fn ordinal(effect: &Effect) -> usize {
+    match effect {
+        Effect::Notify { .. } => 0,
+        Effect::Log { .. } => 1,
+        Effect::SendMessage { .. } => 2,
+        Effect::SystemNotice { .. } => 3,
+        Effect::WithdrawQueued { .. } => 4,
+        Effect::Block { .. } => 5,
+        Effect::AppendEntry { .. } => 6,
+        Effect::SendUserMessage { .. } => 7,
+        Effect::SetStatus { .. } => 8,
+        Effect::SetWidget { .. } => 9,
+        Effect::Abort {} => 10,
+        Effect::EventsEmit { .. } => 11,
+        Effect::RegisterTool { .. } => 12,
+        Effect::RegisterCommand { .. } => 13,
+        Effect::RunProcess { .. } => 14,
+        Effect::FileIssue { .. } => 15,
+        Effect::Unsupported { .. } => 16,
+    }
 }
 
 fn run_process_calls() -> Vec<(Effect, Value)> {
@@ -185,6 +226,8 @@ fn every_variant_serializes_to_its_exact_shape() {
     for (effect, expected) in all() {
         assert_eq!(serde_json::to_value(&effect).unwrap(), expected, "{effect:?}");
     }
+    let covered: std::collections::BTreeSet<usize> = all().iter().map(|(effect, _)| ordinal(effect)).collect();
+    assert_eq!(covered, (0..17).collect(), "every variant is in the table");
 }
 
 #[test]

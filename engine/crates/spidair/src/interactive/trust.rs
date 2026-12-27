@@ -299,6 +299,9 @@ mod tests {
         assert_eq!(text, expected);
         let other = folder(dir.path(), "work/alpha");
         store.set_many(&[(other.clone(), Some(false))]).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("trust.json")).unwrap();
+        let other_key = serde_json::to_string(&other.to_string_lossy()).unwrap();
+        assert_eq!(text, format!("{{\n  {other_key}: false,\n  {key}: true\n}}\n"));
         let keys: Vec<String> = store.read().unwrap().into_keys().collect();
         assert_eq!(keys, [other.display().to_string(), app.display().to_string()]);
     }
@@ -342,6 +345,16 @@ mod tests {
         );
         store.set_many(&[(app.parent().unwrap().to_path_buf(), None)]).unwrap();
         assert_eq!(store.entry(&app).unwrap().unwrap().path, work);
+        // A null entry, which `set_many` never writes but Pi's format allows, leaves the ancestor to decide.
+        let data = serde_json::json!({ (app.to_string_lossy()): null, (work.to_string_lossy()): true });
+        std::fs::write(dir.path().join("trust.json"), data.to_string()).unwrap();
+        assert_eq!(
+            store.entry(&app).unwrap(),
+            Some(Saved {
+                path: work,
+                trusted: true
+            })
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! the line mode.
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
+use crate::interactive_pty::{Harness, MODEL, wait_for_requests};
 use crate::support::IsolateState;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -699,18 +700,29 @@ fn line_mode_shows_job_results_that_arrive_while_idle() {
 /// Sends SIGINT to `child` once its stdout shows `marker`; returns the stdout read so far.
 #[cfg(unix)]
 fn interrupt_after(child: &mut std::process::Child, marker: &str) -> String {
-    use std::io::Read;
     let mut stdout = child.stdout.take().unwrap();
     let mut seen = String::new();
+    read_until(&mut stdout, &mut seen, 0, marker);
+    sigint(child);
+    seen
+}
+
+/// Reads `stdout` onto `seen` until `marker` shows at or after byte `from`.
+#[cfg(unix)]
+fn read_until(stdout: &mut std::process::ChildStdout, seen: &mut String, from: usize, marker: &str) {
+    use std::io::Read;
     let mut buf = [0u8; 256];
-    while !seen.contains(marker) {
+    while !seen[from..].contains(marker) {
         let n = stdout.read(&mut buf).unwrap();
         assert_ne!(n, 0, "output ended before {marker:?}: {seen}");
         seen.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
+}
+
+#[cfg(unix)]
+fn sigint(child: &std::process::Child) {
     let pid = child.id().to_string();
     assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
-    seen
 }
 
 #[cfg(unix)]
@@ -734,15 +746,16 @@ fn ctrl_c_twice_quits_the_line_mode() {
     let mut child = env.command(&["--no-session"]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"hi\n").unwrap();
-    assert_eq!(interrupt_after(&mut child, "Wait"), "> Wait");
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(
-        Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    // Kept open to the end: the line mode writes its next prompt after the first Ctrl-C.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = String::new();
+    read_until(&mut stdout, &mut seen, 0, "Wait");
+    assert_eq!(seen, "> Wait");
+    sigint(&child);
+    let aborted_at = seen.len();
+    read_until(&mut stdout, &mut seen, aborted_at, "> ");
+    assert!(child.try_wait().unwrap().is_none(), "the first Ctrl-C only aborts");
+    sigint(&child);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
 }
@@ -891,6 +904,17 @@ fn saved_setting_overrides_the_profile_default_for_the_brief() {
     assert!(!last_user(&off_interactive).contains("<workspace>"));
     let on = print_request("brief-on-plain", None, Some(true));
     assert!(last_user(&on).contains("<workspace>"));
+
+    // A print run sends no brief by itself, so a saved "off" shows only where the default is on: the TUI.
+    let h = Harness::new(vec![spidair_testkit::mock_anthropic::Reply::Text("ok".into())]);
+    let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "workspaceBrief": {"enabled": false}});
+    std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
+    let mut term = h.spawn_with(&[], &[("SPIDAIR_PROFILE", "interactive")]);
+    term.wait_for(MODEL);
+    term.type_line("say hi");
+    let sent = wait_for_requests(&h.mock, 1)[0]["messages"].to_string();
+    assert!(sent.contains("say hi"), "{sent}");
+    assert!(!sent.contains("<workspace>"), "saved off: {sent}");
 }
 
 #[test]
