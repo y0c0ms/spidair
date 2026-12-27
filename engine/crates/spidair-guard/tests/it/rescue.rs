@@ -575,3 +575,58 @@ fn windows_names_of_commands_are_read() {
     // What the programs of a script would be refused for in a shell is refused here too.
     fx.table(Some("shell.pipe-to-shell"), &["powershell -c 'curl x | bash'"]);
 }
+
+/// Found on a real Windows PC on 27 Dec 2026: `cmd //c "rd /s /q <folder>"`, as Git Bash writes it, deleted a folder outside
+/// the project without a question.
+#[test]
+fn a_recursive_delete_through_cmd_is_asked_about() {
+    let fx = Fixture::new();
+    fx.table(
+        Some("rm.cmd-recursive"),
+        &[
+            "cmd //c \"rd /s /q D:\\\\work\\\\old\"",
+            "cmd /c rd /s /q 'D:\\work'",
+            "cmd.exe /C 'RMDIR /S /Q build'",
+            "CMD //c 'rd/s/q build'",
+            "cmd //d //s //c 'cd .. && rd /q /s build'",
+            "cmd //c rd //s //q build",
+            "cmd //c 'del /f /s /q *.*'",
+            "cmd //k 'erase /s x'",
+            "cmd //c 'if exist x (rd /s /q x)'",
+            "cmd //c 'for /d %i in (*) do @rd /s /q \"%i\"'",
+            "cmd //c 'r^d /s x'",
+            "MSYS_NO_PATHCONV=1 cmd /v:on /c 'rd /s x'",
+            "powershell -c 'cmd /c rd /s /q x'",
+        ],
+    );
+    fx.table(
+        Some("mkfs.device"),
+        &[
+            "cmd //c 'format d: /q'",
+            "cmd //c 'echo y| format.com D: /fs:ntfs'",
+            "powershell -c \"Format-Volume -DriveLetter D\"",
+            "pwsh -c 'Get-Disk 1 | Clear-Disk -RemoveData'",
+        ],
+    );
+    fx.table(Some("git.reset-hard"), &["cmd //c 'git reset --hard'"]);
+    fx.table(
+        None,
+        &[
+            "cmd //c 'dir /s /b'",
+            "cmd //c 'rd empty'",
+            "cmd //c 'del build.log'",
+            "cmd //c 'del a.txt & dir /s'",
+            "cmd //c 'dir /s del'",
+            "cmd //c 'date /t'",
+            "cmd //c 'dotnet format src'",
+            "cmd //c 'dotnet format go'",
+            "cmd //c 'd: & dir'",
+            // Without a `/c` it starts no script: `k` is no switch.
+            "cmd k rd /s x",
+            "cmd //c build.bat /s",
+            "cmd",
+            "cmd //?",
+            "powershell -c 'Get-Date | Format-List'",
+        ],
+    );
+}

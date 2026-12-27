@@ -844,6 +844,30 @@ impl<'a> Shell<'a> {
         self.substitutions(&stage.subs, at.1, line)
     }
 
+    /// Checks a script handed to PowerShell or `cmd`; `None` for any other command. The programs the script calls are checked
+    /// as a shell would run them. Neither is one, so a script that does not read as one is left to the rules of its own.
+    fn windows_shell(&mut self, cmd: &Cmd<'_>, depth: usize) -> Option<Check> {
+        let is = |name: &str| cmd.head.eq_ignore_ascii_case(name);
+        let (checked, script) = if is("powershell") || is("pwsh") {
+            let script: Vec<&str> = strs(cmd.args).skip_while(|a| a.starts_with('-')).collect();
+            (fs::powershell(cmd.args), script.join(" "))
+        } else if is("cmd") {
+            let Some(script) = fs::cmd_script(cmd.args) else {
+                return Some(Ok(()));
+            };
+            (fs::cmd_exe(&script), script)
+        } else {
+            return None;
+        };
+        if let Err(blocked) = self.note(checked) {
+            return Some(Err(blocked));
+        }
+        Some(match self.child(&script, depth, false) {
+            Err(blocked) if blocked.rule == UNREAD => Ok(()),
+            other => other,
+        })
+    }
+
     /// Checks one simple command and the commands it runs.
     fn run(&mut self, cmd: &Cmd<'_>, depth: usize, line: &Line<'_>) -> Check {
         when(self.cx.child && suite::unfiltered(cmd), "test.unfiltered-suite")?;
@@ -876,19 +900,8 @@ impl<'a> Shell<'a> {
             }
             return Ok(());
         }
-        if ["powershell", "pwsh"]
-            .iter()
-            .any(|ps| cmd.head.eq_ignore_ascii_case(ps))
-        {
-            let checked = fs::powershell(cmd.args);
-            self.note(checked)?;
-            // The programs the script calls are checked as a shell would run them. It is not one, so a script that does
-            // not read as one is left to the rule above.
-            let script: Vec<&str> = strs(cmd.args).skip_while(|a| a.starts_with('-')).collect();
-            return match self.child(&script.join(" "), depth, false) {
-                Err(blocked) if blocked.rule == UNREAD => Ok(()),
-                other => other,
-            };
+        if let Some(checked) = self.windows_shell(cmd, depth) {
+            return checked;
         }
         match cmd.head {
             "cd" | "pushd" | "popd" => self

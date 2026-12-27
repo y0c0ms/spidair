@@ -23,6 +23,7 @@ git.stash-drop: git stash drop deletes stashed changes. Check 'git stash list' f
 git.stash-clear: git stash clear deletes ALL stashed changes. Ask the user to run it if intended.
 git.worktree-remove-force: git worktree remove --force can delete uncommitted changes. Drop --force.
 rm.powershell-recursive: PowerShell Remove-Item -Recurse, or an encoded command that cannot be checked. Delete explicit files, or ask the user.
+rm.cmd-recursive: rd /s and del /s delete a whole folder tree. Delete explicit files, or ask the user.
 rm.git-metadata: Git metadata and hooks are protected. Ask the user before modifying them.
 rm.recursive-force-root-or-home: rm -rf of the root or home directory is always blocked.
 rm.recursive-force-home-cwd: rm -rf while working in the home directory. Change to a project directory first.
@@ -34,7 +35,7 @@ find.exec-rm-recursive-force: find -exec rm -rf is dangerous. Use an explicit fi
 xargs.rm-recursive-force-dynamic: xargs rm -rf with dynamic input is dangerous. Use an explicit file list.
 parallel.rm-recursive-force-dynamic: parallel rm -rf with dynamic input is dangerous. Use explicit files.
 dd.device-write: dd to a /dev device can destroy a disk. Ask the user to run device writes.
-mkfs.device: Formatting or wiping a /dev device erases it. Ask the user to run it manually.
+mkfs.device: Formatting or wiping a disk erases it. Ask the user to run it manually.
 shred.target: shred destroys the target permanently. Use rm, or ask the user to run shred.
 redirect.block-device: Writing to a disk device can destroy it. Ask the user to run device writes.
 shell.pipe-to-shell: Piping into a shell runs unchecked text. Save it to a file, read it, then run it.
