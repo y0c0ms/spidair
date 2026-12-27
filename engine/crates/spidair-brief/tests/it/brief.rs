@@ -243,6 +243,25 @@ fn secret_content_is_listed_by_name_and_never_printed() {
     assert_eq!(included(&block), ["app.py", "short.txt"]);
 }
 
+/// JSON puts a quote between the name and the colon, and a name often goes on past the word.
+#[test]
+fn secrets_in_json_and_in_longer_names_are_found() {
+    let value = "Zz9".repeat(5);
+    let dir = ws(&[
+        ("config.json", &format!("{{\n  \"password\": \"{value}\"\n}}\n")),
+        ("keys.json", &format!("{{\"api_key\":\"{value}\"}}")),
+        ("run.sh", &format!("export AWS_SECRET_ACCESS_KEY={value}\n")),
+        ("prod.yaml", &format!("DB_PASSWORD_PROD: {value}\n")),
+        // A word that only starts like one of them is no secret.
+        ("train.py", "tokenizer = AutoTokenizer.from_pretrained(name)\n"),
+    ]);
+    let block = build_block("", dir.path());
+    let secret = line_after(&block, "Not included (looks like a secret): ").expect("secret line");
+    assert_eq!(secret, "config.json, keys.json, prod.yaml, run.sh");
+    assert!(!block.contains(&value));
+    assert_eq!(included(&block), ["train.py"]);
+}
+
 #[test]
 fn file_over_4_kb_is_not_included_and_total_stays_under_12_kb() {
     let dir = ws(&[
