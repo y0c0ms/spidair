@@ -36,6 +36,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: 42 tests of the subagents, rpc, mcp and update crates that could not fail now fail when the code breaks; an update whose signed manifest does not name the archive is now tested to be refused (engine/test-audit-subagents-rpc)
 - two spidairs at once: the recall index, the herdr pane file and the MCP broker socket no longer lose to each other (engine/rescue-races)
 - jobs tab: a run started by a subagent no longer offers `c stop` and `s steer`, which failed with `unknown run`; it names the run that can stop it (engine/rescue-nested-jobs, #101)
+- windows: release installs and updates work without Developer Mode (directory junctions); the refusal of a development build names the installer by its URL; release installs have the spidair-lead, manager and worker agents (engine/rescue-windows-install, #67)
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - tests: the usage fetch errors, rate-limit windows and env names, and the labelled lazy-tool trigger set run in Rust (engine/rescue-tests)
