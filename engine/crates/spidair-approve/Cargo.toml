@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+spidair-bash.workspace = true
 spidair-guard.workspace = true
 spidair-tools.workspace = true
 spidair-types.workspace = true

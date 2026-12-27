@@ -681,9 +681,9 @@ fn a_command_is_blocked_for_the_worst_of_it_and_names_the_rest() {
     assert_eq!((rule, also), ("secret.file", vec!["git.reset-hard"]));
     let (rule, also, _) = block("git reset --hard; echo 'open");
     assert_eq!((rule, also), ("shell.unparsed", vec![]));
-    // What cannot be read is refused at once: nobody is asked about the rest.
+    // A script that cannot be read is one more thing to ask about.
     let (rule, also, _) = block("bash -c 'echo \"open'; git reset --hard");
-    assert_eq!((rule, also), ("shell.unparsed", vec![]));
+    assert_eq!((rule, also), ("git.reset-hard", vec!["shell.unparsed"]));
 }
 
 /// What the approval of the agent's own files goes by: every word of a command as the path it is, in the folder it is in.
@@ -1105,8 +1105,8 @@ fn rule_classes_split_destructive_secret_and_refused() {
     for rule in ["secret.file", "secret.dump-environment", "secret.unresolved-upload"] {
         assert_eq!(rule_class(rule), RuleClass::Secret, "{rule}");
     }
+    assert_eq!(rule_class("shell.unparsed"), RuleClass::Unread);
     for rule in [
-        "shell.unparsed",
         "shell.too-deep",
         "shell.pipe-to-shell",
         "input.malformed",
