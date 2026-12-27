@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# spidair pre-commit hook (installed by engine/tools/install-hooks.sh into the shared git hooks dir, so every worktree
+# uses it). Commits without staged engine/ or config/agents/ files pass at once (engine tests read the real agent
+# files); otherwise `gate.sh fast` must pass. Skip: --no-verify.
+# Note: the gate checks the working tree of engine/, not only the staged content.
+git diff --cached --quiet -- engine/ config/agents/ && exit 0
+top=$(git rev-parse --show-toplevel) || exit 1
+gate="$top/engine/tools/gate.sh"
+[ -f "$gate" ] || exit 0   # engine/ is being removed on this branch: nothing to gate
+eb="$HOME/bin/eb"; [ -x "$eb" ] || eb="$top/engine/tools/eb"
+# Tests must never see the hook's git environment: with GIT_DIR/GIT_INDEX_FILE set, a test that runs `git init`
+# or `git config` in a temp dir writes to THIS repo (2026-11-28 13:04 it set core.bare=true on the live checkout).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+cd "$top"
+echo "pre-commit: engine/ or config/agents/ files staged, running gate.sh fast" >&2
+if ! "$eb" "$gate" fast >&2; then
+  echo "pre-commit: gate.sh fast failed (step above); commit blocked" >&2
+  exit 1
+fi

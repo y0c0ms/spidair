@@ -1,0 +1,18 @@
+---
+source: crates/ext/pdf/src/view/marking_tests.rs
+expression: "menu.join(\"\\n\")"
+---
+╭─ Shapes ─────────────────────╮
+│ 󰹟  Rectangle               r │
+│ 󰺡  Ellipse                 e │
+│ 󰿟  Line                    l │
+│ 󰁜  Arrow                   a │
+│ 󰊄  Text box                t │
+│ 󰄬  Tick                    v │
+│ 󰅖  Cross                   x │
+├──────────────────────────────┤
+│ Colour  []██████████████ 1-8 │
+│ Width   [-] 3 px  [+]    + - │
+│ [ ] Filled                 f │
+│ [ ] Square, circle (shift) s │
+╰──────────────────────────────╯
