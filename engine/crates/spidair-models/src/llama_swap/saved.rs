@@ -161,7 +161,8 @@ mod unreadable_tests {
                 save_saved(&saved("http://mine"), &path).unwrap();
                 done.send(()).unwrap();
             });
-            // The bound only gives an unlocked save the time to finish; a locked one cannot, however long this is.
+            // The bound only gives an unlocked save the time to finish. A locked one waits up to 5 s for the lock
+            // (`settings_file`), ten times this, and then gives up with an error.
             let early = saved_signal.recv_timeout(std::time::Duration::from_millis(500));
             theirs.insert("other".into(), Value::from(1));
             std::fs::write(&path, serde_json::to_string(&theirs).unwrap()).unwrap();

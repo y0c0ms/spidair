@@ -324,11 +324,13 @@ mod tests {
         let path = dir.path().join("mcp.json");
         std::fs::write(&path, r#"{"mcpServers": {"fs": {"command": "x"}}}"#).expect("write");
         super::set_disabled(&path, "fs", true).expect("disable");
-        let names: Vec<String> = std::fs::read_dir(dir.path())
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
             .expect("list")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(!names.iter().any(|name| name.contains(".tmp")), "{names:?}");
+        names.sort();
+        // No temp file and no copy; the lock file of a settings file stays (`FileKind::Settings`).
+        assert_eq!(names, ["mcp.json", "mcp.json.wlock"]);
     }
 
     #[cfg(unix)]

@@ -29,7 +29,8 @@ const MAX_LINKS: usize = 40;
 /// Who may read the file, and what may stay beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
-    /// The user's settings: the file keeps its permissions, a new one is the owner's alone (a setting may be a token).
+    /// The user's settings: the file keeps its permissions, a new one is the owner's alone (a setting may be a token). Its
+    /// lock file, `<file>.wlock`, stays beside it, as that of a [`Secret`](Self::Secret) does.
     Settings,
     /// Keys and logins: the owner's alone at every write, whatever the permissions were.
     Secret,
