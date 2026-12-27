@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- input on Windows: a paste that a busy machine hands over in pieces is no longer sent before its end when a line end arrives in two parts (engine/paste-late-lf)
 - tests: the test of two compactions no longer fails on a busy machine (no user-visible change) (engine/flaky-compact-paste)
 - tests: the Windows terminal tests no longer press Enter before the app has read the line (no user-visible change) (engine/flaky-windows-enter)
 - sessions: opening one waits while another spidair rewrites it, instead of failing after 0.3 s; an import from Pi or omp says how many messages it had to leave out; the sign-in lock of a spidair that died is free at once for `codex_answer` too (engine/review-8ed204f2)
