@@ -154,7 +154,7 @@ impl McpServer {
             }
             other => other.to_string(),
         };
-        let message = without_url_queries(&message);
+        let message = without_credentials(&message);
         let login_required = message.starts_with(LOGIN_REQUIRED);
         if let Ok(mut fault) = self.fault.lock() {
             *fault = Some(Fault {
@@ -296,7 +296,7 @@ impl McpServer {
         outcome.map_err(|message| McpError::Connect {
             server: self.name.clone(),
             // Cleaned here, not where it is kept: the error itself goes to the panel's notice and to the model.
-            message: without_url_queries(&message),
+            message: without_credentials(&message),
         })
     }
 
@@ -309,7 +309,7 @@ impl McpServer {
                 message: login_required(&self.name),
             }
         } else {
-            other(without_url_queries(&err.to_string()))
+            other(without_credentials(&err.to_string()))
         }
     }
 
@@ -321,21 +321,42 @@ impl McpServer {
     }
 }
 
-/// The text with the query, fragment, user and password of every URL in it cut off: a URL in an error can carry a token
-/// (`?key=`), and the panel shows the error. Words without `://` are kept as they are.
-fn without_url_queries(text: &str) -> String {
+/// The text with the credentials a library's or a server's message may carry cut out: the query, fragment, user and password
+/// of every URL (a URL in an error can carry a token, `?key=`), and the token after `Bearer` (a server that echoes the
+/// request). The panel shows the error and the model gets it.
+fn without_credentials(text: &str) -> String {
+    let mut after_bearer = false;
     text.split(' ')
         .map(|word| {
+            // The word may stand against a quote or a brace: `{"auth":"bearer`.
+            let last = word.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or(word);
+            let is_token = std::mem::replace(&mut after_bearer, last.eq_ignore_ascii_case("bearer"));
             if word.contains("://") {
                 // A URL may stand in brackets: `for url (http://...)`.
                 let (lead, url) = word.split_at(word.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0));
                 format!("{lead}{}", shown(url))
+            } else if is_token {
+                without_token(word)
             } else {
                 word.to_owned()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `word`, which follows `Bearer`, with the token it starts with replaced. A short word or one in small letters only is
+/// prose (`Bearer authentication`), not a token.
+fn without_token(word: &str) -> String {
+    let end = word
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "-._~+/=".contains(c)))
+        .unwrap_or(word.len());
+    let (token, rest) = word.split_at(end);
+    if token.len() >= 8 && token.bytes().any(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+        format!("<redacted>{rest}")
+    } else {
+        word.to_owned()
+    }
 }
 
 /// Starts the child with the spec's environment added to ours. Its stderr is discarded so it cannot disturb the
@@ -418,6 +439,27 @@ fn content_block(block: McpContent) -> ContentBlock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_token_after_bearer_is_cut_and_prose_is_not() {
+        for (text, shown) in [
+            (
+                "Authorization: Bearer SECRET-TOKEN-5, retry",
+                "Authorization: Bearer <redacted>, retry",
+            ),
+            (r#"{"auth":"bearer abcd1234"}"#, r#"{"auth":"bearer <redacted>"}"#),
+            ("Bearer ABCDEFGH\nnext", "Bearer <redacted>\nnext"),
+            ("Bearer abc1234 is short", "Bearer abc1234 is short"),
+            ("Bearer authentication is required", "Bearer authentication is required"),
+            ("a token abcd1234 alone stays", "a token abcd1234 alone stays"),
+            (
+                "see (http://u:p@host/x) Bearer t.0ken-99",
+                "see (http://host/x) Bearer <redacted>",
+            ),
+        ] {
+            assert_eq!(without_credentials(text), shown, "{text}");
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

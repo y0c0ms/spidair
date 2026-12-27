@@ -297,6 +297,22 @@ async fn a_password_in_the_url_is_never_shown() {
     }
 }
 
+/// A server that echoes what it was sent in its error: a token in it is not shown to the model or the panel.
+#[tokio::test]
+async fn a_bearer_token_in_a_servers_error_is_cut_out() {
+    let server = fake_server();
+    let err = server
+        .call_tool("Bearer SECRET-TOKEN-5", json!({}), &CancelToken::new())
+        .await
+        .expect_err("the fake server has no such tool");
+    // The message is the server's; the error names the tool that was asked for beside it.
+    let McpError::Call { message, .. } = &err else {
+        panic!("{err:?}")
+    };
+    assert!(message.contains("unknown tool"), "{message}");
+    assert!(!message.contains("SECRET"), "{message}");
+}
+
 /// `r` in `/mcp` while a call is stuck: the reconnect ends the call, and the call's clean-up ended the new connection.
 #[tokio::test]
 async fn a_call_that_fails_with_its_connection_leaves_the_next_one_alone() {

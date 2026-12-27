@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- mcp: an access token echoed in a server's error is no longer shown in /mcp or sent to the model (engine/fix-d8-mcp)
 - logins and keys: a refreshed login is not lost when `auth.json` cannot be written; `/login google-antigravity` asks before it replaces a sign-in; a redirect to another server no longer takes the API key along; passwords in MCP URLs are not shown; a bad update address is an error and the token stays on its own server (engine/fix-m-auth)
 - tests: a mutation run of the code that kills process trees runs its tests in a PID namespace, so it keeps its machine (engine/mutants-proctree)
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
