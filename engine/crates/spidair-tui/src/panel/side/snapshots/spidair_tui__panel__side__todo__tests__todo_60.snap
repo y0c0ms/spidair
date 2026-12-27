@@ -1,0 +1,12 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_tests.rs
+expression: "screen(&mut p, 60, 8)"
+---
+┃  T Todo  2 open                                 Todo 2  » 
+┃ ──────────────────────────────────────────────────────────
+┃ Todo 1/3                                                  
+┃   + write tests                                           
+┃   » ship it                                               
+┃ ↑↓ scroll                                                 
+┃ ──────────────────────────────────────────────────────────
+┃ alt+0 settings · alt+1-9 tabs · alt+\ hide
