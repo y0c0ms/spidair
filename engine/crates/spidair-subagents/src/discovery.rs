@@ -50,12 +50,16 @@ pub fn settings_found(env_config: Option<&str>, exe: Option<&Path>) -> (Settings
 }
 
 fn settings_in(path: &Path) -> Settings {
-    let namespace = std::fs::read_to_string(path)
+    namespace(path).map_or_else(Settings::default, |ns| Settings::from_json(&ns))
+}
+
+/// The `subagents` namespace of the JSON file at `path`; `None` when it cannot be read or has none.
+pub fn namespace(path: &Path) -> Option<Value> {
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
         .filter(Value::is_object)
-        .and_then(|config| config.get("subagents").cloned());
-    namespace.map_or_else(Settings::default, |ns| Settings::from_json(&ns))
+        .and_then(|config| config.get("subagents").cloned())
 }
 
 #[cfg(test)]
