@@ -1,0 +1,20 @@
+[package]
+name = "ext-away"
+description = "Converter pilot: hand-finished port of the Pi `away` extension (ext-port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spidair-ext = { workspace = true }
+spidair-loop.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
