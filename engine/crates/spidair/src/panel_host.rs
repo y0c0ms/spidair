@@ -68,8 +68,12 @@ pub fn daemon_file(home: &Path) -> PathBuf {
 }
 
 /// The browser view feed for the daemon file under `home`, when it is there and readable (0600, with a port and a
-/// token). Otherwise `None`, silently: the panel starts without a browser feed. The token is never shown or logged.
-pub fn browser_feed(home: &Path) -> Option<BrowserFeed> {
+/// token) and `panel` has the Browser tab, the only thing that shows it. Otherwise `None`, silently: the panel starts without a
+/// browser feed. The token is never shown or logged.
+pub fn browser_feed(home: &Path, panel: &PanelSettings) -> Option<BrowserFeed> {
+    if !panel.browser_tab {
+        return None;
+    }
     read_daemon_info(daemon_file(home)).ok().map(BrowserFeed::connect)
 }
 

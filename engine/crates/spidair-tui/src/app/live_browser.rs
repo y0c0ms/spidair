@@ -8,7 +8,7 @@ use spidair_browser_view::ViewEvent;
 
 use super::{App, AppCommand};
 use crate::keys::{self, PanelAction, PanelContext};
-use crate::panel::browser_feed::BrowserRequest;
+use crate::panel::browser_feed::{BrowserRequest, Wake};
 use crate::panel::cell;
 use crate::panel::side::live_browser::{Agent, LiveBrowser};
 
@@ -39,6 +39,9 @@ impl App {
             BrowserRequest::OpenFailed(why) => view.failed(why),
             BrowserRequest::Open(feed) => {
                 feed.watch_window();
+                if let Some(wake) = &self.browser_wake {
+                    feed.wake_with(wake);
+                }
                 self.browser_feed = Some(feed);
             }
             BrowserRequest::Close => {
@@ -68,6 +71,14 @@ impl App {
             "The browser is not open in the Browser tab."
         };
         format!("{tab} {who}")
+    }
+
+    /// The UI thread runs: news of the agent's browser connection, this one's and every later one's, calls `wake`.
+    pub(super) fn wake_for_browser(&mut self, wake: Wake) {
+        if let Some(feed) = &self.browser_feed {
+            feed.wake_with(&wake);
+        }
+        self.browser_wake = Some(wake);
     }
 
     /// Takes what the agent's browser connection told since the last tick. True when the screen may change.

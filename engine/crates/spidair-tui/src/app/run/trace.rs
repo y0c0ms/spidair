@@ -68,6 +68,7 @@ pub(super) fn label(msg: &super::Msg) -> String {
         Msg::Plan(_) => "plan".into(),
         Msg::AgentDone => "agent-done".into(),
         Msg::UiDone => "ui-done".into(),
+        Msg::BrowserNews => "browser-news".into(),
         #[cfg(not(unix))]
         Msg::Input(_) => "input".into(),
     }

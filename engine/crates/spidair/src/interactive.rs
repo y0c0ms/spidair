@@ -564,7 +564,7 @@ pub(crate) async fn run(
     let welcome = welcome_info(&agent.config().model);
     // The boot animation's decision, read here at startup (before the UI thread detects the terminal).
     let boot = cmd_io::boot_animation_on(config.dir().path(), env.get("SPIDAIR_BOOT").as_deref());
-    let feed = env.home().ok().and_then(|home| panel_host::browser_feed(&home));
+    let feed = env.home().ok().and_then(|home| panel_host::browser_feed(&home, &panel));
     // The icon mode from `status-line.icons`, read here at startup (the same file as the subagent settings).
     let icons = icon_mode::load(&env, std::env::current_exe().ok().as_deref());
     let prefs_dir = config.dir().path().to_path_buf();

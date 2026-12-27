@@ -4775,6 +4775,7 @@ dependencies = [
  "ext-pdf",
  "ext-voice",
  "flate2",
+ "futures",
  "getrandom 0.3.4",
  "image",
  "nix 0.32.0",
@@ -4833,6 +4834,7 @@ dependencies = [
  "spidair-voice",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "vt100",
  "wiremock",
 ]
