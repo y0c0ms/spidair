@@ -163,6 +163,14 @@ mod tests {
     }
 
     #[test]
+    fn a_config_file_saved_with_a_byte_order_mark_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spidair.config.json");
+        std::fs::write(&file, "\u{feff}{\"subagents\": {\"maxActiveRuns\": 2}}").unwrap();
+        assert_eq!(settings_in(&file).max_active_runs, 2);
+    }
+
+    #[test]
     fn missing_bad_or_non_object_config_gives_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("none.json");

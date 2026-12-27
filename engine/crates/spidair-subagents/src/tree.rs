@@ -1214,10 +1214,17 @@ mod tests {
         assert_eq!(child.get(&node.id).unwrap().status, RunStatus::Interrupted);
     }
 
+    /// Everything logged in this test process: the hook can be set only once, so the tests share it.
+    fn logged_lines() -> &'static Mutex<Vec<String>> {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned())));
+        &LINES
+    }
+
     #[test]
     fn a_truncated_run_record_is_flagged_and_its_run_is_not_listed_silently() {
-        static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        spidair_types::set_log_hook(|line| LOGGED.lock().unwrap().push(line.to_owned()));
+        let log = logged_lines();
         let (dir, r) = reg();
         let node = add(&r, None, "worker");
         let run_dir = dir.path().join("runs").join(&node.id);
@@ -1228,7 +1235,7 @@ mod tests {
         let fresh = Registry::new(dir.path().join("runs"));
         fresh.adopt_orphans(top_scope());
         assert!(fresh.get(&node.id).is_none());
-        let logged = LOGGED.lock().unwrap();
+        let logged = log.lock().unwrap();
         assert!(
             logged
                 .iter()
@@ -1717,10 +1724,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_an_old_run_of_this_folder_is_logged_as_not_listed() {
-        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        let log = logged_lines();
         let logged = |id: &str| -> Vec<String> {
-            let lines = LINES.lock().unwrap();
+            let lines = log.lock().unwrap();
             lines.iter().filter(|l| l.contains(id)).cloned().collect()
         };
         let (dir, r) = reg();
