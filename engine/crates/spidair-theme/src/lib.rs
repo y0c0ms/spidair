@@ -460,8 +460,12 @@ mod tests {
         .unwrap();
         assert_eq!(named("mine", dir.path()).unwrap().name, "mine");
         assert!(named("missing", dir.path()).is_err());
-        assert!(named("../mine", dir.path()).is_err(), "a name is one file name");
-        assert!(named("", dir.path()).is_err());
+        // A theme file sits where "../mine" and "" would lead: the name is refused, not merely not found.
+        let themes = dir.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        std::fs::write(themes.join(".json"), DEFAULT_JSON).unwrap();
+        assert!(named("../mine", &themes).is_err(), "a name is one file name");
+        assert!(named("", &themes).is_err());
     }
 
     #[test]

@@ -376,7 +376,7 @@ fn expansion_in_the_program_name_or_in_git_arguments_is_refused() {
 }
 
 #[test]
-fn parse_an_empty_line_a_redirect_with_no_command_and_a_dangling_separator_are_refused() {
+fn parse_an_empty_line_and_a_redirect_with_no_command_are_refused() {
     refused("", "program");
     refused("   ", "program");
     refused("> /tmp/x", "program");

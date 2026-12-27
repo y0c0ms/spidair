@@ -134,6 +134,28 @@ impl Term {
         parser.screen().contents()
     }
 
+    /// Waits until the bottom border of the prompt frame is in the last three rows and spans all `cols` columns. Only
+    /// a redraw at this size draws that: a resized screen keeps its old cells from the top left.
+    fn wait_for_prompt_frame(&self, cols: u16, rows: u16) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let drawn = bottom_border_spans(
+                self.screen.lock().unwrap_or_else(PoisonError::into_inner).screen(),
+                cols,
+                rows,
+            );
+            if drawn {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no prompt frame for {cols}x{rows}:\n{}",
+                self.screen()
+            );
+            thread::sleep(POLL);
+        }
+    }
+
     fn send(&self, bytes: &[u8]) {
         write_input(&self.input, bytes);
     }
@@ -216,6 +238,14 @@ impl Term {
             .screen_mut()
             .set_size(NonZeroU16::new(rows).unwrap(), NonZeroU16::new(cols).unwrap());
     }
+}
+
+/// Whether a row of the last three is the prompt frame's bottom border, `cols` columns wide.
+fn bottom_border_spans(screen: &vt100::Screen, cols: u16, rows: u16) -> bool {
+    screen
+        .rows(0, cols)
+        .skip(usize::from(rows - 3))
+        .any(|row| row.starts_with('╰') && row.ends_with('╯') && row.chars().count() == usize::from(cols))
 }
 
 impl Drop for Term {
@@ -361,8 +391,11 @@ fn esc_during_a_stream_aborts_it_and_the_app_takes_another_prompt() {
     term.wait_settled(Duration::from_millis(500));
     let before = term.screen();
     thread::sleep(Duration::from_millis(800));
-    assert_eq!(term.screen(), before, "the reply kept streaming after Ctrl+C");
-    term.assert_alive("after the abort");
+    assert_eq!(term.screen(), before, "the reply kept streaming after Esc");
+    // The first Ctrl+C while idle only says that a second one quits.
+    term.send(b"\x03");
+    term.wait_for("ctrl+c again to quit");
+    term.assert_alive("after the abort and one Ctrl+C");
     // A new prompt runs as a new request.
     term.type_line("again");
     term.wait_for("Second answer after the abort.");
@@ -390,7 +423,7 @@ fn a_resize_keeps_the_app_alive_and_redraws_it() {
         term.resize(cols, rows);
         thread::sleep(Duration::from_millis(200));
         term.assert_alive(&format!("after a resize to {cols}x{rows}"));
-        term.wait_for(MODEL);
+        term.wait_for_prompt_frame(cols, rows);
     }
     term.type_line("after resizing");
     term.wait_for("Still answering after the resize.");

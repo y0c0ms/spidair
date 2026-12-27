@@ -5,12 +5,14 @@
 
 use crate::common;
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use common::{pi_context, temp_dir};
 use serde_json::{Value, json};
-use spidair_session::{Entry, Session};
+use spidair_session::{Entry, Session, with_load_progress};
 
 const TS: &str = "2026-11-28T00:00:01.000Z";
 
@@ -365,7 +367,12 @@ fn tolerance_counts_are_stable_on_the_index_path() {
     let cold = Session::open(&path).unwrap();
     let index = PathBuf::from(format!("{}.idx", path.display()));
     assert!(index.exists(), "the index is written on the cold open");
-    let warm = Session::open(&path).unwrap();
+    let scanned = Rc::new(Cell::new(0));
+    let sink = Rc::clone(&scanned);
+    let warm = with_load_progress(Rc::new(move |bytes| sink.set(sink.get() + bytes)), || {
+        Session::open(&path).unwrap()
+    });
+    assert_eq!(scanned.get(), 0, "the next open reads the index, not the lines");
     assert_eq!((cold.garbage_lines(), cold.unknown_lines()), (2, 1));
     assert_eq!((warm.garbage_lines(), warm.unknown_lines()), (2, 1));
     assert_eq!(cold.len(), warm.len());
@@ -894,15 +901,13 @@ fn an_entry_the_parser_refuses_leaves_the_rest_of_the_session_readable() {
     }
 }
 
-/// The deepest tool arguments a provider's answer can carry are saved inside the entry's own levels: the file the engine
-/// wrote itself must open again.
-#[test]
-fn a_session_the_engine_wrote_with_deep_tool_arguments_opens_again() {
+/// A session the engine wrote: a prompt, an answer that calls a tool with 125 nested arrays, and another prompt.
+fn deep_arguments_session(name: &str) -> PathBuf {
     let mut deep = json!("x");
     for _ in 0..125 {
         deep = json!([deep]);
     }
-    let path = temp_file("deep-arguments");
+    let path = temp_file(name);
     let mut session = Session::create_at(&path, &temp_dir()).unwrap();
     session.append_message(user("before")).unwrap();
     let call = json!({"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "t", "arguments": {"a": deep}}],
@@ -910,10 +915,28 @@ fn a_session_the_engine_wrote_with_deep_tool_arguments_opens_again() {
         "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2}});
     session.append_message(serde_json::from_value(call).unwrap()).unwrap();
     session.append_message(user("after")).unwrap();
-    drop(session);
-    let texts = texts(&Session::open(&path).unwrap());
+    path
+}
+
+/// The deepest tool arguments a provider's answer can carry are saved inside the entry's own levels: the file the engine
+/// wrote itself must open again.
+#[test]
+fn a_session_the_engine_wrote_with_deep_tool_arguments_opens_again() {
+    let texts = texts(&Session::open(&deep_arguments_session("deep-arguments")).unwrap());
     assert_eq!(texts.first().map(String::as_str), Some("before"));
     assert_eq!(texts.last().map(String::as_str), Some("after"));
+}
+
+#[test]
+#[ignore = "bug: the entry's own levels push the arguments past the parser's depth limit, so the answer is left out of the context"]
+fn an_answer_with_deep_tool_arguments_is_in_the_context_after_a_reopen() {
+    let path = deep_arguments_session("deep-arguments-context");
+    let context = Session::open(&path).unwrap().build_context().unwrap();
+    assert_eq!(
+        context.messages.len(),
+        3,
+        "the prompt, the answer with the call, the next prompt"
+    );
 }
 
 /// One entry of each kind, with every field its reader knows.
@@ -1032,4 +1055,46 @@ fn a_session_that_opens_is_readable_whatever_one_field_of_one_entry_holds() {
             }
         }
     }
+}
+
+/// Messages that hold only `role` and `content` (one real session held 176 of them): the model still gets all of them.
+#[test]
+fn messages_that_miss_fields_still_reach_the_model() {
+    let path = temp_file("bare-messages");
+    let entry = |id: &str, parent: Option<&str>, message: Value| json!({"type": "message", "id": id, "parentId": parent, "timestamp": TS, "message": message});
+    write_session(
+        &path,
+        &[
+            entry("u1", None, json!({"role": "user", "content": "first"})),
+            entry(
+                "a1",
+                Some("u1"),
+                json!({"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "read", "arguments": {}}]}),
+            ),
+            entry(
+                "r1",
+                Some("a1"),
+                json!({"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": "out"}]}),
+            ),
+            entry(
+                "a2",
+                Some("r1"),
+                json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}], "api": "x",
+                    "provider": "p", "model": "m", "stopReason": "a reason of a newer Pi", "usage": {"input": "?"},
+                    "timestamp": "never"}),
+            ),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let sent = spidair_types::convert_to_llm(&session.build_context().unwrap().messages);
+    let roles: Vec<&str> = sent.iter().map(spidair_types::Message::role).collect();
+    assert_eq!(roles, ["user", "assistant", "toolResult", "assistant"]);
+    assert_eq!(sent[0].timestamp(), 1_795_824_001_000, "the entry's own time");
+    let Some(spidair_types::Message::Assistant(last)) = sent.last() else {
+        panic!("an answer");
+    };
+    assert_eq!(
+        (last.model.as_str(), last.stop_reason),
+        ("m", spidair_types::StopReason::Stop)
+    );
 }

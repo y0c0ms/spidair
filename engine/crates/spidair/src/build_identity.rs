@@ -76,7 +76,11 @@ mod tests {
         let line = version_string();
         assert!(line.starts_with(env!("CARGO_PKG_VERSION")), "{line}");
         assert!(line.contains(build_commit()), "{line}");
-        assert!(build_commit().len() <= 12, "{}", build_commit());
+        let commit = build_commit();
+        assert!(
+            commit == "unknown" || (commit.len() == 12 && commit.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{commit:?}"
+        );
     }
 
     /// Tests are built from a checkout or an export, never by the release workflow.

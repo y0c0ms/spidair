@@ -334,6 +334,17 @@ fn slash_opens_the_filter_and_typed_text_narrows_the_rows_by_title_or_id() {
     // esc clears it, and the rows come back.
     assert!(p.handle_key(key(KeyCode::Esc)));
     assert!(screen(&mut p, 60, 26, t0).contains("map the panel tree"));
+    assert_the_filter_takes_an_id(&mut p);
+}
+
+fn assert_the_filter_takes_an_id(p: &mut SidePanel) {
+    // An id narrows the rows too.
+    assert!(p.handle_key(typed('/')));
+    for c in "run-b2".chars() {
+        assert!(p.handle_key(typed(c)));
+    }
+    let ids: Vec<String> = view(p).visible().iter().map(|r| r.id.clone()).collect();
+    assert_eq!(ids, ["run-b2"]);
 }
 
 #[test]
@@ -548,14 +559,28 @@ fn the_legend_names_the_keys_and_the_agents_tab_is_unchanged_beside_it() {
     for key in ["enter detail", "o open", "c stop", "/ filter", "f finished"] {
         assert!(text.contains(key), "{key}: {text}");
     }
+    let mut agents = AgentsView::new();
+    agents.set_runs(
+        &[
+            node("run-d4", "explore", RunStatus::Running, "read the docs", "reading"),
+            node("run-e5", "build", RunStatus::Done, "build it", "finished"),
+        ],
+        t0,
+    );
     let mut both = SidePanel::new(
         vec![
-            Box::new(AgentsView::new()) as Box<dyn SideView>,
+            Box::new(agents) as Box<dyn SideView>,
             Box::new(fixture(t0)) as Box<dyn SideView>,
         ],
         true,
     );
     both.set_focused(true);
+    let shown = screen(&mut both, 60, 26, t0);
+    let header = shown.lines().next().expect("the header row");
+    assert!(
+        header.contains("Agents") && header.contains("1/2 running"),
+        "the Agents header counts its own runs: {header:?}"
+    );
     assert_eq!(both.view::<JobsView>().map(JobsView::running_count), Some(3));
 }
 
@@ -906,8 +931,11 @@ fn t_cycles_the_order_start_cpu_memory_and_the_header_names_it() {
     assert!(screen_at(&mut p, 60, 26, t0).join("\n").contains("by cpu"));
     p.handle_key(typed('t'));
     assert_eq!(order(&mut p), ["job-a", "job-c", "job-b"], "most memory first");
+    assert!(screen_at(&mut p, 60, 26, t0).join("\n").contains("by memory"));
     p.handle_key(typed('t'));
     assert_eq!(order(&mut p), ["job-c", "job-b", "job-a"], "and back to the start time");
+    let text = screen_at(&mut p, 60, 26, t0).join("\n");
+    assert!(!text.contains("by cpu") && !text.contains("by memory"), "{text}");
 }
 
 #[test]
@@ -918,6 +946,11 @@ fn a_sorted_finished_row_stays_below_the_running_ones() {
     running_with_usage(&mut jobs, "job-hot", Duration::ZERO, usage(900.0, 1, 0.0), t0);
     jobs.job_started("job-done", "make", None, t0);
     jobs.job_finished("job-done", false, false, Some(0), t0 + Duration::from_secs(1));
+    // The finished row uses the most cpu, so the order by cpu alone would put it first.
+    jobs.usage.record(vec![
+        ("job-hot".to_owned(), usage(900.0, 1, 0.0)),
+        ("job-done".to_owned(), usage(9000.0, 1, 0.0)),
+    ]);
     let mut p = panel(jobs);
     p.handle_key(typed('f'));
     p.handle_key(typed('t'));
@@ -1040,4 +1073,42 @@ fn the_legend_names_only_the_keys_that_act_on_the_row_and_cuts_none() {
             "{width}: {line}"
         );
     }
+}
+
+#[test]
+fn a_paste_goes_into_the_filter_line_while_it_has_the_keys() {
+    let t0 = t0();
+    let mut p = panel(fixture(t0));
+    assert!(p.handle_key(typed('/')));
+    assert!(p.paste("cargo\r"), "the filter takes it");
+    let text = screen(&mut p, 60, 26, t0);
+    assert!(
+        text.contains("filter: cargo") && !text.contains("map the panel tree"),
+        "{text}"
+    );
+}
+
+/// A run a subagent started is another process's: `x` and `s` on its row ask nothing, and the legend names the run that
+/// can stop it (#101: `unknown run`).
+#[test]
+fn a_subagents_own_run_offers_no_stop_and_says_which_run_has_it() {
+    let t0 = t0();
+    let mut view = fixture(t0);
+    let mut lead = node("run-lead", "lead", RunStatus::Running, "lead the area", "waiting");
+    let mut worker = node("run-worker", "worker", RunStatus::Running, "edit one file", "editing");
+    worker.parent = Some("run-lead".to_owned());
+    lead.children = vec![worker];
+    view.set_runs(&[lead], t0);
+    view.selected = Some("run-worker".into());
+    for key in ["c", "x", "s", "r"] {
+        assert!(view.request_for(key), "{key} is the tab's key");
+        assert!(view.request.is_none(), "{key} asks nothing");
+    }
+    let legend = view.legend(200);
+    assert!(legend.contains("run-lead stops it"), "{legend}");
+    assert!(!legend.contains("c stop") && !legend.contains("s steer"), "{legend}");
+    view.selected = Some("run-lead".into());
+    assert!(view.legend(200).contains("c stop"), "{}", view.legend(200));
+    assert!(view.request_for("c"));
+    assert!(matches!(view.request, Some(ViewRequest::StopRun { .. })));
 }

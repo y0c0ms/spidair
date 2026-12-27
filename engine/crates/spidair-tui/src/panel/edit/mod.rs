@@ -73,6 +73,7 @@ use crate::text::slice_or_empty;
 
 pub use self::views::EditViews;
 use crate::editor::Area;
+use crate::keyboard::{KeyOwner, Keyboard};
 use crate::panel::changes::Change;
 use crate::panel::changes_local::{self, EditBaselines};
 use crate::widgets::Level;
@@ -218,8 +219,8 @@ pub struct EditView {
     index: Option<usize>,
     /// The pane is shown.
     open: bool,
-    /// The pane has the keys (the app keeps the prompt from taking them).
-    focused: bool,
+    /// Whether the pane on show has the keys is [`KeyOwner::File`] here.
+    keys: Keyboard,
     /// Which view of the file is drawn.
     mode: Mode,
     /// Where the keys go in File mode.
@@ -320,7 +321,7 @@ impl EditView {
             last: None,
             index: None,
             open: false,
-            focused: false,
+            keys: Keyboard::default(),
             mode: Mode::Diff,
             focus: Focus::Nav,
             area: None,
@@ -425,7 +426,7 @@ impl EditView {
     /// a pane that is on show, as it does for the file just opened.
     pub fn reveal(&mut self) {
         self.open = true;
-        self.focused = true;
+        self.keys.take(KeyOwner::File);
         self.next_check = Some(Instant::now() + POLL);
     }
 
@@ -446,7 +447,7 @@ impl EditView {
         self.path = Some(path.clone());
         self.index = self.index_of(&path);
         self.open = true;
-        self.focused = true;
+        self.keys.take(KeyOwner::File);
         self.focus = Focus::Nav;
         self.mode = if self.index.is_some() { Mode::Diff } else { Mode::File };
         self.reset_file();
@@ -459,8 +460,11 @@ impl EditView {
 
     /// Hides the pane and keeps `last`, the file and its buffer for the next open.
     pub fn close(&mut self) {
+        // The panes share the keys: a hidden one has none to give back.
+        if self.open {
+            self.keys.give_back(KeyOwner::File);
+        }
         self.open = false;
-        self.focused = false;
         self.focus = Focus::Nav;
         self.chips = None;
     }
@@ -474,12 +478,12 @@ impl EditView {
 
     /// Takes the keys: the app routes them here while the pane is focused.
     pub fn focus(&mut self) {
-        self.focused = true;
+        self.keys.take(KeyOwner::File);
     }
 
     /// Gives the keys back to the prompt.
     pub fn blur(&mut self) {
-        self.focused = false;
+        self.keys.give_back(KeyOwner::File);
     }
 
     /// Shows `title` in the title row instead of the path: a note opened from the Notes tab. Cleared by the next
@@ -525,7 +529,12 @@ impl EditView {
 
     /// Whether the pane has the keys.
     pub fn is_focused(&self) -> bool {
-        self.focused
+        self.open && self.keys.is(KeyOwner::File)
+    }
+
+    /// Shares the app's [`Keyboard`], in place of the pane's own.
+    pub(crate) fn share_keys(&mut self, keys: Keyboard) {
+        self.keys = keys;
     }
 
     /// Whether the file's bytes have arrived: the buffer and the diff have something to draw.

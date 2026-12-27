@@ -23,7 +23,7 @@ use crate::args::UpdateArgs;
 /// `spidair update [--check] [--channel stable] [--rollback] [--to <version>] [--yes]`.
 pub(crate) fn run(args: &UpdateArgs) -> ExitCode {
     let result = settings_update().and_then(|update| {
-        let config = UpdateConfig::from_process(&update);
+        let config = UpdateConfig::from_process(&update).map_err(UpdateError::Refused)?;
         let layout = Layout::locate()?;
         run_inner(args, config, &layout)
     });
@@ -44,7 +44,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
     let current = spidair_update::running_version();
     println!("spidair {}", crate::build_identity::version_string());
     if args.rollback {
-        require_managed(layout)?;
+        require_managed(layout, &config)?;
         let (from, to) = rollback(layout)?;
         println!("rolled back from spidair {from} to {to}");
         println!("restart spidair to run {to}");
@@ -52,7 +52,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
     }
     // A checkout's binary is told how to get a release install before any network request.
     if !args.check {
-        require_managed(layout)?;
+        require_managed(layout, &config)?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -95,39 +95,24 @@ fn settings_update() -> Result<serde_json::Value, UpdateError> {
 }
 
 /// A checkout's binary is not a release install: it says how to get one instead of replacing itself.
-fn require_managed(layout: &Layout) -> Result<(), UpdateError> {
+fn require_managed(layout: &Layout, config: &UpdateConfig) -> Result<(), UpdateError> {
     let exe = std::env::current_exe().map_err(UpdateError::Io)?;
     if layout.is_managed(&exe) {
         return Ok(());
     }
-    Err(UpdateError::Refused(format!(
+    Err(UpdateError::Refused(dev_build_text(&exe, layout, config)))
+}
+
+/// The refusal of a development build. The installer is named by its URL at this version's tag (the public copy), never
+/// by a path: a path would be the one of the machine that built the binary (CI's workspace, on the release).
+fn dev_build_text(exe: &Path, layout: &Layout, config: &UpdateConfig) -> String {
+    format!(
         "this spidair is a development build ({}), and /update only replaces a release install under {}.\n\
-         Run {} once, then use the installed spidair.",
+         Run the installer once ({}), then use the installed spidair.",
         exe.display(),
         layout.root().display(),
-        install_script()
-    )))
-}
-
-/// `engine/tools/install.sh` of the checkout this binary was built from (a dev build is the only path that asks).
-fn install_script() -> String {
-    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    normalize(&engine.join("tools").join("install.sh"))
-        .display()
-        .to_string()
-}
-
-fn normalize(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+        config.install_script_url(&spidair_update::running_version())
+    )
 }
 
 /// The release and its notes: `latest` is the newest stable one; `target` is the version `--to` named (which can be
@@ -194,10 +179,10 @@ pub(crate) fn spawn_tui(ui: UnboundedSender<UiRequest>, agent_dir: &Path, args: 
     let dev = crate::build_identity::is_dev_build().then(crate::build_identity::version_string);
     tokio::spawn(async move {
         let outcome = match Layout::locate() {
-            Ok(layout) => {
-                let config = UpdateConfig::from_process(&settings.update);
-                run_tui(&ui, config, &layout, &action, dev.as_deref()).await
-            }
+            Ok(layout) => match UpdateConfig::from_process(&settings.update) {
+                Ok(config) => run_tui(&ui, config, &layout, &action, dev.as_deref()).await,
+                Err(why) => Err(UpdateError::Refused(why)),
+            },
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
@@ -217,7 +202,7 @@ async fn run_tui(
     let client = ReleaseClient::new(config)?;
     match action {
         "rollback" => {
-            if !managed_here(ui, layout)? {
+            if !managed_here(ui, layout, client.config())? {
                 return Ok(());
             }
             let (from, to) = rollback(layout)?;
@@ -229,7 +214,7 @@ async fn run_tui(
             Ok(())
         }
         "" | "check" => {
-            if action.is_empty() && !managed_here(ui, layout)? {
+            if action.is_empty() && !managed_here(ui, layout, client.config())? {
                 return Ok(());
             }
             if action == "check" {
@@ -336,20 +321,13 @@ async fn show_available(
 }
 
 /// Whether this binary is a release install; a checkout's binary is told how to get one and the command stops there.
-fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout) -> Result<bool, UpdateError> {
-    if layout.is_managed(&std::env::current_exe().map_err(UpdateError::Io)?) {
+fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout, config: &UpdateConfig) -> Result<bool, UpdateError> {
+    let exe = std::env::current_exe().map_err(UpdateError::Io)?;
+    if layout.is_managed(&exe) {
         return Ok(true);
     }
-    notify(ui, &dev_build_message(layout), Level::Error);
+    notify(ui, &dev_build_text(&exe, layout, config), Level::Error);
     Ok(false)
-}
-
-fn dev_build_message(layout: &Layout) -> String {
-    format!(
-        "this spidair is a development build; /update replaces a release install under {}. Run {} once, then use the installed spidair",
-        layout.root().display(),
-        install_script()
-    )
 }
 
 /// Tells the Settings tab which newer release its button installs (`None`: the button checks again).
@@ -372,13 +350,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_install_script_of_a_checkout_is_named_without_dot_dots() {
-        let script = install_script();
-        assert!(
-            Path::new(&script).ends_with(Path::new("engine/tools/install.sh")),
-            "{script}"
+    fn the_refusal_names_the_installer_by_its_url_at_this_version_not_a_build_path() {
+        let layout = Layout::for_home(Path::new("/home/user"));
+        let text = dev_build_text(
+            Path::new("/repo/engine/target/release/spidair"),
+            &layout,
+            &UpdateConfig::github(),
         );
-        assert!(!script.contains(".."), "{script}");
+        let url = format!(
+            "https://github.com/y0c0ms/spidair/blob/v{}/engine/tools/install.sh",
+            spidair_update::RUNNING_VERSION
+        );
+        assert!(text.contains(&url), "{text}");
+        assert!(
+            text.contains("development build") && text.contains("then use the installed spidair"),
+            "{text}"
+        );
+        // The path of the machine that built this binary is never named (CI's workspace, on a release build).
+        assert!(!text.contains(env!("CARGO_MANIFEST_DIR")), "{text}");
     }
 
     #[test]
@@ -596,18 +585,58 @@ mod tests {
             .expect("the update task")
     }
 
+    /// The source a child of [`printed_by_check`] checks; unset in the parent.
+    const CHECK_SOURCE_VAR: &str = "SPIDAIR_TEST_CHECK_SOURCE";
+
+    /// What `--check` (with `--to`) prints against `server`. A test cannot read its own `println!`, so the test `test`
+    /// runs again in a child process, where [`ran_as_check_child`] runs the command, and its output is read here.
+    async fn printed_by_check(test: &str, server: &wiremock::MockServer) -> String {
+        let module = module_path!().split_once("::").map_or("", |(_, module)| module);
+        let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        child
+            .arg(format!("{module}::{test}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(CHECK_SOURCE_VAR, server.uri());
+        let out = tokio::task::spawn_blocking(move || child.output())
+            .await
+            .expect("the wait")
+            .expect("the child runs");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("text")
+    }
+
+    /// In the child of [`printed_by_check`], runs the check of `to` and returns true.
+    async fn ran_as_check_child(to: Option<Version>) -> bool {
+        let Ok(uri) = std::env::var(CHECK_SOURCE_VAR) else {
+            return false;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let config = UpdateConfig::new(uri, "y0c0ms/spidair", None);
+        let out = run_on_thread(update_args(true, to), config, Layout::for_home(home.path())).await;
+        assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        true
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_names_the_newer_release_and_writes_nothing() {
+        if ran_as_check_child(None).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
         assert!(!home.path().join(".local").exists(), "a check installs nothing");
+        let printed = printed_by_check("a_check_names_the_newer_release_and_writes_nothing", &server).await;
+        assert!(printed.contains("latest:  9.9.9"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_of_the_running_version_or_an_older_release_is_up_to_date() {
+        if ran_as_check_child(None).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -617,6 +646,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        let printed = printed_by_check(
+            "a_check_of_the_running_version_or_an_older_release_is_up_to_date",
+            &server,
+        )
+        .await;
+        let current = spidair_update::running_version();
+        assert!(
+            printed.contains(&format!("spidair {current} is up to date")),
+            "{printed}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +677,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_version_that_is_a_release_is_the_target_of_the_check() {
+        if ran_as_check_child(Some(Version::new(0, 0, 5))).await {
+            return;
+        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -652,6 +694,8 @@ mod tests {
         )
         .await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
+        let printed = printed_by_check("a_named_version_that_is_a_release_is_the_target_of_the_check", &server).await;
+        assert!(printed.contains("target:  0.0.5"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

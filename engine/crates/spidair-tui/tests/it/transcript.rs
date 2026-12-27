@@ -11,7 +11,7 @@ use spidair_tui::transcript::Transcript;
 use spidair_tui::{Component, Theme, Token};
 use spidair_types::{
     AgentEvent, AssistantEvent, AssistantMessage, BashExecutionMessage, BranchSummaryMessage, CompactionSummaryMessage,
-    ContentBlock, CustomMessage, Message, StopReason, ToolOutput, UserContent, UserMessage,
+    ContentBlock, CustomMessage, Message, StopReason, ToolCall, ToolOutput, UserContent, UserMessage,
 };
 
 const SESSION: &str = include_str!("../fixtures/pi-session.jsonl");
@@ -344,6 +344,7 @@ fn streamed_thinking_wraps_to_the_width_while_it_arrives() {
         },
         now,
     );
+    let (mut received, mut rows_while_behind) = (0, 0);
     for chunk in LONG_THINKING.as_bytes().chunks(11) {
         now += Duration::from_millis(30);
         let delta = std::str::from_utf8(chunk).unwrap().to_owned();
@@ -356,13 +357,20 @@ fn streamed_thinking_wraps_to_the_width_while_it_arrives() {
             },
             now,
         );
-        // Each frame is within the width, whatever has arrived so far.
+        received += chunk.iter().filter(|b| !b.is_ascii_whitespace()).count();
+        // A frame whose reveal is still behind what arrived: its rows are the wrapped ones too.
         let buf = draw(&mut t, 30, 40);
-        for y in 0..40 {
-            let row: String = (0..30).map(|x| buf[(x, y)].symbol()).collect();
-            assert!(row.chars().count() <= 30);
+        if letters(&buf).chars().count() < received {
+            let rows = (0..40)
+                .filter(|&y| buf[(1, y)].modifier.contains(Modifier::ITALIC))
+                .count();
+            rows_while_behind = rows_while_behind.max(rows);
         }
     }
+    assert!(
+        rows_while_behind > 1,
+        "thinking wraps while it streams: {rows_while_behind}"
+    );
     t.tick(now + Duration::from_secs(5));
     assert_wrapped(&draw(&mut t, 30, 40), LONG_THINKING, 30);
 }
@@ -476,7 +484,7 @@ fn tool_events() -> Vec<AgentEvent> {
         AgentEvent::MessageUpdate {
             assistant_message_event: AssistantEvent::ToolCallEnd {
                 content_index: 0,
-                tool_call: spidair_types::ToolCall::new("e1", "edit", json!({"path": "src/lib.rs"})),
+                tool_call: ToolCall::new("e1", "edit", json!({"path": "src/lib.rs"})),
             },
         },
         tool_end(
@@ -773,6 +781,24 @@ fn scrolled_view_survives_resize_and_shrinking_content() {
     assert!(empty.is_empty());
     assert_eq!(screen(empty, 30, 5), "");
     assert_eq!(empty.height(30), 0);
+    // Scrolled into an expanded result that then collapses to fewer rows than the anchor: back to the tail.
+    let mut long = users(1);
+    long.push(&bash("c1", "seq 20"), Instant::now());
+    long.push(&tool_end("c1", "bash", ToolOutput::text(numbered(20))), Instant::now());
+    long.set_tools_expanded(true);
+    screen(&mut long, 80, 8);
+    long.scroll_by(-3);
+    let before = screen(&mut long, 80, 8);
+    assert!(!long.is_at_bottom());
+    long.set_tools_expanded(false);
+    let shrunk = screen(&mut long, 80, 8);
+    assert!(
+        shrunk.contains("line 20"),
+        "the last screen, not an empty one: {shrunk}"
+    );
+    // The place is kept: with room below it again, the view is back there.
+    long.set_tools_expanded(true);
+    assert_eq!(screen(&mut long, 80, 8), before);
 }
 
 const BRIEF_PROMPT: &str = "open another diagram pls";
@@ -877,6 +903,9 @@ fn workspace_tag_mid_sentence_is_not_cut() {
     );
     let s = screen(&mut t, 80, 8);
     assert!(!s.contains("workspace brief"), "{s}");
+    for kept in ["what does <workspace>", "this mean", "</workspace>"] {
+        assert!(s.contains(kept), "{kept} is cut:\n{s}");
+    }
 }
 
 /// A finished bash call of `command` that answered `output`, drawn at 80 columns.
@@ -917,4 +946,89 @@ fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
     assert!(shown.contains("failed: green is only the pipe's exit code"), "{shown}");
     let shown = bash_shown("pytest | tail -3", ToolOutput::text("5 passed in 0.1s"));
     assert!(!shown.contains("pipe"), "{shown}");
+}
+
+/// A server may number the calls of each answer alike: the new call is its own block, with its own result.
+#[test]
+fn a_call_id_used_again_is_a_new_call() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    for (command, output) in [("echo one", "first result"), ("echo two", "second result")] {
+        t.push(&bash("a", command), now);
+        t.push(&tool_end("a", "bash", ToolOutput::text(output)), now);
+    }
+    let shown = body(&mut t, 80, 30);
+    for part in ["echo one", "first result", "echo two", "second result"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+}
+
+/// The first piece of a call may carry no id: the end of the call names the block that is there, and the screen is the
+/// one of a call that had its id from the start.
+#[test]
+fn a_call_that_starts_without_an_id_stays_one_block() {
+    let now = Instant::now();
+    let shown = |started_as: fn(&str) -> String| {
+        let mut t = Transcript::new();
+        let update = |assistant_message_event| AgentEvent::MessageUpdate {
+            assistant_message_event,
+        };
+        for (id, command) in [("x", "echo one"), ("y", "echo two")] {
+            t.push(
+                &update(AssistantEvent::ToolCallStart {
+                    content_index: 0,
+                    id: started_as(id),
+                    name: "bash".into(),
+                }),
+                now,
+            );
+            t.push(
+                &update(AssistantEvent::ToolCallEnd {
+                    content_index: 0,
+                    tool_call: ToolCall::new(id, "bash", json!({ "command": command })),
+                }),
+                now,
+            );
+            t.push(&assistant_end(Vec::new(), StopReason::ToolUse, None), now);
+            t.push(&bash(id, command), now);
+            t.push(&tool_end(id, "bash", ToolOutput::text(format!("ran {command}"))), now);
+        }
+        body(&mut t, 80, 30)
+    };
+    let with_ids = shown(str::to_owned);
+    assert!(
+        with_ids.contains("ran echo one") && with_ids.contains("ran echo two"),
+        "{with_ids}"
+    );
+    assert_eq!(shown(|_| String::new()), with_ids);
+}
+
+/// A call shows as soon as it starts to stream; a resumed conversation, which has no stream, gives a repeated id a block
+/// of its own too.
+#[test]
+fn a_call_is_drawn_from_its_start_and_from_a_saved_message() {
+    let now = Instant::now();
+    let mut t = Transcript::new();
+    t.push(
+        &AgentEvent::MessageUpdate {
+            assistant_message_event: AssistantEvent::ToolCallStart {
+                content_index: 0,
+                id: "s".into(),
+                name: "bash".into(),
+            },
+        },
+        now,
+    );
+    assert!(body(&mut t, 80, 30).contains("bash"), "the call is on screen");
+
+    let mut t = Transcript::new();
+    for (command, output) in [("echo one", "first result"), ("echo two", "second result")] {
+        let call = ContentBlock::ToolCall(ToolCall::new("a", "bash", json!({ "command": command })));
+        t.push(&assistant_end(vec![call], StopReason::ToolUse, None), now);
+        t.push(&tool_end("a", "bash", ToolOutput::text(output)), now);
+    }
+    let shown = body(&mut t, 80, 30);
+    for part in ["echo one", "first result", "echo two", "second result"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
 }

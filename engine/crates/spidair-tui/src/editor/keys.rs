@@ -282,7 +282,7 @@ impl Editor {
 }
 
 /// A pasted text as the prompt holds it: line ends normalised, tabs as four spaces, control characters dropped.
-pub(super) fn clean_paste(raw: &str) -> String {
+pub(crate) fn clean_paste(raw: &str) -> String {
     raw.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\t', "    ")

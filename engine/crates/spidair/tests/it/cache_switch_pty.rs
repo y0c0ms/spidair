@@ -106,7 +106,7 @@ fn a_model_switch_warns_at_the_switch_with_the_reread_tokens_and_dollars() {
 #[test]
 fn a_thinking_change_before_any_request_applies_at_the_next_request_without_a_question() {
     // No request of the session has fixed the effort yet, so nothing is cached: the change costs nothing and is not asked.
-    let h = Harness::new(vec![]);
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
     price_models(&h, true);
     let session = recent_session(&h, 50_100);
     let mut term = spawn_on(&h, &session, &[]);
@@ -117,7 +117,10 @@ fn a_thinking_change_before_any_request_applies_at_the_next_request_without_a_qu
     assert!(text.contains("applies from your next request"), "{text}");
     assert!(!text.contains("Switch now"), "no question: {text}");
     assert!(!text.contains("busted"), "no cache warning: {text}");
-    assert!(h.mock.requests().is_empty(), "no request was sent");
+    assert!(h.mock.requests().is_empty(), "no request was sent by the change");
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(thinking_of(&requests[0])["budget_tokens"], 2048, "low");
 }
 
 /// The `anthropic` models of `price_models`, and the model of `reasoning`: `native` marks the model as one that takes
@@ -307,7 +310,8 @@ fn a_resumed_session_whose_settings_changed_asks_before_it_sends_and_not_now_kee
     let session = answered_session(&h, "resume-ask", 40_000, 10_000, None);
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for(MODEL);
-    term.type_line("hi");
+    // A prompt that no other text on the screen or in the session contains.
+    term.type_line("zebra quokka");
     term.wait_for("Not now");
     let text = flat(&term);
     assert!(text.contains("This build's fixed request settings differ"), "{text}");
@@ -318,9 +322,20 @@ fn a_resumed_session_whose_settings_changed_asks_before_it_sends_and_not_now_kee
     term.wait_settled(std::time::Duration::from_millis(400));
     assert!(h.mock.requests().is_empty(), "Not now sends nothing");
     assert!(
-        term.screen().contains("hi"),
-        "the prompt is back in the editor:\n{}",
+        !term.screen().contains("Go ahead"),
+        "the question is closed:\n{}",
         term.screen()
+    );
+    // Enter alone sends what the editor holds.
+    term.send(ENTER);
+    term.wait_for("Go ahead");
+    term.send(ENTER);
+    let requests = wait_for_requests(&h.mock, 1);
+    // The last message of the request is the effort marker, not the prompt.
+    let sent = sent_texts(&requests[0]);
+    assert!(
+        sent.contains("zebra quokka"),
+        "the prompt was back in the editor: {sent}"
     );
 }
 
@@ -369,20 +384,35 @@ fn wait_for_session_text(session: &Path, text: &str) {
 
 #[test]
 fn a_model_switch_is_not_told_to_the_agent_as_a_cache_bust() {
-    let h = Harness::new(vec![Reply::Text("one".into()), Reply::Text("two".into())]);
+    let h = Harness::new(vec![
+        Reply::Text("alpha-reply".into()),
+        Reply::Text("beta-reply".into()),
+        Reply::Text("gamma-reply".into()),
+    ]);
     price_models(&h, false);
     let session = recent_session(&h, 50_100);
     let mut term = spawn_on(&h, &session, &[]);
+    // A request before the switch: without one there is no cache that the switch could bust.
+    term.wait_for(MODEL);
+    term.type_line("first");
+    wait_for_requests(&h.mock, 1);
+    term.wait_for("alpha-reply");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    h.mock.expect_bust("the model switch");
     switch_to_alt_model(&mut term);
     term.type_line("hi");
-    wait_for_requests(&h.mock, 1);
-    term.wait_for("one");
+    wait_for_requests(&h.mock, 2);
+    // The bust of the request itself (the warning at the switch reads "busted by the switch").
+    term.wait_for("will be busted:");
+    term.wait_for("beta-reply");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    // A notice for the agent rides on the request after the busted one.
     term.type_line("again");
-    let requests = wait_for_requests(&h.mock, 2);
+    let requests = wait_for_requests(&h.mock, 3);
     assert!(
-        !sent_texts(&requests[1]).contains("[engine notice]"),
+        !sent_texts(&requests[2]).contains("[engine notice]"),
         "the switch is on the screen only: {}",
-        sent_texts(&requests[1])
+        sent_texts(&requests[2])
     );
 }
 
@@ -558,8 +588,13 @@ fn a_model_switched_just_before_quitting_is_sent_its_own_level_after_the_resume(
             json!({"type": "model_change", "provider": "anthropic", "modelId": ALT}),
         ],
     );
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for("an earlier answer");
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(requests[0]["model"], ALT, "the model switched to");
     assert_eq!(
-        resumed_budget(&h, &session),
+        thinking_of(&requests[0])["budget_tokens"],
         2048,
         "the first model's medium does not bind the second"
     );

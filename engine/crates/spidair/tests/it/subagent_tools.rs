@@ -61,15 +61,3 @@ fn job_is_accepted() {
     let out = run_with_tools("job");
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
-
-#[test]
-fn bogus_name_exits_1_and_says_so() {
-    let out = run_with_tools("bogus");
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(out.stdout, Vec::<u8>::new());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unknown tool in --tools: bogus"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}

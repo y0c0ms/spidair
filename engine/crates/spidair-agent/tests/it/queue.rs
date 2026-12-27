@@ -2,6 +2,7 @@
 //! aborted run never shows it as its own turn (the UI sends it as the next run). `QueueUpdate` reports the queues.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::{Mock, Reply, agent, call, calls, drain, text, until};
 use serde_json::json;
@@ -152,7 +153,7 @@ async fn a_notice_never_causes_a_request_and_rides_on_the_next_one() {
     agent.wait_idle().await;
     agent.notice(UserMessage::new("NOTICE-1"));
     // The agent stays idle: nothing asks the model for the notice alone.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(agent.is_idle());
     assert_eq!(mock.count(), 1, "the notice caused no request");
     agent.start(UserMessage::new("again"));
@@ -196,7 +197,7 @@ async fn a_notice_during_a_run_joins_its_next_turn_only_when_there_is_one() {
         "a notice during a tool call joins the run's next turn"
     );
     agent.notice(UserMessage::new("NOTICE-3"));
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(mock.count(), 2, "a notice after the run ends starts nothing");
 }
 
@@ -280,8 +281,8 @@ async fn esc_sends_the_queued_steer_when_the_blocked_tool_is_abandoned() {
     entered.notified().await;
     agent.steer(UserMessage::new("try again"));
     let sent = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        agent.abort_and_send_queued(std::time::Duration::from_secs(1), UserMessage::new),
+        Duration::from_secs(1),
+        agent.abort_and_send_queued(Duration::from_secs(1), UserMessage::new),
     )
     .await
     .expect("the turn ends within 1 s of Esc");
@@ -305,7 +306,7 @@ async fn esc_keeps_the_queued_steer_when_the_run_cannot_stop() {
     entered.notified().await;
     agent.steer(UserMessage::new("try again"));
     let sent = agent
-        .abort_and_send_queued(std::time::Duration::from_millis(300), UserMessage::new)
+        .abort_and_send_queued(Duration::from_millis(300), UserMessage::new)
         .await;
     assert!(!sent, "the run did not end, so nothing is sent");
     let (steering, _) = agent.clear_queues();
@@ -335,7 +336,7 @@ async fn a_steer_queued_during_the_final_answer_is_sent_when_the_run_ends() {
     let agent = agent(&mock);
     agent.start(UserMessage::new("hi"));
     while mock.count() < 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     agent.steer(UserMessage::new("late"));
     release.notify_one();
@@ -358,7 +359,7 @@ async fn a_steer_queued_during_a_failed_run_starts_the_next_run() {
     let mut events = agent.subscribe();
     agent.start(UserMessage::new("hi"));
     while mock.count() < 1 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     agent.steer(UserMessage::new("queued after the error"));
     release.notify_one();
@@ -514,7 +515,7 @@ async fn esc_after_a_shutdown_keeps_the_queued_message() {
     agent.shutdown().await;
     agent.steer(UserMessage::new("typed too late"));
     let sent = agent
-        .abort_and_send_queued(std::time::Duration::from_secs(5), UserMessage::new)
+        .abort_and_send_queued(Duration::from_secs(5), UserMessage::new)
         .await;
     assert!(!sent, "no run starts any more");
     assert_eq!(mock.count(), 0);
@@ -605,6 +606,51 @@ async fn esc_while_a_failed_run_ends_leaves_the_queued_message_queued() {
     agent.wait_idle().await;
     assert_eq!(mock.count(), 1, "no request after Esc");
     assert_eq!(agent.clear_queues().0, ["queued"]);
+}
+
+/// Esc and Alt+Up take the typed messages back or send them now. A hidden message that waited with them (the notice of
+/// loaded tools, a skill's text) is not lost on the way: the model still gets it, once.
+#[tokio::test]
+async fn esc_and_alt_up_keep_the_hidden_messages_of_the_queue() {
+    let hidden = |text: &str| spidair_types::CustomMessage {
+        custom_type: "lazy_tools".into(),
+        content: spidair_types::UserContent::Text(text.into()),
+        ..spidair_types::CustomMessage::default()
+    };
+    let mock = Mock::new(Vec::new());
+    let agent = agent(&mock);
+    let sent = |i: usize| format!("{:?}", mock.request(i).messages);
+    let count = |text: &str, i: usize| sent(i).matches(text).count();
+
+    agent.steer(Message::Custom(hidden("notice one")));
+    agent.steer(UserMessage::new("typed one"));
+    assert_eq!(agent.clear_queues(), (vec!["typed one".to_owned()], Vec::new()));
+    agent.prompt(UserMessage::new("next")).await;
+    assert_eq!(count("notice one", 0), 1, "{}", sent(0));
+    assert_eq!(count("typed one", 0), 0);
+
+    agent.steer(Message::Custom(hidden("notice two")));
+    agent.follow_up(UserMessage::new("typed two"));
+    assert!(
+        agent
+            .abort_and_send_queued(Duration::from_secs(5), UserMessage::new)
+            .await
+    );
+    agent.wait_idle().await;
+    assert_eq!((count("notice two", 1), count("typed two", 1)), (1, 1), "{}", sent(1));
+
+    // Only a hidden message: no turn of its own, and the queue shows nothing.
+    agent.steer(Message::Custom(hidden("notice three")));
+    let mut events = agent.subscribe();
+    assert!(
+        agent
+            .abort_and_send_queued(Duration::from_secs(5), UserMessage::new)
+            .await
+    );
+    assert!(!drain(&mut events).is_empty(), "the empty queue is told");
+    assert_eq!(mock.count(), 2);
+    agent.prompt(UserMessage::new("last")).await;
+    assert_eq!(count("notice three", 2), 1, "{}", sent(2));
 }
 
 /// The new engine shows what it was handed, so the old one's queue line has to go, whichever queue held the message.

@@ -36,7 +36,8 @@ const CONTENT_PATTERNS: [&str; 6] = [
     r"sk-[A-Za-z0-9_-]{20,}",
     r"ghp_[A-Za-z0-9]{36}",
     r"xox[baprs]-",
-    r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}",
+    // A name may go on (`AWS_SECRET_ACCESS_KEY=`) and, in JSON, ends in a quote (`"password": "…"`).
+    r#"(?i)(api[_-]?key|secret|token|password)([_-][A-Za-z0-9]+)*["']?\s*[:=]\s*\S{8,}"#,
 ];
 
 /// True for a path that looks like it holds secrets (see the module doc). Matches on the basename and on `/proc`.

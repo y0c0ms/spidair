@@ -4,7 +4,7 @@
 //! the Board says so and reads it again. The card's file is the only copy of its state; nothing else is written here.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use spidair_types::{replace_file, temp_beside};
@@ -126,7 +126,7 @@ fn edit_card(path: &Path, expected: u64, edit: impl FnOnce(&str) -> String) -> R
     }
     // The name ends in `.tmp`, so a scan that runs meanwhile does not read it as a card.
     let tmp = temp_beside(path);
-    fs::write(&tmp, edit(&text))?;
+    spidair_types::create_like(&tmp, path)?.write_all(edit(&text).as_bytes())?;
     replace_file(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
@@ -184,6 +184,30 @@ pub(super) fn rank_card(path: &Path, expected: u64, rank: u32) -> Result<(), Wri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_card_keeps_its_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.md");
+        fs::write(&path, CARD).unwrap();
+        set_mode(&path, 0o600);
+        edit_card(&path, digest(CARD), |text| set_status(text, Row::Approved)).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("status: approved"));
+        assert_eq!(mode(&path), 0o600);
+    }
 
     const CARD: &str = "# Update shlex\n\nstatus: backlog\nsummary: failed at budget\nbranch: deps/shlex\n\n## Failure\n```\nx\n```\n\n## History\n- 2026-12-19 created\n\n## Answers\n";
 

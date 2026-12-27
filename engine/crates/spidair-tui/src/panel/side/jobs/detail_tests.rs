@@ -34,6 +34,7 @@ fn job_row(id: &str, command: &str) -> Row {
         counts: (0, 0),
         pid: None,
         exit_code: None,
+        parent: None,
     }
 }
 

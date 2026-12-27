@@ -22,6 +22,10 @@ impl Session {
         };
         let entries = self.load(&self.path_to(leaf))?;
         let mut branch = Session::create_with(dir, Path::new(self.cwd()), Some(self.path().display().to_string()))?;
+        // The branch records the folder of its source, so it also says where that folder came from.
+        if let Some(tool) = Session::imported_from(self.path())? {
+            branch.mark_imported(&tool)?;
+        }
         for entry in without_labels(entries)? {
             // The entries keep their ids and parents: the closure returns each one as it is.
             branch.append(move |_, _, _| entry)?;
@@ -84,6 +88,45 @@ mod tests {
             .map(|e| e.id().to_owned())
             .collect();
         assert_eq!(copied, original);
+    }
+
+    /// An imported session is one by its header, or by an answer anywhere in it (what older builds wrote). Its branches are too,
+    /// also one that is cut before the first answer; text that only quotes the mark is not a mark.
+    #[test]
+    fn a_session_says_which_tool_it_came_from_and_so_do_its_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut own = Session::create(dir.path(), dir.path()).unwrap();
+        let quoted = r#"{"importedFrom":"claude"}"#;
+        let first = own.append_message(Message::User(UserMessage::new(quoted))).unwrap();
+        own.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        assert_eq!(Session::imported_from(own.path()).unwrap(), None);
+        let branch = own.branch_to_new_file(dir.path(), Some(&first)).unwrap();
+        assert_eq!(Session::imported_from(branch.path()).unwrap(), None);
+
+        let text = std::fs::read_to_string(own.path()).unwrap();
+        let (header, entries) = text.split_once('\n').unwrap();
+        let mut marked: serde_json::Value = serde_json::from_str(header).unwrap();
+        marked["importedFrom"] = "omp".into();
+        let by_header = dir.path().join("by-header.jsonl");
+        std::fs::write(&by_header, format!("{marked}\n{entries}")).unwrap();
+        let answer = serde_json::json!({"type": "message", "id": "zz", "parentId": first, "timestamp": "2026-12-20T10:00:00.000Z",
+            "message": {"role": "assistant", "content": [], "api": "a", "provider": "p", "model": "m", "stopReason": "stop",
+                "timestamp": 1, "importedFrom": "claude"}});
+        let by_answer = dir.path().join("by-answer.jsonl");
+        std::fs::write(&by_answer, format!("{text}{answer}\n")).unwrap();
+        for (file, tool) in [(by_header, "omp"), (by_answer, "claude")] {
+            assert_eq!(Session::imported_from(&file).unwrap().as_deref(), Some(tool));
+            let session = Session::open(&file).unwrap();
+            for leaf in [Some(first.as_str()), None] {
+                let branch = session.branch_to_new_file(dir.path(), leaf).unwrap();
+                assert_eq!(
+                    Session::imported_from(branch.path()).unwrap().as_deref(),
+                    Some(tool),
+                    "{leaf:?}"
+                );
+            }
+        }
+        assert!(Session::imported_from(&dir.path().join("none.jsonl")).is_err());
     }
 
     #[test]

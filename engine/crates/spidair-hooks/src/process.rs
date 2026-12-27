@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,8 @@ use spidair_proctree::ProcessTree;
 
 /// Most output kept per stream; the rest is read and dropped, so a chatty hook never blocks on a full pipe.
 const CAP: usize = 64 * 1024;
-/// How long the output is awaited after the command ended (a stray grandchild cannot hold the pipes for long).
+/// How long the end of the output is awaited after the command ended: a program it left behind can hold a pipe open for as long
+/// as it runs. What was read until then is kept.
 const DRAIN: Duration = Duration::from_secs(1);
 /// How often the deadline is checked.
 const POLL: Duration = Duration::from_millis(10);
@@ -22,12 +23,21 @@ const POLL: Duration = Duration::from_millis(10);
 pub(crate) struct Finished {
     /// The exit status; `None` when the command was killed by a signal or could not be waited for.
     pub(crate) status: Option<ExitStatus>,
-    /// Stdout, up to [`CAP`] bytes.
-    pub(crate) stdout: Vec<u8>,
-    /// Stderr, up to [`CAP`] bytes.
-    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout: Captured,
+    pub(crate) stderr: Captured,
     /// True when the deadline passed and the command was killed.
     pub(crate) timed_out: bool,
+}
+
+/// What was read of one stream.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Captured {
+    /// Up to [`CAP`] bytes.
+    pub(crate) bytes: Vec<u8>,
+    /// More than [`CAP`] bytes came: the rest is not in `bytes`.
+    pub(crate) cut: bool,
+    /// The stream reached its end. False when a program the command left behind still holds it open.
+    pub(crate) closed: bool,
 }
 
 /// Runs `command` through the platform shell in `cwd` with `input` on stdin, for at most `timeout`.
@@ -64,37 +74,49 @@ pub(crate) fn run(command: &str, cwd: &Path, input: &[u8], timeout: Duration) ->
     };
     // Whatever is left of the group (a backgrounded grandchild) goes too, so the pipes close.
     platform::kill_tree(&mut child, &tree);
+    let until = Instant::now() + DRAIN;
     Ok(Finished {
         status,
-        stdout: collect(stdout),
-        stderr: collect(stderr),
+        stdout: collect(stdout, until),
+        stderr: collect(stderr, until),
         timed_out,
     })
 }
 
-/// Reads `pipe` on its own thread; the result arrives on the returned channel once the pipe closes.
-fn capture(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
+/// Reads `pipe` on its own thread into the returned buffer, which holds what was read so far at any moment.
+fn capture(mut pipe: impl Read + Send + 'static) -> Arc<Mutex<Captured>> {
+    let shared = Arc::new(Mutex::new(Captured::default()));
+    let sink = Arc::clone(&shared);
     thread::spawn(move || {
-        let mut kept = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = CAP - kept.len();
-                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                    let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    let room = CAP - kept.bytes.len();
+                    kept.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                    kept.cut |= n > room;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
-        let _ = tx.send(kept);
+        sink.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
     });
-    rx
+    shared
 }
 
-/// The captured bytes, or nothing when the stream was not piped or did not close in time.
-fn collect(rx: Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
-    rx.and_then(|rx| rx.recv_timeout(DRAIN).ok()).unwrap_or_default()
+/// What was read of the stream by its end, or by `until` when it is still open then.
+fn collect(stream: Option<Arc<Mutex<Captured>>>, until: Instant) -> Captured {
+    let Some(stream) = stream else {
+        return Captured::default();
+    };
+    loop {
+        let kept = stream.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if kept.closed || Instant::now() >= until {
+            return kept;
+        }
+        thread::sleep(POLL);
+    }
 }

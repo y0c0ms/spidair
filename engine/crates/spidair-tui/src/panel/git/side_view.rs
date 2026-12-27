@@ -185,9 +185,20 @@ const BRANCH_KEYS: &[KeyHelp] = &[
         key: "r",
         action: "reload",
     },
+];
+/// The keys the branch picker answers while `B` has it open; any other character filters.
+const PICKER_KEYS: &[KeyHelp] = &[
     KeyHelp {
         key: "esc",
         action: "close",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "check out",
+    },
+    KeyHelp {
+        key: "type",
+        action: "filter",
     },
 ];
 
@@ -268,18 +279,7 @@ impl SideView for GitView {
         if self.typing {
             return self.typing_key(key);
         }
-        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => self.leave(),
-            KeyCode::Down => self.move_cursor(true),
-            KeyCode::Up => self.move_cursor(false),
-            KeyCode::Enter => self.enter(),
-            KeyCode::Home => self.jump_cursor(true),
-            KeyCode::End => self.jump_cursor(false),
-            KeyCode::Char(' ') => self.act_on_cursor(),
-            KeyCode::Char(c) if plain => self.char_key(c),
-            _ => false,
-        }
+        self.list_key(key)
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
@@ -331,6 +331,7 @@ impl SideView for GitView {
                     self.last_click = None;
                     return match row {
                         Row::Branch(_) => self.switch_branch(),
+                        Row::NewBranch | Row::Pick(_) => self.pick(),
                         _ => self.enter(),
                     };
                 }
@@ -374,7 +375,9 @@ impl SideView for GitView {
     }
 
     fn key_help(&self) -> &'static [KeyHelp] {
-        if self.outside.is_some() {
+        if self.picker.is_some() {
+            PICKER_KEYS
+        } else if self.outside.is_some() {
             OUTSIDE_KEYS
         } else if self.repo_list_open {
             REPO_LIST_KEYS
@@ -458,6 +461,23 @@ impl SideView for GitView {
 }
 
 impl GitView {
+    /// A key of the shown list. Its keys are its own where they have nothing to do too (see [`GitView::char_key`]).
+    fn list_key(&mut self, key: KeyEvent) -> bool {
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT));
+        match key.code {
+            KeyCode::Esc => return self.leave(),
+            KeyCode::Char(' ') if plain => self.act_on_cursor(),
+            KeyCode::Char(c) if plain => return self.char_key(c),
+            KeyCode::Down => self.move_cursor(true),
+            KeyCode::Up => self.move_cursor(false),
+            KeyCode::Enter => self.enter(),
+            KeyCode::Home => self.jump_cursor(true),
+            KeyCode::End => self.jump_cursor(false),
+            _ => return false,
+        };
+        true
+    }
+
     /// The mouse over the commit box's top rule: a press takes the drag that sets the box's height from the pointer, and
     /// the drag and its release are the rule's. `None` for any other event.
     fn box_mouse(&mut self, ev: MouseEvent) -> Option<bool> {

@@ -1410,6 +1410,8 @@ impl FilesView {
     /// `/`, and `ctrl+p` from anywhere: the search field takes the keys, with the query it had.
     pub fn focus_search(&mut self) {
         self.search_from_prompt = false;
+        // A roots menu would stay on screen: the typing would go to a list nobody sees, and Enter would open its row.
+        self.close_menu();
         self.focus = Focus::Search;
         self.error = None;
         self.pressed = None;
@@ -1485,10 +1487,21 @@ impl FilesView {
             .min()
     }
 
-    /// Takes what the workers sent since the last frame. Called first by [`SideView::render`] and
-    /// [`SideView::on_key`], and never waits: a channel that is empty is done for this frame. True when the
-    /// name search's matches or the change list changed, or the drives or a root's folder answered and the roots were built again.
+    /// Takes what the workers sent since the last frame, the answers that change the roots row included. Called first by
+    /// [`SideView::render`] and [`FilesView::tick`]. True when the name search's matches or the change list changed, or the
+    /// drives or a root's folder answered and the roots were built again.
     fn pump(&mut self, now: Instant) -> bool {
+        let read = self.pump_reads(now);
+        let answered = self.folders.pump(now);
+        if answered {
+            self.build_roots(false);
+        }
+        self.pump_drives() || read || answered
+    }
+
+    /// The part of [`FilesView::pump`] a key or a click calls first. It leaves the roots row as the last frame drew it: the
+    /// button a digit or a click means is the one on the screen. Never waits: a channel that is empty is done.
+    fn pump_reads(&mut self, now: Instant) -> bool {
         self.clock = now;
         for _ in 0..DRAIN_MAX {
             let Ok(read) = self.rx.try_recv() else { break };
@@ -1499,11 +1512,7 @@ impl FilesView {
         let names = self.pump_names();
         self.pump_search();
         let scanned = self.pump_scans();
-        let answered = self.folders.pump(now);
-        if answered {
-            self.build_roots(false);
-        }
-        self.pump_drives() || names || scanned || answered
+        names || scanned
     }
 
     /// The drives the probe read, once they have all answered (see [`roots::probe_drives`]): they become the filesystem
@@ -1605,7 +1614,7 @@ impl SideView for FilesView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
-        self.pump(self.clock);
+        self.pump_reads(self.clock);
         self.already_pinned = false;
         // `alt+p` pins the folder shown from anywhere in the tab: the search field takes `+` as text, not this.
         if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::ALT {
@@ -1624,7 +1633,7 @@ impl SideView for FilesView {
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
-        self.pump(self.clock);
+        self.pump_reads(self.clock);
         let rows = isize::from(wheel.rows);
         match ev.kind {
             MouseEventKind::ScrollUp => self.wheel(-rows),

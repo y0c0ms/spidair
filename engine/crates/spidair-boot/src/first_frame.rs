@@ -232,6 +232,10 @@ mod tests {
             let first = drawn(&frame, area);
             assert!(first == drawn(&welcome_in(tier), area), "{tier:?} at {area}");
             let before = kept(&frame);
+            assert!(
+                tier != GlyphTier::Nerd || before.is_some(),
+                "the spider is kept at {area}"
+            );
             assert!(first == drawn(&frame, area), "{tier:?} at {area}, again");
             assert_eq!(kept(&frame), before, "the second frame copies the first one's spider");
         }

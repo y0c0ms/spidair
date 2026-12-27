@@ -239,6 +239,14 @@ impl AskDialog {
         if !tab.checked.remove(&index) {
             tab.checked.insert(index);
         }
+        self.sync_multi();
+    }
+
+    /// The answer of a multi-select question follows what is checked and typed now.
+    fn sync_multi(&mut self) {
+        if !self.is_multi_select() {
+            return;
+        }
         let selected = self.checked_labels();
         let text = self.draft_text();
         if selected.is_empty() && text.is_none() {
@@ -347,6 +355,10 @@ impl AskDialog {
             KeyCode::End => self.tab_mut().draft.end(),
             _ => return Handled::Ignored,
         }
+        // A key that changes the text changes the answer: leaving the row by an arrow records nothing otherwise.
+        if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete) {
+            self.sync_multi();
+        }
         Handled::Consumed
     }
 
@@ -404,6 +416,7 @@ impl Component for AskDialog {
             return Handled::Ignored;
         }
         self.tab_mut().draft.paste(text);
+        self.sync_multi();
         Handled::Consumed
     }
 
@@ -771,5 +784,47 @@ mod tests {
         assert_eq!(d.choice, 1);
         d.handle_mouse(mouse(down, 5, cancel));
         assert_eq!(d.outcome(), Some(DialogOutcome::Cancelled));
+    }
+
+    /// Typed text is part of the answer however the row is left, and goes from it when it is cleared.
+    #[test]
+    fn the_typed_text_of_a_multi_select_question_follows_the_answer() {
+        let mut d = two_questions();
+        let answer = |d: &AskDialog| {
+            d.tabs[1]
+                .answer
+                .as_ref()
+                .map(|a| (a.answer.clone(), a.selected.clone()))
+        };
+        press(
+            &mut d,
+            &[
+                key(KeyCode::Right),
+                ch('1'),
+                ch('3'),
+                ch('s'),
+                ch('3'),
+                key(KeyCode::Up),
+            ],
+        );
+        assert_eq!(answer(&d), Some((Some("s3".into()), vec!["disk".into()])));
+        press(&mut d, &[key(KeyCode::Down), key(KeyCode::Backspace)]);
+        assert_eq!(answer(&d), Some((Some("s".into()), vec!["disk".into()])));
+        press(&mut d, &[key(KeyCode::Home), key(KeyCode::Delete)]);
+        assert_eq!(
+            answer(&d),
+            Some((None, vec!["disk".into()])),
+            "nothing typed, one checked"
+        );
+        d.handle_paste("tape");
+        assert_eq!(answer(&d), Some((Some("tape".into()), vec!["disk".into()])));
+        press(&mut d, &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)]);
+        assert_eq!(answer(&d), Some((None, vec!["disk".into()])));
+        // Unchecking the last one unanswers it.
+        press(&mut d, &[key(KeyCode::Up), key(KeyCode::Up), ch(' ')]);
+        assert_eq!(answer(&d), None);
+        // Typed text in a single-select question is no answer until Enter.
+        press(&mut d, &[key(KeyCode::Left), ch('3'), ch('x')]);
+        assert!(d.tabs[0].answer.is_none());
     }
 }

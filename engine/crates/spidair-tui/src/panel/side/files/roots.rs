@@ -459,6 +459,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let session = dir(tmp.path(), "s");
         let other = dir(tmp.path(), "o");
+        let ext = dir(tmp.path(), "ext");
         let roots = build(&Sources {
             session: &session,
             repo: None,
@@ -466,12 +467,15 @@ mod tests {
             home: None,
             filesystem: &[],
             pins: std::slice::from_ref(&session),
-            extensions: &[],
+            extensions: &[ExtensionRoot {
+                label: "dash".to_owned(),
+                path: ext,
+            }],
             view: Some(other.as_path()),
         });
         let kinds: Vec<Kind> = roots.iter().map(|r| r.kind).collect();
-        assert_eq!(kinds, [Kind::Session, Kind::Pin, Kind::View]);
-        assert_eq!(roots[2].label, "o");
+        assert_eq!(kinds, [Kind::Session, Kind::Pin, Kind::Extension, Kind::View]);
+        assert_eq!(roots[3].label, "o");
     }
 
     #[test]

@@ -74,8 +74,9 @@ mod procfs {
         after.split_whitespace().nth(1)?.parse().ok()
     }
 
-    /// The pids of the children of `pid` whose command name is `name`.
+    /// The pids of the children of `pid` whose command name is `name`. The kernel cuts the command name to 15 bytes.
     pub(super) fn children_named(pid: u32, name: &str) -> Vec<u32> {
+        let comm_name = &name[..name.len().min(15)];
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
@@ -84,7 +85,7 @@ mod procfs {
             .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
             .filter(|&child| proc_stat_ppid(child) == Some(pid))
             .filter(|&child| {
-                std::fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|comm| comm.trim() == name)
+                std::fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|comm| comm.trim() == comm_name)
             })
             .collect()
     }
@@ -159,4 +160,14 @@ fn vm190_idle_with_voice_off() {
     let mut engine = procfs::Engine::start();
     engine.settle();
     procfs::assert_idle(engine.pid, "voice off, started");
+
+    // The control: a child of this process with the helper's name is found, so the empty list above means something.
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join(procfs::HELPER);
+    std::os::unix::fs::symlink("/bin/sleep", &helper).unwrap();
+    let mut child = std::process::Command::new(&helper).arg("10").spawn().unwrap();
+    let found = procfs::children_named(std::process::id(), procfs::HELPER);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(found, [child.id()], "a child named {} is seen", procfs::HELPER);
 }

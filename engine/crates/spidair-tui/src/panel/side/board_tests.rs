@@ -95,7 +95,9 @@ fn a_shown_board_reads_the_cards_into_their_rows_and_skips_the_rest() {
         ("2026-12-18-old.md", "# No status here\n".to_owned()),
         ("2026-12-17-merged.md", card("done", "merged")),
     ]);
-    let board = shown(dir.path(), Instant::now());
+    let mut board = shown(dir.path(), Instant::now());
+    // These cards have fixed dates: the old done ones show too.
+    board.old.shown = true;
     assert_eq!(titles(&board, Row::Backlog), ["2026-12-20-dep"]);
     assert_eq!(titles(&board, Row::Review), ["2026-12-19-review"]);
     assert_eq!(titles(&board, Row::Done), ["2026-12-17-merged"]);
@@ -163,17 +165,28 @@ fn a_card_is_marked_unsaved_while_git_sees_a_change_to_it() {
 #[test]
 fn left_and_right_select_in_the_row_and_scroll_it() {
     let files: Vec<(String, String)> = (0..30)
-        .map(|i| (format!("2026-12-{:02}-done-{i:02}.md", 1 + i % 28), card("done", "d")))
+        .map(|i| {
+            let name = format!("2026-12-{:02}-done-{i:02}.md", 1 + i % 28);
+            (name, card("done", &format!("item-{i:02}")))
+        })
         .collect();
     let refs: Vec<(&str, String)> = files.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
     let dir = repo(&refs);
     let mut board = shown(dir.path(), Instant::now());
+    // These cards have fixed dates: the old done ones show too.
+    board.old.shown = true;
     assert_eq!(titles(&board, Row::Done).len(), 30, "the Done row has no limit");
     board.on_key(key(KeyCode::Down));
     for _ in 0..25 {
         assert!(board.on_key(key(KeyCode::Right)));
     }
     assert_eq!(board.cursor(), Cursor { row: 6, index: 25 });
+    // Newest id first: days 28 down to 3 hold one card each, so the 26th card is day 3's, number 2.
+    let drawn = lines(&mut board).join("\n");
+    assert!(
+        drawn.contains("item-02"),
+        "the row scrolled to the selected card:\n{drawn}"
+    );
     board.on_key(key(KeyCode::Left));
     assert_eq!(board.cursor().index, 24);
     board.on_key(key(KeyCode::Left));
@@ -333,6 +346,10 @@ fn a_card_shows_its_title_and_the_board_marks_an_empty_board_quietly() {
 #[test]
 fn a_board_outside_a_repository_has_no_cards_and_no_error() {
     let dir = tempfile::tempdir().expect("a temp dir");
+    // A card is there to be read, but the folder is no repository.
+    let changes = dir.path().join(CHANGES_DIR);
+    fs::create_dir_all(&changes).expect("the changes folder");
+    fs::write(changes.join("2026-12-20-a.md"), card("backlog", "a")).expect("a card");
     let board = shown(dir.path(), Instant::now());
     assert_eq!(board.cards().len(), 0);
 }
@@ -934,14 +951,14 @@ fn an_empty_board_says_why_under_its_rows_when_there_is_a_line_for_it() {
     let dir = repo(&[]);
     let mut board = shown(dir.path(), Instant::now());
     let ten = draw_at(&mut board, 100, 10);
-    assert!(ten[9].starts_with("No cards here."), "{ten:?}");
+    assert!(ten[9].starts_with("no cards yet"), "{ten:?}");
     assert!(!ten.iter().any(|l| l.contains("Drag a card")));
     let nine = draw_at(&mut board, 100, 9);
-    assert!(!nine.iter().any(|l| l.contains("No cards here.")), "{nine:?}");
+    assert!(!nine.iter().any(|l| l.contains("no cards yet")), "{nine:?}");
     // Higher than its seven rows of four lines: under them, wherever the panel ends.
     for height in 30..60 {
         let tall = draw_at(&mut board, 100, height);
-        assert!(tall[29].starts_with("No cards here."), "{height}: {tall:?}");
+        assert!(tall[29].starts_with("no cards yet"), "{height}: {tall:?}");
     }
 }
 
@@ -1038,7 +1055,7 @@ fn a_scan_runs_beside_the_screen_and_the_board_says_that_it_reads() {
     board.set_cwd(empty.path().to_path_buf());
     assert!(draw_at(&mut board, 100, 10).join("\n").contains("Reading the cards"));
     assert!(rescan(&mut board, now), "the note changes");
-    assert!(draw_at(&mut board, 100, 10).join("\n").contains("No cards here"));
+    assert!(draw_at(&mut board, 100, 10).join("\n").contains("no cards yet"));
 }
 
 #[test]
@@ -1078,4 +1095,70 @@ fn a_scan_that_began_before_a_move_does_not_bring_the_old_cards_back() {
     );
     rescan(&mut board, now + SCAN_EVERY);
     assert_eq!(titles(&board, Row::Review), ["2026-12-20-a"]);
+}
+
+/// A done card whose History ends on `day`.
+fn done_on(day: &str) -> String {
+    format!("# Done on {day}\n\nstatus: done\n\n## History\n- {day} 10:00 UTC merge-lead: landed\n")
+}
+
+#[test]
+fn a_done_card_older_than_a_week_is_hidden_until_a_shows_it() {
+    let days_ago = |days: i64| {
+        let day = (time::OffsetDateTime::now_utc() - time::Duration::days(days)).date();
+        format!("{:04}-{:02}-{:02}", day.year(), u8::from(day.month()), day.day())
+    };
+    let (week, older) = (days_ago(7), days_ago(8));
+    let dir = repo(&[
+        ("week.md", done_on(&week)),
+        ("older.md", done_on(&older)),
+        ("2026-01-02-by-name.md", "# Named\n\nstatus: done\n".to_owned()),
+        (
+            "merged.md",
+            "# Merged\n\nMerged: 2026-01-03 as abc\nstatus: done\n".to_owned(),
+        ),
+        ("undated.md", "# Undated\n\nstatus: done\n".to_owned()),
+        ("2026-01-04-todo.md", "# Waiting\n\nstatus: backlog\n".to_owned()),
+    ]);
+    let before = fs::read_dir(dir.path().join(CHANGES_DIR)).expect("folder").count();
+    let mut board = shown(dir.path(), Instant::now());
+    let ids = |board: &BoardView, row: Row| -> Vec<String> {
+        let items = board.row_items(row);
+        items.iter().map(|&at| board.cards()[at].id.clone()).collect()
+    };
+    assert_eq!(ids(&board, Row::Done), ["week", "undated"]);
+    assert_eq!(
+        ids(&board, Row::Backlog),
+        ["2026-01-04-todo"],
+        "only done cards age out"
+    );
+    assert_eq!(board.older(), (3, false));
+    let lines = draw_at(&mut board, 120, 30);
+    // Once, two rows under the name of the Done row.
+    let at = |word: &str| lines.iter().position(|line| line.starts_with(word)).expect(word);
+    assert_eq!(at("a: 3 older"), at("Done") + 2, "{lines:?}");
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("older")).count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(board.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
+    assert_eq!(ids(&board, Row::Done).len(), 5);
+    let drawn = draw_at(&mut board, 120, 30).join("\n");
+    assert!(drawn.contains("a: hide old"), "{drawn}");
+    assert!(board.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
+    assert_eq!(ids(&board, Row::Done).len(), 2);
+    assert_eq!(
+        fs::read_dir(dir.path().join(CHANGES_DIR)).expect("folder").count(),
+        before,
+        "no file moves"
+    );
+}
+
+#[test]
+fn a_is_left_to_the_prompt_when_no_done_card_is_old() {
+    let dir = repo(&[("undated.md", "# Undated\n\nstatus: done\n".to_owned())]);
+    let mut board = shown(dir.path(), Instant::now());
+    assert!(!board.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
+    assert!(!draw_at(&mut board, 120, 30).join("\n").contains("older"));
 }

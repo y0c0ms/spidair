@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use spidair_testkit::race;
 use spidair_types::{
-    AssistantEvent, AssistantMessage, Job, StopReason, StreamRequest, ToolCall, ToolContext, ToolOutcome, ToolOutput,
-    ToolUpdates,
+    AssistantEvent, AssistantMessage, ContentBlock, Job, StopReason, StreamRequest, ToolCall, ToolContext, ToolOutcome,
+    ToolOutput, ToolUpdates,
 };
 
 use super::*;
@@ -503,7 +503,10 @@ impl Provider for Sessions {
 /// `/new` while a background job of session `a` ends. The new session never hears of it, and `a` does when it is back.
 ///
 /// Returns whether `a` has the result at the end.
-async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H) -> bool {
+async fn a_switch_while_a_job_ends<H: 'static>(
+    settle: impl AsyncFn(&Agent) -> H,
+    exchange: impl Fn(&Agent, &str, Vec<Message>),
+) -> bool {
     let provider = Arc::new(Sessions(Mutex::default()));
     let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
     cfg.session_id = Some("a".into());
@@ -517,9 +520,19 @@ async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H
     let held = settle(&agent).await;
     // The host opens the other session's file.
     race::pause().await;
+    // The conversation holds the call of the job, as a real one does.
+    let mut of_a = agent.messages();
+    of_a.insert(
+        0,
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall(call())],
+            ..AssistantMessage::default()
+        }),
+    );
+    agent.replace_messages(of_a);
+    race::pause().await;
     let of_a = agent.messages();
-    agent.set_session_id(Some("b".into()));
-    agent.replace_messages(Vec::new());
+    exchange(&agent, "b", Vec::new());
     drop(held);
     race::quiet().await;
     agent.wait_idle().await;
@@ -527,8 +540,7 @@ async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H
     assert!(!in_b.contains(RESULT), "the result is in the other session");
     // Back again.
     let held = agent.take_over().await;
-    agent.set_session_id(Some("a".into()));
-    agent.replace_messages(of_a);
+    exchange(&agent, "a", of_a);
     drop(held);
     race::quiet().await;
     agent.wait_idle().await;
@@ -540,11 +552,28 @@ async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H
     format!("{:?}", agent.messages()).contains(RESULT)
 }
 
+fn one_step(agent: &Agent, id: &str, messages: Vec<Message>) {
+    agent.switch_conversation(Some(id.into()), messages);
+}
+
 #[test]
 fn a_job_that_ends_during_a_switch_stays_with_its_session() {
     race::explore(|| async {
-        let told = a_switch_while_a_job_ends(Agent::take_over).await;
+        let told = a_switch_while_a_job_ends(Agent::take_over, one_step).await;
         assert!(told, "the result never came back to its own session");
+    });
+}
+
+/// The id first and the messages after it: a job that ends in between finds its call in the conversation that goes.
+#[test]
+#[should_panic(expected = "the other session")]
+fn an_exchange_in_two_steps_is_found_by_exploration() {
+    race::find(|| async {
+        a_switch_while_a_job_ends(Agent::take_over, |agent: &Agent, id: &str, messages: Vec<Message>| {
+            agent.set_session_id(Some(id.into()));
+            agent.replace_messages(messages);
+        })
+        .await;
     });
 }
 
@@ -552,10 +581,10 @@ fn a_job_that_ends_during_a_switch_stays_with_its_session() {
 #[should_panic(expected = "the other session")]
 fn an_idle_agent_that_nobody_holds_is_found_by_exploration() {
     race::find(|| async {
-        a_switch_while_a_job_ends(async |agent: &Agent| {
+        let abort = async |agent: &Agent| {
             agent.abort();
             agent.wait_idle().await;
-        })
-        .await;
+        };
+        a_switch_while_a_job_ends(abort, one_step).await;
     });
 }

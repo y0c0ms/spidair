@@ -17,6 +17,10 @@ use crate::stats::{CacheStats, CacheTicket, PreviousRequest};
 /// Most `cache_control` breakpoints Anthropic accepts in one request.
 pub(crate) const MAX_BREAKPOINTS: usize = 4;
 const CACHE_CONTROL: &str = "cache_control";
+/// Keys under which the body holds data, not parts the API takes a marker on: a tool call's arguments and a tool's
+/// schema. A `cache_control` key there is a name of the tool's or the model's own, and is left alone. (The top-level
+/// `input` of the Responses API is the conversation and is walked.)
+const DATA: [&str; 5] = ["input", "input_schema", "parameters", "arguments", "args"];
 /// Anthropic's order of breakpoints: a 1 h breakpoint must not follow a 5 m one in this order.
 const WIRE_ORDER: [&str; 3] = ["tools", "system", "messages"];
 
@@ -329,7 +333,7 @@ fn walk(v: &Value, path: &[String], out: &mut Vec<Path>) {
                 out.push(path.to_vec());
             }
             for (k, v) in map {
-                if k != CACHE_CONTROL {
+                if k != CACHE_CONTROL && !DATA.contains(&k.as_str()) {
                     walk(v, &child(path, k), out);
                 }
             }
@@ -418,6 +422,37 @@ fn order_ttls(body: &mut Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cache_control_key_in_a_tools_data_is_not_a_marker() {
+        let long = json!({"type": "ephemeral", "ttl": "1h"});
+        let data = json!({"cache_control": {"type": "object"}});
+        let mut body = json!({
+            "tools": [{"name": "http", "input_schema": {"type": "object", "properties": data}}],
+            "system": [{"type": "text", "text": "s", "cache_control": long}],
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "http",
+                    "input": {"body": data}}]},
+                {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": long}]},
+                {"role": "user", "content": [{"type": "text", "text": "b", "cache_control": long}]},
+            ],
+            "functions": [{"parameters": data, "arguments": data, "args": data}],
+        });
+        let data_now = |body: &Value| {
+            (
+                body["tools"].clone(),
+                body["messages"][0].clone(),
+                body["functions"].clone(),
+            )
+        };
+        let before = data_now(&body);
+        order_ttls(&mut body);
+        assert_eq!(body["system"][0]["cache_control"], long, "still an hour");
+        limit_breakpoints(&mut body, 3);
+        assert_eq!(marker_paths(&body).len(), 3);
+        limit_breakpoints(&mut body, 0);
+        assert_eq!(data_now(&body), before, "the data is as it was");
+    }
+
     use std::sync::Mutex;
 
     use serde_json::json;

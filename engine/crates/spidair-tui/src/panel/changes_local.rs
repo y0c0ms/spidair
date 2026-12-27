@@ -330,6 +330,17 @@ mod tests {
         let gone = dir.path().join("gone.txt");
         assert_eq!(real_path(&gone), real_path(dir.path()).join("gone.txt"));
         assert_eq!(real_path(Path::new("rel/x")), PathBuf::from("rel/x"));
+        // Through a linked folder the spellings differ, so this fails when nothing is resolved.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            let link = dir.path().join("link");
+            fs::create_dir(&target).expect("mkdir");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            let through = link.join("gone.txt");
+            assert_eq!(real_path(&through), real_path(&target).join("gone.txt"));
+            assert_ne!(real_path(&through), through);
+        }
     }
 
     #[test]
@@ -446,6 +457,11 @@ mod tests {
         fs::write(&file, vec![b'a'; MAX_FILE + 1]).expect("write");
         let baselines = EditBaselines::default();
         baselines.record(dir.path(), "big.txt");
+        {
+            let store = baselines.0.lock().expect("store");
+            assert_eq!(store.kept, 0, "no bytes of the file are kept");
+            assert!(matches!(store.files.values().next(), Some(Before::Hash(_))));
+        }
         assert!(baselines.scan(dir.path()).is_empty(), "unchanged");
         fs::write(&file, vec![b'b'; MAX_FILE + 1]).expect("write");
         let changes = baselines.scan(dir.path());

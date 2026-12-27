@@ -803,15 +803,18 @@ mod tests {
     #[test]
     fn an_image_read_leaves_no_body() {
         let image = ResultInput {
-            text: "",
+            text: "Read image file [image/png]",
             is_error: false,
             refused: false,
             image: true,
         };
-        assert_eq!(
-            result_rows("read", &image, false, HINT, IconMode::Nerd),
-            Vec::<Row>::new()
-        );
+        // Not even expanded: the note about the image file is not a body.
+        for expanded in [false, true] {
+            assert_eq!(
+                result_rows("read", &image, expanded, HINT, IconMode::Nerd),
+                Vec::<Row>::new()
+            );
+        }
     }
 
     // Port of modes.test.ts: "a complete call waiting for the rest of the message says queued" is not ported: the
