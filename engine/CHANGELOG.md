@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
 - guard (Windows): `rd /s`, `del /s` and `format` through `cmd`, and PowerShell's `Format-Volume` and `Clear-Disk`, are asked about before they run; a `cmd //c "rd /s /q folder"` deleted a folder without a question (engine/guard-cmd)
 - tests: the console tests pass on a real Windows 11 too (no user-visible change) (engine/win-native-tests)

@@ -128,7 +128,9 @@ fn alt_four_in_a_folder_outside_any_repository_names_the_folder() {
         );
     }
     let name = dir.path().file_name().expect("a name").to_string_lossy();
-    assert!(shown.contains(&*name), "the empty state names the folder:\n{shown}");
+    // A long path wraps where the column ends, also inside the name.
+    let unwrapped: String = shown.chars().filter(|c| !c.is_whitespace() && *c != '┃').collect();
+    assert!(unwrapped.contains(&*name), "the empty state names the folder:\n{shown}");
 }
 
 #[test]
