@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn fuzzy_needs_most_words_of_a_multi_word_query() {
-        let found = find(TEXT, &q(&["reads tokens fast"]), Mode::Fuzzy);
+        let found = find(TEXT, &q(&["reads tokens zebra"]), Mode::Fuzzy);
         assert_eq!(found.counts, [1], "2 of 3 words is at least 60%");
         let found = find(TEXT, &q(&["reads gamma nothing zebra"]), Mode::Fuzzy);
         assert_eq!(found.counts, [0], "2 of 4 words is under 60%");
@@ -316,7 +316,7 @@ mod tests {
         {
             let body = section.split_once('\n').map_or("", |(_, rest)| rest);
             let chars = body.chars().count();
-            assert!(chars <= 310, "{chars} chars in one excerpt: {section}");
+            assert!((300..=310).contains(&chars), "{chars} chars in one excerpt: {section}");
         }
         assert!(found.text.contains("…"), "{}", found.text);
     }
@@ -355,6 +355,12 @@ mod tests {
         assert!(near(&chars("hello"), &chars("hallo")));
         assert!(!near(&chars("hell"), &chars("hall")));
         assert!(!near(&chars("hello"), &chars("he")));
+        assert!(!near(&chars("hello"), &chars("halla")), "5 chars allow one edit");
+        assert!(!near(&chars("abcdefgh"), &chars("abcdefxy")), "8 chars allow one edit");
+        assert!(
+            !near(&chars("abcdefghi"), &chars("abcdefxyz")),
+            "9 chars allow two edits"
+        );
     }
 
     #[test]

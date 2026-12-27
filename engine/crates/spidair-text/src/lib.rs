@@ -6,4 +6,6 @@
 
 mod text;
 
-pub use text::{ansi_line, clip, hard_wrap, prefix_within, slice_or_empty, suffix_within, truncate, width, wrap};
+pub use text::{
+    ansi_line, clip, fit_hint, hard_wrap, prefix_within, slice_or_empty, suffix_within, truncate, width, wrap,
+};

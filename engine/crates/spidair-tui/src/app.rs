@@ -34,6 +34,8 @@ mod jobs;
 mod jobs_detail_tests;
 #[cfg(test)]
 mod jobs_shell_tests;
+#[cfg(test)]
+mod keyboard_tests;
 mod live_browser;
 mod main_views;
 #[cfg(test)]
@@ -57,7 +59,6 @@ mod refused_prompt_tests;
 mod resize;
 mod restart_draft;
 mod run;
-mod run_keys;
 #[cfg(test)]
 mod run_line_tests;
 mod run_tab;
@@ -122,6 +123,7 @@ use crate::component::{Component, Handled};
 use crate::dialog::Dialog;
 use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
+use crate::keyboard::Keyboard;
 use crate::keys::Keymap;
 use crate::panel::browser_feed::BrowserFeed;
 use crate::panel::cell;
@@ -157,6 +159,8 @@ const BROWSER_POLL: Duration = Duration::from_millis(100);
 
 /// The interactive UI: transcript, editor, dialogs, widgets and footer. See the [module docs](self).
 pub struct App {
+    /// Who has the keys: the prompt, the file on show or the side column, which hold the same value (see [`Keyboard`]).
+    keyboard: Keyboard,
     theme: Theme,
     /// The folder of the user's themes (`*.json`), which the Settings tab's Theme row chooses from. `None`: the built-in
     /// themes only.
@@ -183,6 +187,8 @@ pub struct App {
     /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
     draw_clock: Option<Instant>,
     dialogs: VecDeque<(Dialog, Reply)>,
+    /// The approval whose dialog went because its call stopped waiting (see [`App::drop_abandoned`]).
+    gone_approval: Option<(ApprovalId, bool)>,
     /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
@@ -293,7 +299,9 @@ pub struct App {
 impl App {
     /// An empty, idle app drawn with `theme`.
     pub fn new(theme: Theme) -> Self {
+        let keyboard = Keyboard::default();
         Self {
+            keyboard: keyboard.clone(),
             widgets: Widgets::new(&theme),
             theme,
             themes_dir: None,
@@ -310,6 +318,7 @@ impl App {
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
             dialogs: VecDeque::new(),
+            gone_approval: None,
             outbox: Vec::new(),
             overlay: None,
             voice: voice::VoiceUi::default(),
@@ -335,8 +344,8 @@ impl App {
             commands: CommandData::default(),
             models_generation: 0,
             completion: Completion::default(),
-            side: side::side_panel(),
-            edit: EditViews::new(),
+            side: side::side_panel(keyboard.clone()),
+            edit: EditViews::sharing(keyboard),
             tabs: tabs::Tabs::new(),
             tabs_area: Rect::default(),
             edit_handoff: None,
@@ -732,18 +741,6 @@ impl App {
         }
     }
 
-    /// A paste for the dialog in front, else the prompt (a big one is offered as a file before it is inserted).
-    fn paste_text(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        match self.dialogs.front_mut() {
-            Some((dialog, _)) if !dialog.uses_editor() => {
-                dialog.handle_paste(text);
-                return self.line_from_dialog();
-            }
-            _ => self.paste_into_prompt(text, now),
-        }
-        None
-    }
-
     /// Notes `ev` as the operator's when it is something they did (a key, a paste, a press or the wheel).
     fn note_presence(&self, ev: &Event, now: Instant) {
         let enter = match ev {
@@ -812,8 +809,11 @@ impl App {
     /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
-        if m.kind == MouseEventKind::Down(MouseButton::Left) && self.selection.take().is_some() {
-            self.dirty = true;
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.bar_grab = None;
+            if self.selection.take().is_some() {
+                self.dirty = true;
+            }
         }
         if self.overlay_open() {
             return self.overlay_mouse(m);
@@ -849,7 +849,6 @@ impl App {
             self.dirty = true;
             return None;
         }
-        self.run_focus_press(m);
         match self.side_mouse(m, now) {
             SideMouse::Ignored => {}
             SideMouse::Used => {
@@ -981,6 +980,7 @@ impl App {
         self.find_image_caps();
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
+        let abandoned = self.drop_abandoned();
         let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
@@ -994,6 +994,7 @@ impl App {
             ("browser", browser),
             ("widgets", widgets),
             ("typing-hold", held),
+            ("abandoned", abandoned),
             ("find-read", found),
             ("running", self.running),
             ("voice", self.voice_moved(now)),

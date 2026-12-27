@@ -180,7 +180,12 @@ mod tests {
         let first = hold(&path).expect("first");
         let second = hold(&path).expect("second");
         assert!(claim(&path).expect("claim").is_none());
-        drop((first, second));
+        // The other session still holds it, and it is this process's own hold.
+        drop(first);
+        assert!(claim(&path).expect("claim").is_none());
+        assert!(!held_by_another_process(&path).expect("checked"));
+        drop(second);
+        assert!(claim(&path).expect("claim").is_some());
     }
 
     /// A hold of this process changes while another thread asks whether another process holds the file. The answer is

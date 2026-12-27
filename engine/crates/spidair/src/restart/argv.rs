@@ -3,7 +3,7 @@
 //! ([`restart_env`]).
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use spidair_approve::Approver;
 use spidair_types::ThinkingLevel;
@@ -21,6 +21,14 @@ pub(crate) fn plan_at_start(env: impl Fn(&str) -> Option<String>) -> Option<bool
         "off" => Some(false),
         _ => None,
     }
+}
+
+/// The folder the engine that restarted worked in.
+const FOLDER_ENV: &str = "SPIDAIR_RESTART_FOLDER";
+
+/// The folder the engine this one came from worked in; `None` for an ordinary start. `env` reads a restart variable.
+pub(crate) fn folder_at_start(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env(FOLDER_ENV).map(PathBuf::from)
 }
 
 /// The new engine's command line: the launch arguments ([`launch_args`]), then the session, model and thinking level the
@@ -106,11 +114,13 @@ pub(crate) fn launch_args(args: &Args) -> Vec<OsString> {
 /// engine with, while `/approve` (and the "always this session" grants) change while it runs, and the new engine must
 /// be the engine this one is now. `SPIDAIR_APPROVAL_MODE` is the variable a subagent child already reads, and the
 /// grants go in one more. Plan mode changes while the engine runs too, so `plan` (on or off) wins over `--plan` and the
-/// setting in the new engine (see [`plan_at_start`]).
+/// setting in the new engine (see [`plan_at_start`]). `folder` is where this engine works: the operator may have kept the run
+/// out of the folder the session records, and a Windows launcher starts the new engine in the folder it was itself started in.
 pub(super) fn restart_env(
     meta: &Meta,
     approver: Option<&Approver>,
     plan: Option<bool>,
+    folder: Option<&Path>,
 ) -> Vec<(OsString, Option<OsString>)> {
     let set = |value: String| Some(OsString::from(value));
     let mut env = vec![
@@ -135,6 +145,11 @@ pub(super) fn restart_env(
         (
             OsString::from(PLAN_ENV),
             plan.map(|on| OsString::from(if on { "on" } else { "off" })),
+        ),
+        // A name that is not Unicode cannot go through the launcher's file: the new engine then goes by the session.
+        (
+            OsString::from(FOLDER_ENV),
+            folder.and_then(Path::to_str).map(OsString::from),
         ),
     ];
     if let Some(approver) = approver {

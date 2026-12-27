@@ -1,11 +1,10 @@
 //! `/bug [description]`: Pi's bug report flow (`modes/interactive/bug-report.js`). The user writes what went wrong,
 //! says whether the session transcript goes in, and picks the delivery: an upload to the Radius gateway (anonymous),
-//! or a zip archive in the working directory. The report is `report.json`, `diagnostics.json`, and the session file
-//! when the transcript is included.
+//! or a zip archive in the working directory. The report is `report.json`, `diagnostics.json`, and the session without the
+//! branches the user went back from when the transcript is included.
 //!
 //! Not ported yet: the summary a model writes in place of the transcript (asking for one is answered with a notice),
-//! the transcript as the current branch (the whole session file is sent), the Radius sign-in (uploads are anonymous),
-//! and the session entry that records the report.
+//! the Radius sign-in (uploads are anonymous), and the session entry that records the report.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -28,7 +27,7 @@ use crate::config::Env;
 /// Pi's disclaimer, shown first.
 pub(crate) const DISCLAIMER: &str = "This report goes to the Pi developers (Earendil) and is not shared publicly. It includes your pi version, operating system, the current model and provider configuration (without API keys), loaded extensions, settings, and provider error diagnostics from this session.";
 /// Pi's note on the transcript question.
-const TRANSCRIPT_NOTE: &str = "The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session.";
+const TRANSCRIPT_NOTE: &str = "The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session. Branches you went back from (/tree, /revert) stay out.";
 /// Pi's offline notice for an upload.
 const OFFLINE: &str = "Uploading bug reports requires online mode. Use Export as Zip instead.";
 /// Shown instead of Pi's model-written summary, which is not ported.
@@ -43,8 +42,8 @@ const SCHEMA_VERSION: u32 = 1;
 #[derive(Debug)]
 pub(crate) struct BugContext {
     pub(crate) ui: UnboundedSender<UiRequest>,
-    /// The session file, when it exists.
-    pub(crate) session_file: Option<PathBuf>,
+    /// The session, when its file exists.
+    pub(crate) session: Option<SharedSession>,
     pub(crate) session_id: Option<String>,
     /// The working directory: the zip archive goes here, and the report names it.
     pub(crate) cwd: PathBuf,
@@ -75,17 +74,10 @@ pub(crate) fn spawn(
     model: Model,
     hint: &str,
 ) {
-    let (session_file, session_id) = match session {
-        Some(shared) => {
-            let session = lock_session(shared);
-            (Some(session.path().to_path_buf()), Some(session.id().to_owned()))
-        }
-        None => (None, None),
-    };
     let ctx = BugContext {
         ui,
-        session_file: session_file.filter(|p| p.exists()),
-        session_id,
+        session: session.filter(|shared| lock_session(shared).path().exists()).cloned(),
+        session_id: session.map(|shared| lock_session(shared).id().to_owned()),
         cwd: cwd.to_owned(),
         model,
         env: Env::process(),
@@ -117,7 +109,7 @@ async fn run(ctx: BugContext, hint: String) {
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| gateway.clone());
-    let included = transcript && ctx.session_file.is_some();
+    let included = transcript && ctx.session.is_some();
     notify(
         &ui,
         &format!(
@@ -202,9 +194,9 @@ fn build(ctx: &BugContext, description: &str, transcript: bool, now_ms: u64) -> 
     let id = new_id(now_ms);
     let created = rfc3339(secs_of(now_ms));
     let hint = (!description.is_empty()).then_some(description);
-    let included = transcript && ctx.session_file.is_some();
-    let session_jsonl = match (&ctx.session_file, included) {
-        (Some(file), true) => Some(fs::read(file).map_err(|e| format!("cannot read the session: {e}"))?),
+    let included = transcript && ctx.session.is_some();
+    let session_jsonl = match (&ctx.session, included) {
+        (Some(session), true) => Some(transcript_of(session).map_err(|e| format!("cannot read the session: {e}"))?),
         _ => None,
     };
     let metadata = json!({
@@ -254,6 +246,22 @@ fn build(ctx: &BugContext, description: &str, transcript: bool, now_ms: u64) -> 
         });
     }
     Ok(Bundle { id, files })
+}
+
+/// The session as its file has it, without the branches the user went back from: the header and the entries of the path on
+/// screen.
+fn transcript_of(session: &SharedSession) -> serde_json::Result<Vec<u8>> {
+    let (header, path) = {
+        let session = lock_session(session);
+        (session.header().clone(), session.path_reader())
+    };
+    let mut out = serde_json::to_vec(&header)?;
+    out.push(b'\n');
+    for entry in path {
+        serde_json::to_writer(&mut out, &entry)?;
+        out.push(b'\n');
+    }
+    Ok(out)
 }
 
 fn pretty(value: &Value) -> Vec<u8> {
@@ -623,12 +631,12 @@ mod tests {
     fn make_ctx(
         ui: UnboundedSender<UiRequest>,
         cwd: &Path,
-        session: Option<PathBuf>,
+        session: Option<SharedSession>,
         env: &[(&str, &str)],
     ) -> BugContext {
         BugContext {
             ui,
-            session_file: session,
+            session,
             session_id: Some("sess-1".into()),
             cwd: cwd.to_owned(),
             model: model(),
@@ -702,6 +710,15 @@ mod tests {
         let mut decoder = flate2::read::DeflateDecoder::new(&zip[30 + files[0].name.len()..]);
         std::io::Read::read_to_end(&mut decoder, &mut inflated).unwrap();
         assert_eq!(inflated, files[0].data);
+        // Unzip tools reject an entry whose CRC-32 is wrong, in the local header or in the directory.
+        let word = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap());
+        let mut entry = word(eocd + 16) as usize;
+        for expected in [0xa053_7b49, 0] {
+            assert_eq!(word(entry), 0x0201_4b50);
+            assert_eq!(word(entry + 16), expected, "directory CRC-32");
+            assert_eq!(word(word(entry + 42) as usize + 14), expected, "local CRC-32");
+            entry += 46 + usize::from(u16::from_le_bytes([zip[entry + 28], zip[entry + 29]]));
+        }
     }
 
     #[test]
@@ -791,8 +808,17 @@ mod tests {
     #[tokio::test]
     async fn export_writes_the_zip_with_the_transcript() {
         let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("session.jsonl");
-        fs::write(&session, "{\"type\":\"session\"}\n").unwrap();
+        let user = |text: &str| spidair_types::Message::User(spidair_types::UserMessage::new(text));
+        let mut session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        let first = session.append_message(user("the start")).unwrap();
+        session.append_message(user("taken-back-text")).unwrap();
+        session.branch(&first).unwrap();
+        session.append_message(user("what stays")).unwrap();
+        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
+        let sent = String::from_utf8(transcript_of(&session).unwrap()).unwrap();
+        assert!(sent.starts_with("{\"type\":\"session\""), "{sent}");
+        assert!(sent.contains("the start") && sent.contains("what stays"), "{sent}");
+        assert!(!sent.contains("taken-back-text"), "{sent}");
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = make_ctx(tx, dir.path(), Some(session), &[]);
         // The description is asked for first when `/bug` has none; then transcript yes, export.
@@ -835,5 +861,36 @@ mod tests {
         let notices = play(rx, VecDeque::new(), "").await;
         flow.await.unwrap();
         assert_eq!(notices.last().unwrap().0, "Bug report cancelled");
+    }
+
+    /// "No" to the transcript question keeps the session out of the report, also when there is one, and the report says so.
+    #[tokio::test]
+    async fn a_no_to_the_transcript_keeps_the_session_out_of_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(spidair_types::Message::User(spidair_types::UserMessage::new(
+                "private words",
+            )))
+            .unwrap();
+        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = make_ctx(tx, dir.path(), Some(session), &[]);
+        let bundle = build(&ctx, "it broke", false, 1_700_000_000_123).unwrap();
+        let names: Vec<_> = bundle.files.iter().map(|file| file.name).collect();
+        assert_eq!(names, ["report.json", "diagnostics.json"]);
+        let report: Value = serde_json::from_slice(&bundle.files[0].data).unwrap();
+        assert_eq!(report["session"]["included"], false);
+        assert_eq!(report["hint"], "it broke");
+        // Transcript no, no summary, then cancel at the last question.
+        let flow = tokio::spawn(run(ctx, "it broke".into()));
+        let notices = play(rx, picks(&[Some(1), Some(1), Some(2)]), "").await;
+        flow.await.unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|(text, _)| text.contains("Transcript: not included")),
+            "{notices:?}"
+        );
     }
 }

@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 use std::io;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -300,6 +302,15 @@ fn release_and_mouse_do_not_skip() {
     let events = vec![
         (Duration::from_millis(100), release),
         (Duration::from_millis(200), Event::FocusGained),
+        (
+            Duration::from_millis(300),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ),
     ];
     let mut fake = Fake::new(events, no_cost);
     let outcome = play(&mut fake, &STUB, &mut base, &Theme::default(), None).unwrap();
@@ -372,6 +383,8 @@ fn first_frame_is_not_blank() {
         first.buffer.content.iter().any(|c| c.symbol() != " "),
         "the first frame shows the spider"
     );
+    // The stub's second cell: the label does not cover it.
+    assert_eq!(text(&first.buffer, 1), "*", "the first frame shows the spider");
 }
 
 #[test]
@@ -397,6 +410,7 @@ fn no_sheet_is_the_scene_over_blank() {
     let frame = &fake.drawn[0];
     // The launcher's label covers the stub's first cell (row 0 of the scene is its "*").
     assert_eq!(text(&frame.buffer, 0), scene::LABEL);
+    assert_eq!(text(&frame.buffer, 1), "*", "the scene under the label");
     assert_eq!(text(&frame.buffer, 2), "", "no base before the grab");
 }
 
@@ -682,6 +696,17 @@ fn no_cells_outside_the_spider_thread_sheet_and_label_during_the_drop() {
             let label = at.1 == 0 && usize::from(at.0) < scene::LABEL.chars().count();
             let allowed = label || inked(&body[at]) || inked(&strip[at]);
             assert!(allowed, "extra cell at {t:.0} ms: {at:?} {:?}", cell.symbol());
+            // A bound the painter has no part in: off the sheet's rows, only the spider's columns and the label.
+            let y0 = f64::from(at.1) * 2.0;
+            let sheet_row = pose::pose_at(t, H)
+                .sheet
+                .is_some_and(|sheet| y0 + 2.0 > sheet && y0 <= sheet + 0.7);
+            let middle = (W / 2 - 13..W / 2 + 14).contains(&at.0);
+            assert!(
+                label || sheet_row || middle,
+                "stray cell at {t:.0} ms: {at:?} {:?}",
+                cell.symbol()
+            );
         }
         checked += 1;
     }

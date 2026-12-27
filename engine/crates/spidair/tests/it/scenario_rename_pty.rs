@@ -13,19 +13,40 @@ use spidair_testkit::mock_anthropic::Reply;
 use crate::interactive_pty::{ENTER, Harness, MODEL, Term};
 
 /// Names the operator could paste: RTL, CJK, emoji with a variation selector, a ZWJ family, a combining mark, the
-/// `»«` pair, a newline, a slash, and a 500-character name.
-fn hostile_names() -> Vec<String> {
+/// `»«` pair, a newline, a slash, and a 500-character name. Each comes with a part of it that its notice shows and no
+/// other name has.
+fn hostile_names() -> Vec<(String, &'static str)> {
     vec![
-        "»quoted« name".into(),
-        "🎟\u{FE0F} ticket 🎟\u{FE0F}".into(),
-        "👨\u{200D}👩\u{200D}👧 family".into(),
-        "中文名称非常长的会话名字用于测试截断是否正确进行处理".into(),
-        "\u{200F}שלום עולם\u{200E} mixed".into(),
-        "e\u{301}\u{302}\u{303} stacked".into(),
-        "first line\nsecond line".into(),
-        "path/like/name".into(),
-        "x".repeat(500),
+        ("»quoted« name".into(), "»quoted«"),
+        ("🎟\u{FE0F} ticket 🎟\u{FE0F}".into(), "ticket"),
+        ("👨\u{200D}👩\u{200D}👧 family".into(), "family"),
+        (
+            "中文名称非常长的会话名字用于测试截断是否正确进行处理".into(),
+            "中文名称",
+        ),
+        ("\u{200F}שלום עולם\u{200E} mixed".into(), "mixed"),
+        ("e\u{301}\u{302}\u{303} stacked".into(), "stacked"),
+        ("first line\nsecond line".into(), "first line second line"),
+        ("path/like/name".into(), "path/like/name"),
+        ("x".repeat(500), "xxxxxxxx"),
     ]
+}
+
+/// Waits until a line of the screen is the notice of a new name that holds `part`.
+fn wait_for_notice(term: &Term, part: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !term
+        .screen()
+        .lines()
+        .any(|line| line.contains("Session name set: ") && line.contains(part))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notice of the name with {part:?}:\n{}",
+            term.screen()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Pastes `text` into the prompt (bracketed, so each byte is text, not a key) and presses Enter.
@@ -90,8 +111,9 @@ fn rename_with_hostile_names_keeps_the_session_file_valid() {
     term.wait_for("ready");
     let file = session_file(&h);
 
-    for name in hostile_names() {
+    for (name, part) in hostile_names() {
         paste_and_enter(&mut term, &format!("/rename {name}"));
+        wait_for_notice(&term, part);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while last_session_name(&file).as_deref() != Some(stored_form(&name).as_str())
             && std::time::Instant::now() < deadline

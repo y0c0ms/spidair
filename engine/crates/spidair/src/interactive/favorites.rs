@@ -68,18 +68,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ctrl_p_walks_the_favourites_in_their_sorted_order() {
-        // The scope the favourites give (what `set` puts in the session) and the cycle order Ctrl+P uses.
+    #[tokio::test]
+    async fn ctrl_p_walks_the_favourites_in_their_sorted_order() {
+        // The scope `set` puts in the session and the cycle order Ctrl+P uses.
         let model = |id: &str| spidair_types::Model {
             id: id.into(),
             provider: "p".into(),
             ..spidair_types::Model::default()
         };
         let all = [model("a"), model("b"), model("c"), model("d")];
-        let available: Vec<String> = all.iter().map(scope::full_id).collect();
-        let list = favorites::cycle_list(&["p/d".to_owned(), "p/b".to_owned()]);
-        let session = scope::session_scope(list.as_deref(), &available);
+        let dir = tempfile::tempdir().unwrap();
+        let (started, _) = tokio::sync::mpsc::unbounded_channel();
+        let provider = std::sync::Arc::new(crate::interactive::tests::Gated {
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            started,
+        });
+        let agent = spidair_agent::Agent::new(spidair_agent::AgentConfig::new(
+            provider,
+            spidair_types::Model::default(),
+        ));
+        let (mut controls, _ui) = crate::interactive::tests::controls(agent, all.to_vec());
+        controls.agent_dir = dir.path().to_path_buf();
+        super::set(&controls, "p/d", true);
+        super::set(&controls, "p/b", true);
+        let session = super::lock_state(&controls.state).scope.clone();
+        assert_eq!(session, Some(vec!["p/b".to_owned(), "p/d".to_owned()]));
         let order: Vec<String> = scope::in_scope(all.to_vec(), session.as_deref())
             .iter()
             .map(scope::full_id)

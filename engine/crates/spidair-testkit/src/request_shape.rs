@@ -53,9 +53,12 @@ pub fn check_headers(headers: &[(String, String)], body: &Value) -> Result<(), S
 const MAX_TOOL_RESULT_BYTES: usize = 1_048_576;
 /// The marker a thinking signature carries when the API would not accept it (a signature made for another conversation).
 const FORGED_SIGNATURE: &str = "forged-";
-/// A control character the API does not accept in text (the corpus's unknown rejection that names its block).
+/// A control character the mock refuses in text (the corpus's unknown rejection that names its block). The corpus needs a
+/// refusal the engine has no name for; the live API took BEL, SOH, ESC and DEL in a prompt (claude-haiku-5-5, 2026-12-26).
+/// The engine drops them from everything the operator types or pastes, so a refusal here is a text that missed the cleaning.
 const UNKNOWN_CONTROL: char = '\u{7}';
-/// A control character that makes the API refuse the request without naming a block (the corpus's unknown rejection).
+/// A control character that makes the mock refuse the request without naming a block (the corpus's unknown rejection; see
+/// [`UNKNOWN_CONTROL`] for what the live API does).
 const UNNAMED_CONTROL: char = '\u{1}';
 /// Plain text (no control character) that makes the API refuse the request without naming a block: the corpus's unnamed
 /// refusal that the sanitize pass cannot strip.

@@ -19,6 +19,11 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tempfile.workspace = true
 
+# The process listing with a time limit is Windows's; its tests run on unix too.
+[target.'cfg(windows)'.dependencies]
+spidair-proctree.workspace = true
+
 [dev-dependencies]
+spidair-proctree.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 wiremock.workspace = true

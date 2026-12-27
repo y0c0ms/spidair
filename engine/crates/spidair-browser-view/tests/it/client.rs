@@ -531,7 +531,7 @@ async fn inputs_navigation_and_acks_round_trip_in_order() {
 }
 
 #[tokio::test]
-async fn send_input_refuses_non_finite_numbers_and_fails_after_close() {
+async fn send_input_refuses_non_finite_numbers() {
     let server = spawn(TOKEN, vec![]).await;
     let client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");
     let nan = ViewInput::Wheel {

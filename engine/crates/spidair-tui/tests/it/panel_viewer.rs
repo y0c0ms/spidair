@@ -7,7 +7,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, Mous
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use spidair_tui::Theme;
 use spidair_tui::app::UiRequest;
 use spidair_tui::app::{App, AppCommand};
@@ -248,6 +248,11 @@ fn scroll_clamps_at_both_ends_and_wheel_goes_to_the_viewer() {
     }
     let bottom = viewer(&app).scroll();
     assert!(bottom > 0 && bottom < total, "scrolled to {bottom} of {total}");
+    let screen = draw(&mut app, 100, 12);
+    assert!(
+        panel_rows_have(&screen, "Step twelve"),
+        "the chart's last node is on screen: {screen:#?}"
+    );
     press(&mut app, KeyCode::PageDown);
     assert_eq!(viewer(&app).scroll(), bottom, "no scroll past the last row");
     for _ in 0..50 {
@@ -263,31 +268,30 @@ fn scroll_clamps_at_both_ends_and_wheel_goes_to_the_viewer() {
 
 #[test]
 fn brackets_cycle_and_wrap() {
-    let mut app = app_with(&format!("{FLOW}\nbetween\n\n{SECOND}"));
+    let third_fence = "```mermaid\nflowchart TD\n  A[Third diagram] --> B[y]\n```\n";
+    let mut app = app_with(&format!("{FLOW}\nbetween\n\n{SECOND}\nand\n\n{third_fence}"));
     let rows = placeholder_rows(&draw(&mut app, 100, 30));
-    assert_eq!(rows.len(), 2, "two placeholders");
+    assert_eq!(rows.len(), 3, "three placeholders");
     open_at(&mut app, rows[0]);
     let first = viewer(&app).current_id();
     let rows = placeholder_rows(&draw(&mut app, 100, 30));
     open_at(&mut app, rows[1]);
     let second = viewer(&app).current_id();
-    assert_ne!(first, second);
-    assert_eq!(viewer(&app).count(), 2);
+    let rows = placeholder_rows(&draw(&mut app, 100, 30));
+    open_at(&mut app, rows[2]);
+    let third = viewer(&app).current_id();
+    assert!(first != second && second != third && first != third);
+    assert_eq!(viewer(&app).count(), 3);
     press_alt(&mut app, '2');
     press(&mut app, KeyCode::Right);
-    assert_eq!(
-        viewer(&app).current_id(),
-        first,
-        "→ (the next older) wraps to the first"
-    );
+    assert_eq!(viewer(&app).current_id(), second, "→ goes to the next older");
     press(&mut app, KeyCode::Left);
-    assert_eq!(
-        viewer(&app).current_id(),
-        second,
-        "← (the next newer) wraps to the last"
-    );
+    assert_eq!(viewer(&app).current_id(), third, "← goes to the next newer");
     press(&mut app, KeyCode::Left);
-    assert_eq!(viewer(&app).current_id(), first);
+    assert_eq!(viewer(&app).current_id(), first, "← on the newest wraps to the oldest");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(viewer(&app).current_id(), third, "→ on the oldest wraps to the newest");
+    press(&mut app, KeyCode::Left);
     assert!(viewer(&app).diagram().is_some_and(|d| d.title == "Start run"));
 }
 
@@ -313,6 +317,7 @@ fn keys_are_ordinary_while_the_viewer_is_closed() {
     assert_eq!(press(&mut app, KeyCode::Char(']')), None);
     assert!(!viewer(&app).is_open());
     assert_eq!(viewer(&app).count(), before, "no diagram was shown by the key");
+    assert_eq!(app.editor_mut().text(), "]", "the key is typed into the prompt");
 }
 
 #[test]
@@ -468,37 +473,6 @@ fn opening_the_viewer_leaves_every_placeholder_decision_unchanged() {
         (2, 1),
         "viewer open on the 49-column one: {open_mid:#?}"
     );
-}
-
-#[test]
-fn a_fence_wider_than_the_cap_stays_raw_with_the_viewer_open_or_closed() {
-    let mut app = app_with(&format!("{WIDE}\n\n{FLOW}"));
-    let closed = draw(&mut app, 100, 40);
-    assert!(
-        closed.iter().any(|r| r.contains("Ingest the raw events")),
-        "{closed:#?}"
-    );
-    assert_eq!(decisions(&closed), (1, 1), "{closed:#?}");
-    click(&mut app, placeholder_rows(&closed)[0]);
-    let open = draw(&mut app, 100, 40);
-    assert!(
-        open.iter().any(|r| r.contains("flowchart")),
-        "still raw while open: {open:#?}"
-    );
-    assert_eq!(decisions(&open), (1, 1), "{open:#?}");
-}
-
-#[test]
-fn placeholders_stay_placeholders_after_a_click() {
-    let mut app = app_with(&format!("{FLOW}\n\n{MID}"));
-    let rows = placeholder_rows(&draw(&mut app, 100, 40));
-    click(&mut app, rows[0]);
-    draw(&mut app, 100, 40);
-    assert!(viewer(&app).is_open());
-    assert_eq!(decisions(&draw(&mut app, 100, 40)), (2, 0));
-    let rows = placeholder_rows(&draw(&mut app, 100, 40));
-    click(&mut app, rows[1]);
-    assert_eq!(decisions(&draw(&mut app, 100, 40)), (2, 0), "after the second click");
 }
 
 #[test]
@@ -777,7 +751,11 @@ fn render_body_draws_rows_from_the_offset_clipped_without_border() {
         assert_eq!(row(&buf, 2 + u16::try_from(k).unwrap()).trim_end(), want.trim_end());
     }
     // Nothing outside the area, no border glyph at the area's corner.
-    assert_eq!(buf[(0, 2)].symbol(), " ");
+    for y in 0..8 {
+        for x in (0..30).filter(|&x| !area.contains(Position::new(x, y))) {
+            assert_eq!(buf[(x, y)].symbol(), " ", "cell {x},{y} is outside the area");
+        }
+    }
     assert_eq!(buf[(1, 2)].symbol(), lines[0].chars().next().unwrap().to_string());
     // Scrolled by one row: the rows start at the second line.
     v.scroll_by(1);

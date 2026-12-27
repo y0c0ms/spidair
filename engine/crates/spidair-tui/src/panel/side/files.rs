@@ -73,6 +73,8 @@ pub mod roots;
 const DRAIN_MAX: usize = 256;
 /// How often an undrawn view looks for a folder read in flight (see [`FilesView::next_deadline`]).
 const LOADING_POLL: Duration = Duration::from_millis(100);
+/// How often a shown view looks for the listing of a folder that does not answer.
+const SILENT_POLL: Duration = Duration::from_secs(1);
 /// A folder read that answers sooner says nothing: its sign would only flash.
 const SIGN_AFTER: Duration = Duration::from_millis(150);
 /// How soon a view with paths left to match looks at the next ones: at once, with room for a key in between.
@@ -269,6 +271,10 @@ pub struct FilesView {
     list_gen: u64,
     /// A folder read is in flight, since when, and whether the frame that says so was asked for.
     loading: bool,
+    /// The folders a read is in flight for, with its ticket.
+    reading: HashMap<PathBuf, u64>,
+    /// The folder shown is read again when the read in flight is in.
+    read_again: bool,
     loading_since: Instant,
     sign_due: bool,
     /// The same for the frame that says the folder does not answer (see [`FilesView::does_not_answer`]).
@@ -357,6 +363,7 @@ impl FilesView {
     }
 
     /// The view with no rows yet, browsing `session` of the project `root`.
+    #[expect(clippy::too_many_lines, reason = "one line for each field of the view's state")]
     fn blank(session: PathBuf, source: Source, root: PathBuf) -> Self {
         let (tx, rx) = channel();
         // The placeholder of the side panel (no session folder yet) reads no drives: nothing draws its roots, and a
@@ -421,6 +428,8 @@ impl FilesView {
             tx,
             list_gen: 0,
             loading: false,
+            reading: HashMap::new(),
+            read_again: false,
             loading_since: Instant::now(),
             sign_due: false,
             silence_due: false,
@@ -731,6 +740,13 @@ impl FilesView {
             self.refilter();
             return;
         }
+        // One read at a time per folder: on a share that does not answer, every run's end started another thread that
+        // could never end. The one in flight is taken, and the folder is read once more after it.
+        if let Some(&ticket) = self.reading.get(&self.dir) {
+            self.list_gen = ticket;
+            self.read_again = true;
+            return;
+        }
         self.list_gen += 1;
         // A read that replaces one still in flight is the same wait to the eye.
         if !self.loading {
@@ -740,6 +756,7 @@ impl FilesView {
         }
         self.loading = true;
         let ticket = self.list_gen;
+        self.reading.insert(self.dir.clone(), ticket);
         let dir = self.dir.clone();
         let tx = self.tx.clone();
         let sort = self.listing.sort_mode();
@@ -1471,7 +1488,10 @@ impl FilesView {
     /// [`FilesView::pump_drives`]), so it does not poll for them.
     #[must_use]
     pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
-        let loading = (self.loading || self.walk.is_some() || self.is_scanning()).then(|| now + LOADING_POLL);
+        let waiting = self.loading && !self.does_not_answer();
+        let loading = (waiting || self.walk.is_some() || self.is_scanning()).then(|| now + LOADING_POLL);
+        // A folder that does not answer is looked for slowly, and only while it is shown.
+        let silent = (shown && self.loading && !waiting).then(|| now + SILENT_POLL);
         let ranking = self
             .names_unranked()
             .then(|| now + if shown { RANKING_POLL } else { LOADING_POLL });
@@ -1479,31 +1499,48 @@ impl FilesView {
         let searching = (shown && self.searching()).then(|| now + LOADING_POLL);
         let dropped =
             (!shown && self.holds_names()).then(|| (self.hidden_since.unwrap_or(now) + INDEX_HIDDEN_TTL).max(now));
-        [loading, ranking, probing, searching, dropped]
+        [loading, silent, ranking, probing, searching, dropped]
             .into_iter()
             .flatten()
             .min()
     }
 
-    /// Takes what the workers sent since the last frame. Called first by [`SideView::render`] and
-    /// [`SideView::on_key`], and never waits: a channel that is empty is done for this frame. True when the
-    /// name search's matches or the change list changed, or the drives or a root's folder answered and the roots were built again.
-    fn pump(&mut self, now: Instant) -> bool {
-        self.clock = now;
-        for _ in 0..DRAIN_MAX {
-            let Ok(read) = self.rx.try_recv() else { break };
-            if read.ticket == self.list_gen {
-                self.apply_listing(read.path, *read.listing, read.error);
+    /// A folder read that came in: shown when it is still the one waited for, and read once more when a change was asked
+    /// for meanwhile.
+    fn take_read(&mut self, read: Read) {
+        self.reading.remove(&read.path);
+        if read.ticket == self.list_gen {
+            self.apply_listing(read.path, *read.listing, read.error);
+            if std::mem::take(&mut self.read_again) {
+                self.reload();
             }
         }
-        let names = self.pump_names();
-        self.pump_search();
-        let scanned = self.pump_scans();
+    }
+
+    /// Takes what the workers sent since the last frame, the answers that change the roots row included. Called first by
+    /// [`SideView::render`] and [`FilesView::tick`]. True when the name search's matches or the change list changed, or the
+    /// drives or a root's folder answered and the roots were built again.
+    fn pump(&mut self, now: Instant) -> bool {
+        let read = self.pump_reads(now);
         let answered = self.folders.pump(now);
         if answered {
             self.build_roots(false);
         }
-        self.pump_drives() || names || scanned || answered
+        self.pump_drives() || read || answered
+    }
+
+    /// The part of [`FilesView::pump`] a key or a click calls first. It leaves the roots row as the last frame drew it: the
+    /// button a digit or a click means is the one on the screen. Never waits: a channel that is empty is done.
+    fn pump_reads(&mut self, now: Instant) -> bool {
+        self.clock = now;
+        for _ in 0..DRAIN_MAX {
+            let Ok(read) = self.rx.try_recv() else { break };
+            self.take_read(read);
+        }
+        let names = self.pump_names();
+        self.pump_search();
+        let scanned = self.pump_scans();
+        names || scanned
     }
 
     /// The drives the probe read, once they have all answered (see [`roots::probe_drives`]): they become the filesystem
@@ -1578,7 +1615,8 @@ impl SideView for FilesView {
 
     /// A folder is being read on its thread: the icon shimmers until the rows arrive.
     fn loading(&self) -> bool {
-        self.loading
+        // A read that will not come is nothing to animate.
+        self.loading && !self.does_not_answer()
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
@@ -1605,7 +1643,7 @@ impl SideView for FilesView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
-        self.pump(self.clock);
+        self.pump_reads(self.clock);
         self.already_pinned = false;
         // `alt+p` pins the folder shown from anywhere in the tab: the search field takes `+` as text, not this.
         if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::ALT {
@@ -1624,7 +1662,7 @@ impl SideView for FilesView {
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
-        self.pump(self.clock);
+        self.pump_reads(self.clock);
         let rows = isize::from(wheel.rows);
         match ev.kind {
             MouseEventKind::ScrollUp => self.wheel(-rows),

@@ -1,6 +1,6 @@
 //! The prompt's draft across a restart. A short draft of typed text travels in an environment variable. One with pastes
 //! or images (their contents are not in the text), or a long one (Linux refuses to start a process with a variable of
-//! 128 KiB or more), travels in a private file that another variable names.
+//! 128 KiB or more, Windows with one of 32,768 characters), travels in a private file that another variable names.
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -14,8 +14,11 @@ use crate::widgets::Level;
 /// The environment variable that names the draft's file.
 pub const RESTART_DRAFT_FILE_ENV: &str = "SPIDAIR_RESTART_DRAFT_FILE";
 
-/// The longest draft that goes into the variable itself, in bytes: under Linux's 131,072 for the whole `NAME=value`.
-const ENV_DRAFT_MAX: usize = 100_000;
+/// The longest draft that goes into the variable itself, in bytes: well under what Windows takes, the smaller limit.
+const ENV_DRAFT_MAX: usize = 8_000;
+
+/// How the name of a draft's file starts. The new build removes no other file, whatever the variable names.
+const FILE_PREFIX: &str = "restart-draft-";
 
 /// The draft this build was started with, until the prompt takes it.
 #[derive(Debug)]
@@ -51,7 +54,7 @@ impl App {
             return with_draft_in(handover, draft.text(), None);
         }
         let folder = self.attachments.clone().unwrap_or_else(std::env::temp_dir);
-        let file = folder.join(format!("restart-draft-{}.json", std::process::id()));
+        let file = folder.join(format!("{FILE_PREFIX}{}.json", std::process::id()));
         let Err(error) = write_private(&file, &draft) else {
             return with_draft_in(handover, "", Some(&file));
         };
@@ -69,18 +72,33 @@ impl App {
         }
     }
 
-    /// Puts the draft a restart carried into the prompt, when the prompt is still empty; the draft's file goes then.
+    /// Puts the draft a restart carried into the prompt, ahead of what was typed since; the draft's file goes then. A
+    /// paste made since has a marker whose number the file's draft may use too: that draft stays in its file.
     pub(super) fn prefill_restart_draft(&mut self) {
         let now = Instant::now();
         match self.restart_draft.take() {
             Some(RestartDraft::Text(draft)) => self.handle_ui(UiRequest::PrefillEditor(draft), now),
             Some(RestartDraft::File(file)) => match read_draft(&file) {
-                Ok(draft) if self.editor.is_empty() => {
+                Ok(draft) if self.editor.draft().is_plain() => {
+                    // As a draft in the variable does: neither is lost.
+                    let typed = self.editor.text();
                     self.editor.put_draft(draft);
-                    std::fs::remove_file(&file).ok();
+                    if !typed.trim().is_empty() {
+                        self.editor.set_text(&format!("{}\n\n{typed}", self.editor.text()));
+                    }
+                    if is_draft_file(&file) {
+                        std::fs::remove_file(&file).ok();
+                    }
                     self.dirty = true;
                 }
-                Ok(_) => {}
+                Ok(_) => self.widgets.notify(
+                    format!(
+                        "The draft from before the restart was not put into the prompt, which holds a paste by now. It is in {}",
+                        file.display()
+                    ),
+                    Level::Warning,
+                    now,
+                ),
                 Err(error) => self.widgets.notify(
                     format!(
                         "The draft did not come through the restart: {}: {error}",
@@ -93,6 +111,11 @@ impl App {
             None => {}
         }
     }
+}
+
+fn is_draft_file(file: &Path) -> bool {
+    let name = file.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.starts_with(FILE_PREFIX)) && file.extension().is_some_and(|ext| ext == "json")
 }
 
 /// `handover` with both draft variables set or removed, so no older draft reaches the new build.

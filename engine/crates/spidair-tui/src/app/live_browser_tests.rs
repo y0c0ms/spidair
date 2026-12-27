@@ -324,6 +324,18 @@ fn the_tab_learns_that_the_terminal_shows_no_pictures_when_it_is_shown() {
     assert_eq!(keys(&off), 1, "nothing is asked with pictures off");
 }
 
+/// Kills the app when the test ends, passed or not: a test that fails on a timeout leaves no process behind.
+#[cfg(target_os = "linux")]
+struct Killed(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Killed {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 /// A copy of this test runs the app on a terminal of its own, which the first one plays: the tab is on the screen, and the
 /// terminal gets its mouse back at the end, the reports of every move included.
 #[cfg(target_os = "linux")]
@@ -356,7 +368,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
         ws_ypixel: 0,
     };
     let pty = nix::pty::openpty(Some(&size), None).unwrap();
-    let mut child = std::process::Command::new("setsid")
+    let child = std::process::Command::new("setsid")
         .args(["--ctty", "--wait"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "--nocapture"])
@@ -368,6 +380,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let mut child = Killed(child);
     let mut terminal = std::fs::File::from(pty.master);
     let mut keys = terminal.try_clone().unwrap();
     let (tx, output) = std::sync::mpsc::channel();
@@ -389,7 +402,7 @@ fn the_app_shows_the_tab_on_a_real_terminal_and_gives_the_mouse_back() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     keys.write_all(b"\x03").unwrap();
     until("\x1b[?1003l");
-    assert!(child.wait().unwrap().success());
+    assert!(child.0.wait().unwrap().success());
 }
 
 /// The app with a page in its Browser tab.

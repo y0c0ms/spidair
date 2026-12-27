@@ -15,4 +15,4 @@ expression: "joined(&screen(&mut p, 36, 14))"
 ┃                                   
 ┃ ↑↓ move · enter open · space fold 
 ┃ ──────────────────────────────────
-┃ esc back to prompt · alt+1-9 tabs…
+┃ esc back to prompt · alt+1-9 tabs

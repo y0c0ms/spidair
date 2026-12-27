@@ -65,7 +65,7 @@ async fn write(args: WriteArgs, ctx: &ToolContext) -> Body {
         let dir_error = std::io::Error::from(std::io::ErrorKind::IsADirectory);
         return Ok(Err(io_text(&dir_error, "open", &abs)));
     }
-    if let Err(e) = tokio::fs::write(&abs, args.content.as_bytes()).await {
+    if let Err(e) = crate::save::save(abs.clone(), args.content.into_bytes()).await {
         return Ok(Err(io_text(&e, "open", &abs)));
     }
     check_cancel(ctx)?;

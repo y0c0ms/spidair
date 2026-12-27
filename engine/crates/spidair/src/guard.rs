@@ -842,6 +842,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_question_channel_the_call_is_refused_and_nothing_is_filed() {
         let filed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&filed);
         let hook = build_hook(
             Path::new("/w"),
             Path::new("/home/u"),
@@ -849,7 +850,7 @@ mod tests {
             Arc::new(Approver::new("/w", Mode::Yolo)),
             None,
             Some(Arc::new(move |text: String| {
-                filed.lock().unwrap().push(text);
+                sink.lock().unwrap().push(text);
                 Ok(())
             }) as InboxSink),
             Vec::new(),
@@ -861,6 +862,7 @@ mod tests {
             err.starts_with("Blocked by the command guard (git.reset-hard)"),
             "{err}"
         );
+        assert_eq!(*filed.lock().unwrap(), Vec::<String>::new(), "nothing is filed");
     }
 
     /// After the session moves to another folder, a recursive delete is allowed inside the new one and refused in the old one.
@@ -1024,8 +1026,14 @@ mod tests {
         assert!(hook.before("bash", &json!({"command": "rm x"})).is_ok());
         let child = child_guard_hook(Path::new("/w"));
         assert!(child.before("bash", &json!({"command": "rm x"})).is_ok());
-        let out = hook.after("read", ToolOutput::text("plain"));
-        assert_eq!(out.content.len(), 1);
+        // A made-up token in GitLab's format: both hooks hide it from the model.
+        let token = format!("glpat-{}", "a1B2c3D4e5F6g7H8i9J0");
+        for hook in [hook, child] {
+            let out = hook.after("read", ToolOutput::text(format!("found {token}")));
+            let shown = out.content.iter().filter_map(ContentBlock::as_text).collect::<String>();
+            assert!(!shown.contains(&token), "the model sees {shown}");
+            assert!(shown.starts_with("found [REDACTED:"), "{shown}");
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Golden tests of the prompt frame: every fixture recorded from Node's `status-line/format.ts` (`renderFooter`) must be
-//! reproduced segment for segment by [`borders`] plus the frame chrome, which this file rebuilds the way Node does.
+//! reproduced segment for segment by [`borders`] plus the frame chrome, which this file rebuilds the way Node does, and
+//! by the rows the framed [`Editor`] draws.
 //!
 //! Fixtures: `tests/golden/prompt_frame/*.json`, `{name, cols, icons, input, top, bottom}`. `input` is Node's
 //! `FooterInput` in camelCase; `top` and `bottom` are the rendered lines as `[text, colour, bold?]` segments.
@@ -17,7 +18,7 @@ use ratatui::layout::Rect;
 use serde_json::Value;
 use spidair_tui::Component;
 use spidair_tui::editor::{Chrome, Editor, EditorFrame, FrameItem, FrameSegment};
-use spidair_tui::prompt_frame::icons::{Glyphs, glyphs, parse_icon_mode};
+use spidair_tui::prompt_frame::icons::{Glyphs, IconMode, glyphs, parse_icon_mode};
 use spidair_tui::prompt_frame::{
     Borders, Context, FrameInput, Hint, Latest, ModelState, QUIT_HINT, SCROLL_HINT, StateName, Swarm, Timing, Working,
     borders,
@@ -204,6 +205,11 @@ fn fill(g: &Glyphs, n: usize) -> String {
     g.fill.repeat(n)
 }
 
+/// Node's colour of a border hint.
+fn hint_token(h: Hint) -> Token {
+    if h.warning { Token::Warning } else { Token::Accent }
+}
+
 /// The top border as Node's `renderFooter` builds it, with the hint at its right end when there is one.
 fn top_line(cols: usize, b: &Borders, g: &Glyphs) -> Vec<FrameSegment> {
     let hint_len = b.hint.map_or(0, |h: Hint| cells(h.text));
@@ -214,7 +220,7 @@ fn top_line(cols: usize, b: &Borders, g: &Glyphs) -> Vec<FrameSegment> {
     match b.hint {
         Some(h) => {
             line.push(seg(format!(" {}", fill(g, top_fill.saturating_sub(1))), Token::Border));
-            line.push(seg(h.text, if h.warning { Token::Warning } else { Token::Accent }));
+            line.push(seg(h.text, hint_token(h)));
             line.push(seg(format!("{}{}", g.fill, g.frame_top_end), Token::Border));
         }
         None => line.push(seg(format!(" {}{}", fill(g, top_fill), g.frame_top_end), Token::Border)),
@@ -276,6 +282,44 @@ fn load_fixtures() -> Vec<Fixture> {
         .collect()
 }
 
+/// What differs when the framed editor draws `b` from Node's two lines, in text or in the colour of a segment.
+fn drawn_differences(b: &Borders, icons: &str, width: u16, want: [&[FrameSegment]; 2]) -> Vec<String> {
+    let theme = Theme::default();
+    let chrome = match parse_icon_mode(icons) {
+        IconMode::Unicode => Chrome::Unicode,
+        IconMode::Nerd => Chrome::Nerd,
+        IconMode::Ascii => Chrome::Ascii,
+    };
+    let mut editor = Editor::new();
+    editor.set_frame(Some(EditorFrame {
+        top: b.top.clone(),
+        bottom: b.bottom.clone(),
+        hide_footer: true,
+        hint: b.hint.map(|h| seg(h.text, hint_token(h))),
+        chrome,
+    }));
+    let area = Rect::new(0, 0, width, editor.height(width));
+    let mut buf = Buffer::empty(area);
+    editor.render(area, &mut buf, &theme);
+    let mut out = Vec::new();
+    for (y, line) in [0, area.height - 1].into_iter().zip(want) {
+        let want_text: String = line.iter().map(|s| s.text.as_str()).collect();
+        let got_text = row_text(&buf, y);
+        if got_text != want_text {
+            out.push(format!("row {y}\n  got  {got_text:?}\n  want {want_text:?}"));
+            continue;
+        }
+        let mut x = 0_u16;
+        for segment in line.iter().filter(|s| !s.text.is_empty()) {
+            if buf[(x, y)].fg != theme.color(segment.token) {
+                out.push(format!("row {y}: colour of `{}`", segment.text));
+            }
+            x += u16::try_from(cells(&segment.text)).unwrap_or(0);
+        }
+    }
+    out
+}
+
 #[test]
 fn every_fixture_matches_node_segment_for_segment() {
     let fixtures = load_fixtures();
@@ -302,6 +346,10 @@ fn every_fixture_matches_node_segment_for_segment() {
                 f.name,
                 f.file.display()
             ));
+        }
+        // The chrome the product draws, not only the one this file rebuilds.
+        for difference in drawn_differences(&b, &f.icons, width, [&want_top, &want_bottom]) {
+            failures.push(format!("{} ({}): drawn {difference}", f.name, f.file.display()));
         }
     }
     assert!(

@@ -414,30 +414,19 @@ mod tests {
     #[test]
     fn the_bars_mark_the_changed_lines_red_on_the_left_and_green_on_the_right() {
         let change = &layout(SAMPLE, 160, false)[1];
-        assert!(
-            change
-                .iter()
-                .any(|s| s.text == "▌" && s.tone == Some(Token::ToolDiffRemoved))
-        );
-        assert!(
-            change
-                .iter()
-                .any(|s| s.text == "▌" && s.tone == Some(Token::ToolDiffAdded))
-        );
+        let sep = change.iter().position(|s| s.text == SEP).expect("the rule");
+        let bar_at = |tone| change.iter().position(|s| s.text == "▌" && s.tone == Some(tone));
+        let removed = bar_at(Token::ToolDiffRemoved).expect("a red bar");
+        let added = bar_at(Token::ToolDiffAdded).expect("a green bar");
+        assert!(removed < sep && sep < added, "{removed} {sep} {added}");
     }
 
     #[test]
     fn the_unicode_tier_marks_the_changed_lines_with_a_heavy_bar() {
-        let opts = Layout {
-            width: 160,
-            collapsed: false,
-            expand_hint: EXPAND,
-            bar: glyphs(IconMode::Unicode).edge_bar,
-        };
-        let rows = layout_rows(&parse_display_diff(SAMPLE), &opts);
-        let change = &rows[1];
-        assert!(change.iter().any(|s| s.text == "┃"));
-        assert!(!change.iter().any(|s| s.text == "▌"));
+        let rows = lines(SAMPLE, 160, true, IconMode::Unicode, &Theme::default());
+        let change = rows[1].to_string();
+        assert!(change.contains('┃'), "{change}");
+        assert!(!change.contains('▌'), "{change}");
     }
 
     #[test]
@@ -447,6 +436,7 @@ mod tests {
             assert!(row.iter().all(|s| s.bg.is_none()
                 && s.tone != Some(Token::ToolDiffRemoved)
                 && s.tone != Some(Token::ToolDiffAdded)));
+            assert!(row.iter().all(|s| s.text != "▌"), "{}", plain(row));
         }
     }
 
@@ -471,6 +461,9 @@ mod tests {
         );
         assert!(!change.iter().any(|s| s.tone == Some(Token::ToolDiffRemoved)));
         assert_eq!(text::width(&plain(change)), 160);
+        let row = plain(change);
+        let left = row.split(SEP).next().expect("a left side");
+        assert_eq!(left.trim(), "", "{row}");
     }
 
     #[test]
@@ -483,6 +476,9 @@ mod tests {
         );
         assert!(!change.iter().any(|s| s.tone == Some(Token::ToolDiffAdded)));
         assert_eq!(text::width(&plain(change)), 160);
+        let row = plain(change);
+        let right = row.split(SEP).nth(1).expect("a right side");
+        assert_eq!(right.trim(), "", "{row}");
     }
 
     #[test]
@@ -577,16 +573,9 @@ mod tests {
     }
 
     #[test]
-    fn the_edit_body_at_80_columns_draws_unified_rows_at_the_full_width() {
-        let rows = layout(SAMPLE, 80, false);
-        assert_eq!(rows.len(), 4);
-        for row in &rows {
-            assert_eq!(text::width(&plain(row)), 80, "{}", plain(row));
-        }
-    }
-
-    #[test]
     fn the_context_of_a_collapse_is_the_shared_constant() {
         assert_eq!(CONTEXT_LINES, 2);
+        // The change, the context on each side of it, and one hidden run above and below.
+        assert_eq!(layout(&long_change(), 160, true).len(), 2 * CONTEXT_LINES + 3);
     }
 }

@@ -186,6 +186,15 @@ fn a_big_session_reaches_its_first_frame_within_the_budgets() {
             "the first frame added {added} MB of resident memory (budget {MEMORY_BUDGET_MB} MB)"
         );
     }
+
+    // The app itself, on the host's own replay path, in a terminal (unix only: a pty).
+    #[cfg(unix)]
+    {
+        let harness = crate::interactive_pty::Harness::new(Vec::new());
+        let file = synthetic_session(&harness.cwd).path().display().to_string();
+        let term = harness.spawn(&["--session", &file]);
+        term.wait_within(NEWEST, TIME_BUDGET);
+    }
 }
 
 /// The history a resume draws is the branch's own messages, once each, in order: no streamed delta, and nothing of

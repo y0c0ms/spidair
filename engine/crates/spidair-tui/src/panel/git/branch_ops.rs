@@ -307,6 +307,10 @@ impl GitView {
     /// `B` or a click on the header's branch name: the branch picker opens, with every branch and a new-branch row.
     pub(super) fn open_picker(&mut self) -> bool {
         self.menu = None;
+        self.keep_rows_cursor();
+        // The picker is a list of the changes' body: what has the keys is what is drawn.
+        self.set_graph_focus(false);
+        self.message_focus = false;
         self.picker = Some(Picker::default());
         self.cursor = 0;
         self.follow = true;
@@ -334,36 +338,42 @@ impl GitView {
         rows
     }
 
+    /// `enter` or a double click on a picker row: the new-branch name is asked, or the branch is checked out.
+    pub(super) fn pick(&mut self) -> bool {
+        match self.current() {
+            Some(Row::NewBranch) => {
+                let text = self.picker.take().map(|picker| picker.filter).unwrap_or_default();
+                self.prompt = Some(Prompt {
+                    text,
+                    naming: Naming::New,
+                });
+                true
+            }
+            Some(Row::Pick(index)) => {
+                let name = self.branch_name(index);
+                self.picker = None;
+                name.is_none_or(|name| self.checkout(name))
+            }
+            _ => true,
+        }
+    }
+
     /// A key while the picker is open: typing filters (the cursor goes to the first branch), `enter` checks out the
     /// branch under the cursor or opens the new-branch prompt, `esc` closes it.
     pub(super) fn picker_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc => {
                 self.picker = None;
-                self.cursor = 0;
-                self.follow = true;
+                // Over the branch overlay the list goes back to its first row; over the changes, to where it was.
+                if self.branches_focus {
+                    self.cursor = 0;
+                    self.follow = true;
+                } else {
+                    self.back_to_rows();
+                }
                 true
             }
-            KeyCode::Enter => match self.current() {
-                Some(Row::NewBranch) => {
-                    let text = self.picker.take().map(|picker| picker.filter).unwrap_or_default();
-                    self.prompt = Some(Prompt {
-                        text,
-                        naming: Naming::New,
-                    });
-                    true
-                }
-                Some(Row::Pick(index)) => {
-                    let name = self
-                        .branches
-                        .as_ref()
-                        .and_then(|all| all.local.get(index))
-                        .map(|branch| branch.name.clone());
-                    self.picker = None;
-                    name.is_none_or(|name| self.checkout(name))
-                }
-                _ => true,
-            },
+            KeyCode::Enter => self.pick(),
             KeyCode::Up => self.move_cursor(false),
             KeyCode::Down => self.move_cursor(true),
             KeyCode::Backspace => {

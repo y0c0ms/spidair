@@ -1,6 +1,7 @@
 //! Plan mode, hooks and budgets in the `spidair` binary, against the Anthropic mock of `support`: a refused edit in
 //! plan mode, a `PreToolUse` deny the model reads, `propose_plan` headless, the run budget (stop, warning, CLI over
-//! settings), the child budget of a subagent, a hook timeout that does not hang the run. Unix only (hook scripts).
+//! settings), the child budget of a subagent, a hook timeout that does not hang the run and
+//! refuses the call, a deny of a hook that leaves a program running. Unix only (hook scripts).
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
@@ -149,7 +150,7 @@ async fn a_prompt_a_hook_refuses_is_written_to_stderr_in_print_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hook_that_hangs_is_killed_at_its_timeout_and_the_run_goes_on() {
+async fn a_hook_that_hangs_is_killed_at_its_timeout_and_its_call_is_refused() {
     let env = Env::new(deny_route, &json!({})).await;
     let started = Instant::now();
     settings(&env, &json!({"hooks": pre_tool_use("", "sleep 30", Some(1))}));
@@ -162,9 +163,31 @@ async fn a_hook_that_hangs_is_killed_at_its_timeout_and_the_run_goes_on() {
     );
     assert!(fin.stderr.contains("timed out after 1 s"), "{}", fin.stderr);
     assert!(
-        env.repo.join("ran.txt").exists(),
-        "a timed-out hook does not block the call"
+        !env.repo.join("ran.txt").exists(),
+        "nobody knows what the hook would have said: the call does not run"
     );
+    let told = tool_results(&env.mock.requests()[1]).join("\n");
+    assert!(told.contains("could not be read (timed out after 1 s"), "{told}");
+}
+
+/// A hook that starts a program of its own session: the program outlives the hook and holds its output open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_holds_when_the_hook_leaves_a_detached_program() {
+    let env = Env::new(deny_route, &json!({})).await;
+    let path = env.root.path().join("daemon.sh");
+    std::fs::write(
+        &path,
+        "setsid sleep 6 &\nsleep 0.3\necho '{\"decision\":\"block\",\"reason\":\"team policy\"}'\n",
+    )
+    .unwrap();
+    let cmd = format!("sh {}", path.display());
+    settings(&env, &json!({"hooks": pre_tool_use("bash", &cmd, None)}));
+    let fin = env.spidair_with(&["-p", "--no-session", "run a command"], INTERACTIVE);
+    assert!(fin.success, "{}", fin.stderr);
+    assert!(!env.repo.join("ran.txt").exists(), "the denied command must not run");
+    let told = tool_results(&env.mock.requests()[1]).join("\n");
+    assert!(told.contains("team policy"), "{told}");
 }
 
 fn plan_route(body: &Value) -> Reply {

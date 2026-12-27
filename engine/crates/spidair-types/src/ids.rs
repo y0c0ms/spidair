@@ -179,8 +179,16 @@ mod tests {
 
     #[test]
     fn unique_entry_id_avoids_taken_and_falls_back() {
-        let id = new_entry_id_unique(|_| false);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let id = new_entry_id_unique(|id| {
+            asked.borrow_mut().push(id.to_owned());
+            asked.borrow().len() <= 2
+        });
         assert_eq!(id.len(), 8);
+        let asked = asked.into_inner();
+        assert_eq!(asked.len(), 3, "two taken ids, then a free one: {asked:?}");
+        assert_eq!(id, asked[2], "the id given is the one found free");
+        assert!(!asked[..2].contains(&id), "a taken id is not given: {asked:?}");
         let full = new_entry_id_unique(|_| true);
         assert_eq!(full.len(), 36);
     }

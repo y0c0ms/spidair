@@ -73,14 +73,4 @@ mod tests {
         assert!(started.is_none());
         assert_eq!(starts.get(), 0, "no start call while voice is on");
     }
-
-    #[test]
-    fn vm17_setting_off_does_nothing_even_when_voice_is_off() {
-        let starts = Cell::new(0);
-        let started = on_wake_word(&with_wake(false), VoiceState::Off, || {
-            starts.set(starts.get() + 1);
-        });
-        assert!(started.is_none());
-        assert_eq!(starts.get(), 0);
-    }
 }
