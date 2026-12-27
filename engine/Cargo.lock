@@ -5122,6 +5122,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-http",
+ "spidair-proctree",
  "spidair-types",
  "tempfile",
  "tokio",
