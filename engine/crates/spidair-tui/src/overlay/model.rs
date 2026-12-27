@@ -298,27 +298,23 @@ impl Component for ModelPanel {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let mut options = Self::options(theme);
-        options.max_rows = pane::fit_rows(&self.state, area.width, area.height, 0);
-        let lines = pane::body_lines(&self.state, area.width, &options);
-        for (i, line) in lines.iter().take(usize::from(area.height)).enumerate() {
-            let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
-            buf.set_line(area.x, y, line, area.width);
-        }
-        // The panel's own status: `refreshing…` and the sources that failed, on the blank rows above the highlighted
-        // model's footer (the body's last line). It is written last, so a full list cannot push it out of the panel.
+        // The panel's own status: `refreshing…` and the sources that failed. Its rows are kept free of the list, above
+        // the highlighted model's footer (the body's last line).
         let status = self.status();
-        let first = usize::from(area.height).saturating_sub(status.len() + 1);
-        for (i, text) in status.iter().enumerate() {
-            let y = area.y + u16::try_from(first + i).unwrap_or(u16::MAX);
-            if y >= area.bottom() {
-                break;
-            }
-            let style = if i == 0 && self.refreshing {
-                theme.fg(Token::Accent)
+        options.max_rows = pane::fit_rows(&self.state, area.width, area.height, status.len());
+        let mut lines = pane::body_lines(&self.state, area.width, &options);
+        let footer = lines.len().saturating_sub(1);
+        let styled = status.into_iter().map(|text| {
+            let token = if text == REFRESHING {
+                Token::Accent
             } else {
-                theme.fg(Token::Muted)
+                Token::Muted
             };
-            buf.set_line(area.x, y, &ratatui::text::Line::styled(text.clone(), style), area.width);
+            ratatui::text::Line::styled(text, theme.fg(token))
+        });
+        lines.splice(footer..footer, styled);
+        for (y, line) in (area.y..area.bottom()).zip(&lines) {
+            buf.set_line(area.x, y, line, area.width);
         }
     }
 

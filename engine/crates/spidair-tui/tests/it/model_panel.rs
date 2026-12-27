@@ -10,9 +10,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use insta::assert_snapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use spidair_tui::Theme;
 use spidair_tui::app::{App, AppCommand, UiRequest};
 use spidair_tui::commands::{CommandData, ModelInfo, ModelRefresh};
+use spidair_tui::{Theme, Token};
 
 /// Two providers: anthropic (`claude-sonnet-4` in use) and openai. Windows, output limits, capabilities and prices are
 /// the catalog's shapes: a window in k or M, a price with and without decimals.
@@ -544,4 +544,66 @@ fn an_older_refresh_answer_is_dropped() {
         "the next /model shows the newer list: {again}"
     );
     assert!(!again.contains("gpt-4o-legacy"));
+}
+
+/// The status lines have rows of their own: the last model of a long list and the box stay whole under them.
+#[test]
+fn the_status_lines_cover_no_row_of_a_long_list() {
+    let mut data = two_providers(&[]);
+    data.models = (0..30)
+        .map(|i| model("openai", &format!("model-{i:02}"), 1_000, false, false, (0, 0)))
+        .collect();
+    data.current_model = None;
+    let mut app = app_with(data.clone());
+    run_line(&mut app, "/model");
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    let refresh = ModelRefresh {
+        generation: 1,
+        models: data.models,
+        errors: vec!["openai: 401".into()],
+        sources: vec!["models.dev: fetched now".into()],
+    };
+    app.handle_ui(UiRequest::ModelsRefreshed(Box::new(refresh)), Instant::now());
+    press(&mut app, KeyCode::Right);
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Down);
+    }
+    let shown = screen(&mut app, 80, 24);
+    for part in ["model-29", "models.dev: fetched now", "openai: 401", "╰"] {
+        assert!(shown.contains(part), "{part}:\n{shown}");
+    }
+    let last = shown.lines().position(|line| line.contains("model-29")).unwrap();
+    let status = shown.lines().position(|line| line.contains("openai: 401")).unwrap();
+    assert!(status > last + 1, "the box's border is between them:\n{shown}");
+}
+
+#[test]
+fn only_the_refreshing_line_of_the_status_is_in_the_accent() {
+    let mut app = app_with(two_providers(&[]));
+    run_line(&mut app, "/model");
+    let colour = |app: &mut App, needle: &str| {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..40)
+            .find_map(|y| {
+                let row: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+                let at = row.find(needle)?;
+                Some(buf[(u16::try_from(row[..at].chars().count()).unwrap(), y)].fg)
+            })
+            .expect(needle)
+    };
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    let refreshing = colour(&mut app, "refreshing…");
+    let refresh = ModelRefresh {
+        generation: 1,
+        models: two_providers(&[]).models,
+        errors: vec!["openai: 401".into()],
+        sources: Vec::new(),
+    };
+    app.handle_ui(UiRequest::ModelsRefreshed(Box::new(refresh)), Instant::now());
+    let failed = colour(&mut app, "openai: 401");
+    let theme = Theme::default();
+    assert_eq!(refreshing, theme.color(Token::Accent));
+    assert_eq!(failed, theme.color(Token::Muted));
 }

@@ -13,6 +13,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
 
 ## 2026-12-26
+- panels: `/hotkeys` lists real keys; the `/model` status lines cover nothing; `/mcp` and `/import-providers` keep their notice and page long lists; `/mcp` says `working…` at once; a tall questionnaire scrolls; a long paste stays fast; run times follow the clock after sleep (engine/fix-m-a-overlays)
 - subagents: a test for the file that is named as the source of their settings (engine/rescue-subagent-searched)
 - history and sessions: a repair of a refused request takes itself back exactly; a refused prompt keeps the job results that came with it; Esc and Alt+Up keep the hidden messages of the queue; a pane stays on its own branch and says when it is not saved; a tool's own `cache_control` key is left alone (engine/fix-m-history)
 - panel and dialogs: a command typed in a side list leaves the prompt draft; Enter no longer deletes on the `y/N` question; text typed for a multi-select question is in the answer; pasted images are private files; a click in the Files tab means the button on screen; renaming an open note no longer makes two notes; the Notes title row shows its hint (engine/fix-m-a-data)

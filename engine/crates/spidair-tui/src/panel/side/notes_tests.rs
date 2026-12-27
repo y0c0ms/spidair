@@ -991,6 +991,32 @@ fn the_note_written_in_the_folder_before_is_not_looked_for_in_the_next_one() {
     assert_eq!(view.store.take_written(), None);
 }
 
+/// `/hotkeys` lists only keys the tab takes.
+#[test]
+fn every_listed_notes_key_is_one_the_tab_takes() {
+    let rows = crate::keys::PANEL
+        .iter()
+        .filter(|row| row.context == crate::keys::PanelContext::Notes);
+    let mut listed = 0;
+    for row in rows {
+        for id in row.keys {
+            let (_dir, mut view) = view_of(design_notes());
+            // Down first, so a step up and `g` have somewhere to go.
+            view.on_key(key(KeyCode::Char('j')));
+            let event = match *id {
+                "down" => key(KeyCode::Down),
+                "up" => key(KeyCode::Up),
+                "enter" => key(KeyCode::Enter),
+                "shift+g" => KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                other => key(KeyCode::Char(other.chars().next().expect("a key"))),
+            };
+            assert!(view.on_key(event), "{id}: {}", row.description);
+            listed += 1;
+        }
+    }
+    assert_eq!(listed, 11);
+}
+
 /// The title row has its label above it and its keys below it: each on a row of its own.
 #[test]
 fn the_title_row_shows_its_label_and_its_keys() {
