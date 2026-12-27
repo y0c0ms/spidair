@@ -11,6 +11,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 ## 2026-12-26
 - files and history: `edit` and `write` no longer empty a file before they write it; `/rewind` keeps working when an edited path became a folder; a session message that misses a field reaches the model again; a `null` a tool means (an MCP tool clearing a value) is passed on; three faults of saving and drawing in the PDF tab (engine/fix-m-files)
 - subagents: a key set under `subagents` in the agent dir settings takes effect (engine/rescue-subagent-settings, #63)
+- `/share` shows what it uploads and asks first; the page (also of `/export`) and the transcript of `/bug` hold the conversation on screen, without prompts and answers you went back from with `/tree` or `/revert` (engine/hole-share)
 - tests: 352 tests of the terminal UI and the spidair crate that could not fail now fail when the behaviour they name is broken, and 26 duplicates are gone (engine/tests-ui-spidair)
 - dialogs: an approval is shown ahead of an open report; a cancelled question goes; Tab in the prompt completes with a file open; a drag can end on the tab strip; `/copy` and `/login` follow the session and the logout; the skill install warning is whole; the All tab of `/resume` lists each folder once (engine/fix-m-a-dialogs)
 - hooks: a hook that says no is always obeyed, however it ends; a `PreToolUse` or `UserPromptSubmit` hook whose answer cannot be read (a timeout, broken JSON, output held open by a program it started) now refuses, and says why (engine/hole-hook-deny)
