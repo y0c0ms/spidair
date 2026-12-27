@@ -430,13 +430,14 @@ impl Component for SkillsPanel {
 
     /// The paste extends the filter; the install question takes none.
     fn handle_paste(&mut self, text: &str) -> Handled {
-        if self.confirm.is_none() {
-            if let Some(data) = &mut self.data {
-                data.notice = None;
-            }
-            self.filter.push_str(&crate::text::one_line(text));
-            self.cursor = 0;
+        if self.confirm.is_some() {
+            return Handled::Ignored;
         }
+        if let Some(data) = &mut self.data {
+            data.notice = None;
+        }
+        self.filter.push_str(&crate::text::one_line(text));
+        self.cursor = 0;
         Handled::Consumed
     }
 

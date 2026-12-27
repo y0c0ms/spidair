@@ -353,6 +353,17 @@ fn new_rows_keep_an_open_number_edit() {
     assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(45))]);
 }
 
+/// A number that is being typed takes a paste too: its digits.
+#[test]
+fn a_paste_goes_into_an_open_number_edit() {
+    let mut app = open_tab(vec![width_row(true, json!(60))]);
+    press(&mut app, KeyCode::Enter);
+    app.handle_terminal(Event::Paste("45\n".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "", "not into the prompt");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(45))]);
+}
+
 /// A whole-number row refuses a fraction: its reader would drop it, or refuse to start on it.
 #[test]
 fn a_whole_number_row_refuses_a_fraction() {
@@ -409,6 +420,28 @@ fn a_release_the_host_found_turns_the_check_button_into_the_install() {
     app.handle_ui(UiRequest::SetUpdate(None), Instant::now());
     press(&mut app, KeyCode::Enter);
     assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
+}
+
+/// A paste into the tab's filter is the filter's, not the prompt's.
+#[test]
+fn a_paste_into_the_filter_filters_the_rows() {
+    let mut app = open_tab(rows());
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("About tui.bootAnimation\n".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "");
+    // The first Enter ends the filter, the second flips the one row that is left.
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let save = SaveKey::Setting {
+        path: vec!["tui".into(), "bootAnimation".into()],
+    };
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SaveSetting {
+            save,
+            value: json!(false)
+        }]
+    );
 }
 
 /// The keys of a pinned folder's row save the whole list with the list it was, and the Files tab shows the new one at once.

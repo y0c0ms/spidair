@@ -1075,7 +1075,7 @@ impl Component for ResumePanel {
     /// The paste goes to the field that has the keys: the new name, else the filter. The delete question takes none.
     fn handle_paste(&mut self, text: &str) -> Handled {
         if self.confirm.is_some() {
-            return Handled::Consumed;
+            return Handled::Ignored;
         }
         let line = crate::text::one_line(text);
         if let Some(rename) = self.rename.as_mut() {

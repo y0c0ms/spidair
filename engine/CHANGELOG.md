@@ -12,6 +12,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
 
 ## 2026-12-26
+- keys: one part of the screen has the keyboard; a key that the side tab or the open file does not use goes nowhere (it went into your draft), and a paste goes to the field that has the keys: the filters of Jobs, Settings, `/model`, `/login` and `/resume`, a typed answer in Todo, the find bar. A paste that nothing takes says so (engine/one-keyboard-owner)
 - subagents: a test for the file that is named as the source of their settings (engine/rescue-subagent-searched)
 - history and sessions: a repair of a refused request takes itself back exactly; a refused prompt keeps the job results that came with it; Esc and Alt+Up keep the hidden messages of the queue; a pane stays on its own branch and says when it is not saved; a tool's own `cache_control` key is left alone (engine/fix-m-history)
 - panel and dialogs: a command typed in a side list leaves the prompt draft; Enter no longer deletes on the `y/N` question; text typed for a multi-select question is in the answer; pasted images are private files; a click in the Files tab means the button on screen; renaming an open note no longer makes two notes; the Notes title row shows its hint (engine/fix-m-a-data)

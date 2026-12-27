@@ -121,7 +121,13 @@ impl App {
     /// Pasted text while the bar has the keys: into the query at its caret, on one line.
     pub(super) fn find_paste(&mut self, text: &str, now: Instant) {
         let line = crate::text::one_line(text);
-        self.find_edit(|bar| line.chars().fold(false, |_, c| bar.type_char(c)), now);
+        let insert = |bar: &mut Bar| {
+            for c in line.chars() {
+                bar.type_char(c);
+            }
+            !line.is_empty()
+        };
+        self.find_edit(insert, now);
         self.dirty = true;
     }
 

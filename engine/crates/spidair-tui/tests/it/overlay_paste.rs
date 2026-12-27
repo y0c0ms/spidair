@@ -100,5 +100,12 @@ fn a_paste_does_not_answer_the_delete_question() {
     press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
     let asked = screen(&mut app);
     assert_eq!(paste(&mut app, "y\r"), None, "nothing is deleted");
-    assert_eq!(screen(&mut app), asked, "the question stays as it is");
+    let shown = screen(&mut app);
+    assert!(
+        shown.contains("Not pasted"),
+        "it is said that the paste went nowhere:\n{shown}"
+    );
+    let question = |screen: &str| screen.lines().find(|line| line.contains("y/N")).map(str::to_owned);
+    assert!(question(&asked).is_some(), "{asked}");
+    assert_eq!(question(&shown), question(&asked), "the question stays as it is");
 }
