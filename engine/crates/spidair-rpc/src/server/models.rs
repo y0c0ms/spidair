@@ -31,9 +31,10 @@ pub(crate) async fn set_model(cx: &Context, id: Option<&str>, provider: &str, mo
         Ok(built) => built,
         Err(message) => return cx.fail(id, "set_model", &message),
     };
-    let before = cx.agent.config().thinking;
-    let thinking = clamp(&model, before);
-    let changed = (thinking != before).then_some(thinking);
+    let thinking = clamp(&model, cx.agent.config().thinking);
+    // Compared with the choice the session file holds, not with the level sent: a model that lacks the choice sends
+    // another one.
+    let changed = (thinking != cx.agent.chosen_thinking()).then_some(thinking);
     if let Err(message) = cx.host.record_model(&model.provider, &model.id, changed).await {
         return cx.fail(id, "set_model", &message);
     }
@@ -136,20 +137,23 @@ pub fn fixed_effort_refusal(model: &Model, fixed: bool, before: ThinkingLevel, l
 /// Sets the thinking level, recording the change in the session when the level differs (Pi appends the entry only on
 /// a change). A refused change, or a failed record, leaves the level as it was.
 ///
-/// The level is set first: while the record was awaited, the first request of a prompt sent just before could fix the old
-/// level, and the command answered success for a level that no request sent (operator rule #53).
+/// No request goes out meanwhile (`Agent::hold_requests`). One sent with the old level would fix it, and the command would
+/// answer success for a level that no request sends; one sent with a level that then cannot be recorded would fix the new one,
+/// and the old one could not come back without re-reading the cached prompt (operator rule #53).
 async fn apply_thinking(cx: &Context, level: ThinkingLevel) -> Result<(), String> {
+    let _held = cx.agent.hold_requests().await;
     let (before, chosen) = (cx.agent.config().thinking, cx.agent.chosen_thinking());
-    set_thinking_unless_fixed(&cx.agent, level)?;
-    if level == before {
+    let effort = cx.agent.request_thinking();
+    let applied = set_thinking_unless_fixed(&cx.agent, level)?;
+    // Against the choice, not the level sent: they differ on a model that lacks the choice.
+    if applied == chosen {
         return Ok(());
     }
-    let recorded = cx.host.record_thinking(level).await;
-    if recorded.is_err() && set_thinking_unless_fixed(&cx.agent, before).is_ok() {
-        // On a model that lacks the chosen level both are kept.
+    cx.host.record_thinking(applied).await.inspect_err(|_| {
+        // As it was, the request effort too: no request has gone out since. On a model that lacks the chosen level both are kept.
         cx.agent.set_thinking_as(chosen, before);
-    }
-    recorded
+        cx.agent.set_request_thinking(effort);
+    })
 }
 
 /// The level `set_thinking` would set: clamped to what the model supports, or the refusal when the session's cached
@@ -169,8 +173,9 @@ pub fn checked_thinking(agent: &Agent, level: ThinkingLevel) -> Result<ThinkingL
 /// The request effort is fixed by the session's first request, so a change reaches the next request in one of three ways: a
 /// model that takes mid-conversation effort sends the level with each request (its markers carry it) and keeps its fixed
 /// effort; a model whose level change keeps its cache (`levelChangeKeepsCache`) takes the new level as its fixed effort, so
-/// the next request sends it; any other model keeps the fixed effort, and the change is refused (print and RPC, see
-/// [`set_thinking_unless_fixed`]) or asked first in the TUI (see the interactive `predicted_bust`).
+/// the next request sends it; any other model keeps the fixed effort. For such a model this function still takes the level (it
+/// refuses only a change to or from off): a caller asks the operator first (the TUI, see the interactive `predicted_bust`)
+/// or uses [`set_thinking_unless_fixed`] (RPC and print).
 pub fn set_thinking(agent: &Agent, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
     let level = clamp(&agent.config().model, level);
     agent.change_thinking(level, |model, effort, _| off_refusal(model, effort?, level))?;

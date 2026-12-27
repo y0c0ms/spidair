@@ -18,6 +18,9 @@ pub const KEEP_TURNS: usize = 50;
 /// The prompt recorded for a turn that a tool call opened without one (no run began it).
 const IMPLICIT_PROMPT: &str = "(tool edit outside a prompt)";
 
+/// The after-state of a path that could not be read when its turn ended: no hash equals it.
+const NOT_A_FILE: &str = "not-a-file";
+
 /// What one file looked like around one turn. `None` is "no such file".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -25,6 +28,9 @@ pub(crate) struct Entry {
     pub before: Option<String>,
     /// The content after the turn finished: the agent's last write, for the conflict check.
     pub after: Option<String>,
+    /// The file's permission bits before the turn, for a restore of a file that was deleted meanwhile (Unix only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// One turn: a run that edited files. Files are keyed by their path (relative to the workspace when under it).
@@ -155,7 +161,12 @@ impl Checkpoints {
         }
         let _lock = self.lock()?;
         let before = self.store_current(&abs)?;
-        self.turns[idx].files.insert(key, Entry { before, after: None });
+        let entry = Entry {
+            before,
+            after: None,
+            mode: blob::mode(&abs),
+        };
+        self.turns[idx].files.insert(key, entry);
         self.save_open()
     }
 
@@ -176,7 +187,8 @@ impl Checkpoints {
         };
         let keys: Vec<String> = self.turns[idx].files.keys().cloned().collect();
         for key in keys {
-            let after = blob::hash_file(&self.abs(&key))?;
+            // A path that is a folder now (or cannot be read) ends its own entry, not every later rewind.
+            let after = blob::hash_file(&self.abs(&key)).unwrap_or_else(|_| Some(NOT_A_FILE.to_owned()));
             if let Some(entry) = self.turns[idx].files.get_mut(&key) {
                 entry.after = after;
             }
@@ -262,23 +274,23 @@ impl Checkpoints {
         let _lock = self.lock()?;
         self.refresh()?;
         let from = self.position(id)?;
-        let targets: BTreeMap<String, Option<String>> = self
+        let targets: BTreeMap<String, (Option<String>, Option<u32>)> = self
             .first_touches(from)
             .into_iter()
-            .map(|(key, (_, entry))| (key.to_owned(), entry.before.clone()))
+            .map(|(key, (_, entry))| (key.to_owned(), (entry.before.clone(), entry.mode)))
             .collect();
         let mut report = RestoreReport::default();
-        for (key, target) in &targets {
+        for (key, (target, _)) in &targets {
             // A file already at its target was put there by a restore that was cut short: it is not a conflict.
-            if self.changed_outside(key)? && !self.at_target(key, target.as_deref())? {
+            if self.changed_outside(key) && !self.at_target(key, target.as_deref()) {
                 report.conflicts.push(key.clone());
             }
         }
         if !report.conflicts.is_empty() && !force {
             return Ok(report);
         }
-        for (key, target) in &targets {
-            match self.write_target(key, target.as_deref()) {
+        for (key, (target, mode)) in &targets {
+            match self.write_target(key, target.as_deref(), *mode) {
                 Ok(()) => report.restored.push(key.clone()),
                 Err(e) => report.errors.push(format!("{key}: {e}")),
             }
@@ -293,23 +305,24 @@ impl Checkpoints {
     }
 
     /// Whether `key` holds `target` (a blob hash, or `None` for a missing file) already.
-    fn at_target(&self, key: &str, target: Option<&str>) -> Result<bool> {
-        Ok(blob::hash_file(&self.abs(key))?.as_deref() == target)
+    fn at_target(&self, key: &str, target: Option<&str>) -> bool {
+        blob::hash_file(&self.abs(key)).is_ok_and(|now| now.as_deref() == target)
     }
 
     /// Whether `key` changed since the last turn that touched it finished (someone else edited it).
-    fn changed_outside(&self, key: &str) -> Result<bool> {
+    fn changed_outside(&self, key: &str) -> bool {
         let expected = self
             .turns
             .iter()
             .rev()
             .find_map(|t| t.files.get(key))
             .and_then(|e| e.after.clone());
-        Ok(blob::hash_file(&self.abs(key))? != expected)
+        // What cannot be read now is someone else's doing: nothing is written over it unasked.
+        blob::hash_file(&self.abs(key)).map_or(true, |now| now != expected)
     }
 
     /// Puts `file` back to `target` (a blob), or deletes it when `target` is `None`.
-    fn write_target(&self, key: &str, target: Option<&str>) -> Result<()> {
+    fn write_target(&self, key: &str, target: Option<&str>, mode: Option<u32>) -> Result<()> {
         let path = self.abs(key);
         match target {
             Some(hash) => {
@@ -317,7 +330,12 @@ impl Checkpoints {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                // A file that is still there keeps the mode it has now.
+                let gone = !path.exists();
                 blob::write_atomic(&path, &bytes)?;
+                if gone && let Some(mode) = mode {
+                    blob::set_mode(&path, mode)?;
+                }
             }
             None => match fs::remove_file(&path) {
                 Ok(()) => {}

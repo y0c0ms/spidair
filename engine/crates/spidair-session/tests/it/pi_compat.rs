@@ -55,6 +55,12 @@ fn fixtures_resume_like_pi() {
 fn expected_fixtures_are_pis_current_output() {
     for name in FIXTURES {
         let Some(pi) = pi_context(&copy_fixture(name)) else {
+            // Every CI job that runs the full suite runs this test, so a green run proves the packages were there for the
+            // `if let Some(pi)` checks of the other tests too.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI without node or the @earendil-works/pi-coding-agent package (`npm ci`, see tests/pi_context.mjs)"
+            );
             eprintln!("node or the Pi build missing: skipped");
             return;
         };
@@ -99,14 +105,30 @@ fn stale_index_is_extended_or_rebuilt() {
     let rewritten = context_json(&path);
     fs::remove_file(&idx).ok();
     assert_eq!(rewritten, context_json(&path));
-    // same size, different content: the index is rejected
-    context_json(&path);
-    let flipped = half.replacen("\"role\":\"user\"", "\"role\":\"usex\"", 1);
-    assert_eq!(flipped.len(), half.len());
-    fs::write(&path, &flipped).unwrap();
-    let after = context_json(&path);
+    // same size, the last indexed line differs: the index, which holds that line's model, is rejected
+    fs::write(&path, &text).unwrap();
+    let leaf = Session::open(&path).unwrap().leaf_id().unwrap().to_owned();
+    append_raw(
+        &path,
+        &[
+            json!({"type": "model_change", "id": "m1", "parentId": leaf, "timestamp": "2026-11-28T00:00:01.000Z",
+            "provider": "anthropic", "modelId": "claude-a"}),
+        ],
+    );
     fs::remove_file(&idx).ok();
-    assert_eq!(after, context_json(&path));
+    assert_eq!(context_json(&path)["model"]["modelId"], "claude-a");
+    assert!(Path::new(&idx).exists(), "the file is over the index threshold");
+    let indexed = fs::read_to_string(&path).unwrap();
+    let flipped = indexed.replacen("\"claude-a\"", "\"claude-b\"", 1);
+    assert_eq!(flipped.len(), indexed.len());
+    let written = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, &flipped).unwrap();
+    // two writes can share one coarse mtime: the change is made visible to the stamp
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(written + std::time::Duration::from_secs(1)).unwrap();
+    drop(file);
+    let after = context_json(&path);
+    assert_eq!(after["model"], json!({"provider": "anthropic", "modelId": "claude-b"}));
     // a broken index is ignored
     fs::write(&idx, "garbage").unwrap();
     assert_eq!(after, context_json(&path));

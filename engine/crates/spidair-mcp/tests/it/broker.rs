@@ -442,6 +442,45 @@ mod socket {
         }
     }
 
+    /// Two brokers that start at once over a stale socket: exactly one gets it. Both used to see it stale, and the
+    /// second removed the socket the first had just bound, which then listened where nobody could connect. Each runs
+    /// on a thread and a runtime of its own, as two processes would.
+    #[cfg(unix)]
+    #[test]
+    fn of_two_brokers_over_a_stale_socket_only_one_binds() {
+        use std::os::unix::net::UnixListener as StdListener;
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+        };
+        let f = fixture();
+        runtime().block_on(populate(&f.cfg, &f.cache, &[&f.marker]));
+        let socket = endpoint_in(f.dir.path());
+        std::fs::create_dir_all(socket.parent().expect("dir")).expect("dir");
+        for round in 0..2000 {
+            let _ = std::fs::remove_file(&socket);
+            drop(StdListener::bind(&socket).expect("a stale socket"));
+            let start = std::sync::Barrier::new(2);
+            let done = std::sync::Barrier::new(2);
+            let one_try = || {
+                let runtime = runtime();
+                let bundles = bundles_at(&f.cfg, &f.cache);
+                start.wait();
+                let broker = runtime.block_on(bind(&socket, bundles, Allow::All));
+                // Held until both have tried: a broker that ends frees the socket for the other.
+                done.wait();
+                u8::from(broker.is_ok())
+            };
+            let bound = std::thread::scope(|scope| {
+                let other = scope.spawn(one_try);
+                one_try() + other.join().expect("broker")
+            });
+            assert_eq!(bound, 1, "round {round}: two brokers bound one socket");
+        }
+    }
+
     #[tokio::test]
     async fn malformed_and_oversize_lines_are_refused_and_the_connection_survives() {
         let f = fixture();

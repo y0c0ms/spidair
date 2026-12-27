@@ -136,7 +136,7 @@ fn from_pi(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, Str
         }
     }
     reparent(&mut entries, &dropped);
-    finish(header, entries)
+    finish(header, entries, tool)
 }
 
 /// Points each kept entry past the entries the import dropped: a parent that was dropped is replaced by that entry's
@@ -245,7 +245,7 @@ fn from_claude(text: &str) -> Result<Imported, String> {
         timestamp.unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into()).into(),
     );
     header.insert("cwd".into(), cwd.unwrap_or_default().into());
-    finish(header, transcript.finish())
+    finish(header, transcript.finish(), "claude")
 }
 
 /// The entries of a Claude Code transcript, built line by line. Claude Code writes one response over several lines (one
@@ -844,8 +844,9 @@ fn orphan_as_user(message: &mut Map<String, Value>) {
     message.insert("timestamp".into(), timestamp);
 }
 
-/// The converted file: the header (id, version, timestamp, cwd) and the linked entries.
-fn finish(mut header: Map<String, Value>, mut entries: Vec<Value>) -> Result<Imported, String> {
+/// The converted file: the header (id, version, timestamp, cwd, and `tool` as the one the session came from: the folder is that
+/// tool's) and the linked entries.
+fn finish(mut header: Map<String, Value>, mut entries: Vec<Value>, tool: &str) -> Result<Imported, String> {
     let id = header
         .get("id")
         .and_then(Value::as_str)
@@ -864,6 +865,7 @@ fn finish(mut header: Map<String, Value>, mut entries: Vec<Value>) -> Result<Imp
     header.insert("id".into(), id.clone().into());
     header.insert("timestamp".into(), timestamp.clone().into());
     header.insert("cwd".into(), cwd.clone().into());
+    header.insert(IMPORTED_FROM.into(), tool.into());
     pair(&mut entries);
     link(&mut entries);
     let mut body = String::new();

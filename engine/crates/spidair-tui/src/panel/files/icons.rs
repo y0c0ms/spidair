@@ -460,9 +460,15 @@ mod tests {
             }
         }
         for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
-            let glyph = chevron(true, mode);
-            assert_eq!(glyph.width(), 1, "the fold chevron {glyph:?}");
-            assert_eq!(glyph.chars().count(), 1, "the fold chevron is one code point");
+            for open in [true, false] {
+                let glyph = chevron(open, mode);
+                assert_eq!(glyph.width(), 1, "the fold chevron open={open} {glyph:?}");
+                assert_eq!(
+                    glyph.chars().count(),
+                    1,
+                    "the fold chevron open={open} is one code point"
+                );
+            }
         }
     }
 }

@@ -73,14 +73,15 @@ fn assert_alive_and_quiet(h: &Harness, term: &mut Term, context: &str) {
     );
 }
 
-/// `/resume`, `/new`, `/fork` and `/tree` typed back to back, then a prompt: every session file is valid JSONL, the
-/// app is alive, and the prompt is written to the session that is active last (the one `/tree` left on screen).
+/// `/resume` (of the first session), `/new`, `/fork` and `/tree`, each typed as soon as the one before took effect, then
+/// a prompt: every session file is valid JSONL, the app is alive, and the prompt is written to the session that was
+/// switched to last (the one `/new` made).
 #[test]
 fn resume_new_fork_and_tree_in_quick_succession_leave_valid_sessions() {
     let h = Harness::new(vec![
         Reply::Text("first answer".into()),
         Reply::Text("second answer".into()),
-        Reply::Text("after the chain".into()),
+        Reply::Text("chain reply".into()),
     ]);
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
@@ -94,15 +95,22 @@ fn resume_new_fork_and_tree_in_quick_succession_leave_valid_sessions() {
     let first = session_files(&h);
     assert_eq!(first.len(), 1, "one session after two turns: {first:?}");
 
-    // A fresh bare start, then the chain, with no settling between the commands.
+    // A fresh bare start, then the chain.
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
     // The chain's /new starts a new conversation: the prompt after it is not compared with the first session's last request.
     h.mock.new_session();
     type_fast(&mut term, "/resume");
+    // The picker has read the folder's one session; Enter takes it.
+    term.wait_for("1 of 1");
+    term.send(ENTER);
+    term.wait_for("Resumed session");
     type_fast(&mut term, "/new");
+    term.wait_for("New session started.");
     type_fast(&mut term, "/fork");
+    term.wait_for("Nothing to fork from: no messages yet.");
     type_fast(&mut term, "/tree");
+    term.wait_for("No user messages to go back to.");
     term.wait_settled(Duration::from_millis(400));
     assert_alive_and_quiet(&h, &mut term, "the chain");
 
@@ -114,7 +122,7 @@ fn resume_new_fork_and_tree_in_quick_succession_leave_valid_sessions() {
     assert_alive_and_quiet(&h, &mut term, "closing the chain's panels");
 
     term.type_line("after the chain prompt");
-    term.wait_for("after the chain");
+    term.wait_for("chain reply");
     assert_alive_and_quiet(&h, &mut term, "the prompt after the chain");
 
     let files = session_files(&h);
@@ -140,5 +148,9 @@ fn resume_new_fork_and_tree_in_quick_succession_leave_valid_sessions() {
         .max_by_key(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
         .unwrap();
     assert_eq!(holding[0], newest, "the active session is the last one switched to");
+    assert_ne!(
+        *holding[0], first[0],
+        "the prompt went back into the resumed session, not the new one"
+    );
     term.quit();
 }

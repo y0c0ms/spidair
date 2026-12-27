@@ -7,12 +7,15 @@
 //! Host reads and calls that spidair-ext cannot give yet are marked `HOST-READ:` and listed in README.md.
 //! Herdr commands are `Effect::RunProcess` (the host runs them in push order). The `setTimeout` of the trailing
 //! metadata report is `tick()`: the host calls it about once a second. Pane files are written by `platform.rs`.
+//!
+//! `spoken.rs` follows the answer to a spoken message; its spoken line goes to a second file of the pane.
 
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod agents;
 mod platform;
 mod reporter;
+mod spoken;
 #[cfg(test)]
 mod tests;
 
@@ -27,8 +30,9 @@ use spidair_ext::registry::{Cx, Extension};
 pub use agents::{AgentRow, format_agents, parse_agents, percent_of};
 use reporter::{
     AgentState, HerdrEnv, Metadata, PaneRecord, clean, herdr_env, metadata_args, pane_dir_for, pane_file_name,
-    pane_record_json, release_args, resume_argv, session_args, state_args,
+    record_json, release_args, resume_argv, session_args, spoken_dir_for, state_args,
 };
+use spoken::{Record, Spoken, Todo};
 
 /// Milliseconds on a clock (`Date.now`). The wall clock by default; tests and the host may pass their own.
 pub type Clock = Box<dyn Fn() -> u64 + Send>;
@@ -60,6 +64,10 @@ pub struct PortedExt {
     herdr: Option<HerdrEnv>,
     /// Where pane files go (`paneDirFor`); `None` when the environment has neither `XDG_STATE_HOME` nor `HOME`.
     pane_dir: Option<PathBuf>,
+    /// Where the spoken lines go (`spoken_dir_for`).
+    spoken_dir: Option<PathBuf>,
+    /// The answer to the last spoken message.
+    spoken: Spoken,
     /// The pid a pane file names (`process.pid`).
     pid: u32,
     /// `Date.now`, in milliseconds.
@@ -132,6 +140,8 @@ impl PortedExt {
         Self {
             herdr: herdr_env(&get),
             pane_dir: pane_dir_for(&get),
+            spoken_dir: spoken_dir_for(&get),
+            spoken: Spoken::default(),
             pid,
             clock,
             process: Box::new(platform::process),
@@ -163,6 +173,8 @@ impl PortedExt {
     /// Sends `pane report-agent-session` when the session id or file changed, then writes the pane file. Called at
     /// session start and on every session switch.
     fn adopt_session(&mut self, cx: &mut Cx<'_>) {
+        let todo = self.spoken.forget();
+        self.write_spoken(todo);
         self.session_id = self.host.session_id.clone().filter(|s| !s.is_empty());
         self.session_file = self.host.session_file.clone().filter(|s| !s.is_empty());
         self.report_session(cx);
@@ -207,6 +219,8 @@ impl PortedExt {
             self.meta_due = None;
             self.send_meta(true, cx);
         }
+        let todo = self.spoken.tick((self.clock)());
+        self.write_spoken(todo);
     }
 
     /// Delivers one `pi.events` bus message (`spidair:ctx` or `spidair:cache-stats`). Other channels are ignored.
@@ -403,7 +417,31 @@ impl PortedExt {
             session_id,
             session_file: self.session_file.as_deref(),
         };
-        platform::write_pane_file(dir, &file, self.pid, &pane_record_json(&record));
+        platform::write_pane_file(dir, &file, self.pid, &record_json(&record));
+    }
+
+    /// Brings the pane's file of spoken lines up to date. It holds words of the conversation, so only the user reads it.
+    fn write_spoken(&self, todo: Todo) {
+        let (Some(env), Some(dir)) = (&self.herdr, &self.spoken_dir) else {
+            return;
+        };
+        let file = pane_file_name(&env.pane);
+        match (todo, self.spoken.turn(), self.session_id.as_deref()) {
+            (Todo::Nothing, ..) => {}
+            (Todo::Write, Some((turn, lines)), Some(session_id)) => {
+                let record = Record {
+                    v: 1,
+                    pane: &env.pane,
+                    pid: self.pid,
+                    session_id,
+                    turn,
+                    lines,
+                    updated_at: (self.clock)(),
+                };
+                platform::write_private_file(dir, &file, self.pid, &record_json(&record));
+            }
+            _ => platform::remove_pane_file_of_pid(dir, &file, self.pid),
+        }
     }
 
     /// Herdr keeps the pane's release for quit only: other reasons start a new session that reports itself.
@@ -413,6 +451,8 @@ impl PortedExt {
         }
         self.stopped = true;
         self.meta_due = None;
+        let todo = self.spoken.forget();
+        self.write_spoken(todo);
         if payload.get("reason").and_then(Value::as_str) != Some("quit") {
             return;
         }
@@ -446,6 +486,7 @@ impl PortedExt {
 
     /// The first non-blank text of the user's input becomes the title fallback.
     fn input(&mut self, payload: &Value, cx: &mut Cx<'_>) {
+        self.spoken.input(payload["text"].as_str().unwrap_or_default());
         if self.first_prompt.is_some() {
             return;
         }
@@ -514,6 +555,9 @@ impl Extension for PortedExt {
                     | EventName::UiPromptEnd
                     | EventName::Input
                     | EventName::ModelSelect
+                    | EventName::MessageStart
+                    | EventName::MessageUpdate
+                    | EventName::MessageEnd
             )
     }
 
@@ -566,6 +610,20 @@ impl Extension for PortedExt {
             EventName::UiPromptEnd => self.ui_prompt_end(cx),
             EventName::Input => self.input(&event.payload, cx),
             EventName::ModelSelect => self.model_select(&event.payload, cx),
+            EventName::MessageStart => {
+                let todo = self.spoken.message_start(&event.payload["message"], (self.clock)());
+                self.write_spoken(todo);
+            }
+            EventName::MessageUpdate => {
+                let todo = self
+                    .spoken
+                    .message_update(&event.payload["assistantMessageEvent"], (self.clock)());
+                self.write_spoken(todo);
+            }
+            EventName::MessageEnd => {
+                let todo = self.spoken.message_end(&event.payload["message"], (self.clock)());
+                self.write_spoken(todo);
+            }
             _ => {}
         }
         Value::Null

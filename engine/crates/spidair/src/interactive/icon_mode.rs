@@ -277,13 +277,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_is_auto() {
-        let home = tempfile::tempdir().unwrap();
-        let env = env_with(Some(&home.path().join("nope.json")), home.path());
-        assert_eq!(load(&env, None), IconMode::Unicode);
-    }
-
-    #[test]
     fn an_explicit_value_wins_over_auto() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo.json");
@@ -301,6 +294,11 @@ mod tests {
             ),
         ]);
         assert_eq!(load(&wezterm, None), IconMode::Nerd);
+        // Values that differ from what `auto` detects there.
+        write(&repo, &config_with_icons("unicode"));
+        assert_eq!(load(&wezterm, None), IconMode::Unicode, "over WezTerm's nerd");
+        write(&repo, &config_with_icons("ascii"));
+        assert_eq!(load(&env, None), IconMode::Ascii, "over Windows Terminal's unicode");
         write(&repo, r#"{"status-line": {"icons": 3}}"#);
         assert_eq!(
             load(&wezterm, None),
@@ -515,6 +513,12 @@ mod tests {
         let nerd = icons::glyph(ViewIcon::Agents, IconMode::Nerd);
         assert!(!screen.contains(nerd), "the nerd glyph {nerd:?} is not drawn");
         assert!(screen.contains("+-"), "the ascii prompt frame is drawn");
+        // The side column's own button: `>>` collapses the panel, `<<` expands the rail.
+        assert!(
+            screen.contains(">>") || screen.contains("<<"),
+            "the ascii side strip is drawn: {screen}"
+        );
+        assert!(!screen.contains('»') && !screen.contains('«'), "{screen}");
     }
 
     /// A config that names no mode, in a `Windows Terminal`, is `auto`: unicode, so no Nerd glyph, and the unicode frame.

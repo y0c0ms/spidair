@@ -182,6 +182,7 @@ fn random_scrolls_and_resizes_never_panic_and_end_with_the_eager_rows() {
         t.reveal_all();
         let mut reference = eager(&events);
         assert_eq!(t.blocks.len(), reference.blocks.len(), "seed {seed}");
+        assert_eq!(texts(&t), texts(&reference), "seed {seed}");
         assert_eq!(
             total_rows(&mut t, 60),
             total_rows(&mut reference, 60),
@@ -331,12 +332,16 @@ fn random_scrolls_and_resizes_with_stored_history_end_with_the_eager_rows() {
             }
             screen(&mut t, width, height);
         }
+        // At the bottom the older pieces are dropped, so the reveal below joins several of them at once.
+        t.scroll_to_bottom();
+        screen(&mut t, width, height);
         t.reveal_all();
         let live = t.blocks.len() - 2 * 300;
         let mut reference = eager(&events);
         for _ in 0..live {
             reference.push(&answer(&format!("live {seed}")), Instant::now());
         }
+        assert_eq!(texts(&t), texts(&reference), "seed {seed}");
         assert_eq!(
             total_rows(&mut t, 60),
             total_rows(&mut reference, 60),

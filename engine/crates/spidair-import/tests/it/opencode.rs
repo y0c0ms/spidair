@@ -340,3 +340,32 @@ fn template_headers_and_base_urls_are_reported_and_not_offered() {
         templated.dropped
     );
 }
+
+#[test]
+fn a_builtin_key_for_a_templated_url_is_not_offered() {
+    let t = tempfile::tempdir().unwrap();
+    put(
+        t.path().join(".local/share/opencode/auth.json"),
+        r#"{"google":{"type":"api","key":"FAKE-KEY-ROUTER-0009"}}"#,
+    );
+    put(
+        t.path().join(".config/opencode/opencode.json"),
+        r#"{"provider":{"google":{"options":{"baseURL":"{env:PROXY}"}}}}"#,
+    );
+    let h = opencode(&linux(t.path()));
+    let builtin = ["google".to_owned()].into();
+    let empty = serde_json::Map::new();
+    let existing = spidair_import::Existing {
+        auth: &empty,
+        providers: &empty,
+        builtin: &builtin,
+    };
+    let rows = spidair_import::plan(&h.rows, &existing);
+    assert_eq!(
+        rows[0].parts,
+        [(
+            spidair_import::Part::Key,
+            spidair_import::Status::NotOffered("built in here".into())
+        )]
+    );
+}

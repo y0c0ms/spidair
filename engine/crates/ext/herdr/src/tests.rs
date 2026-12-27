@@ -16,7 +16,7 @@ use spidair_ext::ui_state::UiState;
 use crate::agents::{AgentRow, format_agents, parse_agents, percent_of};
 use crate::platform::{Process, is_spidair_image, remove_pane_file, write_pane_file};
 use crate::reporter::{
-    AgentState, Metadata, PaneRecord, clean, herdr_env, metadata_args, pane_dir_for, pane_file_name, pane_record_json,
+    AgentState, Metadata, PaneRecord, clean, herdr_env, metadata_args, pane_dir_for, pane_file_name, record_json,
     release_args, resume_argv, session_args, state_args,
 };
 use crate::{HostInfo, PortedExt, wall_clock_ms};
@@ -218,7 +218,9 @@ fn a_command_outside_a_named_session_carries_only_the_socket_it_was_given() {
     let mut rig = Rig::new(&vars, 4242);
     rig.session("s1");
     rig.fire(EventName::SessionStart, json!({}));
-    for env in sent_envs(&mut rig) {
+    let envs = sent_envs(&mut rig);
+    assert!(!envs.is_empty(), "session start reports to herdr");
+    for env in envs {
         assert_eq!(env.len(), 1, "{env:?}");
         assert_eq!(
             env.get("HERDR_SOCKET_PATH").map(String::as_str),
@@ -469,7 +471,7 @@ fn pane_record_has_the_bridge_fields_and_a_newline() {
         session_file: Some("/x/s1.jsonl"),
     };
     assert_eq!(
-        pane_record_json(&with_file),
+        record_json(&with_file),
         "{\"pane\":\"w5:p1M\",\"pid\":9,\"sessionId\":\"s1\",\"sessionFile\":\"/x/s1.jsonl\"}\n"
     );
     let without = PaneRecord {
@@ -477,7 +479,7 @@ fn pane_record_has_the_bridge_fields_and_a_newline() {
         ..with_file
     };
     assert_eq!(
-        pane_record_json(&without),
+        record_json(&without),
         "{\"pane\":\"w5:p1M\",\"pid\":9,\"sessionId\":\"s1\"}\n"
     );
 }
@@ -576,10 +578,13 @@ fn format_agents_aligns_columns_and_reports_an_empty_list() {
 
 #[test]
 fn clock_reads_wall_time_and_the_default_constructor_is_a_no_op_outside_herdr() {
-    // index.ts Date.now default; default env is the process env, and the test process is not inside herdr
+    // index.ts Date.now default; default env is the process env: nothing is subscribed unless that is a herdr pane.
     assert!(wall_clock_ms() > 1_600_000_000_000);
     let ext = PortedExt::default();
     assert_eq!(ext.name(), "herdr");
+    let set = |key| std::env::var(key).is_ok_and(|v| !v.is_empty());
+    let in_pane = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1") && set("HERDR_BIN_PATH") && set("HERDR_PANE_ID");
+    assert_eq!(EventName::ALL.into_iter().any(|name| ext.handles(name)), in_pane);
 }
 
 // ---- outside herdr ----------------------------------------------------------------------------------------------
@@ -602,7 +607,8 @@ fn outside_herdr_nothing_is_subscribed_and_nothing_is_sent() {
 fn subscribed_events_are_the_ones_the_port_reads_and_the_session_switch() {
     // index.ts pi.on names: session_start, session_shutdown, agent_start, agent_settled, ui_prompt_start,
     // ui_prompt_end, input, model_select; session_switch is the host's event for an in-process session change;
-    // tool_execution_start and tool_execution_end re-send the state within a run (tool_boundary)
+    // tool_execution_start and tool_execution_end re-send the state within a run (tool_boundary); the message events
+    // carry the spoken line (spoken.rs)
     let rig = Rig::inside();
     let subscribed: Vec<&str> = EventName::ALL
         .into_iter()
@@ -618,6 +624,9 @@ fn subscribed_events_are_the_ones_the_port_reads_and_the_session_switch() {
             "input",
             "agent_start",
             "agent_settled",
+            "message_start",
+            "message_update",
+            "message_end",
             "tool_execution_start",
             "tool_execution_end",
             "model_select",
@@ -1116,6 +1125,19 @@ fn a_session_name_beats_the_first_prompt_and_an_empty_name_does_not() {
     rig.fire(EventName::SessionStart, Value::Null);
     let sent = rig.sent();
     assert!(sent.iter().any(|a| a.contains(&"from prompt".to_string())));
+    // A real name wins over the prompt that came before it.
+    let mut named = Rig::inside();
+    named.ext.set_host(HostInfo {
+        session_id: Some("sess-1".into()),
+        session_name: Some("my name".into()),
+        ..HostInfo::default()
+    });
+    named.fire(EventName::Input, json!({ "text": "from prompt" }));
+    named.set_time(9000);
+    named.fire(EventName::SessionStart, Value::Null);
+    let sent = named.sent();
+    assert!(sent.iter().any(|a| a.contains(&"my name".to_string())), "{sent:?}");
+    assert!(!sent.iter().any(|a| a.contains(&"from prompt".to_string())), "{sent:?}");
 }
 
 #[test]
@@ -1208,9 +1230,9 @@ fn a_quit_leaves_a_pane_file_of_another_process_alone() {
         session_id: "sess-parent",
         session_file: None,
     };
-    fs::write(&pane_file, pane_record_json(&other)).expect("write");
+    fs::write(&pane_file, record_json(&other)).expect("write");
     rig.fire(EventName::SessionShutdown, json!({ "reason": "quit" }));
-    assert_eq!(fs::read_to_string(&pane_file).expect("read"), pane_record_json(&other));
+    assert_eq!(fs::read_to_string(&pane_file).expect("read"), record_json(&other));
 }
 
 #[test]
@@ -1306,7 +1328,7 @@ fn record_struct_serializes_through_the_same_path_the_host_reads() {
         session_id: "s",
         session_file: None,
     };
-    let text = pane_record_json(&record);
+    let text = record_json(&record);
     let back: Value = serde_json::from_str(&text).expect("json");
     assert_eq!(back, json!({ "pane": PANE, "pid": 3, "sessionId": "s" }));
 }
@@ -1436,4 +1458,336 @@ fn the_linux_lookup_reads_the_pid_state_and_the_executable() {
         other => panic!("this test process runs with a named image: {other:?}"),
     }
     assert_eq!(crate::platform::process(DEAD_PID), Process::Gone);
+}
+
+/// The answer to a spoken message, as the agent loop tells it.
+impl Rig {
+    fn says(&mut self, text: &str) {
+        self.fire(
+            EventName::MessageStart,
+            json!({"message": {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": 1_766_750_000_123_u64}}),
+        );
+    }
+
+    fn begins_answer(&mut self) {
+        self.fire(
+            EventName::MessageStart,
+            json!({"message": {"role": "assistant", "content": []}}),
+        );
+        self.fire(
+            EventName::MessageUpdate,
+            json!({"assistantMessageEvent": {"type": "text_start", "contentIndex": 0}}),
+        );
+    }
+
+    fn writes(&mut self, delta: &str) {
+        self.fire(
+            EventName::MessageUpdate,
+            json!({"assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": delta}}),
+        );
+    }
+
+    fn ends_answer(&mut self, stop: &str) {
+        self.fire(
+            EventName::MessageEnd,
+            json!({"message": {"role": "assistant", "content": [], "stopReason": stop}}),
+        );
+    }
+
+    fn spoken_file(&self) -> std::path::PathBuf {
+        self.dir.path().join("spidair").join("herdr-spoken").join("w5_p1M.json")
+    }
+
+    fn spoken_record(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.spoken_file()).ok()?;
+        Some(serde_json::from_str(&text).expect("a whole record"))
+    }
+
+    /// Each line of the file: its text, and `+` when it is complete.
+    fn spoken_lines(&self) -> Vec<String> {
+        let record = self.spoken_record().expect("a file of spoken lines");
+        let line = |l: &Value| {
+            let mark = if l["complete"] == true { "+" } else { "" };
+            format!("{}{mark}", l["text"].as_str().expect("text"))
+        };
+        record["lines"].as_array().expect("lines").iter().map(line).collect()
+    }
+
+    /// In a session, with a spoken message sent.
+    fn spoken_to() -> Self {
+        let mut rig = Self::inside();
+        rig.session("s-1");
+        rig.fire(EventName::SessionStart, json!({}));
+        rig.says("[voice] How are the pods?");
+        rig
+    }
+}
+
+#[test]
+fn a_spoken_line_is_in_the_file_while_the_answer_is_still_written() {
+    let mut rig = Rig::spoken_to();
+    let record = rig.spoken_record().expect("written when the message is sent");
+    assert_eq!(record["lines"], json!([]));
+    assert_eq!(record["sessionId"], "s-1");
+    assert_eq!(record["pane"], PANE);
+    assert_eq!(record["turn"], json!({"at": 1_766_750_000_123_u64, "n": 1}));
+
+    rig.begins_answer();
+    for (at, delta) in [
+        (2000, "SPO"),
+        (2100, "KEN: All"),
+        (2200, " run. Two"),
+        (2210, " are"),
+        (2220, " slow."),
+    ] {
+        rig.set_time(at);
+        rig.writes(delta);
+    }
+    assert_eq!(
+        rig.spoken_lines(),
+        ["All run. Two"],
+        "a growing line waits 80 ms between two writes"
+    );
+    rig.set_time(2280);
+    rig.writes("\n--");
+    assert_eq!(
+        rig.spoken_lines(),
+        ["All run. Two are slow."],
+        "the start of a rule is not said"
+    );
+    rig.set_time(2281);
+    rig.writes("-\n| Pod |");
+    assert_eq!(
+        rig.spoken_lines(),
+        ["All run. Two are slow.+"],
+        "a finished line does not wait"
+    );
+    let written = fs::metadata(rig.spoken_file())
+        .and_then(|m| m.modified())
+        .expect("mtime");
+    rig.set_time(9000);
+    rig.writes(" more |\nSPOKEN: not a second time");
+    rig.tick();
+    rig.ends_answer("stop");
+    assert_eq!(rig.spoken_lines(), ["All run. Two are slow.+"]);
+    let after = fs::metadata(rig.spoken_file())
+        .and_then(|m| m.modified())
+        .expect("mtime");
+    assert_eq!(written, after, "the written answer costs no writes");
+}
+
+#[test]
+fn a_rule_is_a_line_of_three_marks_and_only_when_it_is_whole() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.set_time(2000);
+    rig.writes("SPOKEN: One.\n---");
+    assert_eq!(rig.spoken_lines(), ["One."], "it may still go on: --- like this");
+    rig.set_time(3000);
+    rig.writes(" two.\n--\nThree.");
+    assert_eq!(rig.spoken_lines(), ["One. --- two. -- Three."]);
+}
+
+#[test]
+fn a_line_that_runs_on_and_on_ends_by_itself() {
+    for (length, end) in [(4_000, ""), (4_001, "+")] {
+        let mut rig = Rig::spoken_to();
+        rig.begins_answer();
+        rig.set_time(2000);
+        rig.writes(&format!("SPOKEN:{}", "a".repeat(length)));
+        assert_eq!(rig.spoken_lines(), [format!("{}{end}", "a".repeat(length))]);
+    }
+}
+
+#[test]
+fn a_second_text_block_begins_on_a_line_of_its_own() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.writes("I looked.");
+    rig.fire(
+        EventName::MessageUpdate,
+        json!({"assistantMessageEvent": {"type": "text_start", "contentIndex": 2}}),
+    );
+    rig.writes("SPOKEN: All fine.\n---\n");
+    assert_eq!(rig.spoken_lines(), ["All fine.+"]);
+}
+
+#[test]
+fn a_message_whose_text_is_not_in_blocks_is_read_too() {
+    let mut rig = Rig::inside();
+    rig.session("s-1");
+    rig.fire(EventName::SessionStart, json!({}));
+    rig.fire(
+        EventName::MessageStart,
+        json!({"message": {"role": "user", "content": "[voice] so?", "timestamp": 5}}),
+    );
+    assert_eq!(rig.spoken_record().expect("a voice turn")["turn"]["at"], 5);
+}
+
+#[test]
+fn a_held_back_piece_is_written_by_the_tick() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.set_time(2000);
+    rig.writes("SPOKEN: One");
+    rig.set_time(2010);
+    rig.writes(" moment.");
+    assert_eq!(rig.spoken_lines(), ["One"]);
+    rig.set_time(3000);
+    rig.tick();
+    assert_eq!(rig.spoken_lines(), ["One moment."]);
+}
+
+#[test]
+fn what_ends_a_spoken_line() {
+    for (answer, lines) in [
+        ("SPOKEN: It works.\n\nThe rest.", "It works.+"),
+        ("SPOKEN: It\nworks.\n***\nThe rest.", "It works.+"),
+        ("SPOKEN: It works. --- The rest.", "It works.+"),
+        ("SPOKEN:\nIt works.\n---\n", "It works.+"),
+        ("**SPOKEN:** It works.\n---\n", "It works.+"),
+        ("I looked.\n\nSPOKEN: It works.\n---\n", "It works.+"),
+        ("SPOKEN: It works - mostly.\n---\n", "It works - mostly.+"),
+    ] {
+        for size in [1, 7, answer.len()] {
+            let mut rig = Rig::spoken_to();
+            rig.begins_answer();
+            for piece in answer.as_bytes().chunks(size) {
+                rig.writes(std::str::from_utf8(piece).expect("ascii"));
+            }
+            assert_eq!(rig.spoken_lines(), [lines], "{answer:?} in pieces of {size}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_is_only_its_spoken_line_is_complete_at_its_end() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.writes("SPOKEN: Done.");
+    assert_eq!(
+        rig.spoken_lines(),
+        [] as [&str; 0],
+        "held back: the turn was written a moment ago"
+    );
+    rig.ends_answer("stop");
+    assert_eq!(rig.spoken_lines(), ["Done.+"]);
+}
+
+#[test]
+fn an_answer_that_came_in_one_piece_is_read_at_its_end() {
+    let mut rig = Rig::spoken_to();
+    rig.fire(
+        EventName::MessageStart,
+        json!({"message": {"role": "assistant", "content": []}}),
+    );
+    let content =
+        json!([{"type": "thinking", "thinking": "SPOKEN: no"}, {"type": "text", "text": "SPOKEN: Yes.\n---\nMore."}]);
+    rig.fire(
+        EventName::MessageEnd,
+        json!({"message": {"role": "assistant", "content": content, "stopReason": "stop"}}),
+    );
+    assert_eq!(rig.spoken_lines(), ["Yes.+"]);
+}
+
+#[test]
+fn every_answer_of_a_turn_keeps_its_line_and_nothing_else_becomes_one() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.writes("SPOKEN: I look.\n---\n");
+    rig.ends_answer("toolUse");
+    rig.fire(
+        EventName::MessageStart,
+        json!({"message": {"role": "toolResult", "content": [{"type": "text", "text": "SPOKEN: output\n---\n"}]}}),
+    );
+    rig.begins_answer();
+    for event in ["thinking_delta", "toolcall_delta"] {
+        rig.fire(
+            EventName::MessageUpdate,
+            json!({"assistantMessageEvent": {"type": event, "contentIndex": 0, "delta": "SPOKEN: thought\n---\n"}}),
+        );
+    }
+    rig.writes("The note says `SPOKEN:` and this:\n```\nSPOKEN: example\n```\nThat is all.");
+    rig.ends_answer("toolUse");
+    rig.begins_answer();
+    rig.writes("SPOKEN: All fine.\n---\n");
+    rig.ends_answer("stop");
+    assert_eq!(rig.spoken_lines(), ["I look.+", "All fine.+"]);
+}
+
+#[test]
+fn a_word_of_the_loop_guard_does_not_end_the_answer() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.writes("SPOKEN: I look.\n---\n");
+    rig.ends_answer("toolUse");
+    rig.says("Loop guard: the same result 3 times in a row.");
+    rig.begins_answer();
+    rig.writes("SPOKEN: All fine.\n---\n");
+    assert_eq!(rig.spoken_lines(), ["I look.+", "All fine.+"]);
+}
+
+#[test]
+fn a_cut_off_answer_says_so() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.set_time(2000);
+    rig.writes("SPOKEN: The first is");
+    rig.ends_answer("aborted");
+    let record = rig.spoken_record().expect("record");
+    assert_eq!(
+        record["lines"],
+        json!([{"text": "The first is", "complete": false, "aborted": true}])
+    );
+}
+
+#[test]
+fn a_typed_message_another_session_and_the_end_remove_the_file() {
+    let ends: [fn(&mut Rig); 3] = [
+        |rig| {
+            rig.fire(EventName::Input, json!({"text": "How are the pods?"}));
+            rig.says("How are the pods?");
+        },
+        |rig| {
+            rig.session("s-2");
+            rig.fire(EventName::SessionSwitch, json!({}));
+        },
+        |rig| {
+            rig.fire(EventName::SessionShutdown, json!({"reason": "quit"}));
+        },
+    ];
+    for end in ends {
+        let mut rig = Rig::spoken_to();
+        rig.begins_answer();
+        rig.writes("SPOKEN: One");
+        end(&mut rig);
+        assert_eq!(rig.spoken_record(), None);
+        rig.set_time(9000);
+        rig.writes(" more.\n---\n");
+        rig.tick();
+        rig.ends_answer("stop");
+        assert_eq!(rig.spoken_record(), None, "nothing of the old answer comes back");
+    }
+}
+
+#[test]
+fn the_next_spoken_message_begins_with_no_lines() {
+    let mut rig = Rig::spoken_to();
+    rig.begins_answer();
+    rig.writes("SPOKEN: One.\n---\n");
+    rig.ends_answer("stop");
+    rig.says("[Voice mode. Answer briefly.]\n\n[voice] And now?");
+    let record = rig.spoken_record().expect("record");
+    assert_eq!(record["turn"]["n"], 2);
+    assert_eq!(record["lines"], json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_user_reads_the_spoken_lines() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::spoken_to();
+    let mode = |path: &std::path::Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode(&rig.spoken_file()), 0o600);
+    assert_eq!(mode(rig.spoken_file().parent().expect("dir")), 0o700);
 }

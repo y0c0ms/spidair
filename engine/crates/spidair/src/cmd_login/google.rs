@@ -54,7 +54,8 @@ pub(super) fn vertex_check(ui: &UnboundedSender<UiRequest>, source: AdcSource) {
 
 /// The Antigravity row: one notice on what this machine has (a client, a Google CLI sign-in to import, both, or
 /// neither and the steps that give a client), then the import of that sign-in when there is one, then the two methods
-/// Anthropic's login offers. The import runs in a task, so the picker never waits for it.
+/// Anthropic's login offers. The import runs in a task, so the picker never waits for it. When another sign-in is
+/// stored already, nothing is imported unasked: replacing it is a choice of the picker.
 pub(super) fn antigravity(ui: &UnboundedSender<UiRequest>, path: PathBuf, ep: Endpoints, on_stored: OnStored) {
     let found = ep.discovery();
     let (has_client, has_login) = (found.client.is_some(), found.login.is_some());
@@ -63,32 +64,77 @@ pub(super) fn antigravity(ui: &UnboundedSender<UiRequest>, path: PathBuf, ep: En
     } else {
         Level::Warning
     };
-    notify(ui, state_line(&found), level);
-    if let Some(login) = found.login.clone() {
+    // The refresh token says which sign-in it is: the access token changes at every refresh. (A store that cannot be
+    // read cannot be written either: the import then says so.)
+    let stored = g::stored(&path).ok().flatten();
+    let replaces = found
+        .login
+        .as_ref()
+        .zip(stored)
+        .is_some_and(|(login, stored)| stored.tokens.refresh.0 != login.refresh.0);
+    // A notice is one line, cut at the screen's width: short enough for 60 columns.
+    let said = if replaces { KEPT.to_owned() } else { state_line(&found) };
+    notify(ui, said, level);
+    if let Some(login) = found.login.clone()
+        && !replaces
+    {
         import(ui, &path, &ep, login, has_client, &on_stored);
     }
-    let Some(google) = found.client else {
-        // Nothing at all: the state line already lists the steps. A sign-in that was imported needs them again for
-        // the refresh to work; importing it needs none.
-        if has_login {
-            notify(ui, found.missing().for_import(), Level::Warning);
-        }
+    let google = found.client.clone();
+    // Nothing at all: the state line already lists the steps. A sign-in that was imported needs them again for the
+    // refresh to work; importing it needs none.
+    if google.is_none() && has_login {
+        notify(ui, found.missing().for_import(), Level::Warning);
+    }
+    let mut choices: Vec<String> = Vec::new();
+    if google.is_some() {
+        choices.extend(METHODS.iter().map(|m| (*m).to_owned()));
+    }
+    let methods = choices.len();
+    let other = found.login.filter(|_| replaces);
+    if other.is_some() {
+        choices.push(REPLACE.to_owned());
+    }
+    if choices.is_empty() {
         return;
-    };
-    let (answer, path) = (ui.clone(), path);
+    }
+    let answer = ui.clone();
     pick(
         ui,
         "Select Google AI subscription login method:",
-        METHODS.iter().map(|m| (*m).to_owned()).collect(),
-        move |index| {
-            if index == 0 {
-                browser(&answer, path, ep, google, on_stored);
-            } else {
-                copy_code(&answer, path, ep, google, on_stored);
-            }
+        choices,
+        move |index| match (picked(index, methods), google, other) {
+            (Picked::Replace, _, Some(login)) => import(&answer, &path, &ep, login, has_client, &on_stored),
+            (Picked::CopyCode, Some(google), _) => copy_code(&answer, path, ep, google, on_stored),
+            (_, Some(google), _) => browser(&answer, path, ep, google, on_stored),
+            (_, None, _) => {}
         },
     );
 }
+
+/// What a row of the picker is.
+#[derive(Debug, PartialEq, Eq)]
+enum Picked {
+    Browser,
+    CopyCode,
+    Replace,
+}
+
+/// Row `index` of a picker that starts with `methods` sign-in methods (none without a client), then the replacing.
+fn picked(index: usize, methods: usize) -> Picked {
+    if index >= methods {
+        Picked::Replace
+    } else if index == 0 {
+        Picked::Browser
+    } else {
+        Picked::CopyCode
+    }
+}
+
+/// The choice that replaces a stored sign-in with the Google CLI's.
+const REPLACE: &str = "Replace the stored sign-in with the Gemini CLI's";
+/// Said when the Gemini CLI holds another sign-in than the stored one.
+const KEPT: &str = "Your Google sign-in is kept unless you replace it.";
 
 /// The row's discovery state, in the style of the Vertex row: what was found, else the steps that give a client.
 fn state_line(found: &Discovery) -> String {
@@ -632,6 +678,61 @@ mod tests {
         assert!(notice(&mut rx).await.contains("cancelled"));
     }
 
+    #[test]
+    fn the_rows_of_the_picker_are_the_two_methods_then_the_replacing() {
+        assert_eq!(picked(0, 2), Picked::Browser);
+        assert_eq!(picked(1, 2), Picked::CopyCode);
+        assert_eq!(picked(2, 2), Picked::Replace);
+        assert_eq!(picked(0, 0), Picked::Replace);
+    }
+
+    /// Takes the row's notice and its picker, which has the replacing choice, and answers `choice`.
+    async fn answer_the_picker(rx: &mut UnboundedReceiver<UiRequest>, choice: Option<usize>) {
+        assert_eq!(notice(rx).await, KEPT);
+        let UiRequest::Select { items, reply, .. } = next(rx).await else {
+            panic!("a select")
+        };
+        assert_eq!(items, [METHODS[0], METHODS[1], REPLACE]);
+        reply.send(choice).unwrap();
+    }
+
+    /// Opening the row to look (or to sign in to the same account again) must not swap the stored sign-in for another one
+    /// the Gemini CLI happens to hold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_stored_sign_in_is_replaced_only_when_picked() {
+        let server = import_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let mut kept = stored_login();
+        kept.tokens.refresh = Secret("FAKE-ACCOUNT-B-REFRESH".into());
+        g::store(&path, &kept).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let ep = Endpoints {
+            client: ClientLookup::of(Discovery {
+                client: Some(fake_client()),
+                login: Some(cli_login()),
+                ..Discovery::default()
+            }),
+            ..endpoints(&server)
+        };
+        let quiet: OnStored = Arc::new(|_| {});
+        let choose = async |choice: Option<usize>| {
+            let (ui, mut rx) = unbounded_channel();
+            login_with(&ui, &path, "google-antigravity", Arc::clone(&quiet), &ep);
+            answer_the_picker(&mut rx, choice).await;
+            rx
+        };
+        choose(None).await;
+        assert_eq!(asks(&server).await, 0, "nothing was asked of Google");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut rx = choose(Some(2)).await;
+        assert!(notice(&mut rx).await.starts_with("Imported the sign-in"));
+        assert_eq!(
+            store_json(&path)["google-antigravity"]["refresh"],
+            cli_login().refresh.0.as_str()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn login_google_antigravity_without_a_client_lists_the_three_steps_and_opens_nothing() {
         let (ui, mut rx) = unbounded_channel();
@@ -1023,13 +1124,15 @@ mod tests {
         let (ui, rx) = unbounded_channel();
         drop(rx);
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
         copy_code(
             &ui,
-            dir.path().join("auth.json"),
+            path.clone(),
             Endpoints::default(),
             fake_client(),
             Arc::new(|_| panic!("nothing is stored")),
         );
+        assert!(!path.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

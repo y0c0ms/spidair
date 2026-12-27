@@ -378,6 +378,12 @@ mod unix {
             .create(dir)
             .and_then(|()| std::fs::set_permissions(dir, Permissions::from_mode(0o700)))
             .map_err(|e| fail(&e))?;
+        // Held until the socket is bound: two brokers that both saw a stale socket would remove each other's.
+        let path = socket.to_path_buf();
+        let _claim = tokio::task::spawn_blocking(move || spidair_types::lock_for_write(&path))
+            .await
+            .map_err(|e| fail(&e))?
+            .map_err(|e| fail(&e))?;
         claim(socket).await.map_err(|e| fail(&e))?;
         let listener = UnixListener::bind(socket).map_err(|e| fail(&e))?;
         if let Err(e) = std::fs::set_permissions(socket, Permissions::from_mode(0o600)) {

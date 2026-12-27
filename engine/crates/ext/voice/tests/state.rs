@@ -86,9 +86,11 @@ fn vm63_what_are_you_doing_speaks_the_run_state_without_a_model_call() {
 
 #[test]
 fn vm64_update_me_turns_spoken_progress_on_at_the_setting() {
-    let state = run_state(true, false);
+    let mut state = run_state(true, false);
     assert_eq!(acts("update me", &state), [Act::SetProgress(Some(30))]);
     assert_eq!(acts("keep me posted", &state), [Act::SetProgress(Some(30))]);
+    state.progress_default_secs = 45;
+    assert_eq!(acts("update me", &state), [Act::SetProgress(Some(45))]);
 }
 
 #[test]
