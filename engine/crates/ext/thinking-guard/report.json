@@ -1,0 +1,222 @@
+{
+  "ext": "thinking-guard",
+  "sourceLines": 236,
+  "sourceFiles": [
+    "index.ts"
+  ],
+  "piCalls": [
+    {
+      "name": "events.emit",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "on",
+      "count": 7,
+      "mapped": true,
+      "translated": 7
+    },
+    {
+      "name": "sendUserMessage",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "registerCommand",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    }
+  ],
+  "ctxCalls": [
+    {
+      "name": "abort",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "ui.notify",
+      "count": 4,
+      "mapped": true,
+      "translated": 0
+    }
+  ],
+  "tsEvents": [
+    "agent_settled",
+    "before_agent_start",
+    "message_end",
+    "message_start",
+    "message_update",
+    "session_shutdown",
+    "session_start"
+  ],
+  "unknownEvents": [],
+  "todoLines": 144,
+  "todoCount": 144,
+  "todoPercent": 61,
+  "todoStatements": 59,
+  "autoMappedCount": 10,
+  "effectsMapped": 1,
+  "effectsUnsupported": 0,
+  "unsupportedDetails": {},
+  "returnsMapped": 1,
+  "stateFields": 0,
+  "stateFieldNames": [],
+  "handlers": 7,
+  "commands": [
+    "thinking-guard"
+  ],
+  "safetyItems": [],
+  "handTodo": [
+    {
+      "reason": "after an untranslated return, throw or await",
+      "statements": 32,
+      "lines": 52,
+      "at": [
+        139,
+        140,
+        141,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147,
+        152,
+        153,
+        159,
+        163,
+        164,
+        170,
+        175,
+        176,
+        182,
+        189,
+        194,
+        195,
+        196,
+        197,
+        198,
+        199,
+        200,
+        201,
+        207,
+        208,
+        217,
+        218,
+        219
+      ]
+    },
+    {
+      "reason": "helper not translated: untranslated return, throw or await",
+      "statements": 3,
+      "lines": 44,
+      "at": [
+        90,
+        105,
+        121
+      ]
+    },
+    {
+      "reason": "helper not translated: return type not translatable; untranslated return, throw or await",
+      "statements": 2,
+      "lines": 21,
+      "at": [
+        38,
+        79
+      ]
+    },
+    {
+      "reason": "factory declaration not translated",
+      "statements": 11,
+      "lines": 11,
+      "at": [
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        76,
+        77
+      ]
+    },
+    {
+      "reason": "effect arguments not translatable (ctx.ui.notify)",
+      "statements": 1,
+      "lines": 4,
+      "at": [
+        225
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: cfg",
+      "statements": 3,
+      "lines": 3,
+      "at": [
+        157,
+        174,
+        188
+      ]
+    },
+    {
+      "reason": "helper not translated: untranslated return, throw or await; a path has no return",
+      "statements": 1,
+      "lines": 3,
+      "at": [
+        52
+      ]
+    },
+    {
+      "reason": "call of a helper that is not translated: newResponse",
+      "statements": 2,
+      "lines": 2,
+      "at": [
+        151,
+        169
+      ]
+    },
+    {
+      "reason": "import from \"../_shared/config.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        13
+      ]
+    },
+    {
+      "reason": "import from \"./detect.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        14
+      ]
+    },
+    {
+      "reason": "call of a helper that is not translated: normalize",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        138
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: cfg, steerQueued",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        216
+      ]
+    }
+  ],
+  "fixtures": [
+    "events.jsonl",
+    "expected.json"
+  ]
+}
