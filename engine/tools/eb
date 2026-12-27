@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# eb: run one engine cargo command under a machine-wide build slot (spidair engine; the fork keeps using pq).
+#   eb <command...>        run in the current dir when one of EB_SLOTS (default 6) slots is free; waits otherwise
+#   eb status              slots in use
+# Every engine agent wraps cargo build/test/clippy/gate.sh in eb. Shared sccache, 2-4 rustc jobs per slot, and no new
+# job while less than 3 GB RAM is available (waits instead).
+# Build dir: each worktree's own ./target. NOT shared per slot: cargo hashes workspace crates by workspace-relative
+# path, so two worktrees in one target dir overwrite each other's crates and a stale one counts as fresh (wrong code
+# in a green gate). Dependencies are shared through sccache. Linker: mold.
+# Overflow: when every local slot is busy, a heavy job (gate.sh full, nextest run) started from engine/ on a clean
+# committed tree goes to node00win through ebw if one of its slots is free (EB_OVERFLOW=0 turns this off).
+set -euo pipefail
+D="$HOME/build/engine-slots"; mkdir -p "$D"
+N="${EB_SLOTS:-4}"   # 4 slots x 3 jobs = the 12 cores (6 x 4 drove load to 30 and into swap)
+# Priority lane: worktrees matching EB_PRIO_RE get one extra reserved slot and normal CPU priority; every other job
+# runs at nice 10, so the priority work wins under contention (operator: build-speed first).
+EB_PRIO_RE="${EB_PRIO_RE:-/(engine_build-speed|build-speed-w[0-9]+)(/|$)}"
+NICE=10; if [[ "$PWD/" =~ $EB_PRIO_RE ]]; then N=$((N + 1)); NICE=0; fi
+export PATH="$HOME/.cargo/bin:$HOME/bin:$PATH"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+export CARGO_INCREMENTAL=0 RUSTC_WRAPPER="$HOME/.cargo/bin/sccache" SCCACHE_DIR="$HOME/build/sccache-engine" SCCACHE_CACHE_SIZE=10G
+if [ "${1:-}" = status ]; then
+  for i in $(seq 1 "$N"); do
+    if flock -n "$D/$i.lock" true 2>/dev/null; then echo "slot $i: free"; else echo "slot $i: $(cat "$D/$i.who" 2>/dev/null)"; fi
+  done
+  exit 0
+fi
+[ $# -gt 0 ] || { echo "usage: eb <command...> | eb status" >&2; exit 2; }
+avail_gb() { awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo; }
+overflow_ok() {
+  [ "${EB_OVERFLOW:-1}" = 1 ] || return 1
+  case "$*" in *gate.sh\ full*|*"nextest run"*) ;; *) return 1;; esac
+  [ "$(basename "$PWD")" = engine ] && [ -f Cargo.toml ] || return 1
+  git diff --quiet HEAD -- . 2>/dev/null && [ -z "$(git status --porcelain -- . 2>/dev/null)" ] || return 1
+  timeout 8 "$HOME/bin/ebw" status 2>/dev/null | grep -q ': free'
+}
+while :; do
+  if [ "$(avail_gb)" -ge 3 ]; then
+    for i in $(seq 1 "$N"); do
+      exec {fd}>"$D/$i.lock"
+      if flock -n "$fd"; then
+        busy=$(for j in $(seq 1 "$N"); do flock -n "$D/$j.lock" true 2>/dev/null || echo x; done | wc -l)
+        export CARGO_BUILD_JOBS=$([ "$busy" -gt 2 ] && echo 3 || echo 4)
+        export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-3}"
+        export EB_SLOT=$i
+        echo "$(date +%H:%M) $PWD: $*" > "$D/$i.who"
+        rc=0; nice -n "$NICE" "$@" || rc=$?
+        rm -f "$D/$i.who"; exit "$rc"
+      fi
+      exec {fd}>&-
+    done
+  fi
+  if overflow_ok "$@"; then echo "eb: local slots busy, running on node00win (ebw)" >&2; exec "$HOME/bin/ebw" "$@"; fi
+  sleep 3
+done
