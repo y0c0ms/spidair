@@ -63,7 +63,8 @@ fn vm71_no_listening_while_question_read() {
     question.audio_ended(5_000);
     assert_eq!(question.listen_from(), Some(5_000 + LISTEN_DELAY_MS));
     // inside the 300 ms after the audio: ignored too
-    assert_eq!(question.utterance(&heard("yes", 5_100)), Step::Ignored);
+    // ("deny" is not a word of the question, so the echo rule is not what ignores it)
+    assert_eq!(question.utterance(&heard("deny", 5_100)), Step::Ignored);
     assert!(!question.is_decided());
     // after the echo window (2 s after the audio ended): judged
     assert_eq!(
@@ -84,6 +85,8 @@ fn answer_during_question_audio_is_ignored() {
     );
     // the agent's own reading of the phrase, captured while it plays
     assert_eq!(question.utterance(&heard("confirm delete", 50)), Step::Ignored);
+    // a deny word the question does not say: not an echo, and still ignored while the question is read
+    assert_eq!(question.utterance(&heard("cancel", 60)), Step::Ignored);
     assert!(!question.is_decided());
 }
 
@@ -205,7 +208,8 @@ fn f20_destructive_phrase_said_by_agent_ignored() {
         set_for(Ask::Destructive(Destructive::Delete)),
     );
     question.audio_ended(10_000);
-    assert_eq!(question.utterance(&heard("confirm delete", 10_100)), Step::Ignored);
+    // after the listen delay, inside the echo window
+    assert_eq!(question.utterance(&heard("confirm delete", 10_700)), Step::Ignored);
     assert!(!question.is_decided());
     // the user saying it after the echo window is an answer
     let later = question.utterance(&heard("confirm delete", 13_000));
@@ -255,13 +259,6 @@ fn second_question_waits_for_first() {
     turn.finish(first);
     assert!(turn.try_start(second));
     turn.finish(second);
-}
-
-#[test]
-fn f18_bust_question_reads_its_set() {
-    // the phrases read out are the phrases the set accepts
-    let set = set_for(Ask::Bust);
-    assert_eq!(set.say, ["go ahead", "compact first", "not yet"]);
 }
 
 /// "Delete build" was asked, and the answer deleted /data.

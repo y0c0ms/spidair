@@ -274,7 +274,8 @@ fn the_bar_follows_the_scroll() {
 #[test]
 fn the_bar_follows_content_that_grows_at_the_bottom() {
     let (width, height) = (40, 12);
-    let mut t = conversation(40);
+    // Short enough that the thumb is several cells long, so it has room to shrink.
+    let mut t = conversation(8);
     let before = column(&draw(&mut t, width, height), width - 1);
     let now = Instant::now();
     for i in 0..10 {
@@ -296,10 +297,10 @@ fn the_bar_follows_content_that_grows_at_the_bottom() {
             );
         }
     }
-    // The thumb is a window over more rows than before, so it is no longer than the tail's was.
+    // The thumb is a window over more rows than before, so it is shorter than the tail's was.
     let after = column(&draw(&mut t, width, height), width - 1);
     let size = |bar: &[char]| bar.iter().filter(|c| **c == THUMB).count();
-    assert!(size(&after) <= size(&before), "the thumb shrinks as the history grows");
+    assert!(size(&after) < size(&before), "the thumb shrinks as the history grows");
 }
 
 /// An app on a 100-wide screen holding a conversation long enough to overflow its transcript.

@@ -127,13 +127,60 @@ mod unreadable_tests {
         }
     }
 
-    /// One load of the saved entry while writers replace the file; a miss waits a millisecond.
-    fn load_or_wait(path: &Path) -> Option<SavedLlamaSwap> {
-        let got = load_saved(path).ok().flatten();
-        if got.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    fn saved(base_url: &str) -> SavedLlamaSwap {
+        SavedLlamaSwap {
+            base_url: base_url.into(),
+            models: vec!["m".into()],
         }
-        got
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_and_never_rewrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.json");
+        save_saved(&saved("http://old"), &path).unwrap();
+        let reader = spidair_types::open_shared(&path).unwrap();
+        save_saved(&saved("http://new"), &path).unwrap();
+        let seen = std::io::read_to_string(reader).unwrap();
+        assert!(
+            seen.contains("http://old") && !seen.contains("http://new"),
+            "a reader that had the file open still reads the whole old one: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_save_waits_for_another_writer_and_both_edits_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.json");
+        std::fs::write(&path, "{}").unwrap();
+        let lock = spidair_types::lock_for_write(&path).unwrap();
+        let mut theirs = read_config(&path).unwrap();
+        let (done, saved_signal) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                save_saved(&saved("http://mine"), &path).unwrap();
+                done.send(()).unwrap();
+            });
+            // The bound only gives an unlocked save the time to finish; a locked one cannot, however long this is.
+            let early = saved_signal.recv_timeout(std::time::Duration::from_millis(500));
+            theirs.insert("other".into(), Value::from(1));
+            std::fs::write(&path, serde_json::to_string(&theirs).unwrap()).unwrap();
+            drop(lock);
+            assert!(early.is_err(), "the save did not wait for the writer holding the lock");
+        });
+        assert_eq!(load_saved(&path).unwrap(), Some(saved("http://mine")));
+        assert_eq!(read_config(&path).unwrap().get("other"), Some(&Value::from(1)));
+    }
+
+    /// One load while writers replace the file: the whole saved entry. On Windows an open can fail for the moment of a
+    /// rename, so a file that "cannot" be read is read again; a torn one does not parse, which is not that.
+    fn load_whole(path: &Path) -> SavedLlamaSwap {
+        loop {
+            match load_saved(path) {
+                Err(e) if cfg!(windows) && e.to_string().contains("cannot read") => std::thread::yield_now(),
+                got => return got.expect("a whole file").expect("the saved entry"),
+            }
+        }
     }
 
     #[test]
@@ -147,10 +194,9 @@ mod unreadable_tests {
             };
             save_saved(&value, &path).expect("a concurrent save");
         };
+        write(0, 0);
         let read = || {
-            let back = (0..1000)
-                .find_map(|_| load_or_wait(&path))
-                .expect("the saved file never read back");
+            let back = load_whole(&path);
             assert!(back.base_url.starts_with("http://h"), "a whole saved entry: {back:?}");
         };
         std::thread::scope(|s| {

@@ -216,6 +216,8 @@ fn a_candidate_that_cannot_start_keeps_the_old_engine() {
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
     term.type_line(&format!("/restart {}", bad.display()));
     term.wait_for("restart refused");
+    // The refusal carries what the candidate printed.
+    term.wait_for("models.json: broken");
     // No hand-over happened: the same engine answers the next prompt on the same pty.
     term.type_line("are you still there?");
     term.wait_for("after the refusal");
@@ -429,17 +431,20 @@ fn a_big_session_shows_its_loading_frame_before_the_load() {
     let deadline = Instant::now() + RESTART_WAIT;
     while Instant::now() < deadline {
         let screen = term.screen();
-        if screen.contains(" %") && !screen.contains("100 %") {
-            seen_progress = true;
-        }
         if screen.contains(MODEL) {
             break;
         }
+        // The digits before each " %": a figure that moved is above 0, and the load is not over below 100.
+        seen_progress |= screen.match_indices(" %").any(|(at, _)| {
+            let before = &screen[..at];
+            let digits = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+            digits.parse::<u8>().is_ok_and(|percent| (1..100).contains(&percent))
+        });
         thread::sleep(POLL);
     }
     assert!(
         seen_progress,
-        "the loading frame shows a percentage below 100:\n{}",
+        "the loading frame shows a percentage between 0 and 100:\n{}",
         term.screen()
     );
     term.wait_for(MODEL);

@@ -101,10 +101,20 @@ fn alt_four_in_a_clean_session_repository_shows_the_branch_and_the_group_headers
 fn alt_four_in_a_folder_outside_any_repository_names_the_folder() {
     // The sentence wraps after the folder's name, so where it breaks depends on how long the temp dir's path is.
     let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf());
     let shown = show_git_until(
-        &mut App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf()),
+        &mut app,
         "git init here (asks first)", // the whole row: the panel slides in, and an earlier frame is cut at the edge
     );
+    // While the column slides in, a frame can hold the welcome screen's words beside the tab's: the frame that is
+    // judged is one where the column has arrived.
+    let mut shown = shown;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !shown.split_whitespace().any(|w| w == "inside") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(30));
+        app.tick_side(Instant::now());
+        shown = screen(&mut app, 120, 40);
+    }
     for word in ["not", "inside", "repository."] {
         assert!(
             shown.split_whitespace().any(|w| w == word),

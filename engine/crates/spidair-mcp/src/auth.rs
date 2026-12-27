@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use oauth2::TokenResponse;
 use reqwest::Url;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
+    AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialRefreshGuard,
+    CredentialStore, StoredCredentials,
 };
 
 use spidair_types::settings_file::{FileKind, write_whole};
@@ -128,7 +129,36 @@ fn store_error(e: &McpError) -> AuthError {
 /// needs no async-trait dependency (the workspace dependency budget counts it).
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// [`spidair_types::lock_for_write`], with the folder made first: nothing may be saved there yet.
+fn lock_in_its_folder(path: &Path) -> std::io::Result<spidair_types::WriteLock> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    spidair_types::lock_for_write(path)
+}
+
 impl CredentialStore for TokenStore {
+    /// One refresh of this token at a time, in every spidair of the machine: a provider that rotates its refresh tokens
+    /// answers the second of two requests with `invalid_grant`. rmcp reads the file again once it has the guard, so the
+    /// second one refreshes with the token the first one got. The lock file is not the one `save` takes.
+    fn acquire_refresh_guard<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFuture<'async_trait, Result<Option<CredentialRefreshGuard>, AuthError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let path = self.path.with_extension("refresh");
+        Box::pin(async move {
+            let locked = tokio::task::spawn_blocking(move || lock_in_its_folder(&path));
+            match locked.await {
+                Ok(Ok(lock)) => Ok(Some(CredentialRefreshGuard::new(lock))),
+                // A file system without locks: as one spidair.
+                _ => Ok(None),
+            }
+        })
+    }
+
     fn load<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, Result<Option<StoredCredentials>, AuthError>>
     where
         'life0: 'async_trait,
@@ -215,6 +245,18 @@ pub fn verify_state(auth_url: &str, state: &str) -> Result<(), McpError> {
     }
 }
 
+/// The URL as it may be shown, logged or told to the model: no query, no fragment, and no user or password.
+pub(crate) fn shown(url: &str) -> String {
+    let url = without_query(url);
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(host_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
+}
+
 /// The URL without its query and fragment: discovery is by host and path, and errors that print the URL must not show
 /// a credential that may sit in the query.
 pub(crate) fn without_query(url: &str) -> &str {
@@ -258,7 +300,7 @@ impl Login {
         Ok(Self {
             session,
             store,
-            server: server.to_owned(),
+            server: shown(server),
         })
     }
 
@@ -358,5 +400,26 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod refresh_guard_tests {
+    use super::*;
+
+    /// Two processes are two stores of one file: the second waits until the first has saved what it refreshed.
+    #[tokio::test]
+    async fn only_one_refresh_of_a_token_runs_at_a_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = || TokenStore::new(&dir.path().join("auth"), "web").expect("store");
+        let (first, second) = (store(), store());
+        let held = first.acquire_refresh_guard().await.expect("first");
+        assert!(held.is_some());
+        let waiting = tokio::spawn(async move { second.acquire_refresh_guard().await.map(|g| g.is_some()) });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "the second refresh waits");
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(got.expect("in time").expect("joined").expect("no error"));
     }
 }

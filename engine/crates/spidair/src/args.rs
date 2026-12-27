@@ -132,10 +132,14 @@ pub(crate) struct Args {
     /// the mode (see `profile.rs`). Not a flag.
     #[arg(skip)]
     pub(crate) profile: Option<String>,
-    /// The notice the interactive start shows when the session's recorded folder does not exist, so the run stayed in this
-    /// one. Set by `session_folder::enter`, not a flag.
+    /// Why the run stayed in this folder and not in the one its session records: a notice in the interactive mode, a line on
+    /// stderr in the others. Set by `session_folder::enter`, not a flag.
     #[arg(skip)]
     pub(crate) folder_notice: Option<String>,
+    /// The folder an imported session records, when the interactive start is to ask before the run moves there. Set by
+    /// `session_folder::enter`, not a flag.
+    #[arg(skip)]
+    pub(crate) folder_question: Option<PathBuf>,
     /// Turn, token and cost budgets.
     #[command(flatten)]
     pub(crate) budget: BudgetFlags,

@@ -108,10 +108,17 @@ fn track_reply(reply: &mut Option<String>, ev: &AgentEvent) {
 /// Keeps the `/copy` reply of the messages a batch carries: a session's history carries the same `message_end` as a
 /// run, so the last assistant answer on screen is the one `/copy` copies after a resume too.
 fn note_replies(reply: &mut Option<String>, msg: &Msg) {
-    if let Msg::Ui(UiRequest::AppendHistory(events)) = msg {
-        for ev in events {
-            track_reply(reply, ev);
+    let events = match msg {
+        // Another conversation is on screen: the answer of the one before is no longer the last.
+        Msg::Ui(UiRequest::ReplaceTranscript(events)) => {
+            *reply = None;
+            events
         }
+        Msg::Ui(UiRequest::AppendHistory(events)) => events,
+        _ => return,
+    };
+    for ev in events {
+        track_reply(reply, ev);
     }
 }
 
@@ -588,6 +595,27 @@ fn editor_ran(edited: &io::Result<()>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `/copy` copies the last answer of the conversation on screen, not one of a conversation that was replaced.
+    #[test]
+    fn a_replaced_conversation_takes_its_copy_reply_with_it() {
+        let answer = |text: &str| AgentEvent::MessageEnd {
+            message: Box::new(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text(text)],
+                ..AssistantMessage::default()
+            })),
+        };
+        let mut reply = Some("of the session before".to_owned());
+        note_replies(&mut reply, &Msg::Ui(UiRequest::ReplaceTranscript(Vec::new())));
+        assert_eq!(reply, None);
+        note_replies(
+            &mut reply,
+            &Msg::Ui(UiRequest::ReplaceTranscript(vec![answer("forked")])),
+        );
+        assert_eq!(reply.as_deref(), Some("forked"));
+        note_replies(&mut reply, &Msg::Ui(UiRequest::AppendHistory(vec![answer("older")])));
+        assert_eq!(reply.as_deref(), Some("older"));
+    }
+
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -712,16 +740,18 @@ mod tests {
 
     #[test]
     fn copy_without_a_reply_says_so() {
-        let mut app = App::new(Theme::default());
-        app.copy_reply(None, Instant::now());
-        app.copy_reply(Some("  "), Instant::now());
-        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let buf = term.backend().buffer();
-        let screen: String = (0..12)
-            .flat_map(|y| (0..80).map(move |x| (x, y)))
-            .map(|(x, y)| buf[(x, y)].symbol().to_owned())
-            .collect();
-        assert!(screen.contains("No agent messages to copy yet."), "{screen}");
+        // An app for each input: notices stack, so one app would still show the notice of the input before.
+        for reply in [None, Some("  ")] {
+            let mut app = App::new(Theme::default());
+            app.copy_reply(reply, Instant::now());
+            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let screen: String = (0..12)
+                .flat_map(|y| (0..80).map(move |x| (x, y)))
+                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+                .collect();
+            assert!(screen.contains("No agent messages to copy yet."), "{reply:?}: {screen}");
+        }
     }
 }

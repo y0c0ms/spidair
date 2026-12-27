@@ -118,6 +118,13 @@ impl App {
         true
     }
 
+    /// Pasted text while the bar has the keys: into the query at its caret, on one line.
+    pub(super) fn find_paste(&mut self, text: &str, now: Instant) {
+        let line = crate::text::one_line(text);
+        self.find_edit(|bar| line.chars().fold(false, |_, c| bar.type_char(c)), now);
+        self.dirty = true;
+    }
+
     /// Runs a key's `edit` on the query, and hands the searched view the query again when the text changed (a caret
     /// move does not search again).
     fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {

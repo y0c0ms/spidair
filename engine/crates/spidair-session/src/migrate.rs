@@ -2,7 +2,7 @@
 //! by `_rewriteFile`.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -100,7 +100,7 @@ pub(crate) fn migrate_file(path: &Path, version: u64) -> Result<()> {
 /// leaves the file as it was, never a partial one.
 fn replace_whole(path: &Path, out: &[u8]) -> Result<()> {
     let temp = spidair_types::temp_beside(path);
-    let written = File::create(&temp).and_then(|mut file| {
+    let written = spidair_types::create_like(&temp, path).and_then(|mut file| {
         file.write_all(out)?;
         file.sync_all()
     });
@@ -115,6 +115,32 @@ fn replace_whole(path: &Path, out: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_migrated_session_keeps_its_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        set_mode(&path, 0o600);
+        replace_whole(&path, b"{\"a\":1}\n").unwrap();
+        assert_eq!(
+            (fs::read(&path).unwrap(), mode(&path)),
+            (b"{\"a\":1}\n".to_vec(), 0o600)
+        );
+    }
 
     #[test]
     fn v1_gets_ids_chain_and_kept_ids() {
@@ -221,5 +247,8 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+        // The file holds what one thread wrote last, whole.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!((0..8).any(|t| text == format!("{t}-49\n")), "{text:?}");
     }
 }

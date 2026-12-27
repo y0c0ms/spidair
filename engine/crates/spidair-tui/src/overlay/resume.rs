@@ -422,12 +422,11 @@ impl ResumePanel {
                 .filter(|s| s.cwd == data.folder && matches(&filter, &[&s.title, &s.cwd, &s.id]))
                 .map(Visible::Session)
                 .collect(),
-            Tab::All => data
-                .sessions
-                .iter()
-                .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id]))
-                .map(Visible::Session)
-                .collect(),
+            Tab::All => by_folder(
+                data.sessions
+                    .iter()
+                    .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id])),
+            ),
             Tab::Sesync => data
                 .sesync
                 .iter()
@@ -602,7 +601,7 @@ impl ResumePanel {
         }
     }
 
-    /// The answer to the delete question: `y` and Enter delete, anything else cancels.
+    /// The answer to the delete question (`y/N`): `y` deletes, anything else cancels, Enter included.
     fn answer_delete(&mut self, yes: bool) {
         if let Some((id, path, sesync)) = self.confirm.take().filter(|_| yes) {
             let command = if sesync {
@@ -1057,7 +1056,9 @@ impl Component for ResumePanel {
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         if self.confirm.is_some() {
-            let yes = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
+            // A chord (Ctrl+Y) is the editor's key, not an answer.
+            let chord = key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT);
+            let yes = !chord && matches!(key.code, KeyCode::Char('y' | 'Y'));
             self.answer_delete(yes);
             return Handled::Consumed;
         }
@@ -1067,6 +1068,23 @@ impl Component for ResumePanel {
         }
         self.notice = None;
         self.key(key);
+        self.request_preview();
+        Handled::Consumed
+    }
+
+    /// The paste goes to the field that has the keys: the new name, else the filter. The delete question takes none.
+    fn handle_paste(&mut self, text: &str) -> Handled {
+        if self.confirm.is_some() {
+            return Handled::Consumed;
+        }
+        let line = crate::text::one_line(text);
+        if let Some(rename) = self.rename.as_mut() {
+            rename.text.push_str(&line);
+            return Handled::Consumed;
+        }
+        self.notice = None;
+        self.filter.push_str(&line);
+        self.cursor = 0;
         self.request_preview();
         Handled::Consumed
     }
@@ -1160,6 +1178,19 @@ mod tests {
         assert_eq!(in_home("/work/proj", ""), None, "no home");
         assert_eq!(in_home(r"C:\Users\me\proj", r"C:\Users\me").as_deref(), Some(r"~\proj"));
     }
+}
+
+/// The sessions of the All tab: each folder once, under one header, the folders in the order of their newest session.
+fn by_folder<'a>(sessions: impl Iterator<Item = &'a SessionRow>) -> Vec<Visible<'a>> {
+    let mut shown: Vec<&SessionRow> = sessions.collect();
+    let mut folders: Vec<&str> = Vec::new();
+    for session in &shown {
+        if !folders.contains(&session.cwd.as_str()) {
+            folders.push(&session.cwd);
+        }
+    }
+    shown.sort_by_key(|s| folders.iter().position(|folder| *folder == s.cwd));
+    shown.into_iter().map(Visible::Session).collect()
 }
 
 #[cfg(test)]

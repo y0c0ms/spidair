@@ -452,6 +452,11 @@ mod tests {
                 "edit"
             ]
         );
+        // Best score first; equal scores (the three that start with "lo") keep the table order.
+        assert_eq!(
+            names_of(&filter("lo", true)),
+            vec!["login", "logout", "loop", "clone", "reload", "changelog"]
+        );
         assert!(filter("zz", true).is_empty());
         assert_eq!(filter("QUIT", true)[0].name, "quit");
     }
@@ -621,7 +626,8 @@ mod tests {
         c.render(area, &mut buf, &theme);
         let row0: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(row0.starts_with("→ settings"));
-        assert_eq!(buf[(0, 1)].symbol(), " ");
+        let row1: String = (0..30).map(|x| buf[(x, 1)].symbol()).collect();
+        assert_eq!(row1, " ".repeat(30), "nothing below the area");
         let mut closed = Buffer::empty(area);
         Completion::default().render(area, &mut closed, &theme);
         assert_eq!(closed[(0, 0)].symbol(), " ");
@@ -639,6 +645,10 @@ mod tests {
             c.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
             Handled::Ignored
         );
+        c.set_text("/zz", 3);
+        c.render(Rect::new(0, 0, 10, 1), &mut buf, &theme);
+        let row: String = (0..10).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row, " ".repeat(10), "no match, nothing drawn");
     }
 
     /// The list as drawn on 80 columns, each row cut to its mark and its first word.

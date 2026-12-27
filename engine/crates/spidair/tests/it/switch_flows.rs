@@ -662,8 +662,9 @@ async fn a_running_async_child_is_statused_steered_interrupted_and_stopped() {
         })
         .await;
     let run = launched_ids(&status).into_iter().next().unwrap_or_default();
+    let line = format!("{run} delegate running");
     assert!(
-        tool_results(&status).iter().any(|r| r.contains(&run)),
+        tool_results(&status).iter().any(|r| r.contains(&line)),
         "the status does not list {run}: {:?}",
         tool_results(&status)
     );

@@ -310,6 +310,7 @@ fn a_mode_change_draws_a_finished_call_in_the_new_set() {
 #[test]
 fn the_glyph_and_the_border_take_the_state_colour() {
     let theme = Theme::default();
+    let border = |buf: &Buffer| buf.content.iter().find(|cell| cell.symbol() == "╭").map(|cell| cell.fg);
     let mut t = Transcript::new();
     let now = Instant::now();
     t.push(&start("b", "bash", json!({ "command": "x" })), now);
@@ -319,6 +320,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Accent)),
         "running: spinner accent"
     );
+    assert_eq!(border(&buf), Some(theme.color(Token::Accent)));
     t.push(&end("b", "bash", ToolOutput::text("done")), now);
     let buf = draw(&mut t, 40, 4);
     assert_eq!(
@@ -326,6 +328,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Success)),
         "done: green"
     );
+    assert_eq!(border(&buf), Some(theme.color(Token::Success)));
     let mut bad = Transcript::new();
     bad.push(&start("b", "bash", json!({ "command": "x" })), now);
     bad.push(&end("b", "bash", ToolOutput::error("boom")), now);
@@ -334,6 +337,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Error)),
         "failed: red"
     );
+    assert_eq!(border(&draw(&mut bad, 40, 4)), Some(theme.color(Token::Error)));
     // A subagent's glyph is its indigo, and its header row takes the state colour of the arrow.
     let mut sub = Transcript::new();
     sub.push(&start("s", "subagent", json!({ "agent": "a", "task": "t" })), now);
@@ -492,7 +496,12 @@ fn a_running_bash_card_shows_its_budget_bar_and_time_on_its_bottom_border() {
         now,
     );
     t.tick(now + Duration::from_millis(500));
-    assert!(!screen(&mut t, 90, 6).contains("running"));
+    let early = shown(&mut t, 90, 6).last().cloned().unwrap_or_default();
+    assert!(early.starts_with(" ╰"), "{early:?}");
+    assert!(
+        !early.contains('━') && !early.contains("esc"),
+        "no live state yet: {early:?}"
+    );
     t.tick(now + Duration::from_secs(12));
     let out = shown(&mut t, 90, 6);
     assert_eq!(

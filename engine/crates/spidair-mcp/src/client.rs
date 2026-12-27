@@ -19,7 +19,7 @@ use serde_json::Value;
 use spidair_types::{CancelToken, ContentBlock};
 
 use crate::McpError;
-use crate::auth::{TokenStore, without_query};
+use crate::auth::{TokenStore, shown, without_query};
 use crate::config::ServerSpec;
 use crate::connection::Connection;
 
@@ -321,13 +321,15 @@ impl McpServer {
     }
 }
 
-/// The text with the query string and fragment of every URL in it cut off: a URL in an error can carry a token
+/// The text with the query, fragment, user and password of every URL in it cut off: a URL in an error can carry a token
 /// (`?key=`), and the panel shows the error. Words without `://` are kept as they are.
 fn without_url_queries(text: &str) -> String {
     text.split(' ')
         .map(|word| {
             if word.contains("://") {
-                without_query(word).to_owned()
+                // A URL may stand in brackets: `for url (http://...)`.
+                let (lead, url) = word.split_at(word.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0));
+                format!("{lead}{}", shown(url))
             } else {
                 word.to_owned()
             }

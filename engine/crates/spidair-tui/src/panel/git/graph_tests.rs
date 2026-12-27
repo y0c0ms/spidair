@@ -110,6 +110,10 @@ fn the_graph_pages_on_scroll_and_a_refresh_keeps_the_commits_already_loaded() {
         view.graph_commits.len(),
         "the lanes cover every loaded commit"
     );
+
+    view.refresh();
+    settle(&mut view);
+    assert_eq!(view.graph_commits.len(), graph::PAGE + 5, "a refresh keeps both pages");
 }
 
 #[test]
@@ -154,6 +158,27 @@ fn f_cycles_the_filter_and_a_branch_click_lights_that_branch() {
         view.graph_lit, None,
         "a second click on the lit branch puts the graph back to plain"
     );
+
+    assert_a_click_lights_the_branch(&mut view);
+}
+
+fn assert_a_click_lights_the_branch(view: &mut GitView) {
+    // The mouse does the same.
+    render_at(view, 52, 40);
+    let row = view
+        .hits
+        .iter()
+        .find(|(_, drawn)| *drawn == Row::Branch(1))
+        .map(|(y, _)| *y)
+        .expect("the branch row is drawn");
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 6,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    assert!(view.on_mouse(click, Rect::new(0, 0, 52, 40), Wheel::default()));
+    assert_eq!(view.graph_lit.as_deref(), Some("feat/edit-view"), "a click lights it");
 }
 
 #[test]
@@ -195,6 +220,8 @@ fn a_lit_branch_flags_its_history_and_leaves_the_other_commits_plain() {
 #[test]
 fn slash_searches_the_loaded_commits_by_subject_and_author() {
     let mut view = view_with_graph();
+    view.graph_commits[1].author = "Grace".to_owned();
+    view.graph = graph::layout(&view.graph_commits);
     view.graph_focus = true;
     assert!(view.on_key(ch('/')));
     for c in "keys".chars() {
@@ -206,6 +233,11 @@ fn slash_searches_the_loaded_commits_by_subject_and_author() {
         view.graph_search.is_empty() && !view.graph_typing,
         "esc drops the search"
     );
+    assert!(view.on_key(ch('/')));
+    for c in "grace".chars() {
+        assert!(view.on_key(ch(c)));
+    }
+    assert_eq!(view.graph_shown(), vec![1], "the author matches too");
 }
 
 #[test]
@@ -294,6 +326,10 @@ fn plus_and_minus_resize_the_commit_box_within_its_bounds() {
         0,
         "and takes no rows where the list would be left under three"
     );
+    for _ in 0..60 {
+        view.on_key(ch('+'));
+    }
+    assert_eq!(view.box_height(40), 40 - MIN_LIST, "the box leaves the list its rows");
 }
 
 #[test]
@@ -338,12 +374,16 @@ fn the_wheel_over_the_graph_moves_its_cursor_by_the_wheel_step() {
 #[test]
 fn a_click_on_a_commit_row_opens_it_and_a_drawn_row_is_found_by_its_screen_row() {
     let mut view = view_with_graph();
-    view.graph_area = Rect::new(0, 20, 52, 10);
-    view.graph_hits = vec![(22, 0), (23, 1)];
+    view.focus_graph();
+    let drawn = screen(&render_at(&mut view, 52, 40));
+    let line = drawn
+        .lines()
+        .position(|line| line.contains("main one"))
+        .unwrap_or_else(|| panic!("the second commit is drawn:\n{drawn}"));
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 6,
-        row: 23,
+        row: u16::try_from(line).expect("a screen row"),
         modifiers: crossterm::event::KeyModifiers::NONE,
     };
     assert!(view.on_mouse(click, Rect::new(0, 0, 52, 40), Wheel::default()));
@@ -732,6 +772,8 @@ fn holding_j_for_200_steps_sends_one_picture_per_encode() {
         bytes += written.len();
     }
     eprintln!("holding j, 200 steps: {encodes} picture encodes, {transmits} transmits, {bytes} bytes written");
+    assert_eq!(view.graph_cursor, 200, "every step moved the cursor");
+    assert!(encodes > 0, "scrolling encodes new pictures");
     assert_eq!(transmits, encodes, "each encoded picture is transmitted once");
 }
 
@@ -812,6 +854,8 @@ fn a_graph_row_with_long_refs_and_an_author_keeps_a_gap_between_its_cells() {
             row.contains('…'),
             "a long author or ref is cut with an ellipsis: {row:?}"
         );
+        // The cut author, the gap, and the age at the right of its four cells.
+        assert!(row.ends_with("…  now"), "a gap before the age: {row:?}");
         if width >= 60 {
             assert!(row.contains("Bartho"), "the author starts its column: {row:?}");
         }

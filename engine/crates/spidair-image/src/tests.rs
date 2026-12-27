@@ -164,4 +164,12 @@ fn the_base64_limit_is_exclusive_so_an_image_at_the_limit_is_scaled() {
         "the base64 of 1000 bytes is the limit itself"
     );
     assert!(!exceeds(&vec![0; 999], at_limit));
+
+    let png = noisy_png(400, 400);
+    let limits = Limits {
+        max_side: 4000,
+        max_base64: base64_len(png.len()),
+    };
+    let s = scaled(&png, limits);
+    assert!(base64_len(s.bytes.len()) < limits.max_base64, "{} bytes", s.bytes.len());
 }

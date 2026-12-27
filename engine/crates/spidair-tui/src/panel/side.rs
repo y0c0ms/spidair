@@ -94,7 +94,7 @@ pub const DEFAULT_WIDTH_PCT: u16 = 30;
 const WIDTH_STEP_PCT: u16 = 4;
 /// The id of the Settings tab, which `alt+0` selects.
 const SETTINGS_ID: &str = "settings";
-/// The key hint at the foot of the column while the prompt has the keys (never wrapped: cut with an ellipsis when the
+/// The key hint at the foot of the column while the prompt has the keys (never wrapped: whole items are dropped when the
 /// column is narrower). It names the one key that gives the column the keys without a mouse.
 const HINT: &str = "alt+0 settings · alt+1-9 tabs · alt+\\ hide";
 /// The hint while the column has the keys: `Esc` is the way back, so it comes first.
@@ -223,6 +223,15 @@ pub enum ViewRequest {
         path: PathBuf,
         /// The line to put the cursor on, `None` for the top of the file.
         line: Option<u32>,
+    },
+    /// The Notes tab gave a note a new title, and so maybe a new file: an edit pane that shows it follows.
+    NoteRenamed {
+        /// The file before.
+        from: PathBuf,
+        /// The file now.
+        to: PathBuf,
+        /// The new title.
+        title: String,
     },
     /// Open one of the Notes tab's notes in the edit pane, in File mode and ready to edit, titled `title`. The side
     /// tab stays on Notes (the note is not a changed file, so the Files tab must not take the column).
@@ -1110,7 +1119,7 @@ impl SidePanel {
     }
 
     /// The operator asked for the column this session (a key or a click): it is theirs now, not the saved layout's.
-    fn ask(&mut self) {
+    pub(crate) fn ask(&mut self) {
         self.shape.asked = Asked::Operator;
     }
 
@@ -1737,7 +1746,28 @@ fn pane_direction(key: KeyEvent) -> Option<bool> {
     }
 }
 
-/// One foot hint row at `y`: `text` in `token`, cut with `…` when the column is narrower than the text. Every side view
+/// What an empty tab says: `text` is `what is missing · how it fills`. The first part is on its own row in the muted
+/// colour, the second under it in the dim one, wrapped to `width`. Every tab's empty state is drawn from this, so a new
+/// user reads the whole sentence at any width.
+pub(crate) fn empty_lines(text: &str, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let (what, how) = text.split_once(" · ").unwrap_or((text, ""));
+    let width = usize::from(width);
+    let mut lines = text::wrap(&Line::styled(what.to_owned(), theme.fg(Token::Muted)), width);
+    if !how.is_empty() {
+        lines.extend(text::wrap(&Line::styled(how.to_owned(), theme.fg(Token::Dim)), width));
+    }
+    lines
+}
+
+/// Draws [`empty_lines`] at the top of `area`.
+pub(crate) fn draw_empty(area: Rect, buf: &mut Buffer, theme: &Theme, text: &str) {
+    for (y, line) in (area.y..area.bottom()).zip(empty_lines(text, area.width, theme)) {
+        buf.set_line(area.x, y, &line, area.width);
+    }
+}
+
+/// One foot hint row at `y`: `text` in `token`, by whole items when the column is narrower than the text (see
+/// [`text::fit_hint`]). Every side view
 /// draws its keys through this, so all of them read the same way (`key action · key action`, lowercase keys, `P` for a
 /// shifted key as the key prints, `esc …` last, at most two rows) and truncate the same way. Rows outside `area` are
 /// dropped.
@@ -1745,9 +1775,8 @@ pub fn foot_row(area: Rect, y: u16, buf: &mut Buffer, theme: &Theme, text: &str,
     if y < area.y || y >= area.bottom() {
         return;
     }
-    let line = Line::styled(text.to_owned(), theme.fg(token));
-    let cut = text::truncate(&line, usize::from(area.width), "…");
-    buf.set_line(area.x, y, &cut, area.width);
+    let line = Line::styled(text::fit_hint(text, usize::from(area.width)), theme.fg(token));
+    buf.set_line(area.x, y, &line, area.width);
 }
 
 /// `rows` as the dim foot of `area`: the last row of `rows` on the last row of `area` (see [`foot_row`]). The rows that

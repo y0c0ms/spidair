@@ -599,12 +599,8 @@ mod tests {
             Effect::EventsEmit { channel, data } => {
                 assert_eq!(channel, CHANNEL);
                 assert_eq!(data["estimate"], json!(true));
-                assert_eq!(
-                    data["tokens"],
-                    json!(estimate_tokens(
-                        len16("reasoning about the next step still reasoning more ") as u64
-                    ))
-                );
+                // All 51 characters of the three deltas, at 3.5 to a token.
+                assert_eq!(data["tokens"], json!(15));
             }
             other => panic!("expected events_emit, got {other:?}"),
         }
@@ -652,6 +648,14 @@ mod tests {
     #[test]
     fn the_command_reports_the_counts() {
         let mut ext = PortedExt::with_clock(Box::new(|| 0.0));
+        run(
+            &mut ext,
+            EventName::MessageStart,
+            json!({"message": {"role": "assistant"}}),
+        );
+        run(&mut ext, EventName::MessageUpdate, delta(&"x".repeat(70)));
+        let cut = json!({"message": {"role": "assistant", "stopReason": "length", "content": [{"type": "thinking", "thinking": "x".repeat(70)}]}});
+        run(&mut ext, EventName::MessageEnd, cut);
         let mut ui = UiState::default();
         let mut effects = Vec::new();
         let mut cx = Cx {
@@ -659,7 +663,13 @@ mod tests {
             effects: &mut effects,
         };
         ext.command("thinking-guard", "", &mut cx);
-        assert!(effects.iter().any(|e| matches!(e, Effect::Notify { level, message } if level == "info" && message.contains("budget unlimited"))));
+        let want = "thinking: 20 tokens in the latest response (estimate). Interventions: 1 this session, 1 this turn. Longest thinking: 20 tokens (estimate). Guard on, budget unlimited.";
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Notify { level, message } if level == "info" && message == want)),
+            "{effects:?}"
+        );
     }
 
     #[test]

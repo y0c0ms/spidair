@@ -374,9 +374,13 @@ fn headless_compaction_guard_keeps_a_long_print_run_under_the_threshold() {
         assert!(summary.starts_with(SUMMARY_MARK), "summary: {summary}");
     }
 
-    // (3) every request stays near the threshold: the threshold, the kept tail allowance and one turn of slack.
+    // (3) every request stays near the threshold: at most one turn (about 1_550 tokens) and some slack above it. A
+    // guard that waits for the window itself goes past 60_000.
     let max = max_input(&run.requests);
-    assert!(max <= 66_000, "largest request {max} tokens, threshold {THRESHOLD}");
+    assert!(
+        max <= THRESHOLD + 2_500,
+        "largest request {max} tokens, threshold {THRESHOLD}"
+    );
 
     // (5) the last request, sent after the last compaction, starts with its summary; the early prompt is only in the
     // summary (the digest lists the user requests), not in a message of its own.

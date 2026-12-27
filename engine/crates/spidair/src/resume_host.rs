@@ -586,8 +586,9 @@ mod tests {
         let agent = tempfile::tempdir().expect("agent dir");
         let here = agent.path().join("sessions").join("--work-proj--");
         let other = agent.path().join("sessions").join("--work-other--");
-        session_file(&here, "s-old", "/work/proj", "fix the parser", 1_500);
-        let newest = session_file(&other, "s-new", "/work/other", "write the docs", 400);
+        session_file(&other, "s-old", "/work/other", "fix the parser", 1_500);
+        // In the folder that sorts last by path, so only the mtime puts it first.
+        let newest = session_file(&here, "s-new", "/work/proj", "write the docs", 400);
         // The newest file's mtime decides the order, whatever the name says.
         let later = SystemTime::now() + std::time::Duration::from_mins(1);
         fs::File::options()
@@ -603,7 +604,7 @@ mod tests {
         assert_eq!(data.sesync, None, "sesync is off in these reads");
         let first = &data.sessions[0];
         assert_eq!(first.id, "s-new", "newest first");
-        assert_eq!(first.cwd, "/work/other");
+        assert_eq!(first.cwd, "/work/proj");
         assert_eq!(first.title, "write the docs");
         assert_eq!(first.messages, 2);
         assert_eq!((first.tokens, first.model.as_str()), (400, "claude-sonnet-4"));

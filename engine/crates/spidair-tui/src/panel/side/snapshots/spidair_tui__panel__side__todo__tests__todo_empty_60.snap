@@ -4,6 +4,6 @@ expression: "screen(&mut p, 60, 5)"
 ---
 ┃  T Todo                                         Todo    » 
 ┃ ──────────────────────────────────────────────────────────
-┃ no items · the agent adds them with its todo tool         
+┃ no items                                                  
 ┃ ──────────────────────────────────────────────────────────
 ┃ alt+0 settings · alt+1-9 tabs · alt+\ hide
