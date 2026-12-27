@@ -158,25 +158,6 @@ impl Transcript {
         transcript
     }
 
-    /// An empty transcript that shows things as this one does: what a replaced conversation keeps of the user's
-    /// settings.
-    #[must_use]
-    pub fn fresh_like(&self) -> Self {
-        let mut fresh = Self::new();
-        fresh.show_thinking = self.show_thinking;
-        fresh.thinking_label.clone_from(&self.thinking_label);
-        fresh.thinking_style = self.thinking_style;
-        fresh.tools_expanded = self.tools_expanded;
-        fresh.theme = self.theme.clone();
-        fresh.diagram_cap = self.diagram_cap;
-        fresh
-    }
-
-    /// Whether low motion is on (see [`Transcript::set_low_motion`]).
-    pub fn low_motion(&self) -> bool {
-        self.thinking_style.low_motion
-    }
-
     /// An empty transcript with thinking collapsed to its line, tools collapsed, following the bottom.
     pub fn new() -> Self {
         Self {

@@ -374,6 +374,41 @@ mod tests {
         assert_eq!(last_request(&ended_on_a_limit).map(|a| a.timestamp), Some(10));
     }
 
+    /// A reply the operator stopped, with its input counted, was answered by the provider: it wrote the cache, so it is the
+    /// request the next one is compared with.
+    #[test]
+    fn a_stopped_reply_with_its_input_counted_is_the_last_request() {
+        let native = model("claude-haiku-5-5", true);
+        let mut stopped = answer(&native, 20, 45_000, 5_000, None);
+        if let Message::Assistant(a) = &mut stopped {
+            a.stop_reason = StopReason::Aborted;
+        }
+        let messages = [prompt(), answer(&native, 10, 40_000, 10_000, None), prompt(), stopped];
+        assert_eq!(last_request(&messages).map(|a| a.timestamp), Some(20));
+    }
+
+    /// An answer stamped in the same millisecond as the summary is one the summary stands for, not one after it.
+    #[test]
+    fn an_answer_of_the_compactions_own_millisecond_is_from_before_it() {
+        let native = model("claude-haiku-5-5", true);
+        let messages = [
+            answer(&native, 20, 40_000, 10_000, None),
+            Message::CompactionSummary(CompactionSummaryMessage {
+                summary: "the summary".into(),
+                timestamp: 20,
+                ..CompactionSummaryMessage::default()
+            }),
+        ];
+        assert_eq!(last_request(&messages).map(|a| a.timestamp), None);
+    }
+
+    /// Tools are compared for an answer from before this process started: an answer of an earlier day is one.
+    #[test]
+    fn an_answer_of_an_earlier_day_is_from_before_this_process() {
+        assert!(process_start() > 1_700_000_000_000);
+        assert_eq!(process_start(), process_start(), "one moment for the whole process");
+    }
+
     #[test]
     fn a_compaction_after_the_last_request_leaves_nothing_to_predict() {
         let native = model("claude-haiku-5-5", true);

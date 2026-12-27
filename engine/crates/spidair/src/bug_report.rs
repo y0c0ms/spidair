@@ -24,12 +24,14 @@ use tokio::sync::oneshot;
 use crate::compact_host::{SharedSession, lock as lock_session};
 use crate::config::Env;
 
-/// Shown first: who an upload reaches and what the report holds (the keys of `report.json`, nothing more).
-pub(crate) const DISCLAIMER: &str = "An upload goes to the makers of Pi (Earendil), not to spidair's, and is not public. The report holds your description, the spidair version, system and terminal, the names of PI_ and SPIDAIR_ variables, and the model and its address (no API keys).";
+/// Pi's disclaimer, shown first.
+pub(crate) const DISCLAIMER: &str = "This report goes to the Pi developers (Earendil) and is not shared publicly. It includes your pi version, operating system, the current model and provider configuration (without API keys), loaded extensions, settings, and provider error diagnostics from this session.";
 /// Pi's note on the transcript question.
 const TRANSCRIPT_NOTE: &str = "The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session. Branches you went back from (/tree, /revert) stay out.";
 /// Pi's offline notice for an upload.
 const OFFLINE: &str = "Uploading bug reports requires online mode. Use Export as Zip instead.";
+/// Shown instead of Pi's model-written summary, which is not ported.
+const SUMMARY_NOT_PORTED: &str = "Bug report summaries written by the model are not ported yet: include the session transcript, or answer No to send no summary.";
 /// The Radius gateway the reports go to (`PI_RADIUS_GATEWAY` overrides it).
 const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
 const GATEWAY_VAR: &str = "PI_RADIUS_GATEWAY";
@@ -87,6 +89,7 @@ pub(crate) fn spawn(
 /// The flow, Pi's `reportBug`. `hint` is the text after `/bug`; empty asks for it.
 async fn run(ctx: BugContext, hint: String) {
     let ui = ctx.ui.clone();
+    notify(&ui, DISCLAIMER, Level::Info);
     let description = if hint.is_empty() {
         match input(&ui, "Report a bug", "What went wrong? (optional)").await {
             Some(text) => text.trim().to_owned(),
@@ -99,6 +102,7 @@ async fn run(ctx: BugContext, hint: String) {
         Consent::Transcript => true,
         Consent::NoTranscript => false,
         Consent::Cancelled => return cancelled(&ui),
+        Consent::SummaryNotPorted => return notify(&ui, SUMMARY_NOT_PORTED, Level::Error),
     };
     let gateway = gateway(&ctx.env);
     let host = reqwest::Url::parse(&gateway)
@@ -106,17 +110,18 @@ async fn run(ctx: BugContext, hint: String) {
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| gateway.clone());
     let included = transcript && ctx.session.is_some();
-    // A title wraps where a notice is one line, cut at the screen's width. The user's own words come last: a long
-    // description is what may run out of the title.
-    let title = format!(
-        "Bug report\n{DISCLAIMER}\nUpload sends it to {host}. Export writes a zip archive in this folder.\nTranscript: {}\nDescription: {}",
-        if included { "included" } else { "not included" },
-        if description.is_empty() { "none" } else { &description },
+    notify(
+        &ui,
+        &format!(
+            "Description: {}\nTranscript: {}\nSummary: none\n\nUpload sends the report to {host}. Export writes a zip archive to the current directory instead.",
+            if description.is_empty() { "none" } else { &description },
+            if included { "included" } else { "not included" },
+        ),
+        Level::Info,
     );
-    // The first choice, and the one Enter takes, stays on this machine.
-    let upload = match choose(&ui, title, &["Export as Zip", "Upload to Pi's makers", "Cancel"]).await {
-        Some(0) => false,
-        Some(1) => true,
+    let upload = match choose(&ui, "Bug report", &["Upload Report", "Export as Zip", "Cancel"]).await {
+        Some(0) => true,
+        Some(1) => false,
         _ => return cancelled(&ui),
     };
     if upload && ctx.env.get("PI_OFFLINE").is_some() {
@@ -145,17 +150,40 @@ async fn run(ctx: BugContext, hint: String) {
 enum Consent {
     /// The session transcript goes in.
     Transcript,
-    /// No transcript.
+    /// No transcript, and no summary either.
     NoTranscript,
     /// Esc at a question.
     Cancelled,
+    /// The user asked for a model-written summary instead of the transcript.
+    SummaryNotPorted,
 }
 
-/// Asks whether the transcript goes in.
+/// Asks whether the transcript goes in; without it, whether a model summary is wanted (not ported: that answer stops).
 async fn consent(ctx: &BugContext) -> Consent {
-    let title = format!("Include the session transcript?\n{TRANSCRIPT_NOTE}");
-    match choose(&ctx.ui, title, &["Yes, include the transcript", "No"]).await {
-        Some(0) => Consent::Transcript,
+    let ui = &ctx.ui;
+    notify(ui, TRANSCRIPT_NOTE, Level::Info);
+    match choose(
+        ui,
+        "Include the session transcript?",
+        &["Yes, include the transcript", "No"],
+    )
+    .await
+    {
+        Some(0) => return Consent::Transcript,
+        Some(_) => {}
+        None => return Consent::Cancelled,
+    }
+    let provider = &ctx.model.provider;
+    notify(
+        ui,
+        &format!(
+            "The transcript is sent to {provider} with your credentials and tokens. Only the generated summary is attached; the transcript stays on your machine."
+        ),
+        Level::Info,
+    );
+    let title = format!("Attach a summary written by {} instead?", ctx.model.name);
+    match choose(ui, title, &["Yes, generate a summary", "No"]).await {
+        Some(0) => Consent::SummaryNotPorted,
         Some(_) => Consent::NoTranscript,
         None => Consent::Cancelled,
     }
@@ -606,15 +634,13 @@ mod tests {
         session: Option<SharedSession>,
         env: &[(&str, &str)],
     ) -> BugContext {
-        // No test reaches the real gateway, whatever it picks: a port on this machine that nothing listens on.
-        let env = [(GATEWAY_VAR, "http://127.0.0.1:1")].iter().chain(env);
         BugContext {
             ui,
             session,
             session_id: Some("sess-1".into()),
             cwd: cwd.to_owned(),
             model: model(),
-            env: Env::fixed(env.map(|(k, v)| (*k, *v))),
+            env: Env::fixed(env.iter().map(|(k, v)| (*k, *v))),
         }
     }
 
@@ -637,9 +663,7 @@ mod tests {
                 UiRequest::Input { reply, .. } => {
                     let _ = reply.send((!description.is_empty()).then(|| description.to_owned()));
                 }
-                // A question says what it asks about in its title.
-                UiRequest::Select { title, reply, .. } => {
-                    notices.push((title, Level::Info));
+                UiRequest::Select { reply, .. } => {
                     let choice = choices.pop_front().expect("a choice for every select");
                     let _ = reply.send(choice);
                 }
@@ -761,21 +785,9 @@ mod tests {
         assert_ne!(new_id(1_700_000_000_123), id, "the counter makes ids distinct");
     }
 
-    /// The text promised extensions, settings and diagnostics that no file of the report held, and named the Pi version.
     #[test]
-    fn the_disclaimer_names_who_gets_it_and_only_what_is_in_it() {
-        for named in [
-            "Earendil",
-            "not to spidair's",
-            "spidair version",
-            "PI_ and SPIDAIR_",
-            "no API keys",
-        ] {
-            assert!(DISCLAIMER.contains(named), "{named}");
-        }
-        for absent in ["extensions", "settings", "diagnostics", "pi version"] {
-            assert!(!DISCLAIMER.contains(absent), "{absent}");
-        }
+    fn the_disclaimer_is_pis_text() {
+        assert!(DISCLAIMER.starts_with("This report goes to the Pi developers (Earendil)"));
     }
 
     #[tokio::test]
@@ -783,9 +795,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = make_ctx(tx, dir.path(), None, &[("PI_OFFLINE", "1")]);
-        // Hint given: no description question. Transcript No, upload.
+        // Hint given: no description question. Transcript No, no summary, upload.
         let flow = tokio::spawn(run(ctx, "it broke".into()));
-        let notices = play(rx, picks(&[Some(1), Some(1)]), "").await;
+        let notices = play(rx, picks(&[Some(1), Some(1), Some(0)]), "").await;
         flow.await.unwrap();
         let last = notices.last().unwrap();
         assert_eq!(last.0, OFFLINE);
@@ -811,7 +823,7 @@ mod tests {
         let ctx = make_ctx(tx, dir.path(), Some(session), &[]);
         // The description is asked for first when `/bug` has none; then transcript yes, export.
         let flow = tokio::spawn(run(ctx, String::new()));
-        let notices = play(rx, picks(&[Some(0), Some(0)]), "the save button").await;
+        let notices = play(rx, picks(&[Some(0), Some(1)]), "the save button").await;
         flow.await.unwrap();
         let exported = notices
             .iter()
@@ -828,20 +840,16 @@ mod tests {
         assert_eq!(zip_names(&bytes), ["report.json", "diagnostics.json", "session.jsonl"]);
     }
 
-    /// Without a transcript there is one question more: what to do with the report. No summary is offered (none is
-    /// written), and the first choice is the one that stays on this machine.
     #[tokio::test]
-    async fn without_a_transcript_the_report_keeps_the_description_and_enter_exports_it() {
+    async fn asking_for_a_model_summary_says_it_is_not_ported() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = make_ctx(tx, dir.path(), None, &[]);
         let flow = tokio::spawn(run(ctx, "x".into()));
         let notices = play(rx, picks(&[Some(1), Some(0)]), "").await;
         flow.await.unwrap();
-        assert!(
-            notices.last().unwrap().0.starts_with("Bug report exported to: "),
-            "{notices:?}"
-        );
+        assert_eq!(notices.last().unwrap().0, SUMMARY_NOT_PORTED);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -874,9 +882,9 @@ mod tests {
         let report: Value = serde_json::from_slice(&bundle.files[0].data).unwrap();
         assert_eq!(report["session"]["included"], false);
         assert_eq!(report["hint"], "it broke");
-        // Transcript no, then cancel at the last question.
+        // Transcript no, no summary, then cancel at the last question.
         let flow = tokio::spawn(run(ctx, "it broke".into()));
-        let notices = play(rx, picks(&[Some(1), Some(2)]), "").await;
+        let notices = play(rx, picks(&[Some(1), Some(1), Some(2)]), "").await;
         flow.await.unwrap();
         assert!(
             notices

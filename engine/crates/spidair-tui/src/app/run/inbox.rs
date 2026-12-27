@@ -258,7 +258,7 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
                 return;
             }
         }
-        let (started, burst) = match read_burst(&mut Terminal, joiner.may_continue(Instant::now())) {
+        let (started, burst) = match read_burst(&mut Terminal) {
             Ok(read) => read,
             Err(e) => {
                 out.send(Msg::Input(e));
@@ -303,12 +303,11 @@ impl Records for Terminal {
 /// Reads one burst of terminal events: the event that woke the thread and every event that follows within
 /// [`BURST_GAP`]. Inside a bracketed paste the burst waits for the end marker, up to [`PASTE_STALL`] between events, and ends
 /// when the paste has been open for [`PASTE_MAX_OPEN`] or is [`PASTE_MAX_EVENTS`] long (see `burst::open_paste_is_full`). A
-/// pasted block arrives in one burst, and a typed key is a burst of its own, so a key costs a few milliseconds at most. An Enter does
-/// not hold the burst open: the keys after it are a burst of their own, and whether the Enter submits is judged by the burst's
-/// content (see `burst::Joiner`). Only soon after a paste (`after_paste`) a CR waits for its LF (`burst::LATE_LF_FOR`). Returns the instant the first event was read
+/// pasted block arrives in one burst, and a typed key is a burst of its own, so a key costs a few milliseconds at most. An Enter does not hold the burst open: the keys after it are a burst of their own, and whether
+/// the Enter submits is judged by the burst's content (see `burst::Joiner`). Returns the instant the first event was read
 /// with the burst.
 #[cfg(any(not(unix), test))]
-fn read_burst(records: &mut impl Records, after_paste: bool) -> io::Result<(Instant, Vec<event::Event>)> {
+fn read_burst(records: &mut impl Records) -> io::Result<(Instant, Vec<event::Event>)> {
     let first = records.read()?;
     let started = Instant::now();
     let mut burst = vec![first];
@@ -323,7 +322,6 @@ fn read_burst(records: &mut impl Records, after_paste: bool) -> io::Result<(Inst
                 }
                 PASTE_STALL.min(super::burst::PASTE_MAX_OPEN.saturating_sub(open_for))
             }
-            None if after_paste && super::burst::ends_in_cr(&burst) => super::burst::LATE_LF_FOR,
             None => BURST_GAP,
         };
         if !records.poll(wait)? {
@@ -672,7 +670,7 @@ mod read_burst_tests {
     fn reads(mut script: Script) -> Vec<Vec<Event>> {
         let mut bursts = Vec::new();
         while !script.events.is_empty() {
-            bursts.push(read_burst(&mut script, false).unwrap().1);
+            bursts.push(read_burst(&mut script).unwrap().1);
         }
         bursts
     }
@@ -761,7 +759,7 @@ mod read_burst_tests {
         while let Some((gap, _)) = script.events.front_mut() {
             script.clock += std::mem::take(gap);
             let started = start + script.clock;
-            let read = read_burst(&mut script, joiner.may_continue(started)).unwrap().1;
+            let read = read_burst(&mut script).unwrap().1;
             let events = joiner.join(read, started, || start + script.clock);
             text.extend(events.into_iter().map(in_the_editor));
         }
@@ -806,44 +804,6 @@ mod read_burst_tests {
             ));
         }
         assert!(wrong.is_empty(), "{} wrong cuts:\n{}", wrong.len(), wrong.join("\n"));
-    }
-
-    /// A paste in three pieces, the second cut between the two halves of a CRLF, after so few characters that they look typed: the
-    /// line end is the paste's, wherever the first cut is.
-    #[test]
-    fn a_crlf_paste_cut_twice_keeps_one_line_break_per_line_end() {
-        let paste = "line one\r\nline two\r\nline three";
-        let expected = paste.replace("\r\n", "\n");
-        let last_cr = paste.rfind('\r').unwrap() * 2;
-        let cut_at = |first: usize, second: usize, late: u64| {
-            let mut records = conpty_records(paste, Duration::ZERO);
-            records[first].0 = Duration::from_millis(150);
-            records[second].0 = Duration::from_millis(late);
-            let text = typed_into_the_editor(records);
-            (text != expected).then(|| format!("cut before records {first} and {second}, {late} ms: {text:?}"))
-        };
-        let cut_at = &cut_at;
-        // The first line end is in the first piece, which makes it a paste. The second cut is before the release of the CR, or before
-        // the LF.
-        let wrong: Vec<String> = ("line one\r".len() * 2..=last_cr)
-            .flat_map(|first| [last_cr + 1, last_cr + 2].map(|second| (first, second)))
-            .flat_map(|(first, second)| [30, 51, 123].map(|late| cut_at(first, second, late)))
-            .flatten()
-            .collect();
-        assert!(wrong.is_empty(), "{} wrong cuts:\n{}", wrong.len(), wrong.join("\n"));
-    }
-
-    /// An Enter typed after a paste submits, soon or late, with or without typed text before it.
-    #[test]
-    fn an_enter_typed_after_a_paste_submits() {
-        for (typed, after) in [("\r", 300), ("\r", 1500), ("\r", 3000), ("ok\r", 300)] {
-            let mut records = conpty_records("line one\r\nline two", Duration::ZERO);
-            for key in typed.chars() {
-                records.extend(conpty_records(&key.to_string(), Duration::from_millis(after)));
-            }
-            let expected = format!("line one\nline two{}", typed.replace('\r', "<submit>"));
-            assert_eq!(typed_into_the_editor(records), expected, "{after} ms after");
-        }
     }
 
     /// The same for a paste that ends in its CRLF. One cut is like typing and stays so: the whole text in one read with no line end

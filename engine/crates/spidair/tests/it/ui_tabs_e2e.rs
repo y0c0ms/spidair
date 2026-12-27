@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_tui::panel::side::ViewIcon;
 
-use crate::interactive_pty::{BRANCH, ENTER, Harness, MODEL, POLL, Term, WAIT, binary};
+use crate::interactive_pty::{BRANCH, ENTER, ENTER_GAP, Harness, MODEL, POLL, Term, WAIT, binary};
 use crate::side_focus_pty::{browser_tab_on, click, git, glyph_cell, ruler, tab_cell};
 use crate::side_tabs_pty::shows_tab;
 
@@ -267,7 +267,11 @@ fn settings_tab_opens_with_alt_zero_and_a_toggle_saves_settings_json() {
     wait_screen(&term, "the Settings tab shows", |screen| {
         shows_tab(screen, ViewIcon::Settings, "Settings")
     });
-    term.type_line("/Workspace brief");
+    // Each Enter after typed text comes after a gap, as `Term::type_line` gives it (see there).
+    term.send(b"/Workspace brief");
+    thread::sleep(ENTER_GAP);
+    term.send(ENTER);
+    thread::sleep(ENTER_GAP);
     term.send(ENTER);
     // The brief row shows on for an unset key (the interactive default), so the first toggle saves it off.
     wait_settings(&h, "workspaceBrief.enabled is saved as false", |v| {

@@ -620,4 +620,37 @@ mod tests {
         println!("{} loads", expected.loads.len());
         assert_eq!(loads(&session, &outline, &bundles()), expected);
     }
+
+    /// The provider's record of a session starts at generation 0 and takes only a newer one: also the first record a process
+    /// reads from a file has to be newer than that.
+    #[test]
+    fn the_record_of_a_resumed_session_is_newer_than_none() {
+        assert!(signed_in(false).generation > 0);
+    }
+
+    /// The process ended right after a compaction and the prompt after it: the file's last entry is that prompt, and the
+    /// resume reads it all the same.
+    #[test]
+    fn a_session_that_ends_with_the_first_prompt_after_a_compaction_is_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "start");
+        round(&mut session, "c1", "bash", None);
+        session
+            .append_compaction(NewCompaction {
+                summary: "summary".into(),
+                ..NewCompaction::default()
+            })
+            .unwrap();
+        user(&mut session, "go on");
+        let registry = registry();
+        registry.add_bundle(Bundle::new("vcc_recall", &[], vec![Arc::new(Remote("recall_tool"))]));
+        let Some(Entry::Message(prompt)) = session.path_entries().unwrap().pop() else {
+            panic!("the prompt ends the file")
+        };
+        assert_eq!(
+            anchored(&session, &registry),
+            [(ToolAnchor::of(&prompt.message), vec!["recall_tool".to_owned()])]
+        );
+    }
 }

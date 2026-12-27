@@ -17,9 +17,7 @@
 #
 # On Windows (Git Bash) the links are directory junctions (`New-Item -ItemType Junction`, which needs neither Developer
 # Mode nor admin, where a directory symlink does), and the launchers are `.cmd` shims (`spidair.cmd`)
-# that run `current\spidair.exe`; the archive is the zip, and the binaries are `spidair.exe`, `spidair-pdf.exe` and
-# `spidair-voice-io.exe`. No Python is needed there: PowerShell, which every Windows has, reads the settings, the release
-# list, the zip and the junctions (`python3` on a Windows without Python is a stub that opens the Microsoft Store).
+# that run `current\spidair.exe`; the archive is the zip, and the binaries are `spidair.exe` and `spidair-pdf.exe`.
 #
 # A dev build (its `--version` says `(dev, <commit>, built <date>)`) is named `<version>-<commit>`, so a later dev build
 # of the same version does not overwrite it. The prune keeps the newest versions by modification time, plus whatever
@@ -60,21 +58,14 @@ mkdir -p "$lib/versions" "$bin"
 
 is_windows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac; }
 if is_windows; then
-  binary=spidair.exe; helper=spidair-pdf.exe; voice_helper=spidair-voice-io.exe; archive_suffix=.zip
+  binary=spidair.exe; helper=spidair-pdf.exe; archive_suffix=.zip
 else
-  binary=spidair; helper=spidair-pdf; voice_helper=spidair-voice-io; archive_suffix=.tar.gz
+  binary=spidair; helper=spidair-pdf; archive_suffix=.tar.gz
 fi
 
 # Windows helpers: PowerShell does the link work (`cmd`'s quoting of a path with spaces does not survive Git Bash).
-# A path is given to it in single quotes, so a quote in it (a user called O'Brien) is doubled.
-winpath() { cygpath -w "$1" | sed "s/'/''/g"; }
-# ps_out <command>: what it prints, as UTF-8 and without the CR of every line. The first error ends it, with exit code 1.
-ps_out() {
-  powershell.exe -NoProfile -NonInteractive -Command "\$ErrorActionPreference = 'Stop'; \$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding \$false
-$1" | tr -d '\r'
-}
-ps_run() { ps_out "$1" >/dev/null; }
+winpath() { cygpath -w "$1"; }
+ps_run() { powershell.exe -NoProfile -NonInteractive -Command "$1" >/dev/null; }
 # link_dir <target> <link>: a directory link. <target> is relative to the link's directory, as `ln -s` takes it.
 link_dir() {
   if is_windows; then
@@ -100,10 +91,12 @@ replace_link() {
 # link_version <link>: the version folder a link names, nothing when it is not a link.
 link_version() {
   if is_windows; then
-    # Git Bash's readlink does not read every junction; PowerShell does.
-    ps_out "\$link = Get-Item -LiteralPath '$(winpath "$1")' -Force -ErrorAction SilentlyContinue
-if (\$link -and \$link.LinkType) { Split-Path -Leaf @(\$link.Target)[0] }
-exit 0"
+    # Git Bash's readlink does not read a junction; Python's os.readlink does.
+    python3 -c 'import os, sys
+try:
+    print(os.path.basename(os.readlink(sys.argv[1])))
+except OSError:
+    pass' "$1"
   else
     readlink "$1" 2>/dev/null | sed 's#^versions/##' || true
   fi
@@ -116,17 +109,8 @@ write_shim() { printf '@echo off\r\n%s %%*\r\n' "$2" > "$bin/$1.cmd"; }
 # environment's token is for the server in use. A token is never printed, and never an argument of a program: any local user can read those.
 token=${SPIDAIR_UPDATE_TOKEN:-}
 set_url='' set_repo='' set_token=''
-# read_update_settings <settings.json>: the server, the repository and the token, one per line, empty when not set.
-read_update_settings() {
-  if is_windows; then
-    ps_out "try { \$block = (Get-Content -Raw -Encoding UTF8 -LiteralPath '$(winpath "$1")' | ConvertFrom-Json).update } catch { \$block = \$null }
-foreach (\$key in 'baseUrl', 'repo', 'token') {
-  \$value = if (\$block) { \$block.\$key } else { \$null }
-  if (\$value -is [string]) { \$value.Trim() -replace '\n', '' } else { '' }
-}"
-    return
-  fi
-  python3 - "$1" <<'PY'
+if [ -f "$home/.config/spidair/agent/settings.json" ]; then
+  { IFS= read -r set_url; IFS= read -r set_repo; IFS= read -r set_token; } < <(python3 - "$home/.config/spidair/agent/settings.json" <<'PY'
 import json, sys
 try:
     block = dict(json.load(open(sys.argv[1])).get("update") or {})
@@ -136,10 +120,7 @@ for key in ("baseUrl", "repo", "token"):
     value = block.get(key)
     print(value.strip().replace("\n", "") if isinstance(value, str) else "")
 PY
-}
-if [ -f "$home/.config/spidair/agent/settings.json" ]; then
-  { IFS= read -r set_url; IFS= read -r set_repo; IFS= read -r set_token; } \
-    < <(read_update_settings "$home/.config/spidair/agent/settings.json") || true
+  ) || true
 fi
 set_url=${set_url:-https://github.com}
 BASE_URL=${BASE_URL:-$set_url}; BASE_URL=${BASE_URL%/}
@@ -160,18 +141,12 @@ place() {
   rm -rf "$staging"; mkdir -p "$staging"
   case "$source" in
     *.tar.gz) tar -xzf "$source" -C "$staging" ;;
-    *.zip)
-      if is_windows; then
-        ps_run "Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::ExtractToDirectory('$(winpath "$source")', '$(winpath "$staging")')" || die "cannot unpack $source"
-      else
-        python3 -m zipfile -e "$source" "$staging"
-      fi ;;
+    *.zip) python3 -m zipfile -e "$source" "$staging" ;;
     *) cp "$source" "$staging/$binary"
        # A build's directory holds the PDF and voice helpers beside the binary (cargo build -p spidair-pdf
        # -p spidair-voice-io): they go along.
        if [ -f "$(dirname "$source")/$helper" ]; then cp "$(dirname "$source")/$helper" "$staging/$helper"; fi
-       if [ -f "$(dirname "$source")/$voice_helper" ]; then cp "$(dirname "$source")/$voice_helper" "$staging/$voice_helper"; fi ;;
+       if [ -f "$(dirname "$source")/spidair-voice-io" ]; then cp "$(dirname "$source")/spidair-voice-io" "$staging/spidair-voice-io"; fi ;;
   esac
   # The archive holds the binary at its root (release.yml builds it so); a directory build is found too.
   local candidate
@@ -212,7 +187,7 @@ place() {
   fi
   echo "  $lib/versions/$dirname/$binary"
   if [ -f "$lib/versions/$dirname/$helper" ]; then echo "  $lib/versions/$dirname/$helper"; fi
-  if [ -f "$lib/versions/$dirname/$voice_helper" ]; then echo "  $lib/versions/$dirname/$voice_helper"; fi
+  if [ -f "$lib/versions/$dirname/spidair-voice-io" ]; then echo "  $lib/versions/$dirname/spidair-voice-io"; fi
   echo "  $bin/spidair -> current"
   case ":$PATH:" in
     *":$bin:"*) ;;
@@ -222,8 +197,6 @@ place() {
 
 prune() {
   [ "$PRUNE" = 1 ] || return 0
-  # Windows has no /proc to tell which versions are running (and refuses to delete a running one): `spidair update` prunes.
-  if is_windows; then return 0; fi
   # The newest $KEEP version folders by modification time (a numeric or a hash-named dev folder alike), plus whatever
   # `current` and `previous` point to, plus the folders a running process executes from: a running spidair whose folder
   # was pruned cannot start its subagents (its own path is then `... (deleted)`, 2026-12-12). A `.install-*` staging
@@ -274,29 +247,20 @@ for name in names:
 PY
 }
 
-# The newest stable release (or the named one) of the list <file>: prints "<version> <asset name> <asset path>".
+# The newest stable release (or the named one) from the API: prints "<version> <asset name> <asset path>".
 pick_release() {
-  if is_windows; then
-    ps_out "\$suffix = '$archive_suffix'; \$wanted = '${VERSION#v}'
-\$stable = @((Get-Content -Raw -Encoding UTF8 -LiteralPath '$(winpath "$1")' | ConvertFrom-Json) | ForEach-Object { \$_ } |
-  Where-Object { -not \$_.draft -and -not \$_.prerelease -and \$_.tag_name -match '^v?\d+(\.\d+){1,3}\$' } |
-  Sort-Object { [version](\$_.tag_name -replace '^v', '') } -Descending)
-if (-not \$stable) { [Console]::Error.WriteLine('no stable release'); exit 1 }
-\$release = \$stable[0]
-if (\$wanted) {
-  \$release = \$stable | Where-Object { (\$_.tag_name -replace '^v', '') -eq \$wanted } | Select-Object -First 1
-  if (-not \$release) { [Console]::Error.WriteLine('no stable release v' + \$wanted); exit 1 }
-}
-\$version = \$release.tag_name -replace '^v', ''
-\$asset = \$release.assets | Where-Object { \$_.name.StartsWith('spidair-' + \$version + '-') -and \$_.name.EndsWith(\$suffix) } | Select-Object -First 1
-if (-not \$asset) { [Console]::Error.WriteLine('release v' + \$version + ' has no spidair-' + \$version + '-*' + \$suffix); exit 1 }
-\$version + ' ' + \$asset.name + ' ' + ([uri]\$asset.browser_download_url).AbsolutePath"
-    return
-  fi
-  python3 - "$REPO" "$VERSION" "$archive_suffix" "$1" <<'PY'
-import json, sys
-repo, wanted, suffix, listing = sys.argv[1:5]
-releases = json.load(open(listing, encoding="utf-8"))
+  INSTALL_TOKEN=$token python3 - "$BASE_URL" "$REPO" "$VERSION" "$archive_suffix" <<'PY'
+import json, os, sys, urllib.request
+base, repo, wanted, suffix = sys.argv[1:5]
+token = os.environ["INSTALL_TOKEN"]
+if base.rstrip("/") == "https://github.com":
+    listing = f"https://api.github.com/repos/{repo}/releases?per_page=50"
+else:
+    listing = base.rstrip("/") + f"/api/v1/repos/{repo}/releases?limit=50"
+request = urllib.request.Request(listing)
+if token:
+    request.add_header("Authorization", "token " + token)
+releases = json.load(urllib.request.urlopen(request, timeout=30))
 def version_of(release):
     tag = (release.get("tag_name") or "").removeprefix("v")
     try:
@@ -334,20 +298,17 @@ if [ -n "$FROM" ]; then
   exit 0
 fi
 
-work=$(mktemp -d)
-# -L: GitHub answers a release download with a redirect to its asset host (without it the file is empty).
-fetch() {  # <url> <file>; the token's header comes on stdin
-  if [ -n "$token" ]; then curl -fsSL --proto '=http,https' -H @- -o "$2" "$1" <<<"Authorization: token $token"
-  else curl -fsSL --proto '=http,https' -o "$2" "$1"; fi
-}
-if [ "$BASE_URL" = https://github.com ]; then listing="https://api.github.com/repos/$REPO/releases?per_page=50"
-else listing="$BASE_URL/api/v1/repos/$REPO/releases?limit=50"; fi
-fetch "$listing" "$work/releases.json" || die "the releases of $REPO cannot be read from $BASE_URL"
-release=$(pick_release "$work/releases.json") || die "no release was found at $BASE_URL ($REPO)"
+release=$(pick_release) || die "no release was found at $BASE_URL ($REPO)"
 read -r version asset path <<<"$release"
+work=$(mktemp -d)
 echo "downloading spidair $version from $BASE_URL"
-fetch "$BASE_URL$path" "$work/$asset"
-fetch "$BASE_URL$(dirname "$path")/SHA384SUMS" "$work/SHA384SUMS"
+# -L: GitHub answers a release download with a redirect to its asset host (without it the file is empty).
+fetch() {  # <path on the server> <file>; the token's header comes on stdin
+  if [ -n "$token" ]; then curl -fsSL --proto '=http,https' -H @- -o "$2" "$BASE_URL$1" <<<"Authorization: token $token"
+  else curl -fsSL --proto '=http,https' -o "$2" "$BASE_URL$1"; fi
+}
+fetch "$path" "$work/$asset"
+fetch "$(dirname "$path")/SHA384SUMS" "$work/SHA384SUMS"
 ( cd "$work" && grep "  $asset\$" SHA384SUMS | sha384sum -c - ) || die "the archive does not match SHA384SUMS"
 place "$work/$asset" "$version"
 prune
