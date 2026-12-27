@@ -450,7 +450,7 @@ pub(crate) fn save(
     let tmp = spidair_types::temp_beside(&target);
     let result = serde_json::to_vec(&idx)
         .map_err(std::io::Error::from)
-        .and_then(|bytes| std::io::Write::write_all(&mut spidair_types::create_like(&tmp, path)?, &bytes))
+        .and_then(|bytes| fs::write(&tmp, bytes))
         .and_then(|()| replace_file(&tmp, &target));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

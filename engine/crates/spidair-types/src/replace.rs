@@ -123,29 +123,6 @@ pub fn temp_beside(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Creates `tmp`, the new file that [`replace_file`] is to put in the place of a file, with the permissions `like` has: the file
-/// that is replaced, or the one whose content the new file repeats. A rename leaves the new file's permissions, so a file that
-/// was the owner's alone would be readable for others after it. With no file at `like`, `tmp` gets the usual permissions.
-///
-/// # Errors
-/// `tmp` is there already, or cannot be created.
-pub fn create_like(tmp: &Path, like: &Path) -> io::Result<File> {
-    // Windows has only the read-only bit, and a rename over a read-only file fails there anyway.
-    let keep = fs::metadata(like).ok().filter(|_| cfg!(unix));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    // The owner's alone until it has the permissions of `like`.
-    #[cfg(unix)]
-    if keep.is_some() {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    }
-    let file = options.open(tmp)?;
-    if let Some(keep) = keep {
-        file.set_permissions(keep.permissions())?;
-    }
-    Ok(file)
-}
-
 /// `ERROR_ACCESS_DENIED` (5) and `ERROR_SHARING_VIOLATION` (32): what a rename over a file another handle holds returns.
 fn is_busy(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 32))
@@ -156,41 +133,6 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-
-    #[cfg(unix)]
-    fn mode(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[cfg(unix)]
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    /// The new file is what others may read of the old one, no more and no less, and never replaces a file that is there.
-    #[cfg(unix)]
-    #[test]
-    fn a_file_made_like_another_has_its_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, tmp) = (dir.path().join("old"), dir.path().join("tmp"));
-        fs::write(&old, "old").unwrap();
-        for bits in [0o600, 0o640, 0o664] {
-            set_mode(&old, bits);
-            drop(create_like(&tmp, &old).unwrap());
-            assert_eq!(mode(&tmp), bits);
-            assert!(create_like(&tmp, &old).is_err(), "it is there already");
-            fs::remove_file(&tmp).unwrap();
-        }
-        drop(create_like(&tmp, &dir.path().join("none")).unwrap());
-        fs::write(dir.path().join("usual"), "").unwrap();
-        assert_eq!(
-            mode(&tmp),
-            mode(&dir.path().join("usual")),
-            "a new file gets the usual permissions"
-        );
-    }
 
     #[test]
     fn each_temp_name_beside_a_file_is_its_own() {

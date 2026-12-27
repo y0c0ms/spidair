@@ -3,9 +3,6 @@
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
 use std::fs;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -18,11 +15,11 @@ fn now_ms() -> u64 {
 }
 
 /// The single `.jsonl` file in `dir`.
-fn only_session_file(dir: &Path) -> String {
+fn only_session_file(dir: &std::path::Path) -> String {
     let names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| Path::new(n).extension().is_some_and(|e| e == "jsonl"))
+        .filter(|n| std::path::Path::new(n).extension().is_some_and(|e| e == "jsonl"))
         .collect();
     assert_eq!(names.len(), 1, "{names:?}");
     names.into_iter().next().unwrap()
@@ -202,13 +199,6 @@ fn garbage_and_unknown_lines_another_handle_appended_are_counted_here() {
     assert_eq!(a.unknown_lines(), 1);
 }
 
-/// The permission bits of the file at `path`.
-#[cfg(unix)]
-fn mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
 /// An import that is brought up to date replaces its copy: the next open reads the new conversation, also when an index of
 /// the old one was written.
 #[test]
@@ -220,12 +210,7 @@ fn a_replaced_session_file_opens_with_the_new_conversation() {
         .unwrap();
     let path = old.path().to_path_buf();
     drop(old);
-    // The user made the session private: neither the index beside it nor the new file is open to others.
-    #[cfg(unix)]
-    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     drop(Session::open(&path).unwrap());
-    #[cfg(unix)]
-    assert_eq!(mode(&PathBuf::from(format!("{}.idx", path.display()))), 0o600);
     let mut fresh = Session::create(&dir.join("fresh"), &dir).unwrap();
     for text in ["new one", "new two"] {
         fresh.append_message(Message::User(UserMessage::new(text))).unwrap();
@@ -237,8 +222,6 @@ fn a_replaced_session_file_opens_with_the_new_conversation() {
     drop(claim);
 
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    #[cfg(unix)]
-    assert_eq!(mode(&path), 0o600);
     let texts: Vec<String> = Session::open(&path)
         .unwrap()
         .user_messages()

@@ -1549,7 +1549,7 @@ pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(&temp);
     // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
     // with access denied) is an error, never a file made under the name.
-    if let Err(e) = create_new(&temp).and_then(|file| write_synced(file, bytes)) {
+    if let Err(e) = write_synced(&temp, bytes) {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
@@ -1582,8 +1582,7 @@ pub fn replace_session_file(_claim: &lock::Claim, path: &Path, bytes: &[u8]) -> 
     let temp = temp_path(path);
     let _ = fs::remove_file(&temp);
     let _ = fs::remove_file(index::index_path(path));
-    let written = spidair_types::create_like(&temp, path).and_then(|file| write_synced(file, bytes));
-    let replaced = written.and_then(|()| spidair_types::replace_file(&temp, path));
+    let replaced = write_synced(&temp, bytes).and_then(|()| spidair_types::replace_file(&temp, path));
     if replaced.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -1594,13 +1593,9 @@ fn temp_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.tmp", path.display()))
 }
 
-/// The new file at `path`.
-fn create_new(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-/// Writes `bytes` to the new `file`, synced before it is closed.
-fn write_synced(mut file: File, bytes: &[u8]) -> std::io::Result<()> {
+/// A new file holding `bytes`, synced before it is closed.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     // Durable before it gets a name: after a power cut a name must never point at data that was not written.
     file.sync_all()
