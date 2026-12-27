@@ -83,7 +83,8 @@ impl FilesView {
     /// line end at its end is the `Enter` that opens the selected result. False for an empty paste, which the app
     /// reads as a clipboard image.
     pub(super) fn paste_search(&mut self, text: &str) -> bool {
-        let text = text.replace("\r\n", "\n");
+        // A terminal may end a pasted line with CR alone.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let (body, enter) = match text.strip_suffix('\n') {
             Some(body) => (body, true),
             None => (text.as_str(), false),
@@ -93,7 +94,7 @@ impl FilesView {
         }
         // A log pasted by mistake is no search: the field takes its start.
         for c in body.chars().take(QUERY_PASTE) {
-            self.query.insert(if c == '\n' || c == '\r' { ' ' } else { c });
+            self.query.insert(if c == '\n' { ' ' } else { c });
         }
         self.query_changed();
         if enter && self.open() {

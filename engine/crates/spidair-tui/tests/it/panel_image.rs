@@ -820,3 +820,38 @@ fn kitty_window_in_the_frame_still_places_the_same_id() {
     assert!(view.render(area, &mut again));
     assert_eq!(take_wrapped(&mut view, 0, 0), text);
 }
+
+/// A new view takes over from one that drew a sixel picture in the same place (a zoom or a pan of a PDF page): its own
+/// picture is sent, though both are their view's first.
+#[test]
+fn a_sixel_view_that_takes_over_sends_its_picture() {
+    let sixel = Caps {
+        kitty: false,
+        sixel: true,
+        color: true,
+        truecolor: true,
+    };
+    let area = Rect::new(0, 0, 8, 3);
+    let view_of = |colour| {
+        let mut view = ImageView::with_caps(ImageMode::On, sixel);
+        view.set_source(png(&halves(80, 60, colour, colour)), Format::Png);
+        view
+    };
+    let mut old = view_of([255, 0, 0]);
+    settle(&mut old, area);
+    assert!(old.take_pending_write().is_some(), "the first picture");
+
+    let mut new = view_of([0, 0, 255]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !new.prepare(area) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    new.take_over(&mut old);
+    let mut buf = Buffer::empty(area);
+    new.render(area, &mut buf);
+    let sent = new.take_pending_write().expect("the new picture is sent");
+    assert!(
+        String::from_utf8_lossy(&sent).contains("#5;2;0;0;100"),
+        "it is the blue one"
+    );
+}

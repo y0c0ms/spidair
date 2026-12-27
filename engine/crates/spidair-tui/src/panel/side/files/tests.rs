@@ -2908,3 +2908,13 @@ fn a_search_that_ran_to_the_end_is_not_said_to_be_stopped() {
     let shown = screen(&render(&mut v, 60, 16));
     assert!(shown.contains("0 matches") && !shown.contains("stopped"), "{shown}");
 }
+
+/// A terminal that ends a pasted line with a lone CR: the field takes the words, not a space for the line end.
+#[test]
+fn a_pasted_line_end_of_a_lone_cr_is_no_part_of_the_query() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.focus_search();
+    assert!(v.paste_search("a.txt\r"));
+    assert_eq!(v.query.text, "a.txt");
+}
