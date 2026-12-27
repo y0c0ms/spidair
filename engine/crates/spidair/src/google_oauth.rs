@@ -349,13 +349,14 @@ pub(crate) async fn fresh_login(
         if !login.expires_soon() {
             return Ok(login);
         }
+        oauth::check_writable(&path, &map)?;
         lock.keep_fresh()?;
         let tokens = handle
             .block_on(refresh(&client, &ep, &google, &login.tokens.refresh))
             .map_err(|e| Error::Config(format!("{PROVIDER} login refresh failed ({e}); run /login")))?;
         let new = GoogleLogin { tokens, ..login };
         map.insert(PROVIDER.to_owned(), new.to_json());
-        oauth::write_store(&path, &map)?;
+        oauth::keep_refreshed(&path, &map, PROVIDER);
         Ok(new)
     })
     .await

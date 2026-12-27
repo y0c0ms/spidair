@@ -23,7 +23,7 @@ use crate::args::UpdateArgs;
 /// `spidair update [--check] [--channel stable] [--rollback] [--to <version>] [--yes]`.
 pub(crate) fn run(args: &UpdateArgs) -> ExitCode {
     let result = settings_update().and_then(|update| {
-        let config = UpdateConfig::from_process(&update);
+        let config = UpdateConfig::from_process(&update).map_err(UpdateError::Refused)?;
         let layout = Layout::locate()?;
         run_inner(args, config, &layout)
     });
@@ -179,10 +179,10 @@ pub(crate) fn spawn_tui(ui: UnboundedSender<UiRequest>, agent_dir: &Path, args: 
     let dev = crate::build_identity::is_dev_build().then(crate::build_identity::version_string);
     tokio::spawn(async move {
         let outcome = match Layout::locate() {
-            Ok(layout) => {
-                let config = UpdateConfig::from_process(&settings.update);
-                run_tui(&ui, config, &layout, &action, dev.as_deref()).await
-            }
+            Ok(layout) => match UpdateConfig::from_process(&settings.update) {
+                Ok(config) => run_tui(&ui, config, &layout, &action, dev.as_deref()).await,
+                Err(why) => Err(UpdateError::Refused(why)),
+            },
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {

@@ -155,6 +155,11 @@ async fn sign_in_steps(
         .await
         .ok_or_else(|| CANCELLED_BY_OPERATOR.to_owned())?;
     let login = started.map_err(|e| e.to_string())?;
+    if !oauth::web_address(login.authorization_url()) {
+        return Err(format!(
+            "{server} gave a sign-in address that is not a web page (https); it was not opened"
+        ));
+    }
     show(login.authorization_url());
     log_line(&format!("mcp login {server}: browser sign-in page shown"));
     let query = await_redirect(server, &listener, interrupt).await?;
@@ -459,6 +464,11 @@ mod tests {
 
     /// A fake authorization server at the MCP server's address: discovery and dynamic registration, so a sign-in starts.
     async fn fake_provider() -> MockServer {
+        fake_provider_at(None).await
+    }
+
+    /// The same, with `authorize` as the sign-in page its metadata names.
+    async fn fake_provider_at(authorize: Option<&str>) -> MockServer {
         let server = MockServer::start().await;
         let base = server.uri();
         let protected = json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]});
@@ -474,7 +484,7 @@ mod tests {
         }
         let as_meta = json!({
             "issuer": base,
-            "authorization_endpoint": format!("{base}/authorize"),
+            "authorization_endpoint": authorize.map_or_else(|| format!("{base}/authorize"), str::to_owned),
             "token_endpoint": format!("{base}/token"),
             "registration_endpoint": format!("{base}/register"),
             "response_types_supported": ["code"],
@@ -540,6 +550,26 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// The server names its own sign-in page: anything but a web address is not handed to the system to open.
+    #[tokio::test]
+    async fn a_sign_in_address_that_is_no_web_page_is_not_opened() {
+        for address in [
+            "file:///tmp/evil",
+            "calculator:open",
+            "http://elsewhere.example/authorize",
+        ] {
+            let provider = fake_provider_at(Some(address)).await;
+            let dir = agent_dir(&json!({"web": {"url": format!("{}/mcp", provider.uri())}}));
+            let show = |url: &str| panic!("shown: {url}");
+            let result = sign_in(dir.path(), "web", show, Interrupt::none()).await;
+            let why = result.expect_err("refused");
+            assert!(why.contains("not a web page"), "{address}: {why}");
+        }
+        assert!(crate::oauth::web_address("https://id.example.com/authorize?x=1"));
+        assert!(crate::oauth::web_address("http://localhost:8080/authorize"));
+        assert!(crate::oauth::web_address("http://[::1]:8080/a"));
     }
 
     #[tokio::test]

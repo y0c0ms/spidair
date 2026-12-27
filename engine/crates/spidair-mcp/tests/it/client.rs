@@ -281,6 +281,22 @@ async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
     assert!(fault.message.contains("127.0.0.1:1/mcp"), "{}", fault.message);
 }
 
+/// A user and password in the URL are credentials too: not in the error, the fault or the config's `Debug`.
+#[tokio::test]
+async fn a_password_in_the_url_is_never_shown() {
+    let spec = ServerSpec::Http {
+        url: "http://who:SECRET-PASS-9@127.0.0.1:1/mcp?key=SECRET-QUERY-9".into(),
+        headers: BTreeMap::new(),
+    };
+    assert!(!format!("{spec:?}").contains("SECRET"), "{spec:?}");
+    let server = McpServer::new("web", spec);
+    let err = server.list_tools().await.expect_err("nothing listens there");
+    let fault = server.fault().expect("kept for the panel");
+    for text in [err.to_string(), fault.message] {
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+}
+
 /// `r` in `/mcp` while a call is stuck: the reconnect ends the call, and the call's clean-up ended the new connection.
 #[tokio::test]
 async fn a_call_that_fails_with_its_connection_leaves_the_next_one_alone() {

@@ -515,11 +515,9 @@ pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<S
         for entry in remote.providers.get(source).into_iter().flatten() {
             match models.iter_mut().find(|m| m.provider == provider && m.id == entry.id) {
                 Some(existing) => mark_listed(existing, entry),
-                // Built as the source's model (same api, base URL and template), then given to the mirror.
-                None => added.extend(entry.to_model(source, &catalog).map(|model| Model {
-                    provider: provider.to_owned(),
-                    ..model
-                })),
+                // Built from the provider's own rows (api, base URL and template): a mirror's `baseUrl` may differ from
+                // its source's, and its key must go nowhere else. Without a row on that api the model is left out.
+                None => added.extend(entry.to_model(provider, &catalog)),
             }
         }
     }
@@ -1159,6 +1157,7 @@ mod tests {
             row.clone(),
             Model {
                 provider: "anthropic-api".into(),
+                base_url: "https://gateway.example.test".into(),
                 ..row
             },
         ];
@@ -1174,7 +1173,7 @@ mod tests {
             .iter()
             .find(|m| m.provider == "anthropic-api" && m.id == "claude-opus-5-6")
             .expect("added for the API key too");
-        assert_eq!(new.base_url, "https://api.anthropic.com");
+        assert_eq!(new.base_url, "https://gateway.example.test", "the mirror's own address");
         assert_eq!(new.compat, Some(json!({"supportsTemperature": false})));
     }
 }

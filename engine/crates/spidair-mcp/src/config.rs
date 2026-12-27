@@ -9,6 +9,7 @@ use serde_json::Value;
 use spidair_types::settings_file::{self, FileKind};
 
 use crate::McpError;
+use crate::auth::shown;
 
 /// The servers of one `mcp.json` file, by name.
 #[derive(Clone, PartialEq, Default)]
@@ -60,7 +61,7 @@ impl fmt::Debug for ServerSpec {
                 .finish(),
             Self::Http { url, .. } => f
                 .debug_struct("Http")
-                .field("url", &url.split(['?', '#']).next().unwrap_or(url))
+                .field("url", &shown(url))
                 .field("headers", &"<redacted>")
                 .finish(),
         }
