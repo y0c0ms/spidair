@@ -1,0 +1,27 @@
+[package]
+name = "spidair-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }  # Pi's floats (costs) must read back bit-exact
+spidair-agent.workspace = true
+spidair-types.workspace = true
+same-file = "1.0.6"  # the identity of the open session file (replaced under its name: rescan)
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }  # the saver task
+
+[dev-dependencies]
+regex.workspace = true  # already in the workspace: checks the session file name shape
+tempfile.workspace = true
+base64.workspace = true
+image.workspace = true
+spidair-provider.workspace = true
+spidair-testkit.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
