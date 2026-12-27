@@ -39,8 +39,13 @@ fn a_subagent_key_of_the_agent_dirs_settings_takes_effect() {
         (settings.max_active_runs, settings.default_model.as_deref()),
         (2, Some("b/old"))
     );
+    assert_eq!(subagent_settings_found(&env, None).1.as_deref(), Some(shared.as_path()));
     write(&own, "{}");
-    assert_eq!(subagent_settings(&env, None), Settings::default());
+    assert_eq!(
+        subagent_settings_found(&env, None),
+        (Settings::default(), None),
+        "no file is named for defaults"
+    );
 
     // A file named by hand is the whole answer.
     let named = base.join("named.json");
