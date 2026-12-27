@@ -280,12 +280,13 @@ pub enum ViewRequest {
     /// Show the theme `name` on the whole screen without saving it (the Settings tab's Theme row, while the cursor moves
     /// through the choices). Enter saves it; Esc asks for the saved one again.
     PreviewTheme(String),
-    /// Switch the glyph tier of the whole screen to `mode` and save it to `save` (the Glyphs row).
+    /// Save the glyph tier to `save` (the Glyphs row) and draw with it. `None` is `auto`: the set the terminal gets,
+    /// which the host works out and sends back after the save.
     SetGlyphs {
         /// Where the tier is saved (the user's settings file).
         save: crate::settings::SaveKey,
-        /// The tier to draw with.
-        mode: IconMode,
+        /// The tier to draw with and save; `None` saves `auto`.
+        mode: Option<IconMode>,
     },
     /// Run this slash command, without the slash, as if the operator had typed it (the Settings tab's buttons: `model`,
     /// `restart`, `update`).
@@ -1644,7 +1645,7 @@ impl SidePanel {
 
     /// The width of the panel on a `total`-column screen: [`SidePanel::rail_width`] while the rail shows. Else the
     /// user's width, unless the current view wants more: then
-    /// the larger of the two, capped at `max_pct` percent of the screen.
+    /// what it wants, up to `max_pct` percent of the screen. The cap is the view's: it never narrows the user's width.
     #[must_use]
     pub fn width(&self, total: u16, max_pct: u16) -> u16 {
         if self.shows_rail() {
@@ -1659,7 +1660,7 @@ impl SidePanel {
             None => user,
             Some(w) => {
                 let cap = screen * u32::from(max_pct) / 100;
-                user.max(u32::from(w)).min(cap)
+                user.max(u32::from(w).min(cap))
             }
         };
         u16::try_from(width).unwrap_or(u16::MAX)

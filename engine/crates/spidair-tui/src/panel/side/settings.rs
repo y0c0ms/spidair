@@ -22,6 +22,7 @@ use super::icons::ViewIcon;
 use super::{KeyHelp, RenderCtx, SideView, ViewRequest};
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
+use crate::prompt_frame::icons::{GlyphSetting, parse_glyph_setting};
 use crate::settings::{
     Button, PageAction, RowKind, SaveKey, Section, SettingRow, SettingsPage, Tone, pins, value_text,
 };
@@ -536,7 +537,11 @@ impl SettingsSide {
         if id == THEME_ID {
             self.request = value.as_str().map(|name| ViewRequest::PreviewTheme(name.to_owned()));
         } else if id == GLYPHS_ID {
-            let mode = crate::prompt_frame::icons::parse_icon_mode(value.as_str().unwrap_or_default());
+            // `auto` is no set of its own: it stays `auto` in the file.
+            let mode = match parse_glyph_setting(value.as_str().unwrap_or_default()) {
+                Some(GlyphSetting::Set(mode)) => Some(mode),
+                Some(GlyphSetting::Auto) | None => None,
+            };
             self.request = row.save.clone().map(|save| ViewRequest::SetGlyphs { save, mode });
         } else if let Some(save) = row.save.clone() {
             self.request = Some(ViewRequest::SaveSetting { save, value });
@@ -1443,9 +1448,26 @@ mod tests {
                 save: SaveKey::UserSetting {
                     path: vec!["status-line".into(), "icons".into()],
                 },
-                mode: IconMode::Ascii,
+                mode: Some(IconMode::Ascii),
             })
         );
+    }
+
+    #[test]
+    fn choosing_auto_in_the_glyphs_row_saves_auto() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            kind: RowKind::Choice(vec!["auto".into(), "nerd".into(), "unicode".into()]),
+            save: Some(SaveKey::UserSetting {
+                path: vec!["status-line".into(), "icons".into()],
+            }),
+            ..harness("View", "status-line.icons", json!("nerd"))
+        }]);
+        tab.on_key(key(KeyCode::Left));
+        assert!(matches!(
+            tab.take_request(),
+            Some(ViewRequest::SetGlyphs { mode: None, .. })
+        ));
     }
 
     #[test]

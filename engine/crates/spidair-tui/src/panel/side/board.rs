@@ -554,6 +554,16 @@ impl BoardView {
     /// scrolls a row sideways (the scrollbar's, or the one under the pointer, else the cursor's).
     fn wheel(&mut self, ev: MouseEvent, at: Position, wheel: Wheel) {
         let forward = matches!(ev.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollRight);
+        // An open card covers the rows: the wheel is its text's. Scrolling what is under it moved the rows out of sight.
+        if self.opened.is_some() {
+            let lines = usize::from(wheel.lines);
+            match ev.kind {
+                MouseEventKind::ScrollDown => self.detail_top += lines,
+                MouseEventKind::ScrollUp => self.detail_top = self.detail_top.saturating_sub(lines),
+                _ => {}
+            }
+            return;
+        }
         let on_bar = self.bar.filter(|bar| bar.line.contains(at));
         let sideways = on_bar.is_some()
             || ev.modifiers.contains(KeyModifiers::SHIFT)
