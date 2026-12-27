@@ -18,8 +18,8 @@ use serde_json::{Map, Value};
 
 use crate::replace::{replace_file, temp_beside, write_lock_path};
 
-/// How long a writer waits for the one that holds the lock. A write takes a few milliseconds, so a longer wait means that
-/// the holder is stopped, and the user is told instead of a session that hangs.
+/// How long a writer waits for the one that holds the lock, from the last time that the file changed. A write takes a few
+/// milliseconds, so a longer wait means that the holder is stopped, and the user is told instead of a session that hangs.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The pause between two tries to take the lock.
 const LOCK_POLL: Duration = Duration::from_millis(5);
@@ -279,10 +279,14 @@ struct Lock {
 }
 
 impl Lock {
-    /// Takes the lock of `target`. `None`: another holder did not give it back within `wait`.
+    /// Takes the lock of `target`. `None`: another holder did not give it back, and `target` did not change, for `wait`.
     fn take(target: &Path, kind: FileKind, wait: Duration) -> io::Result<Option<Self>> {
         let path = write_lock_path(target);
-        let since = Instant::now();
+        let stamp = || {
+            let meta = fs::metadata(target).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        let (mut since, mut last) = (Instant::now(), stamp());
         loop {
             let file = OpenOptions::new()
                 .create(true)
@@ -294,6 +298,11 @@ impl Lock {
                     file: Some(file),
                     remove: (cfg!(unix) && kind == FileKind::Document).then_some(path),
                 }));
+            }
+            // Many writers at once: each takes its turn, in no order, so one of them may wait for all the others.
+            let now = stamp();
+            if now != last {
+                (since, last) = (Instant::now(), now);
             }
             if since.elapsed() >= wait {
                 return Ok(None);
@@ -360,6 +369,35 @@ mod tests {
         drop(held);
         change_text_within(&file, FileKind::Settings, Duration::from_millis(30), change).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "lost");
+    }
+
+    /// Other writers hold the lock one after the other for longer than the wait: the file changes, so nobody is stopped.
+    #[test]
+    fn a_writer_waits_as_long_as_the_others_get_on() {
+        const WAIT: Duration = Duration::from_millis(600);
+        let dir = tempfile::tempdir().unwrap();
+        let file = &dir.path().join("settings.json");
+        fs::write(file, "0").unwrap();
+        let held = crate::lock_for_write(file).unwrap();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let began = Instant::now();
+                let change = |now: Option<&str>| Ok::<_, ChangeError>((Some(format!("{}!", now.unwrap())), ()));
+                (
+                    change_text_within(file, FileKind::Settings, WAIT, change),
+                    began.elapsed(),
+                )
+            });
+            for turn in 1..=20 {
+                thread::sleep(WAIT / 6);
+                fs::write(file, "x".repeat(turn)).unwrap();
+            }
+            drop(held);
+            let (changed, took) = writer.join().unwrap();
+            changed.unwrap();
+            assert!(took > WAIT, "{took:?}");
+        });
+        assert_eq!(fs::read_to_string(file).unwrap(), format!("{}!", "x".repeat(20)));
     }
 
     /// The holder removes the lock file of a document while another writer has it open: that writer must not go on with it.
