@@ -243,6 +243,9 @@ fn read_leaves_a_wal_database_untouched() {
             .any(|r| r.id == "anthropic" && r.key == Some(Secret(LIVE_KEY.into()))),
         "the row in the WAL is read"
     );
+    oauth_grant(&paths(&home), "google-antigravity")
+        .unwrap()
+        .expect("the grant is read");
     assert_eq!(fs::read(&file).unwrap(), bytes, "the main file is not rewritten");
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
     assert!(wal.is_file(), "the WAL is left beside the database");

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use spidair::config::AgentDir;
 use spidair_types::ids::{new_entry_id, now_ms};
+use spidair_types::open_shared;
+use spidair_types::settings_file::{FileKind, write_whole};
 
 use crate::args::SendArgs;
 use crate::ext_host::log_line;
@@ -31,6 +33,8 @@ const RESTART: Duration = Duration::from_secs(10);
 /// How long the command waits to say that the message was taken.
 const TAKEN: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
+/// How long a starting session tries to get its mailbox while something else has its lock.
+const LOOKED_AT: Duration = Duration::from_millis(200);
 /// The shortest start of a session id that names one.
 const MIN_PREFIX: usize = 6;
 
@@ -100,12 +104,11 @@ impl Mailbox {
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return Err(e),
+        if !take(&lock)? {
+            return Ok(None);
         }
-        fs::write(dir.join(ABOUT), serde_json::to_vec(about)?)?;
+        // Whole at every moment: `spidair send` reads it while a session restarts, and one it cannot read is no session to it.
+        write_whole(&dir.join(ABOUT), &serde_json::to_string(about)?, FileKind::Secret)?;
         Ok(Some(Self { dir, lock: Some(lock) }))
     }
 
@@ -174,11 +177,26 @@ fn sessions(agent_dir: &Path) -> Vec<(PathBuf, About, bool)> {
     entries(&agent_dir.join(DIR))
         .into_iter()
         .filter_map(|dir| {
-            let about = serde_json::from_slice(&fs::read(dir.join(ABOUT)).ok()?).ok()?;
+            let text = open_shared(&dir.join(ABOUT)).and_then(io::read_to_string).ok()?;
+            let about = serde_json::from_str(&text).ok()?;
             let runs = held(&dir);
             Some((dir, about, runs))
         })
         .collect()
+}
+
+/// Locks a mailbox for the session of this process; false when another process has it. A `spidair send` that looks whether the
+/// session runs (see [`held`]) has the lock for a moment, so a lock that is taken is tried again for [`LOOKED_AT`].
+fn take(lock: &File) -> io::Result<bool> {
+    let since = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) if since.elapsed() < LOOKED_AT => thread::sleep(LOOKED_AT / 40),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 /// Whether a session holds the mailbox `dir` open.
@@ -411,5 +429,34 @@ mod tests {
         });
         assert_eq!(find(agent.path(), ID, long).unwrap().1.id, ID);
         drop(restarts.join().unwrap());
+    }
+
+    /// A session starts again and again in the place of one that was killed, while programs look for it: it is always found, and
+    /// it always gets its mailbox.
+    #[test]
+    fn a_session_that_starts_is_found_at_every_moment_and_gets_its_mail() {
+        let agent = tempfile::tempdir().unwrap();
+        let path = agent.path();
+        let killed = |mut mailbox: Mailbox| {
+            drop(mailbox.lock.take());
+            std::mem::forget(mailbox);
+        };
+        killed(Mailbox::open(path, &about(ID, None)).unwrap().unwrap());
+        let ended = &std::sync::atomic::AtomicBool::new(false);
+        let look = || {
+            let mut missed = 0;
+            while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                missed += usize::from(sessions(path).is_empty());
+            }
+            missed
+        };
+        thread::scope(|scope| {
+            let looks = [scope.spawn(look), scope.spawn(look)];
+            let opened = (0..100).filter_map(|_| Mailbox::open(path, &about(ID, None)).unwrap());
+            let opened = opened.map(killed).count();
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(looks.map(|look| look.join().unwrap()), [0, 0], "not found");
+            assert_eq!(opened, 100, "opened");
+        });
     }
 }

@@ -1089,6 +1089,7 @@ fn set_text(id: &str, value: &str, rows: &[SettingRow]) -> Result<VoiceRoute, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use spidair_tui::settings::SettingsPage;
 
     /// A listener that is closed at once: its port refuses, so the probe ends quickly and says why.
@@ -1198,6 +1199,13 @@ mod tests {
         );
         assert_eq!(find_row(&rows, "voice.acknowledge").value, json!(true));
         assert_eq!(find_row(&rows, "voice.bargeIn").value, json!(true));
+        assert_eq!(find_row(&rows, "voice.bargeInWithoutCanceller").value, json!(false));
+        assert_eq!(find_row(&rows, "voice.allowRemoteEndpoints").value, json!(false));
+        assert_eq!(
+            find_row(&rows, "voice.debugClips").value,
+            json!("not available yet"),
+            "no audio clip is kept on disk"
+        );
         assert!((num(find_row(&rows, "voice.silenceMs")) - 2000.0).abs() < f64::EPSILON);
         assert!((num(find_row(&rows, "voice.spokenProgressSec")) - 30.0).abs() < f64::EPSILON);
         assert_eq!(find_row(&rows, "voice.mode").value, json!("auto"));
@@ -1534,6 +1542,13 @@ mod tests {
             json!(false),
             "barge-in off shows off"
         );
+        let saved = rows_with(
+            &json!({"voice": {"mode": "pushToTalk", "silenceMs": 900}}),
+            &MustNotProbe,
+            &CancellerCheck::default(),
+        );
+        assert_eq!(find_row(&saved, "voice.mode").value, json!("pushToTalk"));
+        assert!((num(find_row(&saved, "voice.silenceMs")) - 900.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1612,16 +1627,18 @@ mod tests {
         let rows = defaults();
         let mut page = SettingsPage::new(rows.clone());
         let shown = page.shown_rows();
+        // The page starts on the first row, and each Down goes to the next one.
         for (index, row) in rows.iter().enumerate() {
             assert!(shown.contains(&index), "{} is shown on the tab", row.id);
-            page.select_row(index);
             assert_eq!(
                 page.cursor_row().map(|r| r.id.clone()),
                 Some(row.id.clone()),
                 "the cursor stops on {}",
                 row.id
             );
+            page.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
+        assert!(page.cursor_row().is_none(), "the save-all action follows the last row");
     }
 
     #[test]
@@ -1672,14 +1689,18 @@ mod tests {
             let Some((name, _)) = SPOKEN.iter().find(|(_, id)| *id == row.id) else {
                 continue;
             };
-            let phrase = match &row.kind {
-                RowKind::Toggle => format!("turn {name} on"),
-                RowKind::Number { min: Some(min), .. } => format!("set {name} to {min}"),
-                RowKind::Choice(options) => format!("set {name} to {}", options[0]),
+            let (phrase, value) = match &row.kind {
+                RowKind::Toggle => (format!("turn {name} on"), json!(true)),
+                RowKind::Number { min: Some(min), .. } => (format!("set {name} to {min}"), number_value(*min)),
+                RowKind::Choice(options) => (format!("set {name} to {}", options[0]), json!(options[0])),
                 _ => continue,
             };
-            assert!(
-                matches!(route(&phrase, &rows), Ok(VoiceRoute::Set { .. })),
+            assert_eq!(
+                route(&phrase, &rows),
+                Ok(VoiceRoute::Set {
+                    id: row.id.clone(),
+                    value
+                }),
                 "{phrase:?} sets {}",
                 row.id
             );
@@ -1752,6 +1773,7 @@ mod tests {
     fn wav_header_is_16k_mono_16_bit() {
         let wav = wav_16k_mono(&[1, -1]);
         assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "one channel");
         assert_eq!(
             u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
             16_000,

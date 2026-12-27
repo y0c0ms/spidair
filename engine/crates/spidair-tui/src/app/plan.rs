@@ -383,7 +383,9 @@ mod tests {
         let bottom = screen(&mut app);
         assert!(bottom.contains("line 60") && !bottom.contains("line 1\n"), "{bottom}");
         press(&mut app, KeyCode::Char('g'));
-        assert!(screen(&mut app).contains("line 1"), "g goes to the top");
+        // With the space: "line 10" to "line 19" are not the top.
+        let back = screen(&mut app);
+        assert!(back.contains("line 1 "), "g goes to the top:\n{back}");
         press(&mut app, KeyCode::Char('d'));
         finish(handle);
     }

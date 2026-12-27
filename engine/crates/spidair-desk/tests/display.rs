@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -112,9 +113,17 @@ fn a_display_ends_with_its_owner() {
     let (_, name) = desk.browser_env().swap_remove(0);
     assert!(format!("{desk:?}").starts_with("Desk {"));
     let socket = format!("/tmp/.X11-unix/X{}", name.trim_start_matches(':'));
-    assert!(Path::new(&socket).exists());
+    // The inode number alone does not name a file: the next socket gets the number that this one gave back. When it was made does.
+    let file = || {
+        std::fs::metadata(&socket)
+            .map(|file| (file.ino(), file.ctime(), file.ctime_nsec()))
+            .ok()
+    };
+    let own = file();
+    assert!(own.is_some());
     drop(desk);
-    assert!(!Path::new(&socket).exists(), "nothing of it stays behind");
+    // The number is free now: a display that starts beside this test may take it at once, with a socket of its own.
+    assert_ne!(file(), own, "nothing of it stays behind");
 }
 
 #[test]
@@ -303,7 +312,7 @@ fn windows_and_dialogs_have_their_place_and_the_newest_has_the_keys() {
     let dialog = program.dialog();
     wait("dialog", || desk.windows().dialog);
     assert_eq!(desk.windows().browsers, 1, "a dialog is no browser window");
-    assert_eq!(program.place(Some(dialog)), (125, 80, 50, 40), "in the middle");
+    wait("the middle", || program.place(Some(dialog)) == (125, 80, 50, 40));
     wait("the dialog's keys", || program.focused() == dialog);
     desk.resize((400, 300));
     wait("its new place", || program.place(Some(dialog)) == (175, 130, 50, 40));

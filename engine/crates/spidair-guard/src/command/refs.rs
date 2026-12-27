@@ -88,14 +88,18 @@ impl Found<'_> {
     /// A command line: its stages in order, each one's words, redirections and substitutions. A `cd` moves the
     /// directory the later words resolve against.
     fn line(&mut self, src: &str, cur: &Path, depth: usize) {
+        match split::parse(src) {
+            Ok(line) => self.stages(&line, cur, depth),
+            Err(_) => self.tokens(src, cur),
+        }
+    }
+
+    fn stages(&mut self, line: &split::Line, cur: &Path, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(line) = split::parse(src) else {
-            return self.tokens(src, cur);
-        };
         let mut cur = cur.to_path_buf();
-        for stage in line.pipelines.iter().flatten() {
+        for stage in line.stages() {
             if let Some(cmd) = Cmd::of(&stage.words) {
                 self.command_dirs(&cmd, &mut cur);
             }
@@ -103,7 +107,7 @@ impl Found<'_> {
                 self.word(word, &cur, depth);
             }
             for sub in &stage.subs {
-                self.line(sub, &cur, depth + 1);
+                self.stages(sub, &cur, depth + 1);
             }
         }
     }

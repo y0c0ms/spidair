@@ -256,7 +256,7 @@ async fn the_end_of_a_reply_waits_for_a_steer_the_child_has_not_read() {
         reader.handle(&json!({"type": "agent_end", "messages": [reply]}));
         reader.handle(&json!({"type": "agent_settled", "aborted": false}));
         assert_eq!(ends(&mut events), Vec::<String>::new(), "asks: {asks}, {stop}");
-        assert_eq!(silence_of(&reader), NEXT_RUN);
+        assert_eq!(silence_of(&reader), STEER_UNREAD);
         reader.handle(&json!({"type": "agent_start"}));
         steer_is_read(&mut reader);
         run_of(&mut reader, "with it", false);
@@ -296,7 +296,15 @@ async fn a_steer_that_starts_nothing_leaves_the_reply_before_it() {
         } else {
             reader.handle(&refused);
         }
-        assert_eq!(ends(&mut events), ["before it"]);
+        let ended = ends(&mut events);
+        let unread = if give_up {
+            "\n\n[A message sent to this run was never read"
+        } else {
+            ""
+        };
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].starts_with(&format!("before it{unread}")), "{ended:?}");
+        assert_eq!(ended[0] == "before it", !give_up);
         let turn = lock(&reader.turn);
         assert!(turn.held.is_none() && turn.ended && turn.steers == 0);
     }
@@ -317,4 +325,59 @@ async fn an_abort_waits_for_no_steer() {
     run_of(&mut reader, "cut", true);
     assert_eq!(ends(&mut events), ["cut"]);
     assert!(lock(&reader.turn).ended);
+}
+
+/// A loaded machine takes longer than a moment to read a prompt. The run's end stops the child, so a steer that is
+/// still unread is waited for: the operator's answer would be lost with it.
+#[tokio::test(start_paused = true)]
+async fn a_steer_that_is_unread_is_waited_for_longer_than_the_next_run() {
+    let (mut reader, _events) = reader();
+    lock(&reader.turn).steers = 1;
+    run_of(&mut reader, "before it", false);
+    tokio::time::advance(NEXT_RUN * 2).await;
+    assert!(!reader.overdue(), "still waiting");
+    tokio::time::advance(STEER_UNREAD).await;
+    assert!(reader.overdue());
+    // Nothing on its way: the next run has its short time.
+    let (mut other, _events) = self::reader();
+    lock(&other.turn).steers = 0;
+    other.handle(&json!({"type": "job_started", "jobId": "job-9"}));
+    run_of(&mut other, "x", false);
+    other.handle(&json!({"type": "job_finished", "jobId": "job-9"}));
+    tokio::time::advance(NEXT_RUN).await;
+    assert!(other.overdue());
+}
+
+/// A steer to a child that already waits moves the end of the wait, else the timer set before it fires as it stood.
+/// And a run that ends with nothing unread says nothing about a message.
+#[tokio::test(start_paused = true)]
+async fn a_steer_to_a_waiting_child_moves_the_end_of_the_wait() {
+    let (mut reader, mut events) = reader();
+    lock(&reader.turn).steers = 1;
+    run_of(&mut reader, "before it", false);
+    tokio::time::advance(STEER_UNREAD.checked_sub(NEXT_RUN).expect("longer")).await;
+    lock(&reader.turn).steered(Instant::now());
+    assert_eq!(silence_of(&reader), STEER_UNREAD);
+    assert_eq!(lock(&reader.turn).steers, 2);
+    let (mut job, mut job_events, _commands, _lines) = held();
+    job.release_held();
+    let ended = ends(&mut job_events);
+    assert!(!ended[0].contains("never read"), "{ended:?}");
+    drain(&mut events);
+}
+
+/// An abort that reaches an idle child has nothing to end. Noted anyway, it aborted the run that a job of the child
+/// started later, as one nobody had asked for.
+#[tokio::test]
+async fn an_abort_of_an_idle_child_does_not_abort_its_next_run() {
+    let (mut reader, mut events) = reader();
+    let (commands, mut lines) = mpsc::unbounded_channel();
+    reader.replies = commands.downgrade();
+    run_of(&mut reader, "done", false);
+    assert!(!lock(&reader.turn).ask_to_end());
+    reader.handle(&json!({"type": "job_started", "jobId": "job-1"}));
+    reader.handle(&json!({"type": "job_finished", "jobId": "job-1"}));
+    reader.handle(&json!({"type": "agent_start"}));
+    assert_eq!(sent(&mut lines), Vec::<Value>::new());
+    drain(&mut events);
 }

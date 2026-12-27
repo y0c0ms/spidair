@@ -151,6 +151,15 @@ impl Questions {
         true
     }
 
+    /// Pasted text goes into the answer being typed, on one line; false when none is.
+    pub(super) fn on_paste(&mut self, pasted: &str) -> bool {
+        let Some(answer) = self.typing.as_mut() else {
+            return false;
+        };
+        answer.push_str(&text::one_line(pasted));
+        true
+    }
+
     /// The option the first question's pick names, when it has options.
     fn picked(&self) -> Option<&str> {
         self.items.first()?.options.get(self.pick).map(String::as_str)

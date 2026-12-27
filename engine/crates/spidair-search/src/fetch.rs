@@ -511,6 +511,18 @@ mod tests {
         let url = format!("http://localhost:{}/x", server.address().port());
         let page = fetch_local(&url).await.unwrap();
         assert_eq!(page.text, "via localhost");
+
+        // With another loopback address as the only allowed one, 127.0.0.1 is never reached.
+        let other = "::1/128";
+        let result = fetch_page(
+            &client(&[other]),
+            &[Cidr::from_str(other).unwrap()],
+            &url,
+            Mode::Readable,
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

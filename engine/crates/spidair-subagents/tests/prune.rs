@@ -379,3 +379,25 @@ async fn a_worktree_is_kept_for_all_of_its_retain_days() {
     let report = prune(&repo, 7, days(8));
     assert_eq!(report.removed.len(), 1, "{report:?}");
 }
+
+/// What git itself would delete without a word: a file its ignore rules hide. And a change to a tracked file.
+#[tokio::test]
+async fn ignored_and_changed_tracked_files_keep_the_worktree() {
+    for (id, file) in [("run-i", "secret.local"), ("run-t", "kept.txt")] {
+        let (_tmp, repo) = repo();
+        std::fs::write(repo.join(".gitignore"), "*.local\n").unwrap();
+        std::fs::write(repo.join("kept.txt"), "committed").unwrap();
+        run(&repo, &["add", ".gitignore", "kept.txt"]);
+        run(&repo, &["commit", "-qm", "base files"]);
+        let (info, wt) = create(&repo, id).await.unwrap();
+        end_run(&repo, &info.path);
+        std::fs::write(wt.join(file), "work").unwrap();
+        let report = prune(&repo, 7, days(30));
+        assert_eq!(report.removed, Vec::new(), "{id}: {report:?}");
+        assert_eq!(
+            report.kept[0].reason, "1 uncommitted, untracked or ignored change(s)",
+            "{id}"
+        );
+        assert_eq!(std::fs::read_to_string(info.path.join(file)).unwrap(), "work", "{id}");
+    }
+}

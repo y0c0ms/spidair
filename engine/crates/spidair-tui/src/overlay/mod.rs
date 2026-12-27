@@ -16,6 +16,7 @@ pub mod model;
 pub mod pane;
 pub mod resume;
 pub mod resume_preview;
+mod scrolled;
 pub mod skills;
 
 pub(crate) mod git_commit;

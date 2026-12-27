@@ -150,6 +150,10 @@ struct Turn {
     held: Option<Held>,
     /// Steers written to the child that it has not read yet.
     steers: u32,
+    /// The first prompt was written: a steer before it would be the child's first run, and its task refused as a second.
+    prompted: bool,
+    /// Steers that came before the first prompt; they go right after it.
+    early: Vec<String>,
     /// The end of the child's turn was reported, and nobody has prompted it since: it takes no steer.
     ended: bool,
     /// What became of the last interrupt.
@@ -157,7 +161,24 @@ struct Turn {
 }
 
 impl Turn {
-    /// The end of the turn is reported now. With the check that led to it under one lock, no steer comes in between.
+    /// Notes an interrupt; returns whether the child waits for its jobs. An idle child has no turn to end: nothing is
+    /// noted, or the run that a job of its own starts later would be aborted as if it had been asked for.
+    fn ask_to_end(&mut self) -> bool {
+        if !self.ended {
+            self.interrupt = Interrupt::Asked;
+        }
+        self.held.is_some()
+    }
+
+    /// A steer was written at `now`. A child that waits is given the time to read it from then.
+    fn steered(&mut self, now: Instant) {
+        self.steers += 1;
+        if let Some(held) = &mut self.held {
+            held.until = held.until.max(now + STEER_UNREAD);
+        }
+    }
+
+    /// The end is reported now. With the check that led to it under one lock, no steer comes in between.
     fn end(&mut self) {
         self.ended = true;
         self.steers = 0;
@@ -326,8 +347,12 @@ impl Child {
 
     /// Queues one JSON line for the child's stdin.
     fn send(&self, value: &Value) -> Result<()> {
+        self.send_line(line(value))
+    }
+
+    fn send_line(&self, line: String) -> Result<()> {
         let commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        let sent = commands.as_ref().map(|c| c.send(line(value)));
+        let sent = commands.as_ref().map(|c| c.send(line));
         sent.and_then(std::result::Result::ok)
             .ok_or_else(|| Error::Child("stdin is closed".into()))
     }
@@ -341,8 +366,14 @@ impl Child {
 impl Child {
     /// Sends a prompt.
     pub async fn prompt(&self, text: &str) -> Result<()> {
-        lock(&self.turn).ended = false;
-        self.send(&prompt_command(text))
+        let mut turn = lock(&self.turn);
+        turn.ended = false;
+        self.send(&prompt_command(text))?;
+        turn.prompted = true;
+        for steer in std::mem::take(&mut turn.early) {
+            self.send_line(steer)?;
+        }
+        Ok(())
     }
 
     /// Sends a steering message for the running turn: `false` when the end of that turn has been reported, and nothing is
@@ -354,8 +385,13 @@ impl Child {
         if turn.ended {
             return Ok(false);
         }
-        self.send(&json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"}))?;
-        turn.steers += 1;
+        let steer = json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"});
+        if turn.prompted {
+            self.send(&steer)?;
+        } else {
+            turn.early.push(line(&steer));
+        }
+        turn.steered(Instant::now());
         Ok(true)
     }
 
@@ -373,11 +409,7 @@ impl Child {
     /// Aborts the running turn; the child stays alive. A child that waits for its jobs has no turn to abort: the reader
     /// ends the wait.
     pub async fn abort(&self) -> Result<()> {
-        let held = {
-            let mut turn = lock(&self.turn);
-            turn.interrupt = Interrupt::Asked;
-            turn.held.is_some()
-        };
+        let held = lock(&self.turn).ask_to_end();
         if held && self.interrupt.send(()).is_ok() {
             return Ok(());
         }
@@ -537,6 +569,9 @@ struct Reader {
 const JOBS_SILENT: Duration = Duration::from_mins(30);
 /// How long the run that an ended job or a steer starts may take to begin, once no other job is left.
 const NEXT_RUN: Duration = Duration::from_secs(10);
+/// How long a settled child may be silent with a steer unread. A loaded machine takes longer than [`NEXT_RUN`], and the
+/// run's end stops the child: what the operator answered would be lost with it.
+const STEER_UNREAD: Duration = Duration::from_mins(5);
 /// How often at most a child that prints is reported as heard.
 const HEARD_EVERY: Duration = Duration::from_mins(1);
 /// The id of a steer sent as a prompt: a refusal of it, or a prompt handled at once, ends no run.
@@ -584,7 +619,10 @@ impl Reader {
                     line.clear();
                 }
                 // A line cut by this branch stays in `line`, and the next read goes on with it.
-                () = give_up(until) => self.release_held(),
+                // A steer may have moved the time meanwhile.
+                () = give_up(until) => if self.overdue() {
+                    self.release_held();
+                },
                 Some(()) = self.interrupts.recv() => self.interrupted(),
             }
         }
@@ -604,10 +642,8 @@ impl Reader {
             drop(turn);
             return self.emit(idle(last));
         }
-        turn.held = Some(Held {
-            last,
-            until: Instant::now() + self.silence(),
-        });
+        let until = Instant::now() + self.silence(turn.steers);
+        turn.held = Some(Held { last, until });
         drop(turn);
         if !self.jobs.is_empty() {
             self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
@@ -621,8 +657,20 @@ impl Reader {
     }
 
     /// How long a settled child may say nothing before its last reply is the report.
-    fn silence(&self) -> Duration {
-        if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT }
+    fn silence(&self, steers: u32) -> Duration {
+        match (self.jobs.is_empty(), steers) {
+            (false, _) => JOBS_SILENT,
+            (true, 0) => NEXT_RUN,
+            (true, _) => STEER_UNREAD,
+        }
+    }
+
+    /// Whether the wait for a settled child is over.
+    fn overdue(&self) -> bool {
+        lock(&self.turn)
+            .held
+            .as_ref()
+            .is_some_and(|held| held.until <= Instant::now())
     }
 
     /// Reports the end of the child's turn, with `last` as what it said.
@@ -681,6 +729,7 @@ impl Reader {
 
     /// Ends the wait for the child's jobs: what it said last is its report, with a word about the jobs that end with it.
     fn release_held(&mut self) {
+        let unread = lock(&self.turn).steers > 0;
         let Some(mut event) = self.end_wait(|_, _| true) else {
             return;
         };
@@ -692,6 +741,11 @@ impl Reader {
                 text,
                 "\n\n[{} still ran after {minutes} silent minutes and was stopped with the run]",
                 self.job_names()
+            );
+        }
+        if unread && let ChildEvent::Idle { text, .. } = &mut event {
+            text.push_str(
+                "\n\n[A message sent to this run was never read, so it was not given to it. Send it again with a reply.]",
             );
         }
         self.emit(event);
@@ -723,8 +777,10 @@ impl Reader {
             Some("agent_start") => self.run_began(),
             _ => {}
         }
-        if let Some(held) = &mut lock(&self.turn).held {
-            held.until = Instant::now() + self.silence();
+        let mut turn = lock(&self.turn);
+        let until = Instant::now() + self.silence(turn.steers);
+        if let Some(held) = &mut turn.held {
+            held.until = until;
         }
     }
 
@@ -1430,6 +1486,19 @@ pub(crate) mod tests {
         let log = std::fs::read_to_string(log).unwrap();
         assert!(log.contains("running 1 test"), "non-JSON lines are logged raw");
         assert!(log.lines().any(|l| l.contains("\"agent_end\"")));
+    }
+
+    /// The operator answers a run the moment it shows as working, before its task is written: the child must read the
+    /// task first, or it runs the answer as its task and refuses the task as a second prompt.
+    #[tokio::test]
+    async fn a_steer_before_the_first_prompt_goes_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let (child, mut rx) = Child::spawn(fake("rpc"), Some(log)).await.unwrap();
+        assert!(child.steer("left").await.unwrap());
+        child.prompt("slow").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("steered: left", false));
+        child.stop().await;
     }
 
     #[tokio::test]

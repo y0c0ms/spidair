@@ -2,6 +2,8 @@
 //! the engine's own short words while the agent works, the half sentences held for their rest, and the reply's own words
 //! heard back through the speakers. Pure: events and a clock in, [`Act`]s out; [`super`] carries them out.
 
+use ext_voice::{Control, PhraseRegistry, Route, RunState, SPEED_MAX, SPEED_MIN, route};
+use spidair_tui::app::view_names::VIEW_NAMES;
 use std::time::{Duration, Instant};
 
 use spidair_tui::voice::strip::SpeechEvent;
@@ -48,6 +50,10 @@ pub(super) enum Act {
     Show(SpeechEvent),
     /// Send the user's words to the agent.
     Send(String),
+    /// The words were a control phrase: it is carried out here, the agent hears nothing.
+    Command(Control),
+    /// The words named a side view ("show files"): it is shown, the agent hears nothing.
+    Open(String),
     /// Stop trusting the echo canceller.
     Distrust,
     /// A line for `spidair.log` (never the words said or heard).
@@ -164,11 +170,17 @@ pub(super) struct Talk {
     echoes: u32,
     next_generation: u64,
     fillers: u64,
+    /// The tool that runs and when it started, for "what are you doing".
+    tool: Option<(String, Instant)>,
+    /// The interval of the progress words: `voice.spokenProgressSec`, or what was asked by voice; none after "work
+    /// quietly".
+    every: Option<Duration>,
 }
 
 impl Talk {
     pub(super) fn new(manners: Manners) -> Self {
         Self {
+            every: Some(manners.progress_every),
             manners,
             spoken_turn: false,
             typed: Vec::new(),
@@ -183,7 +195,62 @@ impl Talk {
             echoes: 0,
             next_generation: 1,
             fillers: 0,
+            tool: None,
         }
+    }
+
+    /// What the control phrases see of the session (design 9.2). `running`: the agent is not idle.
+    pub(super) fn run_state(&self, running: bool, speed: f64, now: Instant) -> RunState {
+        // The speed in quarters, as the phrases step it.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 3..=8 first"
+        )]
+        let speed_quarters = (speed * 4.0).round().clamp(f64::from(SPEED_MIN), f64::from(SPEED_MAX)) as u8;
+        let seconds = |every: Duration| u32::try_from(every.as_secs()).unwrap_or(u32::MAX);
+        let tool = self.tool.as_ref().filter(|_| running);
+        RunState {
+            speech_playing: !self.pending.is_empty(),
+            run_active: running,
+            question_pending: false,
+            current_tool: tool.map(|(name, _)| name.clone()),
+            elapsed_secs: tool.map(|(_, since)| now.saturating_duration_since(*since).as_secs()),
+            speed_quarters,
+            progress_secs: self.every.filter(|_| self.manners.acknowledge).map(seconds),
+            progress_default_secs: seconds(self.manners.progress_every),
+        }
+    }
+
+    /// The speech stops now and the rest of this answer is not read.
+    pub(super) fn hush(&mut self, out: &mut Vec<Act>) {
+        for sentence in self.pending.drain(..) {
+            out.push(Act::Stop {
+                generation: sentence.generation,
+            });
+        }
+        self.reply = None;
+    }
+
+    /// A sentence the voice mode says about itself.
+    pub(super) fn say_line(&mut self, line: String, now: Instant, out: &mut Vec<Act>) {
+        self.queue(line, true, now, out);
+    }
+
+    /// Spoken progress every `every` seconds, or none.
+    pub(super) fn set_progress(&mut self, every: Option<u32>) {
+        self.every = every.map(|seconds| Duration::from_secs(u64::from(seconds)));
+    }
+
+    /// The interval of the progress words in seconds, `None` while they are off.
+    #[cfg(test)]
+    pub(super) fn asked_every(&self) -> Option<u64> {
+        self.every.map(|every| every.as_secs())
+    }
+
+    /// The tool that ran has ended.
+    pub(super) fn tool_end(&mut self) {
+        self.tool = None;
     }
 
     /// The echo canceller was switched on or off by the helper.
@@ -257,6 +324,7 @@ impl Talk {
 
     /// A tool starts: the user hears that the agent is on it, when nothing was said yet; a question on screen is named.
     pub(super) fn tool_start(&mut self, tool: &str, now: Instant, out: &mut Vec<Act>) {
+        self.tool = Some((tool.to_owned(), now));
         let Some(turn) = self.turn.as_ref() else { return };
         if !self.spoken_turn || turn.quiet || self.talking {
             return;
@@ -284,6 +352,7 @@ impl Talk {
     pub(super) fn agent_end(&mut self, failed: bool, now: Instant, out: &mut Vec<Act>) {
         if let Some(turn) = self.turn.as_mut() {
             turn.running = false;
+            self.tool = None;
             if failed && self.spoken_turn && !turn.quiet {
                 self.filler(FAILED_PHRASE, now, out);
             }
@@ -361,6 +430,21 @@ impl Talk {
     }
 
     fn send(&mut self, text: String, now: Instant, out: &mut Vec<Act>) {
+        // Commands to the voice mode itself never reach the agent (design 9.1). No extension registers a phrase yet.
+        match route(&text, &PhraseRegistry::default()) {
+            Route::Control(control) => {
+                out.push(Act::Show(SpeechEvent::Heard(text)));
+                out.push(Act::Command(control));
+                return;
+            }
+            // Only the name of a view is a navigation: "show me the diff" is for the agent.
+            Route::Navigate(name) if VIEW_NAMES.iter().any(|(view, _)| view.eq_ignore_ascii_case(&name)) => {
+                out.push(Act::Show(SpeechEvent::Heard(text)));
+                out.push(Act::Open(name));
+                return;
+            }
+            _ => {}
+        }
         // He has moved on: what is still to be said of the reply before is not said after his new words.
         for sentence in self.pending.drain(..) {
             out.push(Act::Stop {
@@ -397,8 +481,10 @@ impl Talk {
         if !turn.running || turn.quiet || turn.held_up {
             return;
         }
+        // "work quietly": no words of the voice mode's own, the answer is still read.
+        let Some(every) = self.every else { return };
         if turn.spoke {
-            let wait = self.manners.progress_every * (1 << turn.progress.min(3)).min(PROGRESS_BACKOFF);
+            let wait = every * (1 << turn.progress.min(3)).min(PROGRESS_BACKOFF);
             if now.saturating_duration_since(turn.last_sound) >= wait {
                 let phrase = rotate(&PROGRESS_PHRASES, u64::from(turn.progress));
                 turn.progress += 1;

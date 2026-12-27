@@ -125,10 +125,15 @@ fn idle_registry_does_no_work_when_voice_is_off() {
     let gate = ext_voice::RunGate::new();
     assert!(!gate.active(), "no run is gated while voice is off");
     assert_eq!(gate.aborts(), 0);
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let mut ext = Registry::new();
+    ext.register(Box::new(Recorder {
+        calls: Arc::clone(&calls),
+    }));
     let handled = handle_utterance("stop", &phrases, &mut ext, &RunState::new());
     assert_eq!(
         handled,
         Handled::Acts(vec![ext_voice::Act::Notice("Nothing to stop.".into())])
     );
+    assert!(calls.lock().unwrap().is_empty(), "no extension is called");
 }

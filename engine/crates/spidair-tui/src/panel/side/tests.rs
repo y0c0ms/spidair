@@ -175,6 +175,7 @@ fn register_appends_after_the_built_ins_and_keeps_their_numbers() {
     assert!(p.handle_key(alt(KeyCode::Char('6'))));
     assert_eq!(p.current_id(), Some("ext"), "alt+6 selects the registered view");
     assert_eq!(p.register(Box::new(Fake::new("a"))), None, "a duplicate id is refused");
+    assert_eq!(p.view_ids(), ["a", "b", "c", "d", "e", "ext"], "and not added");
     assert!(p.step(1));
     assert_eq!(
         p.current_id(),
@@ -616,7 +617,7 @@ fn chrome_puts_the_header_rule_on_row_1_and_the_hint_on_the_last_row_at_60_and_3
             "hint is the last row at {width}: {hint:?}"
         );
         assert_eq!(
-            hint.ends_with('…'),
+            hint.trim_end().ends_with('…'),
             width < 60,
             "the hint is cut with an ellipsis only where it does not fit ({width}): {hint:?}"
         );
@@ -704,6 +705,17 @@ fn motion_moves_the_shimmer_and_the_dot_and_the_frames_stop_when_they_end() {
     let mut p = SidePanel::new(views, false);
     p.mark_unseen("b");
     let epoch = p.epoch;
+    // Whether the header's status dot is drawn dim at `now`.
+    let dot_is_dim = |p: &mut SidePanel, now| {
+        let buf = render_at(p, now);
+        let x = (DIVIDER..60)
+            .find(|&x| buf[(x, 0)].symbol() == "•")
+            .expect("the dot of the unseen tab");
+        buf[(x, 0)].modifier.contains(Modifier::DIM)
+    };
+    let dim_half = epoch + Duration::from_millis(motion::PULSE_PERIOD_MS * 3 / 4);
+    assert!(dot_is_dim(&mut p, dim_half), "the dot's dim half");
+    assert!(!dot_is_dim(&mut p, epoch), "its bright half");
     let at_0 = render_at(&mut p, epoch);
     let at_500 = render_at(&mut p, epoch + Duration::from_millis(500));
     assert_ne!(at_0, at_500, "the shimmer and the pulse moved");
@@ -865,8 +877,8 @@ fn a_tab_with_key_rows_names_the_way_back_before_them() {
     let buf = rendered(&mut p);
     let foot = panel_row(&buf, 9);
     assert!(
-        foot.contains("esc back to prompt · j k"),
-        "the way back comes first: {foot:?}"
+        foot.contains("esc back to prompt · …"),
+        "the way back comes first, and no key is cut mid-word: {foot:?}"
     );
 }
 
@@ -1013,10 +1025,11 @@ fn click_on_the_expand_button_expands_on_the_current_tab() {
 fn wheel_and_divider_press_on_the_rail_do_nothing() {
     let mut p = collapsed_five();
     for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
-        assert_eq!(p.handle_mouse(mouse(kind, 58, 1)), MouseOutcome::Consumed);
-        assert_eq!(p.handle_mouse(mouse(kind, 58, 5)), MouseOutcome::Consumed);
+        for row in [1, 5] {
+            assert_eq!(p.handle_mouse(mouse(kind, 58, row)), MouseOutcome::Consumed);
+            assert_eq!(p.current_id(), Some("a"), "no tab step: {kind:?} on row {row}");
+        }
     }
-    assert_eq!(p.current_id(), Some("a"), "no tab step");
     assert_eq!(p.handle_mouse(click(57, 3)), MouseOutcome::Consumed, "no resize drag");
     assert!(p.collapsed() && !p.dragging);
     assert_eq!(p.handle_mouse(click(10, 3)), MouseOutcome::Ignored, "outside the rail");
@@ -1301,7 +1314,7 @@ fn the_foot_hint_follows_the_focus() {
     let focused = foot(&mut p);
     assert!(focused.contains("esc back to prompt"), "{focused:?}");
     assert!(
-        focused.ends_with("…"),
+        focused.trim_end().ends_with("…"),
         "the hint is cut with an ellipsis in a 29-column column: {focused:?}"
     );
 }
@@ -1367,7 +1380,7 @@ fn the_foot_hint_names_the_focused_panes_keys_when_the_view_lists_them() {
     p.set_focused(true);
     let buf = rendered(&mut p);
     assert!(
-        panel_row(&buf, 9).contains("esc back to prompt · j k"),
+        panel_row(&buf, 9).contains("esc back to prompt · …"),
         "{:?}",
         panel_row(&buf, 9)
     );
@@ -1388,12 +1401,18 @@ fn focus_colours_the_header_rule_and_the_divider_by_the_keys() {
         theme.color(Token::BorderMuted),
         "the prompt has the keys"
     );
+    assert_eq!(buf[(DIVIDER, 4)].fg, theme.color(Token::BorderMuted), "the divider too");
     p.set_focused(true);
     let buf = rendered(&mut p);
     assert_eq!(
         buf[(DIVIDER + 2, 1)].fg,
         theme.color(Token::BorderAccent),
         "the column has the keys"
+    );
+    assert_eq!(
+        buf[(DIVIDER, 4)].fg,
+        theme.color(Token::BorderAccent),
+        "the divider too"
     );
 }
 

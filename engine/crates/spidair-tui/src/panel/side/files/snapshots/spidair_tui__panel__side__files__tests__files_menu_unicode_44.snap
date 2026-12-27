@@ -2,13 +2,13 @@
 source: crates/spidair-tui/src/panel/side/files/tests.rs
 expression: "screen(&render(&mut v, 44, 10))"
 ---
- 1 ● session   2 ⊞ /   3 ◆ docs       + pin
+ 1 ● session   2 ⊞ /           … +3   + pin
 /›work›spidair-dev›engine
 ⌕ search in engine         Names   Contents
 [ ] changed only                  sort: name
 ────────────────────────────────────────────
-
-
-               no other roots
+◆ meeting-minutes  …rk/notes/meeting-minutes
+◆ drawings  /work/design/drawings
+◆ quarterly  /srv/reports/quarterly
 
 enter opens the root · esc closes the menu

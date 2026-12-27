@@ -116,7 +116,7 @@ fn overlay_is_centred_at_eighty_percent_and_capped_at_eighty_percent_high() {
     assert_eq!(rect.width, 96, "80% of 120");
     assert_eq!(rect.x, 12, "centred");
     assert!(rect.height <= 32, "80% of 40 at most: {rect:?}");
-    assert!(rect.y > 0 && rect.bottom() < 40, "centred vertically: {rect:?}");
+    assert_eq!(rect.y, (40 - rect.height) / 2, "centred vertically: {rect:?}");
 }
 
 #[test]
@@ -137,8 +137,11 @@ fn overlay_surface_fills_the_frame_and_clears_the_chat_under_it() {
     let inside = (rect.x + rect.width - 2, rect.bottom() - 2);
     assert_eq!(buf[inside].bg, surface, "the surface behind the body");
     assert_eq!(buf[(rect.x, rect.y)].symbol(), "╭", "rounded corner");
-    let under = (rect.x + 1, rect.y + 1);
-    assert_ne!(buf[under].symbol(), "X", "the chat under the frame is cleared");
+    // Every cell of the frame, the blank ones too: the title and the rows write over only a few.
+    let left_over = (rect.y..rect.bottom())
+        .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+        .find(|&at| buf[at].symbol() == "X");
+    assert_eq!(left_over, None, "the chat under the frame is cleared");
     let outside = (0, 0);
     assert_eq!(
         buf[outside].symbol(),
@@ -186,6 +189,11 @@ fn a_panel_in_the_light_theme_is_readable() {
         &light,
         surface,
         glyphs(IconMode::Unicode),
+    );
+    let text: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+    assert!(
+        text.contains("Fixture") && text.contains("Local") && text.contains("alpha"),
+        "the panel is drawn: {text}"
     );
     assert_eq!(faint_on_white(&buf), [""; 0]);
 }

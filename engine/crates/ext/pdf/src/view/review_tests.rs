@@ -408,6 +408,22 @@ fn why_a_save_was_refused_stays_when_the_changed_file_is_read_again() {
     );
 }
 
+/// The check that runs once a second can meet a file that another program is writing: what the helper said of that half
+/// written file does not stay over the whole one.
+#[test]
+fn the_error_of_a_half_written_file_goes_when_the_file_is_read_again() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = with_unsaved(&dir, None);
+    view.error = Some("not a readable PDF".into());
+    view.stamp = Some((1, None));
+    assert!(view.check_file(Instant::now()));
+    assert!(
+        !view.error().is_some_and(|e| e.contains("not a readable PDF")),
+        "{:?}",
+        view.error()
+    );
+}
+
 #[test]
 fn a_page_that_failed_says_so_in_its_place() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -658,6 +674,31 @@ mod with_a_helper {
             (f64::from(scale) * 10_000.0 - f64::from(h)).abs() < 25.0,
             "the whole height: {scale} {h}"
         );
+    }
+
+    /// The tab takes the rows of a picture from its shape. A picture that was drawn smaller has to have the shape of the
+    /// page, or its rows run past the page's and every mark near the end lands beside its text.
+    #[test]
+    fn a_very_long_page_drawn_smaller_still_takes_its_own_rows() {
+        for zoom in [100, 200, 300] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let (mut view, helper) = helped(&dir);
+            view.pages = vec![PageSize { w: 612.0, h: 14_400.0 }];
+            view.zoom = zoom;
+            paint(&mut view, IconMode::Unicode);
+            let line = fake_helper::requests_with(&helper, "render").remove(0);
+            let Request::Render { w, h, .. } = parse_request(&line).expect("a request").request else {
+                panic!("a render: {line}");
+            };
+            let layout = view.layout.clone().expect("drawn");
+            let tall = f64::from(w) * f64::from(layout.cell.1);
+            let rows = f64::from(h) * f64::from(layout.cols) * f64::from(layout.cell.0) / tall;
+            let wanted = f64::from(layout.slots[0].rows);
+            assert!(
+                (rows - wanted).abs() <= 1.0,
+                "zoom {zoom}: {w} x {h} is {rows} rows of {wanted}"
+            );
+        }
     }
 
     #[test]

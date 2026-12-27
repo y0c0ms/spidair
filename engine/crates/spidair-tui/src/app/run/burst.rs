@@ -61,6 +61,10 @@ const PASTE_CONTINUES_FOR: Duration = Duration::from_millis(100);
 /// and nothing is submitted by taking it as the paste's. It ends at all because a typed Ctrl+Enter (a newline) is the same key as
 /// an LF. No key waits for it.
 const LATE_LINE_END_FOR: Duration = Duration::from_secs(2);
+/// How long a read that ends in a CR waits for the LF of a CRLF, when it comes within [`LATE_LINE_END_FOR`] of a paste. A loaded
+/// machine handed the two over 43 and 51 ms apart (GitHub runs 51958672843 and 51925937596): the last piece of a paste, `o` and
+/// a CRLF, was then read as a typed `o` and Enter, and sent the prompt. An Enter typed that soon after a paste submits this much later.
+pub(super) const LATE_LF_FOR: Duration = Duration::from_millis(150);
 
 /// Joins the reads of the terminal input: what a read means depends on the paste the reads before it ended in. This is the one
 /// place where the two halves of a CRLF that came in two reads become one line end (inside one read, `key_text` does it).
@@ -73,6 +77,12 @@ pub(super) struct Joiner {
 }
 
 impl Joiner {
+    /// Whether a CR read now can be the last piece of a paste: its LF is then waited for (see [`LATE_LF_FOR`]).
+    pub(super) fn may_continue(&self, now: Instant) -> bool {
+        self.paste_ended
+            .is_some_and(|ended| now.duration_since(ended) <= LATE_LINE_END_FOR)
+    }
+
     /// The events of the read `burst` as the app takes them. `started` is when its first event was read; `now` gives the time
     /// once the read is judged.
     pub(super) fn join(
@@ -90,9 +100,10 @@ impl Joiner {
             self.paste_ended = Some(now());
             self.after_cr = ends_in_cr(&burst);
         } else if has_press(&burst) {
-            *self = Self::default();
+            self.after_cr = false;
         }
-        // A read with no key pressed in it (the release of the CR, a focus event) leaves the paste as it was.
+        // A read with no key pressed in it (the release of the CR, a focus event) leaves the paste as it was, and one of text
+        // may be the paste's next piece.
         out
     }
 }
@@ -190,7 +201,7 @@ fn window_events(events: &[Event], out: &mut Vec<Event>) {
 }
 
 /// Whether the last key pressed in `burst` is the CR of a line end: an LF that starts the next read may be its other half.
-fn ends_in_cr(burst: &[Event]) -> bool {
+pub(super) fn ends_in_cr(burst: &[Event]) -> bool {
     burst
         .iter()
         .rfind(|e| press_code(e).is_some())
@@ -572,6 +583,11 @@ mod tests {
             "the 4-character read is logged: {:?}",
             logged_lines()
         );
+        assert!(
+            logged_lines().iter().all(|line| !line.contains("abcd")),
+            "no key contents in the log: {:?}",
+            logged_lines()
+        );
     }
 
     /// A paste read of 12 or more printable characters is not logged.
@@ -786,6 +802,10 @@ mod tests {
     #[test]
     fn altgr_characters_on_their_own_are_keys() {
         assert_eq!(paste_of(&typed_with_altgr("@{[]}\\€"), false), None);
+        assert_eq!(
+            events(&typed_with_altgr("@{[]}\\€"), false),
+            typed_with_altgr("@{[]}\\€")
+        );
     }
 
     /// The console queues a focus or resize event before the keys of a paste when the window changes (the start of the

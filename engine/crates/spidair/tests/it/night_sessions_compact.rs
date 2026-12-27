@@ -286,6 +286,21 @@ fn compact_then_a_tool_load_then_restart_sends_a_valid_request() {
     term.quit();
 
     let _ = turn_after_start(&h, &file, "after restart", "after restart answer");
+    // The load worked, and the request after the restart still says so. This model is sent no new tool declarations (it
+    // calls the loaded tools through `use_tool`), so the call's own result is what names them.
+    let body = request_with(&h, "after restart");
+    let result = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_night_enable")
+        .expect("the result of the enable_tools call is in the request");
+    assert!(
+        result["is_error"] != serde_json::Value::Bool(true) && result.to_string().contains("web_search"),
+        "the web bundle was not loaded: {result}"
+    );
 }
 
 /// Automatic compaction: the next prompt of a session over its threshold compacts first (the `/auto-compact` marker sets
@@ -362,8 +377,10 @@ fn compacting_twice_then_restarting_sends_a_valid_request() {
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 1);
     h.mock.expect_bust("a compaction");
-    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop.
-    term.type_line(&format!("between {}", "lorem ipsum ".repeat(8000)));
+    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop. It is pasted, as a terminal
+    // sends such a text: typed, it is 96,000 keys, and a loaded machine worked on those for longer than a wait of this test lasts.
+    term.send(format!("\x1b[200~between {}\x1b[201~", "lorem ipsum ".repeat(8000)).as_bytes());
+    term.type_line("");
     term.wait_for("between answer");
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 2);

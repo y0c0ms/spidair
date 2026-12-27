@@ -2,6 +2,8 @@
 //! allowlist and none of them writes. Unknown programs, redirects, substitutions, wrappers (`sudo`, `xargs`, `env`),
 //! `eval`, `sh -c` and anything unparsable are not read-only: when unsure, the answer is no.
 
+use spidair_bash::{Kind, Piece, Stage, Word};
+
 /// Programs that never write (given the argument checks in [`args_read_only`]).
 const PROGRAMS: &[&str] = &[
     "cat", "head", "tail", "ls", "grep", "rg", "find", "wc", "sort", "uniq", "cut", "tr", "echo", "printf", "pwd",
@@ -19,16 +21,6 @@ const GIT: &[&str] = &[
     "branch",
 ];
 
-/// The simple commands of `command`: the parts between `|`, `;`, `&` (covers `&&` and `||`) and newlines, trimmed,
-/// empty parts dropped.
-fn segments(command: &str) -> Vec<&str> {
-    command
-        .split(['|', ';', '&', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// Whether `command` only reads: every simple command is allowlisted and none redirects or substitutes.
 pub fn is_read_only(command: &str) -> bool {
     reads_only(command, false)
@@ -41,57 +33,34 @@ pub(crate) fn is_read_only_after_cd(command: &str) -> bool {
 }
 
 fn reads_only(command: &str, cd: bool) -> bool {
-    if command.contains(['`', '<', '>']) || command.contains("$(") || expands(command) {
+    let Ok(script) = spidair_bash::parse(command) else {
         return false;
-    }
-    let segs = segments(command);
-    !segs.is_empty()
-        && segs.iter().all(|s| {
-            let moves = |tokens: &[String]| cd && tokens.first().is_some_and(|program| program == "cd");
-            shlex::split(s).is_some_and(|tokens| moves(&tokens) || simple_read_only(&tokens))
-        })
+    };
+    let mut stages = script.pipelines.iter().flat_map(|pipeline| &pipeline.stages).peekable();
+    let moves = |words: &[String]| cd && words.first().is_some_and(|program| program == "cd");
+    stages.peek().is_some()
+        && stages.all(|stage| plain_words(stage).is_some_and(|words| moves(&words) || simple_read_only(&words)))
 }
 
-/// Whether the shell rewrites a word of `command` into something else before it runs: a variable, an ANSI-C string or a
-/// brace list may become an option that writes (`sort {-o,out} in`). `$HOME` and `$PWD` are folders, and a `$` in single
-/// quotes, or with no name after it (`grep 'x$'`), is text.
-fn expands(command: &str) -> bool {
-    let chars: Vec<char> = command.chars().collect();
-    let (mut quote, mut i) = (None, 0);
-    while let Some(&c) = chars.get(i) {
-        let rest = &chars[i + 1..];
-        match (quote, c) {
-            (Some('\''), _) => quote = (c != '\'').then_some('\''),
-            (_, '\\') => i += 1,
-            (Some(_), '"') => quote = None,
-            (None, '\'' | '"') => quote = Some(c),
-            (_, '$') if !is_plain_dollar(rest, quote.is_some()) => return true,
-            (None, '{')
-                if rest
-                    .iter()
-                    .take_while(|&&c| !c.is_whitespace())
-                    .any(|&c| c == ',' || c == '.') =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        i += 1;
+/// The words of a simple command as its program gets them. `None` for a compound command, a redirection, and a word that the
+/// shell makes something else of before the program runs: a variable, a substitution or a brace list may become an option
+/// that writes (`sort {-o,out} in`). `$HOME` and `$PWD` are folders.
+fn plain_words(stage: &Stage) -> Option<Vec<String>> {
+    if stage.kind != Kind::Command || !stage.redirects.is_empty() {
+        return None;
     }
-    false
-}
-
-/// Whether the `$` before `rest` is text, or a folder variable whose value is no option.
-fn is_plain_dollar(rest: &[char], quoted: bool) -> bool {
-    let name: String = rest
-        .iter()
-        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
-        .collect();
-    if name == "HOME" || name == "PWD" {
-        return true;
-    }
-    let special = |c: &char| c.is_ascii_alphanumeric() || "_{([*@#?$!-".contains(*c) || (!quoted && "'\"".contains(*c));
-    !rest.first().is_some_and(special)
+    let text = |piece: &Piece| match piece {
+        Piece::Text { text, .. } => Some(text.clone()),
+        Piece::Variable { name, source, .. } if name == "HOME" || name == "PWD" => Some(source.clone()),
+        _ => None,
+    };
+    let word = |word: &Word| {
+        let plain = !word.has_brace_list();
+        plain
+            .then(|| word.pieces.iter().map(text).collect::<Option<String>>())
+            .flatten()
+    };
+    stage.words.iter().map(word).collect()
 }
 
 /// First words that run another program or code given to them: a grant for one would cover anything.
@@ -151,19 +120,24 @@ const LAUNCHERS: &[&str] = &[
     "bunx",
 ];
 
-/// The approval key pattern of a bash command: the program of its first command when it is a single simple command,
-/// else the whole command text (so a grant for `ls` never covers `ls && rm`, nor one for `echo` a `echo $(rm x)` or a
-/// `echo x > file`). The whole text too where the first word says little: an assignment (`A=1 cargo test`) or a
-/// launcher (`sudo`, `env`, a shell or an interpreter).
+/// The approval key pattern of a bash command: the program of the command when it is a single simple command, else the whole
+/// command text. So a grant for `ls` never covers `ls && rm`, nor one for `echo` a `echo $(rm x)` or a `echo x > file`. The
+/// whole text too where the first word says little: an assignment (`A=1 cargo test`) or a launcher (`sudo`, `env`, a shell or an
+/// interpreter).
 pub(crate) fn pattern(command: &str) -> String {
-    let segs = segments(command);
-    match segs.as_slice() {
-        [only] if !command.contains(['`', '<', '>']) && !command.contains("$(") => {
-            let first = first_word(only);
-            if says_little(&first) { command.to_owned() } else { first }
-        }
-        _ => command.to_owned(),
-    }
+    let whole = || command.to_owned();
+    let Ok(script) = spidair_bash::parse(command) else {
+        return whole();
+    };
+    let [pipeline] = &script.pipelines[..] else {
+        return whole();
+    };
+    let [stage] = &pipeline.stages[..] else { return whole() };
+    let simple = stage.kind == Kind::Command && stage.redirects.is_empty() && stage.substitutions().is_empty();
+    let program = stage.words.first().filter(|_| simple).and_then(Word::literal);
+    // Written first and as it is: `! rm x` and `time rm x` are more than an `rm`.
+    let named = program.filter(|name| command.trim_start().starts_with(name.as_str()) && !says_little(name));
+    named.unwrap_or_else(whole)
 }
 
 /// Whether the first word `word` is an assignment or a launcher, also named by path or with a version (`python3.12`).
@@ -175,20 +149,10 @@ fn says_little(word: &str) -> bool {
         || LAUNCHERS.contains(&unversioned)
 }
 
-fn first_word(segment: &str) -> String {
-    match shlex::split(segment) {
-        Some(tokens) => tokens.into_iter().next().unwrap_or_default(),
-        None => segment.split_whitespace().next().unwrap_or_default().to_owned(),
-    }
-}
-
 fn simple_read_only(tokens: &[String]) -> bool {
     let Some((program, args)) = tokens.split_first() else {
         return false;
     };
-    if args.iter().any(|a| a.contains(['>', '<'])) {
-        return false;
-    }
     if program == "git" {
         return git_read_only(args);
     }
@@ -270,15 +234,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segments_split_on_separators() {
-        assert_eq!(
-            segments("a && b || c | d; e & f\ng"),
-            ["a", "b", "c", "d", "e", "f", "g"]
-        );
-        assert_eq!(segments("  "), Vec::<&str>::new());
-    }
-
-    #[test]
     fn a_cd_is_read_only_only_where_asked_for() {
         assert!(!is_read_only("cd x && ls"));
         assert!(is_read_only_after_cd("cd x && ls"));
@@ -297,6 +252,25 @@ mod tests {
         assert_eq!(pattern(""), "");
         assert_eq!(pattern("echo $(rm -rf build)"), "echo $(rm -rf build)");
         assert_eq!(pattern("echo x > file"), "echo x > file");
+        assert_eq!(pattern("grep 'a|b;c' x # it's"), "grep");
+        // What a grant for `echo`, `env` or `bash` must not cover.
+        for whole in [
+            "echo evil >> ~/.bashrc",
+            "echo `rm x`",
+            "echo <(rm x)",
+            "PATH=. echo hi",
+            "env rm x",
+            "/usr/bin/sudo ls",
+            "bash x.sh",
+            "/usr/bin/python3.12 x.py",
+            "$CMD x",
+            "e* x",
+            "(ls)",
+            "ls\nrm x",
+            "echo 'open",
+        ] {
+            assert_eq!(pattern(whole), whole);
+        }
     }
 
     #[test]
@@ -312,6 +286,7 @@ mod tests {
             "find . -delete",
             "xargs rm",
             "! rm x",
+            "time ls",
             "FOO=1 cargo test",
         ] {
             assert_eq!(pattern(command), command);

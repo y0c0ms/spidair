@@ -371,6 +371,11 @@ impl App {
 
     /// Paints run `id`'s tab into `area`: the status row on top, then the run's transcript as the Agent's is painted.
     pub(super) fn paint_run(&mut self, id: &str, area: Rect, buf: &mut Buffer) {
+        // A side column that takes the whole body over leaves the main area empty: a head drawn there would be on the
+        // column's own header.
+        if area.is_empty() {
+            return;
+        }
         let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let Some(run) = self.run_transcripts.get_mut(id) else {
             return;

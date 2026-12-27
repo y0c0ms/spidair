@@ -441,12 +441,12 @@ fn t_switches_to_the_file_and_the_toggle_returns_to_the_transcript_at_its_scroll
     files_tab(&mut app);
     git_tab(&mut app, WIDTH, HEIGHT);
     // Scrolled up: the pane must not move the conversation's place.
-    plain(&mut app, KeyCode::PageUp);
+    // One page only, to the middle: at the top, a toggle that jumped to the top would look the same.
     plain(&mut app, KeyCode::PageUp);
     let before = screen(&small(&mut app));
     assert!(
-        before.contains("paragraph 01 of the conversation") && !before.contains("paragraph 40 of"),
-        "the transcript is scrolled up:\n{before}"
+        !before.contains("paragraph 01 of the conversation") && !before.contains("paragraph 40 of"),
+        "the transcript is scrolled to its middle:\n{before}"
     );
     let buffer_before = small(&mut app);
 

@@ -33,7 +33,7 @@ pub(crate) async fn dispatch(cx: &Context, command: Command) {
         Command::Abort { .. } => runs::abort(cx, id).await,
         Command::GetState { .. } => state::get_state(cx, id),
         Command::GetMessages { .. } => state::get_messages(cx, id),
-        Command::GetSessionStats { .. } => state::session_stats(cx, id),
+        Command::GetSessionStats { .. } => state::session_stats(cx, id).await,
         Command::GetLastAssistantText { .. } => state::last_assistant_text(cx, id),
         Command::SetModel { provider, model_id, .. } => models::set_model(cx, id, &provider, &model_id).await,
         Command::GetAvailableModels { .. } => models::available_models(cx, id),

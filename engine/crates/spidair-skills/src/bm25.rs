@@ -150,6 +150,21 @@ mod tests {
         assert_eq!(top_above_threshold(&[(3, 8.0), (1, 2.0)]), Some(3));
         assert_eq!(top_above_threshold(&[(3, 7.99)]), None);
         assert_eq!(search(&index, "zzz"), Vec::new());
+        // Only the weights decide here: one word in the name (3) beats two in the description (1 each).
+        let pair = [
+            Doc {
+                name: "cluster",
+                description: "reach",
+                triggers: &[],
+            },
+            Doc {
+                name: "other",
+                description: "cluster cluster",
+                triggers: &[],
+            },
+        ];
+        let hits = search(&build(&pair), "cluster");
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [0, 1]);
     }
 
     #[test]

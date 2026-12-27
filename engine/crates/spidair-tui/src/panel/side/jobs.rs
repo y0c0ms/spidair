@@ -76,7 +76,7 @@ const DETAIL_MIN_HEIGHT: u16 = 4;
 /// The longest command kept for a job's detail (and its row); a longer one is cut and says so.
 const COMMAND_BYTES: usize = 64 * 1024;
 /// The body's line while nothing has run in the session.
-const EMPTY: &str = "no jobs or subagent runs yet · a background command or a subagent run lists here";
+const EMPTY: &str = "no jobs or subagent runs yet · a command the agent leaves running in the background, or a subagent run, lists here";
 /// The body's line while the filter matches no row.
 const NO_MATCH: &str = "no job or run matches the filter";
 /// The body's line while every row is finished and they are hidden.
@@ -206,6 +206,8 @@ pub struct Row {
     pub pid: Option<u32>,
     /// A job's exit code, once it exited with one (shown when it has ended).
     pub exit_code: Option<i32>,
+    /// The run that started this one, for a subagent's own run. Only that run's process can stop or message it.
+    pub parent: Option<String>,
 }
 
 /// The order of the rows within the running and the finished groups (`t` cycles it).
@@ -433,6 +435,7 @@ impl JobsView {
             counts: (0, 0),
             pid: None,
             exit_code: None,
+            parent: None,
         });
     }
 
@@ -688,6 +691,10 @@ impl JobsView {
             return false;
         };
         let (id, title, running, kind) = (row.id.clone(), row.title.clone(), !row.state.finished(), row.kind);
+        // A run a subagent started is not this process's: the key is taken and nothing is asked (the legend says why).
+        if row.parent.is_some() && running && matches!(key, "c" | "x" | "s" | "r") {
+            return true;
+        }
         let request = match (key, kind) {
             ("o", _) => match row.output.clone() {
                 Some(path) => ViewRequest::OpenEditView { path, line: None },
@@ -802,13 +809,17 @@ impl JobsView {
         };
         let enter = if self.detail_full { "enter list" } else { "enter detail" };
         let finished = if self.show_finished { "f hide" } else { "f finished" };
+        let parent = row.and_then(|row| row.parent.as_deref());
+        let elsewhere = parent.map(|parent| format!("{parent} stops it"));
+        let own = live && parent.is_none();
         // In the order shown; the number is how much the key is needed (the lowest goes first).
         let mut keys: Vec<(u8, &str)> = [
             (1, "↑↓", true),
             (7, enter, row.is_some()),
             (5, "o open", row.is_some()),
-            (6, "c stop", live),
-            (4, message, live && run),
+            (6, "c stop", own),
+            (4, message, own && run),
+            (6, elsewhere.as_deref().unwrap_or_default(), live && elsewhere.is_some()),
             (2, "/ filter", true),
             (3, finished, true),
         ]
@@ -1081,13 +1092,7 @@ impl SideView for JobsView {
             None
         };
         if let Some(empty) = empty {
-            let line = Line::styled(empty, cx.theme.fg(Token::Dim));
-            buf.set_line(
-                layout.list.x,
-                layout.list.y,
-                &text::truncate(&line, usize::from(layout.list.width), "…"),
-                layout.list.width,
-            );
+            super::draw_empty(layout.list, buf, cx.theme, empty);
         }
         self.draw_rows(&picked, marked, layout.list, buf, cx);
         if let (Some(rect), Some(row)) = (layout.detail, selected_row) {
@@ -1214,8 +1219,14 @@ impl SideView for JobsView {
         self.shell_focus == shell::ShellFocus::Focused
     }
 
-    fn on_paste(&mut self, text: &str) -> bool {
-        self.shell_paste(text)
+    fn on_paste(&mut self, pasted: &str) -> bool {
+        if self.filtering {
+            self.filter.push_str(&text::one_line(pasted));
+            self.selected = None;
+            self.offset = 0;
+            return true;
+        }
+        self.shell_paste(pasted)
     }
 
     fn lost_focus(&mut self) {
@@ -1476,6 +1487,7 @@ fn run_row(node: &RunNode, now: Instant) -> Row {
         counts: (node.turns, node.tool_calls),
         pid: node.pid,
         exit_code: None,
+        parent: node.parent.clone(),
     }
 }
 

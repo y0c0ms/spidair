@@ -27,6 +27,14 @@ pub trait ToolHook: Send + Sync {
     /// Rewrites a tool result or background job result before it is emitted, stored or sent to the model.
     fn after(&self, tool: &str, out: ToolOutput) -> ToolOutput;
 
+    /// Like [`ToolHook::after`], with the id of the call that gave the result (its partial results and its job's result
+    /// too). The agent calls this one. The default ignores the id and calls `after`; a hook that needs to know which call
+    /// this is (calls of one batch run at the same time) overrides it, together with [`ToolHook::before_call`].
+    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
+        let _ = tool_call_id;
+        self.after(tool, out)
+    }
+
     /// Called at the start of each turn (one model response and the calls it makes), in the agent's turn, before that
     /// turn's first [`ToolHook::before_call`] and before its model request. A hook that resets its per-turn state here
     /// is therefore never asked about a call of the new turn before the reset. The default does nothing.
@@ -100,6 +108,13 @@ impl ToolHook for HookChain {
 
     fn after(&self, tool: &str, out: ToolOutput) -> ToolOutput {
         self.hooks.iter().fold(out, |out, hook| hook.after(tool, out))
+    }
+
+    /// Each member's `after_result`, each fed the output of the one before: the members that pair it with a call see the id.
+    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
+        self.hooks
+            .iter()
+            .fold(out, |out, hook| hook.after_result(tool_call_id, tool, out))
     }
 
     /// Each member's `after_batch`, in order, each awaited before the next.

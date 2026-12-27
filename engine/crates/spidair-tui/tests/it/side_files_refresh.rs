@@ -282,6 +282,10 @@ fn a_write_with_an_absolute_path_marks_the_same_row() {
     let repo = Repo::new();
     let mut app = app_in(&repo);
     let absolute = repo.path().join("a.txt");
+    // The tab is shown while the repository is clean: only the write call's end can mark the row afterwards.
+    files_tab(&mut app);
+    assert!(wait_for(&mut app, "a.txt"), "{:?}", rows(&draw(&mut app)));
+    assert_eq!(counts(&app, "a.txt"), None, "nothing changed yet");
     repo.write("a.txt", "two\n");
     tool_call(
         &mut app,
@@ -289,7 +293,6 @@ fn a_write_with_an_absolute_path_marks_the_same_row() {
         "write",
         json!({"path": absolute.to_str().expect("utf8 path"), "content": "two\n"}),
     );
-    files_tab(&mut app);
     assert!(
         wait_for(&mut app, &row_text("~", "a.txt")),
         "an absolute path names the row too: {:?}",
@@ -327,7 +330,8 @@ fn a_call_to_another_tool_leaves_the_marks_as_they_were() {
     tool_call(&mut app, "c1", "edit", json!({"path": "a.txt", "edits": []}));
     files_tab(&mut app);
     assert!(wait_for(&mut app, &row_text("~", "a.txt")));
-    repo.write("a.txt", "silent\n");
+    // Two lines for one: a rescan now would count (2, 1).
+    repo.write("a.txt", "x\ny\n");
     tool_call(&mut app, "r1", "read", json!({"path": "a.txt"}));
     assert!(shows(&mut app, &row_text("~", "a.txt")), "a read is not an edit");
     assert_eq!(
@@ -353,6 +357,12 @@ fn an_edit_with_no_change_to_the_repository_keeps_the_row_marked() {
         wait_for_counts(&mut app, "a.txt", (1, 1)),
         "with the counts of the edit"
     );
+
+    // A second edit that writes nothing new.
+    tool_call(&mut app, "c2", "edit", json!({"path": "a.txt", "edits": []}));
+    assert_eq!(app.side().view::<FilesView>().map(FilesView::count), Some(1));
+    assert_eq!(counts(&app, "a.txt"), Some((1, 1)));
+    assert!(shows(&mut app, &row_text("~", "a.txt")), "{:?}", rows(&draw(&mut app)));
 }
 
 #[test]

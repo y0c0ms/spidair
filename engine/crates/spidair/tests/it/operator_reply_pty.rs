@@ -6,9 +6,12 @@
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
+use std::thread;
+use std::time::Instant;
+
 use serde_json::{Value, json};
 
-use crate::interactive_pty::{Harness, MODEL, Term};
+use crate::interactive_pty::{Harness, MODEL, POLL, Term, WAIT};
 use crate::support::mock::{Reply, tool_results, user_text};
 
 /// The parent delegates one task; the child asks which branch, and reports once it has the operator's answer.
@@ -34,13 +37,17 @@ fn route(body: &Value) -> Reply {
     }
 }
 
-/// Clicks the character `offset` columns after the start of the last `text` on the screen line that `line` picks.
+/// Clicks the start of the last `text` on the screen line that `line` picks, once such a line is there.
 fn click(term: &mut Term, text: &str, line: impl Fn(&str) -> bool) {
-    let screen = term.screen();
-    let found = screen.lines().enumerate().find(|(_, l)| line(l));
-    let (row, found) = found.unwrap_or_else(|| panic!("nothing to click on for {text:?}:\n{screen}"));
-    let column = found[..found.rfind(text).unwrap()].chars().count() + 1;
-    let row = row + 1;
+    let deadline = Instant::now() + WAIT;
+    let (row, column) = loop {
+        let screen = term.screen();
+        if let Some((row, found)) = screen.lines().enumerate().find(|(_, l)| line(l)) {
+            break (row + 1, found[..found.rfind(text).unwrap()].chars().count() + 1);
+        }
+        assert!(Instant::now() < deadline, "nothing to click on for {text:?}:\n{screen}");
+        thread::sleep(POLL);
+    };
     term.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
 }
 
@@ -52,7 +59,8 @@ fn the_report_of_a_run_the_operator_answered_reaches_the_agent() {
     term.wait_for(MODEL);
     term.type_line("delegate this to a subagent");
     term.wait_for("PARENT-WAITS for the operator");
-    // Every `subagent` call is a job: it ends with the question, and until then the badge counts it beside the run.
+    // Every `subagent` call is a job: it ends with the question. The badge counts what still runs, and for a moment that is nothing:
+    // the job has ended and the run is not listed yet.
     term.wait_for("[job_result]");
     click(&mut term, "J1", |l| l.trim_end().ends_with("J1"));
     term.wait_for("shell · ");

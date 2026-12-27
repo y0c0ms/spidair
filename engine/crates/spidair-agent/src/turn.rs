@@ -1,6 +1,7 @@
 //! One run of the agent loop (Pi's `runLoop`): turns, streaming, tool batches.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use spidair_provider::is_context_overflow;
@@ -76,7 +77,7 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             return end_failed_turn(&agent, message, &added, &cancel).await;
         }
-        let calls = without_null_arguments(message.tool_calls().cloned().collect());
+        let calls: Vec<ToolCall> = message.tool_calls().cloned().collect();
         response_ended(&agent, turn, &message.usage, calls.is_empty());
         let results = if calls.is_empty() {
             Vec::new()
@@ -320,7 +321,10 @@ fn request_effort(agent: &Agent) -> ThinkingLevel {
 /// `turn` is the 1-based number of the turn within the run.
 async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> AssistantMessage {
     let started = Instant::now();
+    // Not while a level is being saved: kept until this request's level is read.
+    let free = agent.requests_free(cancel).await;
     let thinking = request_effort(agent);
+    drop(free);
     let (mut req, messages, provider, hook, usage_from) = agent.with(|st| {
         let cfg = &st.cfg;
         let tools = agent.declared_tools(cfg);
@@ -502,19 +506,26 @@ async fn stream_into(
 /// A call of the batch: already decided, or running on its own task.
 enum Slot {
     Ready(ToolOutput),
-    Running(JoinHandle<(ToolOutput, Option<u64>)>),
+    Running(JoinHandle<(ToolOutput, Option<u64>)>, Answered),
 }
 
-/// The calls with a `null` argument read as absent (`spidair_types::without_nulls`). A model that fills every
-/// property of a tool's schema (a strict schema requires them all and allows `null` for the optional ones) sends `null`
-/// for an optional property it has no value for, and every reader -- the tool, the hook gate, the dispatcher's schema
-/// check -- takes the schema's own meaning of absence. The assistant message keeps the call as the model sent it.
-fn without_null_arguments(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+/// The tool of `tools` that a call of `name` is for.
+fn named_tool(name: &str, tools: [&[Arc<dyn Tool>]; 2]) -> Option<Arc<dyn Tool>> {
+    let by = |name: &str| tools.into_iter().flatten().find(|t| t.definition().name == name);
+    by(name).or_else(|| by(spidair_lazy::engine_tool(name)?)).cloned()
+}
+
+/// The calls as their tools' schemas read them: every reader -- the tool, the hook gate -- takes a `null` that only says
+/// "not given" as absent (`spidair_types::without_nulls`). The assistant message keeps the call as the model sent it.
+fn as_the_schemas_read(calls: &[ToolCall], find: impl Fn(&str) -> Option<Arc<dyn Tool>>) -> Vec<ToolCall> {
     calls
-        .into_iter()
-        .map(|call| ToolCall {
-            arguments: without_nulls(call.arguments),
-            ..call
+        .iter()
+        .map(|call| {
+            let mut call = call.clone();
+            if let Some(tool) = find(&call.name) {
+                call.arguments = without_nulls(call.arguments, &tool.definition().parameters);
+            }
+            call
         })
         .collect()
 }
@@ -538,24 +549,18 @@ async fn execute_batch(
     // The batch's own token, a child of the run's: Esc cancels it (`Agent::interrupt_tools`) and the run goes on.
     let batch = cancel.child_token();
     agent.with(|st| st.tool_batch = Some(batch.clone()));
+    // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
+    // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it used.
+    let find = |name: &str| -> Option<Arc<dyn Tool>> {
+        named_tool(name, [&tools, &lazy_tools])
+            .or_else(|| (job_tool && name == jobs::JOB_TOOL_NAME).then(|| Arc::new(JobTool(agent.downgrade())) as _))
+    };
+    let calls = as_the_schemas_read(calls, find);
+    let calls = calls.as_slice();
     let mut slots = Vec::with_capacity(calls.len());
     for call in calls {
         emit_start(agent, call);
-        // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
-        // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it
-        // used.
-        let declared = || tools.iter().chain(&lazy_tools);
-        let tool: Option<Arc<dyn Tool>> = declared()
-            .find(|t| t.definition().name == call.name)
-            .or_else(|| {
-                let engine = spidair_lazy::engine_tool(&call.name)?;
-                declared().find(|t| t.definition().name == engine)
-            })
-            .cloned()
-            .or_else(|| {
-                (job_tool && call.name == jobs::JOB_TOOL_NAME)
-                    .then(|| Arc::new(JobTool(agent.downgrade())) as Arc<dyn Tool>)
-            });
+        let tool = find(&call.name);
         let mut immediate = refusal(call, tool.is_some(), truncated, cancel);
         if let (None, Some(hook)) = (&immediate, &hook) {
             immediate = gate_then_before(hook.as_ref(), call, cancel).await;
@@ -567,13 +572,16 @@ async fn execute_batch(
                     cancel: batch.child_token(),
                     updates: ToolUpdates::default(),
                 };
-                Slot::Running(tokio::spawn(run_call(
+                let answered = Answered::default();
+                let task = tokio::spawn(run_call(
                     agent.clone(),
                     tool,
                     call.clone(),
                     ctx,
                     cancel.clone(),
-                )))
+                    answered.clone(),
+                ));
+                Slot::Running(task, answered)
             }
             (text, _) => {
                 let out = ToolOutput::error(text.unwrap_or_default());
@@ -588,7 +596,7 @@ async fn execute_batch(
     for (call, slot) in calls.iter().zip(slots) {
         let (out, duration_ms) = match slot {
             Slot::Ready(out) => (out, None),
-            Slot::Running(task) => await_call(agent, call, task, &batch).await,
+            Slot::Running(task, answered) => await_call(agent, call, task, &answered, &batch).await,
         };
         outs.push(out);
         durations.push(duration_ms);
@@ -610,15 +618,28 @@ async fn execute_batch(
 }
 
 /// How long a tool has, once the run is aborted, to return on its own (its partial result is kept) before its task is
-/// dropped: a tool that ignores its cancel token (a request to a server that never answers) must not hold the turn.
+/// dropped: a tool that ignores its cancel token (a request to a server that never answers) must not hold the turn. It is the
+/// tool's time only: what the engine does with a result (the hook that hides secrets) can take as long on a busy machine.
 const ABORT_GRACE: Duration = Duration::from_millis(500);
 
-/// Waits for the task of a running call. When the run is aborted first, the call gets [`ABORT_GRACE`] to return, then its
-/// task is aborted and the call ends as "Operation aborted".
+/// How a call ends: with its tool's own result, or cut loose. The first to claim it decides, so a call ends once.
+#[derive(Clone, Default)]
+struct Answered(Arc<AtomicBool>);
+
+impl Answered {
+    /// True for the first caller only.
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Waits for the task of a running call. When the run is aborted first, the tool gets [`ABORT_GRACE`] to return, then its
+/// task is aborted and the call ends as "Operation aborted". A tool that returned in time keeps its result.
 async fn await_call(
     agent: &Agent,
     call: &ToolCall,
     mut task: JoinHandle<(ToolOutput, Option<u64>)>,
+    answered: &Answered,
     cancel: &CancelToken,
 ) -> (ToolOutput, Option<u64>) {
     let joined = |result: Result<(ToolOutput, Option<u64>), tokio::task::JoinError>| {
@@ -636,6 +657,9 @@ async fn await_call(
     if let Ok(result) = tokio::time::timeout(ABORT_GRACE, &mut task).await {
         return joined(result);
     }
+    if !answered.claim() {
+        return joined(task.await);
+    }
     task.abort();
     let out = ToolOutput::error("Operation aborted");
     emit_end(agent, call, &out, None);
@@ -645,7 +669,7 @@ async fn await_call(
 /// Emits one partial result of a call as its `tool_execution_update` (through the tool hook, if any).
 fn forward_update(agent: &Agent, hook: Option<&Arc<dyn ToolHook>>, call: &ToolCall, partial: ToolOutput) {
     let partial = match hook {
-        Some(hook) => hook.after(&call.name, partial),
+        Some(hook) => hook.after_result(&call.id, &call.name, partial),
         None => partial,
     };
     agent.with(|st| {
@@ -739,6 +763,7 @@ async fn run_call(
     call: ToolCall,
     mut ctx: ToolContext,
     run: CancelToken,
+    answered: Answered,
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
     let cancel = ctx.cancel.clone();
@@ -757,6 +782,7 @@ async fn run_call(
             r = &mut fut => break r,
         }
     };
+    let in_time = answered.claim();
     while let Ok(partial) = rx.try_recv() {
         forward(partial);
     }
@@ -780,10 +806,12 @@ async fn run_call(
         Err(e) => ToolOutput::error(e.to_string()),
     };
     let out = match hook {
-        Some(hook) => hook.after(&call.name, out),
+        Some(hook) => hook.after_result(&call.id, &call.name, out),
         None => out,
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
-    emit_end(&agent, &call, &out, duration_ms);
+    if in_time {
+        emit_end(&agent, &call, &out, duration_ms);
+    }
     (out, duration_ms)
 }
