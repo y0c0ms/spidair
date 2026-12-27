@@ -1,0 +1,11 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"command":"afk","args":"","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"xxxxx","source":"rpc"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"/afk","source":"interactive"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"tool_call","payload":{"toolName":"ask_user_question","toolCallId":"id-hand-inp1","input":{"question":"x"}},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"xxxxx","source":"interactive"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"tool_call","payload":{"toolName":"ask_user_question","toolCallId":"id-hand-inp2","input":{"question":"x"}},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"xxxxx","source":"interactive"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"command":"afk","args":"off","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}
