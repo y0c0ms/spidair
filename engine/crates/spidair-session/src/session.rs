@@ -591,6 +591,19 @@ impl Session {
         })
     }
 
+    /// The tool this session was brought over from (see [`Session::imported_from`]). The file is read only when it is this session's:
+    /// a new session has none before its first message, and after a detach another session's can be there. An import is a file
+    /// from the start, so without one the header says all there is.
+    pub(crate) fn import_mark(&self) -> Result<Option<String>> {
+        if let Some(tool) = self.header.extra.get(IMPORTED_FROM) {
+            return Ok(Some(tool.as_str().unwrap_or("another tool").to_owned()));
+        }
+        if !self.on_disk || self.detached {
+            return Ok(None);
+        }
+        Self::imported_from(&self.path)
+    }
+
     /// The session file (it may not exist yet, see [`Session::create`]).
     pub fn path(&self) -> &Path {
         &self.path
