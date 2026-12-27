@@ -135,6 +135,17 @@ impl UpdateConfig {
             self.base_url, self.repo
         )
     }
+
+    /// The URL of `engine/tools/install.sh` at the `v<version>` tag of the configured repository, for a user who has to
+    /// run the installer by hand (the public copy of the script, not a path on the machine that built this binary).
+    /// GitHub's page is `blob/`; a Forgejo server's is `src/tag/`.
+    pub fn install_script_url(&self, version: &semver::Version) -> String {
+        const SCRIPT: &str = "engine/tools/install.sh";
+        if self.base_url == DEFAULT_BASE_URL {
+            return format!("{}/{}/blob/v{version}/{SCRIPT}", self.base_url, self.repo);
+        }
+        format!("{}/{}/src/tag/v{version}/{SCRIPT}", self.base_url, self.repo)
+    }
 }
 
 /// What makes a configured URL usable: an http(s) URL, so a typo cannot point the updater at a local file.
@@ -255,6 +266,20 @@ mod tests {
         assert_eq!(
             github.download_url("https://github.com/y0c0ms/spidair/releases/download/v0.2.4/SHA384SUMS"),
             "https://github.com/y0c0ms/spidair/releases/download/v0.2.4/SHA384SUMS"
+        );
+    }
+
+    #[test]
+    fn the_install_script_is_named_by_its_url_at_the_version_tag() {
+        let version = semver::Version::new(0, 2, 11);
+        assert_eq!(
+            UpdateConfig::github().install_script_url(&version),
+            "https://github.com/y0c0ms/spidair/blob/v0.2.11/engine/tools/install.sh"
+        );
+        let forgejo = UpdateConfig::new("http://192.0.2.10:30080", "y0c0ms/spidair", None);
+        assert_eq!(
+            forgejo.install_script_url(&version),
+            "http://192.0.2.10:30080/y0c0ms/spidair/src/tag/v0.2.11/engine/tools/install.sh"
         );
     }
 
