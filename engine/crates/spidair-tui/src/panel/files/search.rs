@@ -107,6 +107,12 @@ impl Stop {
     }
 
     /// Kills the child and waits for its end, so nothing is left behind. For the thread that searches.
+    /// Waits for the child to end by itself and says how it went; `None` when there is none.
+    fn wait(&self) -> Option<std::process::ExitStatus> {
+        let child = self.child().take();
+        child.and_then(|mut child| child.wait().ok())
+    }
+
     fn reap(&self) {
         let child = self.child().take();
         if let Some(mut child) = child {
@@ -128,6 +134,8 @@ pub struct Running {
     files: Option<usize>,
     /// The backend is still streaming (the name is not `running`: that is the method).
     streaming: bool,
+    /// `esc` stopped it.
+    stopped: bool,
     /// The match cap stopped it.
     capped: bool,
 }
@@ -161,6 +169,7 @@ impl Running {
             stop: start(folder, term, tx),
             files: None,
             streaming: true,
+            stopped: false,
             capped: false,
         }
     }
@@ -174,6 +183,7 @@ impl Running {
             stop: Arc::default(),
             files,
             streaming: true,
+            stopped: false,
             capped,
         };
         (running, tx)
@@ -189,6 +199,21 @@ impl Running {
     #[must_use]
     pub fn running(&self) -> bool {
         self.streaming
+    }
+
+    /// Whether `esc` stopped it: what it found stays.
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Stops the search where it is: the child or the walk ends, and nothing more is taken from it.
+    pub fn halt(&mut self) {
+        self.stop.stop();
+        self.streaming = false;
+        self.stopped = true;
+        let (_, closed) = channel();
+        self.rx = closed;
     }
 
     /// Whether [`MAX_HITS`] stopped it.
@@ -351,8 +376,14 @@ fn read_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>, stop: &Stop) 
             break;
         }
     }
-    // At the cap `rg` would go on through the rest of the tree.
+    // At the cap `rg` would go on through the rest of the tree; else its output ended and it says how it went.
+    let status = if capped { None } else { stop.wait() };
     stop.reap();
+    // 2 is an `rg` that failed (an option it does not know, a folder it cannot read). With nothing found, that is no
+    // answer of "0 matches": the walk in process searches instead. What it did find is kept.
+    if matches == 0 && status.and_then(|status| status.code()) == Some(2) {
+        return Err(std::io::Error::other("rg failed"));
+    }
     Ok(Msg::Done { matches, capped })
 }
 
@@ -618,6 +649,7 @@ mod tests {
             stop: start_with(move || Some(script), dir, "needle", tx),
             files: None,
             streaming: true,
+            stopped: false,
             capped: false,
         }
     }
@@ -823,5 +855,23 @@ mod tests {
             [".env.example", "a.txt"],
             "with rg when it is here"
         );
+    }
+
+    /// An `rg` that fails (an old one that does not know an option) is no answer of "0 matches": the walk in process
+    /// searches instead. What a failing one did print is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_rg_is_not_no_matches() {
+        let d = tree(&[("a.txt", "a needle\n")]);
+        let mut search = scripted(d.path(), "echo bad >&2; exit 2");
+        let (hits, _) = drain_all(&mut search);
+        assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        let d = tree(&[("b.txt", "needle\n")]);
+        let mut search = scripted(d.path(), r"printf 'x.txt\0001:needle\n'; exit 2");
+        let (hits, _) = drain_all(&mut search);
+        assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["x.txt"]);
+        let d = tree(&[("c.txt", "needle\n")]);
+        let mut search = scripted(d.path(), "exit 1");
+        assert_eq!(drain_all(&mut search).0.len(), 0, "1 is rg's own answer of no match");
     }
 }

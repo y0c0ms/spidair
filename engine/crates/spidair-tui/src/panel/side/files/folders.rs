@@ -126,7 +126,13 @@ impl Folders {
     /// Asks about `path` and waits [`GLANCE`] for the answer: what the screen's thread may ask the disk.
     pub(super) fn look(&mut self, path: &Path) -> There {
         self.ask([path]);
-        self.is_there(path)
+        // A question still out: what the folder answered before is no word on it now. A share that was there and is
+        // gone would read as there, and the caller would read it on the screen's thread.
+        let owed = self
+            .known
+            .get(path)
+            .is_some_and(|known| known.asked.is_some() && !known.silent);
+        if owed { There::Asked } else { self.is_there(path) }
     }
 
     /// Takes the answers that arrived; true when what is known changed.
@@ -174,7 +180,7 @@ impl Folders {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -223,6 +229,33 @@ mod tests {
         folders.tx.send((share.to_path_buf(), Some(true))).unwrap();
         assert!(folders.pump(now + LIMIT * 2));
         assert_eq!(folders.is_there(share), There::Yes);
+    }
+
+    /// Answers the first time it is asked about `/mnt/once`, then never again.
+    fn dies(path: &Path) -> Option<bool> {
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        if ASKED.swap(true, Ordering::SeqCst) {
+            std::thread::park();
+        }
+        path.starts_with("/mnt").then_some(true)
+    }
+
+    /// A share that was there and is gone: what it said before is no word on it now.
+    #[test]
+    fn a_folder_that_stopped_answering_is_not_said_to_be_there() {
+        let mut folders = Folders::asking(dies);
+        let share = Path::new("/mnt/once");
+        let begun = Instant::now();
+        while folders.look(share) != There::Yes {
+            assert!(begun.elapsed() < Duration::from_secs(20), "it answers the first time");
+            folders.pump(Instant::now());
+        }
+        assert_eq!(folders.look(share), There::Asked);
+        assert_eq!(
+            folders.is_there(share),
+            There::Yes,
+            "the roots row goes on with what it knew"
+        );
     }
 
     /// A share whose host is gone answers with an error after a while: it stays a folder that does not answer, so a

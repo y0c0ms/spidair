@@ -2715,6 +2715,98 @@ proptest::proptest! {
     }
 }
 
+#[test]
+fn esc_in_the_search_field_stops_a_contents_search_and_keeps_what_it_found() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    let hit = search::Hit {
+        path: "a.rs".to_owned(),
+        line: 1,
+        text: "a needle".to_owned(),
+    };
+    let tx = searching(&mut v, "needle", 3, vec![hit]);
+    v.focus = Focus::Search;
+    v.tick(Instant::now(), true);
+    assert!(v.searching());
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(shown.contains("esc stops the search"), "{shown}");
+    assert!(
+        !shown.contains("stopped"),
+        "a running search is not said to be stopped: {shown}"
+    );
+    v.on_key(key(KeyCode::Esc));
+    assert!(!v.searching(), "stopped");
+    assert_eq!(v.hits.len(), 1, "what was found stays");
+    tx.send(search::Msg::Hit(v.hits[0].clone())).ok();
+    v.tick(Instant::now(), true);
+    assert_eq!(v.hits.len(), 1, "and nothing more is taken");
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(
+        shown.contains("stopped") && !shown.contains("esc stops the search"),
+        "{shown}"
+    );
+}
+
+/// A long text pasted by mistake: the fields take its start, and drawing measures them once.
+#[test]
+fn a_paste_is_cut_to_what_a_field_can_mean() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    v.focus_search();
+    assert!(v.paste_search(&"x".repeat(100_000)));
+    assert_eq!(v.query.text.len(), 500);
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(shown.contains("xxxxxxxxxx"), "{shown}");
+    // A field too short for its text shows the end, where the cursor is.
+    v.query = Edit::new("");
+    v.paste_search(&format!("{}END", "z".repeat(200)));
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(shown.contains("zzzzzEND"), "{shown}");
+    v.edit.text.clear();
+    v.edit.at = 0;
+    v.paste_path(&"y".repeat(100_000));
+    assert_eq!(v.edit.text.len(), 4096);
+}
+
+/// The listing of a folder whose share is gone never comes: one thread waits for it, nothing animates, and a hidden
+/// tab asks for no wake-up.
+#[test]
+fn a_folder_that_never_lists_is_read_once_and_costs_nothing_hidden() {
+    let d = tree(&[("sub/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let sub = d.path().join("sub");
+    v.dir = sub.clone();
+    v.reading.insert(sub.clone(), 7);
+    v.list_gen = 99;
+    v.refresh();
+    v.refresh();
+    v.refresh();
+    assert_eq!(
+        (v.list_gen, v.read_again),
+        (7, true),
+        "the read in flight is the one waited for"
+    );
+    let later = Instant::now() + folders::LIMIT * 2;
+    v.loading = true;
+    v.loading_since = Instant::now();
+    v.tick(later, false);
+    assert!(!SideView::loading(&v), "nothing animates");
+    v.drives = None;
+    assert_eq!(v.next_deadline(later, false), None, "hidden: no wake-up");
+    let shown = v.next_deadline(later, true).expect("shown: still looked for");
+    assert!(shown >= later + Duration::from_secs(1), "slowly");
+    // It answers after all: taken, and read once more for the changes asked meanwhile.
+    v.tx.send(Read {
+        ticket: 7,
+        path: sub,
+        listing: Box::default(),
+        error: None,
+    })
+    .unwrap();
+    v.tick(later, true);
+    assert_eq!((v.list_gen, v.read_again), (8, false));
+}
+
 /// A dead share: the folder named `pinned` never answers on its own.
 fn dead_share(path: &Path) -> Option<bool> {
     if path.ends_with("pinned") {
@@ -2766,4 +2858,53 @@ fn a_digit_and_a_right_click_mean_the_button_on_the_screen_when_an_answer_is_wai
     // The next tick takes the answer: the missing folder's button goes then.
     v.tick(Instant::now(), true);
     assert!(!v.roots.iter().any(|r| r.path == pins[0]));
+}
+
+/// While the names are still being walked, the search field says how to stop.
+#[test]
+fn a_name_search_under_way_says_that_esc_stops_it() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    search_for(&mut v, "a");
+    assert!(v.names_busy(), "nothing was taken from the walk yet");
+    let now = Instant::now();
+    assert_eq!(
+        v.next_deadline(now, false),
+        Some(now + LOADING_POLL),
+        "the walk is looked at again"
+    );
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(shown.contains("esc stops the search"), "{shown}");
+    searched(&mut v);
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(!shown.contains("esc stops the search"), "{shown}");
+}
+
+/// A hidden view asks to be woken when its paths are due to be dropped, not before.
+#[test]
+fn a_hidden_view_with_names_wakes_up_when_they_are_due() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    search_for(&mut v, "a");
+    searched(&mut v);
+    let now = Instant::now();
+    v.tick(now, false);
+    assert_eq!(v.next_deadline(now, false), Some(now + INDEX_HIDDEN_TTL));
+}
+
+/// A contents search that read to the end says its counts and no more.
+#[test]
+fn a_search_that_ran_to_the_end_is_not_said_to_be_stopped() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    let tx = searching(&mut v, "needle", 3, vec![]);
+    tx.send(search::Msg::Done {
+        matches: 0,
+        capped: false,
+    })
+    .unwrap();
+    v.tick(Instant::now(), true);
+    assert!(!v.searching(), "over");
+    let shown = screen(&render(&mut v, 60, 16));
+    assert!(shown.contains("0 matches") && !shown.contains("stopped"), "{shown}");
 }
