@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/tests/it/side_collapse.rs
+expression: "region(&buf, 70 - app.side().rail_width())"
+---
+┃«
+┃A2
+┃D
+┃F
+┃G
+┃N
+┃T
+┃J2
+┃K
+┃C
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+┃
+──╮
+  │
+──╯
