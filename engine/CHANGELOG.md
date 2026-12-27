@@ -24,6 +24,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - lint: the spelling check leaves downloaded packages (`node_modules`) out, which had turned the nightly gate red (engine/chaos-refused-spidair)
 - tests: 32 tests of the session, boot, types and models crates that could not fail now fail when the code breaks (engine/test-audit-session-types)
 - sessions: opening a session brought over from another tool (`--session`, `-c`) no longer moves the run into the folder it records: the start asks first, never offers the home folder, and a restart keeps the answer; `-p` and rpc stay and say so (engine/hole-import)
+- voice: spoken commands work ("stop", "what are you doing", "faster", "work quietly", "show files"): they are carried out and not sent to the model (engine/rescue-voice-commands)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
 - settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).

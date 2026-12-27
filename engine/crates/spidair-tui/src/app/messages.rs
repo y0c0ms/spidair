@@ -350,6 +350,8 @@ pub enum UiRequest {
     OpenView {
         /// The view name the model gave.
         name: String,
+        /// The operator asked, by voice: the column is his to have, in a narrow window too (as after `alt+<n>`).
+        by_operator: bool,
         /// The answer: what was opened, or the names of the views when the name is unknown.
         reply: oneshot::Sender<String>,
     },

@@ -1110,7 +1110,7 @@ impl SidePanel {
     }
 
     /// The operator asked for the column this session (a key or a click): it is theirs now, not the saved layout's.
-    fn ask(&mut self) {
+    pub(crate) fn ask(&mut self) {
         self.shape.asked = Asked::Operator;
     }
 
