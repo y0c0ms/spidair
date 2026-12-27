@@ -1,0 +1,27 @@
+{
+  "models": {
+    "gemini-fake-pro-high": {
+      "displayName": "Fake Gemini Pro High",
+      "quotaInfo": {"remainingFraction": 0.4, "resetTime": "2026-12-10T05:00:00Z"}
+    },
+    "gemini-fake-flash": {
+      "displayName": "Fake Gemini Flash",
+      "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2026-12-10T03:00:00Z"}
+    },
+    "claude-fake-sonnet": {
+      "displayName": "Fake Claude Sonnet",
+      "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-12-10T04:00:00Z"}
+    },
+    "claude-fake-opus-thinking": {
+      "displayName": "Fake Claude Opus Thinking",
+      "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-12-10T04:00:00Z"}
+    },
+    "gpt-fake-oss": {
+      "displayName": "Fake Other Model",
+      "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-10T06:00:00Z"}
+    },
+    "fake-model-without-quota": {
+      "displayName": "Fake Model With No Quota Info"
+    }
+  }
+}
