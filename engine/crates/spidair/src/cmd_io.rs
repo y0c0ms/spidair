@@ -392,6 +392,25 @@ exit 2\n"
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn share_names_no_branch_when_none_was_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = saved_session(dir.path());
+        let gh = fake_gh(dir.path(), 0);
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        share_with(gh.to_str().unwrap(), &ui, Some(&session));
+        let (_, message, reply) = shown_then_asked(&mut rx).await;
+        assert!(message.ends_with("this session's id, start and folder."), "{message}");
+        reply.send(false).unwrap();
+        assert_eq!(next_notice(&mut rx).await, "Not shared: nothing was uploaded.");
+        // A `gh` that is there and cannot run is not called missing: here it is a folder.
+        share_with(dir.path().to_str().unwrap(), &ui, Some(&session));
+        let refused = next_notice(&mut rx).await;
+        assert!(refused.starts_with("Failed to create gist: "), "{refused}");
+        assert!(!refused.contains("not installed"), "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn share_says_what_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let session = saved_session(dir.path());

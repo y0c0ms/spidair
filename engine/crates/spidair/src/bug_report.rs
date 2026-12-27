@@ -862,4 +862,35 @@ mod tests {
         flow.await.unwrap();
         assert_eq!(notices.last().unwrap().0, "Bug report cancelled");
     }
+
+    /// "No" to the transcript question keeps the session out of the report, also when there is one, and the report says so.
+    #[tokio::test]
+    async fn a_no_to_the_transcript_keeps_the_session_out_of_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(spidair_types::Message::User(spidair_types::UserMessage::new(
+                "private words",
+            )))
+            .unwrap();
+        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = make_ctx(tx, dir.path(), Some(session), &[]);
+        let bundle = build(&ctx, "it broke", false, 1_700_000_000_123).unwrap();
+        let names: Vec<_> = bundle.files.iter().map(|file| file.name).collect();
+        assert_eq!(names, ["report.json", "diagnostics.json"]);
+        let report: Value = serde_json::from_slice(&bundle.files[0].data).unwrap();
+        assert_eq!(report["session"]["included"], false);
+        assert_eq!(report["hint"], "it broke");
+        // Transcript no, no summary, then cancel at the last question.
+        let flow = tokio::spawn(run(ctx, "it broke".into()));
+        let notices = play(rx, picks(&[Some(1), Some(1), Some(2)]), "").await;
+        flow.await.unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|(text, _)| text.contains("Transcript: not included")),
+            "{notices:?}"
+        );
+    }
 }

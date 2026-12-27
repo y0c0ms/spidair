@@ -431,4 +431,34 @@ mod tests {
             "no outside file is referenced"
         );
     }
+
+    #[test]
+    fn a_command_that_failed_or_was_cancelled_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = |code: Option<i32>, cancelled: bool| {
+            json!({"role": "bashExecution", "command": "make", "output": "", "exitCode": code, "cancelled": cancelled,
+                "truncated": false, "timestamp": 4})
+        };
+        let session = session(
+            dir.path(),
+            &[
+                ("1", None, ran(Some(2), false)),
+                ("2", None, ran(None, true)),
+                ("3", None, ran(Some(0), false)),
+            ],
+        );
+        let page = Page::of(&session);
+        let marked = page.lines().iter().filter(|line| line.contains("(failed)")).count();
+        assert_eq!((marked, page.html().matches("msg tool error").count()), (2, 2));
+    }
+
+    /// Only a whole brief is the engine's; a prompt that names its tags is the user's text.
+    #[test]
+    fn a_prompt_that_only_names_the_tags_of_the_brief_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = ["<workspace>\nis this tag yours?", "and what is </workspace>"];
+        let session = session(dir.path(), &[("1", None, user(typed[0])), ("2", None, user(typed[1]))]);
+        let page = Page::of(&session);
+        assert!(says(&page, "is this tag yours?") && says(&page, typed[1]));
+    }
 }

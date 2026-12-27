@@ -12,6 +12,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - logins and keys: a refreshed login is not lost when `auth.json` cannot be written; `/login google-antigravity` asks before it replaces a sign-in; a redirect to another server no longer takes the API key along; passwords in MCP URLs are not shown; a bad update address is an error and the token stays on its own server (engine/fix-m-auth)
 - tests: a mutation run of the code that kills process trees runs its tests in a PID namespace, so it keeps its machine (engine/mutants-proctree)
 - tests: a mutation run of the crate spidair builds the programs its tests start, so that branches which change it are checked again (engine/mutants-helpers)
+- tests: a No to the transcript question of `/bug`, failed commands on a shared page and the question of `/share` without a left branch are tested (engine/session-page-tests)
 
 ## 2026-12-26
 - keys: one part of the screen has the keyboard; a key that the side tab or the open file does not use goes nowhere (it went into your draft), and a paste goes to the field that has the keys: the filters of Jobs, Settings, `/model`, `/login` and `/resume`, a typed answer in Todo, the find bar. A paste that nothing takes says so (engine/one-keyboard-owner)
