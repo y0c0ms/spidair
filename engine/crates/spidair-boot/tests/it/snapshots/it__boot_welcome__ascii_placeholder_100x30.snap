@@ -1,0 +1,16 @@
+---
+source: crates/spidair-boot/tests/it/boot_welcome.rs
+expression: "text(&painted_in(100, 30, &placeholder(), GlyphTier::Ascii))"
+---
+s p i d a i r
+-------------
+v0.2.11
+0 extensions  .  0 context files
+
+/hotkeys  .  ctrl+l model  .  esc interrupt  .  alt+\ panel  .  alt+1-3 resume
+
+- Usage  no cache . /usage ------------------------------------------------------------------------
+no provider connected
+ - Resume --------------------------------------   - Todo -----------------------------------------
+ no earlier sessions                               none open
+ (in this folder)                                  (newest session)
