@@ -228,6 +228,24 @@ opt-level = 1
 [profile.dev.package.spidair-voice-io]
 opt-level = 1
 
+# Every tool result is searched for secrets, with some two hundred patterns that are compiled when they are first needed. At opt-level 0
+# the first result of a session took 1.5 s for it and an interrupted wait 0.12 s, on a free machine; on a busy one the answer to an Esc
+# came seconds late, and the tests of the one second it may take were red in 7 merge gates (26 December).
+[profile.dev.package.regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
+
 # The image codecs scale a refused photo to the size a provider takes. At opt-level 0 one 5 MB PNG takes 30-47 s on a CI runner:
 # poison_corpus's random test draws it twice in some runs and then went over its 60 s limit (7 red merge gates, 21-23 December).
 [profile.dev.package.image]

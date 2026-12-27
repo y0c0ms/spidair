@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-27
+- tools: after an Esc on a busy machine the agent gets what the interrupted tool answered (that a job is still running, the output so far) instead of "Operation aborted" (engine/esc-keeps-result)
 - tools: a save by `edit` or `write` keeps the temp file as closed as the old one, keeps a file's group, and no longer empties a file it has to write in place (engine/fix-delta-save)
 - tests: the weekly mutation run no longer calls exclusions out of date that are not, and its baselines hold the scores of 27 Dec (engine/mutants-weekly)
 - images and search: a zoomed PDF page is drawn on sixel terminals; a search pasted with a CR line end opens the result (engine/fix-m-a-image)
