@@ -907,6 +907,7 @@ fn saved_setting_overrides_the_profile_default_for_the_brief() {
 
     // A print run sends no brief by itself, so a saved "off" shows only where the default is on: the TUI.
     let h = Harness::new(vec![spidair_testkit::mock_anthropic::Reply::Text("ok".into())]);
+    std::fs::write(h.cwd.join("README.md"), "Something for a brief to tell.\n").unwrap();
     let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "workspaceBrief": {"enabled": false}});
     std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
     let mut term = h.spawn_with(&[], &[("SPIDAIR_PROFILE", "interactive")]);
