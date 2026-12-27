@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-provider",
+  "score": 98.3,
+  "caught": 1829,
+  "missed": 32,
+  "timeout": 16,
+  "unviable": 181,
+  "run": "51609560415"
+}
