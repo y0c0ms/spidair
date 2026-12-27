@@ -1,0 +1,56 @@
+{
+  "projection": {
+    "files": [],
+    "requests": 0,
+    "responses": [
+      {
+        "command": "steer",
+        "success": true
+      },
+      {
+        "command": "steer",
+        "success": true
+      },
+      {
+        "command": "follow_up",
+        "success": true
+      },
+      {
+        "command": "clear_queue",
+        "data": {
+          "followUp": [
+            "later"
+          ],
+          "steering": [
+            "first",
+            "second"
+          ]
+        },
+        "success": true
+      },
+      {
+        "command": "clear_queue",
+        "data": {
+          "followUp": [],
+          "steering": []
+        },
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "medium"
+        },
+        "success": true
+      }
+    ]
+  },
+  "recordedFrom": "pi 1.6.1 (node v22.23.1)"
+}
