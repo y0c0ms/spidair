@@ -212,6 +212,8 @@ struct Cmd<'a> {
     dir: Option<&'a str>,
     /// The command line a wrapper hands on as one string (`env -S STRING`, `flock FILE -c STRING`).
     script: Option<&'a str>,
+    /// The words that `env -S STRING` puts behind the ones of its string.
+    more: &'a [String],
 }
 
 impl<'a> Cmd<'a> {
@@ -224,6 +226,7 @@ impl<'a> Cmd<'a> {
             args,
             dir: found.dir,
             script: found.script,
+            more: found.more,
         })
     }
 
@@ -234,6 +237,14 @@ impl<'a> Cmd<'a> {
         pos.extend(strs(self.args.get(dd + 1..).unwrap_or_default()));
         (opts, pos)
     }
+}
+
+/// The words as a command line that has them again.
+fn quoted<S: AsRef<str>>(words: impl IntoIterator<Item = S>) -> String {
+    let quoted = words
+        .into_iter()
+        .map(|word| format!("'{}'", word.as_ref().replace('\'', "'\\''")));
+    quoted.collect::<Vec<_>>().join(" ")
 }
 
 fn strs(words: &[String]) -> impl Iterator<Item = &str> {
@@ -382,6 +393,7 @@ struct Located<'a> {
     at: usize,
     dir: Option<&'a str>,
     script: Option<&'a str>,
+    more: &'a [String],
 }
 
 /// Finds the command word. `env` with no command (a dump) is the command itself, and so is a wrapper that takes its
@@ -419,6 +431,9 @@ fn locate(words: &[String]) -> Option<Located<'_>> {
             }
         }
         if found.script.is_some() {
+            if name == "env" {
+                found.more = words.get(i..).unwrap_or_default();
+            }
             found.at = wrapper_at;
             return Some(found);
         }
@@ -449,13 +464,26 @@ fn wrapper_options<'a>(
         }
         match (name, option) {
             ("sudo" | "doas", "D" | "chdir") | ("env", "C" | "chdir") => found.dir = value,
-            ("env", "S" | "split-string") | ("flock" | "su" | "script", "c" | "command") => {
+            ("env", "S" | "split-string") => {
+                // The words of the string come first, and what follows is read behind them: options too.
                 found.script = value;
+                break;
             }
+            ("flock" | "su" | "script", "c" | "command") => found.script = value,
             _ => {}
         }
     }
     i
+}
+
+/// The command line that a wrapper hands on, given its string `script`. `env` goes on with the words of the string and the ones
+/// behind it.
+fn handed_on<'a>(script: &'a str, cmd: &Cmd<'_>, vars: &secret::Known) -> Cow<'a, str> {
+    if cmd.head != "env" {
+        return script.into();
+    }
+    let more = quoted(cmd.more.iter().map(|word| secret::expand(word, vars)));
+    format!("env {} {more}", secret::expand(script, vars)).into()
 }
 
 /// The words behind a shell's name as the shell takes them.
@@ -467,6 +495,8 @@ struct ShellArgs<'a> {
     file: Option<&'a str>,
     /// `-s`: the script comes from stdin even when words follow; they are its arguments (`bash -s arg`).
     stdin: bool,
+    /// `--version` or `--help`: it runs nothing.
+    tells: bool,
 }
 
 impl<'a> ShellArgs<'a> {
@@ -478,7 +508,7 @@ impl<'a> ShellArgs<'a> {
             match words.next() {
                 Some("-" | "--") => break words.next(),
                 Some("--rcfile" | "--init-file") => drop(words.next()),
-                Some(word) if word.starts_with("--") => {}
+                Some(word) if word.starts_with("--") => out.tells |= matches!(word, "--version" | "--help"),
                 Some(word) if word.starts_with(['-', '+']) => {
                     runs_text |= short(&[word], 'c');
                     out.stdin |= short(&[word], 's');
@@ -509,7 +539,10 @@ fn reads_stdin(cmd: &Cmd<'_>) -> bool {
     let named = args.file.is_some_and(|file| STDIN_FILES.contains(&file));
     match cmd.head {
         "source" | "." => named,
-        head => SHELLS.contains(&head) && args.script.is_none() && (args.file.is_none() || named || args.stdin),
+        head => {
+            let runs_stdin = args.file.is_none() || named || args.stdin;
+            SHELLS.contains(&head) && args.script.is_none() && runs_stdin && !args.tells
+        }
     }
 }
 
@@ -593,6 +626,9 @@ struct Shell<'a> {
     captured: bool,
     /// The variables that the shell around a substitution has set.
     inherited: secret::Vars,
+    /// Where the shells of the line in hand run that got no text of their own: the here-document of a group around them is
+    /// their script.
+    waiting: Vec<Dirs>,
 }
 
 #[derive(Clone, Copy)]
@@ -623,6 +659,7 @@ impl<'a> Shell<'a> {
             named: Vec::new(),
             captured: false,
             inherited: secret::Vars::new(),
+            waiting: Vec::new(),
         }
     }
 
@@ -678,6 +715,14 @@ impl<'a> Shell<'a> {
         checked
     }
 
+    /// [`Shell::apart`], in the folders `dirs`.
+    fn at(&mut self, dirs: &Dirs, check: impl FnOnce(&mut Self) -> Check) -> Check {
+        self.apart(false, |sh| {
+            sh.dirs = dirs.clone();
+            check(sh)
+        })
+    }
+
     /// Checks a command line that a command `depth` levels deep runs in a process of its own.
     fn child(&mut self, src: &str, depth: usize, literal: bool) -> Check {
         self.apart(false, |sh| sh.command(src, depth + 1, literal))
@@ -718,6 +763,7 @@ impl<'a> Shell<'a> {
             cmd.is_some_and(|cmd| reads_stdin(&cmd) || program_on_stdin(&cmd))
         });
         when(piped, "shell.pipe-to-shell")?;
+        let waiting = std::mem::take(&mut self.waiting);
         let certain = fs::certain(parsed);
         // What a loop sets at its end, the start of it has the next time.
         let mut vars = self.inherited.clone();
@@ -752,13 +798,37 @@ impl<'a> Shell<'a> {
         if let Some((_, before)) = outside.into_iter().next() {
             self.dirs = before;
         }
-        // Also for a shell in a group whose stdin it is (`{ bash; } <<EOF`).
-        let shell_in = parsed
-            .stages()
-            .filter_map(|s| Cmd::of(&s.words))
-            .any(|c| reads_stdin(&c));
-        let mut texts = parsed.stages().filter(|_| shell_in).flat_map(|s| &s.stdin);
-        texts.try_for_each(|text| self.child(text, depth, false))
+        self.waiting = waiting;
+        Ok(())
+    }
+
+    /// Checks the texts that a stage gives to a shell: to its own command, which runs in `dirs`, or to the shells in the group it
+    /// is.
+    fn shell_input(&mut self, stage: &Stage, cmd: Option<&Cmd<'_>>, dirs: &Dirs, depth: usize) -> Check {
+        let shell = cmd.filter(|cmd| reads_stdin(cmd));
+        if stage.stdin.is_empty() {
+            if shell.is_some() && stage.inputs.is_empty() {
+                self.waiting.push(dirs.clone());
+            }
+            return Ok(());
+        }
+        let places = match shell {
+            // It is this shell that reads the text: a `cd` in it stays.
+            Some(cmd) if matches!(cmd.head, "source" | ".") => {
+                let mut texts = stage.stdin.iter();
+                return texts.try_for_each(|text| self.command(text, depth + 1, false));
+            }
+            Some(_) => vec![dirs.clone()],
+            None if stage.compound => std::mem::take(&mut self.waiting),
+            None => return Ok(()),
+        };
+        for (place, text) in places
+            .iter()
+            .flat_map(|place| stage.stdin.iter().map(move |text| (place, text)))
+        {
+            self.at(place, |sh| sh.command(text, depth + 1, false))?;
+        }
+        Ok(())
     }
 
     fn pipeline(&mut self, pipe: &[Stage], depth: usize, line: &Line<'_>) -> Check {
@@ -808,20 +878,22 @@ impl<'a> Shell<'a> {
         };
         self.name_words(stage, cmd.as_ref(), line, &dirs);
         let bases = dirs.bases(&self.cx.cwd);
+        let read = self.shell_input(stage, cmd.as_ref(), &dirs, at.1);
+        self.note(read)?;
         if let Some(cmd) = &cmd {
             let program = program_on_stdin(cmd);
             let piped = at.0 > 0 && (reads_stdin(cmd) || (program && stage.stdin.is_empty()));
             when(piped || runs_unseen_script(stage, cmd), "shell.pipe-to-shell")?;
             if let Some(language) = code::language(cmd.head).filter(|_| program) {
                 let mut texts = stage.stdin.iter();
-                texts.try_for_each(|text| self.script(text, language, at.1))?;
+                self.at(&dirs, |sh| texts.try_for_each(|text| sh.script(text, language, at.1)))?;
             }
             let made = match shell_script(cmd).filter(|_| SHELLS.contains(&cmd.head)) {
                 Some(script) => is_made(script),
                 None => cmd.head == "eval" && cmd.args.iter().any(|a| is_made(a)),
             };
             for text in printed(stage).iter().filter(|_| made) {
-                self.child(text, at.1, false)?;
+                self.at(&dirs, |sh| sh.command(text, at.1 + 1, false))?;
             }
             kill::substituted(cmd, &stage.subs, self.typed)?;
             let ran = self.run(cmd, at.1, line);
@@ -880,7 +952,7 @@ impl<'a> Shell<'a> {
             return checked;
         }
         if let Some(script) = cmd.script {
-            return self.child(script, depth, false);
+            return self.child(&handed_on(script, cmd, line.certain), depth, false);
         }
         if let Some(script) = shell_script(cmd).filter(|_| SHELLS.contains(&cmd.head)) {
             // A script handed to a shell is a command line again, whatever it was quoted in.
@@ -889,9 +961,7 @@ impl<'a> Shell<'a> {
         // `A='git reset --hard'; $A`: the command is what the variable holds.
         let named = secret::expand(cmd.head, line.certain);
         if named != cmd.head && !named.trim().is_empty() {
-            let args = cmd.args.iter().map(|arg| format!(" '{}'", arg.replace('\'', "'\\''")));
-            let line: String = std::iter::once(named).chain(args).collect();
-            return self.child(&line, depth, false);
+            return self.child(&format!("{named} {}", quoted(cmd.args)), depth, false);
         }
         if let Some(language) = code::language(cmd.head) {
             for text in cmd.args {
@@ -989,11 +1059,7 @@ impl<'a> Shell<'a> {
     fn runs(&mut self, runs: &[code::Run], depth: usize) -> Check {
         runs.iter().try_for_each(|run| match run {
             code::Run::Text(text) => self.apart(true, |sh| sh.command(text, depth + 1, false)),
-            code::Run::Words(words) => {
-                let quoted = words.iter().map(|word| format!("'{}'", word.replace('\'', "'\\''")));
-                let line = quoted.collect::<Vec<_>>().join(" ");
-                self.apart(true, |sh| sh.command(&line, depth + 1, false))
-            }
+            code::Run::Words(words) => self.apart(true, |sh| sh.command(&quoted(words), depth + 1, false)),
         })
     }
 }
