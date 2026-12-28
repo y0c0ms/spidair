@@ -291,6 +291,9 @@ pub enum ViewRequest {
     /// Run this slash command, without the slash, as if the operator had typed it (the Settings tab's buttons: `model`,
     /// `restart`, `update`).
     RunCommand(String),
+    /// The word typed into a search field that `/` opened names a slash command and the search finds nothing: put
+    /// `/word` in the prompt, when the prompt is empty, and give it the keys.
+    TypeCommand(String),
     /// Copy this text to the clipboard (the notes tab's `y`, the edit pane's).
     CopyText(String),
     /// Copy this text to the clipboard without a notice: a copy in the browser, which says nothing in any browser.
@@ -535,6 +538,13 @@ pub trait SideView: Any {
     fn slash_filters(&self) -> bool {
         false
     }
+    /// Whether a `/` typed on the view's list goes straight into its search field, which then finds as the word is typed
+    /// (the Settings tab): the app holds nothing back to see whether the word names a command. `false` by default.
+    fn slash_searches(&self) -> bool {
+        false
+    }
+    /// Empties the view's search field and leaves it. Does nothing by default.
+    fn clear_search(&mut self) {}
     /// The box to draw over the whole screen, while the view has one. `None` by default.
     fn overlay(&mut self) -> Option<&mut dyn ViewOverlay> {
         None
@@ -1041,7 +1051,7 @@ impl SidePanel {
     #[must_use]
     pub fn slash_route(&self) -> SlashRoute {
         match self.active() {
-            Some(v) if v.takes_text() => SlashRoute::View,
+            Some(v) if v.takes_text() || v.slash_searches() => SlashRoute::View,
             Some(v) if v.slash_filters() => SlashRoute::Filter,
             _ => SlashRoute::Prompt,
         }
@@ -1364,6 +1374,13 @@ impl SidePanel {
     /// is no view. The app calls this after every key it handed to the panel.
     pub fn take_request(&mut self) -> Option<ViewRequest> {
         self.active_mut()?.take_request()
+    }
+
+    /// Empties the current view's search field (see [`SideView::clear_search`]).
+    pub(crate) fn clear_search(&mut self) {
+        if let Some(view) = self.active_mut() {
+            view.clear_search();
+        }
     }
 
     /// Pasted text, to the current view. Returns whether it took the text. A text field of a view that has no paste of its own

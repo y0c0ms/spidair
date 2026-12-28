@@ -480,7 +480,7 @@ fn a_paste_goes_into_the_settings_filter() {
         .map(|y| (0..160).map(|x| buf[(x, y)].symbol()).chain(["\n"]).collect::<String>())
         .collect();
     assert!(
-        shown.contains("/ bootAnimation"),
+        shown.contains("⌕ [bootAnimation"),
         "the filter holds the paste:\n{shown}"
     );
 }

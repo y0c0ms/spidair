@@ -5,13 +5,13 @@
 //! (`settings_rows`) through [`SettingsSide::set_rows`]; the page model ([`SettingsPage`]) moves the cursor and works the
 //! value keys. A change leaves as [`ViewRequest::SaveSetting`] (or a preview of the theme, or the glyph tier) for the app
 //! to carry out, and the tab stays open. The wheel scrolls the list and takes the cursor along when its row leaves the
-//! window; `PageUp` and `PageDown` move the cursor by a window, `Home` and `End` to the ends. `/` filters the rows by their
-//! label, group and section; `alt+0` shows the tab (see `SidePanel`). The tab is always the last one (see
+//! window; `PageUp` and `PageDown` move the cursor by a window, `Home` and `End` to the ends. A search field stays at the top
+//! (`/` or a click, see `search`); `alt+0` shows the tab (see `SidePanel`). The tab is always the last one (see
 //! [`SideView::stays_last`]). The design is in `docs/engine/design/settings-tab.md`.
 
 use std::any::Any;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -28,6 +28,8 @@ use crate::settings::{
 };
 use crate::text::{clip, width};
 use crate::theme::Token;
+
+mod search;
 
 /// The tab's name in the strip.
 const TITLE: &str = "Settings";
@@ -59,7 +61,7 @@ const KEYS: &[KeyHelp] = &[
     },
     KeyHelp {
         key: "/",
-        action: "filter",
+        action: "search",
     },
     KeyHelp {
         key: "pgup pgdn",
@@ -124,19 +126,12 @@ fn entries(rows: &[SettingRow], shown: &[usize]) -> Vec<Entry> {
     out
 }
 
-/// The name of a section, as the filter matches it.
+/// The name of a section, as the search matches it.
 fn section_name(section: Section) -> &'static str {
     match section {
         Section::Session => "Session",
         Section::Harness => "Harness",
     }
-}
-
-/// Whether a row is shown for the lower-case `query`: its label, its group or its section's name contains it.
-fn matches(row: &SettingRow, query: &str) -> bool {
-    [row.label.as_str(), row.group.as_str(), section_name(row.section)]
-        .iter()
-        .any(|text| text.to_lowercase().contains(query))
 }
 
 /// The first line of the window of `size` lines that keeps `cursor` in view.
@@ -286,15 +281,19 @@ fn line_at(area: Rect, line: usize) -> Option<u16> {
     (offset < area.height).then(|| area.y + offset)
 }
 
-/// The Settings tab: the host's rows, in two sections, the cursor over them, the filter and the theme preview.
+/// The Settings tab: the host's rows, in two sections, the cursor over them, the search and the theme preview.
 #[derive(Debug)]
 pub struct SettingsSide {
     page: SettingsPage,
     request: Option<ViewRequest>,
-    /// The filter text (`/`): only the rows whose label, group or section contains it are shown.
+    /// The text of the search field: only the rows it finds are shown (see [`search::matches`]).
     filter: String,
-    /// The filter line has the keys: typed text goes to the filter until Enter (keeps it) or Esc (clears it).
+    /// The search field has the keys: typed text goes to it until Enter (keeps it) or Esc (clears it).
     filtering: bool,
+    /// `/` gave the field the keys, not a click: a command's name that no setting matches then goes to the prompt.
+    from_slash: bool,
+    /// Where the last frame drew the search field and its `×`.
+    search_hits: search::Hits,
     /// The theme `settings.json` names (the saved one). A Theme row that holds another value is a preview.
     theme_saved: Option<String>,
     /// The newer release the last check found, which the update button offers to install.
@@ -327,6 +326,8 @@ impl SettingsSide {
             request: None,
             filter: String::new(),
             filtering: false,
+            from_slash: false,
+            search_hits: search::Hits::default(),
             theme_saved: None,
             update: None,
             check_row: None,
@@ -407,8 +408,39 @@ impl SettingsSide {
 
     /// Recomputes the shown rows from the filter text.
     fn apply_filter(&mut self) {
-        let query = self.filter.to_lowercase();
-        self.page.show_only(|row| query.is_empty() || matches(row, &query));
+        let query = self.filter.as_str();
+        self.page
+            .show_only(|row| query.is_empty() || search::matches(row, query));
+    }
+
+    /// The search text changed: the rows it finds are shown, around the cursor's row.
+    fn search_changed(&mut self) {
+        self.scrolled = false;
+        self.apply_filter();
+    }
+
+    /// Empties the search field and leaves it: every row is shown again, and the cursor stays on its row.
+    fn clear_search(&mut self) {
+        self.filter.clear();
+        self.filtering = false;
+        self.search_changed();
+    }
+
+    /// A click on the search field takes the typing (an unfinished number is dropped), one on its `×` clears it. False
+    /// elsewhere.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        match self.search_hits.at(column, row) {
+            Some(search::Target::Clear) => self.clear_search(),
+            Some(search::Target::Field) => {
+                if self.page.is_editing() {
+                    self.page_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                }
+                self.filtering = true;
+                self.from_slash = false;
+            }
+            None => return false,
+        }
+        true
     }
 
     /// The lines of the list at the last frame's width, and the first line of the cursor's row.
@@ -573,32 +605,33 @@ impl SettingsSide {
             return true;
         }
         if !self.filter.is_empty() {
-            self.filter.clear();
-            self.filtering = false;
-            self.apply_filter();
+            self.clear_search();
             return true;
         }
         false
     }
 
-    /// Keys while the filter line has them: text is typed (Backspace deletes), Enter leaves the line and keeps the filter,
+    /// Keys while the search field has them: text is typed (Backspace deletes), Enter leaves the field and keeps the text,
     /// Esc clears it, and the cursor and the value keys still work.
     fn filter_key(&mut self, key: KeyEvent) -> bool {
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc => {
-                self.filter.clear();
-                self.filtering = false;
-                self.apply_filter();
-            }
+            KeyCode::Esc => self.clear_search(),
             KeyCode::Enter => self.filtering = false,
             KeyCode::Backspace => {
                 self.filter.pop();
-                self.apply_filter();
+                self.search_changed();
             }
             KeyCode::Char(c) if plain => {
                 self.filter.push(c);
-                self.apply_filter();
+                self.search_changed();
+                // The other lists of the column send `/quit` to the prompt; here only when there is nothing to find.
+                if self.from_slash
+                    && self.page.shown_rows().is_empty()
+                    && crate::commands::is_command_name(&self.filter)
+                {
+                    self.request = Some(ViewRequest::TypeCommand(self.filter.clone()));
+                }
             }
             KeyCode::Left | KeyCode::Right => self.page_key(key),
             _ => {
@@ -775,6 +808,24 @@ impl SettingsSide {
         buf.set_line(area.x, y, &Line::from(spans), area.width);
     }
 
+    /// What stands in place of the rows when the search finds none, with the way out.
+    fn render_no_match(&self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        let cols = usize::from(area.width);
+        let found = format!("No setting matches \"{}\".", self.filter.trim());
+        let way_out = format!("Esc or {} clears the search.", search::clear_mark(cx.icons));
+        let lines = wrapped(&found, cols)
+            .into_iter()
+            .map(|text| Line::styled(text, cx.theme.fg(Token::Text)))
+            .chain(
+                wrapped(&way_out, cols)
+                    .into_iter()
+                    .map(|text| Line::styled(text, cx.theme.fg(Token::Dim))),
+            );
+        for (y, line) in (area.top()..area.bottom()).zip(lines) {
+            buf.set_line(area.x, y, &line, area.width);
+        }
+    }
+
     /// The dot before the install button: a release waiting is seen without the cursor on it.
     fn waiting_dot(&self, row: &SettingRow, cx: &RenderCtx<'_>) -> Option<Span<'static>> {
         let dot = if cx.icons == IconMode::Ascii { "* " } else { "● " };
@@ -841,18 +892,6 @@ impl SettingsSide {
             buf.set_line(area.x, top + at, &line, area.width);
         }
     }
-
-    /// The filter line at the top of the list, while the filter is typed or set.
-    fn render_filter(&self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        let cursor = if self.filtering { "_" } else { "" };
-        let text = format!("/ {}{cursor}", self.filter);
-        buf.set_line(
-            area.x,
-            area.y,
-            &Line::styled(text, cx.theme.fg(Token::Accent)),
-            area.width,
-        );
-    }
 }
 
 /// A button drawn as a block: a filled accent block, or an outlined ok-coloured label. The focused one is filled with the
@@ -900,6 +939,7 @@ impl SideView for SettingsSide {
             return;
         }
         if self.page.rows().is_empty() {
+            self.search_hits = search::Hits::default();
             buf.set_line(
                 area.x,
                 area.y,
@@ -910,28 +950,23 @@ impl SideView for SettingsSide {
         }
         self.cols = usize::from(area.width);
         self.icons = cx.icons;
-        let filter_line = u16::from(self.filtering || !self.filter.is_empty());
-        if filter_line == 1 {
-            self.render_filter(Rect { height: 1, ..area }, buf, cx);
-        }
-        let list = Rect {
-            y: area.y + filter_line,
-            height: area.height.saturating_sub(self.detail_lines(area) + filter_line),
+        let matched = self.page.shown_rows().len();
+        let (head, hits) = search::draw(area, buf, cx, &self.filter, self.filtering, matched);
+        self.search_hits = hits;
+        // The rest of the tab is under the search field, which never scrolls.
+        let area = Rect {
+            y: area.y + head,
+            height: area.height - head,
             ..area
         };
-        if self.page.shown_rows().is_empty() {
-            buf.set_line(
-                area.x,
-                list.y,
-                &Line::styled(
-                    format!("no setting matches \"{}\"", self.filter),
-                    cx.theme.fg(Token::Dim),
-                ),
-                area.width,
-            );
-            self.render_detail(area, buf, cx);
+        if matched == 0 {
+            self.render_no_match(area, buf, cx);
             return;
         }
+        let list = Rect {
+            height: area.height.saturating_sub(self.detail_lines(area)),
+            ..area
+        };
         let (list_entries, cursor_line) = self.lines();
         self.height = usize::from(list.height);
         self.start = self.window(cursor_line, list_entries.len(), self.height);
@@ -967,7 +1002,7 @@ impl SideView for SettingsSide {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        // An open number edit keeps every key (Esc cancels it). The filter line keeps every key while it is typed.
+        // An open number edit keeps every key (Esc cancels it). The search field keeps every key while it is typed.
         if self.page.is_editing() {
             self.page_key(key);
             return true;
@@ -982,6 +1017,7 @@ impl SideView for SettingsSide {
         match key.code {
             KeyCode::Char('/') if plain => {
                 self.filtering = true;
+                self.from_slash = true;
                 true
             }
             KeyCode::Esc => self.esc(),
@@ -1000,6 +1036,7 @@ impl SideView for SettingsSide {
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
         let rows = isize::from(wheel.rows);
         match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => return self.click(ev.column, ev.row),
             MouseEventKind::ScrollUp => self.scroll(-rows),
             MouseEventKind::ScrollDown => self.scroll(rows),
             _ => return false,
@@ -1026,13 +1063,25 @@ impl SideView for SettingsSide {
     fn on_paste(&mut self, text: &str) -> bool {
         if self.filtering {
             self.filter.push_str(&crate::text::one_line(text));
-            self.apply_filter();
+            self.search_changed();
         }
         self.filtering
     }
 
+    fn lost_focus(&mut self) {
+        self.filtering = false;
+    }
+
     fn slash_filters(&self) -> bool {
         true
+    }
+
+    fn slash_searches(&self) -> bool {
+        true
+    }
+
+    fn clear_search(&mut self) {
+        SettingsSide::clear_search(self);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1043,6 +1092,9 @@ impl SideView for SettingsSide {
         self
     }
 }
+
+#[cfg(test)]
+mod search_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1123,6 +1175,13 @@ mod tests {
         for c in text.chars() {
             tab.on_key(key(KeyCode::Char(c)));
         }
+    }
+
+    /// The lines under the search field of a tab that leaves them `height` rows: what scrolls, and the help under it.
+    fn body_of(tab: &mut SettingsSide, width: u16, height: u16) -> Vec<String> {
+        // The field, and its rule in a tab of ten rows or more.
+        let head = if height + 2 >= 10 { 2 } else { 1 };
+        lines_of(tab, width, height + head).split_off(usize::from(head))
     }
 
     /// The text of each line of a `width` x `height` render of `tab`.
@@ -1317,11 +1376,11 @@ mod tests {
     fn slash_filters_the_rows_by_label_group_and_section_and_esc_clears_it() {
         let mut tab = two_sections();
         assert!(tab.on_key(key(KeyCode::Char('/'))));
-        assert!(tab.takes_esc(), "the filter line keeps Esc");
+        assert!(tab.takes_esc(), "the search field keeps Esc");
         type_text(&mut tab, "view");
         assert_eq!(tab.filter(), "view");
         let lines = lines_of(&mut tab, 60, 12);
-        assert!(lines[0].starts_with("/ view_"), "{lines:?}");
+        assert!(lines[0].starts_with("⌕ [view"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("label of tui.bootAnimation")));
         assert!(!lines.iter().any(|l| l.contains("label of defaultThinkingLevel")));
         assert!(!lines.iter().any(|l| l.contains("label of session.cacheRetention")));
@@ -1365,8 +1424,8 @@ mod tests {
         assert_eq!(tab.filter(), "session", "Enter keeps the text");
         assert!(tab.takes_esc(), "a kept filter is still cleared by Esc");
         let lines = lines_of(&mut tab, 60, 12);
-        assert!(lines[0].starts_with("/ session"), "{lines:?}");
-        assert!(!lines[0].ends_with('_'), "not typing any more");
+        assert!(lines[0].starts_with("⌕ session"), "{lines:?}");
+        assert!(!lines[0].contains('['), "not typing any more");
         assert!(!lines.iter().any(|l| l.contains("label of tui.bootAnimation")));
         tab.on_key(key(KeyCode::Char('a')));
         assert_eq!(
@@ -1387,7 +1446,7 @@ mod tests {
         assert!(
             lines_of(&mut tab, 60, 12)
                 .iter()
-                .any(|l| l.contains("no setting matches \"zzz\""))
+                .any(|l| l.contains("No setting matches \"zzz\"."))
         );
     }
 
@@ -1925,7 +1984,7 @@ mod tests {
     fn an_area_as_tall_as_the_detail_still_shows_it() {
         let mut tab = SettingsSide::new();
         tab.set_rows(vec![with_help("a", "the help", None)]);
-        assert!(lines_of(&mut tab, 30, 2)[0].contains("the help"));
+        assert!(body_of(&mut tab, 30, 2)[0].contains("the help"));
     }
 
     /// A row that takes three lines is all in view when the cursor is on it, with the line above it.
@@ -1941,12 +2000,12 @@ mod tests {
         };
         tab.set_rows(rows);
         // Six lines: four of list and two of help.
-        lines_of(&mut tab, 20, 6);
+        body_of(&mut tab, 20, 6);
         for _ in 0..10 {
             tab.on_key(key(KeyCode::Down));
         }
         assert_eq!(tab.row_height(10), 3);
-        let shown = lines_of(&mut tab, 20, 6);
+        let shown = body_of(&mut tab, 20, 6);
         assert!(shown[0].contains("r09"), "{shown:?}");
         assert!(shown[1].contains("alpha bravo"), "{shown:?}");
         assert!(shown[3].trim_end().ends_with("on"), "{shown:?}");
@@ -2062,7 +2121,7 @@ mod tests {
 
     /// The rows on screen, and that the cursor's row is one of them.
     fn on_screen(tab: &mut SettingsSide, height: u16) -> Vec<String> {
-        let lines = lines_of(tab, 40, height);
+        let lines = body_of(tab, 40, height);
         let list = &lines[..usize::from(height - DETAIL_LINES)];
         assert!(
             list.iter().any(|line| line.contains('›')),
@@ -2079,9 +2138,9 @@ mod tests {
         let mut tab = long_tab(30);
         assert_eq!(on_screen(&mut tab, 12).first().map(String::as_str), Some("r00"));
         // The section heading leaves with the first event, the group's with the second: no dead events at the top.
-        let before = lines_of(&mut tab, 40, 12);
+        let before = body_of(&mut tab, 40, 12);
         assert!(wheel(&mut tab, MouseEventKind::ScrollDown, 1));
-        let after = lines_of(&mut tab, 40, 12);
+        let after = body_of(&mut tab, 40, 12);
         assert_eq!(
             after[..8].iter().map(|l| l.replace('›', " ")).collect::<Vec<_>>(),
             before[1..9].iter().map(|l| l.replace('›', " ")).collect::<Vec<_>>()
@@ -2100,7 +2159,7 @@ mod tests {
             on_screen(&mut tab, 12);
         }
         assert!(
-            lines_of(&mut tab, 40, 12)[0].contains("Harness"),
+            body_of(&mut tab, 40, 12)[0].contains("Harness"),
             "the top again, with its heading"
         );
     }
@@ -2125,9 +2184,9 @@ mod tests {
         assert_eq!(tab.cursor_index(), Some(29));
         assert!(tab.on_key(key(KeyCode::Home)));
         assert_eq!(tab.cursor_index(), Some(0));
-        assert!(lines_of(&mut tab, 40, 12)[0].contains("Harness"));
+        assert!(body_of(&mut tab, 40, 12)[0].contains("Harness"));
         // A window of one line still moves, over the headings too.
-        lines_of(&mut tab, 40, 3);
+        body_of(&mut tab, 40, 3);
         for want in 1..30 {
             tab.on_key(key(KeyCode::PageDown));
             assert_eq!(tab.cursor_index(), Some(want));
@@ -2154,7 +2213,7 @@ mod tests {
             on_screen(&mut tab, 12);
         }
         assert!(
-            lines_of(&mut tab, 40, 12)[0].contains("Harness"),
+            body_of(&mut tab, 40, 12)[0].contains("Harness"),
             "the headings come back with the first row"
         );
     }
@@ -2165,7 +2224,7 @@ mod tests {
         on_screen(&mut tab, 12);
         assert!(wheel(&mut tab, MouseEventKind::ScrollDown, 3));
         assert_eq!(tab.cursor_index(), Some(0));
-        assert!(lines_of(&mut tab, 40, 12)[0].contains("Harness"));
+        assert!(body_of(&mut tab, 40, 12)[0].contains("Harness"));
 
         let mut rows: Vec<SettingRow> = long_tab(30).rows().to_vec();
         rows[0].kind = RowKind::Number {
@@ -2187,7 +2246,7 @@ mod tests {
         assert!(tab.takes_esc(), "and its edit is still open");
         // No room for a list: nothing to scroll, nothing panics.
         for height in 0..4 {
-            lines_of(&mut tab, 40, height);
+            body_of(&mut tab, 40, height);
             wheel(&mut tab, MouseEventKind::ScrollDown, 1);
         }
     }

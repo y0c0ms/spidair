@@ -1,9 +1,10 @@
 ---
 source: crates/spidair-tui/tests/it/settings_tab.rs
-assertion_line: 361
 expression: text_of(&lines)
 ---
  9·C Settings                  A  D  F  G  N  T  J  K  C  »
+────────────────────────────────────────────────────────────
+⌕ Search settings  ( / )
 ────────────────────────────────────────────────────────────
 Session · this session only
  Model
@@ -21,8 +22,6 @@ Harness · every session
   Cache lifetime of new sessions                   ‹ long ›
  Side panel
   Diagram width, % of the terminal                   ‹ 60 ›
-
-
 
 
 

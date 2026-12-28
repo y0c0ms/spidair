@@ -403,6 +403,14 @@ impl App {
                 }
             }
             ViewRequest::GivePromptKeys => self.give_prompt_keys(),
+            ViewRequest::TypeCommand(word) => {
+                // A command takes the prompt over, so only from an empty one: beside a draft the word stays a search.
+                if self.editor.is_empty() {
+                    self.side.clear_search();
+                    self.give_prompt_keys();
+                    self.editor.set_text(&format!("/{word}"));
+                }
+            }
         }
     }
 
