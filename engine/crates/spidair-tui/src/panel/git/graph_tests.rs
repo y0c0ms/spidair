@@ -589,7 +589,9 @@ fn a_tick_keeps_the_picture_it_drew() {
         String::from_utf8_lossy(&view.take_graph_image_write().unwrap_or_default()).into_owned()
     };
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    assert!(!view.shows_picture());
     until_transmitted(|| frame(&mut view));
+    assert!(view.shows_picture());
     let key = view.graph_image_key;
 
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
@@ -603,6 +605,8 @@ fn a_tick_keeps_the_picture_it_drew() {
         after_tick.contains("a=p,"),
         "the picture is still placed after a tick: {after_tick}"
     );
+    view.hide_graph_image();
+    assert!(!view.shows_picture());
 }
 
 #[test]

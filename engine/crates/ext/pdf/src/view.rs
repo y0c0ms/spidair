@@ -1583,6 +1583,10 @@ impl SideView for PdfView {
         (!out.is_empty()).then_some(out)
     }
 
+    fn shows_picture(&self) -> bool {
+        self.pictures.on_terminal()
+    }
+
     fn take_full_repaint(&mut self) -> bool {
         self.pictures.take_full_repaint()
     }
@@ -2457,6 +2461,7 @@ mod coverage_tests {
         let mut view = PdfView::new();
         view.set_image_caps(ImageMode::On, caps);
         view.open_test_document(Path::new("/t/thesis.pdf"), 2, png.into_inner());
+        assert!(!view.shows_picture());
         // The picture is decoded on its own thread.
         let start = Instant::now();
         let shown = loop {
@@ -2473,6 +2478,7 @@ mod coverage_tests {
             .nth(1)
             .and_then(|rest| rest.split(',').next())
             .expect("the placed image");
+        assert!(view.shows_picture());
         view.top = 60;
         paint(&mut view, 40, 12);
         let written = String::from_utf8_lossy(&view.take_kitty_write().unwrap_or_default()).into_owned();
@@ -2481,6 +2487,7 @@ mod coverage_tests {
             "the first page's placement is removed: {written:?}"
         );
         view.hide_images();
+        assert!(!view.shows_picture());
     }
 
     #[test]

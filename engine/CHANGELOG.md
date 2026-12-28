@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-28
+- Browser tab: the page stays in its place while an answer grows beside it or you type; through herdr it moved up with the chat and stayed cut, and it went black for a moment when the prompt grew. Files tab: the first picture you open is shown, instead of "this terminal shows no images" (engine/browser-scroll-spidair)
+
 ## 2026-12-27
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
 - guard (Windows): `rd /s`, `del /s` and `format` through `cmd`, and PowerShell's `Format-Volume` and `Clear-Disk`, are asked about before they run; a `cmd //c "rd /s /q folder"` deleted a folder without a question (engine/guard-cmd)

@@ -454,6 +454,12 @@ pub trait SideView: Any {
     fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Whether the view has a picture (kitty or sixel) on the terminal's screen. The terminal would move it with the text
+    /// when it scrolls rows, so the app scrolls none while this is `true`: every view that draws pictures says so here.
+    /// `false` by default.
+    fn shows_picture(&self) -> bool {
+        false
+    }
     /// Whether a sixel picture of the view moved or was removed, so the whole screen must be repainted once. `false` by
     /// default.
     fn take_full_repaint(&mut self) -> bool {

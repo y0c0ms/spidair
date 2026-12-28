@@ -1020,6 +1020,11 @@ impl App {
         }
     }
 
+    /// Whether a picture (kitty or sixel) is on the terminal's screen: its rows must not be scrolled then.
+    pub(crate) fn shows_picture(&mut self) -> bool {
+        self.side.views_mut().any(|view| view.shows_picture())
+    }
+
     /// The kitty escapes the side tabs queued while drawing: write them to the terminal after the frame is
     /// flushed. `None` when nothing is queued.
     pub fn take_kitty_write(&mut self) -> Option<Vec<u8>> {

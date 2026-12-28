@@ -492,6 +492,11 @@ impl SideView for DiagramsView {
         ViewIcon::Diagram
     }
 
+    fn shows_picture(&self) -> bool {
+        let shown = |entry: &Entry| matches!(entry, Entry::Image(image) if image.view.on_terminal());
+        self.entries.iter().any(shown)
+    }
+
     fn accepts(&self, path: &Path) -> bool {
         is_image_file(path)
     }
