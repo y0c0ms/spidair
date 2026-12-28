@@ -14,6 +14,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
 
 ## 2026-12-27
+- transcript: ctrl+o shows long commands and lines whole, find reaches matches past 200 rows, subagent rows name their runs and chain steps, a running call redraws 8 times a second, not 60; a stuck clipboard program no longer holds the screen (engine/fix-m-a-transcript)
 - command guard: `env -S git reset --hard` is asked about; a script in a here-document is judged in the folder where its shell runs, so a harmless one is no longer refused and one for another folder no longer passes; `bash --version` no longer makes a script of every text in the call (engine/guard-attack-spidair)
 - tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
 - gates: an external provider asks again when its folder or variables change, and a relative script needs a `cwd`; the subagent model check judges the model the child runs; prompt hooks see what is typed during a run; `ext port` no longer drops a guard (engine/fix-m-gates)

@@ -129,7 +129,7 @@ fn short_model(m: Option<&Value>) -> Option<String> {
 /// The tasks of a parallel call, also when the model sent the list as a JSON string.
 fn task_list(args: &Value) -> Vec<Value> {
     let parsed;
-    let tasks = match args.get("tasks") {
+    let tasks = match args.get("tasks").or_else(|| args.get("chain")) {
         Some(Value::String(s)) => {
             parsed = serde_json::from_str::<Value>(s).ok();
             parsed.as_ref()
@@ -162,6 +162,13 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
         CallState::Running if pulse => Token::Muted,
         CallState::Running => Token::Accent,
     };
+    if let Some(action) = args.get("action").and_then(Value::as_str) {
+        let mut row: Row = vec![seg(format!("{arrow} "), glyph), seg(action, Token::Text).bold()];
+        if let Some(id) = args.get("id").and_then(Value::as_str) {
+            row.push(seg(format!(" {id}"), Token::Muted));
+        }
+        return row;
+    }
     let tasks = task_list(args);
     if !tasks.is_empty() {
         let agents = unique(
@@ -176,7 +183,15 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
         );
         let mut row: Row = vec![
             seg(format!("{arrow} "), glyph),
-            seg(format!("{} tasks", tasks.len()), Token::Text).bold(),
+            seg(
+                format!(
+                    "{} {}",
+                    tasks.len(),
+                    if args.get("tasks").is_some() { "tasks" } else { "steps" }
+                ),
+                Token::Text,
+            )
+            .bold(),
         ];
         row.push(seg(format!(" · {}", agents.join(", ")), Token::Muted));
         if !models.is_empty() {
@@ -240,8 +255,9 @@ pub(super) fn subagent_state_row(state: CallState, info: Option<&SubagentInfo>) 
         CallState::Ok => {}
     }
     // Not "running": the line stays on screen after the runs ended, and the tree under it says where each run stands.
-    if info.is_some_and(|i| i.job) {
-        return arrow("Started in background".into(), Token::Muted);
+    if let Some(info) = info.filter(|i| i.job) {
+        let ids = info.run_id.as_ref().map(|id| format!(" ({id})")).unwrap_or_default();
+        return arrow(format!("Started in background{ids}"), Token::Muted);
     }
     if let Some(info) = info.filter(|i| i.is_async) {
         let id = info.run_id.as_ref().map(|id| format!(" (ID {id})")).unwrap_or_default();
@@ -399,6 +415,29 @@ mod tests {
                 ["▸ 2 tasks · w · haiku-5-5", "  1. w  Do A.", "  2. w  Do B."]
             );
         }
+    }
+
+    /// A chain shows its steps as a parallel call shows its tasks, and an action says what it does and to which run.
+    #[test]
+    fn a_chain_lists_its_steps_and_an_action_is_named() {
+        let rows = |args: Value| {
+            text(&subagent_call_rows(
+                &args,
+                CallState::Running,
+                None,
+                false,
+                false,
+                IconMode::Nerd,
+            ))
+        };
+        let chain = json!({ "chain": [{ "agent": "w", "task": "Do A." }, { "agent": "v", "task": "Check A." }] });
+        assert_eq!(
+            rows(chain)[..3],
+            ["▸ 2 steps · w, v", "  1. w  Do A.", "  2. v  Check A."]
+        );
+        let reply = json!({ "action": "reply", "id": "r-1", "message": "go on" });
+        assert_eq!(rows(reply)[0], "▸ reply r-1");
+        assert_eq!(rows(json!({ "action": "status" }))[0], "▸ status");
     }
 
     // Port of subagent-row.test.ts: "a running spawn shows Running, then the async launch shows the run id".

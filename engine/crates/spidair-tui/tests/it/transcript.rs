@@ -948,6 +948,146 @@ fn a_refusal_says_not_run_and_a_piped_failure_is_named() {
     assert!(!shown.contains("pipe"), "{shown}");
 }
 
+/// The letters and digits of a screen, borders and breaks taken out: what is there to read.
+fn read(shown: &str) -> String {
+    shown.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// ctrl+o shows a long command and a long line of output whole, wrapped inside the box.
+#[test]
+fn an_expanded_bash_call_shows_a_long_command_and_long_lines_whole() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    let command = format!("echo {}endofcommand", "x".repeat(200));
+    t.push(&bash("c1", &command), now);
+    let output = ToolOutput::text(format!("{}endofline", "y".repeat(300)));
+    t.push(&tool_end("c1", "bash", output), now);
+    t.set_tools_expanded(true);
+    let shown = screen(&mut t, 80, 40);
+    let all = read(&shown);
+    assert!(all.contains(&format!("{}endofcommand", "x".repeat(200))), "{shown}");
+    assert!(all.contains(&format!("{}endofline", "y".repeat(300))), "{shown}");
+}
+
+/// A match below the rows an expanded result shows is on screen when find steps to it.
+#[test]
+fn find_shows_a_match_past_the_cap_of_an_expanded_result() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(&bash("c1", "seq 500"), now);
+    let output = numbered(500).replace("line 400", "needle 400");
+    t.push(&tool_end("c1", "bash", ToolOutput::text(output)), now);
+    draw(&mut t, 80, 20);
+    t.find("needle", now);
+    let shown = screen(&mut t, 80, 20);
+    assert!(shown.contains("needle 400"), "{shown}");
+}
+
+/// A running call moves its spinner 8 times a second, and asks for no more frames than that.
+#[test]
+fn a_running_tool_wakes_at_the_spinner_steps() {
+    let mut t = Transcript::new();
+    let t0 = Instant::now();
+    t.push(&bash("c1", "sleep 9"), t0);
+    assert_eq!(
+        t.next_deadline(t0 + Duration::from_millis(10)),
+        Some(t0 + Duration::from_millis(120))
+    );
+    assert_eq!(
+        t.next_deadline(t0 + Duration::from_millis(250)),
+        Some(t0 + Duration::from_millis(360))
+    );
+}
+
+/// The receipt of a spawn names its runs: the row keeps them, for `status` and `reply`.
+#[test]
+fn a_spawn_that_went_to_the_background_shows_the_run_ids() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "subagent".into(),
+            args: json!({"tasks": [{"agent": "a", "task": "one"}, {"agent": "b", "task": "two"}]}),
+        },
+        now,
+    );
+    let receipt = ToolOutput::text(
+        "Started r-1, r-2 (a, b). The result arrives as a message.\n[background job job-1: the result arrives as a message]",
+    )
+    .with_details(json!({"jobId": "job-1"}));
+    t.push(&tool_end("c1", "subagent", receipt), now);
+    let shown = screen(&mut t, 80, 20);
+    assert!(shown.contains("Started in background (r-1, r-2)"), "{shown}");
+}
+
+/// At the narrowest width of a box without a margin, a row as wide as the box is one row.
+#[test]
+fn a_row_as_wide_as_the_narrowest_box_is_not_wrapped() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(&bash("c1", "x"), now);
+    t.push(&tool_end("c1", "bash", ToolOutput::text("abcdefghijklmnopqrst")), now);
+    t.set_tools_expanded(true);
+    let shown = screen(&mut t, 24, 20);
+    assert!(shown.contains("│ abcdefghijklmnopqrst │"), "{shown}");
+}
+
+/// A command the border holds whole is not said again in the box; one column more and it is.
+#[test]
+fn a_command_that_fits_the_border_is_not_repeated() {
+    for (length, times) in [(63, 1), (64, 1 + 1)] {
+        let mut t = Transcript::new();
+        let now = Instant::now();
+        let command = "x".repeat(length);
+        t.push(&bash("c1", &command), now);
+        t.push(&tool_end("c1", "bash", ToolOutput::text("done")), now);
+        t.set_tools_expanded(true);
+        let shown = screen(&mut t, 80, 20);
+        let rows = shown.lines().filter(|row| row.contains("xxxxxxxxxx")).count();
+        assert_eq!(rows, times, "{length}: {shown}");
+    }
+}
+
+/// A call that ended is drawn at once, not at the next step of a spinner it no longer has.
+#[test]
+fn a_call_that_ended_is_drawn_at_the_next_frame() {
+    let mut t = Transcript::new();
+    let t0 = Instant::now();
+    t.push(&bash("c1", "true"), t0);
+    t.push(&tool_end("c1", "bash", ToolOutput::text("ok")), t0);
+    let due = t.next_deadline(t0 + Duration::from_millis(10));
+    assert!(
+        due.is_none_or(|due| due <= t0 + Duration::from_millis(40)),
+        "{:?}",
+        due.map(|d| d - t0)
+    );
+}
+
+/// Thinking that is shown is revealed like a reply: at the frame rate, not at the steps of the folded line.
+#[test]
+fn shown_thinking_is_revealed_at_the_frame_rate() {
+    let mut t = Transcript::new();
+    let t0 = Instant::now();
+    t.set_show_thinking(true);
+    for event in [
+        AssistantEvent::ThinkingStart { content_index: 0 },
+        AssistantEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Checking the queue, one entry after the other.".into(),
+        },
+    ] {
+        t.push(
+            &AgentEvent::MessageUpdate {
+                assistant_message_event: event,
+            },
+            t0,
+        );
+    }
+    let due = t.next_deadline(t0 + Duration::from_millis(10)).expect("a frame is due");
+    assert!(due <= t0 + Duration::from_millis(40), "{:?}", due - t0);
+}
+
 /// What a run's transcript and a replaced one take over from this one.
 #[test]
 fn low_motion_is_off_until_it_is_set() {

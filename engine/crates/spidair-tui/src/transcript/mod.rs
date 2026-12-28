@@ -412,26 +412,24 @@ impl Transcript {
         let frames = self
             .live
             .iter()
-            .any(|&i| self.wave_start(i).is_none())
+            .any(|&i| self.next_step(i, now).is_none())
             .then(|| now + FRAME_CAP.saturating_sub(into));
-        let steps = self
-            .live
-            .iter()
-            .filter_map(|&i| self.wave_start(i))
-            .map(|start| {
-                let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
-                start + Duration::from_millis(next_step_ms(run_ms))
-            })
-            .min();
+        let steps = self.live.iter().filter_map(|&i| self.next_step(i, now)).min();
         [frames, steps, self.find_deadline()].into_iter().flatten().min()
     }
 
-    /// When the hidden thinking run in block `i` started, while it still goes on: its line moves on the wave's clock.
-    fn wave_start(&self, i: usize) -> Option<Instant> {
-        match &self.blocks.get(i)?.kind {
-            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => r.started,
-            _ => None,
-        }
+    /// When block `i` next changes by the clock alone: a running call at its spinner's next step, a hidden thinking run
+    /// that goes on at the next step of its wave. `None` for a text that is being revealed.
+    fn next_step(&self, i: usize, now: Instant) -> Option<Instant> {
+        let (start, step): (_, fn(u64) -> u64) = match &self.blocks.get(i)?.kind {
+            Kind::Tool(tool) if tool.is_running() => (tool.started?, |ms| {
+                (ms / view::PULSE_MS + 1).saturating_mul(view::PULSE_MS)
+            }),
+            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => (r.started?, next_step_ms),
+            _ => return None,
+        };
+        let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+        Some(start + Duration::from_millis(step(run_ms)))
     }
 
     /// Scrolls by `lines`: negative toward older output, positive toward the bottom. Needs a previous render.
@@ -819,6 +817,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: expanded,
+            cap: view::expanded_cap(self.widened(i)),
             stop_armed: self.stop_armed,
         };
         self.blocks[i].lines(&ctx)
@@ -948,6 +947,7 @@ impl Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             let texts: Vec<String> = self.blocks[i].lines(&ctx).iter().map(line_text).collect();
@@ -1040,6 +1040,7 @@ impl Component for Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             // The find bar's highlights: the query again over the rows of a block with matches, so a frame reads the
