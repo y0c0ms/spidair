@@ -671,6 +671,13 @@ mod tests {
         c
     }
 
+    /// What is typed matches at the start of a word of a name before it matches inside one (lower is better).
+    #[test]
+    fn a_match_that_starts_a_word_ranks_before_one_inside_a_word() {
+        let score = |name: &str| fuzzy_score(&['b'], &name.chars().collect::<Vec<_>>());
+        assert!(score("a-b") < score("aab"), "{:?} {:?}", score("a-b"), score("aab"));
+    }
+
     #[test]
     fn a_list_that_fits_shows_every_match_one_highlight_and_no_count() {
         let mut c = typed("/co");

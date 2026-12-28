@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- tests: the survivors of the mutation run of 27 Dec are tested or excluded with a reason: the redactor, rewind, approvals, resume records and the interface's logic (engine/mutation-weekly)
 - tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)
 - update: `spidair update --to <the running version>` gets the PDF and voice helpers that an update made by 0.2.11 leaves out; a missing PDF helper names this command (engine/update-helpers)
 - tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
