@@ -53,6 +53,7 @@ pub(super) fn check(args: &[String], at: &At<'_>) -> Check {
         args: rest,
         dir: None,
         script: None,
+        more: &[],
     }
     .split_opts();
     let dd = rest.iter().position(|a| a == "--");

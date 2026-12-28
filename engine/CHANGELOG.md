@@ -14,6 +14,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
 
 ## 2026-12-27
+- command guard: `env -S git reset --hard` is asked about; a script in a here-document is judged in the folder where its shell runs, so a harmless one is no longer refused and one for another folder no longer passes; `bash --version` no longer makes a script of every text in the call (engine/guard-attack-spidair)
 - tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
 - gates: an external provider asks again when its folder or variables change, and a relative script needs a `cwd`; the subagent model check judges the model the child runs; prompt hooks see what is typed during a run; `ext port` no longer drops a guard (engine/fix-m-gates)
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
