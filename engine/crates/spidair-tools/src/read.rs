@@ -129,10 +129,21 @@ fn escape_output(mut out: ToolOutput) -> ToolOutput {
 }
 
 fn text_output(path: &str, start: usize, limit: Option<usize>, sel: Selection) -> ToolOutput {
+    let note = sel.endings.note();
+    let mut out = shown_lines(path, start, limit, sel);
+    if let Some((note, ContentBlock::Text(text))) = note.zip(out.content.first_mut()) {
+        text.text.push_str(&note);
+    }
+    out
+}
+
+/// The selected lines and the notice of what is left out.
+fn shown_lines(path: &str, start: usize, limit: Option<usize>, sel: Selection) -> ToolOutput {
     let Selection {
         total_file_lines: total,
         truncation: t,
         first_line_bytes,
+        ..
     } = sel;
     let first = start + 1;
     let max = format_size(DEFAULT_MAX_BYTES);
@@ -268,6 +279,24 @@ struct Selection {
     truncation: Truncation,
     /// Bytes of the first selected line.
     first_line_bytes: usize,
+    endings: Endings,
+}
+
+/// How the lines of the whole file end.
+#[derive(Debug, Default, Clone, Copy)]
+struct Endings {
+    crlf: usize,
+    lf: usize,
+}
+
+impl Endings {
+    /// The CR of a CRLF is not shown, so a file that has both kinds says it: text in it cannot be told apart by its lines.
+    fn note(self) -> Option<String> {
+        let Self { crlf, lf } = self;
+        (crlf > 0 && lf > 0).then(|| {
+            format!("\n\n[Mixed line endings: CRLF on {crlf} lines, LF on {lf}. `edit` keeps those of each line.]")
+        })
+    }
 }
 
 /// Line selection state: only lines truncation can show are stored; the rest are counted.
@@ -295,7 +324,16 @@ impl Selector {
         self.current_bytes += piece.len();
     }
 
-    fn finish_line(&mut self) {
+    /// The line is complete. `crlf`: a CRLF ended it, and its CR, which is the last byte so far, belongs to the end.
+    fn finish_line(&mut self, crlf: bool) {
+        if crlf {
+            self.current_bytes -= 1;
+            self.current_has_text = self.current_bytes > 0;
+            // A line over the cap is not stored to its end; it is not shown either.
+            if self.current.last() == Some(&b'\r') {
+                self.current.pop();
+            }
+        }
         if !self.storing_done {
             if self.selected_lines == 0 {
                 self.first_line_bytes = self.current_bytes;
@@ -320,6 +358,9 @@ fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel:
     let end = limit.map_or(usize::MAX, |l| start.saturating_add(l));
     let mut sel = Selector::default();
     let mut line = 0;
+    let mut endings = Endings::default();
+    // The last byte of the read before: the CR and the LF of a pair may come in two.
+    let mut before = 0;
     let mut buf = vec![0; 64 * 1024];
     loop {
         if cancel.is_cancelled() {
@@ -340,15 +381,22 @@ fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel:
                 sel.append(&buf[pos..seg_end]);
             }
             let Some(nl) = newline else { break };
+            let crlf = nl.checked_sub(1).map_or(before, |i| buf[i]) == b'\r';
+            if crlf {
+                endings.crlf += 1;
+            } else {
+                endings.lf += 1;
+            }
             if selected {
-                sel.finish_line();
+                sel.finish_line(crlf);
             }
             line += 1;
             pos = nl + 1;
         }
+        before = buf[n - 1];
     }
     if line >= start && line < end {
-        sel.finish_line();
+        sel.finish_line(false);
     }
     let selected_bytes = sel.selected_bytes + sel.selected_lines.saturating_sub(1);
     let truncation = Truncation {
@@ -364,6 +412,7 @@ fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel:
         total_file_lines: line + 1,
         truncation,
         first_line_bytes: sel.first_line_bytes,
+        endings,
     })
 }
 
@@ -442,13 +491,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crlf_and_bom_are_kept() {
+    async fn the_cr_of_a_crlf_is_not_shown_and_the_bom_is() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("w.txt"), "\u{feff}a\r\nb\r\n").unwrap();
         let out = run(dir.path(), json!({"path": "w.txt"})).await;
-        assert_eq!(text(&out), "\u{feff}a\\x0d\nb\\x0d\n");
+        assert_eq!(text(&out), "\u{feff}a\nb\n");
         std::fs::write(dir.path().join("bad.txt"), b"x\xff\n").unwrap();
         assert_eq!(text(&run(dir.path(), json!({"path": "bad.txt"})).await), "x\u{fffd}\n");
+    }
+
+    /// Only the CR of a pair is a line end. The two halves of one may come in two reads: the first read is of 4100 bytes.
+    #[tokio::test]
+    async fn a_cr_that_ends_no_line_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = async |raw: &str, args: Value| {
+            std::fs::write(dir.path().join("f"), raw).unwrap();
+            let mut all = json!({"path": "f"});
+            all.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            text(&run(dir.path(), all).await).to_owned()
+        };
+        assert_eq!(
+            read("50%\r100%\r\nx\r\r\ny\r", json!({})).await,
+            "50%\\x0d100%\nx\\x0d\ny\\x0d"
+        );
+        let long = "a".repeat(4099);
+        assert_eq!(
+            read(&format!("{long}\r\nb\r\n"), json!({})).await,
+            format!("{long}\nb\n")
+        );
+        // An empty line is one in both kinds of files.
+        for end in ["\n", "\r\n"] {
+            let raw = ["a", "", "b", ""].join(end);
+            let more = "\n\n[2 more lines in file. Use offset=3 to continue.]";
+            assert_eq!(read(&raw, json!({"limit": 2})).await, format!("a\n{more}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_size_of_a_crlf_file_is_that_of_the_text_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.txt"), "é\r\n".repeat(2500)).unwrap();
+        let details = run(dir.path(), json!({"path": "w.txt"})).await.details.unwrap();
+        assert_eq!(details["truncation"]["totalBytes"], 2500 * 3);
+        assert_eq!(details["truncation"]["totalLines"], 2500);
+        // A line just within the limit, and one that is over it by a byte.
+        for (len, shown) in [(DEFAULT_MAX_BYTES, true), (DEFAULT_MAX_BYTES + 1, false)] {
+            std::fs::write(dir.path().join("w.txt"), format!("{}\r\n", "x".repeat(len))).unwrap();
+            let out = run(dir.path(), json!({"path": "w.txt", "limit": 1})).await;
+            assert_eq!(text(&out).starts_with("xxx"), shown, "{len}");
+            assert!(!text(&out).contains("x0d"), "{len}");
+        }
+    }
+
+    /// The totals of a part of a file do not depend on its line ends: an empty last line is not counted.
+    #[tokio::test]
+    async fn the_totals_are_those_of_a_file_with_lf() {
+        let dir = tempfile::tempdir().unwrap();
+        let totals = async |last: &str, end: &str| {
+            let mut lines = vec!["line"; 2100];
+            lines.extend([last, "after"]);
+            std::fs::write(dir.path().join("f"), lines.join(end)).unwrap();
+            let out = run(dir.path(), json!({"path": "f", "limit": 2101})).await;
+            out.details.unwrap()["truncation"].clone()
+        };
+        for (last, counted) in [("", 2100), ("text", 2101)] {
+            let lf = totals(last, "\n").await;
+            assert_eq!(lf["totalLines"], counted);
+            assert_eq!(totals(last, "\r\n").await, lf, "{last:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_line_endings_are_said_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = "\n\n[Mixed line endings: CRLF on 2 lines, LF on 1. `edit` keeps those of each line.]";
+        std::fs::write(dir.path().join("m.txt"), "a\r\nb\nc\r\nd").unwrap();
+        let out = run(dir.path(), json!({"path": "m.txt"})).await;
+        assert_eq!(text(&out), format!("a\nb\nc\nd{note}"));
+        // The whole file counts, not only the lines shown.
+        let out = run(dir.path(), json!({"path": "m.txt", "limit": 1})).await;
+        let more = "\n\n[3 more lines in file. Use offset=2 to continue.]";
+        assert_eq!(text(&out), format!("a{more}{note}"));
     }
 
     #[tokio::test]
@@ -626,10 +749,10 @@ mod tests {
         let lines = |sel: &mut Selector, line: &[u8], count: usize| {
             for _ in 0..count {
                 sel.append(line);
-                sel.finish_line();
+                sel.finish_line(false);
             }
         };
-        sel.finish_line();
+        sel.finish_line(false);
         lines(&mut sel, b"short", 100);
         assert_eq!(sel.stored.len(), 2);
 
