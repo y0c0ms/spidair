@@ -1,0 +1,26 @@
+---
+source: crates/spidair-tui/tests/it/chrome.rs
+expression: "render(&mut f, 60)"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 60, height: 2 },
+    content: [
+        "no-model › ⌂ ~ › $0.0000                                    ",
+        "⛁ ?/128k › ↑ 0 › ↓ 0                                        ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 11, y: 0, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 12, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 14, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 17, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 1, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 1, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 11, y: 1, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 12, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 14, y: 1, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 17, y: 1, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 18, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
