@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 60, 8)"
+---
+
+ · thought · Check the parser first. · ctrl+t
+
+ Answer.
