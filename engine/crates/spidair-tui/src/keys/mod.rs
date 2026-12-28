@@ -290,6 +290,8 @@ pub enum PanelAction {
     PageDown,
     /// Ctrl+X: stop the agent while it drives the browser, resume it while it is paused.
     StopBrowser,
+    /// Shift+F6: close the browser of the Browser tab (its tabs and sign-ins are kept).
+    CloseBrowser,
     /// F6: show the Browser tab and go to the browser's address bar.
     FocusUrl,
     /// j, k, ↑ or ↓ (a panel tab): move the cursor by one row. The view takes it.
@@ -449,6 +451,12 @@ pub const PANEL: &[PanelRow] = &[
         context: PanelContext::Browser,
         keys: &["f6"],
         description: "Go to the browser's address bar (the browser then has every key until ctrl+\\)",
+    },
+    PanelRow {
+        action: PanelAction::CloseBrowser,
+        context: PanelContext::Browser,
+        keys: &["shift+f6"],
+        description: "Close the browser, from anywhere, the page included (its tabs and sign-ins are kept; f6 opens it again). Alt+\\ only hides the panel: the browser goes on",
     },
     PanelRow {
         action: PanelAction::OpenRun,

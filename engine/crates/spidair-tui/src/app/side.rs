@@ -164,11 +164,13 @@ impl App {
         let collapsed = self.side.toggle_collapsed();
         self.dirty = true;
         if collapsed {
-            self.widgets.notify(
-                "Side panel hidden: click an icon or alt+\\ to bring it back",
-                Level::Info,
-                now,
-            );
+            let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
+            let said = if browser && self.side.current_id() == Some("browser") {
+                "The browser goes on: alt+\\ shows it, shift+f6 closes it"
+            } else {
+                "Side panel hidden: click an icon or alt+\\ to bring it back"
+            };
+            self.widgets.notify(said, Level::Info, now);
         } else {
             if self.side.current_id() == Some("files") {
                 self.refresh_files();

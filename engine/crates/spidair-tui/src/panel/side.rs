@@ -197,6 +197,8 @@ pub enum Badge {
     /// A red dot: the view holds a failure the operator has not seen (see [`SideView::alert`]). Shown only while unseen
     /// and not current, and before the count.
     Alert,
+    /// A still green dot: something of the view goes on behind its icon (see [`SideView::runs`]).
+    Runs,
 }
 
 /// What a view gets besides its area and buffer while it draws.
@@ -471,6 +473,15 @@ pub trait SideView: Any {
     /// still gives [`SideView::key_help`] whole. `None` by default: the foot names the keys of `key_help`.
     fn foot_hint(&self) -> Option<&'static str> {
         None
+    }
+    /// The view draws the panel's foot row itself, for buttons in it, and gets the mouse there. False: the panel writes its
+    /// key hint, as for every view by default.
+    fn draw_foot(&mut self, _row: Rect, _buf: &mut Buffer, _theme: &Theme) -> bool {
+        false
+    }
+    /// Whether something of this view goes on while it is not on the screen (a browser): a still dot on its icon says so.
+    fn runs(&self) -> bool {
+        false
     }
     /// Whether the panel's foot draws this view's keys: the column has the focus and no takeover is up. Called before
     /// each draw. A view whose foot does not show them draws one key line of its own, so the keys show once. Nothing by
@@ -1481,7 +1492,10 @@ impl SidePanel {
             Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
         };
         if chrome {
-            draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused());
+            let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+            let own = self.active_mut().is_some_and(|view| view.draw_foot(row, buf, theme));
+            let hint = if own { String::new() } else { self.chrome_hint(takeover) };
+            draw_chrome(inner, buf, theme, &hint, self.focused());
         }
 
         let names: Vec<String> = self.views.iter().map(|v| v.title().to_owned()).collect();
@@ -1730,10 +1744,10 @@ impl SidePanel {
             return Badge::Alert;
         }
         match v.badge() {
-            Badge::None | Badge::Count(0) => Badge::None,
-            Badge::Count(n) => Badge::Count(n),
+            Badge::Count(n) if n > 0 => Badge::Count(n),
             Badge::Dot | Badge::Alert if unseen_here => Badge::Dot,
-            Badge::Dot | Badge::Alert => Badge::None,
+            _ if v.runs() && (i != self.current || self.shows_rail()) => Badge::Runs,
+            _ => Badge::None,
         }
     }
 

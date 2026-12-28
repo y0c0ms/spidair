@@ -272,6 +272,8 @@ pub enum AppCommand {
     /// address the operator typed, already normalised. The view navigates to it on the stream's `hello`; a failed open is
     /// reported with `BrowserRequest::OpenFailed`.
     OpenBrowser(String),
+    /// The operator closed the browser of the Browser tab: the host ends it (its tabs and sign-ins stay on disk).
+    CloseBrowser,
     /// `/import-providers` panel: a step for the host (detect, read one harness, apply). The answer comes back as
     /// [`UiRequest::ImportProviders`].
     ImportProviders(crate::overlay::import::ImportRequest),

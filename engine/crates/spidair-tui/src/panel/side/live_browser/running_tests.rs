@@ -510,7 +510,8 @@ fn a_dialog_names_its_keys() {
     assert_eq!(keys, ["esc", "ctrl+\\"]);
     tab.program.close(dialog);
     wait("its end", || !tab.desk.windows().dialog);
-    assert_eq!(tab.key_help().len(), 1);
+    let keys: Vec<&str> = tab.key_help().iter().map(|help| help.key).collect();
+    assert_eq!(keys, ["ctrl+\\", "alt+\\", "shift+f6"]);
 }
 
 #[test]
@@ -638,4 +639,51 @@ fn a_hidden_tab_reads_nothing_until_it_is_shown_again() {
         tab.desk.look(&mut |_, _| seen = true);
         seen
     });
+}
+
+/// The foot row in a column of `width` cells.
+fn foot(tab: &mut Tab, width: u16) -> String {
+    let row = Rect::new(0, 0, width, 1);
+    let mut buf = Buffer::empty(row);
+    assert!(tab.draw_foot(row, &mut buf, &Theme::default()));
+    text_of(&buf).trim_end().to_owned()
+}
+
+#[test]
+fn the_foot_names_hide_and_close_and_drops_the_keys_first() {
+    let Some(mut tab) = tab() else { return };
+    assert_eq!(
+        foot(&mut tab, 70),
+        "Hide alt+\\   Close browser shift+f6   click: type in the page"
+    );
+    assert_eq!(
+        foot(&mut tab, 62),
+        "Hide alt+\\   Close browser shift+f6   click: type in the page",
+        "it just fits"
+    );
+    assert_eq!(foot(&mut tab, 61), "Hide alt+\\   Close browser shift+f6");
+    assert_eq!(foot(&mut tab, 38), "Hide alt+\\   Close browser shift+f6");
+    assert_eq!(foot(&mut tab, 36), "Hide   Close browser");
+    assert_eq!(foot(&mut tab, 22), "Hide   Close browser");
+    tab.keys = true;
+    assert!(foot(&mut tab, 70).ends_with("ctrl+\\ to prompt"));
+    tab.stopped();
+    let row = Rect::new(0, 0, 70, 1);
+    assert!(!tab.draw_foot(row, &mut Buffer::empty(row), &Theme::default()));
+}
+
+#[test]
+fn f6_that_opens_the_browser_goes_to_its_address_bar() {
+    let Some(mut tab) = tab() else { return };
+    // A restored page has the keys when its window comes up.
+    let desk = Arc::clone(&tab.desk);
+    tab.stopped();
+    tab.go_to_address();
+    assert!(tab.take_open());
+    let now = tab.now;
+    tab.started(desk);
+    tab.news(now);
+    assert_eq!(tab.program.press(), Input::Key(0x6c, CTRL), "Ctrl+L");
+    tab.news(now);
+    assert_eq!(tab.program.inputs(), [], "once");
 }

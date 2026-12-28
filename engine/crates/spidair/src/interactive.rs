@@ -1648,6 +1648,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::OpenBrowser(_url) => {
             crate::browser_tool::open_for_user(controls.browser.clone(), controls.ui.clone());
         }
+        AppCommand::CloseBrowser => crate::browser_tool::close_for_user(controls.browser.clone(), controls.ui.clone()),
         AppCommand::NewSession => controls.new_session().await,
         AppCommand::Resume(id) => controls.resume(&id).await,
         AppCommand::ResumeFile(path) => controls.open_session(&path).await,

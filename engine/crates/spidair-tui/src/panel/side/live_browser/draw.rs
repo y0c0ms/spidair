@@ -7,7 +7,7 @@ use spidair_browser_view::PauseReason;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::{Buffer, LiveBrowser, Rect, RenderCtx, State, cell_px};
-use crate::theme::Token;
+use crate::theme::{Theme, Token};
 
 /// The widest a card's text gets.
 const CARD: u16 = 56;
@@ -104,6 +104,43 @@ impl LiveBrowser {
         }
     }
 
+    /// The panel's foot row while a browser runs: a button that hides the panel and one that closes the browser, each with
+    /// its key while there is room, then the way back to the prompt. False without a browser: the panel's own hint.
+    pub(super) fn foot(&mut self, row: Rect, buf: &mut Buffer, theme: &Theme) -> bool {
+        self.foot = [Rect::ZERO; 2];
+        if !self.is_running() {
+            return false;
+        }
+        let buttons = [("Hide", "alt+\\"), ("Close browser", "shift+f6")];
+        let width = |with_keys: bool| -> usize {
+            let one = |(label, key): &(&str, &str)| label.width() + 2 + if with_keys { key.width() + 1 } else { 0 };
+            buttons.iter().map(one).sum::<usize>() + 1
+        };
+        let with_keys = width(true) <= usize::from(row.width);
+        let mut x = row.x;
+        for (i, (label, key)) in buttons.into_iter().enumerate() {
+            let start = x;
+            let room = |x: u16| usize::from(row.right().saturating_sub(x));
+            (x, _) = buf.set_stringn(x, row.y, format!(" {label} "), room(x), theme.fg(Token::Text));
+            if with_keys {
+                (x, _) = buf.set_stringn(x, row.y, format!("{key} "), room(x), theme.fg(Token::Dim));
+            }
+            self.foot[i] = Rect::new(start, row.y, x - start, 1);
+            buf.set_style(self.foot[i], theme.bg(Token::SelectedBg));
+            x = (x + 1).min(row.right());
+        }
+        let hint = if self.keys {
+            "ctrl+\\ to prompt"
+        } else {
+            "click: type in the page"
+        };
+        let at = x + 1;
+        if hint.width() <= usize::from(row.right().saturating_sub(at)) {
+            buf.set_stringn(at, row.y, hint, hint.width(), theme.fg(Token::Dim));
+        }
+        true
+    }
+
     fn card(&self, now: Instant) -> Card {
         let card = |heading: &str, text: String, button| Card {
             heading: heading.to_owned(),
@@ -182,7 +219,8 @@ impl LiveBrowser {
             return;
         }
         centred(label, y, cx.theme.fg(Token::Accent).add_modifier(Modifier::REVERSED));
-        centred("enter", y.saturating_add(1), dim);
+        // F6 works wherever the keys are; Enter does too while this tab has them.
+        centred("f6", y.saturating_add(1), dim);
         let wide = u16::try_from(label.width()).unwrap_or(width).min(width);
         self.button = Rect::new(x + (width - wide) / 2, y, wide, 1);
     }

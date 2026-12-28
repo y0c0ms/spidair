@@ -443,6 +443,9 @@ pub(super) fn badge(buf: &mut Buffer, cell: Rect, badge: Badge, look: Look<'_>) 
             }
             buf.set_stringn(cell.x, cell.y, "•", 1, style);
         }
+        Badge::Runs => {
+            buf.set_stringn(cell.x, cell.y, "•", 1, theme.fg(Token::Success));
+        }
         Badge::Count(n) => {
             let s = if n < 10 { n.to_string() } else { "+".to_string() };
             buf.set_stringn(cell.x, cell.y, &s, 1, theme.fg(Token::Accent));
