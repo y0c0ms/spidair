@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use spidair::config::AgentDir;
 use spidair_types::ids::{new_entry_id, now_ms};
+use spidair_types::{open_shared, replace_file, temp_beside};
 
 use crate::args::SendArgs;
 use crate::ext_host::log_line;
@@ -100,11 +101,12 @@ impl Mailbox {
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return Err(e),
+        if !take(&lock)? {
+            return Ok(None);
         }
+        // Whole at every moment: `spidair send` reads it while a session restarts, and one it cannot read is no session to it.
+        // Not flushed to the disk: it only describes a session that runs, and a start does not wait for a busy disk.
+        let _ = (temp_beside, replace_file);
         fs::write(dir.join(ABOUT), serde_json::to_vec(about)?)?;
         Ok(Some(Self { dir, lock: Some(lock) }))
     }
@@ -174,11 +176,40 @@ fn sessions(agent_dir: &Path) -> Vec<(PathBuf, About, bool)> {
     entries(&agent_dir.join(DIR))
         .into_iter()
         .filter_map(|dir| {
-            let about = serde_json::from_slice(&fs::read(dir.join(ABOUT)).ok()?).ok()?;
+            let about = described(&dir)?;
             let runs = held(&dir);
             Some((dir, about, runs))
         })
         .collect()
+}
+
+/// The first answer of `ask`, which is asked again every 5 ms for up to 0.2 s: for what is only in the way for a moment.
+fn soon<T>(mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    ask().or_else(|| {
+        (0..40).find_map(|_| {
+            thread::sleep(Duration::from_millis(5));
+            ask()
+        })
+    })
+}
+
+/// What the session of the mailbox `dir` says about itself; `None` for one that was closed. A starting session replaces that file,
+/// and Windows refuses to open it for a moment meanwhile.
+fn described(dir: &Path) -> Option<About> {
+    fs::metadata(dir.join(LOCK)).ok()?;
+    let text = soon(|| open_shared(&dir.join(ABOUT)).and_then(io::read_to_string).ok())?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Locks a mailbox for the session of this process; false when another process has it. A `spidair send` that looks whether the
+/// session runs (see [`held`]) has the lock for a moment too.
+fn take(lock: &File) -> io::Result<bool> {
+    let taken = soon(|| match lock.try_lock() {
+        Ok(()) => Some(Ok(true)),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Error(e)) => Some(Err(e)),
+    });
+    taken.unwrap_or(Ok(false))
 }
 
 /// Whether a session holds the mailbox `dir` open.
@@ -411,5 +442,50 @@ mod tests {
         });
         assert_eq!(find(agent.path(), ID, long).unwrap().1.id, ID);
         drop(restarts.join().unwrap());
+    }
+
+    #[test]
+    fn what_is_in_the_way_for_a_moment_is_asked_again_and_not_for_ever() {
+        let mut asked = 0;
+        let answer = soon(|| {
+            asked += 1;
+            (asked == 5).then_some("free")
+        });
+        assert_eq!((answer, asked), (Some("free"), 5));
+        let mut asked = 0;
+        let never: Option<()> = soon(|| {
+            asked += 1;
+            None
+        });
+        assert_eq!((never, asked), (None, 41));
+    }
+
+    /// A session starts again and again in the place of one that was killed, while programs look for it: it is always found, and
+    /// it always gets its mailbox.
+    #[test]
+    fn a_session_that_starts_is_found_at_every_moment_and_gets_its_mail() {
+        let agent = tempfile::tempdir().unwrap();
+        let path = agent.path();
+        let killed = |mailbox: Mailbox| {
+            let mut mailbox = std::mem::ManuallyDrop::new(mailbox);
+            drop(mailbox.lock.take());
+        };
+        killed(Mailbox::open(path, &about(ID, None)).unwrap().unwrap());
+        let ended = &std::sync::atomic::AtomicBool::new(false);
+        let look = || {
+            let mut missed = 0;
+            while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+                missed += usize::from(sessions(path).is_empty());
+            }
+            missed
+        };
+        thread::scope(|scope| {
+            let looks = [scope.spawn(look), scope.spawn(look)];
+            let opened = (0..100).filter_map(|_| Mailbox::open(path, &about(ID, None)).unwrap());
+            let opened = opened.map(killed).count();
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(looks.map(|look| look.join().unwrap()), [0, 0], "not found");
+            assert_eq!(opened, 100, "opened");
+        });
     }
 }

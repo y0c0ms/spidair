@@ -4,9 +4,9 @@ expression: "screen(&mut app, 100, 30)"
 ---
                                                                       ░┃  D D…  100%  A  D  F  +6 »
  ╭─ • bash  $ cargo nextest run ─────────────────────────────────────╮░┃ ───────────────────────────
- │ Started job job-1: cargo nextest run                              │░┃ [image: image/png, 70 B] ·
- ╰───────────────────────────────────────────────────────────────────╯░┃
-                                                                      ░┃
+ │ Started job job-1: cargo nextest run                              │░┃ [image: image/png, 70 B]
+ ╰───────────────────────────────────────────────────────────────────╯░┃ this terminal shows no
+                                                                      ░┃ images
  · job job-1 started: cargo nextest run                               ░┃
                                                                       ░┃
  • job job-1 finished                                                 ░┃
@@ -26,7 +26,7 @@ expression: "screen(&mut app, 100, 30)"
    cargo nextest run                                                  █┃
    # Summary: 42 tests run: 42 passed                                 █┃
  ────────────────────────────────────                                 █┃
-                                                                      █┃ ←/→ other diagrams · …
+                                                                      █┃ o opens the image · …
  See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █┃ ───────────────────────────
  for the plan.                                                        █┃ alt+0 settings · …
 ╭─ claude-demo | / ~/src/spidair | $0.000 ─────────────────────────────────────────────────────────╮

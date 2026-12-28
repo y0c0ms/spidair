@@ -9,11 +9,13 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- send: `spidair send` to a session that is just restarting no longer says that it does not run, and the session no longer misses its messages (engine/send-while-starting)
 - tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)
 - update: `spidair update --to <the running version>` gets the PDF and voice helpers that an update made by 0.2.11 leaves out; a missing PDF helper names this command (engine/update-helpers)
 - tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
 
 ## 2026-12-27
+- command guard: `env -S git reset --hard` is asked about; a script in a here-document is judged in the folder where its shell runs, so a harmless one is no longer refused and one for another folder no longer passes; `bash --version` no longer makes a script of every text in the call (engine/guard-attack-spidair)
 - tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
 - gates: an external provider asks again when its folder or variables change, and a relative script needs a `cwd`; the subagent model check judges the model the child runs; prompt hooks see what is typed during a run; `ext port` no longer drops a guard (engine/fix-m-gates)
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
@@ -26,6 +28,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: the Windows terminal tests no longer press Enter before the app has read the line (no user-visible change) (engine/flaky-windows-enter)
 - editing and scrolling: one undo per tick or paste; jumps show lines from their start and in colour; cursor moves cost nothing; wide text copies without spaces; the scrollbar reaches the start; a resumed conversation keeps low motion (engine/fix-m-a-editor)
 - tests: the test of a subagent run you answered yourself waits for what it clicks on (no user-visible change) (engine/flaky-click-waits)
+- side tabs: the Board ignores a hook's git variables and scrolls its open card; a wanted width never narrows yours; a narrow tab strip keeps the current tab; a GIF says it is not drawn here and `o` opens it; `auto` glyphs stay `auto` (engine/fix-m-a-side)
 - sessions: opening one waits while another spidair rewrites it, instead of failing after 0.3 s; an import from Pi or omp says how many messages it had to leave out; the sign-in lock of a spidair that died is free at once for `codex_answer` too (engine/review-8ed204f2)
 - tests: seven faults that a second reading found in the old reader of the command guard are gone with the new one, and are tests now (engine/causes-close)
 - tests: the test of the browser display that ends no longer mistakes the next display for its own (no user-visible change) (engine/flaky-display-file)

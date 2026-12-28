@@ -22,6 +22,7 @@ use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
+use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
 use crate::widgets::Level;
 
@@ -388,10 +389,13 @@ impl App {
             }
             ViewRequest::PreviewTheme(name) => self.preview_theme(&name, now),
             ViewRequest::SetGlyphs { save, mode } => {
-                self.set_icon_mode(mode);
+                if let Some(mode) = mode {
+                    self.set_icon_mode(mode);
+                }
+                let value = mode.map_or("auto", IconMode::as_str).to_owned();
                 self.send_command(AppCommand::SaveSetting {
                     save,
-                    value: Value::String(mode.as_str().to_owned()),
+                    value: Value::String(value),
                 });
             }
             ViewRequest::RunCommand(command) => {
