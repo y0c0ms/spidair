@@ -2,7 +2,7 @@
 
 use super::split::{DYNAMIC, Line};
 use super::{Blocked, Check, Cmd, Shell, Valued, abbreviated, expand_home, is_assign, normalize, secret, short, when};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 /// Entries of `/dev` that are no disk: the streams, terminals, files in memory, and the sockets of bash (`/dev/tcp/HOST/PORT`).
@@ -170,14 +170,14 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
 fn classify(target: &str, sh: &Shell<'_>, vars: &secret::Known) -> Option<Blocked> {
     let target = secret::expand(target, vars);
     let unknown = || Some("rm.recursive-force-dynamic-target".into());
-    for word in expand_braces(&target) {
-        let word = expand_home(&word, &sh.cx.home);
+    for written in expand_braces(&target) {
+        let word = expand_home(&written, &sh.cx.home);
         // A brace that is left is a placeholder (`xargs -I{}`), a `~` another user's home.
         if word.contains(['$', '`', '{']) || word.starts_with('~') {
             return unknown();
         }
         // Were `mktemp` to fail, `$d/*` would be `/*`.
-        let made = word.strip_prefix(MKTEMP).and_then(|rest| rest.strip_prefix('/'));
+        let made = written.strip_prefix(MKTEMP).and_then(|rest| rest.strip_prefix('/'));
         if made.is_some_and(|rest| rest.split('/').next().is_none_or(is_glob)) {
             return unknown();
         }
@@ -209,7 +209,10 @@ fn judge(p: &Path, sh: &Shell<'_>, doubtful: bool) -> Option<Blocked> {
             target: Some(probe.to_path_buf()),
             ..Blocked::from("rm.recursive-force-root-or-home")
         })
-    } else if TEMP_ROOTS.iter().any(|r| p.starts_with(r) && p != Path::new(r)) {
+    } else if TEMP_ROOTS.iter().any(|root| {
+        let folder = PathBuf::from(spidair_types::path::shell_path(root));
+        in_temp(p, Path::new(root), &folder, &sh.cx.home)
+    }) {
         None
     } else if sh.cx.cwd == sh.cx.home {
         Some("rm.recursive-force-home-cwd".into())
@@ -225,6 +228,13 @@ fn judge(p: &Path, sh: &Shell<'_>, doubtful: bool) -> Option<Blocked> {
         };
         p.components().any(hits_git).then(|| "rm.git-metadata".into())
     }
+}
+
+/// Whether `p` is something in `folder`, which the shell opens for the temp folder `root`. On Windows the two differ, and the
+/// user's `TEMP` can be their home or a folder above it: that is no temp folder.
+fn in_temp(p: &Path, root: &Path, folder: &Path, home: &Path) -> bool {
+    let own = folder == root || !home.starts_with(folder);
+    own && p.starts_with(folder) && p != folder
 }
 
 fn is_glob(name: &str) -> bool {
@@ -414,4 +424,34 @@ pub(super) fn skip_opts(args: &[String], valued: Valued) -> &[String] {
         i += usize::from(valued.read(a).2);
     }
     args.get(i..).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temp_folder_that_holds_the_home_is_none() {
+        let (tmp, home) = (Path::new("/tmp"), Path::new("/c/Users/u"));
+        let elsewhere = Path::new("/c/Users/u/Temp");
+        for (p, folder, want) in [
+            ("/tmp/x", tmp, true),
+            ("/tmp", tmp, false),
+            ("/etc", tmp, false),
+            ("/c/Users/u/Temp/x", elsewhere, true),
+            ("/c/Users/u/Temp", elsewhere, false),
+            ("/c/Users/u/x", elsewhere, false),
+            ("/c/Users/u/x", home, false),
+            ("/c/work", Path::new("/c"), false),
+        ] {
+            assert_eq!(
+                in_temp(Path::new(p), tmp, folder, home),
+                want,
+                "{p} in {}",
+                folder.display()
+            );
+        }
+        // The folder of that name itself is one wherever the home is.
+        assert!(in_temp(Path::new("/tmp/x"), tmp, tmp, Path::new("/tmp/home")));
+    }
 }

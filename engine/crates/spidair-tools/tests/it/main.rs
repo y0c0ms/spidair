@@ -3,6 +3,7 @@
 
 mod bash;
 mod control_chars;
+mod tmp_on_windows;
 mod verify_mutants_bash;
 mod verify_mutants_edit;
 mod verify_mutants_misc;

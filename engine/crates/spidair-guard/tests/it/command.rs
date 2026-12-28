@@ -712,8 +712,8 @@ fn the_words_of_a_command_are_named_as_the_paths_they_are() {
         "cd sub (last) = /work/proj/sub",
         "cp cp = /work/proj/sub/cp",
         "cp a.txt = /work/proj/sub/a.txt",
-        "cp --to=/x/y = /work/proj/sub/--to=/x/y",
-        "cp /x/y = /x/y",
+        "cp --to=/xx/y = /work/proj/sub/--to=/xx/y",
+        "cp /xx/y = /xx/y",
         "cp $d/z = ",
         "cp ~bob/w = ",
         "cp  = ",
@@ -721,7 +721,7 @@ fn the_words_of_a_command_are_named_as_the_paths_they_are() {
         "cp out = /work/proj/sub/out",
     ];
     assert_eq!(
-        named("cd sub && cp a.txt --to=/x/y $d/z ~bob/w '' ~/../b > out").unwrap(),
+        named("cd sub && cp a.txt --to=/xx/y $d/z ~bob/w '' ~/../b > out").unwrap(),
         want
     );
     assert_eq!(named("echo 'open"), None, "a command that cannot be read has no words");

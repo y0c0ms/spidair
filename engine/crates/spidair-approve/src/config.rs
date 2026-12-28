@@ -441,6 +441,24 @@ mod tests {
         ));
     }
 
+    /// Git Bash on Windows has its own names for the folders.
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_file_is_known_by_the_paths_of_git_bash() {
+        let agent = PathBuf::from(spidair_types::path::shell_path("/tmp")).join("agent");
+        let mut files = AgentFiles::new(agent, Some(PathBuf::from(r"C:\Users\u")));
+        files.protect(vec![PathBuf::from(r"C:\Users\u\.config\spidair\user-settings.json")]);
+        let touches = |tool: &str, args: Value| changes_file(&files, Path::new(r"C:\w"), &classify(tool, &args));
+        for path in [
+            "/tmp/agent/models.json",
+            "/c/Users/u/.config/spidair/user-settings.json",
+        ] {
+            assert!(touches("write", json!({"path": path})), "{path}");
+            assert!(touches("bash", json!({"command": format!("cp x {path}")})), "{path}");
+        }
+        assert!(!touches("write", json!({"path": "/tmp/models.json"})));
+    }
+
     #[test]
     fn the_question_names_the_rule_and_the_refusal_says_what_to_do() {
         let summary = summary("edit `models.json`");

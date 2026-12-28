@@ -85,7 +85,7 @@ mod tests {
         assert_eq!(expand_path("~/a/b"), home().join("a/b"));
         assert_eq!(expand_path("@src/x.rs"), PathBuf::from("src/x.rs"));
         assert_eq!(expand_path("a\u{00A0}b\u{3000}c"), PathBuf::from("a b c"));
-        assert_eq!(expand_path("file:///tmp/a%20b"), PathBuf::from("/tmp/a b"));
+        assert_eq!(expand_path("file:///srv/a%20b"), PathBuf::from("/srv/a b"));
         assert_eq!(expand_path("file://localhost/x%zz"), PathBuf::from("/x%zz"));
         assert_eq!(expand_path("~user/x"), PathBuf::from("~user/x"));
     }
@@ -97,7 +97,7 @@ mod tests {
         let root = cwd.ancestors().last().unwrap();
         assert_eq!(resolve_to_cwd("src/../lib/./a.rs", &cwd), cwd.join("lib").join("a.rs"));
         // A rooted path without a drive is rooted on the current drive (Node's `path.resolve` on Windows too).
-        assert_eq!(resolve_to_cwd("/etc/../x", &cwd), root.join("x"));
+        assert_eq!(resolve_to_cwd("/etc/../xx", &cwd), root.join("xx"));
         assert_eq!(resolve_to_cwd(&"../".repeat(64), &cwd), root);
         assert_eq!(resolve_to_cwd(".", &cwd), cwd);
         assert_eq!(resolve_to_cwd("~/x", &cwd), home().join("x"));

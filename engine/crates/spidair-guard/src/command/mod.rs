@@ -1039,14 +1039,19 @@ impl<'a> Shell<'a> {
     }
 }
 
-/// `~`, `$HOME` and `${HOME}` at the start of a word replaced by the home directory.
+/// The path a word of a command names, as the shell opens it: `~`, `$HOME` and `${HOME}` at its start are the home directory,
+/// and on Windows `/tmp` and `/c/x` are what Git Bash has there (see [`spidair_types::path::shell_path`]).
 fn expand_home(word: &str, home: &Path) -> String {
     for p in ["${HOME}", "$HOME", "~"] {
         if let Some(rest) = word.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with('/')) {
             return format!("{}{rest}", home.display());
         }
     }
-    word.to_string()
+    // What is known only at run time stays in the word: folded with a `..` it would be gone.
+    if word.contains(['$', '`', '{']) {
+        return word.to_string();
+    }
+    spidair_types::path::shell_path(word)
 }
 
 /// Resolves `.` and `..` without touching the file system.

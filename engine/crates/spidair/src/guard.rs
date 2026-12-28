@@ -939,13 +939,15 @@ mod tests {
     #[test]
     fn the_guard_follows_the_session_to_its_new_folder() {
         let (hook, _questions) = questioned(Answer::Deny, Mode::Yolo, None);
-        let old = bash_call("rm -rf /w/build");
-        let new = bash_call("rm -rf /v/build");
+        // Folders of one letter are drives in Git Bash.
+        hook.set_cwd(Path::new("/work"));
+        let old = bash_call("rm -rf /work/build");
+        let new = bash_call("rm -rf /other/build");
         let outside = "Blocked by the command guard (rm.recursive-force-outside-cwd)";
         assert_eq!(hook.before("bash", &old), Ok(()));
         let err = hook.before("bash", &new).expect_err("outside the first folder");
         assert!(err.starts_with(outside), "{err}");
-        hook.set_cwd(Path::new("/v"));
+        hook.set_cwd(Path::new("/other"));
         assert_eq!(hook.before("bash", &new), Ok(()));
         let err = hook.before("bash", &old).expect_err("outside the new folder");
         assert!(err.starts_with(outside), "{err}");

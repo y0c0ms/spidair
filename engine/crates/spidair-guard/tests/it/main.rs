@@ -15,3 +15,4 @@ mod sent;
 mod settings;
 mod spec_b13;
 mod suite;
+mod windows_paths;
