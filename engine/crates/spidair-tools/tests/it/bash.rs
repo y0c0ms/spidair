@@ -306,9 +306,13 @@ async fn left_programs() -> [String; 3] {
 #[tokio::test]
 async fn the_exit_ends_what_a_command_left_running_unless_it_was_meant_to_stay() {
     let [session, detached, opened] = left_programs().await;
-    // A `nohup` that the command does not show: the exit is the hang-up of a terminal.
-    let script = run("printf 'nohup sleep 30 >/dev/null 2>&1 &\\necho $!; sleep 0.3' > \"${TMPDIR:-/tmp}/s$$\"; bash \"${TMPDIR:-/tmp}/s$$\"; rm \"${TMPDIR:-/tmp}/s$$\"").await;
-    let hidden = first_line(&text(&script)).to_owned();
+    // A `nohup` that the command does not show: the exit is the hang-up of a terminal. It holds once the program runs.
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        "nohup sh -c 'echo up > up; exec sleep 30' >/dev/null 2>&1 &\necho $!\nuntil [ -s up ]; do sleep 0.02; done\n";
+    std::fs::write(dir.path().join("start.sh"), script).unwrap();
+    let started = run(&format!("cd '{}' && bash start.sh", dir.path().display())).await;
+    let hidden = first_line(&text(&started)).to_owned();
     // The commands after it do not end it.
     assert!(runs(&session));
     spidair_tools::process::finish_group_kills();
