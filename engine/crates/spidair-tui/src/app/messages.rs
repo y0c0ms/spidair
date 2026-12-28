@@ -522,7 +522,7 @@ pub enum UiRequest {
     /// The program the Jobs tab's shell starts with, found after the start (the detection looks through PATH, which can name a
     /// network drive).
     SetJobsShell(String),
-    /// The run moved to another folder (see `Controls::enter_folder`): the Files, Notes and Git tabs follow `cwd`, and
+    /// The run moved to another folder (see `Controls::enter_folder`): the Files and Git tabs follow `cwd`, and
     /// the pasted blocks are saved to `attachments`, the new session directory's attachments folder.
     SetFolder {
         /// The folder the run moved to.

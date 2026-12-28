@@ -5361,6 +5361,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-types",
+ "tempfile",
  "tokio",
 ]
 

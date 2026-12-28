@@ -1,6 +1,6 @@
 //! The panel views in the real app, for review screenshots: a scripted run whose answer holds a Mermaid flowchart.
 //!
-//! `cargo run -p spidair-tui --example panel_review -- [--edit-view [path]] [--files <dir>] [--notes <dir>]`
+//! `cargo run -p spidair-tui --example panel_review -- [--edit-view [path]] [--files <dir>] [--reminders <file>]`
 //!
 //! The app is [`App::run`] itself (the terminal loop that writes the kitty images after each frame), so the screens
 //! are the app's. The scripted run is the only source: the answer's ```` ```mermaid ```` fence
@@ -11,10 +11,8 @@
 //! else on the session's first changed one), by running the `/edit <path>` the operator would type — so the pane can be
 //! reviewed without the key dance. The pane reads the file on its own thread: the first frames are empty.
 //!
-//! `--notes <dir>` points the Notes tab at a notes folder (the folder itself, normally `<cwd>/.spidair/notes`), expands
-//! the side column and selects the tab; the notes are scanned on the tab's own thread, so the first frames are empty.
-//! With `--notes` the scripted answer is prose with no flowchart, so nothing takes the column away from Notes.
-//! Prompts are not answered: there is no agent. Ctrl+C twice or Ctrl+D quits.
+//! `--reminders <file>` shows the Todo tab with the reminders of that file. With it the scripted answer is prose with no
+//! flowchart, so nothing takes the column away from the tab.
 
 use std::io;
 use std::path::PathBuf;
@@ -33,16 +31,16 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 const ANSWER: &str = "The request takes three steps before the page renders:\n\n```mermaid\nflowchart TD\n    \
 A[Client request] --> B{Session valid?}\n    B -->|yes| C[Load session]\n    B -->|no| D[Redirect to sign-in]\n    \
 C --> E[Render page]\n```\n\nOnly the session check reads the store.";
-/// The same answer without the flowchart: what `--notes` shows, so no diagram opens over the Notes tab.
+/// The same answer without the flowchart: what `--reminders` shows, so no diagram opens over the Todo tab.
 const PLAIN_ANSWER: &str = "The request takes three steps before the page renders: the session is checked, the \
 session is loaded, and the page is rendered.\n\nOnly the session check reads the store.";
 
 /// The command line: whether the edit pane opens at start (on `edit_path` when the flag was given one), the Files folder
-/// and the notes folder the tab shows (`None`: the tab stays empty).
+/// and the reminders file the tab shows (`None`: the tab stays empty).
 struct Options {
     edit_view: bool,
     edit_path: Option<PathBuf>,
-    notes: Option<PathBuf>,
+    reminders: Option<PathBuf>,
     /// `--files <dir>`: the folder the Files tab opens on at start.
     files: Option<PathBuf>,
 }
@@ -51,22 +49,22 @@ fn main() -> io::Result<()> {
     let Options {
         edit_view,
         edit_path,
-        notes,
+        reminders,
         files,
     } = parse_args()?;
     let (agent_tx, agent_rx) = unbounded_channel::<AgentEvent>();
     let (_ui_tx, ui_rx) = unbounded_channel::<UiRequest>();
     let (out_tx, _out_rx) = unbounded_channel::<AppCommand>();
-    // The notes review is about the tab: its answer has no diagram, so the diagrams never take the column.
-    let diagram = notes.is_none();
+    // The reminders review is about the tab: its answer has no diagram, so the diagrams never take the column.
+    let diagram = reminders.is_none();
     thread::spawn(move || run_script(&agent_tx, diagram));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
         App::run(
             move || {
-                with_notes(
+                with_reminders(
                     with_files_view(with_edit_view(build_app(), edit_view, edit_path), files),
-                    notes,
+                    reminders,
                 )
             },
             agent_rx,
@@ -115,27 +113,30 @@ fn with_files_view(mut app: App, files: Option<PathBuf>) -> App {
     app
 }
 
-/// `--notes <dir>`: the Notes tab shows `dir`, the notes folder itself (normally `<cwd>/.spidair/notes`), with the
-/// Nerd state glyphs the review page pins (as `--files` does for its type glyphs).
-fn with_notes(mut app: App, notes: Option<PathBuf>) -> App {
-    match notes {
-        Some(dir) => {
-            app = app.with_notes_dir(dir);
-            app.set_icon_mode(IconMode::Nerd);
-            app
-        }
-        None => app,
-    }
+/// `--reminders <file>`: the Todo tab shows the reminders of `file`, with the Nerd glyphs the review page pins (as
+/// `--files` does for its type glyphs).
+fn with_reminders(mut app: App, reminders: Option<PathBuf>) -> App {
+    let Some(file) = reminders else {
+        return app;
+    };
+    app = app.with_reminders(spidair_todo::RemindersFile::new(file));
+    app.set_icon_mode(IconMode::Nerd);
+    // The operator's own route: alt+5 selects the Todo tab.
+    app.handle_terminal(
+        Event::Key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT)),
+        Instant::now(),
+    );
+    app
 }
 
-/// `--edit-view [path]` (the path is optional: the next argument, when it is not another flag) and `--notes <dir>`.
+/// `--edit-view [path]` (the path is optional: the next argument, when it is not another flag) and `--reminders <file>`.
 fn parse_args() -> io::Result<Options> {
-    let usage = "usage: panel_review [--edit-view [path]] [--files <dir>] [--notes <dir>]";
+    let usage = "usage: panel_review [--edit-view [path]] [--files <dir>] [--reminders <file>]";
     let mut args = std::env::args().skip(1).peekable();
     let mut options = Options {
         edit_view: false,
         edit_path: None,
-        notes: None,
+        reminders: None,
         files: None,
     };
     while let Some(arg) = args.next() {
@@ -149,9 +150,9 @@ fn parse_args() -> io::Result<Options> {
             "--files" => {
                 options.files = Some(PathBuf::from(args.next().ok_or(usage).map_err(io::Error::other)?));
             }
-            "--notes" => {
+            "--reminders" => {
                 let dir = args.next().ok_or_else(|| io::Error::other(usage))?;
-                options.notes = Some(PathBuf::from(dir));
+                options.reminders = Some(PathBuf::from(dir));
             }
             _ => return Err(io::Error::other(usage)),
         }
