@@ -82,9 +82,9 @@ impl BudgetHook {
 }
 
 impl LifecycleHook for BudgetHook {
-    fn prompt_submit(&self, _prompt: &str) -> Result<(), String> {
+    // Not when a prompt is only queued: a follow-up sent during a run would give that run a fresh budget.
+    fn run_start(&self) {
         self.lock().start_run_after(self.commitments.spent());
-        Ok(())
     }
 
     fn before_turn(&self, _turn: u32) -> Result<(), String> {

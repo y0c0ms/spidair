@@ -106,6 +106,8 @@ pub async fn check_version(client: &ReleaseClient, current: &Version, wanted: &V
 /// Steps: the release list, the checksum manifest and its signature, the archive, the signature over the manifest,
 /// the SHA-384 of the archive, unpacking into `versions/<version>`, the preflight, the atomic swap, and pruning to
 /// the newest `crate::layout::KEEP` versions. Returns the outcome; on an error nothing that was active changed.
+///
+/// The running version is refused, unless a helper program is missing beside it: see [`add_helpers`].
 pub async fn install(
     client: &ReleaseClient,
     layout: &Layout,
@@ -114,6 +116,19 @@ pub async fn install(
     current: &Version,
 ) -> Result<InstallOutcome> {
     let releases = client.releases().await?;
+    if wanted == Some(current)
+        && layout.is_installed(current)
+        && !layout.missing_helpers(current).is_empty()
+        && let Some(release) = release::of_version(&releases, current)
+        && add_helpers(client, layout, trust, release, current).await?
+    {
+        return Ok(InstallOutcome {
+            version: current.clone(),
+            previous: None,
+            commit: None,
+            restart: false,
+        });
+    }
     let (release, version) = choose(&releases, wanted, current, client.config().repo())?;
     let dir = layout.version_dir(&version);
     if dir.exists() {
@@ -148,6 +163,38 @@ pub async fn install(
         commit: preflight.commit,
         restart: preflight.restart,
     })
+}
+
+/// Puts the helper programs that are missing beside the installed `version` there, from its verified archive. Returns whether
+/// the archive had one. The updater of 0.2.11 takes only the engine out of an archive, so an update made by it has no PDF helper. The
+/// engine itself is left alone: Windows does not replace a running program.
+async fn add_helpers(
+    client: &ReleaseClient,
+    layout: &Layout,
+    trust: &ReleaseTrust,
+    release: &release::Release,
+    version: &Version,
+) -> Result<bool> {
+    let (asset_name, archive_bytes) = verified_archive(client, trust, release, version).await?;
+    let staging = layout
+        .versions()
+        .join(format!(".{version}.helpers-{}", std::process::id()));
+    std::fs::create_dir_all(&staging)?;
+    let added = archive::Kind::of_name(&asset_name)
+        .and_then(|kind| archive::unpack(&archive_bytes, kind, &staging))
+        .and_then(|_engine| {
+            let mut added = false;
+            for name in layout.missing_helpers(version) {
+                let staged = staging.join(name);
+                if staged.is_file() {
+                    std::fs::rename(staged, layout.version_dir(version).join(name))?;
+                    added = true;
+                }
+            }
+            Ok(added)
+        });
+    let _ = std::fs::remove_dir_all(&staging);
+    added
 }
 
 /// The release to install and its version: exactly `wanted`, else the newest stable one above `current`.

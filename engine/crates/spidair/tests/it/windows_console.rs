@@ -780,6 +780,10 @@ fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
     let engine = Engine::start(Vec::new());
     let console = &engine.console;
 
+    // A key read before the first frame finds no side column yet: Alt+7 then opens nothing, and the keys after it are a prompt.
+    wait_until("the app's first screen", &engine, || {
+        engine.console.screen_text().contains(MODEL)
+    });
     let start = console.screen_text();
     console.press_key(VK_7, '7', LEFT_ALT_PRESSED).unwrap();
     wait_for_screen_to_settle(&engine, &start);

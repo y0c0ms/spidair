@@ -110,7 +110,13 @@ fn alt_four_in_a_folder_outside_any_repository_names_the_folder() {
     // judged is one where the column has arrived.
     let mut shown = shown;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !shown.split_whitespace().any(|w| w == "inside") && Instant::now() < deadline {
+    // Every word of the sentence: a letter of the welcome screen stood right before "repository." on Windows (27 Dec 2026).
+    let arrived = |shown: &str| {
+        ["not", "inside", "repository."]
+            .iter()
+            .all(|word| shown.split_whitespace().any(|w| w == *word))
+    };
+    while !arrived(&shown) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(30));
         app.tick_side(Instant::now());
         shown = screen(&mut app, 120, 40);
@@ -122,7 +128,9 @@ fn alt_four_in_a_folder_outside_any_repository_names_the_folder() {
         );
     }
     let name = dir.path().file_name().expect("a name").to_string_lossy();
-    assert!(shown.contains(&*name), "the empty state names the folder:\n{shown}");
+    // A long path wraps where the column ends, also inside the name.
+    let unwrapped: String = shown.chars().filter(|c| !c.is_whitespace() && *c != '┃').collect();
+    assert!(unwrapped.contains(&*name), "the empty state names the folder:\n{shown}");
 }
 
 #[test]

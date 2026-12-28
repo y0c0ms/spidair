@@ -42,11 +42,11 @@ fn hook(run: Limits, session: Limits) -> (BudgetHook, Children) {
 #[test]
 fn a_new_prompt_does_not_pay_for_the_children_of_the_one_before() {
     let (hook, children) = hook(limits(100_000, 10.0), Limits::NONE);
-    hook.prompt_submit("one").unwrap();
+    hook.run_start();
     *now(&children) = (of(80_000, 8.0), of(80_000, 8.0));
     assert_eq!(hook.remaining(), limits(20_000, 2.0), "the child of this prompt counts");
 
-    hook.prompt_submit("two").unwrap();
+    hook.run_start();
     assert_eq!(hook.remaining(), limits(100_000, 10.0), "it is paid for");
     assert!(hook.before_turn(0).is_ok());
 
@@ -67,7 +67,7 @@ fn a_new_prompt_does_not_pay_for_the_children_of_the_one_before() {
 fn the_session_scope_still_counts_every_child() {
     let (hook, children) = hook(Limits::NONE, limits(100_000, 10.0));
     *now(&children) = (of(100_000, 1.0), of(100_000, 1.0));
-    hook.prompt_submit("one").unwrap();
+    hook.run_start();
     let refused = hook.before_turn(0).unwrap_err();
     assert!(refused.starts_with("session budget exceeded: tokens"), "{refused}");
 }
@@ -77,7 +77,7 @@ fn a_child_gets_the_smaller_of_what_the_run_and_the_session_leave() {
     let (only_session, children) = hook(Limits::NONE, limits(100, 4.0));
     assert_eq!(only_session.remaining(), limits(100, 4.0));
     *now(&children) = (of(40, 1.0), of(40, 1.0));
-    only_session.prompt_submit("one").unwrap();
+    only_session.run_start();
     assert_eq!(only_session.remaining(), limits(60, 3.0), "the session counts it still");
 
     let session = Limits {

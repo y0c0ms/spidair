@@ -141,6 +141,11 @@ impl State {
         self.messages.push(message);
     }
 
+    /// Tells the hooks that the work on a user prompt begins.
+    fn run_start(&self) {
+        self.cfg.lifecycle_hooks.iter().for_each(|hook| hook.run_start());
+    }
+
     /// Empties both queues: the texts of the user's messages, steering and follow-up apart, and the other messages.
     fn take_queues(&mut self) -> ((Vec<String>, Vec<String>), Vec<Message>) {
         let mut hidden = Vec::new();
@@ -498,7 +503,15 @@ impl Agent {
     /// starts a run. A run started later drains the queue at its start. A message that must be answered goes through
     /// [`Agent::steer_or_start`]: asking [`Agent::is_idle`] first leaves it on an idle agent when the run ends in between.
     pub fn steer(&self, message: impl Into<Message>) {
-        self.lock().queue_steer(message.into());
+        let message = message.into();
+        if self.allowed(&message) {
+            self.lock().queue_steer(message);
+        }
+    }
+
+    /// Whether the hooks let `message` through: only what the user (or an extension in their name) wrote is asked about.
+    fn allowed(&self, message: &Message) -> bool {
+        !matches!(message, Message::User(user) if self.check_prompt(&user.content.text()).is_err())
     }
 
     /// Sends `message` as a steer while a run is active, else starts a run with it (as [`Agent::start`] does). The check
@@ -507,6 +520,10 @@ impl Agent {
     /// as [`Agent::start`] does.
     pub fn steer_or_start(&self, message: impl Into<Message>) -> bool {
         let message = message.into();
+        // Refused, it is answered for, as `start` answers: reported, and not handed back.
+        if !self.allowed(&message) {
+            return true;
+        }
         let mut st = self.lock();
         if st.stopped() {
             return false;
@@ -517,7 +534,7 @@ impl Agent {
             true
         } else {
             drop(st);
-            self.start(message)
+            self.start_checked(message, |_| {})
         }
     }
 
@@ -545,9 +562,13 @@ impl Agent {
     /// Queues `message` for when the agent would stop (Pi's `followUp`). Only queues: it never starts a run. A
     /// queued follow-up waits for the next run when the agent is idle.
     pub fn follow_up(&self, message: impl Into<Message>) {
+        let message = message.into();
+        if !self.allowed(&message) {
+            return;
+        }
         let mut st = self.lock();
         usage_wait::on_input(&mut st);
-        st.follow_up.push_back(message.into());
+        st.follow_up.push_back(message);
         log_queues("follow-up queued", st.steering.len(), st.follow_up.len());
         st.emit_queues();
     }
@@ -641,6 +662,9 @@ impl Agent {
             st.stop_after_turn = StopAfterTurn::No;
         }
         initial.append(&mut st.take_steering());
+        if initial.iter().any(|m| matches!(m, Message::User(_))) {
+            st.run_start();
+        }
         let cancel = CancelToken::new();
         st.run = Some(cancel.clone());
         self.inner.busy.send_replace(true);
@@ -676,6 +700,7 @@ impl Agent {
         {
             st.emit_queues();
             log_queues("follow-up delivered at run end", st.steering.len(), st.follow_up.len());
+            st.run_start();
             next = lazy::announced(&st.cfg, vec![message]);
         } else if steering_waiting > 0 && !next.is_empty() {
             log_queues("steer delivered at run end", st.steering.len(), st.follow_up.len());

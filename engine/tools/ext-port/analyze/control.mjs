@@ -162,6 +162,11 @@ export function installControl(C) {
     walk(ts, node, (n) => {
       if (found) return;
       if (ts.isCallExpression(n) && ts.isIdentifier(unwrap(n.expression))) found = true;
+      // Going over a list that may be missing throws too.
+      if (ts.isForOfStatement(n)) {
+        const over = valueOf(unwrap(n.expression), scope);
+        if (!over || over.kind === "value") found = true;
+      }
       if (!(ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) || n.questionDotToken) return;
       const base = unwrap(n.expression);
       const root = dotted(ts, base)?.split(".")[0];

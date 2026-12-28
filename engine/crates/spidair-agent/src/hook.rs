@@ -152,10 +152,14 @@ impl ToolHook for HookChain {
 pub trait LifecycleHook: Send + Sync {
     /// A session started (fired by the app layer, not by the agent).
     fn session_start(&self) {}
-    /// A user prompt was submitted; `Err(text)` refuses it: no run starts and the prompt is not recorded.
+    /// A user prompt was submitted, whichever way (a new run, a steer or a follow-up); `Err(text)` refuses it: it
+    /// reaches no request and is not recorded.
     fn prompt_submit(&self, _prompt: &str) -> Result<(), String> {
         Ok(())
     }
+    /// The work on a user prompt begins: a run that holds one starts, or a follow-up's turn does. Called under the
+    /// agent's lock: it must be quick and must not call the agent.
+    fn run_start(&self) {}
     /// Before each provider request; `turn` is 1-based within the run. `Err(text)` ends the run before the request:
     /// the run ends with an assistant error message carrying `text` (the same path as a provider error).
     fn before_turn(&self, _turn: u32) -> Result<(), String> {

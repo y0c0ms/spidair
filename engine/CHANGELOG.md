@@ -8,9 +8,17 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-28
+- tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)
+- update: `spidair update --to <the running version>` gets the PDF and voice helpers that an update made by 0.2.11 leaves out; a missing PDF helper names this command (engine/update-helpers)
+- tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
+
 ## 2026-12-27
+- tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
+- gates: an external provider asks again when its folder or variables change, and a relative script needs a `cwd`; the subagent model check judges the model the child runs; prompt hooks see what is typed during a run; `ext port` no longer drops a guard (engine/fix-m-gates)
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
 - guard (Windows): `rd /s`, `del /s` and `format` through `cmd`, and PowerShell's `Format-Volume` and `Clear-Disk`, are asked about before they run; a `cmd //c "rd /s /q folder"` deleted a folder without a question (engine/guard-cmd)
+- tests: the console tests pass on a real Windows 11 too (no user-visible change) (engine/win-native-tests)
 - input on Windows: a paste that a busy machine hands over in pieces is no longer sent before its end when a line end arrives in two parts (engine/paste-late-lf)
 - install (Windows): `install.sh` works in Git Bash on a PC without Python, also the first time and in a user folder with a quote in its name; it stopped with "no release was found" (engine/win-install, #67)
 - Files tab: going quickly back and forth between folders on a slow disk no longer shows a folder you have left or moves the selection (engine/files-ticket)

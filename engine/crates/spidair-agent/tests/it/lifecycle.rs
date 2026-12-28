@@ -44,6 +44,10 @@ impl LifecycleHook for Recorder {
         }
     }
 
+    fn run_start(&self) {
+        self.note("run_start");
+    }
+
     fn before_turn(&self, turn: u32) -> std::result::Result<(), String> {
         self.note(&format!("before {turn}"));
         match self.stop_at {
@@ -114,6 +118,8 @@ async fn hooks_run_in_order_around_each_turn() {
         [
             "a prompt go",
             "b prompt go",
+            "a run_start",
+            "b run_start",
             "a before 1",
             "b before 1",
             "a after 1 0",
@@ -194,6 +200,7 @@ async fn after_response_fires_per_response_before_its_tool_calls() {
         *log.lock().unwrap(),
         [
             "a prompt go",
+            "a run_start",
             "a before 1",
             "a after 1 10",
             "tool ping",
@@ -292,5 +299,72 @@ async fn the_first_request_of_a_run_waits_for_the_request_barrier() {
     assert!(
         seen.load(std::sync::atomic::Ordering::SeqCst),
         "the request went out before the barrier"
+    );
+}
+
+/// `ping` that asks the hooks' text into the running turn: the steer and the follow-up arrive while a run is active.
+struct Types(Arc<std::sync::OnceLock<Agent>>);
+
+impl Tool for Types {
+    fn definition(&self) -> ToolDef {
+        Ping.definition()
+    }
+
+    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let agent = self.0.get().unwrap();
+        agent.steer_or_start(UserMessage::new("forbidden steer"));
+        agent.steer(UserMessage::new("forbidden too"));
+        agent.follow_up(UserMessage::new("forbidden later"));
+        agent.start(UserMessage::new("forbidden start"));
+        agent.steer(UserMessage::new("fine"));
+        agent.follow_up(UserMessage::new("after"));
+        Box::pin(async { Ok(ToolOutcome::Done(ToolOutput::text("pong"))) })
+    }
+}
+
+/// Refuses every text that says `forbidden`, and notes where work on a prompt begins.
+struct Gate(Log);
+
+impl LifecycleHook for Gate {
+    fn prompt_submit(&self, prompt: &str) -> std::result::Result<(), String> {
+        if prompt.contains("forbidden") {
+            return Err("no".to_owned());
+        }
+        Ok(())
+    }
+
+    fn run_start(&self) {
+        self.0.lock().unwrap().push("run_start".to_owned());
+    }
+
+    fn before_turn(&self, turn: u32) -> std::result::Result<(), String> {
+        self.0.lock().unwrap().push(format!("before {turn}"));
+        Ok(())
+    }
+}
+
+/// A hook that refuses a prompt sees what is typed during a run too, and a queued follow-up begins its own work (a
+/// fresh run budget) when its turn starts, not when it is typed.
+#[tokio::test]
+async fn what_is_typed_during_a_run_is_asked_about_and_a_follow_up_begins_its_work_when_it_runs() {
+    let log: Log = Arc::default();
+    let held = Arc::new(std::sync::OnceLock::new());
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "ping", json!({}))]),
+        text("first"),
+        text("second"),
+    ]);
+    let mut cfg = AgentConfig::new(mock.clone(), crate::common::model());
+    cfg.tools = vec![Arc::new(Types(Arc::clone(&held)))];
+    cfg.lifecycle_hooks = vec![Arc::new(Gate(Arc::clone(&log)))];
+    let agent = Agent::new(cfg);
+    held.set(agent.clone()).ok();
+    agent.prompt(UserMessage::new("go")).await;
+    let sent = format!("{:?}", mock.request(2).messages);
+    assert!(sent.contains("fine") && sent.contains("after"), "{sent}");
+    assert!(!sent.contains("forbidden"), "{sent}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["run_start", "before 1", "before 2", "run_start", "before 3"]
     );
 }

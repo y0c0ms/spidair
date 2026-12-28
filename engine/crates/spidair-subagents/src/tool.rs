@@ -244,11 +244,25 @@ pub fn allowed_models<'a>(models: &'a [Model], agent: Option<&AgentDef>) -> Vec<
     spidair_types::subagent_capable(models, agent.and_then(|a| a.subagent_models.as_deref()))
 }
 
-/// The model `requested` names (`provider/id` or a bare id, case-insensitive), when one model matches.
+/// The model `requested` names (`provider/id` or a bare id, case-insensitive). `provider/id` comes first, as the child
+/// reads it: an id can hold a slash and look like another provider's model. Of several with a bare id, a marked one.
 fn find_model<'a>(models: &'a [Model], requested: &str) -> Option<&'a Model> {
-    models
-        .iter()
-        .find(|m| spidair_types::reference_names(requested, m.subagent_key()))
+    let full = models.iter().find(|m| m.full_id().eq_ignore_ascii_case(requested));
+    let by_id = || models.iter().filter(|m| m.id.eq_ignore_ascii_case(requested));
+    full.or_else(|| by_id().find(|m| spidair_types::subagent_may_run(*m, None)))
+        .or_else(|| by_id().next())
+}
+
+/// What the child is given for `requested`: the model that was checked, as `provider/id`, since the child reads a text by
+/// its own rules and could run another one. A bare id that several providers have is left to the child (it knows which
+/// are signed in) only when all of them are marked.
+fn as_run(models: &[Model], requested: &str) -> String {
+    let same_id = || models.iter().filter(|m| m.id.eq_ignore_ascii_case(requested));
+    let any_will_do = same_id().count() > 1 && same_id().all(|m| spidair_types::subagent_may_run(m, None));
+    match find_model(models, requested) {
+        Some(model) if !any_will_do => model.full_id(),
+        _ => requested.to_owned(),
+    }
 }
 
 /// The provider and id `reference` names: split at the first `/`, a bare id having an empty provider.
@@ -422,14 +436,14 @@ impl SpawnCheck {
     /// Checks a spawn's model `requested`, for `agent` at `thinking`, against the marks the files say now (see
     /// [`model_rejection`]). An unmarked model goes to the operator when there is one to ask, and is refused otherwise.
     /// `Ok` when the spawn may start; `Err` is its refusal. Without a reader there are no marks to judge by, so the spawn
-    /// is refused.
+    /// is refused. `Ok` holds what the child is given as its model (see [`as_run`]).
     async fn model(
         &self,
         agent: Option<&AgentDef>,
         requested: &str,
         thinking: Option<ThinkingLevel>,
         asked: bool,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<String, String> {
         let Some(read) = &self.models else {
             return Err("no subagent marks available, so the model cannot be checked".to_owned());
         };
@@ -444,9 +458,9 @@ impl SpawnCheck {
             return Err(reason);
         }
         match (unmarked, &self.approval) {
-            (Some(id), Some(approval)) if approval.can_ask() => approval.allow(&id).await,
+            (Some(id), Some(approval)) if approval.can_ask() => approval.allow(&id).await.map(|()| id),
             (Some(id), _) => Err(unasked_refusal(&id, &models)),
-            (None, _) => Ok(()),
+            (None, _) => Ok(as_run(&models, requested)),
         }
     }
 
@@ -466,11 +480,13 @@ impl SpawnCheck {
 
     /// [`SpawnCheck::model`] for a spawn, which names its model and thinking level (the schema requires both; see
     /// [`SpawnCheck::shape`]).
-    async fn request(&self, runner: &Runner, spawn: &Spawn) -> std::result::Result<(), String> {
+    async fn request(&self, runner: &Runner, spawn: &mut Spawn) -> std::result::Result<(), String> {
         let (model, thinking) = Self::shape(spawn)?;
         let name = spawn.req.agent.as_deref().unwrap_or(DEFAULT_AGENT);
         let agent = agents::find(runner.agents(), name).ok();
-        self.model(agent, model, Some(thinking), spawn.unlisted).await
+        let run = self.model(agent, model, Some(thinking), spawn.unlisted).await?;
+        spawn.req.model = Some(run);
+        Ok(())
     }
 }
 
@@ -651,7 +667,7 @@ impl SubagentTool {
             SpawnCheck::shape(r).map_err(done_err)?;
         }
         let at_call = if chain { 1 } else { reqs.len() };
-        for r in reqs.iter().take(at_call) {
+        for r in reqs.iter_mut().take(at_call) {
             self.check.request(&self.runner, r).await.map_err(done_err)?;
         }
         let n = count(reqs.len());
@@ -1124,7 +1140,7 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
         }
         step.req.task = step.req.task.replace("{previous}", &prev.text);
         // The step's model is checked as the step launches: the marks may have changed while the steps before it ran.
-        let checked = plan.check.request(&runner, &step).await;
+        let checked = plan.check.request(&runner, &mut step).await;
         let launched =
             checked.and_then(|()| launch_allocated(&runner, remaining.as_ref(), step.req).map_err(|e| e.to_string()));
         match launched {
@@ -1426,6 +1442,44 @@ mod tests {
             model("a", "tiny", None),
             model("b", "big", Some(true)),
         ]
+    }
+
+    /// The check and the child must speak of one model: a gateway's id can read like `provider/id` of another provider,
+    /// and a bare id can be on two.
+    #[test]
+    fn the_model_the_child_is_given_is_the_one_that_was_checked() {
+        let models = [
+            model("router", "anthropic/claude-x", Some(true)),
+            model("anthropic", "claude-x", None),
+            model("p1", "twin", None),
+            model("p2", "twin", Some(true)),
+            model("p3", "both", Some(true)),
+            model("p4", "both", Some(true)),
+            model("p5", "solo", Some(true)),
+        ];
+        // The unmarked model of the provider `anthropic` is what the child would run for this text: it is what is judged.
+        assert_eq!(as_run(&models, "anthropic/claude-x"), "anthropic/claude-x");
+        assert_eq!(
+            find_model(&models, "anthropic/claude-x").map(|m| m.provider.as_str()),
+            Some("anthropic")
+        );
+        assert_eq!(
+            as_run(&models, "router/anthropic/claude-x"),
+            "router/anthropic/claude-x"
+        );
+        assert_eq!(as_run(&models, "CLAUDE-X"), "anthropic/claude-x");
+        assert_eq!(as_run(&models, "twin"), "p2/twin", "the marked one, by its full name");
+        assert_eq!(
+            as_run(&models, "both"),
+            "both",
+            "either may run: the child picks the one signed in"
+        );
+        assert_eq!(
+            as_run(&models, "solo"),
+            "p5/solo",
+            "one provider has it: the child is told which"
+        );
+        assert_eq!(as_run(&models, "nothing"), "nothing");
     }
 
     /// A call naming a model that is not marked `[sub]` is refused, and the message lists the models that would have

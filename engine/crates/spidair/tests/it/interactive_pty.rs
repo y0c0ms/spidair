@@ -389,7 +389,11 @@ impl Term {
 
     pub(crate) fn screen(&self) -> String {
         let parser = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
-        parser.screen().contents()
+        let screen = parser.screen();
+        // Row by row: `contents()` joins two rows when the first was written to its last column without a move to the next, which
+        // ConPTY does now and then. A button of the second row then stood 200 columns too far right.
+        let rows: Vec<String> = screen.rows(0, screen.size().1.get()).collect();
+        rows.join("\n").trim_end_matches('\n').to_owned()
     }
 
     /// Everything the app has written so far, as text (invalid UTF-8 replaced).
