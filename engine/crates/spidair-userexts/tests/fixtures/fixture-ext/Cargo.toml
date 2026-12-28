@@ -1,0 +1,13 @@
+# Converter-style standalone crate: its own [workspace] table and a relative spidair-ext path. The generator rewrites
+# both when it copies the crate into a workspace.
+[package]
+name = "ext-fixture-ext"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+spidair-ext = { path = "../../../../spidair-ext" }
+serde_json = "1"
+
+[workspace]

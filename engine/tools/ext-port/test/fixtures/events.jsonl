@@ -1,0 +1,4 @@
+{"event":"input","payload":{"text":"hello"}}
+{"event":"tool_call","payload":{"toolName":"bash","input":{"command":"ls"}}}
+{"event":"tool_call","payload":{"toolName":"read","input":{"path":"a.txt"}}}
+{"event":"agent_settled","payload":{},"ctx":{"cwd":"/tmp/work"}}
