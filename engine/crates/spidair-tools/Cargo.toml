@@ -18,6 +18,7 @@ ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+spidair-bash.workspace = true
 spidair-proctree.workspace = true
 spidair-types.workspace = true
 spidair-image.workspace = true

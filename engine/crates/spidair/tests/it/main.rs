@@ -56,6 +56,7 @@ mod interactive_commands_pty;
 mod interactive_pty;
 mod io_cmds_pty;
 mod lazy_tools_e2e;
+mod leftovers_at_quit;
 mod local_core_adapter;
 mod login_external_pty;
 mod mcp_e2e;

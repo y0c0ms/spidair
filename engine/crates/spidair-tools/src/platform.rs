@@ -7,12 +7,14 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spidair_proctree::ProcessTree;
 use tokio::process::Command;
+
+use crate::leftover::Purpose;
 
 /// How long a terminated group gets to exit before it is killed.
 #[cfg(unix)]
@@ -101,6 +103,24 @@ fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
     }
 }
 
+/// Set by [`end_everything_at_exit`].
+static ONE_SHOT: AtomicBool = AtomicBool::new(false);
+
+/// For a run that answers one prompt and exits (`-p`): whoever waits for it gets a machine without its programs back, so also
+/// what a command detached (`nohup server &`) ends with it. Call it before the first command.
+pub fn end_everything_at_exit() {
+    ONE_SHOT.store(true, Ordering::Relaxed);
+}
+
+/// Whether what a command of this [`Purpose`] left running ends when the engine does.
+fn ends_with_engine(purpose: Purpose) -> bool {
+    match purpose {
+        Purpose::Session => true,
+        Purpose::Detached => ONE_SHOT.load(Ordering::Relaxed),
+        Purpose::Opened => false,
+    }
+}
+
 /// The process groups of the commands that have not ended, and of the killed ones whose SIGKILL is still due: each with
 /// that time once it has had its SIGTERM. The engine's exit ends them all (see [`finish_group_kills`]).
 #[cfg(unix)]
@@ -117,17 +137,53 @@ pub(crate) fn group_started(pid: u32) {
     groups().insert(pid, None);
 }
 
-/// The command of group `pid` ended on its own: what it left behind is not the engine's to end.
+/// The groups in which an ended command left something running (`server &`) that ends with the engine.
 #[cfg(unix)]
-pub(crate) fn group_ended(pid: u32) {
+static LEFT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn left() -> MutexGuard<'static, Vec<u32>> {
+    LEFT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a group that was led by the ended process `leader` still has a process. The system gives a process id to nobody
+/// while a group has that number, so a process with the number `leader` is somebody else's, and so is its group.
+#[cfg(unix)]
+fn is_left(leader: u32) -> bool {
+    let Ok(pid) = i32::try_from(leader) else {
+        return false;
+    };
+    let pid = nix::unistd::Pid::from_raw(pid);
+    nix::sys::signal::killpg(pid, None).is_ok() && nix::sys::signal::kill(pid, None).is_err()
+}
+
+/// The command of group `pid` ended on its own. What it left running goes on, until the engine ends or for good (see
+/// [`ends_with_engine`]).
+#[cfg(unix)]
+pub(crate) fn group_ended(pid: u32, _tree: ProcessTree, purpose: Purpose) {
     groups().remove(&pid);
+    let mut left = left();
+    left.retain(|pid| is_left(*pid));
+    if ends_with_engine(purpose) && is_left(pid) {
+        left.push(pid);
+    }
 }
 
 /// Before the process ends (an exit, or a restart's exec): SIGTERM to every group still running a command, then SIGKILL to
 /// each one that lives past its grace. Waits for that, 2 s at most. Nobody else does it: the tasks that would are not run
 /// to their end once the engine's main returns.
+///
+/// What ended commands left running gets the SIGHUP of a terminal that closes: a script's own `nohup` holds. After a run of
+/// one prompt it is ended as the commands are.
 #[cfg(unix)]
 pub fn finish_group_kills() {
+    for pid in std::mem::take(&mut *left()).into_iter().filter(|pid| is_left(*pid)) {
+        if ONE_SHOT.load(Ordering::Relaxed) {
+            groups().insert(pid, None);
+        } else {
+            signal_group(pid, nix::sys::signal::Signal::SIGHUP);
+        }
+    }
     let at = std::time::Instant::now() + KILL_GRACE;
     let due: Vec<FinalKill> = std::mem::take(&mut *groups())
         .into_iter()
@@ -250,13 +306,28 @@ fn git_bash_of_git_on_path() -> Option<PathBuf> {
 #[cfg(windows)]
 pub(crate) fn group_started(_pid: u32) {}
 
-/// Windows: see [`group_started`].
+/// The jobs in which an ended command left something running (`server &`) that ends with the engine: a job that closes ends
+/// its processes, however the engine ends.
 #[cfg(windows)]
-pub(crate) fn group_ended(_pid: u32) {}
+static LEFT: std::sync::Mutex<Vec<ProcessTree>> = std::sync::Mutex::new(Vec::new());
 
-/// Windows: nothing to finish (see [`group_started`]).
+/// The command ended on its own. What it left running goes on, until the engine ends or for good (see [`ends_with_engine`]).
 #[cfg(windows)]
-pub fn finish_group_kills() {}
+pub(crate) fn group_ended(_pid: u32, mut tree: ProcessTree, purpose: Purpose) {
+    let mut left = LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.retain(ProcessTree::is_running);
+    if ends_with_engine(purpose) {
+        left.push(tree);
+    } else {
+        tree.release();
+    }
+}
+
+/// Windows: ends what the ended commands left running. The commands that still run end with the process.
+#[cfg(windows)]
+pub fn finish_group_kills() {
+    LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
 
 /// Starts the command in a new process group without a console window (pair it with a [`ProcessTree`]). Call before
 /// the spawn.
@@ -289,6 +360,33 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The group of a shell that has ended is known by its number, until the number is somebody else's.
+    #[test]
+    fn a_group_is_left_while_it_has_a_process_and_no_new_leader() {
+        use std::os::unix::process::CommandExt as _;
+
+        let start = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]).process_group(0).stdout(Stdio::null());
+            cmd.spawn().unwrap()
+        };
+        let mut shell = start("sleep 30 & exit 0");
+        shell.wait().unwrap();
+        assert!(is_left(shell.id()), "its sleep runs");
+        signal_group(shell.id(), nix::sys::signal::Signal::SIGKILL);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while is_left(shell.id()) {
+            assert!(std::time::Instant::now() < deadline, "nothing runs in it");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A process that got the number leads a group of its own.
+        let mut other = start("exec sleep 30");
+        assert!(!is_left(other.id()));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(!is_left(u32::MAX));
+    }
 
     /// The shell of a system without `/bin/bash` (NixOS, some containers) is the one on `PATH`.
     #[test]

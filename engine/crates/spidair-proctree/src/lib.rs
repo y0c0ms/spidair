@@ -49,6 +49,15 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Keeps this process's standard handles to itself: a parent that gave it a pipe made the handle one that every child
+/// inherits, also a child with streams of its own. A program left in the background then held the pipe open, and whoever read
+/// it waited for that program. A child that is meant to have them (`Stdio::inherit`) still gets them. Call it at the start of
+/// `main`. Elsewhere there is nothing to do: a child has the streams it is given.
+pub fn keep_std_handles() {
+    #[cfg(windows)]
+    win::keep_std_handles();
+}
+
 /// What a bash command line on Windows starts with so that the programs it runs print UTF-8: it sets the code page of the
 /// console they share. Windows PowerShell, `cmd` and most console tools print in that code page, 850 in western Europe, which
 /// has no `€`. Give the command a console of its own (`CREATE_NO_WINDOW`), or the user's terminal is changed.
@@ -528,6 +537,11 @@ impl ProcessTree {
         if let Some(job) = &self.job {
             win::terminate(job);
         }
+    }
+
+    /// Whether a process of the tree still runs. Without a job nobody knows: no.
+    pub fn is_running(&self) -> bool {
+        self.job.as_ref().is_some_and(win::has_processes)
     }
 
     /// The child ended on its own. Clears `KILL_ON_JOB_CLOSE`, so processes it left behind keep running, as they do

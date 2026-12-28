@@ -2,6 +2,7 @@
 //! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
 
 mod bash;
+mod bash_leftovers_on_windows;
 mod control_chars;
 mod verify_mutants_bash;
 mod verify_mutants_edit;

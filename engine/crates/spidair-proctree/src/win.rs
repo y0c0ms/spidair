@@ -6,13 +6,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, SetHandleInformation,
+};
 use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, CPINFO, GetCPInfo, MultiByteToWideChar};
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -109,6 +113,38 @@ pub(crate) fn job_with_child(pid: u32) -> Option<OwnedHandle> {
 pub(crate) fn terminate(job: &OwnedHandle) {
     // SAFETY: `job` is a live job handle owned by the caller; TerminateJobObject takes no pointers.
     let _ = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+}
+
+/// Whether the job has a process that runs; no when the system does not say.
+pub(crate) fn has_processes(job: &OwnedHandle) -> bool {
+    // SAFETY: an all-zero JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is valid (plain integers).
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    let Ok(len) = u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()) else {
+        return false;
+    };
+    // SAFETY: `job` is a live job handle, `info` is the struct of that class and `len` its size; the last pointer may be null.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            len,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    read && info.ActiveProcesses > 0
+}
+
+/// Takes the inherit flag from the standard handles. Errors are ignored: a handle that is none has no flag to lose.
+pub(crate) fn keep_std_handles() {
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a plain call with no pointers.
+        let handle = unsafe { GetStdHandle(id) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `handle` is a standard handle of this process, which stays open; the call changes its flag only.
+            let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
 }
 
 /// Clears `KILL_ON_JOB_CLOSE` (the only limit we set), so processes left in the job survive its closing. Errors are

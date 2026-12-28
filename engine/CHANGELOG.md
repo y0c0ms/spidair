@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- quit: a program that a command left in the background (`server &`) ends when spidair does, on Windows and on Linux; it went on without anybody knowing. `nohup` or `setsid` keeps it, and so does a program opened for you (`xdg-open`, `start`). After `spidair -p` nothing is left, and on Windows a left program no longer holds its output open, so a script that reads it goes on at once (engine/win-background-ends, #113)
 - command guard: it looks into `ssh host '...'`: a delete of a home folder, the root or a system folder there is asked about, and `git push --force`; nothing else of a remote command is (engine/guard-remote)
 - settings: the Settings tab has a search field at the top ("Search settings", click or `/`; `/session` or `/model` typed there searches too): it finds settings by name, description, value, settings.json key or category, says how many matched, and × or Esc clears it (engine/settings-search-spidair)
 - input on Windows: a long paste is in the prompt at once: 100 KB take about a second, they took 28 s and the app stood still meanwhile; a very long line is one paste there too, not thousands of typed keys (engine/win-paste-speed-spidair)

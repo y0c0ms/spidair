@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
+use crate::leftover::{Purpose, purpose};
 use crate::platform;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, TruncatedBy, format_size, truncate_tail};
 
@@ -326,7 +327,7 @@ async fn execute(
         Ok(script) => script,
         Err(e) => return ToolOutput::error(format!("Could not write the command script: {e}")),
     };
-    let mut run = Run::new(updates, progress);
+    let mut run = Run::new(updates, progress, purpose(&args.command));
     let end = match run.go(&shell, script.path(), cwd, timeout, cancel).await {
         Ok(end) => end,
         Err(e) => return ToolOutput::error(format!("Could not start {}: {e}", shell.display())),
@@ -353,6 +354,8 @@ struct Run<'a> {
     updates: &'a ToolUpdates,
     /// The job's reports: the process id once it is started.
     progress: mpsc::UnboundedSender<JobProgress>,
+    /// What the command means with a program it leaves running.
+    purpose: Purpose,
     emit_at: Option<Instant>,
     last_emit: Option<Instant>,
 }
@@ -384,12 +387,13 @@ impl GroupGuard {
         }
     }
 
-    /// The command ended on its own: nothing is killed here, so what it left behind keeps running (as on unix).
-    fn release(&mut self) {
+    /// The command ended on its own: nothing is killed here, so what it left behind keeps running, at least until the engine
+    /// ends.
+    fn release(&mut self, purpose: Purpose) {
         if let Some(pid) = self.pid.take() {
-            platform::group_ended(pid);
+            let tree = std::mem::replace(&mut self.tree, ProcessTree::assign(None));
+            platform::group_ended(pid, tree, purpose);
         }
-        self.tree.release();
     }
 }
 
@@ -402,11 +406,12 @@ impl Drop for GroupGuard {
 }
 
 impl<'a> Run<'a> {
-    fn new(updates: &'a ToolUpdates, progress: mpsc::UnboundedSender<JobProgress>) -> Self {
+    fn new(updates: &'a ToolUpdates, progress: mpsc::UnboundedSender<JobProgress>, purpose: Purpose) -> Self {
         Self {
             out: Output::default(),
             updates,
             progress,
+            purpose,
             emit_at: None,
             last_emit: None,
         }
@@ -474,7 +479,7 @@ impl<'a> Run<'a> {
                 () = sleep_until(self.emit_at.unwrap_or(started)), if self.emit_at.is_some() => self.emit(),
             }
         }
-        guard.release();
+        guard.release(self.purpose);
         for pump in pumps.into_iter().flatten() {
             pump.abort();
         }

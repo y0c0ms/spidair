@@ -5378,6 +5378,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "spidair-bash",
  "spidair-image",
  "spidair-proctree",
  "spidair-types",
