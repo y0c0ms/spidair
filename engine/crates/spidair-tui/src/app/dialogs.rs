@@ -143,7 +143,7 @@ impl App {
             .push_back((Dialog::Confirm(confirm), Reply::Confirm(reply)));
     }
 
-    /// Queues an approval. Its 30 s run from the question, not from when it shows, so it goes ahead of a report, which
+    /// Queues an approval. Its 60 s run from the question, not from when it shows, so it goes ahead of a report, which
     /// only waits to be read. The keys typed just then are held as for a question that comes while the user types: an Enter
     /// that was to close the report must not allow the call.
     fn push_approval(&mut self, dialog: Dialog, reply: Reply, now: Instant) {
@@ -356,8 +356,13 @@ impl App {
                 self.push_confirm(Confirm::new_default_no(title, message), reply);
             }
             UiRequest::Ask(request) => self.push_ask(request),
-            UiRequest::Approve { id, request, reply } => {
-                let dialog = Dialog::Approval(ApprovalDialog::new(&request));
+            UiRequest::Approve {
+                id,
+                request,
+                until,
+                reply,
+            } => {
+                let dialog = Dialog::Approval(ApprovalDialog::new(&request).with_deadline(until, now));
                 self.push_approval(dialog, Reply::Approve(id, reply, request.offers_session), now);
             }
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.

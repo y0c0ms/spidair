@@ -949,6 +949,7 @@ impl App {
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
+            ("approval", self.countdown_deadline()),
         ]
         .into_iter()
         .chain(side)
@@ -980,6 +981,7 @@ impl App {
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         let abandoned = self.drop_abandoned();
+        let counted = self.count_down(now);
         let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
@@ -994,6 +996,7 @@ impl App {
             ("widgets", widgets),
             ("typing-hold", held),
             ("abandoned", abandoned),
+            ("approval", counted),
             ("find-read", found),
             ("running", self.running),
             ("voice", self.voice_moved(now)),

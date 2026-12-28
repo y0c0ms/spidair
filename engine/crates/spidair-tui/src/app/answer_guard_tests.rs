@@ -159,10 +159,10 @@ async fn a_key_pressed_as_a_question_expires_does_not_answer_the_next() {
     let first = ask(&mut gate, &mut app, now).await;
     tokio::time::advance(Duration::from_secs(10)).await;
     let second = ask(&mut gate, &mut app, now).await;
-    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::advance(Duration::from_secs(50)).await;
     let expiry = gate.ui.recv().await.expect("the first question expires");
     app.handle_ui(expiry, now);
-    assert_eq!(first.await.unwrap(), Answer::TimedOut(Duration::from_secs(30)));
+    assert_eq!(first.await.unwrap(), Answer::TimedOut(Duration::from_secs(60)));
     letter(&mut app, 'y', NONE, now + Duration::from_millis(100));
     assert_eq!(app.dialogs(), 1, "the press was for the question that closed");
     letter(&mut app, 'y', NONE, now + Duration::from_secs(2));
@@ -226,10 +226,10 @@ async fn an_expiry_behind_the_front_question_holds_no_key() {
     tokio::time::advance(Duration::from_secs(10)).await;
     let front = ask(&mut gate, &mut app, now).await;
     app.handle_ui(first_asked, now);
-    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::advance(Duration::from_secs(50)).await;
     let expiry = gate.ui.recv().await.expect("the first question expires");
     app.handle_ui(expiry, now);
-    assert_eq!(behind.await.unwrap(), Answer::TimedOut(Duration::from_secs(30)));
+    assert_eq!(behind.await.unwrap(), Answer::TimedOut(Duration::from_secs(60)));
     letter(&mut app, 'y', NONE, now);
     assert_eq!(front.await.unwrap(), Answer::AllowOnce);
 }
