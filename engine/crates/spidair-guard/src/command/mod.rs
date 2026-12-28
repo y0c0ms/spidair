@@ -5,7 +5,7 @@
 //! destructive rules ([`git`], [`fs`]) and the secret rules ([`secret`]). Wrappers (`sudo`, `env`, `timeout`,
 //! ...) are looked through; nested shells (`bash -c`, `eval`, heredocs and pipes into a shell), command
 //! substitutions, `xargs`/`parallel`/`find -exec` children and interpreter one-liners (`python -c`, `node -e`)
-//! are checked as commands of their own. Rules and messages are ported from cc-safety-net (destructive commands,
+//! are checked as commands of their own. Of what `ssh` runs on another computer only the worst is checked ([`remote`]). Rules and messages are ported from cc-safety-net (destructive commands,
 //! secret paths) and the spidair secret-guard extension (environment dumps, printed secret variables).
 
 mod code;
@@ -14,6 +14,7 @@ mod fs;
 mod git;
 mod kill;
 mod refs;
+mod remote;
 mod rules;
 mod secret;
 mod split;
@@ -30,7 +31,7 @@ use std::rc::Rc;
 use wrap::{Valued, locate, opens_shell};
 
 pub use refs::referenced_dirs;
-pub use rules::{RuleClass, rule_class};
+pub use rules::{RuleClass, rule_class, takes_everything};
 
 /// Nesting limit for shells inside shells and substitutions; deeper commands are blocked.
 const MAX_DEPTH: usize = 6;
@@ -474,6 +475,8 @@ struct Shell<'a> {
     functions: Vec<(String, Rc<split::Line>, Range<usize>)>,
     /// The commands judged so far (see [`MAX_COMMANDS`]).
     judged: usize,
+    /// The commands run on another computer: only a few rules count (see [`remote`]).
+    remote: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -507,6 +510,7 @@ impl<'a> Shell<'a> {
             waiting: Vec::new(),
             functions: Vec::new(),
             judged: 0,
+            remote: false,
         }
     }
 
@@ -612,7 +616,7 @@ impl<'a> Shell<'a> {
             let cmd = first.and_then(|first| Cmd::of(&first.words));
             cmd.is_some_and(|cmd| reads_stdin(&cmd) || program_on_stdin(&cmd))
         });
-        when(piped, "shell.pipe-to-shell")?;
+        when(piped && !self.remote, "shell.pipe-to-shell")?;
         let waiting = std::mem::take(&mut self.waiting);
         self.define(parsed);
         let certain = fs::certain(parsed);
@@ -744,6 +748,10 @@ impl<'a> Shell<'a> {
     /// Keeps a broken rule and goes on; a text that cannot be checked ends the walk.
     fn note(&mut self, checked: Check) -> Check {
         match checked {
+            Err(blocked) if self.remote => {
+                self.found.extend(remote::counts(blocked.rule).then_some(blocked));
+                Ok(())
+            }
             Err(blocked) if rule_class(blocked.rule) != RuleClass::Refuse => {
                 self.found.push(blocked);
                 Ok(())
@@ -762,6 +770,9 @@ impl<'a> Shell<'a> {
         at: (usize, usize),
         line: &Line<'_>,
     ) -> Check {
+        if self.remote {
+            return self.remote_stage(stage, cmd, at.1, line);
+        }
         let device = when(stage.outputs.iter().any(|t| fs::is_device(t)), "redirect.block-device");
         self.note(device)?;
         // The folder the stage itself runs in: a `cd` moves the ones after it, `env -C DIR` this one only.
@@ -773,6 +784,9 @@ impl<'a> Shell<'a> {
         let bases = dirs.bases(&self.cx.cwd);
         let read = self.shell_input(stage, cmd.as_ref(), &dirs, at.1);
         self.note(read)?;
+        if let Some(cmd) = cmd.filter(|cmd| cmd.head == "ssh") {
+            self.handed_over(stage, &cmd, at.1, line);
+        }
         if let Some(cmd) = &cmd {
             let program = program_on_stdin(cmd);
             let piped = at.0 > 0 && (reads_stdin(cmd) || (program && stage.stdin.is_empty()));
@@ -831,6 +845,40 @@ impl<'a> Shell<'a> {
             Err(blocked) if blocked.rule == UNREAD => Ok(()),
             other => other,
         })
+    }
+
+    /// [`Shell::stage`] on another computer.
+    fn remote_stage(&mut self, stage: &Stage, cmd: Option<Cmd<'_>>, depth: usize, line: &Line<'_>) -> Check {
+        let dirs = self.dirs.clone();
+        let read = self.shell_input(stage, cmd.as_ref(), &dirs, depth);
+        self.note(read)?;
+        if let Some(cmd) = &cmd {
+            let ran = self.run(cmd, depth, line);
+            self.note(ran)?;
+        }
+        let read = self.substitutions(&stage.subs, depth, line);
+        self.note(read)
+    }
+
+    /// Checks the scripts that `ssh` gives to a shell of the other computer without having them among its words: a here-document,
+    /// and the text of `"$(cat <<E ...)"`.
+    fn handed_over(&mut self, stage: &Stage, cmd: &Cmd<'_>, depth: usize, line: &Line<'_>) {
+        let command = remote::command_of(&with_options(cmd.args, line));
+        if is_made(&command) {
+            for text in &printed(stage) {
+                self.elsewhere(text, depth);
+            }
+        } else if !stage.stdin.is_empty() && remote::reads_input(&command) {
+            for text in &stage.stdin {
+                self.elsewhere(text, depth);
+            }
+        }
+    }
+
+    /// Checks a script that runs on another computer.
+    fn elsewhere(&mut self, script: &str, depth: usize) {
+        let broken = remote::judge(script, depth, &mut self.judged);
+        self.found.extend(broken);
     }
 
     /// Checks one simple command and the commands it runs.
@@ -899,6 +947,18 @@ impl<'a> Shell<'a> {
                 git::check(&args, &at)?;
                 for script in git::exec_scripts(&args) {
                     self.child(&script, depth, false)?;
+                }
+            }
+            "ssh" => {
+                let command = remote::command_of(&with_options(cmd.args, line));
+                self.elsewhere(&command, depth);
+            }
+            "find" if self.remote => remote::find(cmd.args, self, line.certain)?,
+            "rm" if self.remote => {
+                let args = &with_options(cmd.args, line);
+                let cmd = Cmd { args, ..*cmd };
+                if fs::rm_recursive(&cmd) {
+                    remote::delete(cmd.split_opts().1, self, line.certain)?;
                 }
             }
             "kill" => kill::everyone(cmd.args)?,

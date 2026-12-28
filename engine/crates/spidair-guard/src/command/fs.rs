@@ -78,7 +78,8 @@ pub(super) fn is_device(t: &str) -> bool {
     *first == "dev" && !SAFE_DEVICES.contains(&entry) && !(entry == "fd" && rest.len() > 1)
 }
 
-fn rm_recursive(cmd: &Cmd<'_>) -> bool {
+/// Whether the command is a recursive `rm`.
+pub(super) fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     let (opts, _) = cmd.split_opts();
     cmd.head == "rm" && (abbreviated(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
 }
@@ -403,7 +404,7 @@ pub(super) fn children<'a>(cmd: &Cmd<'a>) -> Result<Vec<Cmd<'a>>, Blocked> {
 }
 
 /// The words after the leading options (a `-` alone is one: `env - CMD` is `env -i CMD`).
-fn skip_opts(args: &[String], valued: Valued) -> &[String] {
+pub(super) fn skip_opts(args: &[String], valued: Valued) -> &[String] {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
         i += 1;

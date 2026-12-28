@@ -9,6 +9,7 @@ mod learned;
 mod redaction;
 mod redteam;
 mod referenced;
+mod remote;
 mod rescue;
 mod sent;
 mod settings;

@@ -23,12 +23,10 @@ use spidair_guard::learned::LearnedSecrets;
 use spidair_guard::redact::{credential_files, home_dir, referenced_credential_files};
 use spidair_guard::{
     Context, GuardSettings, Mode as SecretMode, RuleClass, Verdict, check_noting, referenced_dirs, rule_class,
+    takes_everything,
 };
 use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
 
-/// The rule that deletes a home folder or the filesystem root: its question says what it deletes, starts on Deny, and
-/// offers no "allow for this session".
-const ROOT_OR_HOME: &str = "rm.recursive-force-root-or-home";
 /// A secret rule refuses the attempts of one call below this count, and asks from it on.
 const SECRET_ASKS_FROM: u32 = 3;
 
@@ -134,7 +132,7 @@ impl GuardHook {
             return Err(refused);
         };
         let home = self.cx.read().unwrap_or_else(PoisonError::into_inner).home.clone();
-        let offers_session = !is(RuleClass::Secret) && rules().all(|rule| rule != ROOT_OR_HOME);
+        let offers_session = !is(RuleClass::Secret) && !rules().any(takes_everything);
         let key = Key {
             tool: GRANT_TOOL.to_owned(),
             // The text as written: a line break where the granted command had a space (after a `#`, say) is another command.
@@ -146,8 +144,8 @@ impl GuardHook {
             summary: format!("{tool} `{subject}` ({rule})"),
             detail: question_detail(call, &subject, &home),
             offers_session,
-            // Nothing is known about an unread command: Enter alone must not allow it.
-            deny_focused: is(RuleClass::Unread) || rules().any(|rule| rule == ROOT_OR_HOME),
+            // Nothing is known about an unread command, and a whole home folder does not come back: Enter alone must not allow it.
+            deny_focused: is(RuleClass::Unread) || rules().any(takes_everything),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -669,6 +667,39 @@ mod tests {
             "{err}"
         );
         assert_eq!(questions.asked(), 1);
+    }
+
+    /// What does not come back on another computer is asked about like the home folder here: it says what goes, and one Enter does
+    /// not allow it. A force push there offers the session, as one here does.
+    #[tokio::test]
+    async fn a_remote_delete_of_a_home_folder_is_asked_with_deny_first() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Yolo, None);
+        let command = "ssh node 'rm -rf ~'";
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call(command))
+            .await
+            .expect("allowed");
+        let shown = questions.last();
+        assert!(shown.deny_focused && !shown.offers_session, "{shown:?}");
+        assert!(shown.detail.starts_with(command), "{}", shown.detail);
+        assert!(
+            shown.detail.ends_with("It deletes the home folder there."),
+            "{}",
+            shown.detail
+        );
+        run_call(
+            hook.as_ref(),
+            "call-2",
+            "bash",
+            &bash_call("ssh node 'cd x && git push -f'"),
+        )
+        .await
+        .expect("allowed");
+        let shown = questions.last();
+        assert!(!shown.deny_focused && shown.offers_session, "{shown:?}");
+        run_call(hook.as_ref(), "call-3", "bash", &bash_call("ssh node 'rm -rf ~/build'"))
+            .await
+            .expect("runs");
+        assert_eq!(questions.asked(), 2, "their own clean-up is not asked about");
     }
 
     /// Deny refuses the call with the guard's refusal text, as the refusal was before the question.
