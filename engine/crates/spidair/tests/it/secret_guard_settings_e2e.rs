@@ -154,3 +154,36 @@ async fn a_text_that_is_hard_to_read_does_not_end_the_program() {
     let (refused, _, _) = run(bash(long), &made_up(), "{}", "{}").await;
     assert!(refused.contains("(shell.unparsed)"), "{refused}");
 }
+
+/// The command guard in the real program, in a folder that holds no repository: what it lets through runs, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_guard_judges_what_the_command_runs() {
+    let bash = |command: &str| {
+        let command = command.to_owned();
+        move |_: &Path| ("bash", json!({ "command": command }))
+    };
+    for (command, rule) in [
+        ("env -S git reset --hard", "git.reset-hard"),
+        ("run() { \"$@\"; }; run git reset --hard", "git.reset-hard"),
+        ("opts=--hard; git reset $opts", "git.reset-hard"),
+        (
+            // The word is a file only in the folder where the shell of the here-document runs.
+            "(cd ../clone && bash <<'E'\ngit checkout config.json\nE\n)",
+            "git.checkout-path",
+        ),
+    ] {
+        let (refused, _, _) = run(bash(command), &made_up(), "{}", "{}").await;
+        assert!(refused.contains(&format!("({rule}")), "{command}: {refused}");
+    }
+    for (command, shown) in [
+        ("touch a.rs b.md; echo $(ls | grep rs$)", "a.rs"),
+        (
+            "printf 'x\\ny\\n' | cat | head -1\n# that's all\necho == end",
+            "x\n== end",
+        ),
+        ("i='[a]'; i=${i%]}; echo ${i#[}", "a"),
+    ] {
+        let (ran, _, _) = run(bash(command), &made_up(), "{}", "{}").await;
+        assert_eq!(ran.trim(), shown, "{command}");
+    }
+}
