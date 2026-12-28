@@ -1,0 +1,76 @@
+[
+  {
+    "event": "input",
+    "returns": [
+      {
+        "action": "transform",
+        "text": "hello [seen]"
+      }
+    ],
+    "effects": [
+      {
+        "kind": "register_tool",
+        "name": "fake_tool"
+      },
+      {
+        "kind": "register_command",
+        "name": "fake"
+      }
+    ]
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "bash is blocked"
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "settled",
+        "trigger_turn": false
+      },
+      {
+        "kind": "notify",
+        "level": "info",
+        "message": "agent settled"
+      },
+      {
+        "kind": "set_status",
+        "key": "fake",
+        "text": "idle"
+      },
+      {
+        "kind": "set_widget",
+        "key": "fake",
+        "lines": [
+          "line one"
+        ]
+      },
+      {
+        "kind": "send_user_message",
+        "text": "continue",
+        "deliver_as": "followUp"
+      },
+      {
+        "kind": "events_emit",
+        "channel": "fake:settled",
+        "data": {
+          "count": 1
+        }
+      }
+    ]
+  }
+]

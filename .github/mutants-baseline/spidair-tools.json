@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-tools",
+  "score": 100.0,
+  "caught": 743,
+  "missed": 0,
+  "timeout": 21,
+  "unviable": 65,
+  "run": "51609560415"
+}
