@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spidair_proctree::ProcessTree;
+use spidair_proctree::{ProcessTree, output};
 use spidair_types::{
     BoxFuture, CancelToken, ConstrainedSampling, ContentBlock, Job, JobProgress, Result, StrictMode, Tool, ToolContext,
     ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
@@ -601,6 +601,8 @@ struct Output {
     completed_lines: usize,
     line_bytes: usize,
     file: FullOutput,
+    /// No more output comes.
+    ended: bool,
 }
 
 impl Output {
@@ -668,8 +670,9 @@ impl Output {
         self.file = FullOutput::Failed(e.to_string());
     }
 
-    /// Closes the temp file; a failed flush marks the full output as not saved.
+    /// The output is complete. Closes the temp file; a failed flush marks the full output as not saved.
     fn finish(&mut self) {
+        self.ended = true;
         if let FullOutput::Saved { file, .. } = &mut self.file
             && let Some(Err(e)) = file.take().map(|f| f.sync_all())
         {
@@ -679,14 +682,18 @@ impl Output {
 
     /// The retained tail as text. After a trim its first line counts as cut and is left out, unless that leaves nothing.
     fn retained(&self) -> String {
-        let text = String::from_utf8_lossy(&self.tail);
+        let text = if self.ended {
+            output::decode(&self.tail)
+        } else {
+            output::decode_so_far(&self.tail)
+        };
         if self.total_bytes > self.tail.len()
             && let Some((_, rest)) = text.split_once('\n')
             && !rest.trim().is_empty()
         {
             return rest.to_owned();
         }
-        text.into_owned()
+        text
     }
 
     /// The text to show and the UI details. With `empty` (final result), an empty text becomes `empty` and a
@@ -773,8 +780,9 @@ mod tests {
         let mut out = Output::default();
         out.append(&vec![0x80; 420_000]);
         let (text, details) = out.render(Some("(no output)"));
+        // `U+FFFD`, or what the bytes are in the code page of a Windows.
         assert!(
-            text.starts_with('\u{fffd}'),
+            text.starts_with(|c: char| !c.is_ascii()),
             "{}",
             &text.chars().take(80).collect::<String>()
         );
@@ -782,6 +790,20 @@ mod tests {
         if let FullOutput::Saved { path, .. } = &out.file {
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// A read ends anywhere, also inside a character: the output so far shows the character once it is whole. What is left at
+    /// the end is shown as it is.
+    #[test]
+    fn a_character_split_between_two_reads_is_shown_once_it_is_whole() {
+        let mut out = Output::default();
+        let shown = |out: &Output| out.render(None).0;
+        out.append("10 €".as_bytes().split_last().unwrap().1);
+        assert_eq!(shown(&out), "10 ");
+        out.append(b"\xac\xe2");
+        assert_eq!(shown(&out), "10 €");
+        out.finish();
+        assert_ne!(shown(&out), "10 €", "the lone byte at the end is not hidden");
     }
 
     #[test]

@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- bash, hooks (Windows): accents and the euro sign from PowerShell, `cmd` and console tools arrive as they are, not as `?` and replacement characters; a letter that is split between two reads no longer flashes as one either. The code page of your own terminal is not changed (engine/win-output-text, #111)
 - tests: the survivors of the mutation run of 27 Dec are tested or excluded with a reason: the redactor, rewind, approvals, resume records and the interface's logic (engine/mutation-weekly)
 - send: `spidair send` to a session that is just restarting no longer says that it does not run, and the session no longer misses its messages (engine/send-while-starting)
 - tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)

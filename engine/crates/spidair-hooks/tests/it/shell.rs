@@ -727,3 +727,23 @@ fn the_inputs_of_the_latest_calls_are_kept_and_older_ones_go() {
     assert_eq!(input_of("c0", "bash"), Value::Null);
     assert_eq!(input_of("c1", "bash"), json!({"n": 1}));
 }
+
+/// Windows PowerShell and `cmd` print in the code page of their console.
+#[cfg(windows)]
+#[test]
+fn a_reason_from_a_windows_program_keeps_its_accents() {
+    let dir = tmp();
+    for program in [
+        "powershell -NoProfile -Command \"[Console]::Error.WriteLine('não: ação €'); exit 2\"",
+        "cmd //c \"echo não: ação €>&2 & exit 2\"",
+    ] {
+        // Without Git Bash the hook's own shell is `cmd`.
+        let command = match flavor() {
+            Flavor::Sh => program.to_owned(),
+            Flavor::Cmd => program.replace("//c", "/c"),
+        };
+        let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[command]));
+        let reason = h.before("bash", &json!({})).unwrap_err();
+        assert_eq!(reason.trim(), "não: ação €", "{program}");
+    }
+}

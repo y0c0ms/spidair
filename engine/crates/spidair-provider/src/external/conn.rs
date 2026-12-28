@@ -360,13 +360,17 @@ async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr) {
     }
 }
 
-/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 (a
-/// message in the system's code page) become replacement characters: `AsyncBufReadExt::lines` fails on them, which ended the
-/// reading for good while the program ran on.
+/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 are
+/// a message in the system's code page: `AsyncBufReadExt::lines` fails on them, which ended the reading for good while the
+/// program ran on.
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = Vec::new();
     let read = reader.read_until(b'\n', &mut line).await.ok()?;
-    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
+    (read > 0).then(|| {
+        spidair_proctree::output::decode(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+    })
 }
 
 fn dispatch(shared: &Arc<Shared>, line: &str) {
