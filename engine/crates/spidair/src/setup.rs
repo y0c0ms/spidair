@@ -458,9 +458,8 @@ pub(crate) fn restore_loads(
 
 /// The refusal of the thinking level `chosen` at startup on a resumed session whose recorded level is `recorded` and whose
 /// requests are fixed at `effort` on `model` (see [`resumed_effort`]; `None`: nothing is cached, any level goes). A startup
-/// change has no question to ask, so a change the cached requests cannot take is refused in every mode: one to or from off on
-/// any model (`spidair_rpc::off_refusal`), and any other on a model without a cache-safe switch
-/// (`spidair_rpc::fixed_effort_refusal`).
+/// change has no question to ask, so one that re-reads the cached prompt is refused in every mode
+/// (`spidair_rpc::level_refusal`).
 fn startup_thinking_refusal(
     effort: Option<ThinkingLevel>,
     model: &Model,
@@ -468,8 +467,7 @@ fn startup_thinking_refusal(
     chosen: ThinkingLevel,
 ) -> Option<String> {
     let effort = effort.filter(|_| chosen != recorded)?;
-    spidair_rpc::off_refusal(model, effort, chosen)
-        .or_else(|| spidair_rpc::fixed_effort_refusal(model, true, recorded, chosen))
+    spidair_rpc::level_refusal(model, Some(effort), recorded, chosen)
 }
 
 /// Records the model and the chosen thinking level (which the model may lack, see `spidair_rpc::sent_level`) in the session:

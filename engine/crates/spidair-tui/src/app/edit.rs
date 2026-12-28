@@ -22,6 +22,7 @@ use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
+use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
 use crate::widgets::Level;
 
@@ -315,19 +316,18 @@ impl App {
     /// hosted by another tab (the PDF view, hosted by Diagrams) has no tab: its host lists the file and is selected. With
     /// no such tab, a notice names the extension pack that provides the file type.
     pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
+        // The view draws the file as pictures: it needs the terminal's capabilities and the `panel.images` mode, and before
+        // it opens the file: a picture keeps what it was made with, so the first one said that the terminal shows none.
+        if self.panel.images != ImageMode::Off && self.side.views_mut().any(|view| view.accepts(path)) {
+            let caps = self.browser_caps.unwrap_or_else(detect);
+            self.set_image_caps(caps);
+        }
         let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
             view.open_file(path);
             (view.id(), view.host())
         });
         match (opened, tab_file_type(path)) {
             (Some((id, host)), _) => {
-                // The view draws the file's pages as images: it needs the terminal's capabilities and the `panel.images`
-                // mode, which the probe gives only to the views it knows (Diagrams, Git graph, browser). Without them the
-                // view keeps its blank default and every page draws as the `[image]` placeholder.
-                if self.panel.images != ImageMode::Off {
-                    let caps = self.browser_caps.unwrap_or_else(detect);
-                    self.set_image_caps(caps);
-                }
                 self.side.set_collapsed(false);
                 match host {
                     Some(host) => {
@@ -388,10 +388,13 @@ impl App {
             }
             ViewRequest::PreviewTheme(name) => self.preview_theme(&name, now),
             ViewRequest::SetGlyphs { save, mode } => {
-                self.set_icon_mode(mode);
+                if let Some(mode) = mode {
+                    self.set_icon_mode(mode);
+                }
+                let value = mode.map_or("auto", IconMode::as_str).to_owned();
                 self.send_command(AppCommand::SaveSetting {
                     save,
-                    value: Value::String(mode.as_str().to_owned()),
+                    value: Value::String(value),
                 });
             }
             ViewRequest::RunCommand(command) => {
@@ -400,6 +403,14 @@ impl App {
                 }
             }
             ViewRequest::GivePromptKeys => self.give_prompt_keys(),
+            ViewRequest::TypeCommand(word) => {
+                // A command takes the prompt over, so only from an empty one: beside a draft the word stays a search.
+                if self.editor.is_empty() {
+                    self.side.clear_search();
+                    self.give_prompt_keys();
+                    self.editor.set_text(&format!("/{word}"));
+                }
+            }
         }
     }
 

@@ -9,11 +9,25 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- command guard: it looks into `ssh host '...'`: a delete of a home folder, the root or a system folder there is asked about, and `git push --force`; nothing else of a remote command is (engine/guard-remote)
+- settings: the Settings tab has a search field at the top ("Search settings", click or `/`; `/session` or `/model` typed there searches too): it finds settings by name, description, value, settings.json key or category, says how many matched, and × or Esc clears it (engine/settings-search-spidair)
+- input on Windows: a long paste is in the prompt at once: 100 KB take about a second, they took 28 s and the app stood still meanwhile; a very long line is one paste there too, not thousands of typed keys (engine/win-paste-speed-spidair)
+- command guard, approvals: a question waits 60 seconds for your answer, not 30, and counts them down on the screen; no answer is still a refusal (engine/guard-wait-60)
+- bash, hooks (Windows): accents and the euro sign from PowerShell, `cmd` and console tools arrive as they are, not as `?` and replacement characters; a letter that is split between two reads no longer flashes as one either. The code page of your own terminal is not changed (engine/win-output-text, #111)
+- thinking: turning it off or on in a session is asked about with its cost (switch now, compact first, keep) and no longer refused; an agreed switch is not reported as a cache bust (engine/thinking-off-on-asks)
+- tests: the survivors of the mutation run of 27 Dec are tested or excluded with a reason: the redactor, rewind, approvals, resume records and the interface's logic (engine/mutation-weekly)
+- send: `spidair send` to a session that is just restarting no longer says that it does not run, and the session no longer misses its messages (engine/send-while-starting)
 - tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)
 - update: `spidair update --to <the running version>` gets the PDF and voice helpers that an update made by 0.2.11 leaves out; a missing PDF helper names this command (engine/update-helpers)
 - tests: the console test of the Jobs shell waits for the app before it presses a key (no user-visible change) (engine/win-first-key)
+- Browser tab: the page stays in its place while an answer grows beside it or you type; through herdr it moved up with the chat and stayed cut, and it went black for a moment when the prompt grew. Files tab: the first picture you open is shown, instead of "this terminal shows no images" (engine/browser-scroll-spidair)
 
 ## 2026-12-27
+- command guard: it follows a function that runs its arguments (`run() { "$@"; }; run git reset --hard`), options in a variable or a list, `git submodule foreach`, `shutil.rmtree('/path')`, `sudo -i <<E`, `tee /dev/sdb` and a dozen more wrappers (engine/guard-holes)
+- command guard, plan mode: everyday bash is no longer asked about or refused: `$(ls | grep rs$)`, a comment line behind `| head -20`, `(echo ==; ls)`, `[ "$a" \< "$b" ]`, `${x%]}`, text in backticks of a Perl expression; writing to `/dev/shm` or `/dev/tcp` is no write to a disk (engine/guard-needless)
+- stability: a bash command, or a bash code block in an answer, with a `{` in front of an icon (Nerd Font) no longer ends spidair; the command guard asks about a very long or deep command instead of running out of memory (engine/guard-limits)
+- transcript: ctrl+o shows long commands and lines whole, find reaches matches past 200 rows, subagent rows name their runs and chain steps, a running call redraws 8 times a second, not 60; a stuck clipboard program no longer holds the screen (engine/fix-m-a-transcript)
+- command guard: `env -S git reset --hard` is asked about; a script in a here-document is judged in the folder where its shell runs, so a harmless one is no longer refused and one for another folder no longer passes; `bash --version` no longer makes a script of every text in the call (engine/guard-attack-spidair)
 - tests: the Git tab's test reads a folder name that wraps (no user-visible change) (engine/win-git-tab-test)
 - gates: an external provider asks again when its folder or variables change, and a relative script needs a `cwd`; the subagent model check judges the model the child runs; prompt hooks see what is typed during a run; `ext port` no longer drops a guard (engine/fix-m-gates)
 - release: 0.2.12. Since 0.2.11: sessions, settings and files survive full disks, crashes and two spidairs at once; long sessions start fast; a usage limit is waited out; the command guard asks and sees far more; PDFs can be marked and drawn on; `/skills`, `/mcp`, the Board and the job details are new; voice and the browser tab (Linux) can be turned on; Windows installs without Developer Mode or Python (engine/release-0.2.12)
@@ -26,6 +40,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: the Windows terminal tests no longer press Enter before the app has read the line (no user-visible change) (engine/flaky-windows-enter)
 - editing and scrolling: one undo per tick or paste; jumps show lines from their start and in colour; cursor moves cost nothing; wide text copies without spaces; the scrollbar reaches the start; a resumed conversation keeps low motion (engine/fix-m-a-editor)
 - tests: the test of a subagent run you answered yourself waits for what it clicks on (no user-visible change) (engine/flaky-click-waits)
+- side tabs: the Board ignores a hook's git variables and scrolls its open card; a wanted width never narrows yours; a narrow tab strip keeps the current tab; a GIF says it is not drawn here and `o` opens it; `auto` glyphs stay `auto` (engine/fix-m-a-side)
 - sessions: opening one waits while another spidair rewrites it, instead of failing after 0.3 s; an import from Pi or omp says how many messages it had to leave out; the sign-in lock of a spidair that died is free at once for `codex_answer` too (engine/review-8ed204f2)
 - tests: seven faults that a second reading found in the old reader of the command guard are gone with the new one, and are tests now (engine/causes-close)
 - tests: the test of the browser display that ends no longer mistakes the next display for its own (no user-visible change) (engine/flaky-display-file)
@@ -54,6 +69,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: a No to the transcript question of `/bug`, failed commands on a shared page and the question of `/share` without a left branch are tested (engine/session-page-tests)
 
 ## 2026-12-26
+- keys and calls: unused Agents keys no longer reach the prompt; a search closes the roots menu; a Notes filter keeps its first match; `open_view` shows the column or says why not; a revived run is read again; `/model openai/gpt-5` beats a same-named id; the `/skills` default switch is `ctrl+g`; Esc on a filter keeps the row; a reused or missing tool call id gets its own block (engine/fix-m-a-target)
 - files tab: esc stops a contents search; a huge paste no longer freezes it; a failing `rg` is not "0 matches"; a share that died no longer freezes Tab, spins the icon or leaks threads (engine/fix-m-a-files)
 - guard: one real bash parser reads commands for the command guard, plan mode, leads and managers, and approvals. A command it cannot read is asked about instead of refused; a `|` or `>` in quotes no longer counts as one; `bash <(curl ..)`, programs in here-documents, `subprocess.run([..])`, `pkill -u`, `cat .env*` and `env | grep .` are seen now; `chmod 600 <key>` and `git rm --cached .env` pass (engine/bash-parser).
 - panels: `/hotkeys` lists real keys; the `/model` status lines cover nothing; `/mcp` and `/import-providers` keep their notice and page long lists; `/mcp` says `working…` at once; a tall questionnaire scrolls; a long paste stays fast; run times follow the clock after sleep (engine/fix-m-a-overlays)

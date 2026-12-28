@@ -125,7 +125,7 @@ fn a_page_fills_the_tab_and_leaves_the_terminal_with_it() {
     let Some(mut tab) = tab() else { return };
     assert_eq!(tab.page, AREA);
     assert_eq!(tab.meta(), "shown as a picture");
-    assert!(tab.is_picture());
+    assert!(tab.is_picture() && tab.shows_picture());
     assert_eq!(
         tab.desk.size(),
         (AREA.width * tab.cell.0, AREA.height * tab.cell.1),
@@ -149,7 +149,7 @@ fn a_page_fills_the_tab_and_leaves_the_terminal_with_it() {
         out.contains("\x1b[?1003l\x1b[?1002h"),
         "presses and drags are still reported"
     );
-    assert!(!tab.live_shown() && !tab.wants_mouse(3, 2));
+    assert!(!tab.shows_picture() && !tab.wants_mouse(3, 2));
     assert_eq!(tab.meta(), "");
     tab.draw();
     assert!(tab.written().contains("\x1b_Ga=t"), "it comes back whole");
@@ -419,6 +419,12 @@ fn the_browser_follows_the_columns_size_when_it_rests() {
     assert_eq!(tab.given, size);
     tab.tick_shown(later + ms(3000), true);
     assert_eq!(tab.given, (size.0, 16 * tab.cell.1));
+
+    // They come back: the browser has them at once, or they stay empty.
+    let back = later + Duration::from_secs(20);
+    buffer_at(&mut tab.view, narrow, back);
+    tab.tick_shown(back + SETTLE, true);
+    assert_eq!(tab.given, size);
 
     // More rows are another size, and one that keeps changing is followed now and then.
     let start = start + Duration::from_secs(60);

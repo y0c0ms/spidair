@@ -371,6 +371,17 @@ mod tests {
         }
     }
 
+    /// `~` alone or before a `/` is the operator's home. A name that only begins with `~` is a file of that name, not one in
+    /// the home folder with the rest of the name glued to it.
+    #[test]
+    fn a_name_that_only_begins_with_a_tilde_is_not_a_file_of_the_home_folder() {
+        let mut files = files();
+        files.protect(vec![PathBuf::from("/home/user/settings.json")]);
+        let edits = |path: &str| changes_file(&files, Path::new("/w"), &classify("edit", &json!({ "path": path })));
+        assert!(edits("/home/user/settings.json"));
+        assert!(!edits("~ser/settings.json"));
+    }
+
     /// A script that writes another file and only mentions an agent file cannot be told from one that writes it (the
     /// path may be built, split or passed on): it is still asked about.
     #[test]

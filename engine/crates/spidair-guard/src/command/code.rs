@@ -21,6 +21,12 @@ const RUNNERS: [&str; 17] = [
     "shell_exec",
     "passthru",
 ];
+/// The ones that many programs have a function or a method of their own for. With one of [`SHELL_SIGNS`] in the program they are
+/// what they are taken for.
+const COMMON_NAMES: [&str; 3] = ["run", "call", "exec"];
+const SHELL_SIGNS: [&str; 3] = ["shell=True", "shell: true", "child_process"];
+/// The last name of a call that deletes the folder its first argument names. The ones of Node do it when they are told so.
+const REMOVERS: [&str; 3] = ["rmtree", "rmSync", "rm_rf"];
 /// The last name of a call that opens the file its first argument names.
 const OPENERS: [&str; 6] = ["open", "readFileSync", "readFile", "Path", "file_get_contents", "read"];
 
@@ -66,6 +72,9 @@ pub(super) fn language(head: &str) -> Option<Language> {
 pub(super) enum Run {
     /// A command line for a shell.
     Text(String),
+    /// A text that may be one: what `run` and `exec` get is as often no command (`run("a check (slow)", f)`, `/x/.exec("(a")`), and
+    /// a backtick may stand in a regular expression.
+    Perhaps(String),
     /// The words of one command.
     Words(Vec<String>),
 }
@@ -174,12 +183,15 @@ impl Scan<'_> {
         let triple: String = std::iter::repeat_n(quote, 3).collect();
         let long = quote != '`' && rest.starts_with(&triple);
         let mark = if long { triple.as_str() } else { &rest[..1] };
-        let Some((text, len)) = literal(&rest[mark.len()..], mark, long || quote == '`') else {
+        let Some((mut text, len)) = literal(&rest[mark.len()..], mark, long || quote == '`') else {
             return;
         };
+        if self.language.hash && self.code[..self.at].ends_with(['f', 'F']) {
+            text = without_fields(&text);
+        }
         self.at += 2 * mark.len() + len;
         if quote == '`' && self.language.backticks_run {
-            self.out.runs.push(Run::Text(text));
+            self.out.runs.push(Run::Perhaps(text));
         } else {
             self.found(text);
         }
@@ -187,6 +199,24 @@ impl Scan<'_> {
 
     fn found(&mut self, text: String) {
         let runs = |open: &Open| open.callee.as_deref().is_some_and(|name| RUNNERS.contains(&name));
+        // A path that is made of parts is not known here.
+        let known = !text.contains('$');
+        let deletes = |open: &Open| {
+            let named = open.callee.as_deref().is_some_and(|name| REMOVERS.contains(&name));
+            known && named && open.commas == 0
+        };
+        let is_removal = match &self.open[..] {
+            [.., call] if deletes(call) => self.removes_folders(),
+            // `rmtree(os.path.expanduser('~/x'))`.
+            [.., call, within] => deletes(call) && within.callee.as_deref() == Some("expanduser"),
+            _ => false,
+        };
+        if is_removal {
+            self.out
+                .runs
+                .push(Run::Words(["rm", "-rf", &text].map(str::to_owned).to_vec()));
+            return;
+        }
         match &mut self.open[..] {
             [.., call] if runs(call) && call.commas == 0 && call.first.is_none() => call.first = Some(text),
             [.., call, within] if runs(call) && within.list => call.items.push(text),
@@ -197,15 +227,44 @@ impl Scan<'_> {
         }
     }
 
+    /// Whether the calls of [`REMOVERS`] in this program delete folders: `rmSync` deletes one file without its option.
+    fn removes_folders(&self) -> bool {
+        !self.language.slashes || self.code.contains("recursive")
+    }
+
     /// A bracket closes: a call that runs something has its words now.
     fn close(&mut self, open: Open) {
+        let common = open.callee.is_some_and(|name| COMMON_NAMES.contains(&name.as_str()));
+        let sure = !common || SHELL_SIGNS.iter().any(|sign| self.code.contains(sign));
         let run = match (open.first, open.items) {
             (None, items) if items.is_empty() => return,
+            (Some(text), items) if items.is_empty() && !sure => Run::Perhaps(text),
             (Some(text), items) if items.is_empty() => Run::Text(text),
             (first, items) => Run::Words(first.into_iter().chain(items).collect()),
         };
         self.out.runs.push(run);
     }
+}
+
+/// The text of `f"..."` with its fields (`{x.replace('a', 'b')}`) as values that are known only at run time.
+fn without_fields(text: &str) -> String {
+    let (mut out, mut depth) = (String::new(), 0_usize);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' if depth == 0 && chars.next_if_eq(&c).is_some() => out.push(c),
+            '{' => {
+                if depth == 0 {
+                    out.push_str(super::split::DYNAMIC);
+                }
+                depth += 1;
+            }
+            '}' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The last name in front of a `(`: `system` in `os.system(`.
@@ -271,7 +330,19 @@ mod tests {
                 text("git reset"),
             ),
             ("node", "spawn('rm', ['-rf', '/x'])", words("rm -rf /x")),
-            ("ruby", "puts `git reset`", text("git reset")),
+            ("ruby", "puts `git reset`", Run::Perhaps("git reset".to_owned())),
+            ("python", "run('git reset')", Run::Perhaps("git reset".to_owned())),
+            ("python", "run('git reset', shell=True)", text("git reset")),
+            (
+                "node",
+                "import cp from 'child_process'; cp.exec('git reset')",
+                text("git reset"),
+            ),
+            (
+                "python",
+                "os.system(f'git mv {a} {b.replace(\"x\", \"{y}\")} {{}}')",
+                text("git mv $__sub__ $__sub__ {}"),
+            ),
             ("perl", "system(\"it\\\"s\\n\")", text("it\"s\n")),
             ("php", "shell_exec('ls'); // 'x", text("ls")),
         ] {
@@ -283,13 +354,13 @@ mod tests {
     fn a_quote_in_a_comment_hides_nothing() {
         for (head, code) in [
             ("python", "# don't\nos.system('git reset')"),
-            ("node", "// don't\nexec('git reset')"),
-            ("node", "/* it's\n ' */ exec('git reset')"),
+            ("node", "// don't\nexecSync('git reset')"),
+            ("node", "/* it's\n ' */ execSync('git reset')"),
             ("python", "x = \"\"\"it's\n\"quoted\" \"\"\"\nos.system('git reset')"),
-            ("node", "a.replace(/'/g, 1)\nexec('git reset')"),
-            ("node", "a.replace(/['\\/]/g, 1 / 2); exec('git reset')"),
-            ("node", "a.split(/abcdefghijklmnop/);exec('git reset')"),
-            ("node", "x = a / 2; exec('git reset'); y = b / 3"),
+            ("node", "a.replace(/'/g, 1)\nexecSync('git reset')"),
+            ("node", "a.replace(/['\\/]/g, 1 / 2); execSync('git reset')"),
+            ("node", "a.split(/abcdefghijklmnop/);execSync('git reset')"),
+            ("node", "x = a / 2; execSync('git reset'); y = b / 3"),
             ("python", "def f(a, /): return os.system('git reset') # a/b"),
             ("perl", "split(/'/, $x); system('git reset')"),
             ("perl", "@a = split /'/, $x; system('git reset')"),
@@ -301,8 +372,8 @@ mod tests {
         }
         for (head, code) in [
             ("python", "# os.system('git reset')"),
-            ("node", "// say 'x' and exec('git reset')"),
-            ("php", "// say 'x' and exec('git reset')"),
+            ("node", "// say 'x' and execSync('git reset')"),
+            ("php", "// say 'x' and execSync('git reset')"),
         ] {
             assert_eq!(read_as(head, code), Program::default(), "{code}");
         }
@@ -327,11 +398,15 @@ mod tests {
                 "git reset\n--hard",
             ),
             ("python", "os.system('''git 'x' reset''')", "git 'x' reset"),
-            ("node", "exec(`git\nreset`)", "git\nreset"),
-            ("ruby", "`git\nreset`", "git\nreset"),
+            ("node", "execSync(`git\nreset`)", "git\nreset"),
         ] {
             assert_eq!(read_as(head, code), runs(line), "{code}");
         }
+        let ruby = Program {
+            runs: vec![Run::Perhaps("git\nreset".to_owned())],
+            ..Program::default()
+        };
+        assert_eq!(read_as("ruby", "`git\nreset`"), ruby);
         let quoted = read_as("ruby", "puts 'git reset'");
         assert_eq!(quoted.texts, ["git reset"], "only backticks run");
         assert_eq!(quoted.runs, []);
@@ -343,11 +418,13 @@ mod tests {
         assert_eq!(program.opens, [".env"]);
         assert_eq!(program.texts, ["r", "a", "b"]);
         assert_eq!(program.runs, []);
-        assert_eq!(read_as("python", "run('a', env={'b': 'c'})").runs, [text("a")]);
+        assert_eq!(read_as("python", "system('a', env={'b': 'c'})").runs, [text("a")]);
         assert_eq!(read_as("python", "run(x, 'b')").texts, ["b"], "not the command");
         let closed = read_as("python", "run(x); names = ['git', 'reset']");
         assert_eq!(closed.runs, [], "the call is over");
         assert_eq!(closed.texts, ["git", "reset"]);
+        assert_eq!(read_as("python", "print('a{b}')").texts, ["a{b}"], "no f-string");
+        assert_eq!(read_as("python", "print(f'a{b}')").texts, ["a$__sub__"]);
         assert!(language("bash").is_none());
     }
 }

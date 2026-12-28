@@ -245,6 +245,44 @@ fn a_file_opened_in_an_extension_tab_gets_the_terminals_image_caps() {
     );
 }
 
+#[test]
+fn a_file_opened_with_images_off_asks_the_terminal_nothing() {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut app = App::new(Theme::default()).with_panel_settings(PanelSettings {
+        images: ImageMode::Off,
+        ..PanelSettings::default()
+    });
+    app.side.register(Box::new(PdfLike {
+        got: got.clone(),
+        ..pdf_view()
+    }));
+    *got.lock().unwrap() = None;
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    assert_eq!(app.side.current_id(), Some("diagrams"), "it opened");
+    assert_eq!(*got.lock().unwrap(), None);
+}
+
+#[test]
+fn the_first_picture_opened_from_a_file_is_drawn() {
+    // Before: the tab learned what the terminal shows only after it had opened the file, and said that it shows no images.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.png");
+    RgbImage::from_pixel(40, 40, Rgb([200, 40, 40])).save(&file).unwrap();
+    let mut app = App::new(Theme::default());
+    app.browser_caps = Some(Caps {
+        kitty: true,
+        sixel: false,
+        color: true,
+        truecolor: true,
+    });
+    app.open_tab_file(&file, Instant::now());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("image/png"), "{screen}");
+    assert!(!screen.contains("shows no images"), "{screen}");
+}
+
 /// A PDF stand-in, not yet opened, as the pack registers it.
 fn pdf_view() -> PdfLike {
     PdfLike {

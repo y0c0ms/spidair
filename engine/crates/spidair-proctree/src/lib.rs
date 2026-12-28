@@ -13,6 +13,8 @@
 #[expect(unsafe_code, reason = "Win32 Job Object FFI, confined to this module")]
 mod win;
 
+/// The text of what a program printed, on Windows also in the code pages of the system.
+pub mod output;
 /// CPU, memory and GPU use of a process tree (the Jobs tab samples its rows with it; the `/proc` reader is Linux only).
 pub mod usage;
 
@@ -45,6 +47,35 @@ pub fn pid_alive(pid: u32) -> bool {
         Ok(()) | Err(nix::errno::Errno::EPERM) => true,
         Err(_) => false,
     }
+}
+
+/// What a bash command line on Windows starts with so that the programs it runs print UTF-8: it sets the code page of the
+/// console they share. Windows PowerShell, `cmd` and most console tools print in that code page, 850 in western Europe, which
+/// has no `€`. Give the command a console of its own (`CREATE_NO_WINDOW`), or the user's terminal is changed.
+#[cfg(windows)]
+pub fn utf8_console() -> String {
+    format!(
+        "'{}' 65001 >/dev/null 2>&1",
+        system_program("chcp.com").replace('\\', "/")
+    )
+}
+
+/// [`utf8_console`] for a `cmd` command line.
+#[cfg(windows)]
+pub fn utf8_console_cmd() -> String {
+    format!("\"{}\" 65001 >nul 2>&1", system_program("chcp.com"))
+}
+
+/// The path of `name` in `System32`, whatever `PATH` says.
+#[cfg(windows)]
+fn system_program(name: &str) -> String {
+    std::env::var_os("SystemRoot").map_or_else(
+        || name.to_owned(),
+        |root| {
+            let path = std::path::PathBuf::from(root).join("System32").join(name);
+            path.to_string_lossy().into_owned()
+        },
+    )
 }
 
 /// Reads the environment variable `key` and removes it from this process's environment, so the children this process

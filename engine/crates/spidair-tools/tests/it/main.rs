@@ -7,3 +7,4 @@ mod verify_mutants_bash;
 mod verify_mutants_edit;
 mod verify_mutants_misc;
 mod verify_mutants_read;
+mod windows_output;

@@ -88,6 +88,25 @@ const EXPANSIONS: &[&str] = &[
     "'}\"",
     "x+=1 ",
     "x[0]=1 ",
+    // Signs that are read in a second try (see `signs.rs`).
+    "a$",
+    "$",
+    "==",
+    " == ",
+    "[ ",
+    " ]",
+    "\\<",
+    "5#",
+    "${x%]}",
+    "${x:-a;b}",
+    "${x/(/)}",
+    "$( )",
+    // Braces that pair with nothing.
+    "$$",
+    "${x%{",
+    "${x#{}",
+    "{1..2}",
+    ";a;}",
 ];
 
 proptest! {
@@ -122,6 +141,12 @@ fn everyday_commands_are_read_as_bash_reads_them() {
         "ssh h 'cat > x.sh <<E\necho \"hi\"\nE\nbash x.sh'",
         "case \"$1\" in a|b) echo $((1+2));; *) exit 1;; esac",
         "awk -F'\\t' '{print $1\" \"$2}' f | sort | uniq -c",
+        "for f in $(git ls-files | grep rs$); do n=$(grep -c ^x$ \"$f\"); echo $n; done; ls | grep a$; ls",
+        "git log | head -20\n# what's next\ngit status | cut -c1-9\n# and (then\nls",
+        "echo == a; ls; echo ==; cat <<'E'\nprint(\"it's ==\")\nE\necho ==> b; (echo == c ==; ls)",
+        "i=${l#socket:[}; i=${i%]}; echo \"${i%)}\" ${i//]/} ${x:-a;b} ${x:-http://h/?a=b&c=d}; ls",
+        "while read d; do [ \"$d\" \\< \"2026\" ] && echo \"$d\"; done < f; if [ \\( a = b \\) -o c = d ]; then ls; fi",
+        "echo issue -20#, 5#b; ls",
         "F=~/x; cat \"$F\"/*.md > /tmp/a-$F-$(date +%s).log; # it's all",
     ] {
         let mine = parse(source).unwrap_or_else(|unread| panic!("{source:?} is not read: {unread}"));

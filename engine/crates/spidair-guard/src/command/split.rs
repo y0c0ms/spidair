@@ -3,6 +3,8 @@
 //! A word keeps its variables as they are written (`$HOME/x`), and [`DYNAMIC`] stands for a part whose value is known only at
 //! run time. Quotes and escapes are gone.
 
+use std::ops::Range;
+
 use spidair_bash::{Kind, Options, Piece, Redirect, Script, Substitution, SubstitutionKind, Target, Unreadable, Word};
 
 /// What a command substitution leaves in its word: a value only known at run time.
@@ -60,11 +62,26 @@ pub(super) struct Line {
     pub(super) pipelines: Vec<Vec<Stage>>,
     /// One place per pipeline.
     pub(super) places: Vec<Place>,
+    /// The functions it defines: the name, and the pipelines that are the body.
+    pub(super) functions: Vec<(String, Range<usize>)>,
 }
 
 impl Line {
     pub(super) fn stages(&self) -> impl Iterator<Item = &Stage> {
         self.pipelines.iter().flatten()
+    }
+
+    /// The body of a function, `body`, called with `args`.
+    pub(super) fn called(&self, body: &Range<usize>, args: &[String]) -> Self {
+        let mut pipelines = self.pipelines[body.clone()].to_vec();
+        for stage in pipelines.iter_mut().flatten() {
+            stage.with_arguments(args);
+        }
+        Self {
+            pipelines,
+            places: self.places[body.clone()].to_vec(),
+            functions: Vec::new(),
+        }
     }
 }
 
@@ -80,7 +97,18 @@ pub(super) fn parse_for(src: &str, windows: bool) -> Result<Line, Unreadable> {
 
 fn line(script: &Script) -> Line {
     let mut out = Line::default();
-    for pipeline in &script.pipelines {
+    // Where the pipelines of the script start in `out`: a compound command follows the ones inside it.
+    let mut starts = Vec::new();
+    for (at, pipeline) in script.pipelines.iter().enumerate() {
+        starts.push(out.pipelines.len());
+        if let [only] = &pipeline.stages[..]
+            && only.kind == Kind::Compound("function")
+            && let Some(name) = only.words.first()
+        {
+            let deeper = |other: &&spidair_bash::Pipeline| other.place.inside.len() > pipeline.place.inside.len();
+            let count = script.pipelines[..at].iter().rev().take_while(deeper).count();
+            out.functions.push((text(name), starts[at - count]..starts[at]));
+        }
         let stages: Vec<Stage> = pipeline.stages.iter().map(stage).collect();
         // A compound command that says nothing more than its commands do.
         if let [only] = &stages[..]
@@ -105,6 +133,40 @@ fn line(script: &Script) -> Line {
 }
 
 impl Stage {
+    /// Puts the arguments of a function's call in: `"$@"` and `$*` are all of them, `$1` is the first.
+    fn with_arguments(&mut self, args: &[String]) {
+        let one = |word: &String| {
+            let mut word = word.clone();
+            for (at, arg) in args.iter().enumerate().take(9) {
+                let number = at + 1;
+                word = word
+                    .replace(&format!("${{{number}}}"), arg)
+                    .replace(&format!("${number}"), arg);
+            }
+            word.replace("$@", &args.join(" ")).replace("$*", &args.join(" "))
+        };
+        let all = |words: &[String]| -> Vec<String> {
+            let mut out = Vec::new();
+            for word in words {
+                match word.as_str() {
+                    "$@" | "$*" | "${@}" | "${*}" => out.extend_from_slice(args),
+                    "${@:2}" => out.extend(args.iter().skip(1).cloned()),
+                    _ => out.push(one(word)),
+                }
+            }
+            out
+        };
+        for words in [&mut self.words, &mut self.inputs, &mut self.outputs, &mut self.stdin] {
+            *words = all(words);
+        }
+        for line in &mut self.subs {
+            line.pipelines
+                .iter_mut()
+                .flatten()
+                .for_each(|stage| stage.with_arguments(args));
+        }
+    }
+
     fn is_empty(&self) -> bool {
         let texts = [&self.words, &self.inputs, &self.outputs, &self.stdin];
         self.subs.is_empty() && texts.iter().all(|list| list.is_empty())

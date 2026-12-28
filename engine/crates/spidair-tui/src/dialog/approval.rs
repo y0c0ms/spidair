@@ -1,7 +1,9 @@
 //! The approval question of a tool call that needs the user's leave (approval modes ask, cached, write): the tool, what
 //! the call does (the command, or the diff of an edit or write, see `spidair_approve`'s detail) and the choices. Keys:
 //! `y` allow once, `a` allow for this session (only where the question offers it: modes cached and write), `n` deny;
-//! arrows or Tab move, Enter picks, Esc denies.
+//! arrows or Tab move, Enter picks, Esc denies. A question that is refused without an answer says how long it still waits.
+
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
@@ -11,18 +13,15 @@ use spidair_approve::AskRequest;
 
 use super::{Chrome, DialogOutcome, is_chord, option_row};
 use crate::component::{Component, Handled};
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 
 /// The choices in the order the outcome's index names them: [`DialogOutcome::Selected`] with the index of the choice.
 /// "Allow for this session" is listed only when the question offers it; deny is always last.
-const HINTS_SESSION: &[(&str, &str)] = &[
-    ("y", "once"),
-    ("a", "session"),
-    ("n", "deny"),
-    ("enter", "select"),
-    ("esc", "deny"),
-];
-const HINTS_ONCE: &[(&str, &str)] = &[("y", "once"), ("n", "deny"), ("enter", "select"), ("esc", "deny")];
+const HINTS_SESSION: &[(&str, &str)] = &[("y", "once"), ("a", "session"), ("n/esc", "deny"), ("enter", "select")];
+const HINTS_ONCE: &[(&str, &str)] = &[("y", "once"), ("n/esc", "deny"), ("enter", "select")];
+
+/// From this many seconds on the countdown is drawn as a warning.
+const LAST_SECONDS: u64 = 10;
 
 /// The approval question as a dialog. `outcome` is `Selected(i)` for the choice `i` of the list [`ApprovalDialog::new`]
 /// made, `Cancelled` for Esc.
@@ -33,6 +32,8 @@ pub struct ApprovalDialog {
     /// Whether "allow for this session" is one of the labels.
     session: bool,
     selected: usize,
+    /// When the question is refused without an answer, and the seconds until then that are shown.
+    wait: Option<(Instant, u64)>,
     outcome: Option<DialogOutcome>,
 }
 
@@ -53,14 +54,55 @@ impl ApprovalDialog {
             labels,
             session: request.offers_session,
             selected,
+            wait: None,
             outcome: None,
         }
+    }
+
+    /// Counts down to `until`, when the question is refused without an answer.
+    #[must_use]
+    pub fn with_deadline(mut self, until: Instant, now: Instant) -> Self {
+        self.wait = Some((until, seconds_left(until, now)));
+        self
+    }
+
+    /// Moves the countdown to `now`; true when it shows another second.
+    pub(crate) fn count_down(&mut self, now: Instant) -> bool {
+        let Some((until, shown)) = &mut self.wait else {
+            return false;
+        };
+        let left = seconds_left(*until, now);
+        std::mem::replace(shown, left) != left
+    }
+
+    /// When the countdown shows another second; `None` without one, and once it is at 0.
+    pub(crate) fn next_count(&self) -> Option<Instant> {
+        let (until, shown) = self.wait?;
+        until.checked_sub(Duration::from_secs(shown.checked_sub(1)?))
+    }
+
+    /// The countdown's row, `None` for a question that waits without an end.
+    fn countdown(&self, theme: &Theme) -> Option<Line<'static>> {
+        let (_, left) = self.wait?;
+        let token = if left > LAST_SECONDS {
+            Token::Muted
+        } else {
+            Token::Warning
+        };
+        let text = format!("Refused in {left} s without an answer.");
+        Some(Line::styled(text, theme.fg(token)))
     }
 
     /// `Some` once a choice was made or the question dismissed.
     pub fn outcome(&self) -> Option<DialogOutcome> {
         self.outcome.clone()
     }
+}
+
+/// The seconds from `now` to `until`, a started one counted whole: 0 only when the time is over.
+fn seconds_left(until: Instant, now: Instant) -> u64 {
+    let left = until.saturating_duration_since(now);
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
 }
 
 /// What "for this session" will cover: for the shell, every command of one program or the one command asked about.
@@ -77,17 +119,18 @@ fn session_label(request: &AskRequest) -> String {
 
 impl Component for ApprovalDialog {
     fn height(&mut self, width: u16) -> u16 {
-        self.chrome
-            .height(u16::try_from(self.labels.len()).unwrap_or(u16::MAX), width)
+        // The countdown and the blank row under it.
+        let rows = self.labels.len() + if self.wait.is_some() { 2 } else { 0 };
+        self.chrome.height(u16::try_from(rows).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let body = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| option_row(label, i == self.selected, theme))
-            .collect::<Vec<Line<'static>>>();
+        let mut body: Vec<Line<'static>> = Vec::new();
+        if let Some(countdown) = self.countdown(theme) {
+            body.extend([countdown, Line::default()]);
+        }
+        let choices = self.labels.iter().enumerate();
+        body.extend(choices.map(|(i, label)| option_row(label, i == self.selected, theme)));
         self.chrome.render(area, buf, theme, Line::default(), body);
     }
 
@@ -224,6 +267,33 @@ mod tests {
         assert_eq!(label("bash", "sudo ls"), "Allow this exact command for this session");
         assert_eq!(label("edit", "src"), "Allow for this session");
         assert_eq!(label("subagent", "a model"), "Allow for this session");
+    }
+
+    /// The countdown has a row of its own above the choices, and its last ten seconds look like a warning.
+    #[test]
+    fn the_countdown_stands_above_the_choices_and_ends_as_a_warning() {
+        let theme = Theme::default();
+        let now = Instant::now();
+        let plain = ApprovalDialog::new(&request()).height(80);
+        for (left, token) in [
+            (60, Token::Muted),
+            (11, Token::Muted),
+            (10, Token::Warning),
+            (1, Token::Warning),
+        ] {
+            let mut d = ApprovalDialog::new(&request()).with_deadline(now + Duration::from_secs(left), now);
+            assert_eq!(d.height(80), plain + 2);
+            let area = Rect::new(0, 0, 80, d.height(80));
+            let mut buf = Buffer::empty(area);
+            d.render(area, &mut buf, &theme);
+            let row = |text: &str| {
+                let of = |y: u16| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>();
+                (0..area.height).find(|&y| of(y).contains(text)).expect("on the screen")
+            };
+            let at = row(&format!("Refused in {left} s without an answer."));
+            assert_eq!(at + 2, row("→ Allow once"), "{left}");
+            assert_eq!(Some(buf[(1, at)].fg), theme.fg(token).fg, "{left}");
+        }
     }
 
     #[test]

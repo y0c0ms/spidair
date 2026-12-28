@@ -2,7 +2,7 @@
 //! Harness), a number typed and checked, Esc giving the keys back, and an extension's tab going before it. The saves a
 //! key leaves for the host are in `src/app/settings_tests.rs`. The design is in `docs/engine/design/settings-tab.md`.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -344,7 +344,7 @@ fn slash_filters_the_rows_and_the_filter_line_shows_what_is_typed() {
         press(&mut app, KeyCode::Char(c));
     }
     let lines = screen(&mut app, 200, 40);
-    assert!(line_with(&lines, "/ cache_").is_some(), "{}", text_of(&lines));
+    assert!(line_with(&lines, "⌕ [cache").is_some(), "{}", text_of(&lines));
     assert!(
         line_with(&lines, "Cache lifetime (this session)").is_some(),
         "{}",
@@ -389,4 +389,165 @@ fn new_rows_keep_a_theme_preview_pending() {
     press(&mut app, KeyCode::Esc);
     let shown = text_of(&screen(&mut app, 120, 40));
     assert!(shown.contains("‹ dark ›"), "Esc undid the preview: {shown}");
+}
+
+/// Where `needle` stands on the screen: its column and line.
+fn at(lines: &[String], needle: &str) -> (u16, u16) {
+    let row = line_with(lines, needle).unwrap_or_else(|| panic!("no {needle} on screen:\n{}", text_of(lines)));
+    let col = lines[row].split(needle).next().map_or(0, |head| head.chars().count());
+    let cell = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    (cell(col), cell(row))
+}
+
+/// A click: the press and the release on one cell.
+fn click_at(app: &mut App, (column, row): (u16, u16)) {
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_terminal(
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Instant::now(),
+        );
+    }
+}
+
+/// The search field of the tab has one owner of the keys at a time: a click on it takes them from the prompt, typing
+/// goes to it and not to the prompt, a click on the prompt gives them back, and the x clears it.
+#[test]
+fn a_click_on_the_search_field_takes_the_keys_and_a_click_on_the_prompt_gives_them_back() {
+    for (width, height) in [(120, 40), (60, 30)] {
+        let mut app = app_with(sample_rows());
+        run_command(&mut app, "/settings");
+        press(&mut app, KeyCode::Esc);
+        let lines = screen(&mut app, width, height);
+        click_at(&mut app, at(&lines, "Search settings"));
+        for c in "glyph".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let lines = screen(&mut app, width, height);
+        let text = text_of(&lines);
+        assert!(text.contains("⌕ [glyph"), "{width}: {text}");
+        assert!(text.contains("1 match"), "{width}: {text}");
+        assert!(text.contains("Glyphs"), "{width}: {text}");
+        assert!(!text.contains("Boot animation"), "{width}: {text}");
+
+        // A `/` in the field is typed text, not a command.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(text_of(&screen(&mut app, width, height)).contains("[glyph/"), "{width}");
+        press(&mut app, KeyCode::Backspace);
+
+        let lines = screen(&mut app, width, height);
+        click_at(&mut app, at(&lines, "×"));
+        let text = text_of(&screen(&mut app, width, height));
+        assert!(text.contains("Search settings"), "{width}: {text}");
+        assert!(text.contains("Boot animation"), "{width}: {text}");
+    }
+}
+
+#[test]
+fn a_click_on_the_prompt_leaves_the_search_field() {
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('g'));
+    let lines = screen(&mut app, 120, 40);
+    // The prompt box is the left part of the screen, near the bottom.
+    click_at(&mut app, (5, 36));
+    press(&mut app, KeyCode::Char('q'));
+    let after = screen(&mut app, 120, 40);
+    let text = text_of(&after);
+    assert!(
+        text.contains("⌕ g "),
+        "the field kept its text, and is not typed into: {}\n{text}",
+        text_of(&lines)
+    );
+    assert!(!text.contains("[g"), "{text}");
+}
+
+#[test]
+fn a_paste_goes_into_the_search_field_while_it_is_typed() {
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_terminal(Event::Paste("boot\nanimation".into()), Instant::now());
+    let text = text_of(&screen(&mut app, 120, 40));
+    assert!(text.contains("[boot animation"), "{text}");
+    assert!(text.contains("Boot animation"), "{text}");
+    assert!(!text.contains("Glyphs"), "{text}");
+}
+
+/// `session`, `model` and `thinking` are command names and settings too: typed after `/` they search. The field is there
+/// for the typing as soon as `/` is pressed.
+#[test]
+fn a_command_name_that_a_setting_matches_is_searched_for_after_slash() {
+    for word in ["session", "model", "thinking", "theme"] {
+        let mut app = app_with(sample_rows());
+        run_command(&mut app, "/settings");
+        press(&mut app, KeyCode::Char('/'));
+        let text = text_of(&screen(&mut app, 120, 40));
+        assert!(text.contains("⌕ ["), "the field has the keys at once: {text}");
+        for c in word.chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let text = text_of(&screen(&mut app, 120, 40));
+        assert!(text.contains(&format!("⌕ [{word}")), "{word}: {text}");
+        assert!(!text.contains(&format!("/{word}")), "{word}: {text}");
+    }
+}
+
+/// A command no setting matches goes to the prompt from the field `/` opened, as from the other lists of the column.
+#[test]
+fn a_command_no_setting_matches_goes_to_the_prompt_after_slash() {
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    press(&mut app, KeyCode::Char('/'));
+    for c in "quit".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let text = text_of(&screen(&mut app, 120, 40));
+    assert!(text.contains("/quit"), "the prompt has it: {text}");
+    assert!(text.contains("⌕ Search settings"), "the field is empty again: {text}");
+    assert!(!text.contains("[quit"), "{text}");
+}
+
+/// Beside a draft, and in a field taken by a click, a command's name is only searched for.
+#[test]
+fn a_command_name_stays_in_the_field_beside_a_draft_or_after_a_click() {
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    press(&mut app, KeyCode::Esc);
+    for c in "a draft".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    // A frame first: the column takes `alt+0` once it knows the screen is wide enough for it.
+    screen(&mut app, 120, 40);
+    app.handle_terminal(
+        Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT)),
+        Instant::now(),
+    );
+    press(&mut app, KeyCode::Char('/'));
+    for c in "quit".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let text = text_of(&screen(&mut app, 120, 40));
+    assert!(text.contains("⌕ [quit"), "{text}");
+    assert!(text.contains("a draft"), "{text}");
+
+    let mut app = app_with(sample_rows());
+    run_command(&mut app, "/settings");
+    press(&mut app, KeyCode::Esc);
+    let lines = screen(&mut app, 120, 40);
+    click_at(&mut app, at(&lines, "Search settings"));
+    for c in "quit".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let text = text_of(&screen(&mut app, 120, 40));
+    assert!(text.contains("⌕ [quit"), "{text}");
+    assert!(!text.contains("/quit"), "{text}");
 }

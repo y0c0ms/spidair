@@ -31,7 +31,8 @@ use crate::panel::image::{Caps, Carrier, ImageMode, Live};
 
 /// How long the column's size must rest before the browser gets it.
 const SETTLE: Duration = Duration::from_millis(60);
-/// The same for a few rows less or more: a notice that comes and goes leaves the page alone.
+/// The same for a few rows less: a notice that comes and goes leaves the page alone. Rows that come back are empty until the
+/// browser has them, so it gets them at once.
 const SETTLE_ROWS: Duration = Duration::from_secs(3);
 /// How many rows such a notice takes at most.
 const FEW_ROWS: u16 = 4;
@@ -333,7 +334,8 @@ impl LiveBrowser {
     /// How long the wanted size must rest.
     fn settle(&self) -> Duration {
         let (want, given) = (self.want.0, self.given);
-        let few = want.0 == given.0 && want.1.abs_diff(given.1) <= FEW_ROWS.saturating_mul(self.cell.1);
+        let few = want.0 == given.0
+            && (given.1.saturating_sub(FEW_ROWS.saturating_mul(self.cell.1))..given.1).contains(&want.1);
         if few { SETTLE_ROWS } else { SETTLE }
     }
 
@@ -456,6 +458,10 @@ impl SideView for LiveBrowser {
         let mut out = self.live.take_pending_write().unwrap_or_default();
         out.append(&mut self.out);
         (!out.is_empty()).then_some(out)
+    }
+
+    fn shows_picture(&self) -> bool {
+        self.live_shown()
     }
 
     fn hide_images(&mut self) {

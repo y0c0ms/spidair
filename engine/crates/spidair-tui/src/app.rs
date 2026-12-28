@@ -949,6 +949,7 @@ impl App {
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
+            ("approval", self.countdown_deadline()),
         ]
         .into_iter()
         .chain(side)
@@ -980,6 +981,7 @@ impl App {
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         let abandoned = self.drop_abandoned();
+        let counted = self.count_down(now);
         let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
@@ -994,6 +996,7 @@ impl App {
             ("widgets", widgets),
             ("typing-hold", held),
             ("abandoned", abandoned),
+            ("approval", counted),
             ("find-read", found),
             ("running", self.running),
             ("voice", self.voice_moved(now)),
@@ -1018,6 +1021,11 @@ impl App {
         if let Some(view) = self.side.view_mut::<LiveBrowser>() {
             view.set_carrier(crate::panel::image::carrier());
         }
+    }
+
+    /// Whether a picture (kitty or sixel) is on the terminal's screen: its rows must not be scrolled then.
+    pub(crate) fn shows_picture(&mut self) -> bool {
+        self.side.views_mut().any(|view| view.shows_picture())
     }
 
     /// The kitty escapes the side tabs queued while drawing: write them to the terminal after the frame is

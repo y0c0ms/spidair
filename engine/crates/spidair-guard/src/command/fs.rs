@@ -5,7 +5,10 @@ use super::{Blocked, Check, Cmd, Shell, Valued, abbreviated, expand_home, is_ass
 use std::path::{Component, Path};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
-const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
+/// Entries of `/dev` that are no disk: the streams, terminals, files in memory, and the sockets of bash (`/dev/tcp/HOST/PORT`).
+const SAFE_DEVICES: [&str; 12] = [
+    "null", "zero", "full", "stdout", "stderr", "tty", "pts", "ptmx", "shm", "mqueue", "tcp", "udp",
+];
 /// The names `PowerShell` has for `Remove-Item`.
 const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
 /// The names `cmd` has for its deletes, which take a whole tree with `/s`.
@@ -51,7 +54,7 @@ const PARALLEL: Valued = Valued {
     ],
 };
 
-/// A `/dev` path other than null, zero, full, the standard streams and `/dev/fd/*`. The path is normalized first, so
+/// A `/dev` path other than [`SAFE_DEVICES`] and `/dev/fd/*`. The path is normalized first, so
 /// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file. Only the entry directly under `/dev`
 /// names the device: `/dev/null/x` is not one.
 pub(super) fn is_device(t: &str) -> bool {
@@ -75,7 +78,8 @@ pub(super) fn is_device(t: &str) -> bool {
     *first == "dev" && !SAFE_DEVICES.contains(&entry) && !(entry == "fd" && rest.len() > 1)
 }
 
-fn rm_recursive(cmd: &Cmd<'_>) -> bool {
+/// Whether the command is a recursive `rm`.
+pub(super) fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     let (opts, _) = cmd.split_opts();
     cmd.head == "rm" && (abbreviated(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
 }
@@ -152,6 +156,8 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
             blocked.next().map_or(Ok(()), Err)
         }
         "dd" => when(of_device, "dd.device-write"),
+        "tee" => when(to_device, "redirect.block-device"),
+        "cp" => when(pos.last().is_some_and(|t| is_device(t)), "redirect.block-device"),
         h if (h.starts_with("mk") && h.contains("fs")) || FORMATTERS.contains(&h) => when(to_device, "mkfs.device"),
         "shred" => Err("shred.target".into()),
         _ => Ok(()),
@@ -298,6 +304,13 @@ pub(super) fn certain(line: &Line) -> secret::Known {
         if let ([stage], true) = (&pipe[..], surely)
             && stage.words.iter().all(|w| is_assign(w))
         {
+            // `ARGS=(push --force)` is what `"${ARGS[@]}"` stands for.
+            if let ([word], [items]) = (&stage.words[..], &stage.arrays[..])
+                && let Some((name, _)) = word.split_once('=')
+                && is_named_once(name, &words)
+            {
+                vars.insert(format!("{name}[@]"), items.join(" "));
+            }
             let assigned = stage.words.iter().filter_map(|w| w.split_once('='));
             let certain = assigned.filter(|(name, _)| is_named_once(name, &words) && !is_used(name, &words[..before]));
             vars.extend(certain.map(|(name, value)| (name.to_owned(), known_value(value, &stage.subs).to_owned())));
@@ -391,7 +404,7 @@ pub(super) fn children<'a>(cmd: &Cmd<'a>) -> Result<Vec<Cmd<'a>>, Blocked> {
 }
 
 /// The words after the leading options (a `-` alone is one: `env - CMD` is `env -i CMD`).
-fn skip_opts(args: &[String], valued: Valued) -> &[String] {
+pub(super) fn skip_opts(args: &[String], valued: Valued) -> &[String] {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
         i += 1;

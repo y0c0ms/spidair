@@ -276,6 +276,7 @@ impl Transcript {
                 args,
             } => {
                 let now = self.now;
+                self.call_block(tool_call_id, tool_name);
                 self.update_tool(tool_call_id, tool_name, |t| {
                     t.args.clone_from(args);
                     t.start(now);
@@ -412,26 +413,24 @@ impl Transcript {
         let frames = self
             .live
             .iter()
-            .any(|&i| self.wave_start(i).is_none())
+            .any(|&i| self.next_step(i, now).is_none())
             .then(|| now + FRAME_CAP.saturating_sub(into));
-        let steps = self
-            .live
-            .iter()
-            .filter_map(|&i| self.wave_start(i))
-            .map(|start| {
-                let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
-                start + Duration::from_millis(next_step_ms(run_ms))
-            })
-            .min();
+        let steps = self.live.iter().filter_map(|&i| self.next_step(i, now)).min();
         [frames, steps, self.find_deadline()].into_iter().flatten().min()
     }
 
-    /// When the hidden thinking run in block `i` started, while it still goes on: its line moves on the wave's clock.
-    fn wave_start(&self, i: usize) -> Option<Instant> {
-        match &self.blocks.get(i)?.kind {
-            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => r.started,
-            _ => None,
-        }
+    /// When block `i` next changes by the clock alone: a running call at its spinner's next step, a hidden thinking run
+    /// that goes on at the next step of its wave. `None` for a text that is being revealed.
+    fn next_step(&self, i: usize, now: Instant) -> Option<Instant> {
+        let (start, step): (_, fn(u64) -> u64) = match &self.blocks.get(i)?.kind {
+            Kind::Tool(tool) if tool.is_running() => (tool.started?, |ms| {
+                (ms / view::PULSE_MS + 1).saturating_mul(view::PULSE_MS)
+            }),
+            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => (r.started?, next_step_ms),
+            _ => return None,
+        };
+        let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+        Some(start + Duration::from_millis(step(run_ms)))
     }
 
     /// Scrolls by `lines`: negative toward older output, positive toward the bottom. Needs a previous render.
@@ -521,10 +520,18 @@ impl Transcript {
                 id,
                 name,
             } => {
-                let i = self.tool_block(id, name);
+                // A first piece with no id is a new call: its id comes with its end.
+                if id.is_empty() {
+                    self.tools.remove(id);
+                }
+                let i = self.call_block(id, name);
                 self.map_content(*content_index, i);
             }
-            AssistantEvent::ToolCallEnd { tool_call, .. } => {
+            AssistantEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => {
+                self.name_call(*content_index, &tool_call.id);
                 self.update_tool(&tool_call.id, &tool_call.name, |t| {
                     t.args.clone_from(&tool_call.arguments);
                 });
@@ -636,6 +643,7 @@ impl Transcript {
                     self.add(Kind::Thinking(Reveal::done(&t.thinking, self.now)));
                 }
                 (ContentBlock::ToolCall(c), _) => {
+                    self.place_call(ci, &c.id, &c.name);
                     self.update_tool(&c.id, &c.name, |t| t.args.clone_from(&c.arguments));
                 }
                 (ContentBlock::Image(img), None) => {
@@ -678,6 +686,35 @@ impl Transcript {
 
     fn content_block(&self, content_index: usize) -> Option<usize> {
         self.message.get(content_index).copied().flatten()
+    }
+
+    /// The block a call that begins is drawn in: its own. An id can come again (a server that numbers the calls of each
+    /// answer, or sends none), and the call that ended under it keeps its block and its result.
+    fn call_block(&mut self, id: &str, name: &str) -> usize {
+        let ended = self
+            .tools
+            .get(id)
+            .is_some_and(|&i| matches!(&self.blocks[i].kind, Kind::Tool(t) if t.done));
+        if ended {
+            self.tools.remove(id);
+        }
+        self.tool_block(id, name)
+    }
+
+    /// Gives the streamed block of content `content_index` the call's `id`: the first piece of a call may have had none.
+    fn name_call(&mut self, content_index: usize, id: &str) {
+        if let Some(i) = self.content_block(content_index) {
+            self.tools.insert(id.to_owned(), i);
+        }
+    }
+
+    /// The block of a call of the finished message: the one streamed at `content_index`, else one of its own.
+    fn place_call(&mut self, content_index: usize, id: &str, name: &str) {
+        if self.content_block(content_index).is_some() {
+            self.name_call(content_index, id);
+        } else {
+            self.call_block(id, name);
+        }
     }
 
     /// The block of tool call `id`, created when new.
@@ -819,6 +856,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: expanded,
+            cap: view::expanded_cap(self.widened(i)),
             stop_armed: self.stop_armed,
         };
         self.blocks[i].lines(&ctx)
@@ -948,6 +986,7 @@ impl Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             let texts: Vec<String> = self.blocks[i].lines(&ctx).iter().map(line_text).collect();
@@ -1040,6 +1079,7 @@ impl Component for Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             // The find bar's highlights: the query again over the rows of a block with matches, so a frame reads the

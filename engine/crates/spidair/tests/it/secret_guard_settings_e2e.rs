@@ -141,3 +141,16 @@ async fn the_agent_cannot_write_the_user_settings_of_the_guard() {
     assert!(refused.contains("config.models-write"), "{refused}");
     assert_eq!(after, "{}");
 }
+
+/// The guard and its parser run in the program itself: a text that ends them would end the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_is_hard_to_read_does_not_end_the_program() {
+    let bash = |command: String| move |_: &Path| ("bash", json!({ "command": command }));
+    // An icon of a Nerd Font behind a brace: the scanner of the parser looked it up behind the end of a table.
+    let icon = "a {\u{F05A9} b";
+    let (shown, _, _) = run(bash(format!("echo {icon}")), &made_up(), "{}", "{}").await;
+    assert!(shown.starts_with(icon), "it ran: {shown}");
+    let long = format!("{}true", "true && ".repeat(12_000));
+    let (refused, _, _) = run(bash(long), &made_up(), "{}", "{}").await;
+    assert!(refused.contains("(shell.unparsed)"), "{refused}");
+}

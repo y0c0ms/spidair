@@ -333,7 +333,8 @@ mod tests {
     #[tokio::test]
     async fn a_level_change_nobody_confirms_is_not_made() {
         let mut rig = rig(50_000, Duration::ZERO, false);
-        assert_eq!(predicted_bust::ask_level(&rig.controls, "high").await, None);
+        let (effort, level) = (spidair_types::ThinkingLevel::Medium, spidair_types::ThinkingLevel::High);
+        assert_eq!(predicted_bust::ask_level(&rig.controls, effort, level).await, None);
         let said = rig.said().await;
         assert!(
             said.contains("so the level stays as it is. The question was: anthropic does not"),

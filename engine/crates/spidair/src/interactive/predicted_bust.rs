@@ -1,9 +1,9 @@
 //! The busts the engine can predict, asked before they are sent (operator decision, 2026-12-17, issue y0c0ms/spidair-private#53,
 //! DECISIONS.md "Busts the engine can predict"). Interactive only; print and RPC mode have no question channel.
 //!
-//! - A thinking-level change on a model without a cache-safe switch (no `supportsMidConvoEffort`): the request effort is
-//!   fixed in the cached prompt, so the change re-reads it. [`level_change_asks`] decides; the question is asked at the
-//!   `/thinking` (see `Controls::set_thinking`).
+//! - A thinking-level change that re-reads the cached prompt (`spidair_provider::rereads_the_cache`: any change on a model
+//!   without a cache-safe switch, and thinking off or on wherever it is not measured to keep the cache); the question is asked at
+//!   the `/thinking` (see `Controls::set_thinking`).
 //! - The first request of a resumed session whose fixed request settings differ from its last request's (an engine
 //!   update): [`settings_change`] decides; the question is asked before the prompt is sent ([`before_resumed_prompt`]), and
 //!   before a run the engine starts by itself after a restart ([`before_own_run`]): the message it goes on with, the messages
@@ -15,7 +15,7 @@
 use std::sync::OnceLock;
 
 use spidair_provider::{format_usd, rewrite_cost};
-use spidair_types::{AssistantMessage, Message, Model, StopReason, ToolDef};
+use spidair_types::{AssistantMessage, Message, Model, StopReason, ThinkingLevel, ToolDef};
 
 use super::Controls;
 use super::cache_idle::away_on;
@@ -50,17 +50,6 @@ const OWN_RUN_CHOICES: [&str; 3] = [
 pub(super) fn process_start() -> u64 {
     static START: OnceLock<u64> = OnceLock::new();
     *START.get_or_init(spidair_types::ids::now_ms)
-}
-
-/// Whether a change of the thinking level to a new value asks first: the model has no cache-safe switch (neither the
-/// markers of `supportsMidConvoEffort` nor a level change that keeps the cache, `levelChangeKeepsCache`), and its request
-/// effort is already fixed by a request of this session (before the first request, or after a compaction, nothing is
-/// cached yet and the change costs nothing).
-pub(crate) fn level_change_asks(model: &Model, request_fixed: bool, changes: bool) -> bool {
-    changes
-        && request_fixed
-        && !spidair_provider::takes_mid_convo_effort(model)
-        && !spidair_provider::keeps_cache_on_level_change(model)
 }
 
 /// The last assistant message of a request the provider answered. A reply that failed with no input counted (a usage limit, a
@@ -126,17 +115,33 @@ fn rewrite_clause(model: &Model, tokens: u64, long_retention: bool) -> String {
     format!("about {tokens} tokens{dollars}")
 }
 
-/// The question of a thinking-level change that re-reads the cached prompt. `tokens` is the cached prefix of the last
-/// request (0 when unknown: the question then names no amount).
-pub(crate) fn level_question(model: &Model, level: &str, tokens: u64, long_retention: bool) -> String {
+/// The question of a thinking-level change that re-reads the cached prompt. `effort` is what the session's requests are sent at.
+/// `tokens` is the cached prefix of the last request (0 when unknown: the question then names no amount).
+pub(crate) fn level_question(
+    model: &Model,
+    effort: ThinkingLevel,
+    level: ThinkingLevel,
+    tokens: u64,
+    long_retention: bool,
+) -> String {
     let reread = if tokens == 0 {
         "the cached prompt".to_owned()
     } else {
         rewrite_clause(model, tokens, long_retention)
     };
+    // Between other levels many of these models switch freely: the question says what it is about.
+    let (what, change) = if !spidair_provider::crosses_off(effort, level) {
+        (
+            "changing the thinking effort",
+            format!("Changing it to {}", level.as_str()),
+        )
+    } else if level == ThinkingLevel::Off {
+        ("turning thinking off", "Turning it off".to_owned())
+    } else {
+        ("turning thinking on", format!("Turning it on ({})", level.as_str()))
+    };
     format!(
-        "{} does not support changing the thinking effort mid-session without re-reading the cached prompt. \
-         Changing it to {level} re-reads {reread}.",
+        "{} does not support {what} mid-session without re-reading the cached prompt. {change} re-reads {reread}.",
         model.provider
     )
 }
@@ -151,10 +156,10 @@ pub(crate) fn resume_question(model: &Model, tokens: u64, long_retention: bool) 
 
 /// The thinking-level question for `level`, when the cached prompt is re-read by it: asks, and returns the answer index
 /// (`None` when cancelled, or when nobody answered: the level is kept). The cost is the last request's cached prefix.
-pub(super) async fn ask_level(controls: &Controls, level: &str) -> Option<usize> {
+pub(super) async fn ask_level(controls: &Controls, effort: ThinkingLevel, level: ThinkingLevel) -> Option<usize> {
     let model = controls.agent.config().model;
     let tokens = last_request(&controls.agent.messages()).map_or(0, cached_prefix);
-    let question = level_question(&model, level, tokens, controls.long_retention());
+    let question = level_question(&model, effort, level, tokens, controls.long_retention());
     match ask(controls, &question, &LEVEL_CHOICES, "the level stays as it is").await {
         Answer::Choice(chosen) => Some(chosen),
         Answer::Cancelled => None,
@@ -258,58 +263,24 @@ mod tests {
         Message::User(UserMessage::new("hi"))
     }
 
-    /// A model whose level change keeps its cache (`levelChangeKeepsCache`), as the catalogue declares hy4-flash-free.
-    fn keeping(id: &str) -> Model {
-        Model {
-            compat: Some(serde_json::json!({"levelChangeKeepsCache": true})),
-            ..model(id, false)
-        }
-    }
-
-    #[test]
-    fn a_level_change_takes_one_of_three_paths_markers_a_plain_change_or_the_question() {
-        let plain = model("claude-sonnet-4-5", false);
-        let native = model("claude-haiku-5-5", true);
-        let keeps = keeping("hy4-flash-free");
-        // Markers: a mid-convo model switches with no question.
-        assert!(
-            !level_change_asks(&native, true, true),
-            "the markers switch without a question"
-        );
-        let responses = Model {
-            api: "openai-responses".into(),
-            ..model("gpt-6-luna", true)
-        };
-        assert!(
-            !level_change_asks(&responses, true, true),
-            "the configuration updates switch without a question"
-        );
-        // A plain request-level change: the level keeps the cache, so no question.
-        assert!(
-            !level_change_asks(&keeps, true, true),
-            "levelChangeKeepsCache switches without a question"
-        );
-        // Neither: the question, once a request fixed the effort.
-        assert!(level_change_asks(&plain, true, true));
-        // Nothing is asked before a request fixed the effort, or without a change.
-        assert!(!level_change_asks(&plain, false, true), "nothing cached yet");
-        assert!(!level_change_asks(&plain, true, false), "no change");
-    }
-
     #[test]
     fn the_level_question_names_the_model_the_level_and_the_reread_cost() {
+        use ThinkingLevel::{High, Medium, Off};
         let plain = model("claude-sonnet-4-5", false);
-        let text = level_question(&plain, "high", 50_000, false);
-        assert!(
-            text.starts_with("anthropic does not support changing the thinking effort mid-session"),
-            "{text}"
-        );
-        assert!(text.contains("without re-reading the cached prompt"), "{text}");
-        assert!(
-            text.contains("Changing it to high re-reads about 50000 tokens, about $0.19."),
-            "{text}"
-        );
-        assert!(level_question(&plain, "high", 0, false).ends_with("re-reads the cached prompt."));
+        for (effort, level, says, change) in [
+            (Medium, High, "changing the thinking effort", "Changing it to high"),
+            (Medium, Off, "turning thinking off", "Turning it off"),
+            (Off, High, "turning thinking on", "Turning it on (high)"),
+        ] {
+            assert_eq!(
+                level_question(&plain, effort, level, 50_000, false),
+                format!(
+                    "anthropic does not support {says} mid-session without re-reading the cached prompt. \
+                     {change} re-reads about 50000 tokens, about $0.19."
+                )
+            );
+        }
+        assert!(level_question(&plain, Medium, High, 0, false).ends_with("re-reads the cached prompt."));
     }
 
     #[test]
@@ -374,6 +345,41 @@ mod tests {
         assert_eq!(last_request(&ended_on_a_limit).map(|a| a.timestamp), Some(10));
     }
 
+    /// A reply the operator stopped, with its input counted, was answered by the provider: it wrote the cache, so it is the
+    /// request the next one is compared with.
+    #[test]
+    fn a_stopped_reply_with_its_input_counted_is_the_last_request() {
+        let native = model("claude-haiku-5-5", true);
+        let mut stopped = answer(&native, 20, 45_000, 5_000, None);
+        if let Message::Assistant(a) = &mut stopped {
+            a.stop_reason = StopReason::Aborted;
+        }
+        let messages = [prompt(), answer(&native, 10, 40_000, 10_000, None), prompt(), stopped];
+        assert_eq!(last_request(&messages).map(|a| a.timestamp), Some(20));
+    }
+
+    /// An answer stamped in the same millisecond as the summary is one the summary stands for, not one after it.
+    #[test]
+    fn an_answer_of_the_compactions_own_millisecond_is_from_before_it() {
+        let native = model("claude-haiku-5-5", true);
+        let messages = [
+            answer(&native, 20, 40_000, 10_000, None),
+            Message::CompactionSummary(CompactionSummaryMessage {
+                summary: "the summary".into(),
+                timestamp: 20,
+                ..CompactionSummaryMessage::default()
+            }),
+        ];
+        assert_eq!(last_request(&messages).map(|a| a.timestamp), None);
+    }
+
+    /// Tools are compared for an answer from before this process started: an answer of an earlier day is one.
+    #[test]
+    fn an_answer_of_an_earlier_day_is_from_before_this_process() {
+        assert!(process_start() > 1_700_000_000_000);
+        assert_eq!(process_start(), process_start(), "one moment for the whole process");
+    }
+
     #[test]
     fn a_compaction_after_the_last_request_leaves_nothing_to_predict() {
         let native = model("claude-haiku-5-5", true);
@@ -415,7 +421,8 @@ mod tests {
             cost: ModelCost::default(),
             ..model("claude-sonnet-4-5", false)
         };
-        assert!(level_question(&free, "low", 1_000, false).contains("re-reads about 1000 tokens."));
+        let text = level_question(&free, ThinkingLevel::High, ThinkingLevel::Low, 1_000, false);
+        assert!(text.contains("re-reads about 1000 tokens."));
     }
 
     /// The tool list comes first in the cached prompt. On 12-21 18:29 a restart into a build with another description read

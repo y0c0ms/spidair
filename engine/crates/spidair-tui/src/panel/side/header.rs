@@ -175,16 +175,18 @@ fn plan(header: &Header<'_>, width: u16, mode: IconMode) -> Vec<Cell> {
         named: false,
     };
     let mut cells = Vec::with_capacity(fit);
+    // Two cells with views on both sides of the current one: it takes one, and one count stands for all the others.
+    let alone = end - start == 1 && start > 0 && end < len && fit == 2;
     if start > 0 {
         cells.push(Cell {
             index: start - 1,
             width: sw,
-            hidden: Some(start),
+            hidden: Some(if alone { len - 1 } else { start }),
             named: false,
         });
     }
     cells.extend((start..end).map(icon_cell));
-    if end < len {
+    if end < len && !alone {
         cells.push(Cell {
             index: end,
             width: sw,
@@ -209,7 +211,7 @@ fn window(len: usize, selected: usize, fit: usize) -> (usize, usize) {
         return (0, fit - 1);
     }
     let end = selected + 1;
-    let tabs = if end < len { fit - 2 } else { fit - 1 };
+    let tabs = if end < len { (fit - 2).max(1) } else { fit - 1 };
     (end - tabs, end)
 }
 
@@ -864,6 +866,38 @@ mod tests {
         }
         let (_, hits) = draw_at(12, IconMode::Nerd, true, 0, &slots(), 0);
         assert!(hits.slots.is_empty(), "slots give way before the button");
+    }
+
+    /// The strip of two cells at the first view: the view and one count after it. With more cells, the current view ends
+    /// the window, a count on each side of it.
+    #[test]
+    fn the_window_ends_at_the_current_view() {
+        assert_eq!(window(9, 4, 5), (2, 5));
+        assert_eq!(window(9, 8, 5), (5, 9));
+        let many: Vec<Slot> = slots().into_iter().chain(slots()).collect();
+        let width = (1..40)
+            .find(|&w| slots_that_fit(many.len(), w, IconMode::Nerd) == 2)
+            .expect("a width with two cells");
+        let (_, hits) = draw_at(width, IconMode::Nerd, true, 0, &many, 0);
+        let shown: Vec<usize> = hits.slots.iter().map(|&(i, _)| i).collect();
+        assert_eq!(shown, [0, 1], "the current view, then one count");
+    }
+
+    /// With two cells and views on both sides, the current view is still on the strip, beside one count.
+    #[test]
+    fn the_current_view_is_on_a_strip_of_two_cells() {
+        assert_eq!(window(9, 3, 2), (3, 4));
+        assert_eq!(window(9, 8, 2), (8, 9), "the last one: the count before it");
+        assert_eq!(window(9, 0, 2), (0, 1), "the first one: the count after it");
+        let many: Vec<Slot> = slots().into_iter().chain(slots()).collect();
+        let width = (1..40)
+            .find(|&w| slots_that_fit(many.len(), w, IconMode::Nerd) == 2)
+            .expect("a width with two cells");
+        let (buf, hits) = draw_at(width, IconMode::Nerd, true, 0, &many, 3);
+        let shown: Vec<usize> = hits.slots.iter().map(|&(i, _)| i).collect();
+        assert_eq!(shown, [2, 3], "one count, then the current view");
+        let text: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(text.contains(&format!("+{}", many.len() - 1)), "{text}");
     }
 
     /// The current view is always on the strip: past the first window the strip ends at it, with a count before it.

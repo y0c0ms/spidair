@@ -1498,3 +1498,17 @@ fn no_other_text_is_written_over_a_picture() {
     assert!(panel.select("text"));
     assert!(panel.slide.is_none(), "no text slides in over it");
 }
+
+/// A column the user made wider than the cap stays that wide on a tab that asks for a width.
+#[test]
+fn a_wanted_width_never_narrows_the_users() {
+    let mut views = boxed(&["a", "b"]);
+    tweak(&mut views[1], |f| f.wanted = Some(40));
+    let mut p = SidePanel::new(views, true);
+    p.set_width_pct(65);
+    p.select_index(1);
+    assert_eq!(p.width(100, 60), 66);
+    p.set_width_pct(30);
+    assert_eq!(p.width(100, 35), 35, "what the view asks is capped");
+    assert_eq!(p.width(100, 20), 31, "and the cap does not take the user's columns");
+}

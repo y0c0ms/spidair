@@ -280,16 +280,20 @@ pub enum ViewRequest {
     /// Show the theme `name` on the whole screen without saving it (the Settings tab's Theme row, while the cursor moves
     /// through the choices). Enter saves it; Esc asks for the saved one again.
     PreviewTheme(String),
-    /// Switch the glyph tier of the whole screen to `mode` and save it to `save` (the Glyphs row).
+    /// Save the glyph tier to `save` (the Glyphs row) and draw with it. `None` is `auto`: the set the terminal gets,
+    /// which the host works out and sends back after the save.
     SetGlyphs {
         /// Where the tier is saved (the user's settings file).
         save: crate::settings::SaveKey,
-        /// The tier to draw with.
-        mode: IconMode,
+        /// The tier to draw with and save; `None` saves `auto`.
+        mode: Option<IconMode>,
     },
     /// Run this slash command, without the slash, as if the operator had typed it (the Settings tab's buttons: `model`,
     /// `restart`, `update`).
     RunCommand(String),
+    /// The word typed into a search field that `/` opened names a slash command and the search finds nothing: put
+    /// `/word` in the prompt, when the prompt is empty, and give it the keys.
+    TypeCommand(String),
     /// Copy this text to the clipboard (the notes tab's `y`, the edit pane's).
     CopyText(String),
     /// Copy this text to the clipboard without a notice: a copy in the browser, which says nothing in any browser.
@@ -454,6 +458,12 @@ pub trait SideView: Any {
     fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Whether the view has a picture (kitty or sixel) on the terminal's screen. The terminal would move it with the text
+    /// when it scrolls rows, so the app scrolls none while this is `true`: every view that draws pictures says so here.
+    /// `false` by default.
+    fn shows_picture(&self) -> bool {
+        false
+    }
     /// Whether a sixel picture of the view moved or was removed, so the whole screen must be repainted once. `false` by
     /// default.
     fn take_full_repaint(&mut self) -> bool {
@@ -528,6 +538,13 @@ pub trait SideView: Any {
     fn slash_filters(&self) -> bool {
         false
     }
+    /// Whether a `/` typed on the view's list goes straight into its search field, which then finds as the word is typed
+    /// (the Settings tab): the app holds nothing back to see whether the word names a command. `false` by default.
+    fn slash_searches(&self) -> bool {
+        false
+    }
+    /// Empties the view's search field and leaves it. Does nothing by default.
+    fn clear_search(&mut self) {}
     /// The box to draw over the whole screen, while the view has one. `None` by default.
     fn overlay(&mut self) -> Option<&mut dyn ViewOverlay> {
         None
@@ -970,6 +987,18 @@ impl SidePanel {
         self.after_shape(was);
     }
 
+    /// Expands the column for a view something asked to show. A column only set to "not collapsed" hides again when the
+    /// view on it has nothing to show yet. False on a screen too narrow to hold it beside the chat: nothing changes then,
+    /// the chat is not taken off the screen for a request the operator did not make.
+    pub fn expand_for_view(&mut self) -> bool {
+        if self.shape.narrow && !self.takes_over() {
+            self.set_collapsed(false);
+            return false;
+        }
+        self.expand_on_ask();
+        true
+    }
+
     /// The app says whether the screen is too narrow for the panel: the rail shows even while expanded is chosen,
     /// unless the operator expanded the column (see [`SidePanel::takes_over`]).
     pub fn set_narrow(&mut self, narrow: bool) {
@@ -1034,7 +1063,7 @@ impl SidePanel {
     #[must_use]
     pub fn slash_route(&self) -> SlashRoute {
         match self.active() {
-            Some(v) if v.takes_text() => SlashRoute::View,
+            Some(v) if v.takes_text() || v.slash_searches() => SlashRoute::View,
             Some(v) if v.slash_filters() => SlashRoute::Filter,
             _ => SlashRoute::Prompt,
         }
@@ -1359,6 +1388,13 @@ impl SidePanel {
         self.active_mut()?.take_request()
     }
 
+    /// Empties the current view's search field (see [`SideView::clear_search`]).
+    pub(crate) fn clear_search(&mut self) {
+        if let Some(view) = self.active_mut() {
+            view.clear_search();
+        }
+    }
+
     /// Pasted text, to the current view. Returns whether it took the text. A text field of a view that has no paste of its own
     /// gets it as typed characters, in one line.
     pub fn paste(&mut self, text: &str) -> bool {
@@ -1644,7 +1680,7 @@ impl SidePanel {
 
     /// The width of the panel on a `total`-column screen: [`SidePanel::rail_width`] while the rail shows. Else the
     /// user's width, unless the current view wants more: then
-    /// the larger of the two, capped at `max_pct` percent of the screen.
+    /// what it wants, up to `max_pct` percent of the screen. The cap is the view's: it never narrows the user's width.
     #[must_use]
     pub fn width(&self, total: u16, max_pct: u16) -> u16 {
         if self.shows_rail() {
@@ -1659,7 +1695,7 @@ impl SidePanel {
             None => user,
             Some(w) => {
                 let cap = screen * u32::from(max_pct) / 100;
-                user.max(u32::from(w)).min(cap)
+                user.max(u32::from(w).min(cap))
             }
         };
         u16::try_from(width).unwrap_or(u16::MAX)

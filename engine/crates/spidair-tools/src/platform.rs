@@ -57,9 +57,14 @@ impl Drop for Script {
     }
 }
 
-/// `shell script` in `cwd`, stdin closed, stdout and stderr piped, in its own process group.
+/// `shell script` in `cwd`, stdin closed, stdout and stderr piped, in its own process group. On Windows with a console of its
+/// own that is set to UTF-8 (see `spidair_proctree::utf8_console`).
 pub(crate) fn shell_command(shell: &Path, script: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(shell);
+    // The shell reads the script itself, so `$0`, the line numbers and the messages are those of `bash script`.
+    #[cfg(windows)]
+    cmd.arg("-c")
+        .arg(format!("{}; . \"$0\"", spidair_proctree::utf8_console()));
     cmd.arg(script)
         .current_dir(cwd)
         .stdin(Stdio::null())

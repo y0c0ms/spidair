@@ -526,6 +526,11 @@ impl ImageView {
         self.pending.take()
     }
 
+    /// Whether the terminal has this picture, on the screen or (after [`ImageView::unplace`]) ready to be placed again.
+    pub fn on_terminal(&self) -> bool {
+        self.transmitted.is_some() || self.sixel_drawn.is_some()
+    }
+
     /// Removes the drawn image from the terminal: queues the kitty delete of its id (for the next
     /// [`ImageView::take_pending_write`]) and forgets that it is on the terminal, so the next draw transmits it again.
     /// Nothing is queued when no kitty image is on the terminal, so a second call is a no-op.

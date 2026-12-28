@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -424,6 +425,8 @@ pub enum UiRequest {
         id: ApprovalId,
         /// The question: the tool, what the call does and the detail.
         request: spidair_approve::AskRequest,
+        /// When the bridge stops waiting and refuses: the dialog counts down to it.
+        until: Instant,
         /// The user's answer. A dropped reply is a Deny.
         reply: oneshot::Sender<spidair_approve::Answer>,
     },

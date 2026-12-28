@@ -8,6 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{DOUBLE_CLICK, GitView, Row};
+use crate::panel::image::ImageView;
 use crate::panel::side::{KeyHelp, RenderCtx, SideView, ViewIcon, ViewOverlay, ViewRequest};
 use crate::panel::wheel::Wheel;
 
@@ -213,6 +214,10 @@ impl SideView for GitView {
 
     fn icon(&self) -> ViewIcon {
         ViewIcon::Git
+    }
+
+    fn shows_picture(&self) -> bool {
+        self.graph_image.as_ref().is_some_and(ImageView::on_terminal)
     }
 
     fn meta(&self) -> String {
