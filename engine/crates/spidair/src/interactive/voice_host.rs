@@ -28,7 +28,8 @@ use spidair_tui::voice::status::{
 };
 use spidair_tui::voice::strip::SpeechEvent;
 use spidair_types::{
-    AgentEvent, AssistantEvent, AssistantMessage, Message, StopReason, VOICE_NOTE, WaitReason, without_voice_note,
+    AgentEvent, AssistantEvent, AssistantMessage, Message, StopReason, VOICE_OFF_NOTE, WaitReason, is_spoken,
+    voice_note_due, voice_off_due, without_voice_note,
 };
 use spidair_voice::ack::all_phrases;
 use spidair_voice::config::{ModeSetting, VoiceConfig};
@@ -36,8 +37,9 @@ use spidair_voice::owner::{Claim, Owner, OwnerFile, pid_alive};
 use spidair_voice::protocol::{Command, Event, Open, command_line, decode_event};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 
-use self::talk::{Act, Manners, Talk, voice_prompt};
+use self::talk::{Act, Manners, Talk, Voiced, voice_prompt};
 use super::Controls;
+use crate::restart::VoiceBefore;
 
 #[cfg(test)]
 mod config_tests;
@@ -57,6 +59,13 @@ const TICK: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 mod helper_tests;
 
+/// How often the settings file is looked at while voice is on.
+const LOOK_AT_SETTINGS: Duration = Duration::from_secs(1);
+/// Where the engine's own phrases are kept in the agent directory, spoken.
+const PHRASE_DIR: &str = "voice-phrases";
+/// `voice.mode` left push to talk: the microphone is not opened by a setting.
+const STILL_MUTED: &str = "The mic is still muted: alt+u opens it";
+
 /// The notices the host shows (the strip's texts; the failures name no transcript or answer text).
 const NO_ENDPOINTS: &str = "Voice needs voice.sttUrl and voice.ttsUrl in settings.json";
 const NO_HELPER: &str = "The voice helper spidair-voice-io is not next to spidair";
@@ -67,6 +76,8 @@ const DEVICE_LOST: &str = "The audio device was lost: the default is used";
 const HELPER_ERROR: &str = "The voice helper reported an error";
 /// Push to talk without a key of its own: the mute key does it.
 const PUSH_TO_TALK: &str = "Push to talk: the mic starts muted; alt+u opens and closes it";
+/// A restart by a build that does not carry voice over, after spoken messages.
+const OFF_SINCE_RESTART: &str = "Voice is off since the restart: alt+v turns it on";
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
 
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
@@ -217,10 +228,35 @@ struct Live {
     speech_end: Option<Instant>,
     /// A prompt with the voice note was sent and the conversation does not show it yet.
     note_queued: bool,
-    /// `voice.acknowledge`: the engine's phrases are rendered ahead only when it may say them.
-    acknowledge: bool,
+    /// The settings as they are used, where they are read again, and the state of the file when they last were.
+    config: VoiceConfig,
+    agent_dir: PathBuf,
+    settings_seen: Option<SettingsStamp>,
+    looked: Instant,
     /// The microphone is this session's for as long as the helper runs.
     hold: Arc<Hold>,
+}
+
+/// What tells that the settings file was changed.
+type SettingsStamp = (std::time::SystemTime, u64);
+
+fn settings_stamp(agent_dir: &Path) -> Option<SettingsStamp> {
+    let file = std::fs::metadata(agent_dir.join("settings.json")).ok()?;
+    Some((file.modified().ok()?, file.len()))
+}
+
+/// Whether the settings file last looked at at `looked` is to be looked at again.
+fn is_due(looked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(looked) >= LOOK_AT_SETTINGS
+}
+
+/// The settings [`Talk`] follows.
+fn manners(config: &VoiceConfig) -> Manners {
+    Manners {
+        acknowledge: config.acknowledge,
+        progress_every: Duration::from_secs(u64::from(config.spoken_progress_sec)),
+        interrupts: config.barge_in,
+    }
 }
 
 /// The voice runtime of the session. Holds nothing while voice is off.
@@ -233,6 +269,8 @@ pub(crate) struct Voice {
     /// Voice was turned off after it was last turned on, and that "on" may still wait in the command queue: it then starts
     /// nothing (see [`ahead_of_the_queue`]).
     off_again: AtomicBool,
+    /// A typed message with the note that voice is off was sent and the conversation does not show it yet.
+    off_noted: AtomicBool,
     /// The helper to start instead of the installed one.
     helper: Option<PathBuf>,
 }
@@ -329,7 +367,7 @@ impl Voice {
         };
         log(&format!("helper started (pid {}, mode {:?})", child.id(), config.mode));
         let mut helper = Helper { child, stdin };
-        helper.send(&Command::Open(open_of(config, stt_url, tts_url)));
+        helper.send(&Command::Open(open_of(config, stt_url, tts_url, agent_dir)));
         if config.mode == ModeSetting::PushToTalk {
             self.muted.store(true, Ordering::SeqCst);
             link.show(SpeechEvent::Note(PUSH_TO_TALK.to_owned()));
@@ -346,13 +384,13 @@ impl Voice {
             link,
             voice: config.voice.clone(),
             speed: config.speed.get(),
-            talk: Talk::new(Manners {
-                acknowledge: config.acknowledge,
-                progress_every: Duration::from_secs(u64::from(config.spoken_progress_sec)),
-            }),
+            talk: Talk::new(manners(config)),
             speech_end: None,
             note_queued: false,
-            acknowledge: config.acknowledge,
+            config: config.clone(),
+            agent_dir: agent_dir.to_path_buf(),
+            settings_seen: settings_stamp(agent_dir),
+            looked: Instant::now(),
             hold: Arc::clone(&hold),
         };
         live.prepare_phrases();
@@ -374,10 +412,49 @@ impl Voice {
         let Some(live) = guard.as_mut().filter(|live| live.id == id) else {
             return false;
         };
+        let now = Instant::now();
         let mut acts = Vec::new();
-        live.talk.tick(Instant::now(), &mut acts);
+        live.talk.tick(now, &mut acts);
         live.run(acts);
+        if is_due(live.looked, now) {
+            live.looked = now;
+            self.follow_settings(live);
+        }
         true
+    }
+
+    /// The listening mode changed: push to talk closes the mic, and no setting opens it.
+    fn follow_mode(&self, mode: ModeSetting, live: &mut Live) {
+        let talk_key = mode == ModeSetting::PushToTalk;
+        if talk_key && !self.muted.swap(true, Ordering::SeqCst) {
+            live.helper.send(&Command::Mute { on: true });
+            live.link.show(SpeechEvent::Muted(true));
+        }
+        if self.muted.load(Ordering::SeqCst) {
+            let note = if talk_key { PUSH_TO_TALK } else { STILL_MUTED };
+            live.link.show(SpeechEvent::Note(note.to_owned()));
+        }
+    }
+
+    /// Takes over a change of the voice settings, made in the Settings tab or in the file, while voice is on (operator,
+    /// 2026-12-27: a setting that was turned off went on until voice was).
+    fn follow_settings(&self, live: &mut Live) {
+        let seen = settings_stamp(&live.agent_dir);
+        if seen == live.settings_seen {
+            return;
+        }
+        live.settings_seen = seen;
+        match read_config(&live.agent_dir) {
+            Ok(config) => {
+                if config.mode != live.config.mode {
+                    self.follow_mode(config.mode, live);
+                }
+                if config != live.config {
+                    live.take_over(config);
+                }
+            }
+            Err(text) => live.link.notice(&text),
+        }
     }
 
     /// A prompt, follow-up or steer the user typed (a spoken one is told by its tag).
@@ -385,6 +462,27 @@ impl Voice {
         if let Some(live) = self.lock().as_mut() {
             live.talk.typed(text);
         }
+    }
+
+    /// Whether the message `typed` tells the agent that voice is off (see [`voice_off_due`]). It is asked once for each
+    /// message that is sent.
+    pub(super) fn off_note_due(&self, agent: &Agent, typed: &str) -> bool {
+        if is_spoken(typed) || self.lock().is_some() || !agent.read_messages(voice_off_due) {
+            return false;
+        }
+        !self.off_noted.swap(true, Ordering::SeqCst)
+    }
+
+    /// The messages that were sent and not delivered came back: the note goes with the next one.
+    pub(super) fn off_note_taken_back(&self) {
+        self.off_noted.store(false, Ordering::SeqCst);
+    }
+
+    /// What a restart takes along of voice mode while it is on.
+    pub(super) fn carried(&self) -> Option<serde_json::Value> {
+        self.lock()
+            .is_some()
+            .then(|| serde_json::json!({"muted": self.muted.load(Ordering::SeqCst)}))
     }
 
     /// Voice off: the helper is closed and nothing of the session remains.
@@ -438,6 +536,16 @@ impl Voice {
 
     /// An event of the agent's relay: the start and the streamed text of each assistant message (the answer).
     pub(crate) fn agent_event(&self, event: &AgentEvent) {
+        let delivered = match event {
+            AgentEvent::MessageEnd { message } => {
+                matches!(&**message, Message::User(user) if user.content.text().starts_with(VOICE_OFF_NOTE))
+            }
+            AgentEvent::AgentEnd { .. } => true,
+            _ => false,
+        };
+        if delivered {
+            self.off_noted.store(false, Ordering::SeqCst);
+        }
         let mut guard = self.lock();
         if let Some(live) = guard.as_mut() {
             live.agent_event(event);
@@ -473,7 +581,7 @@ impl Voice {
 }
 
 /// What the helper is opened with.
-fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String) -> Open {
+fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String, agent_dir: &Path) -> Open {
     Open {
         device_in: config.input_device.clone(),
         device_out: config.output_device.clone(),
@@ -491,6 +599,7 @@ fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String) -> Open {
         tts_url: Some(tts_url),
         barge_in: Some(config.barge_in),
         barge_in_without_canceller: Some(config.barge_in_without_canceller),
+        phrase_dir: Some(agent_dir.join(PHRASE_DIR).display().to_string()),
     }
 }
 
@@ -518,7 +627,8 @@ impl Helper {
 impl Live {
     /// Has the helper render the engine's own phrases, so they play without a wait.
     fn prepare_phrases(&mut self) {
-        if !self.acknowledge {
+        self.talk.phrases_gone();
+        if !self.config.acknowledge {
             return;
         }
         self.helper.send(&Command::Prepare {
@@ -528,16 +638,56 @@ impl Live {
         });
     }
 
+    /// Uses `config` from now on. What the helper needs of it is sent only when that changed: it may open the devices again.
+    fn take_over(&mut self, config: VoiceConfig) {
+        let (Some(stt_url), Some(tts_url)) = (config.stt_url.clone(), config.tts_url.clone()) else {
+            self.link.notice(NO_ENDPOINTS);
+            return;
+        };
+        let before = std::mem::replace(&mut self.config, config);
+        let config = &self.config;
+        log("the settings changed: they are used from now on");
+        let open = open_of(config, stt_url, tts_url, &self.agent_dir);
+        let was = open_of(
+            &before,
+            before.stt_url.clone().unwrap_or_default(),
+            before.tts_url.clone().unwrap_or_default(),
+            &self.agent_dir,
+        );
+        self.talk.set_manners(manners(config));
+        // The speed of the panel is this session's: only a new one in the settings changes it.
+        let sounds_new =
+            (&before.voice, before.speed) != (&config.voice, config.speed) || before.tts_url != config.tts_url;
+        self.voice.clone_from(&config.voice);
+        if before.speed != config.speed {
+            self.speed = config.speed.get();
+            self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
+        }
+        let speaks_now = config.acknowledge && !before.acknowledge;
+        if open != was {
+            self.helper.send(&Command::Configure(open));
+        }
+        if sounds_new || speaks_now {
+            self.prepare_phrases();
+        }
+    }
+
     /// Carries out what [`Talk`] asks.
     fn run(&mut self, acts: Vec<Act>) {
         for act in acts {
             match act {
-                Act::Speak { generation, text } => self.helper.send(&Command::Speak {
+                Act::Speak {
+                    generation,
+                    text,
+                    ahead,
+                } => self.helper.send(&Command::Speak {
                     generation,
                     text,
                     voice: self.voice.clone(),
                     speed: self.speed,
+                    ahead,
                 }),
+                Act::Hold(on) => self.helper.send(&Command::Hold { on }),
                 Act::Stop { generation } => self.helper.send(&Command::Stop { generation }),
                 Act::Show(event) => self.link.show(event),
                 Act::Send(text) => self.send_prompt(&text),
@@ -579,7 +729,6 @@ impl Live {
             }
             Event::BargeConfirm { .. } => {
                 self.talk.barge(now, &mut acts);
-                self.link.show(SpeechEvent::Interrupted);
             }
             Event::Speaking {
                 generation,
@@ -594,7 +743,13 @@ impl Live {
                 "lost" => self.link.notice(DEVICE_LOST),
                 _ => {}
             },
-            Event::Transcript { kind, text, voiced_ms } => {
+            Event::Transcript {
+                kind,
+                text,
+                voiced_ms,
+                alone_ms,
+                faint,
+            } => {
                 if kind == "partial" {
                     self.talk.partial(&text, &mut acts);
                 } else {
@@ -606,18 +761,25 @@ impl Live {
                         ));
                     }
                     // Without its length nothing is held against the text.
-                    self.talk.heard(&text, voiced_ms.unwrap_or(u64::MAX), now, &mut acts);
+                    let voice = Voiced {
+                        ms: voiced_ms.unwrap_or(u64::MAX),
+                        alone_ms,
+                        faint,
+                    };
+                    self.talk.heard(&text, voice, now, &mut acts);
                 }
             }
             Event::Notice { kind, detail } => match kind.as_str() {
                 "push_to_talk" | "not_spoken" => self.link.notice(&detail),
-                "not_words" => self.talk.not_words(&mut acts),
+                "not_words" => self.talk.not_words(now, &mut acts),
+                "phrase_ready" => self.talk.phrase_ready(detail),
                 "stt_up" | "mic_back" => self.link.show(SpeechEvent::Recovered),
                 "half_duplex" => {
-                    self.talk.canceller(false);
+                    self.talk.open_mic(false);
                     self.link.show(SpeechEvent::Note(detail));
                 }
-                "output" => self.talk.canceller(detail.ends_with("echo canceller on")),
+                // With the mic closed over the replies, `half_duplex` follows.
+                "output" => self.talk.open_mic(true),
                 _ => {}
             },
             Event::Error { kind, .. } => return self.error(&kind),
@@ -670,15 +832,13 @@ impl Live {
 
     /// Sends the user's words as a prompt (a steer while the agent runs).
     fn send_prompt(&mut self, text: &str) {
-        let noted = self.note_queued
-            || self
-                .link
-                .agent
-                .messages()
-                .iter()
-                .any(|m| matches!(m, Message::User(user) if user.content.text().starts_with(VOICE_NOTE)));
+        let note = if self.note_queued {
+            None
+        } else {
+            self.link.agent.read_messages(voice_note_due)
+        };
         self.note_queued = true;
-        let prompt = voice_prompt(noted, text);
+        let prompt = voice_prompt(note, text);
         let command = if self.link.agent.is_idle() {
             AppCommand::Prompt(prompt)
         } else {
@@ -887,16 +1047,24 @@ fn start(controls: &Controls) {
 }
 
 /// At the session's start: whether voice is configured (both endpoints set, so the mic button shows with voice off), and
-/// `voice.startWithVoice`, which turns voice on (VM-01).
-pub(super) fn start_with_voice(controls: &Controls) {
+/// `voice.startWithVoice`, which turns voice on (VM-01). `before`: voice as a restart found it: it goes on,
+/// muted if it was, or the screen says that it is off.
+pub(super) fn start_with_voice(controls: &Controls, before: VoiceBefore) {
     let config = read_config(&controls.agent_dir);
     let configured = config
         .as_ref()
         .is_ok_and(|config| config.stt_url.is_some() && config.tts_url.is_some());
     controls.ui.send(UiRequest::VoiceConfigured(configured)).ok();
-    if config.is_ok_and(|config| config.start_with_voice) {
+    let mut goes_on = false;
+    if let VoiceBefore::On { muted } = before {
+        controls.voice.muted.store(muted, Ordering::SeqCst);
+        goes_on = true;
+    }
+    if goes_on || config.is_ok_and(|config| config.start_with_voice) {
         controls.ui.send(UiRequest::Voice(SpeechEvent::Power(true))).ok();
         start(controls);
+    } else if before == VoiceBefore::Unknown && controls.agent.read_messages(voice_off_due) {
+        link(controls).notice(OFF_SINCE_RESTART);
     }
 }
 
@@ -982,12 +1150,210 @@ mod tests {
         }
     }
 
+    /// Waits until the helper was told to close: it was told everything else by then.
+    fn closed(got: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !commands(got, 1).last().is_some_and(|l| l.contains("close")) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn texts(shown: &mut UnboundedReceiver<UiRequest>) -> String {
         let mut out = String::new();
         while let Ok(request) = shown.try_recv() {
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{request:?}\n"));
         }
         out
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User(spidair_types::UserMessage::new(text))
+    }
+
+    /// The operator turned a setting off in the file, and voice went on with the old one until it was turned off and on.
+    #[tokio::test]
+    async fn a_changed_setting_is_used_while_voice_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let save = |mut voice: serde_json::Value| {
+            voice["sttUrl"] = "http://127.0.0.1:1".into();
+            voice["ttsUrl"] = "http://127.0.0.1:1".into();
+            let text = serde_json::json!({ "voice": voice }).to_string();
+            std::fs::write(dir.path().join("settings.json"), text).unwrap();
+        };
+        // The clock's own look at the file does the same: this one does not wait for it.
+        let look = || {
+            let mut live = voice.lock();
+            let live = live.as_mut().unwrap();
+            live.settings_seen = None;
+            voice.follow_settings(live);
+        };
+        save(serde_json::json!({"bargeInWithoutCanceller": true}));
+        let (link, mut shown) = test_link();
+        voice.start(link, &read_config(dir.path()).unwrap(), dir.path(), "a".into());
+        assert!(commands(&got, 1)[0].contains(r#""barge_in_without_canceller":true"#));
+        look();
+        save(serde_json::json!({"bargeInWithoutCanceller": false}));
+        look();
+        let sent = commands(&got, 2);
+        assert!(
+            sent[1].contains("configure") && sent[1].contains(r#""barge_in_without_canceller":false"#),
+            "{sent:?}"
+        );
+        // The speed and the words of the engine are the host's: the helper's devices are left alone.
+        let _ = texts(&mut shown);
+        save(serde_json::json!({"speed": 1.5, "acknowledge": false}));
+        look();
+        assert!(texts(&mut shown).contains("Speed(Speed(150))"));
+        assert_eq!(voice.lock().as_ref().map(|live| live.speed), Some(1.5));
+        // A value that is refused is said, and changes nothing.
+        save(serde_json::json!({"speed": 9}));
+        look();
+        assert!(texts(&mut shown).contains("voice.speed"));
+        // The talk key mutes the mic; a setting does not open it.
+        save(serde_json::json!({"speed": 1.5, "acknowledge": false, "mode": "pushToTalk"}));
+        look();
+        save(serde_json::json!({"speed": 1.5, "acknowledge": false}));
+        look();
+        let said = texts(&mut shown);
+        assert!(said.contains("Muted(true)") && said.contains(STILL_MUTED), "{said}");
+        voice.stop();
+        let sent = commands(&got, 4);
+        assert!(
+            sent.len() == 4 && sent[2].contains("mute") && sent[3].contains("close"),
+            "{sent:?}"
+        );
+    }
+
+    /// Voice ended and the agent went on writing `SPOKEN:` lines (the operator, 27 December).
+    #[tokio::test]
+    async fn the_first_typed_message_after_voice_ended_says_so_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = fake_helper(dir.path(), &dir.path().join("got"));
+        let (link, _shown) = test_link();
+        let agent = link.agent.clone();
+        assert!(!voice.off_note_due(&agent, "typed"), "nothing was ever spoken");
+        agent.replace_messages(vec![user(
+            "[Voice mode. Reply with a line starting `SPOKEN:`.]\n\n[voice] hi",
+        )]);
+        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        assert!(!voice.off_note_due(&agent, "typed"), "voice is on");
+        voice.stop();
+        assert!(!voice.off_note_due(&agent, "[voice] from the phone"));
+        assert!(voice.off_note_due(&agent, "typed"));
+        assert!(!voice.off_note_due(&agent, "a second one, before the first is delivered"));
+        voice.off_note_taken_back();
+        assert!(voice.off_note_due(&agent, "typed again"), "it came back unsent");
+        let told = format!("{VOICE_OFF_NOTE}\n\ntyped");
+        agent.replace_messages(vec![user("[voice] hi"), user(&told)]);
+        voice.agent_event(&AgentEvent::MessageEnd {
+            message: Box::new(user(&told)),
+        });
+        assert!(!voice.off_note_due(&agent, "and another"), "it was told");
+        agent.replace_messages(vec![user(&told), user("[voice] by phone")]);
+        assert!(voice.off_note_due(&agent, "typed"), "he spoke again since");
+        voice.agent_event(&AgentEvent::AgentEnd { messages: Vec::new() });
+        assert!(
+            voice.off_note_due(&agent, "typed"),
+            "the run ended and it was not delivered"
+        );
+    }
+
+    #[test]
+    fn the_settings_are_looked_at_once_a_second() {
+        let t = Instant::now();
+        assert!(!is_due(
+            t,
+            t + LOOK_AT_SETTINGS.checked_sub(Duration::from_millis(1)).unwrap()
+        ));
+        assert!(is_due(t, t + LOOK_AT_SETTINGS));
+    }
+
+    /// The phrases are rendered anew when they would sound different, or are wanted at last, and only then.
+    #[tokio::test]
+    async fn the_phrases_are_rendered_again_when_they_would_sound_different() {
+        let base = with_services(ModeSetting::Auto);
+        let quiet = VoiceConfig {
+            acknowledge: false,
+            ..base.clone()
+        };
+        let still_quiet = VoiceConfig {
+            silence_ms: 900,
+            ..quiet.clone()
+        };
+        let changed = |change: fn(&mut VoiceConfig)| {
+            let mut config = with_services(ModeSetting::Auto);
+            change(&mut config);
+            config
+        };
+        for (what, before, after, renders) in [
+            ("the voice", base.clone(), changed(|c| c.voice = "bm_george".into()), 2),
+            (
+                "the speed",
+                base.clone(),
+                changed(|c| c.speed = spidair_voice::Speed::new(1.5).unwrap()),
+                2,
+            ),
+            (
+                "the service",
+                base.clone(),
+                changed(|c| c.tts_url = Some("http://127.0.0.1:2".into())),
+                2,
+            ),
+            ("the silence", base.clone(), changed(|c| c.silence_ms = 900), 1),
+            ("words wanted", quiet.clone(), base.clone(), 1),
+            ("words not wanted", base, quiet.clone(), 1),
+            ("never wanted", quiet, still_quiet, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = dir.path().join("got");
+            let voice = fake_helper(dir.path(), &got);
+            voice.start(test_link().0, &before, dir.path(), "a".into());
+            let id = voice.lock().as_ref().map(|live| live.id).unwrap();
+            voice.lock().as_mut().unwrap().take_over(after);
+            assert!(
+                voice.tick(id) && !voice.tick(id + 1),
+                "the clock runs for the session in place"
+            );
+            voice.stop();
+            assert!(!voice.tick(id));
+            closed(&got);
+            let sent = std::fs::read_to_string(&got).unwrap();
+            assert_eq!(sent.matches(r#""cmd":"prepare""#).count(), renders, "{what}: {sent}");
+        }
+    }
+
+    /// A restart ended voice, and neither the screen nor the agent was told.
+    #[tokio::test]
+    async fn after_a_restart_voice_goes_on_as_it_was_or_the_screen_says_that_it_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let settings = r#"{"voice":{"sttUrl":"http://127.0.0.1:1/stt","ttsUrl":"http://127.0.0.1:1/tts"}}"#;
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let agent = test_link().0.agent;
+        let (mut controls, mut shown) = crate::interactive::tests::controls(agent.clone(), Vec::new());
+        controls.agent_dir = dir.path().to_path_buf();
+        controls.voice = fake_helper(dir.path(), &got);
+        assert_eq!(controls.voice.carried(), None, "off: nothing to take along");
+
+        start_with_voice(&controls, VoiceBefore::Off);
+        start_with_voice(&controls, VoiceBefore::Unknown);
+        assert!(!texts(&mut shown).contains("Notice"), "nothing was spoken");
+        agent.replace_messages(vec![user("[voice] hi")]);
+        start_with_voice(&controls, VoiceBefore::Off);
+        assert!(!texts(&mut shown).contains("Notice"), "no restart");
+        start_with_voice(&controls, VoiceBefore::Unknown);
+        assert!(texts(&mut shown).contains(OFF_SINCE_RESTART));
+        assert!(!got.exists());
+
+        start_with_voice(&controls, VoiceBefore::On { muted: true });
+        let said = texts(&mut shown);
+        assert!(said.contains("Power(true)") && said.contains("Muted(true)"), "{said}");
+        assert_eq!(controls.voice.carried(), Some(serde_json::json!({"muted": true})));
+        let sent = commands(&got, 2);
+        assert!(sent[0].contains("open") && sent[1].contains("mute"), "{sent:?}");
+        controls.voice.stop();
     }
 
     /// The panel said "Muted" and the new helper listened: what was said in the room became a prompt.
@@ -1269,10 +1635,7 @@ mod tests {
             None => voice.run_aborted(),
         }
         voice.stop();
-        let until = Instant::now() + Duration::from_secs(10);
-        while !commands(&got, 1).last().is_some_and(|l| l.contains("close")) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        closed(&got);
         let told = commands(&got, 1).into_iter().map(|line| {
             let line: serde_json::Value = serde_json::from_str(&line).unwrap();
             format!(

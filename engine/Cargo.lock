@@ -4843,7 +4843,6 @@ dependencies = [
 name = "spidair-agent"
 version = "0.2.12"
 dependencies = [
- "ext-voice",
  "serde_json",
  "shuttle",
  "spidair-hooks",

@@ -997,6 +997,11 @@ impl Agent {
         self.lock().messages.clone()
     }
 
+    /// What `read` makes of the conversation so far, read under the lock: for a question that needs no copy of it.
+    pub fn read_messages<R>(&self, read: impl FnOnce(&[Message]) -> R) -> R {
+        read(&self.lock().messages)
+    }
+
     /// The `details` of the newest tool result of `tool`, with the id of the call that produced it: read and cloned
     /// under the lock, so a caller that only wants that one value (the UI's 1 s feed) copies a piece instead of the
     /// whole conversation.

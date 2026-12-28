@@ -448,7 +448,11 @@ pub(crate) async fn run(
     for provider in late_providers {
         tokio::spawn(ask_provider(controls.clone(), provider));
     }
-    voice_host::start_with_voice(&controls);
+    controls.restart.follow_voice({
+        let voice = Arc::clone(&controls.voice);
+        move || voice.carried()
+    });
+    voice_host::start_with_voice(&controls, crate::restart::carried_voice(session.as_ref()));
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
     // once the relay is subscribed (below), so no event of the continuation is lost. The messages the old engine's
     // queues held are put back in the agent's queues and sent with that continuation or in a run of their own.
@@ -967,6 +971,7 @@ impl Controls {
         if taken {
             return;
         }
+        self.voice.off_note_taken_back();
         let notice = format!("not sent, the engine is stopping for a restart: {text}");
         self.ui.send(UiRequest::Dequeued(vec![text])).ok();
         self.notify(notice, Level::Warning);
@@ -1042,6 +1047,16 @@ impl Controls {
         images::message(text, images)
     }
 
+    /// [`Self::prompt_message`] of what was typed (or the restart's own message): the first one after voice ended tells the
+    /// agent so, in front of the words.
+    fn typed_message(&self, typed: &str, prepare: bool) -> UserMessage {
+        let mut message = self.prompt_message(typed, prepare);
+        if self.voice.off_note_due(&self.agent, typed) {
+            images::put_in_front(&mut message, spidair_types::VOICE_OFF_NOTE);
+        }
+        message
+    }
+
     /// Alt+Up (Node's restore of queued messages): the queued texts leave the queue and go to the app's editor.
     fn dequeue(&self) {
         self.ui.send(UiRequest::Dequeued(self.take_queued())).ok();
@@ -1050,10 +1065,12 @@ impl Controls {
     /// The queued steering and follow-up messages, taken out of the queues: they are not sent by the agent any more.
     fn take_queued(&self) -> Vec<String> {
         let (steering, follow_up) = self.agent.clear_queues();
+        self.voice.off_note_taken_back();
         steering
             .into_iter()
             .chain(follow_up)
             .filter(|text| !text.is_empty())
+            .map(|text| spidair_types::without_voice_note(&text).to_owned())
             .collect()
     }
 
@@ -1542,7 +1559,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             // The app sends a prompt when its own running flag says the agent is idle, and that flag can lag the engine
             // (after a restart the continuation run is the engine's). A prompt that meets a run is a steer: a follow-up
             // would wait for the whole run to end, the next tool boundary is where it belongs.
-            let message = controls.prompt_message(&text, true);
+            let message = controls.typed_message(&text, true);
             let taken = if controls.agent.is_idle() {
                 controls.agent.start(message)
             } else {
@@ -1555,13 +1572,13 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             controls.say_if_not_sent(taken, text);
         }
         AppCommand::FollowUp(text) => {
-            let taken = controls.agent.start(controls.prompt_message(&text, true));
+            let taken = controls.agent.start(controls.typed_message(&text, true));
             controls.say_if_not_sent(taken, text);
         }
         // A continuation is the restart's message, not the operator's (away mode and a running command ignore it), but it
         // starts a run the same way.
         AppCommand::Continuation(text) => {
-            controls.agent.start(controls.prompt_message(&text, true));
+            controls.agent.start(controls.typed_message(&text, true));
         }
         // The messages a restart carried are already in the agent's queues; a run with the next batch starts here,
         // unless the continuation's run (or another) is already active.
@@ -1571,7 +1588,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
         // queued to an idle agent would wait for the next event.
         AppCommand::Steer(text) => {
-            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, false));
+            let taken = controls.agent.steer_or_start(controls.typed_message(&text, false));
             controls.say_if_not_sent(taken, text);
         }
         // As a prompt when idle and as a steer during a run, but it is no loop prompt: nobody typed it.

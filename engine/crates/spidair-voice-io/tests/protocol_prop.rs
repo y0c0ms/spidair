@@ -39,6 +39,7 @@ fn command() -> impl Strategy<Value = Command> {
         any::<bool>().prop_map(|on| Command::Gate { on }),
         any::<bool>().prop_map(|down| Command::Ptt { down }),
         any::<bool>().prop_map(|on| Command::Mute { on }),
+        any::<bool>().prop_map(|on| Command::Hold { on }),
         Just(Command::RigSuspend),
         Just(Command::Close),
         (text(), any::<u32>()).prop_map(|(mode, silence_ms)| Command::Open(Open {
@@ -57,6 +58,7 @@ fn command() -> impl Strategy<Value = Command> {
             tts_url: None,
             barge_in: None,
             barge_in_without_canceller: None,
+            phrase_dir: None,
         })),
     ]
 }

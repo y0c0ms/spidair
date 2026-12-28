@@ -236,7 +236,8 @@ fn clean_user(text: &str) -> Option<String> {
     {
         return None;
     }
-    let mut out = text.into_owned();
+    // Voice mode's notes hold while the message stands: in a summary they would be an instruction for good.
+    let mut out = spidair_types::without_voice_notes(&text);
     for tag in NOISE_TAGS {
         out = replace_tags(&out, tag, |_| String::new());
     }

@@ -926,6 +926,8 @@ fn event() -> impl Strategy<Value = SpeechEvent> {
         Just(SpeechEvent::Speaking),
         Just(SpeechEvent::WordSpoken),
         Just(SpeechEvent::SpeechDone),
+        Just(SpeechEvent::Paused),
+        Just(SpeechEvent::Resumed),
         Just(SpeechEvent::Interrupted),
         any::<bool>().prop_map(SpeechEvent::Muted),
         "[a-zA-Z ]{0,30}".prop_map(SpeechEvent::Notice),
@@ -1124,4 +1126,34 @@ fn the_end_of_a_run_ends_thinking_and_nothing_else() {
     s.apply(SpeechEvent::Speaking, t);
     s.apply(SpeechEvent::AgentIdle, t);
     assert_eq!(s.state(), VoiceState::Speaking);
+}
+
+/// The user coughs over a reply: the highlight waits with the sound, and goes on with it.
+#[test]
+fn a_held_reply_keeps_its_place_on_the_panel() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut s = VoiceStrip::new();
+    s.apply(SpeechEvent::Power(true), t);
+    s.apply(SpeechEvent::NewAnswer, t);
+    s.apply(SpeechEvent::Produced("aaaa bbbb cccc dddd".into()), t);
+    let start = SpeechEvent::SentenceStart {
+        words: 4,
+        ms: 4000,
+        ends: None,
+    };
+    s.apply(start, t);
+    s.apply(SpeechEvent::Speaking, t);
+    assert_eq!(s.spoken_at(t + ms(1100)), 1);
+    s.apply(SpeechEvent::Paused, t + ms(1100));
+    assert_eq!((s.spoken_at(t + ms(3900)), s.is_pacing()), (1, false));
+    assert_ne!(s.status(t), "Interrupted");
+    s.apply(SpeechEvent::Resumed, t + ms(3100));
+    assert_eq!(s.spoken_at(t + ms(3900)), 1);
+    assert_eq!(s.spoken_at(t + ms(4100)), 2);
+    assert!(s.is_pacing() && s.answer().iter().all(|word| word.shade != Shade::Mark));
+    s.apply(SpeechEvent::Paused, t + ms(4200));
+    s.apply(SpeechEvent::Interrupted, t + ms(5000));
+    assert_eq!(s.spoken_at(t + ms(9000)), 2);
+    assert!(s.answer().iter().any(|word| word.shade == Shade::Mark));
 }

@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- voice: on speakers a reply no longer interrupts itself or comes back as your words, whatever the headphones setting says; speaking over it pauses it, and a cough lets it go on. Your words are there a second after you stop (2.3 s before), "yes" and "no" are heard, "One moment." comes within a second while the speech server is busy, and a changed voice setting is used at once. After voice ends the agent is told once to answer as text, and a restart keeps voice on (engine/voice-echo-spidair)
 - settings: the Settings tab has a search field at the top ("Search settings", click or `/`; `/session` or `/model` typed there searches too): it finds settings by name, description, value, settings.json key or category, says how many matched, and × or Esc clears it (engine/settings-search-spidair)
 - tests: the survivors of the mutation run of 27 Dec are tested or excluded with a reason: the redactor, rewind, approvals, resume records and the interface's logic (engine/mutation-weekly)
 - send: `spidair send` to a session that is just restarting no longer says that it does not run, and the session no longer misses its messages (engine/send-while-starting)

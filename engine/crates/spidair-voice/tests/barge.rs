@@ -146,6 +146,19 @@ fn vm51_confirm_is_given_once_per_generation() {
     );
 }
 
+/// What interrupted the reply was a cough, and it goes on: the user may still interrupt it.
+#[test]
+fn a_reply_that_goes_on_may_be_interrupted_again() {
+    let mut barge = armed_and_playing();
+    assert!(feed(&mut barge, 0, 8, true, false).is_some());
+    barge.playback_resumed(1);
+    assert!(
+        feed(&mut barge, 10 * FRAME_MS, 7, true, false).is_none(),
+        "it counts anew"
+    );
+    assert!(feed(&mut barge, 17 * FRAME_MS, 1, true, false).is_some());
+}
+
 #[test]
 fn vm51_no_confirm_when_nothing_plays() {
     let mut barge = Barge::new(true);
