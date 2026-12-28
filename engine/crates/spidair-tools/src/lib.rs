@@ -5,6 +5,7 @@
 mod bash;
 mod edit;
 mod edit_diff;
+mod encoding;
 mod escape;
 mod find;
 mod fuzzy;

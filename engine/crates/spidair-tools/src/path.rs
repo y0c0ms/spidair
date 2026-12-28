@@ -19,11 +19,26 @@ pub fn resolve_to_cwd(input: &str, cwd: &Path) -> PathBuf {
 
 /// How a result names the file at `abs` that the argument `input` gave: as it was given, but in full when an `@` at the start
 /// was dropped. The model that meant a folder called `@types` would believe its file is there.
+///
+/// Windows drops the dots and spaces at the end of a file's name: then the name is the one on the disk.
 pub(crate) fn named(input: &str, abs: &Path) -> String {
+    if let Some(real) = name_on_disk(abs).filter(|_| cfg!(windows)) {
+        return format!(
+            "{} (Windows drops the dots and spaces at the end of a name)",
+            real.display()
+        );
+    }
     match input.strip_prefix('@') {
         Some(rest) => format!("{} (the @ at the start is dropped; ./@{rest} keeps it)", abs.display()),
         None => input.to_owned(),
     }
+}
+
+/// `path` without the dots and spaces at the end of its name; `None` when it has none.
+fn name_on_disk(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let kept = name.trim_end_matches(['.', ' ']);
+    (kept != name && !kept.is_empty()).then(|| path.with_file_name(kept))
 }
 
 fn home() -> PathBuf {
@@ -104,6 +119,24 @@ mod tests {
         assert_eq!(resolve_to_cwd("x", Path::new("~")), home().join("x"));
         let rel = resolve_to_cwd("x", Path::new("rel"));
         assert_eq!(rel, std::env::current_dir().unwrap().join("rel/x"));
+    }
+
+    #[test]
+    fn windows_drops_the_end_of_a_name() {
+        let on_disk = |name: &str| name_on_disk(&Path::new("d. ").join(name));
+        assert_eq!(on_disk("trail.txt. "), Some(Path::new("d. ").join("trail.txt")));
+        assert_eq!(on_disk("a..txt"), None);
+        assert_eq!(on_disk(" . "), None);
+        let abs = std::env::temp_dir().join("trail.txt. ");
+        let shown = named("trail.txt. ", &abs);
+        if cfg!(windows) {
+            assert!(
+                shown.starts_with(&format!("{} (Windows", abs.with_file_name("trail.txt").display())),
+                "{shown}"
+            );
+        } else {
+            assert_eq!(shown, "trail.txt. ");
+        }
     }
 
     #[test]

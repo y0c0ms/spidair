@@ -84,6 +84,27 @@ pub(super) fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     cmd.head == "rm" && (abbreviated(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
 }
 
+/// The switches of `robocopy` that delete: `/mir` and `/purge` what only the target has, `/move` and `/mov` the source.
+const ROBOCOPY_DELETES: [&str; 4] = ["mir", "purge", "move", "mov"];
+
+fn is_robocopy(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    name == "robocopy" || name == "robocopy.exe"
+}
+
+/// Whether the words hold a `robocopy` that deletes files. `/l` only lists what it would do. Git Bash makes a path of a switch
+/// with one slash, so it is written with two there (`//MIR`).
+fn robocopy_deletes<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
+    let switches: Vec<String> = words
+        .into_iter()
+        .skip_while(|word| !is_robocopy(word))
+        .filter(|word| word.starts_with('/'))
+        .map(|word| word.trim_start_matches('/').to_ascii_lowercase())
+        .collect();
+    let has = |switch: &str| switches.iter().any(|word| word == switch);
+    ROBOCOPY_DELETES.iter().any(|switch| has(switch)) && !has("l")
+}
+
 /// `powershell` and `pwsh`: a recursive `Remove-Item` in one statement of the script, or a script given encoded.
 pub(super) fn powershell(args: &[String]) -> Check {
     let script = args.join(" ").to_ascii_lowercase();
@@ -102,6 +123,10 @@ pub(super) fn powershell(args: &[String]) -> Check {
         words.iter().any(|w| PS_REMOVERS.contains(w)) && words.iter().any(recurse)
     });
     when(encoded || removes, "rm.powershell-recursive")?;
+    let copies = script
+        .split([';', '\n', '|', '&'])
+        .any(|statement| robocopy_deletes(statement.split(|c: char| c.is_whitespace() || "{}()\"'".contains(c))));
+    when(copies, "rm.robocopy-delete")?;
     let formats = script
         .split(|c: char| c.is_whitespace() || ";|&{}()\"'".contains(c))
         .any(|w| PS_FORMATTERS.contains(&w));
@@ -125,6 +150,8 @@ pub(super) fn cmd_script(args: &[String]) -> Option<String> {
 pub(super) fn cmd_exe(script: &str) -> Check {
     let script = script.replace('^', "").to_ascii_lowercase();
     for statement in script.split(['&', '|', '\n']) {
+        let words = statement.split(|c: char| c.is_whitespace() || "()@\"".contains(c));
+        when(robocopy_deletes(words), "rm.robocopy-delete")?;
         let mut remover = false;
         let mut format = false;
         for word in statement.split(|c: char| c.is_whitespace() || "()@\"',;=".contains(c)) {
@@ -160,6 +187,10 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
         "cp" => when(pos.last().is_some_and(|t| is_device(t)), "redirect.block-device"),
         h if (h.starts_with("mk") && h.contains("fs")) || FORMATTERS.contains(&h) => when(to_device, "mkfs.device"),
         "shred" => Err("shred.target".into()),
+        head if is_robocopy(head) => {
+            let words = std::iter::once(head).chain(cmd.args.iter().map(String::as_str));
+            when(robocopy_deletes(words), "rm.robocopy-delete")
+        }
         _ => Ok(()),
     }
 }

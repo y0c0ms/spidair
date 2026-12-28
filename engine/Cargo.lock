@@ -5369,6 +5369,7 @@ name = "spidair-tools"
 version = "0.2.12"
 dependencies = [
  "base64 0.23.1",
+ "encoding_rs",
  "globset",
  "grep-regex",
  "grep-searcher",

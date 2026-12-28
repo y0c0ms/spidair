@@ -13,7 +13,7 @@ use spidair_types::{
 
 use crate::escape::escape_control_chars;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, Truncation, format_size, truncate_head};
-use crate::{Body, check_cancel, finish, io_text, parse_args, path};
+use crate::{Body, check_cancel, encoding, finish, io_text, parse_args, path};
 
 /// Reads files.
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,11 +88,18 @@ fn read(args: &ReadArgs, ctx: &ToolContext) -> Body {
         let bytes = std::fs::read(&abs).map_err(Error::Io)?;
         return Ok(Ok(image_output(mime, &bytes)));
     }
+    let utf16 = encoding::utf16_of(&head);
+    // A file with a NUL is no text in a code page.
+    let page = !head.contains(&0);
     let file = std::io::Cursor::new(head).chain(file);
+    let file: Box<dyn Read> = match utf16 {
+        Some(kind) => Box::new(encoding::Decoded::new(file, kind)),
+        None => Box::new(file),
+    };
     // Offset is 1-indexed; 0 and missing mean the start.
     let start = args.offset.map_or(0, |o| (o.trunc() - 1.0).max(0.0) as usize);
     let limit = args.limit.map(|l| l.trunc().max(0.0) as usize);
-    let sel = match select_lines(file, start, limit, &ctx.cancel) {
+    let sel = match select_lines(file, start, limit, page, &ctx.cancel) {
         Ok(sel) => sel,
         Err(Error::Io(e)) => return Ok(Err(io_text(&e, "read", &abs))),
         Err(e) => return Err(e),
@@ -104,7 +111,15 @@ fn read(args: &ReadArgs, ctx: &ToolContext) -> Body {
             sel.total_file_lines
         )));
     }
-    Ok(Ok(text_output(&args.path, start, limit, sel)))
+    let encoding = match utf16 {
+        Some(kind) => Some(kind.name()),
+        None => sel.in_code_page.then_some("Windows-1252"),
+    };
+    let mut out = text_output(&args.path, start, limit, sel);
+    if let Some((name, ContentBlock::Text(text))) = encoding.zip(out.content.first_mut()) {
+        text.text.push_str(&encoding::note(name));
+    }
+    Ok(Ok(out))
 }
 
 /// The read body with control characters shown as `\xNN`: a failure text too, as Node escapes every read text.
@@ -280,6 +295,8 @@ struct Selection {
     /// Bytes of the first selected line.
     first_line_bytes: usize,
     endings: Endings,
+    /// A selected line is not UTF-8 and was read as Windows-1252.
+    in_code_page: bool,
 }
 
 /// How the lines of the whole file end.
@@ -312,6 +329,19 @@ struct Selector {
     selected_bytes: usize,
     first_line_bytes: usize,
     last_line_empty: bool,
+    page: CodePage,
+}
+
+/// Whether lines that are not UTF-8 are read as Windows-1252.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CodePage {
+    /// The file is no text: they are not.
+    #[default]
+    Never,
+    /// They would be; every line so far is UTF-8.
+    Allowed,
+    /// One was.
+    Used,
 }
 
 impl Selector {
@@ -340,7 +370,15 @@ impl Selector {
             }
             // Storing goes one line past the caps so truncation decides as for the full text.
             let past = self.stored.len() > DEFAULT_MAX_LINES || self.stored_bytes > DEFAULT_MAX_BYTES;
-            let text = String::from_utf8_lossy(&self.current).into_owned();
+            // Of a line that was not stored to its end the last character may be cut.
+            let whole = self.current.len() == self.current_bytes;
+            let read = (self.page != CodePage::Never && whole)
+                .then(|| encoding::from_code_page(&self.current))
+                .flatten();
+            if read.is_some() {
+                self.page = CodePage::Used;
+            }
+            let text = read.unwrap_or_else(|| String::from_utf8_lossy(&self.current).into_owned());
             self.stored_bytes += text.len() + usize::from(!self.stored.is_empty());
             self.stored.push(text);
             self.storing_done = past;
@@ -354,9 +392,19 @@ impl Selector {
     }
 }
 
-fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel: &CancelToken) -> Result<Selection> {
+/// `page`: lines that are not UTF-8 are read as Windows-1252.
+fn select_lines(
+    mut file: impl Read,
+    start: usize,
+    limit: Option<usize>,
+    page: bool,
+    cancel: &CancelToken,
+) -> Result<Selection> {
     let end = limit.map_or(usize::MAX, |l| start.saturating_add(l));
-    let mut sel = Selector::default();
+    let mut sel = Selector {
+        page: if page { CodePage::Allowed } else { CodePage::Never },
+        ..Selector::default()
+    };
     let mut line = 0;
     let mut endings = Endings::default();
     // The last byte of the read before: the CR and the LF of a pair may come in two.
@@ -413,6 +461,7 @@ fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel:
         truncation,
         first_line_bytes: sel.first_line_bytes,
         endings,
+        in_code_page: sel.page == CodePage::Used,
     })
 }
 
@@ -496,8 +545,44 @@ mod tests {
         std::fs::write(dir.path().join("w.txt"), "\u{feff}a\r\nb\r\n").unwrap();
         let out = run(dir.path(), json!({"path": "w.txt"})).await;
         assert_eq!(text(&out), "\u{feff}a\nb\n");
-        std::fs::write(dir.path().join("bad.txt"), b"x\xff\n").unwrap();
-        assert_eq!(text(&run(dir.path(), json!({"path": "bad.txt"})).await), "x\u{fffd}\n");
+    }
+
+    #[tokio::test]
+    async fn a_file_in_another_encoding_is_read_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = async |bytes: &[u8], args: Value| {
+            std::fs::write(dir.path().join("f"), bytes).unwrap();
+            let mut all = json!({"path": "f"});
+            all.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            text(&run(dir.path(), all).await).to_owned()
+        };
+        let note = |name: &str| {
+            format!(
+                "\n\n[The file is {name}, not UTF-8. edit does not change it and write would make it UTF-8: use bash to keep the encoding.]"
+            )
+        };
+        // What `>` of Windows PowerShell 5.1 writes.
+        let utf16: Vec<u8> = "\u{feff}olá €\r\nb\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            read(&utf16, json!({})).await,
+            format!("olá €\nb\n{}", note("UTF-16 LE"))
+        );
+        let more = "\n\n[1 more lines in file. Use offset=3 to continue.]";
+        let second = read(&utf16, json!({"offset": 2, "limit": 1})).await;
+        assert_eq!(second, format!("b{more}{}", note("UTF-16 LE")));
+        // A CSV of Excel. It is said where such a line is shown.
+        let csv = b"nome;valor\r\na\xe7\xe3o;10 \x80\r\n";
+        let shown = read(csv, json!({})).await;
+        assert_eq!(shown, format!("nome;valor\nação;10 €\n{}", note("Windows-1252")));
+        assert!(!read(csv, json!({"limit": 1})).await.contains("Windows-1252"));
+        // No text: a NUL.
+        assert_eq!(read(b"x\0\xff\n", json!({})).await, "x\\x00\u{fffd}\n");
+        // A line too long to show is cut in a character, which makes it no Windows-1252.
+        let long = read("é".repeat(100_000).as_bytes(), json!({})).await;
+        assert!(long.starts_with("[Line 1 is") && !long.contains("Windows"), "{long}");
     }
 
     /// Only the CR of a pair is a line end. The two halves of one may come in two reads: the first read is of 4100 bytes.
@@ -682,7 +767,7 @@ mod tests {
     #[test]
     fn selection_counts_and_cancel() {
         let cancel = CancelToken::new();
-        let sel = select_lines("a\nb\n".as_bytes(), 0, None, &cancel).unwrap();
+        let sel = select_lines("a\nb\n".as_bytes(), 0, None, false, &cancel).unwrap();
         assert_eq!(
             (
                 sel.total_file_lines,
@@ -691,13 +776,13 @@ mod tests {
             ),
             (3, 2, 4)
         );
-        let sel = select_lines("".as_bytes(), 0, None, &cancel).unwrap();
+        let sel = select_lines("".as_bytes(), 0, None, false, &cancel).unwrap();
         assert_eq!((sel.total_file_lines, sel.truncation.total_lines), (1, 0));
-        let sel = select_lines("a\nbb\nc".as_bytes(), 1, Some(1), &cancel).unwrap();
+        let sel = select_lines("a\nbb\nc".as_bytes(), 1, Some(1), false, &cancel).unwrap();
         assert_eq!((sel.truncation.content.as_str(), sel.truncation.total_bytes), ("bb", 2));
         cancel.cancel();
         assert!(matches!(
-            select_lines("a".as_bytes(), 0, None, &cancel),
+            select_lines("a".as_bytes(), 0, None, false, &cancel),
             Err(Error::Aborted)
         ));
     }
@@ -729,7 +814,7 @@ mod tests {
     fn an_interrupted_read_goes_on_and_a_failed_one_is_an_error() {
         let select = |error: std::io::ErrorKind| {
             let steps = Steps([Ok(b"a\nb".as_slice()), Err(error.into()), Ok(b"c\n")].into());
-            select_lines(steps, 0, None, &CancelToken::new()).map(|sel| sel.truncation.content)
+            select_lines(steps, 0, None, false, &CancelToken::new()).map(|sel| sel.truncation.content)
         };
         assert_eq!(select(std::io::ErrorKind::Interrupted).unwrap(), "a\nbc\n");
         assert!(matches!(select(std::io::ErrorKind::TimedOut), Err(Error::Io(_))));

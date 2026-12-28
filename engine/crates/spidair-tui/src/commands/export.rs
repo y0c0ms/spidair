@@ -17,8 +17,8 @@ fn run(args: &str, _data: &CommandData) -> CommandOutcome {
     CommandOutcome::Send(AppCommand::Export(path_argument(args)))
 }
 
-/// Pi's path argument: the contents of a quoted path (up to its closing quote; no closing quote gives none), else the
-/// first word. Empty when there is no path.
+/// The path argument: the contents of a quoted path (up to its closing quote; no closing quote gives none), else all of the
+/// text. Pi takes the first word of it, and `/export my notes.html` wrote a file `my`. Empty when there is no path.
 fn path_argument(args: &str) -> String {
     let args = args.trim_start();
     match args.chars().next() {
@@ -27,7 +27,7 @@ fn path_argument(args: &str) -> String {
             rest.find(quote)
                 .map_or_else(String::new, |end| slice_or_empty(rest, ..end).to_owned())
         }
-        _ => args.split_whitespace().next().unwrap_or_default().to_owned(),
+        _ => args.trim_end().to_owned(),
     }
 }
 
@@ -36,11 +36,11 @@ mod tests {
     use super::path_argument;
 
     #[test]
-    fn the_path_is_the_first_word_or_a_quoted_span() {
+    fn the_path_is_the_whole_text_or_a_quoted_span() {
         assert_eq!(path_argument(""), "");
         assert_eq!(path_argument("   "), "");
         assert_eq!(path_argument("out.html"), "out.html");
-        assert_eq!(path_argument("  out.jsonl  extra words"), "out.jsonl");
+        assert_eq!(path_argument("  out \u{e7}\u{e3}o.html "), "out \u{e7}\u{e3}o.html");
         assert_eq!(path_argument("\"my notes/out.html\" tail"), "my notes/out.html");
         assert_eq!(path_argument("'single quoted.jsonl'"), "single quoted.jsonl");
         assert_eq!(
