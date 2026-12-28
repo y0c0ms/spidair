@@ -141,3 +141,33 @@ fn a_here_document_that_no_shell_reads_is_no_script() {
         ("bash; cat <<'E'\ngit reset --hard\nE", None),
     ]);
 }
+
+/// Commands that run commands, thousands of them in each other, and long texts: the guard answers, and it does not take the program
+/// down. Each of these ended the process, or took gigabytes or a minute.
+#[test]
+fn a_very_long_or_deep_command_is_asked_about_or_refused() {
+    let asked = Some("shell.unparsed");
+    let deep = Some("shell.too-deep");
+    let times = |text: &str, n: usize| format!("{}git reset --hard", text.repeat(n));
+    for (cmd, want) in [
+        (times("xargs ", 7), deep),
+        (times("xargs ", 20_000), deep),
+        (times("find . -exec ", 10_000), deep),
+        (times("sudo ", 20_000), HARD),
+        (times("env -C x ", 6), HARD),
+        (times("a && ", 1999), HARD),
+        (times("a && ", 2000), asked),
+        (times("a && ", 20_000), asked),
+        (times("a=b\n", 20_000), asked),
+        (times("cd x; ", 20_000), asked),
+        (format!("bash <<'E'\n{}E", "echo a\n".repeat(2001)), asked),
+        (format!("pkill -f '{}'", "(a|b)*".repeat(20_000)), asked),
+        (format!("pkill -f '{}'", "x".repeat(1001)), asked),
+        (format!("pkill -f '{}'", "x".repeat(1000)), Some("kill.self-match")),
+        (format!("cat > f <<'E'\n{}E", "git reset --hard\n".repeat(10_000)), None),
+        (format!("rm -rf {}", "dist ".repeat(10_000)), None),
+        (format!("echo '{}'", "a".repeat(300_000)), asked),
+    ] {
+        assert_eq!(rule(&cmd), want, "{} bytes: {}", cmd.len(), &cmd[..40]);
+    }
+}

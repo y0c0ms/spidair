@@ -24,8 +24,9 @@ pub use script::{
     Kind, Piece, Pipeline, Place, Redirect, Script, Stage, Substitution, SubstitutionKind, Target, Unreadable, Word,
 };
 
-/// Longest command line that is read. A longer one is [`Unreadable`]: the parse of a hostile text can take very long.
-pub const MAX_LEN: usize = 1 << 20;
+/// Longest command line that is read. A longer one is [`Unreadable`]: some texts take a time that grows with the square of their
+/// length. The longest command of the session files has 56 KB (December 2026).
+pub const MAX_LEN: usize = 1 << 18;
 
 /// How the text is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

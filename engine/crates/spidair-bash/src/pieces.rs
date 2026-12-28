@@ -380,18 +380,19 @@ impl Walker<'_> {
 
 /// Takes the command substitutions out of `text`, the text of `node`: they have quotes of their own.
 fn without_substitutions(node: Node<'_>, text: &str) -> String {
-    fn collect(node: Node<'_>, out: &mut Vec<Range<usize>>) {
+    // Without a call for each level: arithmetic can be nested deeper than the stack goes.
+    let (mut inside, mut open) = (Vec::new(), vec![node]);
+    while let Some(node) = open.pop() {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "command_substitution" {
-                out.push(child.byte_range());
+                inside.push(child.byte_range());
             } else {
-                collect(child, out);
+                open.push(child);
             }
         }
     }
-    let mut inside = Vec::new();
-    collect(node, &mut inside);
+    inside.sort_by_key(|range| range.start);
     let (mut out, mut at) = (String::new(), 0);
     for range in inside {
         let (from, to) = (range.start - node.start_byte(), range.end - node.start_byte());

@@ -30,6 +30,9 @@ pub use rules::{RuleClass, rule_class};
 
 /// Nesting limit for shells inside shells and substitutions; deeper commands are blocked.
 const MAX_DEPTH: usize = 6;
+/// The most commands that are judged for one call, the ones in nested scripts included. Some rules look at the whole line for each
+/// command. No command of the session files comes near it (December 2026).
+const MAX_COMMANDS: usize = 2000;
 /// The rule for a command line that is not surely read as bash reads it: nothing is known about it, so the operator is asked.
 const UNREAD: &str = "shell.unparsed";
 /// Names of stdin as a file: `source /dev/stdin <<< "..."` runs the text.
@@ -170,6 +173,14 @@ impl From<&'static str> for Blocked {
             target: None,
             also: Vec::new(),
         }
+    }
+}
+
+/// The block of a text that cannot be judged because it holds `what`.
+fn unread(what: &dyn std::fmt::Display) -> Blocked {
+    Blocked {
+        detail: Some(format!("It holds {what}.")),
+        ..UNREAD.into()
     }
 }
 
@@ -629,6 +640,8 @@ struct Shell<'a> {
     /// Where the shells of the line in hand run that got no text of their own: the here-document of a group around them is
     /// their script.
     waiting: Vec<Dirs>,
+    /// The commands judged so far (see [`MAX_COMMANDS`]).
+    judged: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -660,6 +673,7 @@ impl<'a> Shell<'a> {
             captured: false,
             inherited: secret::Vars::new(),
             waiting: Vec::new(),
+            judged: 0,
         }
     }
 
@@ -741,16 +755,17 @@ impl<'a> Shell<'a> {
     /// Checks a command line. `literal`: this line is a quoted string of interpreter code (see [`Shell::interpreter`]).
     /// A broken rule is collected and the rest is checked too; `Err` is a line that cannot be checked at all.
     fn command(&mut self, src: &str, depth: usize, literal: bool) -> Check {
-        let parsed = split::parse(src).map_err(|unread| Blocked {
-            detail: Some(format!("It holds {unread}.")),
-            ..UNREAD.into()
-        })?;
+        let parsed = split::parse(src).map_err(|what| unread(&what))?;
         self.line(&parsed, depth, literal)
     }
 
     /// [`Shell::command`] for a line that is read already.
     fn line(&mut self, parsed: &split::Line, depth: usize, literal: bool) -> Check {
         when(depth > MAX_DEPTH, "shell.too-deep")?;
+        self.judged += parsed.stages().count();
+        if self.judged > MAX_COMMANDS {
+            return Err(unread(&format!("more than {MAX_COMMANDS} commands")));
+        }
         // A shell inside `| { ...; }` or `>(...)` reads what the pipe brings.
         let mut fed = parsed
             .pipelines
@@ -942,6 +957,8 @@ impl<'a> Shell<'a> {
 
     /// Checks one simple command and the commands it runs.
     fn run(&mut self, cmd: &Cmd<'_>, depth: usize, line: &Line<'_>) -> Check {
+        // `xargs`, `find -exec` and their like run commands without a line of their own.
+        when(depth > MAX_DEPTH, "shell.too-deep")?;
         when(self.cx.child && suite::unfiltered(cmd), "test.unfiltered-suite")?;
         if let Some(dir) = cmd.dir {
             // `env -C DIR` moves this command only, and does not run it when it cannot.

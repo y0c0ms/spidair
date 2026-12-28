@@ -551,3 +551,67 @@ fn the_limits_are_where_they_are_said() {
     assert_eq!(deepest, 62);
     assert_eq!(nested(deepest + 1).unwrap_err().what, "commands nested too deeply");
 }
+
+/// Not one level of the text may take a piece of the stack: a text that ends the guard ends the whole program.
+#[test]
+fn a_long_chain_and_a_deep_nesting_do_not_use_up_the_stack() {
+    let chain = |operator: &str| parse(&format!("{}x", format!("a {operator} ").repeat(20_000)));
+    for operator in ["&&", "||", ";", "|", "&&\n"] {
+        let stages = chain(operator).map(|read| read.pipelines.iter().map(|pipeline| pipeline.stages.len()).sum());
+        assert_eq!(stages, Ok(20_001), "{operator}");
+    }
+    let last = |source: &str| parse(source).unwrap().pipelines.pop().unwrap().place;
+    assert!(last("a || b && c").after_success && last("a && b || c").after_failure);
+    assert!(!last("a && b; c").after_success && !last("a && b\nc").after_success);
+    let deep = |open: &str, close: &str| parse(&format!("echo {}1{}", open.repeat(20_000), close.repeat(20_000)));
+    for (open, close) in [
+        ("$((", "))"),
+        ("${a:-", "}"),
+        ("$(", ")"),
+        ("\"${a:-", "}\""),
+        ("<(", ")"),
+    ] {
+        assert!(deep(open, close).is_err(), "{open}");
+    }
+    let sum = format!("{}1", "1+".repeat(20_000));
+    for text in [
+        format!("echo $(({sum}))"),
+        format!("(({sum}))"),
+        format!("echo $(({}1{}))", "(".repeat(20_000), ")".repeat(20_000)),
+    ] {
+        assert_eq!(parse(&text).unwrap_err().what, "an expression nested too deeply");
+    }
+    for word in ["! ", "time ", "( ", "{ ", "if ", "[[ ( "] {
+        assert!(
+            parse(&format!("{}x", word.repeat(20_000))).is_err() || word == "time ",
+            "{word}"
+        );
+    }
+}
+
+/// The scanner of the parser looked up each of these in a table that ends at U+00FF.
+#[test]
+fn a_character_with_a_high_number_does_not_end_the_program() {
+    for icon in [
+        '\u{E9}',
+        '\u{4E2D}',
+        '\u{1F389}',
+        '\u{50000}',
+        '\u{F05A9}',
+        '\u{10FE24}',
+    ] {
+        for text in [
+            format!("a {{{icon} b"),
+            format!("a {{{icon}"),
+            format!("a {{1..{icon}}} b"),
+            format!("a \"{{{icon}\" b"),
+        ] {
+            let read = parse(&text).unwrap_or_else(|unread| panic!("{text}: {unread}"));
+            assert!(script(&read).contains(icon), "{text}: the character is kept");
+        }
+        let text = format!("cat <<E\nformat = {{{icon} }}\nE\necho {icon}{{{icon}");
+        assert_eq!(parse(&text).map(|read| read.pipelines.len()), Ok(2), "{text}");
+    }
+    // To bash it is no letter: this is no assignment.
+    assert_eq!(parse("\u{E9}=1 a").unwrap().pipelines[0].stages[0].words.len(), 2);
+}

@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 const RULE: &str = "kill.self-match";
 /// Most processes named in one message.
 const LISTED: usize = 3;
+/// Longest pattern that is tried. The memory a regex takes for a search grows with the square of its length.
+const MAX_PATTERN: usize = 1000;
 /// Longest command line shown in a message.
 const SHOWN: usize = 60;
 
@@ -194,6 +196,9 @@ pub(super) fn pipe(cmd: &Cmd<'_>, next: Option<&Cmd<'_>>, typed: &str) -> Check 
 
 /// Blocks when the pattern matches the command itself, or a process of this session that the kill would hit.
 fn matches(t: &Target, typed: &str) -> Check {
+    if t.source.len() > MAX_PATTERN {
+        return Err(super::unread(&"a very long pattern"));
+    }
     // An invalid regex makes pkill refuse, so nothing is killed.
     let Ok(re) = Regex::new(&t.source) else { return Ok(()) };
     if t.typed && re.is_match(typed) {
