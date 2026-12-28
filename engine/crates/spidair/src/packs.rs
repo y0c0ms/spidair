@@ -59,13 +59,22 @@ pub(crate) fn switch(pack: &str, on: bool) -> Result<String, String> {
     if on && pack == ext_pdf::PACK {
         let note = match ext_pdf::worker::helper_path() {
             Some(path) => format!("helper: {}", path.display()),
-            None => {
-                "the spidair-pdf helper is not next to spidair: build it with cargo build -p spidair-pdf".to_owned()
-            }
+            None => missing_helper(crate::build_identity::is_dev_build()),
         };
         line = format!("{line}\n{note}");
     }
     Ok(line)
+}
+
+/// What to do about a PDF helper that is not there: a release has it in its archive (an update made by 0.2.11 leaves it out), a
+/// development build builds it.
+fn missing_helper(dev_build: bool) -> String {
+    let get_it = if dev_build {
+        "build it with cargo build -p spidair-pdf".to_owned()
+    } else {
+        format!("get it with `spidair update --to {}`", env!("CARGO_PKG_VERSION"))
+    };
+    format!("the PDF helper (spidair-pdf) is not next to spidair: {get_it}")
 }
 
 /// Turns `pack` on or off in the settings file at `path`, keeping the other keys. Returns whether the file changed.
@@ -84,6 +93,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_missing_pdf_helper_names_the_command_that_gets_it() {
+        let release = missing_helper(false);
+        assert!(
+            release.ends_with(&format!(
+                "get it with `spidair update --to {}`",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{release}"
+        );
+        let built = missing_helper(true);
+        assert!(built.ends_with("build it with cargo build -p spidair-pdf"), "{built}");
+    }
 
     #[test]
     fn a_pack_is_off_until_it_is_listed() {

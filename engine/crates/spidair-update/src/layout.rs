@@ -162,6 +162,15 @@ impl Layout {
         self.binary(version).is_file()
     }
 
+    /// The helper programs (PDF, voice) that are not beside the engine of `version`, by file name.
+    pub(crate) fn missing_helpers(&self, version: &Version) -> Vec<&'static str> {
+        let dir = self.version_dir(version);
+        [helper_binary_name(), voice_helper_binary_name()]
+            .into_iter()
+            .filter(|name| !dir.join(name).is_file())
+            .collect()
+    }
+
     /// Makes `version` active, atomically, and makes the old active version the rollback target. Returns the version
     /// that was active before (equal to `version` when it already was).
     ///
