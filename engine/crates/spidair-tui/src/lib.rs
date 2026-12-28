@@ -25,6 +25,7 @@ pub mod git_status;
 mod highlight;
 pub mod keyboard;
 pub mod keys;
+mod links;
 pub mod markdown;
 pub mod overlay;
 pub mod panel;

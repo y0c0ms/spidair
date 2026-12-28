@@ -84,6 +84,11 @@ fn render_with(
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     for (event, range) in Parser::new_ext(md, options).into_offset_iter() {
+        // `C:\Users\me\.config`: to Markdown `\.` is a full stop, and the path would lose its backslash.
+        let escaped = slice_or_empty(md, ..range.start).ends_with('\\');
+        if escaped && matches!(&event, Event::Text(text) if !text.starts_with('\\')) && r.in_windows_path() {
+            r.text("\\", r.style());
+        }
         r.event(event, slice_or_empty(md, range));
     }
     r.flush();
@@ -442,6 +447,24 @@ impl Renderer<'_> {
     /// Pushes inline text. A tab is three columns (as in code), so a row never overflows its width.
     fn text(&mut self, text: &str, style: Style) {
         self.spans.push(Span::styled(text.replace('\t', "   "), style));
+    }
+
+    /// Whether the text so far ends in a path from a Windows drive (`C:\Users`).
+    fn in_windows_path(&self) -> bool {
+        let mut word: Vec<char> = Vec::new();
+        for c in self.spans.iter().rev().flat_map(|span| span.content.chars().rev()) {
+            if c.is_whitespace() {
+                break;
+            }
+            word.push(c);
+        }
+        // Backwards: `:C` at the end so far or behind a backslash, with no other letter in front of the drive's.
+        let drive = |at: usize| {
+            word.get(at + 1).is_some_and(char::is_ascii_alphabetic)
+                && word.get(at + 2).is_none_or(|c| !c.is_alphanumeric())
+                && at.checked_sub(1).is_none_or(|next| word[next] == '\\')
+        };
+        self.code.is_none() && word.iter().rposition(|c| *c == ':').is_some_and(drive)
     }
 
     fn prefix_width(&self) -> usize {

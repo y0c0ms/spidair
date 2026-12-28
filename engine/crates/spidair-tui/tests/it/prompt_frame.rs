@@ -20,8 +20,8 @@ use spidair_tui::Component;
 use spidair_tui::editor::{Chrome, Editor, EditorFrame, FrameItem, FrameSegment};
 use spidair_tui::prompt_frame::icons::{Glyphs, IconMode, glyphs, parse_icon_mode};
 use spidair_tui::prompt_frame::{
-    Borders, Context, FrameInput, Hint, Latest, ModelState, QUIT_HINT, SCROLL_HINT, StateName, Swarm, Timing, Working,
-    borders,
+    Borders, Context, FrameInput, Hint, LINK_HINT, LINKS_HINT, Latest, LinkNote, ModelState, QUIT_HINT, SCROLL_HINT,
+    StateName, Swarm, Timing, Working, borders,
 };
 use spidair_tui::theme::{Theme, Token};
 
@@ -108,6 +108,7 @@ fn frame_input(v: &Value) -> FrameInput {
         scrolled_up: bool_of(v, "scrolledUp"),
         stop_armed: false,
         in_browser: false,
+        link: None,
         keys_owner: match (bool_of(v, "paneKeys"), bool_of(v, "sideKeys")) {
             (true, _) => Some("editor".to_owned()),
             (false, true) => Some("side panel".to_owned()),
@@ -401,6 +402,7 @@ fn plain_input(model: &str) -> FrameInput {
         stop_armed: false,
         keys_owner: None,
         in_browser: false,
+        link: None,
         feedback: false,
         quit_armed: false,
         usage: None,
@@ -566,4 +568,71 @@ fn jobs_segment_in_the_bottom_row() {
             assert_snapshot!(format!("jobs-{jobs}-{width}"), bottom);
         }
     }
+}
+
+/// The text of the items of a border, one string each.
+fn item_texts(items: &[FrameItem]) -> Vec<String> {
+    let text = |item: &FrameItem| item.segments.iter().map(|segment| segment.text.as_str()).collect();
+    items.iter().map(text).collect()
+}
+
+#[test]
+fn a_link_says_where_it_leads_in_place_of_the_items() {
+    let g = glyphs(parse_icon_mode("unicode"));
+    let mut input = plain_input("m");
+    input.link = Some(LinkNote {
+        verb: "open",
+        path: "/home/me/src/net/client.rs:42".into(),
+        step: None,
+    });
+    let b = borders(&input, 120, g);
+    assert_eq!(item_texts(&b.top), ["open /home/me/src/net/client.rs:42"]);
+    assert_eq!(b.hint, Some(LINK_HINT));
+    assert_eq!(b.bottom, borders(&plain_input("m"), 120, g).bottom, "the bottom stays");
+
+    // The keys are on it: which one, and what they do.
+    if let Some(link) = &mut input.link {
+        link.step = Some((2, 11));
+    }
+    input.keys_owner = Some("links".into());
+    let b = borders(&input, 120, g);
+    assert_eq!(item_texts(&b.top), ["link 2/11", "open /home/me/src/net/client.rs:42"]);
+    assert_eq!(b.hint, Some(LINKS_HINT));
+    // The session that is not saved is said here too, and Ctrl+C is answered.
+    input.not_saved = true;
+    input.quit_armed = true;
+    let b = borders(&input, 120, g);
+    assert_eq!(
+        item_texts(&b.top),
+        ["NOT SAVED", "link 2/11", "open /home/me/src/net/client.rs:42"]
+    );
+    assert_eq!(b.hint, Some(QUIT_HINT));
+}
+
+#[test]
+fn a_long_link_loses_its_verb_then_its_start_and_always_fits() {
+    let g = glyphs(parse_icon_mode("unicode"));
+    let mut input = plain_input("m");
+    let path = "src/net/client.rs:42";
+    input.link = Some(LinkNote {
+        verb: "open",
+        path: path.into(),
+        step: Some((1, 2)),
+    });
+    let last = |width: u16| {
+        let b = borders(&input, width, g);
+        let hint = b.hint.as_ref().map_or(0, |hint| hint.text.chars().count());
+        let used = content_width(&b.top) + i64::try_from(hint).unwrap_or(0);
+        assert!(used <= i64::from(width) - FRAME_COLS, "{width}: {:?}", b.top);
+        (
+            item_texts(&b.top).pop().unwrap_or_default(),
+            i64::from(width) - FRAME_COLS - used,
+        )
+    };
+    // 5 of the frame, 19 of the hint, 8 of `link 1/2` and 3 between the items leave the rest to the path.
+    assert_eq!(last(60), (format!("open {path}"), 0));
+    assert_eq!(last(59), (path.to_owned(), 4));
+    assert_eq!(last(55), (path.to_owned(), 0));
+    assert_eq!(last(54), ("…c/net/client.rs:42".to_owned(), 0));
+    assert_eq!(last(45).0, "…ent.rs:42");
 }

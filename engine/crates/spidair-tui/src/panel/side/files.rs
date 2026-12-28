@@ -67,6 +67,7 @@ mod mouse;
 mod names;
 mod path;
 mod query;
+mod reveal;
 pub mod roots;
 
 /// Messages one pump takes before it gives the frame back (the channels are the workers' to fill).
@@ -282,6 +283,8 @@ pub struct FilesView {
     sign_due: bool,
     /// The same for the frame that says the folder does not answer (see [`FilesView::does_not_answer`]).
     silence_due: bool,
+    /// The path to select once its row is there (see [`FilesView::reveal`]).
+    wanted: Option<PathBuf>,
     /// The row of the last left press, which selected it: a second press on the same row opens it.
     pressed: Option<usize>,
     /// The paths of the edit and write calls in flight, by call id, until each call ends.
@@ -437,6 +440,7 @@ impl FilesView {
             loading_since: Instant::now(),
             sign_due: false,
             silence_due: false,
+            wanted: None,
             pressed: None,
             edits: HashMap::new(),
             request: None,
@@ -798,6 +802,7 @@ impl FilesView {
         self.read_error = None;
         self.focus = Focus::None;
         self.menu = None;
+        self.wanted = None;
         self.rows.clear();
         self.marks = Marks::default();
         self.reload();
@@ -1008,6 +1013,7 @@ impl FilesView {
             self.selected = at;
             self.follow = true;
         }
+        self.wanted = None;
         self.pressed = None;
     }
 
@@ -1591,6 +1597,7 @@ impl FilesView {
         if fresh && self.listing.has_up() && self.showing() == Showing::Tree {
             self.selected = self.selected.max(1).min(self.rows.len().saturating_sub(1));
         }
+        self.select_wanted();
     }
 }
 

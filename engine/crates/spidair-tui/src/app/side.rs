@@ -336,6 +336,24 @@ impl App {
         self.save_side_layout();
     }
 
+    /// Shows `path` in the Files tab, selected: what a link of the conversation leads to. With `keys` the tab takes the keys
+    /// (nothing else shows the path), else it only opens beside the main area.
+    pub(super) fn reveal_in_files(&mut self, path: &Path, folder: bool, keys: bool) {
+        let before = self.side.current_id();
+        if keys {
+            self.side.focus_view("files");
+        } else {
+            self.side.set_collapsed(false);
+            self.side.select("files");
+        }
+        self.after_view_change(before);
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.reveal(path, folder);
+        }
+        self.save_side_layout();
+        self.dirty = true;
+    }
+
     /// The side panel: its views, the one shown, the focus and the width.
     pub fn side(&self) -> &SidePanel {
         &self.side
@@ -528,6 +546,7 @@ impl App {
             return;
         }
         files.files_written();
+        self.links.files_changed();
         self.mark_moved_files();
     }
 
@@ -539,6 +558,7 @@ impl App {
             return;
         }
         self.refresh_git();
+        self.links.files_changed();
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.files_written();
         }
@@ -672,6 +692,7 @@ impl App {
     /// The terminal has lost its pictures (another program had the screen): the side views forget what they sent, so the next
     /// frame sends it again.
     pub(super) fn resend_pictures(&mut self) {
+        self.links.forget_moves();
         if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
             diagrams.hide_images();
         }

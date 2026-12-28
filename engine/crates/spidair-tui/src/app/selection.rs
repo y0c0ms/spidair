@@ -236,20 +236,20 @@ impl App {
     }
 
     /// A release: a drag that covered text is copied and its highlight stays until the next press. A click selects
-    /// nothing (in the side panel the view takes the click, see `panel_click`).
-    pub(super) fn select_release(&mut self, now: Instant) {
+    /// nothing (in the side panel the view takes the click, see `panel_click`): true for one.
+    pub(super) fn select_release(&mut self, now: Instant) -> bool {
         let Some(sel) = self.selection else {
-            return;
+            return false;
         };
         if sel.anchor == sel.focus {
             self.selection = None;
-            return;
+            return true;
         }
         let text = self.selected_text(&sel);
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.copy(&text, now);
         }
-        self.copy(&text, now);
+        false
     }
 
     /// Clamps the column of `column` to the pane and makes it relative to the pane's left edge. The prompt's points
@@ -381,6 +381,11 @@ impl App {
         for cell in self.editor.selection_cells(self.input_area, (s.0, s.1), (e.0, e.1)) {
             buf.set_style(cell, style);
         }
+    }
+
+    /// Queues `bytes` for the terminal: they are written after the next frame.
+    pub(super) fn queue_terminal_bytes(&mut self, bytes: &[u8]) {
+        self.clipboard.pending.extend_from_slice(bytes);
     }
 
     /// Takes the terminal sequences queued since the last call (the clipboard's OSC 52): the terminal writes them

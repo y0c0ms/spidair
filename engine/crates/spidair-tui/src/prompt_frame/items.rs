@@ -1,9 +1,9 @@
 //! The items of the prompt frame's two borders, in Node's order. Port of the item builders of `format.ts`.
 
-use super::fit::fit_text;
+use super::fit::{content_width, fit_text, fit_text_end};
 use super::format::{context_color, fmt_cost, fmt_elapsed, fmt_rate, fmt_tokens, fmt_ttft, js_round, num};
 use super::icons::Glyphs;
-use super::{FrameInput, StateName};
+use super::{FrameInput, LinkNote, StateName};
 use crate::editor::{FrameItem, FrameSegment};
 use crate::theme::Token;
 
@@ -178,10 +178,7 @@ pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>)
         .map(|owner| item(0, vec![seg(format!("keys: {owner}"), Token::Accent, true)]))
         .into_iter()
         .collect();
-    // Never dropped either: whoever looks away from the notice must still learn that the conversation is not kept.
-    if input.not_saved {
-        items.push(item(0, vec![seg("NOT SAVED", Token::Error, true)]));
-    }
+    items.extend(not_saved_item(input));
     items.push(model_item(input, g, name_max));
     items.extend(state_items(input, g));
     items.extend(wait_note_item(input));
@@ -189,6 +186,32 @@ pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>)
     items.extend(branch_items(input, g));
     items.push(cost_item(input));
     items
+}
+
+/// The top border while the pointer or the keys are on a link: which one the keys are on, and where it leads. The end of a path
+/// tells it from its neighbours, so a long one loses its start, and the verb before that.
+pub(super) fn link_items(input: &FrameInput, link: &LinkNote, budget: i64, g: &Glyphs) -> Vec<FrameItem> {
+    let mut items: Vec<FrameItem> = not_saved_item(input).into_iter().collect();
+    if let Some((at, of)) = link.step {
+        items.push(item(0, vec![seg(format!("link {at}/{of}"), Token::Accent, true)]));
+    }
+    // What is left for the path, behind the separator of the items in front of it.
+    items.push(item(0, Vec::new()));
+    let room = usize::try_from(budget - content_width(&items)).unwrap_or(0);
+    items.pop();
+    let verb = format!("{} ", link.verb);
+    let whole = verb.chars().count() + link.path.chars().count() <= room;
+    let path = seg(fit_text_end(&link.path, room, g.ellipsis), Token::MdLink, false);
+    let verb = whole.then(|| seg(verb, Token::Muted, false));
+    items.push(item(0, verb.into_iter().chain([path]).collect()));
+    items
+}
+
+/// The session is not kept: never dropped, so whoever looks away from the notice still learns it.
+fn not_saved_item(input: &FrameInput) -> Option<FrameItem> {
+    input
+        .not_saved
+        .then(|| item(0, vec![seg("NOT SAVED", Token::Error, true)]))
 }
 
 /// Context percent of the bottom row, labelled with the context symbol so it is not taken for the cache hit rate.

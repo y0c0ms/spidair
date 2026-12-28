@@ -35,6 +35,7 @@ impl App {
         let owner = self.key_owner();
         let elsewhere = owner.is_some();
         self.prompt.set_keys_owner(owner);
+        self.prompt.set_link_note(self.link_note());
         let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::has_keys);
         self.prompt
             .set_in_browser(browser && self.side.focused() && self.side.current_id() == Some("browser"));
@@ -140,6 +141,7 @@ impl App {
         self.widgets.render_header(header, buf);
         self.draw_tab_strip(strip_row, buf);
         self.paint_main(transcript, buf);
+        self.draw_links(buf);
         let find_cursor = (find_area.height > 0).then(|| self.draw_find(find_area, buf)).flatten();
         self.find_drawn();
         // The collapsed rail stacks the main area's views at its bottom (once a second one has been opened, as the tab
@@ -192,7 +194,7 @@ impl App {
         // The prompt's cursor is only drawn while the prompt has the keys: a caret blinking in a box that types
         // nothing is the clearest sign of where the next key does *not* go (see `sync_prompt_frame`).
         // While the find bar is open, the caret is in its query field, not in the prompt.
-        let keys_elsewhere = find_cursor.is_none() && self.side.focused();
+        let keys_elsewhere = find_cursor.is_none() && (self.side.focused() || self.on_links());
         let cursor = find_cursor.or(cursor);
         Self::place_cursor(frame, cursor, area, overlay_open || boxed || keys_elsewhere);
         self.hide_side_images_unless_shown();

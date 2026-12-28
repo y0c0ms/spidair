@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- conversation: files and folders the agent names are links: a click, or alt+l and Enter, opens them in the main view and the Files tab, `path:42` at that line; a part of a path that fits several files opens the search (engine/path-links-spidair, #117)
 - quit: a program that a command left in the background (`server &`) ends when spidair does, on Windows and on Linux; it went on without anybody knowing. `nohup` or `setsid` keeps it, and so does a program opened for you (`xdg-open`, `start`). After `spidair -p` nothing is left, and on Windows a left program no longer holds its output open, so a script that reads it goes on at once (engine/win-background-ends, #113)
 - command guard: it looks into `ssh host '...'`: a delete of a home folder, the root or a system folder there is asked about, and `git push --force`; nothing else of a remote command is (engine/guard-remote)
 - voice: on speakers a reply no longer interrupts itself or comes back as your words, whatever the headphones setting says; speaking over it pauses it, and a cough lets it go on. Your words are there a second after you stop (2.3 s before), "yes" and "no" are heard, "One moment." comes within a second while the speech server is busy, and a changed voice setting is used at once. After voice ends the agent is told once to answer as text, and a restart keeps voice on (engine/voice-echo-spidair)

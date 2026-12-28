@@ -360,6 +360,12 @@ pub(super) const MAX_OPEN: u64 = 256 * 1024 * 1024;
 pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let failed = |err: io::Error| format!("{}: {err}", path.display());
     let meta = fs::metadata(path).map_err(failed)?;
+    refused(path, &meta)?;
+    fs::read(path).map_err(failed)
+}
+
+/// Why the pane does not open the file at `path`, going by what `meta` says of it.
+fn refused(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
     if !meta.is_file() && !meta.is_dir() {
         return Err(format!("{name}: a pipe or a device, not a file"));
@@ -372,7 +378,27 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
             mib(MAX_OPEN)
         ));
     }
-    fs::read(path).map_err(failed)
+    Ok(())
+}
+
+/// How much of a file says whether it is text.
+const HEAD: u64 = 8 * 1024;
+
+/// Why the pane would not show the file at `path`, without reading it whole: its kind, its size, or that it does not begin
+/// as text.
+pub(crate) fn unshowable(path: &Path) -> Result<(), String> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    let failed = |err: io::Error| format!("{name}: {err}");
+    refused(path, &fs::metadata(path).map_err(failed)?)?;
+    let mut head = Vec::new();
+    let file = fs::File::open(path).map_err(failed)?;
+    io::Read::read_to_end(&mut io::Read::take(file, HEAD), &mut head).map_err(failed)?;
+    // A character cut by the end of the head is no fault.
+    let broken = std::str::from_utf8(&head).is_err_and(|err| err.error_len().is_some());
+    if head.contains(&0) || broken {
+        return Err(format!("{name}: a binary file, not text"));
+    }
+    Ok(())
 }
 
 /// The diff's lines, numbered for the gutter: every hunk header gives the number its `+` and context lines follow.

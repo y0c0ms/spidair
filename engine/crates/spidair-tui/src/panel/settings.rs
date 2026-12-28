@@ -6,7 +6,8 @@
 //! (default `true`) opens a browser view by itself; `panel.widthPct` (20 to 65, default 28) is the side panel's share
 //! of the terminal width; `panel.lowMotion` (default `false`) turns every side-panel animation off;
 //! `panel.wheelLines` and `panel.wheelRows` (1 to 10, default 1) are how far one wheel event scrolls a text view and a
-//! list (see [`Wheel`]); `panel.gitGraph` (`image` or `text`, default `image`) is the [`GitGraph`] of the Git tab's commit
+//! list (see [`Wheel`]); `panel.linkHover` (default `false`) lights a link of the conversation under the pointer, for which the
+//! terminal has to report every move of the mouse; `panel.gitGraph` (`image` or `text`, default `image`) is the [`GitGraph`] of the Git tab's commit
 //! column, where `image` falls back to the text lanes on a terminal without kitty or sixel pictures. Unknown keys are ignored. An invalid value is an error that names its key, so the caller can
 //! tell the user what to fix.
 
@@ -40,6 +41,7 @@ impl GitGraph {
 
 /// The panel settings (defaults when the block or a key is absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches of the settings file")]
 pub struct PanelSettings {
     /// Viewer column cap in percent of the terminal width; 1 to 100.
     pub max_width_pct: u16,
@@ -58,6 +60,9 @@ pub struct PanelSettings {
     pub wheel: Wheel,
     /// The Git tab's commit column (`panel.gitGraph`).
     pub git_graph: GitGraph,
+    /// Light a link of the conversation under the pointer (`panel.linkHover`). Off by default: the terminal then reports every
+    /// move of the mouse while a link is on the screen, and each wakes the app.
+    pub link_hover: bool,
 }
 
 impl Default for PanelSettings {
@@ -71,6 +76,7 @@ impl Default for PanelSettings {
             low_motion: false,
             wheel: Wheel::default(),
             git_graph: GitGraph::default(),
+            link_hover: false,
         }
     }
 }
@@ -202,12 +208,20 @@ impl PanelSettings {
                 reason: format!("must be \"image\" or \"text\", got {v}"),
             })?,
         };
+        let link_hover = match block.get("linkHover") {
+            None => defaults.link_hover,
+            Some(v) => v.as_bool().ok_or_else(|| InvalidSetting {
+                key: "panel.linkHover",
+                reason: format!("must be true or false, got {v}"),
+            })?,
+        };
         Ok(Self {
             browser_tab,
             width_pct,
             low_motion,
             wheel,
             git_graph,
+            link_hover,
             ..Self::new(max_width_pct, images, auto_open_browser)?
         })
     }
@@ -262,6 +276,15 @@ mod tests {
         assert_eq!(text.git_graph, GitGraph::Text);
         let err = PanelSettings::from_json(&json!({ "panel": { "gitGraph": "dots" } })).unwrap_err();
         assert_eq!(err.key, "panel.gitGraph");
+    }
+
+    #[test]
+    fn links_light_up_under_the_pointer_only_when_the_setting_says_so() {
+        let read = |hover: Value| PanelSettings::from_json(&json!({ "panel": { "linkHover": hover } }));
+        assert!(!PanelSettings::from_json(&json!({})).unwrap().link_hover);
+        assert!(read(json!(true)).unwrap().link_hover);
+        assert!(!read(json!(false)).unwrap().link_hover);
+        assert_eq!(read(json!("yes")).unwrap_err().key, "panel.linkHover");
     }
 
     #[test]

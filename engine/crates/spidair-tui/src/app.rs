@@ -36,6 +36,9 @@ mod jobs_detail_tests;
 mod jobs_shell_tests;
 #[cfg(test)]
 mod keyboard_tests;
+mod links;
+#[cfg(test)]
+mod links_tests;
 mod live_browser;
 mod main_views;
 #[cfg(test)]
@@ -285,6 +288,8 @@ pub struct App {
     /// The find bar, while one is open (see [`find`]), and where it was drawn last (its buttons' clicks).
     find: Option<find::Find>,
     find_area: Rect,
+    /// The paths on the screen that are links (see [`links`]).
+    links: links::Links,
     /// The engine's request to hand over to another build (see [`Handover`]): the UI loop restores the terminal and
     /// starts it before the next frame.
     handover: Option<Handover>,
@@ -373,6 +378,7 @@ impl App {
             rail: resize::RailWidth::default(),
             find: None,
             find_area: Rect::default(),
+            links: links::Links::default(),
             handover: None,
             input_pause: None,
             restart_draft: None,
@@ -590,6 +596,7 @@ impl App {
                 self.widgets.set_working(None, now);
                 // A run may have changed files: the Files view re-reads them (see `App::refresh_files`).
                 self.refresh_files();
+                self.links.files_changed();
             }
             AgentEvent::JobStarted { .. } => self.footer.data.jobs += 1,
             AgentEvent::JobFinished { .. } => self.footer.data.jobs = self.footer.data.jobs.saturating_sub(1),
@@ -779,6 +786,11 @@ impl App {
             }
             Event::Mouse(m) => {
                 let m = pixel_mouse_to_cells(m);
+                // A move types nothing, and there can be many of them: the prompt is not looked at.
+                if m.kind == MouseEventKind::Moved {
+                    self.dirty |= self.point_at_link(m);
+                    return self.mouse(m, now);
+                }
                 self.mouse(m, now)
             }
             Event::Resize(..) => {
@@ -870,17 +882,19 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.edit.is_open() || !self.click(m.column, m.row) {
                     self.select_press(m);
+                    self.press_link(m);
                 }
                 self.dirty = true;
                 return None;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 self.select_drag(m);
+                self.drag_off_link();
                 self.dirty = true;
                 return None;
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.select_release(now);
+                self.release(m, now);
                 self.dirty = true;
                 return None;
             }
@@ -889,6 +903,12 @@ impl App {
         self.shown_transcript_mut().scroll_by(lines);
         self.dirty = true;
         None
+    }
+
+    /// The left button went up over the main area: a drag is copied, a click on a link opens it.
+    fn release(&mut self, m: MouseEvent, now: Instant) {
+        let clicked = self.select_release(now);
+        self.release_link(m, clicked, now);
     }
 
     /// A left press on the frame's "scrolled up · ctrl+end" hint jumps to the end of the transcript (as ctrl+end). True
@@ -946,6 +966,7 @@ impl App {
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
             ("approval", self.countdown_deadline()),
+            ("links", self.links.next_deadline(now)),
         ]
         .into_iter()
         .chain(side)
@@ -979,6 +1000,7 @@ impl App {
         let abandoned = self.drop_abandoned();
         let counted = self.count_down(now);
         let found = self.read_for_find(now);
+        let links = self.tick_links(now);
         let woke = [
             ("transcript", transcript),
             ("edit", edit),
@@ -994,6 +1016,7 @@ impl App {
             ("abandoned", abandoned),
             ("approval", counted),
             ("find-read", found),
+            ("links", links),
             ("running", self.running),
             ("voice", self.voice_moved(now)),
         ]

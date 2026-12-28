@@ -66,6 +66,8 @@ pub enum Action {
     CycleMainView,
     /// Alt+Shift+B: shows the Board at full width; on the Board, toggles its full width.
     OpenBoard,
+    /// Alt+L: steps through the paths on screen, the newest first; Enter opens the one it is on (not a Pi binding).
+    StepLinks,
 }
 
 impl Action {
@@ -231,6 +233,12 @@ pub const TABLE: &[Row] = &[
         name: "app.board.open",
         keys: &["shift+alt+b"],
         description: "Show the Board tab at full width (on the Board: back to the panel's width)",
+    },
+    Row {
+        action: Action::StepLinks,
+        name: "app.links.step",
+        keys: &["alt+l"],
+        description: "Step through the file and folder links on screen (enter opens one, esc leaves; a click opens too)",
     },
 ];
 

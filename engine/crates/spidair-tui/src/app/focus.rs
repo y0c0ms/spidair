@@ -21,6 +21,9 @@ impl App {
     /// Who holds the keys when it is not the prompt, as the prompt frame names it: `editor` or `side panel · Git`. `None` while
     /// the prompt has them.
     pub(super) fn key_owner(&self) -> Option<String> {
+        if self.on_links() {
+            return Some("links".to_owned());
+        }
         match self.keyboard.owner() {
             KeyOwner::Prompt => None,
             KeyOwner::File => Some("editor".to_owned()),

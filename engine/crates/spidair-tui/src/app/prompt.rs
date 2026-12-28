@@ -16,7 +16,7 @@ use crate::footer::FooterData;
 use crate::git_status::{GitStatus, GitWatch, RepoStamp, StampWatch};
 use crate::prompt_frame::format::compute_timing;
 use crate::prompt_frame::icons::IconMode;
-use crate::prompt_frame::{Borders, Context, FrameInput, Hint, Latest, Swarm, Timing, Working};
+use crate::prompt_frame::{Borders, Context, FrameInput, Hint, Latest, LinkNote, Swarm, Timing, Working};
 use crate::text::slice_or_empty;
 use crate::theme::Token;
 
@@ -89,6 +89,8 @@ pub(super) struct Stats {
     keys_owner: Option<String>,
     /// The browser has the keys: the way back to the prompt is its own.
     in_browser: bool,
+    /// The link the pointer or the keys are on (see [`Stats::set_link_note`]).
+    link: Option<LinkNote>,
     /// The prompt is a plan's feedback box: the top border says so (see [`Stats::set_feedback`]).
     feedback: bool,
 }
@@ -123,6 +125,7 @@ impl Stats {
             waiting: None,
             keys_owner: None,
             in_browser: false,
+            link: None,
             feedback: false,
         }
     }
@@ -365,6 +368,16 @@ impl Stats {
         self.in_browser = on;
     }
 
+    /// The link the pointer or the keys are on: the top border says where it leads, in place of its items.
+    pub(super) fn set_link_note(&mut self, link: Option<LinkNote>) {
+        self.link = link;
+    }
+
+    /// The link the top border speaks of.
+    pub(super) fn link_note(&self) -> Option<&LinkNote> {
+        self.link.as_ref()
+    }
+
     /// The prompt is a plan's feedback box (`true`): its top border says what Enter and Esc do.
     pub(super) fn set_feedback(&mut self, feedback: bool) {
         self.feedback = feedback;
@@ -448,6 +461,7 @@ impl Stats {
             stop_armed: self.stop_until.is_some(),
             keys_owner: self.keys_owner.clone(),
             in_browser: self.in_browser,
+            link: self.link.clone(),
             feedback: self.feedback,
             usage: footer.usage.clone(),
             wait_note: self

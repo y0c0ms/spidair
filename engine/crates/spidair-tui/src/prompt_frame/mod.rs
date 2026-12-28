@@ -86,6 +86,17 @@ pub struct Swarm {
     pub total: usize,
 }
 
+/// Where a link of the conversation leads, as the top border says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkNote {
+    /// What opening it does: `open`, `open folder`, `several: find`.
+    pub verb: &'static str,
+    /// The path, from the session's folder or in full. A long one loses its start.
+    pub path: String,
+    /// The keys are on it: which link of how many. `None` for the pointer.
+    pub step: Option<(usize, usize)>,
+}
+
 /// Everything the prompt frame shows. Plain values: the app does the tweening.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -147,6 +158,9 @@ pub struct FrameInput {
     pub keys_owner: Option<String>,
     /// The browser is the owner and keeps Esc: the hint names the key that gives the keys back ([`BROWSER_HINT`]).
     pub in_browser: bool,
+    /// The link of the conversation the pointer or the keys are on: the top border says where it leads and how to open it, in
+    /// place of its items.
+    pub link: Option<LinkNote>,
     /// The prompt is the feedback box of a plan's comment: the top border ends with [`FEEDBACK_HINT`], and the prompt
     /// has the keys (no owner).
     pub feedback: bool,
@@ -203,6 +217,20 @@ pub const ESC_HINT: Hint = Hint {
     dim: true,
 };
 
+/// While the pointer is on a link of the conversation.
+pub const LINK_HINT: Hint = Hint {
+    text: " click opens ",
+    warning: false,
+    dim: true,
+};
+
+/// While the keys step through the links of the conversation.
+pub const LINKS_HINT: Hint = Hint {
+    text: " enter opens · esc ",
+    warning: false,
+    dim: false,
+};
+
 /// In place of [`ESC_HINT`] while the browser has the keys: Esc is the page's then.
 pub const BROWSER_HINT: Hint = Hint {
     text: " ctrl+\\ to prompt ",
@@ -254,6 +282,8 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         Some(FEEDBACK_HINT)
     } else if input.stop_armed {
         Some(STOP_HINT)
+    } else if let Some(link) = &input.link {
+        Some(if link.step.is_some() { LINKS_HINT } else { LINK_HINT })
     } else if input.keys_owner.is_some() && input.in_browser {
         Some(BROWSER_HINT)
     } else if input.keys_owner.is_some() {
@@ -265,6 +295,11 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
     };
     let hint = wanted.filter(|h| hint_fits(h, width));
     let budget = cols - FRAME_COLS - hint.map_or(0, |h| cells(h.text));
+    let bottom = fit_items(items::bottom_items(input, glyphs), cols - FRAME_COLS);
+    if let Some(link) = &input.link {
+        let top = items::link_items(input, link, budget, glyphs);
+        return Borders { top, bottom, hint };
+    }
 
     let mut top = fit_items(items::top_items(input, glyphs, None), budget);
     // A wait note that does not fit whole keeps only its second part, the time (`resumes 14:05 (in 2h 13m)`), and where that does
@@ -293,7 +328,6 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         top = fit_items(items::top_items(input, glyphs, Some(name_max)), budget);
     }
 
-    let bottom = fit_items(items::bottom_items(input, glyphs), cols - FRAME_COLS);
     Borders { top, bottom, hint }
 }
 

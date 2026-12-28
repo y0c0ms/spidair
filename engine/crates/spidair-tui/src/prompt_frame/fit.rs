@@ -39,6 +39,20 @@ pub(super) fn fit_text(text: &str, max: usize, ellipsis: &str) -> String {
     }
 }
 
+/// Shortens `text` to its last `max` code points, the first one replaced by `ellipsis`.
+pub(super) fn fit_text_end(text: &str, max: usize, ellipsis: &str) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    match max {
+        0 => String::new(),
+        _ => std::iter::once(ellipsis.to_owned())
+            .chain(text.chars().skip(count + 1 - max).map(String::from))
+            .collect(),
+    }
+}
+
 /// Drops the least important items until the content fits `budget`: the highest rank first, the later one on ties.
 /// Rank 0 items are never dropped.
 pub(super) fn fit_items(mut items: Vec<FrameItem>, budget: i64) -> Vec<FrameItem> {
