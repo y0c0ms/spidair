@@ -1220,7 +1220,7 @@ impl Agent {
     }
 
     /// Sets the chosen thinking level. It does not change the request effort: a model that cannot change its effort
-    /// mid-session refuses the change or asks first (see `spidair_rpc::fixed_effort_refusal`), and the effort changes at
+    /// mid-session refuses the change or asks first (see `spidair_rpc::level_refusal`), and the effort changes at
     /// the next compaction (see [`Agent::request_thinking`]).
     pub fn set_thinking(&self, thinking: ThinkingLevel) {
         self.set_thinking_as(thinking, thinking);
@@ -1244,9 +1244,12 @@ impl Agent {
         }
         st.cfg.thinking = level;
         st.chosen_thinking = None;
-        if level != before
-            && st.request_thinking.is_some()
-            && spidair_provider::keeps_cache_on_level_change(&st.cfg.model)
+        // The markers of a model that takes them carry the level: only thinking on or off is fixed there.
+        let model = &st.cfg.model;
+        let follows = st.request_thinking.is_some_and(|effort| {
+            spidair_provider::crosses_off(effort, level) || !spidair_provider::takes_mid_convo_effort(model)
+        });
+        if level != before && follows && !spidair_provider::rereads_the_cache(model, st.request_thinking, before, level)
         {
             st.request_thinking = Some(level);
         }

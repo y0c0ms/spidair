@@ -25,6 +25,7 @@ pub mod external;
 mod google;
 mod http;
 mod images;
+mod level_change;
 mod native_tools;
 mod openai;
 mod overflow;
@@ -56,6 +57,7 @@ pub use expiry::{
     CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_question, should_ask_before_resend,
 };
 pub use http::MAX_RETRIES;
+pub use level_change::{CacheEffect, crosses_off, level_change, rereads_the_cache};
 pub use overflow::is_context_overflow;
 pub use refusal::set_refusal_log_hook;
 pub use stats::{CacheStat, CacheStats, CacheTotals, CacheUsage, RECENT};
@@ -225,16 +227,6 @@ pub fn provider_for(model: &Model, auth: Auth) -> Result<Arc<dyn Provider>> {
     provider_with_cache(model, auth, CacheOptions::default())
 }
 
-/// Whether the request of `model` has a reasoning parameter that thinking off removes (and a level above off adds back):
-/// Anthropic `thinking`, OpenAI-compatible `reasoning_effort` (or the thinking format's own field), Gemini `thinkingConfig`.
-/// The external providers send the level as a value in every request, so off changes nothing in their request.
-/// `spidair_rpc` refuses a mid-session change to or from off where this holds (see the change record
-/// `2026-12-17-thinking-level-cache-safe`).
-#[must_use]
-pub fn off_changes_the_request(model: &Model) -> bool {
-    model.reasoning && model.api != external::EXTERNAL_API
-}
-
 /// Whether `model` takes mid-conversation effort (`supportsMidConvoEffort`): the effort of each reply travels in the
 /// conversation, so a level change reaches the next request without changing the request before it, and needs no question.
 /// Two wires do this: Anthropic Messages (Pi's effort messages, a directive-only system turn, see the change record
@@ -244,14 +236,6 @@ pub fn off_changes_the_request(model: &Model) -> bool {
 pub fn takes_mid_convo_effort(model: &Model) -> bool {
     matches!(model.api.as_str(), "anthropic-messages" | "openai-responses")
         && convert::compat_bool(model, "supportsMidConvoEffort") == Some(true)
-}
-
-/// Whether a level change on `model` keeps its prompt cache as a plain request-level change: the effort is not part of the
-/// cached prefix of its API (the catalogue's `levelChangeKeepsCache`, measured on opencode-go `hy4-flash-free` and
-/// `longcat-2.5`, issue #47). Such a model takes the new level in its next request, with no question.
-#[must_use]
-pub fn keeps_cache_on_level_change(model: &Model) -> bool {
-    convert::compat_bool(model, "levelChangeKeepsCache") == Some(true)
 }
 
 /// The version of the fixed request settings of an Anthropic model that takes mid-conversation effort: a constant top-level
@@ -416,32 +400,6 @@ mod tests {
             compat: Some(compat),
             ..Model::default()
         }
-    }
-
-    #[test]
-    fn thinking_off_changes_the_request_of_a_reasoning_model_unless_an_external_program_serves_it() {
-        let none = serde_json::json!({});
-        assert!(off_changes_the_request(&model_of("anthropic-messages", none.clone())));
-        assert!(!off_changes_the_request(&model_of(
-            external::EXTERNAL_API,
-            none.clone()
-        )));
-        let plain = Model {
-            reasoning: false,
-            ..model_of("anthropic-messages", none)
-        };
-        assert!(
-            !off_changes_the_request(&plain),
-            "a model without reasoning has no such parameter"
-        );
-    }
-
-    #[test]
-    fn a_level_change_keeps_the_cache_only_where_the_catalogue_says_so() {
-        let keeps = |compat| keeps_cache_on_level_change(&model_of("openai-completions", compat));
-        assert!(keeps(serde_json::json!({"levelChangeKeepsCache": true})));
-        assert!(!keeps(serde_json::json!({"levelChangeKeepsCache": false})));
-        assert!(!keeps(serde_json::json!({})), "an unmeasured model asks first");
     }
 
     #[test]

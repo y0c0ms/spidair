@@ -1258,29 +1258,20 @@ impl Controls {
     }
 
     /// `/thinking`: the chosen level, clamped to the model as the rpc command does, then the footer. A change is recorded
-    /// in the session (`thinking_level_change`), which is what a resume reads back. A change the cached requests cannot
-    /// take is refused and changes nothing. On a model without a cache-safe switch a change that re-reads the cached
-    /// prompt is put to the operator first (see `predicted_bust`): switch now, compact and then switch, or keep the level.
+    /// in the session (`thinking_level_change`), which is what a resume reads back. A change that re-reads the cached
+    /// prompt (another level on a model without a cache-safe switch, thinking off or on) is put to the operator first (see `predicted_bust`): switch now, compact and then switch, or keep the level.
     async fn set_thinking(&self, level: ThinkingLevel) {
-        let target = match spidair_rpc::checked_thinking(&self.agent, level) {
-            Ok(target) => target,
-            Err(refusal) => {
-                self.show_level_in_force();
-                self.notify(refusal, Level::Error);
-                return;
-            }
-        };
-        let before = self.agent.config().thinking;
+        let config = self.agent.config();
+        let (model, before) = (config.model, config.thinking);
+        let target = spidair_rpc::clamp(&model, level);
         let chosen = self.agent.chosen_thinking();
         let mut switch_now = false;
-        if predicted_bust::level_change_asks(
-            &self.agent.config().model,
-            self.agent.request_thinking().is_some(),
-            target != before,
-        ) {
+        let fixed = self.agent.request_thinking();
+        let asks = |effort: &ThinkingLevel| spidair_provider::rereads_the_cache(&model, Some(*effort), before, target);
+        if let Some(effort) = fixed.filter(asks) {
             // Not changed yet: the question is read over the level in force.
             self.show_level_in_force();
-            match predicted_bust::ask_level(self, target.as_str()).await {
+            match predicted_bust::ask_level(self, effort, target).await {
                 // Switch now: the next request sends the level, and re-reads the prompt.
                 Some(0) => switch_now = true,
                 // Compact, then switch: the level rides on the compaction's rewrite.
@@ -1294,24 +1285,22 @@ impl Controls {
         }
         // Not asked, so nothing was fixed a moment ago: a run whose first request went out since then refuses the change, which
         // is asked when the level is chosen again.
-        let set = if switch_now {
-            spidair_rpc::set_thinking
+        let applied = if switch_now {
+            // The next request sends the level as its fixed effort. Its re-read was agreed to: it is no bust to report.
+            let applied = spidair_rpc::set_thinking(&self.agent, target);
+            self.agent.set_request_thinking(Some(applied));
+            self.host.expect_rewrite();
+            applied
         } else {
-            spidair_rpc::set_thinking_unless_fixed
-        };
-        let applied = match set(&self.agent, target) {
-            Ok(applied) => applied,
-            Err(refusal) => {
-                self.show_level_in_force();
-                self.notify(refusal, Level::Error);
-                return;
+            match spidair_rpc::set_thinking_unless_fixed(&self.agent, target) {
+                Ok(applied) => applied,
+                Err(refusal) => {
+                    self.show_level_in_force();
+                    self.notify(refusal, Level::Error);
+                    return;
+                }
             }
         };
-        if switch_now {
-            // The next request sends the level as its fixed effort. The on/off state of the session is kept: it is what the
-            // refusal reads (`Agent::request_thinking`), and a change to or from off was refused before the question.
-            self.agent.set_request_thinking(Some(applied));
-        }
         let recorded = match &self.session {
             Some(session) if applied != chosen => lock(session)
                 .append_thinking_level_change(applied)
@@ -2759,21 +2748,37 @@ mod tests {
         )));
     }
 
-    /// The screen shows a chosen level from the key press on (issue #87), so a refused one has to be taken back.
+    /// Cancels the first question that comes, which is about `about`; what was sent before it.
+    async fn cancel_question(ui: &mut UnboundedReceiver<UiRequest>, about: &str) -> Vec<UiRequest> {
+        let mut sent = Vec::new();
+        while let Some(request) = ui.recv().await {
+            let UiRequest::Select { title, items, reply } = request else {
+                sent.push(request);
+                continue;
+            };
+            assert!(title.contains(about), "{title}");
+            assert_eq!(items.len(), 3);
+            reply.send(None).unwrap();
+            break;
+        }
+        sent
+    }
+
+    /// The screen shows a chosen level from the key press on (issue #87), so one that the operator then does not take has to be
+    /// taken back, before the question and after it.
     #[tokio::test]
-    async fn a_refused_level_sends_the_level_in_force_again() {
+    async fn a_level_that_is_not_taken_sends_the_level_in_force_again() {
         let reasoning = model("p", "r", true);
         let agent = idle_agent(reasoning.clone());
         agent.set_thinking(ThinkingLevel::Medium);
         agent.set_request_thinking(Some(ThinkingLevel::Medium));
         let (controls, mut ui) = controls(agent.clone(), vec![reasoning]);
-        apply(&controls, AppCommand::SetThinking(ThinkingLevel::Off)).await;
-        assert_eq!(
-            agent.config().thinking,
-            ThinkingLevel::Medium,
-            "off is refused mid-session"
+        let (_, sent) = tokio::join!(
+            apply(&controls, AppCommand::SetThinking(ThinkingLevel::Off)),
+            cancel_question(&mut ui, "turning thinking off")
         );
-        let sent = drain(&mut ui);
+        assert_eq!(agent.config().thinking, ThinkingLevel::Medium);
+        assert_eq!(agent.request_thinking(), Some(ThinkingLevel::Medium));
         assert!(sent.iter().any(|r| matches!(
             r,
             UiRequest::SetFooterData(d) if d.thinking_level.as_deref() == Some("medium")
@@ -2782,12 +2787,9 @@ mod tests {
             r,
             UiRequest::SetCommandData(d) if d.thinking.as_deref() == Some("medium")
         )));
-        assert!(sent.iter().any(|r| matches!(
+        assert!(drain(&mut ui).iter().any(|r| matches!(
             r,
-            UiRequest::Notify {
-                level: Level::Error,
-                ..
-            }
+            UiRequest::Notify { text, level: Level::Info } if text == "Thinking level: medium (kept)"
         )));
     }
 
@@ -3160,36 +3162,45 @@ mod tests {
         assert_eq!(notices(&sent), [("Resumed session.".to_owned(), Level::Info)]);
     }
 
+    /// The level chosen in the session, the one its last answer was sent at, and what both are after a resume.
     #[tokio::test]
     async fn resume_keeps_the_request_effort_the_session_was_sent_with() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut old = Session::create(dir.path(), dir.path()).unwrap();
-        old.append_thinking_level_change(ThinkingLevel::High).unwrap();
-        old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
-        old.append_message(Message::Assistant(AssistantMessage {
-            content: vec![ContentBlock::text("answer")],
-            provider: "p".into(),
-            model: "a".into(),
-            thinking_level: Some("low".to_owned()),
-            ..AssistantMessage::default()
-        }))
-        .unwrap();
-        let old_id = old.id().to_owned();
-        let (controls, _ui, _tx, _commands) =
-            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+        use ThinkingLevel::{High, Low, Off};
+        for (chosen, sent, level) in [
+            (High, Low, High),
+            // Sent with thinking off, or on: it goes on so, and the level says it. Another one is for the operator to choose.
+            (High, Off, Off),
+            (Off, Low, Low),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut old = Session::create(dir.path(), dir.path()).unwrap();
+            old.append_thinking_level_change(chosen).unwrap();
+            old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
+            old.append_message(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("answer")],
+                provider: "p".into(),
+                model: "a".into(),
+                thinking_level: Some(sent.as_str().to_owned()),
+                ..AssistantMessage::default()
+            }))
+            .unwrap();
+            let old_id = old.id().to_owned();
+            let (controls, _ui, _tx, _commands) =
+                session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
 
-        // The session's model is the current one, so no model switch clears the effort the session was sent with.
-        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
-        assert_eq!(
-            controls.agent.config().thinking,
-            ThinkingLevel::High,
-            "the chosen level comes back"
-        );
-        assert_eq!(
-            controls.agent.request_thinking(),
-            Some(ThinkingLevel::Low),
-            "the restored level is checked against the effort of the restored requests"
-        );
+            // The session's model is the current one, so no model switch clears the effort the session was sent with.
+            assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+            assert_eq!(
+                controls.agent.config().thinking,
+                level,
+                "chosen {chosen:?}, sent {sent:?}"
+            );
+            assert_eq!(
+                controls.agent.request_thinking(),
+                Some(sent),
+                "the restored level is checked against the effort of the restored requests"
+            );
+        }
     }
 
     #[tokio::test]
