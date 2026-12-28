@@ -1,0 +1,22 @@
+[package]
+name = "spidair-http"
+description = "The engine's HTTP clients: built with the bundled CA roots when the platform certificate store is empty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest.workspace = true
+spidair-types.workspace = true
+webpki-root-certs.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustls-native-certs.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
