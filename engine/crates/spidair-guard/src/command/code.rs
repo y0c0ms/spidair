@@ -25,6 +25,8 @@ const RUNNERS: [&str; 17] = [
 /// what they are taken for.
 const COMMON_NAMES: [&str; 3] = ["run", "call", "exec"];
 const SHELL_SIGNS: [&str; 3] = ["shell=True", "shell: true", "child_process"];
+/// The last name of a call that deletes the folder its first argument names. The ones of Node do it when they are told so.
+const REMOVERS: [&str; 3] = ["rmtree", "rmSync", "rm_rf"];
 /// The last name of a call that opens the file its first argument names.
 const OPENERS: [&str; 6] = ["open", "readFileSync", "readFile", "Path", "file_get_contents", "read"];
 
@@ -197,6 +199,24 @@ impl Scan<'_> {
 
     fn found(&mut self, text: String) {
         let runs = |open: &Open| open.callee.as_deref().is_some_and(|name| RUNNERS.contains(&name));
+        // A path that is made of parts is not known here.
+        let known = !text.contains('$');
+        let deletes = |open: &Open| {
+            let named = open.callee.as_deref().is_some_and(|name| REMOVERS.contains(&name));
+            known && named && open.commas == 0
+        };
+        let is_removal = match &self.open[..] {
+            [.., call] if deletes(call) => self.removes_folders(),
+            // `rmtree(os.path.expanduser('~/x'))`.
+            [.., call, within] => deletes(call) && within.callee.as_deref() == Some("expanduser"),
+            _ => false,
+        };
+        if is_removal {
+            self.out
+                .runs
+                .push(Run::Words(["rm", "-rf", &text].map(str::to_owned).to_vec()));
+            return;
+        }
         match &mut self.open[..] {
             [.., call] if runs(call) && call.commas == 0 && call.first.is_none() => call.first = Some(text),
             [.., call, within] if runs(call) && within.list => call.items.push(text),
@@ -205,6 +225,11 @@ impl Scan<'_> {
             }
             _ => self.out.texts.push(text),
         }
+    }
+
+    /// Whether the calls of [`REMOVERS`] in this program delete folders: `rmSync` deletes one file without its option.
+    fn removes_folders(&self) -> bool {
+        !self.language.slashes || self.code.contains("recursive")
     }
 
     /// A bracket closes: a call that runs something has its words now.

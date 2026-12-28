@@ -54,6 +54,7 @@ pub(super) fn check(args: &[String], at: &At<'_>) -> Check {
         dir: None,
         script: None,
         more: &[],
+        bare: true,
     }
     .split_opts();
     let dd = rest.iter().position(|a| a == "--");
@@ -67,12 +68,31 @@ pub(super) fn check(args: &[String], at: &At<'_>) -> Check {
     found.map_or(Ok(()), |rule| Err(rule.into()))
 }
 
-/// The command lines `git rebase` runs after its commits (`-x`, `--exec`).
-pub(super) fn exec_scripts(args: &[String]) -> Vec<&str> {
+/// The command lines that git runs: after the commits of a `rebase` (`-x`, `--exec`), in each submodule (`submodule foreach`), and
+/// for each step of a `bisect run`.
+pub(super) fn exec_scripts(args: &[String]) -> Vec<String> {
     let i = subcommand(args);
-    if args.get(i).is_none_or(|sub| sub != "rebase") {
-        return Vec::new();
+    let words: Vec<&str> = args.iter().skip(i).map(String::as_str).collect();
+    match &words[..] {
+        ["rebase", ..] => rebase_scripts(args, i).into_iter().map(str::to_owned).collect(),
+        // One word is a line for a shell, several are the words of the command.
+        ["submodule", rest @ ..] => {
+            let mut rest = rest.iter().skip_while(|a| a.starts_with('-'));
+            let runs = rest.next() == Some(&"foreach");
+            let command: Vec<&str> = rest.skip_while(|a| a.starts_with('-')).copied().collect();
+            match &command[..] {
+                [line] if runs => vec![(*line).to_owned()],
+                [_, ..] if runs => vec![super::quoted(command)],
+                _ => Vec::new(),
+            }
+        }
+        ["bisect", "run", command @ ..] if !command.is_empty() => vec![super::quoted(command)],
+        _ => Vec::new(),
     }
+}
+
+/// The scripts of `git rebase`, which is at `args[i]`.
+fn rebase_scripts(args: &[String], i: usize) -> Vec<&str> {
     let mut scripts = Vec::new();
     let mut words = args[i..].iter();
     while let Some(word) = words.next() {
@@ -211,4 +231,31 @@ fn is_ref(dir: &Path, name: &str) -> bool {
             line.split_once(' ')
                 .is_some_and(|(_, named)| refs.iter().any(|r| r == named))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exec_scripts;
+
+    #[test]
+    fn only_the_commands_that_git_runs_are_scripts() {
+        let scripts = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            exec_scripts(&args)
+        };
+        assert_eq!(scripts("submodule foreach ls"), ["ls"]);
+        assert_eq!(scripts("submodule --quiet foreach --recursive ls -l"), ["'ls' '-l'"]);
+        assert_eq!(scripts("bisect run ls -l"), ["'ls' '-l'"]);
+        assert_eq!(scripts("rebase -x ls main"), ["ls"]);
+        for line in [
+            "submodule update a",
+            "submodule add a b",
+            "submodule",
+            "submodule foreach",
+            "bisect run",
+            "bisect good a",
+        ] {
+            assert_eq!(scripts(line), Vec::<String>::new(), "{line}");
+        }
+    }
 }

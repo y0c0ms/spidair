@@ -155,6 +155,8 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
             blocked.next().map_or(Ok(()), Err)
         }
         "dd" => when(of_device, "dd.device-write"),
+        "tee" => when(to_device, "redirect.block-device"),
+        "cp" => when(pos.last().is_some_and(|t| is_device(t)), "redirect.block-device"),
         h if (h.starts_with("mk") && h.contains("fs")) || FORMATTERS.contains(&h) => when(to_device, "mkfs.device"),
         "shred" => Err("shred.target".into()),
         _ => Ok(()),
@@ -301,6 +303,13 @@ pub(super) fn certain(line: &Line) -> secret::Known {
         if let ([stage], true) = (&pipe[..], surely)
             && stage.words.iter().all(|w| is_assign(w))
         {
+            // `ARGS=(push --force)` is what `"${ARGS[@]}"` stands for.
+            if let ([word], [items]) = (&stage.words[..], &stage.arrays[..])
+                && let Some((name, _)) = word.split_once('=')
+                && is_named_once(name, &words)
+            {
+                vars.insert(format!("{name}[@]"), items.join(" "));
+            }
             let assigned = stage.words.iter().filter_map(|w| w.split_once('='));
             let certain = assigned.filter(|(name, _)| is_named_once(name, &words) && !is_used(name, &words[..before]));
             vars.extend(certain.map(|(name, value)| (name.to_owned(), known_value(value, &stage.subs).to_owned())));

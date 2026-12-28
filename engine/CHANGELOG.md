@@ -17,6 +17,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - Browser tab: the page stays in its place while an answer grows beside it or you type; through herdr it moved up with the chat and stayed cut, and it went black for a moment when the prompt grew. Files tab: the first picture you open is shown, instead of "this terminal shows no images" (engine/browser-scroll-spidair)
 
 ## 2026-12-27
+- command guard: it follows a function that runs its arguments (`run() { "$@"; }; run git reset --hard`), options in a variable or a list, `git submodule foreach`, `shutil.rmtree('/path')`, `sudo -i <<E`, `tee /dev/sdb` and a dozen more wrappers (engine/guard-holes)
 - command guard, plan mode: everyday bash is no longer asked about or refused: `$(ls | grep rs$)`, a comment line behind `| head -20`, `(echo ==; ls)`, `[ "$a" \< "$b" ]`, `${x%]}`, text in backticks of a Perl expression; writing to `/dev/shm` or `/dev/tcp` is no write to a disk (engine/guard-needless)
 - stability: a bash command, or a bash code block in an answer, with a `{` in front of an icon (Nerd Font) no longer ends spidair; the command guard asks about a very long or deep command instead of running out of memory (engine/guard-limits)
 - transcript: ctrl+o shows long commands and lines whole, find reaches matches past 200 rows, subagent rows name their runs and chain steps, a running call redraws 8 times a second, not 60; a stuck clipboard program no longer holds the screen (engine/fix-m-a-transcript)

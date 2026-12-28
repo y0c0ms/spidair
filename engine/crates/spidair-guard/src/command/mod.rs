@@ -18,12 +18,16 @@ mod rules;
 mod secret;
 mod split;
 mod suite;
+mod wrap;
 
 use dirs::Dirs;
 use serde_json::Value;
 use split::Stage;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use wrap::{Valued, locate, opens_shell};
 
 pub use refs::referenced_dirs;
 pub use rules::{RuleClass, rule_class};
@@ -225,6 +229,8 @@ struct Cmd<'a> {
     script: Option<&'a str>,
     /// The words that `env -S STRING` puts behind the ones of its string.
     more: &'a [String],
+    /// Its name stands alone, without a folder and without a wrapper: a function of that name is called.
+    bare: bool,
 }
 
 impl<'a> Cmd<'a> {
@@ -238,6 +244,7 @@ impl<'a> Cmd<'a> {
             dir: found.dir,
             script: found.script,
             more: found.more,
+            bare: !words[found.at].contains('/') && words[..found.at].iter().all(|word| is_assign(word)),
         })
     }
 
@@ -283,208 +290,6 @@ fn base_name(word: &str) -> &str {
         Some((stem, exe)) if exe.eq_ignore_ascii_case("exe") => stem.rsplit('\\').next().unwrap_or_default(),
         _ => name,
     }
-}
-
-/// The options of a command that take a value: the short letters, and the long names without their dashes.
-#[derive(Clone, Copy)]
-struct Valued {
-    short: &'static str,
-    long: &'static [&'static str],
-}
-
-impl Valued {
-    /// An option word as (its letter or long name, the value attached to it, whether the next word is its value). In a
-    /// group (`-Eu root`) the first letter that takes a value ends the group.
-    fn read(self, word: &str) -> (&str, Option<&str>, bool) {
-        if let Some(long) = word.strip_prefix("--") {
-            return match long.split_once('=') {
-                Some((name, value)) => (name, Some(value), false),
-                None => (long, None, self.long.contains(&long)),
-            };
-        }
-        let letters = word.strip_prefix('-').unwrap_or(word);
-        let Some((at, c)) = letters.char_indices().find(|&(_, c)| self.short.contains(c)) else {
-            return (letters, None, false);
-        };
-        let rest = &letters[at + c.len_utf8()..];
-        (
-            &letters[at..][..c.len_utf8()],
-            Some(rest).filter(|r| !r.is_empty()),
-            rest.is_empty(),
-        )
-    }
-}
-
-/// The options with a value of a wrapper: a command that runs the rest of its words. `None`: not a wrapper.
-fn wrapper(name: &str) -> Option<Valued> {
-    let (short, long): (&str, &[&str]) = match name {
-        "sudo" | "doas" => (
-            "CDghpRrTtUu",
-            &[
-                "chdir",
-                "chroot",
-                "close-from",
-                "command-timeout",
-                "group",
-                "host",
-                "other-user",
-                "prompt",
-                "role",
-                "type",
-                "user",
-            ],
-        ),
-        "timeout" => ("ks", &["kill-after", "signal"]),
-        "nice" => ("n", &["adjustment"]),
-        "ionice" => ("cnpPu", &["class", "classdata", "pid", "pgid", "uid"]),
-        "env" => ("CSu", &["chdir", "split-string", "unset"]),
-        "exec" => ("a", &[]),
-        "time" => ("fo", &["format", "output"]),
-        "stdbuf" => ("eio", &["error", "input", "output"]),
-        "flock" => ("cEw", &["command", "conflict-exit-code", "timeout", "wait"]),
-        "chroot" => ("", &["groups", "userspec"]),
-        "chrt" => ("DPT", &["sched-deadline", "sched-period", "sched-runtime"]),
-        "strace" => ("abeEIoOpPsSuUX", &["output", "attach", "env", "trace", "user"]),
-        "systemd-run" => (
-            "EHMpu",
-            &[
-                "description",
-                "gid",
-                "host",
-                "machine",
-                "nice",
-                "on-active",
-                "on-calendar",
-                "property",
-                "service-type",
-                "setenv",
-                "slice",
-                "uid",
-                "unit",
-                "working-directory",
-            ],
-        ),
-        "unshare" => ("GRSw", &["root", "setgid", "setuid", "wd"]),
-        "nsenter" => ("GSt", &["setgid", "setuid", "target"]),
-        "watch" => ("nq", &["equexit", "interval"]),
-        "su" => (
-            "cgGsuw",
-            &[
-                "command",
-                "group",
-                "session-command",
-                "shell",
-                "supp-group",
-                "user",
-                "whitelist-environment",
-            ],
-        ),
-        "script" => (
-            "cBEImoTO",
-            &[
-                "command",
-                "echo",
-                "log-in",
-                "log-io",
-                "log-out",
-                "log-timing",
-                "logging-format",
-                "output-limit",
-            ],
-        ),
-        "setsid" | "command" | "builtin" | "nohup" | "taskset" | "busybox" => ("", &[]),
-        _ => return None,
-    };
-    Some(Valued { short, long })
-}
-
-/// The command word of a simple command, and what the wrappers in front of it say about it (see [`Cmd`]).
-#[derive(Default)]
-struct Located<'a> {
-    at: usize,
-    dir: Option<&'a str>,
-    script: Option<&'a str>,
-    more: &'a [String],
-}
-
-/// Finds the command word. `env` with no command (a dump) is the command itself, and so is a wrapper that takes its
-/// command as one string.
-fn locate(words: &[String]) -> Option<Located<'_>> {
-    let mut found = Located::default();
-    let (mut i, mut env_at) = (0, None);
-    while let Some(w) = words.get(i) {
-        if is_assign(w) {
-            i += 1;
-            continue;
-        }
-        let name = base_name(w);
-        let Some(valued) = wrapper(name) else {
-            found.at = i;
-            return Some(found);
-        };
-        let wrapper_at = i;
-        if name == "env" {
-            env_at = Some(i);
-        }
-        i = wrapper_options(words, i + 1, name, valued, &mut found);
-        // `watch` gives its words to a shell.
-        if let Some(text) = words.get(i).filter(|text| name == "watch" && text.contains(' ')) {
-            found.script = Some(text);
-        }
-        // The word before the command: a duration, a lock file, a new root. `flock FILE -c STRING` has options after it.
-        if matches!(
-            name,
-            "timeout" | "flock" | "chroot" | "chrt" | "taskset" | "su" | "script"
-        ) {
-            i += 1;
-            if matches!(name, "flock" | "su" | "script") {
-                i = wrapper_options(words, i, name, valued, &mut found);
-            }
-        }
-        if found.script.is_some() {
-            if name == "env" {
-                found.more = words.get(i..).unwrap_or_default();
-            }
-            found.at = wrapper_at;
-            return Some(found);
-        }
-    }
-    found.at = env_at?;
-    Some(found)
-}
-
-/// Passes over the options of the wrapper `name` from `words[i]` on (a `-` alone is one: `env - CMD` is `env -i CMD`), noting
-/// a folder and a command string; the index after them.
-fn wrapper_options<'a>(
-    words: &'a [String],
-    mut i: usize,
-    name: &str,
-    valued: Valued,
-    found: &mut Located<'a>,
-) -> usize {
-    while let Some(word) = words.get(i).filter(|a| a.starts_with('-')) {
-        i += 1;
-        if word == "--" {
-            break;
-        }
-        let (option, attached, takes_next) = valued.read(word);
-        let mut value = attached;
-        if takes_next {
-            value = words.get(i).map(String::as_str);
-            i += 1;
-        }
-        match (name, option) {
-            ("sudo" | "doas", "D" | "chdir") | ("env", "C" | "chdir") => found.dir = value,
-            ("env", "S" | "split-string") => {
-                // The words of the string come first, and what follows is read behind them: options too.
-                found.script = value;
-                break;
-            }
-            ("flock" | "su" | "script", "c" | "command") => found.script = value,
-            _ => {}
-        }
-    }
-    i
 }
 
 /// The command line that a wrapper hands on, given its string `script`. `env` goes on with the words of the string and the ones
@@ -555,6 +360,31 @@ fn reads_stdin(cmd: &Cmd<'_>) -> bool {
             SHELLS.contains(&head) && args.script.is_none() && runs_stdin && !args.tells
         }
     }
+}
+
+/// The words of a command as it gets them, as far as its options go: `$OPTS` and `"${ARGS[@]}"` are the words that they hold, and an
+/// option that a variable may hold counts as given (`${FORCE:+--force}`).
+fn with_options(args: &[String], line: &Line<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let name = arg
+            .strip_prefix('$')
+            .map(|name| name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name));
+        let name = name.map(|name| name.replace("[*]", "[@]")).unwrap_or_default();
+        if let Some(value) = line.certain.get(&name) {
+            out.extend(value.split_whitespace().map(str::to_owned));
+            continue;
+        }
+        out.push(secret::expand(arg, line.certain));
+        let held = line.vars.get(&name).into_iter().flatten().map(String::as_str);
+        let written = name
+            .split_once(":+")
+            .or_else(|| name.split_once(":-"))
+            .map(|(_, value)| value);
+        let options = held.chain(written).filter(|value| value.starts_with('-'));
+        out.extend(options.flat_map(str::split_whitespace).map(str::to_owned));
+    }
+    out
 }
 
 /// An interpreter that reads its program from stdin: `python3 -`, or with options alone that name no other program.
@@ -640,6 +470,8 @@ struct Shell<'a> {
     /// Where the shells of the line in hand run that got no text of their own: the here-document of a group around them is
     /// their script.
     waiting: Vec<Dirs>,
+    /// The functions of the lines in hand: the name, the line and the body in it.
+    functions: Vec<(String, Rc<split::Line>, Range<usize>)>,
     /// The commands judged so far (see [`MAX_COMMANDS`]).
     judged: usize,
 }
@@ -673,6 +505,7 @@ impl<'a> Shell<'a> {
             captured: false,
             inherited: secret::Vars::new(),
             waiting: Vec::new(),
+            functions: Vec::new(),
             judged: 0,
         }
     }
@@ -781,6 +614,7 @@ impl<'a> Shell<'a> {
         });
         when(piped, "shell.pipe-to-shell")?;
         let waiting = std::mem::take(&mut self.waiting);
+        self.define(parsed);
         let certain = fs::certain(parsed);
         // What a loop sets at its end, the start of it has the next time.
         let mut vars = self.inherited.clone();
@@ -819,10 +653,51 @@ impl<'a> Shell<'a> {
         Ok(())
     }
 
+    /// Notes the functions of a line.
+    fn define(&mut self, parsed: &split::Line) {
+        if parsed.functions.is_empty() {
+            return;
+        }
+        let whole = Rc::new(parsed.clone());
+        let defined = parsed.functions.iter();
+        self.functions
+            .extend(defined.map(|(name, body)| (name.clone(), Rc::clone(&whole), body.clone())));
+    }
+
+    /// Checks the body of the function that `cmd` calls, with the arguments of the call in it, in the folder of the call. The
+    /// body alone was judged where it stands.
+    fn call(&mut self, cmd: &Cmd<'_>, depth: usize) -> Check {
+        let named = self
+            .functions
+            .iter()
+            .rposition(|(name, ..)| cmd.bare && name == cmd.head);
+        let Some(at) = named else { return Ok(()) };
+        // A function that calls itself is followed once: it is not known in its own body.
+        let before = self.functions.clone();
+        let (_, line, body) = self.functions.remove(at);
+        let checked = self.body(&line, &body, cmd, depth);
+        self.functions = before;
+        checked
+    }
+
+    fn body(&mut self, line: &split::Line, body: &Range<usize>, cmd: &Cmd<'_>, depth: usize) -> Check {
+        // `"$@"` behind a `shift` is without the first ones.
+        let stages = line.pipelines[body.clone()].iter().flatten();
+        let shifts = stages
+            .filter(|stage| stage.words.first().is_some_and(|word| word == "shift"))
+            .count();
+        for skipped in 0..=shifts.min(cmd.args.len()) {
+            let called = line.called(body, &cmd.args[skipped..]);
+            self.apart(false, |sh| sh.line(&called, depth + 1, false))?;
+        }
+        Ok(())
+    }
+
     /// Checks the texts that a stage gives to a shell: to its own command, which runs in `dirs`, or to the shells in the group it
     /// is.
     fn shell_input(&mut self, stage: &Stage, cmd: Option<&Cmd<'_>>, dirs: &Dirs, depth: usize) -> Check {
         let shell = cmd.filter(|cmd| reads_stdin(cmd));
+        let opened = cmd.is_none() && opens_shell(&stage.words);
         if stage.stdin.is_empty() {
             if shell.is_some() && stage.inputs.is_empty() {
                 self.waiting.push(dirs.clone());
@@ -836,6 +711,7 @@ impl<'a> Shell<'a> {
                 return texts.try_for_each(|text| self.command(text, depth + 1, false));
             }
             Some(_) => vec![dirs.clone()],
+            None if opened => vec![dirs.clone()],
             None if stage.compound => std::mem::take(&mut self.waiting),
             None => return Ok(()),
         };
@@ -962,6 +838,7 @@ impl<'a> Shell<'a> {
         // `xargs`, `find -exec` and their like run commands without a line of their own.
         when(depth > MAX_DEPTH, "shell.too-deep")?;
         when(self.cx.child && suite::unfiltered(cmd), "test.unfiltered-suite")?;
+        self.call(cmd, depth)?;
         if let Some(dir) = cmd.dir {
             // `env -C DIR` moves this command only, and does not run it when it cannot.
             let before = self.dirs.clone();
@@ -992,6 +869,11 @@ impl<'a> Shell<'a> {
         if let Some(checked) = self.windows_shell(cmd, depth) {
             return checked;
         }
+        self.run_program(cmd, depth, line)
+    }
+
+    /// [`Shell::run`] for a program that is known by its name.
+    fn run_program(&mut self, cmd: &Cmd<'_>, depth: usize, line: &Line<'_>) -> Check {
         match cmd.head {
             "cd" | "pushd" | "popd" => self
                 .dirs
@@ -1013,9 +895,10 @@ impl<'a> Shell<'a> {
                     bases: self.dirs.known(),
                     vars: line.certain,
                 };
-                git::check(cmd.args, &at)?;
-                for script in git::exec_scripts(cmd.args) {
-                    self.child(script, depth, false)?;
+                let args = with_options(cmd.args, line);
+                git::check(&args, &at)?;
+                for script in git::exec_scripts(&args) {
+                    self.child(&script, depth, false)?;
                 }
             }
             "kill" => kill::everyone(cmd.args)?,
@@ -1032,6 +915,14 @@ impl<'a> Shell<'a> {
                     return self.child(&script, depth, false);
                 }
             }
+            "rm" => fs::check(
+                &Cmd {
+                    args: &with_options(cmd.args, line),
+                    ..*cmd
+                },
+                self,
+                line.certain,
+            )?,
             _ => fs::check(cmd, self, line.certain)?,
         }
         Ok(())

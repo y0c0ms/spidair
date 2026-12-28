@@ -240,6 +240,143 @@ fn a_nested_script_starts_where_its_command_runs() {
     ]);
 }
 
+/// A function is judged with the arguments it is called with.
+#[test]
+fn a_function_runs_the_arguments_of_its_call() {
+    table(&[
+        ("run() { \"$@\"; }; run git reset --hard", HARD),
+        ("run() { echo \"+ $*\"; \"$@\"; }\nrun ls\nrun git reset --hard", HARD),
+        ("g() { git -C ../other \"$@\"; }; g status; g reset --hard", HARD),
+        ("sh_() { bash -c \"$1\"; }; sh_ 'git reset --hard'", HARD),
+        ("t() { echo \"$1\"; shift; \"$@\"; }; t name git reset --hard", HARD),
+        (
+            "t() { local n=$1 m=$2; shift 1; shift; $@; }; t a b git reset --hard",
+            HARD,
+        ),
+        ("t() { ${1} ${2} \"${@:2}\"; }; t git reset --hard", HARD),
+        ("s() { sed -n \"$2p\" \"$1\"; }; s .env 1,9", SECRET),
+        ("s() { x=$(cat \"$1\"); }; s .env", SECRET),
+        ("a() { b \"$@\"; }; b() { git \"$@\"; }; a reset --hard", HARD),
+        (
+            "if x; then y; fi; run() { \"$@\"; }; if z; then run git reset --hard; fi",
+            HARD,
+        ),
+        ("run() { \"$@\"; }; x=$(run git reset --hard)", HARD),
+        ("run() { \"$@\"; }; run git status; run rm -rf dist", None),
+        ("run() { \"$@\"; }; run", None),
+        ("f() { f \"$@\"; f \"$@\"; }; f a", None),
+        ("walk() { for f in \"$1\"/*; do walk \"$f\"; done; }; walk src", None),
+        (
+            "adb() { PORT=1 /usr/bin/adb \"$@\"; }; adb shell ls; adb shell input tap 1 2",
+            None,
+        ),
+        ("git() { command git -c a=b \"$@\"; }; git status", None),
+        ("git() { command git -c a=b \"$@\"; }; git reset --hard", HARD),
+        ("cargo() { /usr/bin/git \"$@\"; }; cargo reset --hard", HARD),
+        ("s() { sed -n \"$2p\" \"$1\"; }; s a.rs 1,20", None),
+        ("h() { echo \"$1\"; }; h 'git reset --hard'", None),
+        ("t() { shift; shift; shift; \"$@\"; }; t a b c git reset --hard", HARD),
+        // Only a call by the name alone is one.
+        ("g() { git \"$@\"; }; echo reset --hard", None),
+        ("cargo() { git \"$@\"; }; /usr/bin/cargo reset --hard", None),
+        ("cargo() { git \"$@\"; }; command cargo reset --hard", None),
+        // It runs in the folder of the call.
+        ("clean() { rm -rf dist; }; cd ../other && clean", OUTSIDE),
+        ("clean() { rm -rf dist; }; cd /tmp/x && clean", None),
+        ("rm -rf dist; list() { ls; }; cd ../other && list", None),
+    ]);
+}
+
+/// Options that are kept in a variable are options.
+#[test]
+fn an_option_in_a_variable_counts() {
+    let force = Some("git.push-force");
+    table(&[
+        ("opts=--hard; git reset $opts HEAD~1", HARD),
+        ("opts='-q --hard'\ngit reset $opts", HARD),
+        ("R=reset; git $R --hard", HARD),
+        ("args=(reset --hard); git \"${args[@]}\"", HARD),
+        ("args=(push --force)\ngit ${args[*]}", force),
+        ("F=; [ -n \"$x\" ] && F=--force; git push $F", force),
+        ("if x; then F='--force'; fi; git push ${F} origin a", force),
+        ("git push ${FORCE:+--force} origin a", force),
+        ("F=-rf; rm $F ../other", OUTSIDE),
+        ("F=-rf; rm $F dist", None),
+        ("F=-q; git push $F", None),
+        ("git push ${QUIET:+-q} origin a", None),
+        ("B=main; git push origin $B", None),
+        ("args=(status -sb); git \"${args[@]}\"", None),
+    ]);
+}
+
+/// More ways to the commands that the guard asks about.
+#[test]
+fn other_ways_to_the_same_loss() {
+    let disk = Some("redirect.block-device");
+    table(&[
+        ("git submodule foreach 'git reset --hard'", HARD),
+        ("git submodule foreach --recursive git reset --hard", HARD),
+        (
+            "git submodule --quiet foreach 'git status; git clean -fd'",
+            Some("git.clean-force"),
+        ),
+        ("git submodule foreach 'git status'", None),
+        ("git submodule update --init", None),
+        ("git bisect run git reset --hard", HARD),
+        ("git bisect run cargo test one", None),
+        ("git bisect good", None),
+        ("sudo tee /dev/sdb < img", disk),
+        ("sudo cp x.iso /dev/sdb", disk),
+        ("cp /dev/sdb x.img", None),
+        ("ls | tee /dev/stderr", None),
+        ("sudo -i <<'E'\ngit reset --hard\nE", HARD),
+        ("sudo -u bob -s <<'E'\ngit reset --hard\nE", HARD),
+        ("su - bob <<'E'\ngit reset --hard\nE", HARD),
+        ("su bob <<'E'\nls\nE", None),
+        ("python3 -c \"import shutil; shutil.rmtree('/home/u/x')\"", OUTSIDE),
+        (
+            "python3 - <<'E'\nimport shutil\nshutil.rmtree('../other', ignore_errors=True)\nE",
+            OUTSIDE,
+        ),
+        ("python3 - <<'E'\nshutil.rmtree(os.path.expanduser('~'))\nE", HOME),
+        ("node -e \"fs.rmSync('/home/u/x', {recursive: true})\"", OUTSIDE),
+        ("node -e \"fs.rmSync('/home/u/x.txt')\"", None),
+        (
+            "python3 - <<'E'\nshutil.rmtree('dist')\nshutil.rmtree('/tmp/x')\nshutil.rmtree(d)\nE",
+            None,
+        ),
+        (
+            "python3 - <<'E'\nshutil.rmtree(f'{d}/x'); shutil.rmtree(os.path.join(d, 'a'))\nE",
+            None,
+        ),
+        ("systemd-inhibit --what idle --why x git reset --hard", HARD),
+        ("xvfb-run -a -s '-screen 0 1x1x8' git reset --hard", HARD),
+        ("runuser -u bob -- git reset --hard", HARD),
+        ("runuser bob -c 'git reset --hard'", HARD),
+        ("numactl -N 0 -m 0 git reset --hard", HARD),
+        ("setpriv --reuid 1000 git reset --hard", HARD),
+        ("dbus-run-session -- git reset --hard", HARD),
+        ("fakeroot git reset --hard", HARD),
+        ("systemd-run --user --on-boot 5 git reset --hard", HARD),
+        ("systemd-inhibit --list", None),
+        ("pkexec --user bob git reset --hard", HARD),
+        ("caffeinate -t 5 git reset --hard", HARD),
+        ("python3 - <<'E'\nprint(os.path.expanduser('~/x'))\nE", None),
+        (
+            "uv run python - <<'E'\nimport os\nos.system('git reset --hard')\nE",
+            HARD,
+        ),
+        (
+            "uv run --with x -p 3.12 python -c \"import os; os.system('git reset --hard')\"",
+            HARD,
+        ),
+        ("poetry run git reset --hard", HARD),
+        ("uv run --env-file .env x.py", SECRET),
+        ("uv run pytest tests/a.py -k one", None),
+        ("uv sync", None),
+    ]);
+}
+
 /// What stands between backticks of a program is a level of nesting too.
 #[test]
 fn a_command_in_backticks_of_a_program_is_a_level() {
@@ -250,4 +387,16 @@ fn a_command_in_backticks_of_a_program_is_a_level() {
     };
     assert_eq!(rule(&nested(5)), None);
     assert_eq!(rule(&nested(6)), Some("shell.too-deep"));
+}
+
+/// A function that calls another is a level of nesting.
+#[test]
+fn functions_have_the_limit_of_nested_shells() {
+    let chain = |levels: usize| {
+        let define = |level: usize| format!("f{}() {{ f{level} \"$@\"; }}\n", level + 1);
+        let functions: String = (0..levels).map(define).collect();
+        format!("f0() {{ ls \"$@\"; }}\n{functions}f{levels} a")
+    };
+    assert_eq!(rule(&chain(3)), None);
+    assert_eq!(rule(&chain(8)), Some("shell.too-deep"));
 }
