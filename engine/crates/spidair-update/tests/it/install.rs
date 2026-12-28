@@ -168,6 +168,65 @@ async fn an_archive_with_the_pdf_helper_installs_the_helper_beside_the_engine() 
     assert!(layout.binary(&fixture.version).is_file());
 }
 
+/// What an update made by 0.2.11 leaves: the new engine without its helpers. `--to` the running version adds them, from a verified
+/// archive only, and leaves the engine and the links alone; with nothing missing it is refused as before.
+#[tokio::test]
+async fn the_helpers_an_old_updater_left_out_are_added_to_the_running_version() {
+    let fixture = Fixture::new("0.1.0", "");
+    let engine = super::server::engine_script("0.1.0", "deadbeef");
+    let archive = tar_gz_files(&[
+        ("spidair", engine.as_bytes()),
+        ("spidair-pdf", b"pdf"),
+        ("spidair-voice-io", b"voice"),
+    ]);
+    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
+    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
+    let running = fixture.version.clone();
+    let (_home, layout) = home();
+    let dir = layout.version_dir(&running);
+    let old_engine = std::fs::read(layout.binary(&running)).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(layout.versions())
+            .unwrap()
+            .chain(std::fs::read_dir(&dir).unwrap())
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let mut broken = archive.clone();
+    broken[20] ^= 0xff;
+    let server = fixture.serve(&broken, &manifest, &signature).await;
+    let error = install(
+        &client(&server, None),
+        &layout,
+        &fixture.trust(),
+        Some(&running),
+        &running,
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("SHA-384"), "{error}");
+    assert_eq!(names(), ["0.1.0", "spidair"]);
+
+    let server = fixture.serve(&archive, &manifest, &signature).await;
+    let client = client(&server, None);
+    let outcome = install(&client, &layout, &fixture.trust(), Some(&running), &running)
+        .await
+        .unwrap();
+    assert_eq!((&outcome.version, &outcome.previous), (&running, &None));
+    assert_eq!(names(), ["0.1.0", "spidair", "spidair-pdf", "spidair-voice-io"]);
+    assert_eq!(std::fs::read(dir.join("spidair-pdf")).unwrap(), b"pdf");
+    assert_eq!(std::fs::read(layout.binary(&running)).unwrap(), old_engine);
+    assert_eq!(layout.current().unwrap(), Some(running.clone()));
+
+    let again = install(&client, &layout, &fixture.trust(), Some(&running), &running).await;
+    assert!(again.err().unwrap().to_string().contains("is the running version"));
+}
+
 #[tokio::test]
 async fn a_tampered_archive_is_not_installed() {
     let fixture = Fixture::new("0.1.1", "");

@@ -416,8 +416,11 @@ impl PdfView {
         self.saving = None;
         self.live_rev += 1;
         let Some(helper) = helper_path() else {
-            self.error =
-                Some("the PDF helper (spidair-pdf) is not installed next to spidair; set SPIDAIR_PDF_HELPER".into());
+            // What to do comes first: the line is cut at the column's end. An update made by 0.2.11 leaves the helper out.
+            self.error = Some(format!(
+                "no PDF helper: run `spidair update --to {}` (it is the program spidair-pdf next to spidair)",
+                env!("CARGO_PKG_VERSION")
+            ));
             return;
         };
         let worker = self.worker.get_or_insert_with(|| Worker::spawn(helper));
