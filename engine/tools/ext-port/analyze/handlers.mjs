@@ -89,11 +89,24 @@ export function installHandlers(C) {
     mergeInto(totals, body.stats);
   };
 
-  /** A subscription to tool_call that stays TODO (anywhere below `node`) becomes a handler that blocks every call. */
+  /** Whether `n` subscribes: `x.on(...)`, `x["on"](...)` or a bare `on(...)` taken out of `pi`. */
+  const isOnCall = (n) => {
+    if (!ts.isCallExpression(n)) return false;
+    const e = n.expression;
+    if (ts.isPropertyAccessExpression(e)) return e.name.text === "on";
+    if (ts.isElementAccessExpression(e)) return resolve(e.argumentExpression) === "on";
+    return ts.isIdentifier(e) && e.text === "on";
+  };
+
+  /**
+   * A subscription to tool_call that stays TODO (anywhere below `node`) becomes a handler that blocks every call. So does
+   * one whose event name cannot be read here (a loop variable, an imported constant): it may be tool_call.
+   */
   const blockUnregistered = (node, scope) =>
     walk(ts, node, (n) => {
-      if (!ts.isCallExpression(n) || !ts.isPropertyAccessExpression(n.expression) || n.expression.name.text !== "on") return;
-      if (n.arguments.length > 0 && resolve(n.arguments[0]) === "tool_call") register("tool_call", n, failClosed(n, scope, true));
+      if (!isOnCall(n) || n.arguments.length < 2) return;
+      const event = resolve(n.arguments[0]);
+      if (typeof event !== "string" || event === "tool_call") register("tool_call", n, failClosed(n, scope, true));
     });
 
   /** The function a handler argument names: a function declared in a scope that is visible here. */
@@ -256,7 +269,9 @@ export function installHandlers(C) {
       const isRegistration = ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression) &&
         ["pi.registerCommand", "pi.registerTool"].includes(dotted(ts, stmt.expression.expression));
       if (!isRegistration && containsHandler(ts, stmt)) {
-        const blocks = outermostBlocks(ts, stmt);
+        // The body of the function given to `.on(` is the guard itself, not a wrapper around a subscription.
+        const guard = (block) => ts.isFunctionLike(block.parent) && isOnCall(block.parent.parent);
+        const blocks = outermostBlocks(ts, stmt).filter((block) => !guard(block));
         if (blocks.length > 0) {
           if (blocks.every((block) => ts.isFunctionLike(block.parent))) {
             moduleTodo.push(`// wrapper ${stmtLines(stmt)[0]}: its handlers are translated below`);

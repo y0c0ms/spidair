@@ -56,12 +56,12 @@ impl Harness {
 
     /// The trust.json entry the approval stores: `external-provider:fake:["node","<program>"]`.
     fn trust_key() -> String {
-        Provider::fake().trust_key()
+        Provider::fake().trust_key(None)
     }
 
     /// Writes the approval of the fake provider, as the terminal question would.
     fn approve(&self) {
-        Provider::fake().approve(&self.agent);
+        Provider::fake().approve(&self.agent, None);
     }
 
     fn trust(&self) -> Option<Value> {

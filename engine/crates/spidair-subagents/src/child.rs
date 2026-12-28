@@ -1405,6 +1405,8 @@ pub(crate) mod tests {
             "--exact",
             "--nocapture",
             "--ignored",
+            // With one thread (libtest's default on one CPU) `test <name> ... ` stands before the child's first line.
+            "--test-threads=2",
             "--",
         ];
         let mut program = vec![exe];

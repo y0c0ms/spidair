@@ -91,6 +91,25 @@ test("a guard whose subscription is not translated blocks every call", () => {
   assert.equal(other.report.handlers, 0);
 });
 
+test("a guard subscribed in a way that is not translated still blocks, whatever the statement around it", () => {
+  const handler = '(event) => { return { block: true, reason: "no" }; }';
+  for (const line of [
+    `if (process.env.X) pi.on("tool_call", ${handler});`,
+    `process.env.X && pi.on("tool_call", ${handler});`,
+    `process.env.X ? pi.on("tool_call", ${handler}) : undefined;`,
+    `const off = pi.on("tool_call", ${handler});`,
+    `for (const ev of ["tool_call"]) pi.on(ev, ${handler});`,
+    `["tool_call"].forEach((ev) => pi.on(ev, ${handler}));`,
+    `pi.on(EVENTS.call, ${handler});`,
+    `pi["on"]("tool_call", ${handler});`,
+    `const { on } = pi; on("tool_call", ${handler});`,
+  ]) {
+    const { report, lib } = portSource(factory(`  ${line}`));
+    assert.ok(report.safetyItems.length >= 1, line);
+    assert.match(lib, BLOCKS, line);
+  }
+});
+
 test("the condition or loop around a subscription is a TODO; a function that subscribes is not", () => {
   const guard = 'pi.on("tool_call", (event) => { return { block: true, reason: "no" }; });';
   const conditional = portSource(factory(`  if (process.env.GUARD === "1") {\n    ${guard}\n  }`));
@@ -121,6 +140,9 @@ test("a catch that decides something is kept, unless nothing in the try can thro
   const guarded = (body) => factory(`  pi.on("tool_call", (event) => {\n    try {\n      ${body}\n    } catch {\n      return { block: true, reason: "bad" };\n    }\n  });`);
   assertBlocks(guarded("if (event.input.a.b === 1) { return; }"), [4]);
   assertBlocks(guarded("const input = event.input; if (input.a === 1) { return; }"), [4]);
+  // `for...of` over a missing value throws as well.
+  assertBlocks(guarded('for (const x of event.items) { pi.sendMessage("a"); }'), [4]);
+  assertBlocks(guarded('const input = event.input; for (const x of input) { pi.sendMessage("a"); }'), [4]);
   for (const safe of ['if (event.toolName === "a") { return; }', 'if (event.input?.a === "a") { return; }']) {
     const { report, lib } = portSource(guarded(safe));
     assert.deepEqual([report.todoLines, report.safetyItems], [0, []], safe);

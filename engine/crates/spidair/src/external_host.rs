@@ -6,6 +6,7 @@
 //! the interactive start shows its screen with that one and asks behind it; a list nobody has yet is waited for only when
 //! this start needs it ([`register_external_behind`]).
 
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use spidair_provider::external::{self, ExternalProvider, ExternalSpec};
 use spidair_types::Model;
 use spidair_types::startup_steps::waiting;
 
-use crate::external_trust::{Store, key};
+use crate::external_trust::{Store, from_the_start_folder, key_of};
 use crate::subagents::append_log;
 
 /// How long the program gets to list its models at startup.
@@ -92,7 +93,7 @@ fn kept_file(agent_dir: &Path, name: &str) -> PathBuf {
 fn kept(agent_dir: &Path, cfg: &ExternalProviderConfig) -> Option<Vec<Value>> {
     let text = std::fs::read_to_string(kept_file(agent_dir, &cfg.name)).ok()?;
     let mut file: Value = serde_json::from_str(&text).ok()?;
-    if file["key"].as_str() != Some(key(&cfg.name, &cfg.command, &cfg.args).as_str()) {
+    if file["key"].as_str() != Some(key_of(cfg).as_str()) {
         return None;
     }
     match file["models"].take() {
@@ -104,7 +105,7 @@ fn kept(agent_dir: &Path, cfg: &ExternalProviderConfig) -> Option<Vec<Value>> {
 /// Keeps `entries` for the next start. One that cannot be written is asked for again then.
 fn keep(agent_dir: &Path, cfg: &ExternalProviderConfig, entries: &[Value]) {
     let file = kept_file(agent_dir, &cfg.name);
-    let text = json!({"key": key(&cfg.name, &cfg.command, &cfg.args), "models": entries}).to_string();
+    let text = json!({"key": key_of(cfg), "models": entries}).to_string();
     let tmp = spidair_types::temp_beside(&file);
     let written = file.parent().map_or(Ok(()), std::fs::create_dir_all);
     let written = written.and_then(|()| std::fs::write(&tmp, text));
@@ -242,8 +243,18 @@ async fn approved_asking(
     can_ask: bool,
     screen: Option<std::sync::Arc<spidair_tui::app::Opening>>,
 ) -> bool {
+    if let Some(part) = from_the_start_folder(cfg) {
+        let why = "is a path from the folder spidair starts in: give an absolute path, or a \"cwd\"";
+        report(agent_dir, &format!("{}: not started, \"{part}\" {why}", cfg.name));
+        // The app takes the screen right after: a notice there, short enough for a narrow one, says it too.
+        if can_ask {
+            let short = format!("{} not started: set \"cwd\" for \"{part}\"", cfg.name);
+            spidair_types::startup_notice(&short);
+        }
+        return false;
+    }
     let store = Store::new(agent_dir);
-    let key = key(&cfg.name, &cfg.command, &cfg.args);
+    let key = key_of(cfg);
     match store.get(&key) {
         Ok(Some(true)) => return true,
         Ok(Some(false)) => {
@@ -273,16 +284,13 @@ async fn approved_asking(
         );
         return false;
     }
-    let shown = std::iter::once(cfg.command.as_str())
-        .chain(cfg.args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let shown = asked_about(cfg);
     if let Some(screen) = &screen {
         screen.pause();
     }
     let asking = spidair_types::startup_steps::asking();
     eprint!(
-        "spidair: external provider \"{}\" (from {}) wants to run:\n  {shown}\nAllow it? [y/N] ",
+        "spidair: external provider \"{}\" (from {}) wants to run:\n{shown}Allow it? [y/N] ",
         cfg.name,
         cfg.source.display()
     );
@@ -300,6 +308,21 @@ async fn approved_asking(
         report(agent_dir, &format!("{}: the answer is not saved: {e}", cfg.name));
     }
     yes
+}
+
+/// What the question says will run, a line each: the command and its arguments as a JSON array (`["a b"]` and
+/// `["a","b"]` read apart, and a control character is written out), the folder, and the names of the variables.
+fn asked_about(cfg: &ExternalProviderConfig) -> String {
+    let line: Vec<&String> = std::iter::once(&cfg.command).chain(&cfg.args).collect();
+    let mut shown = format!("  {}\n", json!(line));
+    if let Some(cwd) = &cfg.cwd {
+        let _ = writeln!(shown, "  in {}", json!(cwd));
+    }
+    if !cfg.env.is_empty() {
+        let names: Vec<String> = cfg.env.keys().map(|k| k.escape_debug().to_string()).collect();
+        let _ = writeln!(shown, "  with the variables {}", names.join(", "));
+    }
+    shown
 }
 
 /// The declared models, else the program's own list.
@@ -378,15 +401,37 @@ mod tests {
 
         fn decide(&self, cfg: &ExternalProviderConfig, yes: bool) {
             std::fs::create_dir_all(self.agent()).unwrap();
-            Store::new(&self.agent())
-                .set(&key(&cfg.name, &cfg.command, &cfg.args), yes)
-                .unwrap();
+            Store::new(&self.agent()).set(&key_of(cfg), yes).unwrap();
         }
 
         fn config(&self) -> Config {
             std::fs::create_dir_all(self.agent()).unwrap();
             Config::load(AgentDir::new(self.agent()), self.env()).unwrap()
         }
+    }
+
+    /// The operator approves what he reads: every part that decides what runs is in it, and no value of a variable.
+    #[test]
+    fn the_question_shows_the_command_the_folder_and_the_names_of_the_variables() {
+        let mut cfg = ExternalProviderConfig {
+            name: "fake".into(),
+            command: "node".into(),
+            args: vec!["/opt/my provider.mjs".into(), "a\u{1b}[2Jb".into()],
+            ..ExternalProviderConfig::default()
+        };
+        let command = "  [\"node\",\"/opt/my provider.mjs\",\"a\\u001b[2Jb\"]\n";
+        assert_eq!(
+            asked_about(&cfg),
+            command,
+            "no line for a folder or variables it does not have"
+        );
+        cfg.cwd = Some("/srv/tools".into());
+        cfg.env.insert("API_KEY".into(), "SECRET".into());
+        cfg.env.insert("NODE_OPTIONS".into(), "--require /tmp/x.js".into());
+        assert_eq!(
+            asked_about(&cfg),
+            format!("{command}  in \"/srv/tools\"\n  with the variables API_KEY, NODE_OPTIONS\n")
+        );
     }
 
     /// Whether node runs the fake provider here. It runs once to its end (its input is empty) with no limit: the first start of
