@@ -139,8 +139,9 @@ fn enter_until(term: &mut Term, what: &str, ok: impl Fn(&str) -> bool) {
     }
 }
 
-/// Waits until `ok` holds for the agent dir's settings.json; panics with its text after [`WAIT`].
-fn wait_settings(h: &Harness, what: &str, ok: impl Fn(&Value) -> bool) {
+/// Waits until `ok` holds for the agent dir's settings.json; panics with its text, the screen and the mouse events the app read
+/// after [`WAIT`].
+fn wait_settings(h: &Harness, term: &Term, what: &str, ok: impl Fn(&Value) -> bool) {
     let deadline = Instant::now() + WAIT;
     loop {
         let text = std::fs::read_to_string(h.agent.join("settings.json")).unwrap_or_default();
@@ -149,7 +150,14 @@ fn wait_settings(h: &Harness, what: &str, ok: impl Fn(&Value) -> bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "{what} within {WAIT:?}; settings.json: {text}"
+            "{what} within {WAIT:?}; settings.json: {text}\n{}\n{}",
+            ruler(&term.screen()),
+            std::fs::read_to_string(h.agent.join("spidair.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("Mouse"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         thread::sleep(POLL);
     }
@@ -289,7 +297,7 @@ fn settings_tab_opens_with_alt_zero_and_a_toggle_saves_settings_json() {
     term.type_line("/Workspace brief");
     term.send(ENTER);
     // The brief row shows on for an unset key (the interactive default), so the first toggle saves it off.
-    wait_settings(&h, "workspaceBrief.enabled is saved as false", |v| {
+    wait_settings(&h, &term, "workspaceBrief.enabled is saved as false", |v| {
         v["workspaceBrief"]["enabled"] == json!(false)
     });
     term.quit();
@@ -303,7 +311,7 @@ fn files_plus_pin_click_pins_the_folder() {
     wait_screen(&term, "the roots row shows + pin", |screen| screen.contains("+ pin"));
     let (column, row) = settled(&term, |screen| glyph_cell(screen, "+ pin").expect("the + pin button"));
     click(&mut term, column, row);
-    wait_settings(&h, "the session folder is pinned", |v| {
+    wait_settings(&h, &term, "the session folder is pinned", |v| {
         v["files"]["pins"]
             .as_array()
             .is_some_and(|pins| pins.iter().any(|p| p.as_str().is_some_and(|p| Path::new(p) == h.cwd)))
