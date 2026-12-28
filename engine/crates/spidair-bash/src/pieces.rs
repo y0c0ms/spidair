@@ -6,7 +6,7 @@ use std::ops::Range;
 use tree_sitter::Node;
 
 use crate::heredoc::MARK;
-use crate::lexical::{self, Read, push_pieces, push_text, refuse};
+use crate::lexical::{self, Read, ends_escaping, push_pieces, push_text, refuse};
 use crate::script::{Piece, Substitution, SubstitutionKind, Word};
 use crate::walk::{Walker, read};
 
@@ -299,6 +299,9 @@ impl Walker<'_> {
     /// The substitutions in a node whose text is not read further. Every token of it is checked to hold none that the parser
     /// did not see.
     pub(crate) fn opaque(&mut self, node: Node<'_>) -> Read<Vec<Substitution>> {
+        if node.kind() == "expansion" {
+            self.is_one_expansion(node)?;
+        }
         let mut cursor = node.walk();
         let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
         self.opaque_among(&children, node.byte_range())
@@ -337,6 +340,24 @@ impl Walker<'_> {
         let inner = self.opaque(node);
         self.arithmetic = before;
         inner
+    }
+
+    /// Refuses a `${...}` that is none to bash, or ends earlier: the commands behind it would be hidden. In `$${x;a;}` the `$$` is a
+    /// variable, and a `{` in `${x%{*}` pairs with no `}`, though the parser looks for one.
+    fn is_one_expansion(&self, node: Node<'_>) -> Read<()> {
+        let start = self.reader.start(node);
+        let before = &self.reader.text[..start];
+        let text = before.trim_end_matches('$');
+        // The first one is text behind a `\`.
+        let odd = before[text.len()..].len() % 2 == 1;
+        if odd != ends_escaping(text) {
+            return refuse("a `$$` in front of a `{`");
+        }
+        if ends_at_the_end(&without_substitutions(node, self.reader.of(node))) {
+            Ok(())
+        } else {
+            refuse("a `{` in an expansion that is not understood")
+        }
     }
 
     /// Refuses a `${...}` in double quotes, or an arithmetic, whose end depends on what a `'` in it means. Bash takes the one in
@@ -403,6 +424,31 @@ fn without_substitutions(node: Node<'_>, text: &str) -> String {
     out
 }
 
+/// Whether the `}` that ends the `${...}` at the start of `text` is its last character: the first one that is not escaped, quoted
+/// or the end of an expansion inside.
+fn ends_at_the_end(text: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (c, quote) {
+            ('\'', Some('\'')) | ('"', Some('"')) => quote = None,
+            (_, Some('\'')) => {}
+            ('\\', _) => drop(chars.next()),
+            ('\'' | '"', None) => quote = Some(c),
+            ('$', None) if chars.next_if(|&(_, next)| next == '{').is_some() => depth += 1,
+            ('}', None) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1 == text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the quote after `inner` is the first one that is not escaped.
 fn ends_only_at_the_end(inner: &str) -> bool {
     let mut chars = inner.chars();
@@ -424,7 +470,38 @@ pub(crate) fn is_name(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ends_only_at_the_end;
+    use super::{ends_at_the_end, ends_only_at_the_end};
+
+    #[test]
+    fn an_expansion_ends_at_its_first_brace_that_is_not_taken() {
+        for whole in [
+            "${x}",
+            "${x%\\}}",
+            "${x%'}'}",
+            r"${x%'\'}",
+            "${x%$y}",
+            "${x:-$y$}",
+            "${x:-\"}\"}",
+            "${x:-${y}}",
+            "${x:-${y:-${z}}a}",
+            "${x%{*}",
+            "${x:-\"${y}\"}",
+            "${x:-\"\\\"}\"}",
+            "${x#{}",
+        ] {
+            assert!(ends_at_the_end(whole), "{whole}");
+        }
+        for more in [
+            "${x%{*}; a; }",
+            "${x:-{a}}",
+            "${x}}",
+            "${x:-${y}",
+            "${x%'}",
+            "${x%{1..2} | a }",
+        ] {
+            assert!(!ends_at_the_end(more), "{more}");
+        }
+    }
 
     #[test]
     fn a_quote_that_is_not_escaped_ends_the_string() {

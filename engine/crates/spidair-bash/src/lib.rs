@@ -15,6 +15,7 @@ mod heredoc;
 mod lexical;
 mod pieces;
 mod script;
+mod signs;
 mod tokens;
 mod walk;
 mod words;
@@ -52,5 +53,12 @@ pub fn parse(source: &str) -> Result<Script, Unreadable> {
 
 /// [`parse`] for the given platform.
 pub fn parse_with(source: &str, options: Options) -> Result<Script, Unreadable> {
-    walk::read(source, options, walk::MAX_NESTED)
+    let read = |text: &str| walk::read(text, options, walk::MAX_NESTED);
+    read(source).or_else(|unread| {
+        // Once more, with the signs marked that are text and that the parser may have taken for more.
+        let again = signs::mark(source).and_then(|marked| read(&marked).ok());
+        let mut script = again.ok_or(unread)?;
+        signs::restore(&mut script);
+        Ok(script)
+    })
 }

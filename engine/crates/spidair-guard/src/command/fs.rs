@@ -5,7 +5,10 @@ use super::{Blocked, Check, Cmd, Shell, Valued, abbreviated, expand_home, is_ass
 use std::path::{Component, Path};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
-const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
+/// Entries of `/dev` that are no disk: the streams, terminals, files in memory, and the sockets of bash (`/dev/tcp/HOST/PORT`).
+const SAFE_DEVICES: [&str; 12] = [
+    "null", "zero", "full", "stdout", "stderr", "tty", "pts", "ptmx", "shm", "mqueue", "tcp", "udp",
+];
 /// The names `PowerShell` has for `Remove-Item`.
 const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
 /// The names `cmd` has for its deletes, which take a whole tree with `/s`.
@@ -51,7 +54,7 @@ const PARALLEL: Valued = Valued {
     ],
 };
 
-/// A `/dev` path other than null, zero, full, the standard streams and `/dev/fd/*`. The path is normalized first, so
+/// A `/dev` path other than [`SAFE_DEVICES`] and `/dev/fd/*`. The path is normalized first, so
 /// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file. Only the entry directly under `/dev`
 /// names the device: `/dev/null/x` is not one.
 pub(super) fn is_device(t: &str) -> bool {

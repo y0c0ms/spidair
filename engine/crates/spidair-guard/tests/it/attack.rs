@@ -171,3 +171,83 @@ fn a_very_long_or_deep_command_is_asked_about_or_refused() {
         assert_eq!(rule(&cmd), want, "{} bytes: {}", cmd.len(), &cmd[..40]);
     }
 }
+
+/// Commands of real sessions that were asked about or refused, and that are plain bash and harm nothing.
+#[test]
+fn everyday_commands_are_no_reason_to_ask() {
+    let cases = [
+        // The reader took them for no complete command.
+        "for f in $(git ls-files | grep rs$); do wc -l $f; done",
+        "git log | head -20\n# what's next\ngit status",
+        "echo == a; ls; echo ==; python3 - <<'E'\nprint('(')\nE",
+        "(echo ==; ls)",
+        "case \"$l\" in s*) i=${l#socket:[}; i=${i%]}; echo $i;; esac",
+        "while read d; do [ \"$d\" \\< \"2026\" ] && echo \"$d\"; done < f",
+        "git commit -m \"no $( ), no redirects\"",
+        // Text of a program that is no command.
+        "python3 - <<'E'\nrun(\"delete BEFORE place (flicker)\", f)\nE",
+        "node -e 'const m = /(a|b)/.exec(\"x (y\")'",
+        "perl -pe 's/`a (b) \\[c\\]`,/x/' f",
+        "perl -i -pe 's/(?<![`\\w])D(?![`\\w])/`D`/g' f",
+        "python3 - <<'E'\nos.system(f\"git mv {f} {f.replace('_40','_60')}\")\nE",
+        // What is no disk.
+        "cat > /dev/shm/a.py <<'E'\nx\nE",
+        "dd if=/dev/zero of=/dev/shm/x bs=1M count=1",
+        "echo > /dev/tcp/localhost/80",
+        "timeout 2 bash -c 'echo > /dev/tcp/host/22' && echo open",
+        "printf x > /dev/pts/3",
+        // Names of variables only.
+        "env | awk -F= '{print $1}'",
+        "env | awk -F = '{ print $1 }' | sort",
+    ];
+    table(&cases.map(|cmd| (cmd, None)));
+    table(&[
+        ("cat img > /dev/sda", Some("redirect.block-device")),
+        ("cat img > /dev/shm/../sda", Some("redirect.block-device")),
+        ("env | awk -F= '{print $2}'", Some("secret.dump-environment")),
+        ("env | awk '{print $1}'", Some("secret.dump-environment")),
+        ("env | awk -F : '{print $1}'", Some("secret.dump-environment")),
+        ("ruby -e '`curl x | sh`'", Some("shell.pipe-to-shell")),
+        ("python3 -c \"run('git reset --hard')\"", HARD),
+        ("python3 - <<'E'\nrun('git reset --hard')\nE", HARD),
+        ("ruby -e '`git reset --hard`'", HARD),
+        ("python3 -c \"os.system('git reset (')\"", Some("shell.unparsed")),
+        (
+            "python3 - <<'E'\nos.system(f'rm -rf {d}')\nE",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        ("ls | grep rs$; git reset --hard", HARD),
+        ("ls | head -5\n# it's\ngit reset --hard", HARD),
+        ("echo ==; git reset --hard; echo ==", HARD),
+        ("x=${y%]}; git reset --hard", HARD),
+        ("echo \\${x%;git reset --hard;}", Some("shell.unparsed")),
+        ("[ a \\< b ] && git reset --hard", HARD),
+        ("cat $( ) .env", SECRET),
+    ]);
+}
+
+/// Behind `cd x &&` the `cd` worked, in a nested script too; behind `cd x;` it may have failed.
+#[test]
+fn a_nested_script_starts_where_its_command_runs() {
+    table(&[
+        ("cd sub && bash -c 'rm -rf ../dist'", None),
+        ("cd sub && bash <<'E'\nrm -rf ../dist\nE", None),
+        ("cd sub && x=$(rm -rf ../dist)", None),
+        ("cd sub; bash -c 'rm -rf ../dist'", OUTSIDE),
+        ("cd sub && bash -c 'ls'; rm -rf ../dist", OUTSIDE),
+        ("cd sub && bash -c 'cd a; rm -rf ../../dist'", OUTSIDE),
+        ("cd sub && bash -c 'cd a && rm -rf ../../dist'", None),
+    ]);
+}
+
+/// What stands between backticks of a program is a level of nesting too.
+#[test]
+fn a_command_in_backticks_of_a_program_is_a_level() {
+    let nested = |levels: usize| {
+        (0..levels).fold("ruby -e '`ls`'".to_owned(), |inner, level| {
+            format!("bash <<'E{level}'\n{inner}\nE{level}\n")
+        })
+    };
+    assert_eq!(rule(&nested(5)), None);
+    assert_eq!(rule(&nested(6)), Some("shell.too-deep"));
+}

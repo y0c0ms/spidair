@@ -721,6 +721,7 @@ impl<'a> Shell<'a> {
     /// output.
     fn apart(&mut self, captured: bool, check: impl FnOnce(&mut Self) -> Check) -> Check {
         let dirs = self.dirs.clone();
+        self.dirs.settle();
         let before = self.captured;
         self.captured |= captured;
         let checked = check(self);
@@ -733,6 +734,7 @@ impl<'a> Shell<'a> {
     fn at(&mut self, dirs: &Dirs, check: impl FnOnce(&mut Self) -> Check) -> Check {
         self.apart(false, |sh| {
             sh.dirs = dirs.clone();
+            sh.dirs.settle();
             check(sh)
         })
     }
@@ -1076,6 +1078,11 @@ impl<'a> Shell<'a> {
     fn runs(&mut self, runs: &[code::Run], depth: usize) -> Check {
         runs.iter().try_for_each(|run| match run {
             code::Run::Text(text) => self.apart(true, |sh| sh.command(text, depth + 1, false)),
+            code::Run::Perhaps(text) => match self.apart(true, |sh| sh.command(text, depth + 1, false)) {
+                // It is no command, then.
+                Err(blocked) if blocked.rule == UNREAD => Ok(()),
+                other => other,
+            },
             code::Run::Words(words) => self.apart(true, |sh| sh.command(&quoted(words), depth + 1, false)),
         })
     }
