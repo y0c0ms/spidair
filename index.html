@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spidair, a coding agent for your terminal</title>
+<meta name="description" content="A coding agent for your terminal, with files, git and running jobs in a panel beside the conversation.">
+<meta name="theme-color" content="#252834">
+<link rel="icon" type="image/svg+xml" href="media/spidair-logo.svg">
+<link rel="preload" href="media/fonts/atkinson-next.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Atkinson Next";src:url(media/fonts/atkinson-next.woff2) format("woff2");font-weight:400 700;font-display:swap}
+@font-face{font-family:"Atkinson Mono";src:url(media/fonts/atkinson-mono.woff2) format("woff2");font-weight:400 600;font-display:swap}
+:root{--ground:#252834;--ink:#eceef6;--soft:#b0b5ca;--line:#454a5e;--red:#ff8084;--term:#0e0f14;color-scheme:dark;--w:1120px}
+*{box-sizing:border-box;margin:0}
+html{background:var(--ground);color:var(--ink);font:18px/1.6 "Atkinson Next",sans-serif;scroll-behavior:smooth;scrollbar-color:var(--soft) var(--ground)}
+::selection{background:var(--ink);color:var(--ground)}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px} a:hover{color:var(--red)}
+:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+.w{max-width:var(--w);margin:0 auto;padding:0 32px}
+nav{display:flex;align-items:baseline;gap:28px;padding-top:28px}
+nav b{font-size:22px;font-weight:700;margin-right:auto}
+.hero{position:relative;padding:88px 0 64px}
+h1{font-size:clamp(40px,5.6vw,66px);line-height:1.04;letter-spacing:-.025em;font-weight:700;max-width:11.5em;text-wrap:balance}
+.lede{font-size:21px;line-height:1.5;max-width:33em;margin-top:26px}
+.go{display:flex;flex-wrap:wrap;align-items:center;gap:14px 28px;margin-top:34px}
+.dl{background:var(--ink);color:#17181f;text-decoration:none;font-weight:600;padding:13px 22px;border-radius:4px} .dl:hover{background:#fff;color:#17181f}
+.fine{color:var(--soft);font-size:16px;margin-top:18px}
+.spider{position:absolute;right:160px;top:-120px;width:232px;pointer-events:none;transform-origin:50% -300px;animation:drop 1.5s cubic-bezier(.16,1,.3,1) both}
+.spider:before{content:"";position:absolute;left:50%;bottom:40%;height:900px;width:1px;background:#8d93b3}
+.spider img{position:relative;display:block;width:100%;image-rendering:pixelated;margin-top:148px}
+@keyframes drop{from{transform:translateY(-190px)}to{transform:none}}
+.tabs{display:flex;flex-wrap:wrap;gap:4px 26px}
+.tabs button{all:unset;cursor:pointer;padding:8px 0;color:var(--soft);border-bottom:2px solid transparent}
+.tabs button:hover{color:var(--ink)} .tabs button:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+.tabs button[aria-current=true]{color:var(--ink);font-weight:600;border-color:var(--red)}
+.tabs #play{margin-left:auto;font-weight:400;border-color:transparent}
+.stage{position:relative;aspect-ratio:1200/680;background:var(--term);border:10px solid var(--term);border-radius:6px;overflow:hidden;touch-action:pan-y;margin-top:10px}
+.slide{position:absolute;inset:0;visibility:hidden} .slide.is-active{visibility:visible}
+.slide video{display:block;width:100%;height:100%;object-fit:contain}
+#demo-caption{margin-top:14px;min-height:1.6em}
+section{margin-top:120px}
+h2{font-size:clamp(28px,3.2vw,38px);line-height:1.15;letter-spacing:-.018em;font-weight:700;max-width:22em;text-wrap:balance}
+p{max-width:37em} h2+p{margin-top:18px} p+p{margin-top:14px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:64px;align-items:start}
+.code{grid-template-columns:2fr 3fr}
+.lanes{display:grid;gap:30px;padding-top:8px} .lanes h3{font-size:17px;font-weight:600;margin-bottom:10px}
+.bar{display:flex;height:44px;font-size:15px;gap:2px} .bar span{display:flex;align-items:center;padding:0 12px;white-space:nowrap;overflow:hidden}
+.bar span{border-radius:3px} .c{background:#343849;color:var(--soft)} .n,.b{background:#8d93b3;color:#14151b}
+table{width:100%;border-collapse:collapse;margin-top:32px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:13px 0;border-bottom:1px solid var(--line);font-weight:400} td,thead th+th{text-align:right;width:19%}
+thead th{font-weight:600;border-color:var(--ink)} td:nth-child(2){font-weight:700}
+.note{color:var(--soft);font-size:16px;margin-top:18px}
+dl{margin-top:30px} dl div{display:grid;grid-template-columns:10em 1fr;gap:24px;padding:16px 0;border-top:1px solid var(--line)} dt{font-weight:700} dd{margin:0;max-width:37em}
+pre{color:#d5d7e2;padding:8px 0 0;overflow-x:auto;font:14px/1.65 "Atkinson Mono",monospace;tab-size:4}
+pre .c{background:none;color:#9a9eb3} pre .k{color:#ff8a8d} pre .t{color:#b9c0ee} pre .s{color:#8fd19e} pre .fu{color:#e9c98b}
+footer{margin-top:120px;border-top:1px solid var(--ink);padding:26px 0 48px;display:flex;flex-wrap:wrap;gap:10px 28px} footer span{margin-right:auto}
+@media(max-width:1000px){.spider{width:150px;right:170px} .spider img{margin-top:110px}}
+@media(max-width:820px){table{font-size:15px} td,thead th+th{padding-left:10px;width:auto} html{font-size:17px} pre{font-size:12px;white-space:pre-wrap;overflow-wrap:break-word} .w{padding:0 20px} .two,.code{grid-template-columns:minmax(0,1fr);gap:36px} section,footer{margin-top:84px}
+ .hero{padding:150px 0 48px} .spider{width:120px;top:-90px;right:150px} .spider img{margin-top:96px} .lede{font-size:19px} dl div{grid-template-columns:1fr;gap:4px} .stage{border-width:4px} .tabs{gap:0 20px}}
+@media(prefers-reduced-motion:reduce){.spider{animation:none} html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div class="w">
+<nav><b>spidair</b><a href="https://github.com/y0c0ms/spidair/releases">Releases</a><a href="https://github.com/y0c0ms/spidair">GitHub</a></nav>
+<header class="hero">
+<div class="spider" aria-hidden="true"><img src="media/spider-on-dark.svg" alt=""></div>
+<h1>A coding agent for your terminal.</h1>
+<p class="lede">spidair reads, edits and runs code with you. Files, git and running jobs stay open in a panel beside the conversation. It loads extra tools only when the task needs them, which keeps the first request small.</p>
+<div class="go"><a class="dl" href="https://github.com/y0c0ms/spidair/releases/latest">Download spidair</a><a href="https://github.com/y0c0ms/spidair">Read the source</a></div>
+<p class="fine">For Linux and Windows. Free and open source, MIT licence.</p>
+</header>
+<div id="demo" tabindex="0" role="group" aria-roledescription="carousel" aria-label="spidair at work, six short recordings">
+<div class="tabs dots" aria-label="Choose a recording"><button type="button" data-go="0" aria-current="true">Agents</button><button type="button" data-go="1">Files</button><button type="button" data-go="2">Git</button><button type="button" data-go="3">Diagrams</button><button type="button" data-go="4">Todo</button><button type="button" data-go="5">Resume</button><button type="button" id="play" aria-label="Pause">Pause</button></div>
+<div class="stage">
+        <div class="slide is-active" role="group" aria-roledescription="slide" aria-label="1 of 6: Agents">
+          <video muted playsinline preload="none" poster="media/hero/agents.webp" aria-label="spidair starts three subagents in the background, and the Agents panel shows each one working"><source data-src="media/hero/agents.mp4" type="video/mp4"></video>
+        </div>
+        <div class="slide" role="group" aria-roledescription="slide" aria-label="2 of 6: Files" aria-hidden="true">
+          <video muted playsinline preload="none" poster="media/hero/files.webp" aria-label="spidair writes new files and the Files tree shows them"><source data-src="media/hero/files.mp4" type="video/mp4"></video>
+        </div>
+        <div class="slide" role="group" aria-roledescription="slide" aria-label="3 of 6: Git" aria-hidden="true">
+          <video muted playsinline preload="none" poster="media/hero/git.webp" aria-label="spidair changes a file; the Git tab shows the diff, stages and commits it, and the graph grows"><source data-src="media/hero/git.mp4" type="video/mp4"></video>
+        </div>
+        <div class="slide" role="group" aria-roledescription="slide" aria-label="4 of 6: Diagrams" aria-hidden="true">
+          <video muted playsinline preload="none" poster="media/hero/diagram.webp" aria-label="a Mermaid diagram renders in the side panel"><source data-src="media/hero/diagram.mp4" type="video/mp4"></video>
+        </div>
+        <div class="slide" role="group" aria-roledescription="slide" aria-label="5 of 6: Todo" aria-hidden="true">
+          <video muted playsinline preload="none" poster="media/hero/todo.webp" aria-label="the agent keeps a task list and ticks it off"><source data-src="media/hero/todo.mp4" type="video/mp4"></video>
+        </div>
+        <div class="slide" role="group" aria-roledescription="slide" aria-label="6 of 6: Resume" aria-hidden="true">
+          <video muted playsinline preload="none" poster="media/hero/resume.webp" aria-label="the resume panel lists this folder, the machine and sesync sessions, including one from another machine and tool"><source data-src="media/hero/resume.mp4" type="video/mp4"></video>
+        </div>
+      </div>
+<p id="demo-caption"></p>
+</div>
+<section class="two">
+<div><h2>It avoids paying twice for the same text</h2>
+<p>Every request to a model carries the whole conversation again. Providers charge much less for the part they have already seen, as long as nothing in it has changed.</p>
+<p>When a new tool is loaded, spidair adds it later in the conversation, so the part before it stays cheap. Some things still force a full re-read, such as some updates or a long pause. spidair then shows you the cost and asks first.</p></div>
+<div class="lanes">
+<div><h3>Tool list changed at the top</h3><div class="bar"><span class="b" style="width:100%">whole conversation, full price</span></div></div>
+<div><h3>Tool added at the end, as spidair does it</h3><div class="bar"><span class="c" style="width:72%">already seen, reduced price</span><span class="n" style="width:28%">new</span></div></div>
+</div>
+</section>
+<section>
+<h2>Compared with Claude Code and Pi</h2>
+<table><thead><tr><th scope="col"><span style="position:absolute;clip-path:inset(50%)">Measure</span></th><th scope="col">spidair</th><th scope="col">Claude Code</th><th scope="col">Pi</th></tr></thead><tbody><tr><th scope=row>Passed, of 50 runs</th><td>50</td><td>50</td><td>50</td></tr><tr><th scope=row>Cost</th><td>$0.069</td><td>$0.103</td><td>$0.055</td></tr><tr><th scope=row>Prompt tokens</th><td>37,500</td><td>100,900</td><td>23,900</td></tr><tr><th scope=row>Time, median</th><td>11.7 s</td><td>14.4 s</td><td>12.1 s</td></tr></tbody></table>
+<p class="note">Ten short coding tasks, five runs each, figures per run, all with Claude Sonnet 5.6 at list price, 23 to 26 December 2026. Pi was cheaper than spidair here, Claude Code more expensive. Long conversations are not measured yet.</p>
+</section>
+<section><h2>What else it does</h2><dl><div><dt>Subagents</dt><dd>Split a job into parts that run side by side or as a chain. A part can work in a git worktree of its own.</dd></div><div><dt>Away mode</dt><dd>Leave it working. It goes through its task list, takes the option it would have recommended, and reports when you are back.</dd></div><div><dt>Models</dt><dd>Anthropic, Google, OpenAI-compatible servers, or a local model through llama.cpp or llama-swap.</dd></div><div><dt>Secrets</dt><dd>Keys and passwords are blocked before a command runs or a file is read, and blanked out before the model sees them.</dd></div><div><dt>Undo</dt><dd>A checkpoint of the files before each turn lets you put the edited files back as they were.</dd></div></dl></section>
+<section class="two code">
+<div><h2>Add your own behaviour in Rust</h2><p>An extension listens to what happens in a session and can add tools, messages or a line in the status bar. This one counts the tools that have run.</p></div>
+<pre><span class="k">use</span> serde_json::Value;
+<span class="k">use</span> spidair_ext::{
+    effect::Effect,
+    event::{EventName, HostEvent},
+    registry::{Cx, Extension},
+};
+
+#[derive(Default)]
+struct ToolCount(u32);
+
+<span class="k">impl</span> <span class="t">Extension</span> <span class="k">for</span> <span class="t">ToolCount</span> {
+    <span class="k">fn</span> <span class="fu">name</span>(&amp;self) -&gt; &amp;str { <span class="s">"tool-count"</span> }
+
+    <span class="k">fn</span> <span class="fu">handles</span>(&amp;self, name: <span class="t">EventName</span>) -&gt; bool {
+        name == <span class="t">EventName</span>::ToolExecutionEnd
+    }
+
+    <span class="k">fn</span> <span class="fu">on_event</span>(
+        &amp;<span class="k">mut</span> self,
+        _event: &amp;<span class="t">HostEvent</span>,
+        cx: &amp;<span class="k">mut</span> <span class="t">Cx</span>&lt;'_&gt;,
+    ) -&gt; <span class="t">Value</span> {
+        self.0 += 1;
+        cx.effects.push(<span class="t">Effect</span>::SetStatus {
+            key: <span class="s">"tools"</span>.into(),
+            text: Some(format!(<span class="s">"{} tools"</span>, self.0)),
+        });
+        <span class="t">Value</span>::Null <span class="c">// no answer: this extension only observes</span>
+    }
+}
+</pre>
+</section>
+<footer><span>spidair</span><a href="https://github.com/y0c0ms/spidair/releases/latest">Download</a><a href="https://github.com/y0c0ms/spidair">GitHub</a><a href="https://github.com/y0c0ms/spidair/blob/main/SECURITY.md">Security</a><a href="https://github.com/y0c0ms/spidair/blob/main/LICENSE">Licence</a></footer>
+</div>
+<script>
+
+  /* hero carousel: one clip plays at a time. The poster of the next slide is already decoded and the next clip is
+     fetched while the current one plays, so a switch shows a frame at once and starts the clip without a wait. */
+  (function(){
+    const root=document.getElementById('demo');
+    if(!root) return;
+    const slides=[...root.querySelectorAll('.slide')];
+    const dots=[...root.querySelectorAll('.dots button')];
+    const caption=document.getElementById('demo-caption');
+    const captions=['Three subagents check the network code. The panel lists each one while it runs.', 'New files appear in the tree as the agent writes them.', 'The agent edits a file. The diff opens, the change is staged and committed, and the graph grows.', 'A diagram opens in the side panel instead of filling the conversation.', 'The agent keeps a task list and ticks it off as it goes.', 'Pick up an earlier session, from this folder, this machine, or another machine.'];
+    const still=matchMedia('(prefers-reduced-motion: reduce)');
+    let index=0, held=false, onScreen=true, chosen=false, stopped=false;
+    const button=document.getElementById('play');
+    const video=i=>slides[i].querySelector('video');
+    // Posters are decoded up front, so a switch never shows an empty box.
+    slides.forEach(s=>{ const p=video(slides.indexOf(s)).poster; if(p){ const img=new Image(); img.src=p; } });
+    // Sources are set once per clip; preload='auto' is what makes the browser fetch it.
+    const fetchClip=v=>{
+      if(v.dataset.loaded) return;
+      v.dataset.loaded='1';
+      v.preload='auto';
+      v.querySelectorAll('source').forEach(s=>s.src=s.dataset.src);
+      v.load();
+    };
+    const playCurrent=()=>{
+      if(still.matches) return;
+      fetchClip(video(index));
+      if(held||stopped||!onScreen) return;
+      video(index).play().catch(()=>{});
+    };
+    const show=i=>{
+      index=(i+slides.length)%slides.length;
+      slides.forEach((s,k)=>{
+        const on=k===index;
+        s.classList.toggle('is-active',on);
+        s.setAttribute('aria-hidden',String(!on));
+        if(!on){ const v=video(k); v.pause(); v.currentTime=0; }
+      });
+      dots.forEach((d,k)=>d.setAttribute('aria-current',String(k===index)));
+      caption.textContent=captions[index];
+      playCurrent();
+    };
+    // The next clip is fetched once the current one has started, so the two downloads do not compete.
+    slides.forEach((s,k)=>{
+      const v=video(k);
+      v.addEventListener('playing',()=>{ if(k===index && !still.matches) fetchClip(video((k+1)%slides.length)); });
+      v.addEventListener('ended',()=>{ if(k!==index) return; if(chosen) setTimeout(()=>{ if(k===index){ v.currentTime=0; playCurrent(); } },1500); else show(index+1); });
+    });
+    const hold=on=>{
+      held=on;
+      if(on) video(index).pause(); else playCurrent();
+    };
+    button.hidden=still.matches;
+    button.addEventListener('click',()=>{ stopped=!stopped; button.textContent=stopped?'Play':'Pause'; button.setAttribute('aria-label',button.textContent); if(stopped) video(index).pause(); else playCurrent(); });
+    root.addEventListener('click',e=>{
+      const step=e.target.closest('[data-step]');
+      const go=e.target.closest('[data-go]');
+      if(step) show(index+Number(step.dataset.step));
+      else if(go){ chosen=true; stopped=false; button.textContent='Pause'; button.setAttribute('aria-label','Pause'); show(Number(go.dataset.go)); }
+    });
+    root.addEventListener('keydown',e=>{
+      if(e.key==='ArrowRight'){ e.preventDefault(); chosen=true; show(index+1); }
+      else if(e.key==='ArrowLeft'){ e.preventDefault(); chosen=true; show(index-1); }
+    });
+    // Swipe on touch screens.
+    let sx=null, sy=0;
+    const stage=root.querySelector('.stage');
+    stage.addEventListener('pointerdown',e=>{ if(e.pointerType==='touch'){ sx=e.clientX; sy=e.clientY; } });
+    stage.addEventListener('pointerup',e=>{
+      if(sx===null) return;
+      const dx=e.clientX-sx, dy=e.clientY-sy;
+      sx=null;
+      if(Math.abs(dx)>40 && Math.abs(dx)>Math.abs(dy)) chosen=true, show(index+(dx<0?1:-1));
+    });
+    // Scrolled out of view: stop. Back in view: carry on.
+    new IntersectionObserver(([entry])=>{
+      onScreen=entry.isIntersecting;
+      if(onScreen) playCurrent(); else video(index).pause();
+    },{threshold:0.1}).observe(root);
+    // Reduced motion: posters only, no clip is loaded or played.
+    show(0);
+  })();
+</script>
+</body>
+</html>
