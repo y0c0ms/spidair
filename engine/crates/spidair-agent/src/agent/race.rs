@@ -597,7 +597,7 @@ async fn a_switch_while_a_job_ends<H: 'static>(
 }
 
 fn one_step(agent: &Agent, id: &str, messages: Vec<Message>) {
-    agent.switch_conversation(Some(id.into()), messages);
+    agent.switch_conversation(Some(id.into()), messages, true);
 }
 
 #[test]

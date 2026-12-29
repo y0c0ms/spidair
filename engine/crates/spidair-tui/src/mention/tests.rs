@@ -647,6 +647,11 @@ fn drain_says_when_entries_came_and_keeps_a_repeat_walk_behind_the_old_list() {
         !list.drain(until),
         "entries of the repeat walk wait behind the old list"
     );
+    assert!(
+        list.index.entries.is_empty(),
+        "the entries of the repeat walk went into the old list: {:?}",
+        list.index.entries
+    );
 }
 
 #[test]
@@ -731,4 +736,16 @@ fn tab_with_control_or_alt_takes_nothing() {
     }
     assert_eq!(list.handle_key(key(KeyCode::Tab)), Handled::Consumed);
     assert_eq!(list.take().map(|take| take.text).as_deref(), Some("@src/main.rs"));
+}
+
+/// `recompute` says what changed: the rows alone, or the total alone.
+#[test]
+fn recompute_reports_a_change_of_rows_or_of_the_total() {
+    let mut list = listing(PROJECT);
+    list.refresh();
+    let old = vec![usize::MAX];
+    assert!(list.recompute(&old), "the rows changed");
+    let old_rows = list.rows.clone();
+    list.total += 7;
+    assert!(list.recompute(&old_rows), "the total changed");
 }

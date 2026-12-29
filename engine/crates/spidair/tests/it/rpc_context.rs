@@ -101,6 +101,50 @@ impl Env {
         self.run_rpc_with(profile, prompts, &[]).await
     }
 
+    /// Sends raw protocol `commands` in order (waiting for each `response` or `agent_settled`), with `vars` in the
+    /// child's environment, and returns every protocol line it wrote.
+    async fn run_rpc_commands(&self, commands: &[Value], vars: &[(&str, &str)]) -> Vec<Value> {
+        let mut std_cmd = StdCommand::new(bin());
+        std_cmd
+            .env("SPIDAIR_AGENT_DIR", self.path("agent"))
+            .env("HOME", self.path("home"))
+            .isolate_state(&self.path("home"))
+            .env("SPIDAIR_USER_SETTINGS", self.path("user-settings.json"))
+            .env("SPIDAIR_CONFIG", self.path("pkg/config/spidair.config.json"))
+            .current_dir(self.path("cwd"))
+            .env_remove("SPIDAIR_PROFILE")
+            .env_remove("SPIDAIR_SKILLS")
+            .env_remove("SPIDAIR_SUBAGENT_DEPTH")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN");
+        for (key, value) in vars {
+            std_cmd.env(key, value);
+        }
+        let mut cmd = Command::from(std_cmd);
+        cmd.args(["--mode", "rpc", "--no-session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        for command in commands {
+            let line = format!("{command}\n");
+            stdin.write_all(line.as_bytes()).await.unwrap();
+            if tokio::time::timeout(TIMEOUT, await_command(&mut lines, command, &mut seen))
+                .await
+                .is_err()
+            {
+                panic!("the command did not answer in time: {command}");
+            }
+        }
+        drop(stdin);
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "exit {status:?}");
+        seen
+    }
+
     /// [`Env::run_rpc`] with `vars` in the child's environment (they win over the fixture's own).
     async fn run_rpc_with(&self, profile: Option<&str>, prompts: &[&str], vars: &[(&str, &str)]) -> Vec<Value> {
         let mut std_cmd = StdCommand::new(bin());
@@ -145,6 +189,25 @@ impl Env {
 fn bin() -> PathBuf {
     std::env::var_os("NEXTEST_BIN_EXE_spidair")
         .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_spidair")), PathBuf::from)
+}
+
+/// Reads protocol lines until `command` (a prompt's `agent_settled`, else its `response`) is seen.
+async fn await_command<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>, command: &Value, seen: &mut Vec<Value>) {
+    let id = command["id"].clone();
+    let prompt = command["type"] == "prompt";
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let done = if prompt {
+            value["type"] == "agent_settled"
+        } else {
+            value["type"] == "response" && value["id"] == id
+        };
+        seen.push(value);
+        if done {
+            return;
+        }
+    }
+    panic!("stdout ended before {command}");
 }
 
 /// Reads protocol lines until `agent_settled`. A failed response on the way fails the test.
@@ -327,4 +390,47 @@ async fn skill_comes_from_the_package_root_without_a_brief() {
         !system.contains("<skills>"),
         "injection on empties the listing: {system}"
     );
+}
+
+/// `/new` without a session file gives the conversation a new id, and the hook commands get it from the next prompt on:
+/// the id `get_state` names after it, not the one the process started with.
+#[tokio::test]
+async fn a_new_session_without_a_file_reaches_the_hook_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("hook.jsonl");
+    let env = Env::new(
+        1,
+        json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "cat >> \"$HOOK_LOG\""}]}]}}),
+        true,
+    )
+    .await;
+    let seen = env
+        .run_rpc_commands(
+            &[
+                json!({"type": "new_session", "id": "1"}),
+                json!({"type": "get_state", "id": "2"}),
+                json!({"type": "prompt", "id": "3", "message": "hello"}),
+            ],
+            &[("HOOK_LOG", log.to_str().unwrap())],
+        )
+        .await;
+    for id in ["1", "2"] {
+        let response = seen
+            .iter()
+            .find(|value| value["type"] == "response" && value["id"] == id)
+            .expect("a response");
+        assert_eq!(response["success"], true, "{response}");
+    }
+    let state = seen
+        .iter()
+        .find(|value| value["type"] == "response" && value["id"] == "2")
+        .expect("the get_state response");
+    let id = state["data"]["sessionId"].as_str().expect("an id").to_owned();
+    let written = std::fs::read_to_string(&log).expect("the hook wrote its input");
+    let entries: Vec<Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["session_id"], id, "{entries:?}");
 }

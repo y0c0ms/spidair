@@ -100,11 +100,14 @@ impl UserShell {
         rows
     }
 
-    /// The header of a bash card, with what the user typed in place of the tool's name.
+    /// The header of a bash card, with what the user typed in place of the tool's name: the glyph, then the marks in
+    /// place of ` bash` and the `  $ ` prompt, then the highlighted command.
     fn header(&self, mut header: Row) -> Row {
         if let [_, name, prompt, ..] = header.as_mut_slice() {
             *name = seg(format!(" {}", self.marks()), Token::BashMode).bold();
             *prompt = seg(" ", Token::BashMode);
+        } else {
+            debug_assert!(false, "a bash header has a glyph, a name and a prompt: {header:?}");
         }
         header
     }
@@ -545,7 +548,7 @@ mod user_shell_card_tests {
     use super::*;
     use crate::prompt_frame::icons::IconMode;
     use crate::theme::{Theme, Token};
-    use spidair_types::BashExecutionMessage;
+    use spidair_types::{AgentEvent, BashExecutionMessage, Message};
 
     /// The card of a user's own command: whether its result counts as an error, and the colour of its border.
     fn ended(t: &mut Transcript, msg: &BashExecutionMessage, now: Instant) -> (bool, ratatui::style::Color) {
@@ -629,6 +632,110 @@ mod user_shell_card_tests {
             let (is_error, border) = ended(&mut t, &msg, now);
             assert_eq!(is_error, error, "{why}");
             assert_eq!(border, theme.color(token), "{why}");
+        }
+    }
+
+    /// The cards of the user's own commands in the transcript, in order, as their command lines.
+    fn shell_cards(t: &Transcript) -> Vec<String> {
+        (0..t.blocks.len())
+            .filter_map(|i| match &t.blocks[i].kind {
+                Kind::Tool(tool) if tool.user.is_some() => Some(
+                    tool.args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A resumed session's `bashExecution` message, without a `Started` event, gets a card of its own.
+    #[test]
+    fn a_resumed_command_without_a_started_event_gets_a_card() {
+        let now = Instant::now();
+        let mut t = Transcript::new();
+        let message = BashExecutionMessage {
+            command: "make".into(),
+            output: "ok".into(),
+            exit_code: Some(0),
+            timestamp: 9,
+            ..BashExecutionMessage::default()
+        };
+        t.push(
+            &AgentEvent::MessageEnd {
+                message: Box::new(Message::BashExecution(message)),
+            },
+            now,
+        );
+        assert_eq!(shell_cards(&t), ["make"]);
+    }
+
+    /// An update for a card that has ended changes nothing: the result of the command stays as it was.
+    #[test]
+    fn an_update_to_an_ended_card_is_ignored() {
+        let now = Instant::now();
+        let mut t = Transcript::new();
+        let message = BashExecutionMessage {
+            command: "echo hi".into(),
+            output: "hi".into(),
+            exit_code: Some(0),
+            timestamp: 7,
+            ..BashExecutionMessage::default()
+        };
+        t.user_shell_ended(&message, now);
+        t.user_shell_output(7, "later", now);
+        let &i = t.tools.get("user-shell-7").expect("the card");
+        let Kind::Tool(tool) = &t.blocks[i].kind else {
+            panic!("a tool card")
+        };
+        assert_eq!(
+            tool.output.as_ref().map(|o| format!("{o:?}")),
+            Some(format!("{:?}", ToolOutput::text("hi")))
+        );
+    }
+
+    /// The header of the user's card shows the marks and the command, not `bash` nor the `$` prompt of a call.
+    #[test]
+    fn a_user_commands_header_shows_the_marks_and_the_command() {
+        let now = Instant::now();
+        for (hidden, command, marks) in [(false, "echo hi", "!"), (true, "env", "!!")] {
+            let mut t = Transcript::new();
+            let message = BashExecutionMessage {
+                command: command.into(),
+                output: String::new(),
+                exit_code: Some(0),
+                timestamp: 1,
+                exclude_from_context: hidden.then_some(true),
+                ..BashExecutionMessage::default()
+            };
+            t.user_shell_started(1, command, hidden, now);
+            t.user_shell_ended(&message, now);
+            let &i = t.tools.get("user-shell-1").expect("the card");
+            let Kind::Tool(tool) = &t.blocks[i].kind else {
+                panic!("a tool card")
+            };
+            let theme = Theme::default();
+            let ctx = Ctx {
+                theme: &theme,
+                width: 80,
+                diagram_cap: 0,
+                now,
+                show_thinking: false,
+                thinking_label: None,
+                thinking_style: ThinkingStyle {
+                    icons: IconMode::Unicode,
+                    low_motion: false,
+                },
+                tools_expanded: false,
+                cap: 20,
+                stop_armed: false,
+            };
+            let lines = tool.layout(&ctx);
+            let head: String = lines[0].spans.iter().map(|span| span.content.as_ref()).collect();
+            assert!(head.contains(marks) && head.contains(command), "{head}");
+            assert!(!head.contains("bash") && !head.contains('$'), "{head}");
         }
     }
 }

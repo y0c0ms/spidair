@@ -363,6 +363,9 @@ fn a_resumed_session_shows_the_commands_as_they_ran() {
     ] {
         assert!(shown.contains(part), "{part}:\n{shown}");
     }
+    for header in ["!! env", "! sleep 9", "! true"] {
+        assert_eq!(shown.matches(header).count(), 1, "{header} shown once:\n{shown}");
+    }
 }
 
 #[test]

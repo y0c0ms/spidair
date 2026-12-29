@@ -44,7 +44,7 @@ pub(super) struct Dictation {
     helper: Helper,
     desk: Desk,
     /// The microphone is this session's until the words are there.
-    hold: Hold,
+    hold: Arc<Hold>,
     renewed: Instant,
 }
 
@@ -53,8 +53,8 @@ impl Dictation {
         let Self { mut helper, hold, .. } = self;
         helper.send(&Command::Close);
         drop(helper.stdin);
-        reap(helper.child, true);
-        drop(hold);
+        // The hold is released once the helper has exited and given the device back.
+        reap(helper.child, true, Some(hold));
     }
 }
 
@@ -121,7 +121,7 @@ impl Voice {
         if let Some(before) = before {
             before.close();
         }
-        let hold = Hold::take(&desk.agent_dir, desk.name.clone(), u64::from(id))?;
+        let hold = Arc::new(Hold::take(&desk.agent_dir, desk.name.clone(), u64::from(id))?);
         let (mut helper, stdout) = Helper::spawn(&path).ok_or(NO_HELPER)?;
         log(&format!("hold to speak: helper started (pid {})", helper.child.id()));
         helper.send(&Command::Open(open_of(&config, stt_url, &desk.agent_dir)));

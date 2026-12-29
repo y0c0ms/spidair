@@ -378,7 +378,6 @@ pub(crate) fn belongs_to(message: &Message, messages: &[Message]) -> bool {
     call.is_some_and(|id| holds_call(messages, id))
 }
 
-/// Whether the conversation holds the tool call `id`.
 /// Whether `job` still runs and its result would join (or start) a run of the conversation now open: it was started in
 /// this session, or the conversation holds its call.
 pub(crate) fn reports_here(st: &State, job: &JobEntry) -> bool {
@@ -386,6 +385,7 @@ pub(crate) fn reports_here(st: &State, job: &JobEntry) -> bool {
         && (job.session == st.cfg.session_id || holds_call(&st.messages, &job.info.tool_call_id))
 }
 
+/// Whether the conversation holds the tool call `id`.
 pub(crate) fn holds_call(messages: &[Message], id: &str) -> bool {
     messages
         .iter()

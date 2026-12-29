@@ -308,3 +308,124 @@ async fn a_rename_in_the_panel_names_the_open_session_and_any_other() {
         Some("that one")
     );
 }
+
+/// A tool that starts a background job and hands its completer to the test.
+struct JobStart {
+    completer: Mutex<Option<UnboundedSender<spidair_types::JobCompleter>>>,
+}
+
+impl Tool for JobStart {
+    fn definition(&self) -> spidair_types::ToolDef {
+        spidair_types::ToolDef {
+            name: "start_job".into(),
+            description: "Starts a background job.".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(
+        &self,
+        _id: String,
+        _args: Value,
+        _ctx: spidair_types::ToolContext,
+    ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
+        Box::pin(async move {
+            let (job, done) = spidair_types::Job::new("a job");
+            if let Some(sender) = self.completer.lock().unwrap().take() {
+                let _ = sender.send(done);
+            }
+            Ok(spidair_types::ToolOutcome::Pending(job))
+        })
+    }
+}
+
+/// Asks for `start_job` in the first request and answers "ok" in the second.
+struct AsksForJob {
+    asked: AtomicBool,
+}
+
+impl Provider for AsksForJob {
+    fn stream(&self, _req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        let first = !self.asked.swap(true, Ordering::SeqCst);
+        let (reason, message) = if first {
+            (
+                StopReason::ToolUse,
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(spidair_types::ToolCall::new(
+                        "c1",
+                        "start_job",
+                        json!({}),
+                    ))],
+                    stop_reason: StopReason::ToolUse,
+                    ..AssistantMessage::default()
+                },
+            )
+        } else {
+            (
+                StopReason::Stop,
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    stop_reason: StopReason::Stop,
+                    ..AssistantMessage::default()
+                },
+            )
+        };
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            tx.send(AssistantEvent::Done {
+                reason,
+                message: Box::new(message),
+            })
+            .await
+            .ok();
+        });
+        rx
+    }
+}
+
+/// A conversation without a session file has nothing to `/resume`: after `/new` and the end of its job, the notice says
+/// no model gets it instead of offering `/resume`. No field is set by hand: the switch through the interactive layer
+/// marks the conversation unsaved.
+#[tokio::test]
+async fn a_job_of_an_unsaved_conversation_does_not_offer_resume_after_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let (job_tx, mut job_rx) = unbounded_channel();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = AgentConfig::new(
+        Arc::new(AsksForJob {
+            asked: AtomicBool::new(false),
+        }),
+        Model::default(),
+    );
+    cfg.tools = vec![Arc::new(JobStart {
+        completer: Mutex::new(Some(job_tx)),
+    })];
+    let sink = Arc::clone(&told);
+    cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
+    let agent = Agent::new(cfg);
+    let (controls, _ui, _tx, _commands) = session_controls_with(agent.clone(), dir.path(), None);
+
+    assert!(apply(&controls, AppCommand::Prompt("go".into())).await);
+    let completer = tokio::time::timeout(std::time::Duration::from_secs(10), job_rx.recv())
+        .await
+        .expect("the job started")
+        .expect("the job's completer");
+    agent.wait_idle().await;
+    assert!(apply(&controls, AppCommand::NewSession).await);
+    assert!(controls.session.is_none(), "the run keeps no session file");
+    completer.complete(spidair_types::ToolOutput::text("done"));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while told.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the job's notice");
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("no model gets it") && !told[0].contains("/resume"),
+        "{told:?}"
+    );
+}

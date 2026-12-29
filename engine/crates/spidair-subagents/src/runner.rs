@@ -53,6 +53,16 @@ struct HeldReport {
     report: Report,
 }
 
+/// The most reports held for one session that is never opened: the oldest of that session go first.
+const HELD_PER_SESSION: usize = 256;
+
+/// Where a run's report goes: the inbox sink, and the session it was set for.
+#[derive(Clone)]
+struct InboxSlot {
+    session: Option<String>,
+    sink: InboxSink,
+}
+
 /// What to run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRequest {
@@ -415,7 +425,7 @@ pub struct Runner {
     /// adopted.
     restarted: bool,
     child_hook: Option<ChildHook>,
-    inbox: Mutex<Option<InboxSink>>,
+    inbox: Mutex<Option<InboxSlot>>,
     /// Reports of runs whose session is not open, with that session: they go to its inbox when it is opened again.
     held_reports: Mutex<Vec<HeldReport>>,
     /// In a fixed order: a race test's schedule decides everything else.
@@ -496,17 +506,22 @@ impl Runner {
         runner
     }
 
-    /// Sets where the runs' reports go (`None`: nowhere). The owner sets it with its session (see `set_runs_session`),
-    /// after [`Runner::set_session`]: what runs of that session reported while another was open goes to it now.
+    /// Sets where the runs' reports go (`None`: nowhere), for the session open now. The owner sets it with its session
+    /// (see `set_runs_session`): what runs of that session reported while another was open goes to it now, and a report
+    /// that comes between [`Runner::set_session`] and this call waits for this sink instead of going to the old one.
     pub fn set_inbox(&self, sink: Option<InboxSink>) {
+        let open = self.registry.open_session();
+        let slot = sink.clone().map(|sink| InboxSlot {
+            session: open.clone(),
+            sink,
+        });
         self.inbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone_from(&sink);
+            .clone_from(&slot);
         let Some(sink) = sink else {
             return;
         };
-        let open = self.registry.open_session();
         let due: Vec<HeldReport> = {
             let mut held = self.held_reports.lock().unwrap_or_else(PoisonError::into_inner);
             let (due, later) = std::mem::take(&mut *held)
@@ -1348,26 +1363,40 @@ impl Runner {
         }
     }
 
-    /// Hands a child's report to the inbox sink, if one is set.
+    /// Hands a child's report to the inbox sink of the session it belongs to, if that sink is set; else holds it for
+    /// that session. A sink set for another session (between a switch's two calls) is not used for it.
     fn report(&self, id: &str, agent: &str, report: &Report) {
         // Written now, a question of a session that is not open would show up in another conversation's inbox.
-        if let Some(session) = self.registry.elsewhere(id) {
+        let target = self
+            .registry
+            .run_session(id)
+            .flatten()
+            .or_else(|| self.registry.open_session());
+        let slot = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(slot) = slot.filter(|slot| slot.session == target) else {
+            let Some(session) = target else {
+                return;
+            };
             let held = HeldReport {
                 session,
                 run: id.to_owned(),
                 agent: agent.to_owned(),
                 report: report.clone(),
             };
-            self.held_reports
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(held);
+            let mut reports = self.held_reports.lock().unwrap_or_else(PoisonError::into_inner);
+            if reports.iter().filter(|other| other.session == held.session).count() >= HELD_PER_SESSION
+                && let Some(oldest) = reports.iter().position(|other| other.session == held.session)
+            {
+                let dropped = reports.remove(oldest);
+                spidair_types::log_line(&format!(
+                    "subagent report of run {} ({}) dropped for session {}: more than {HELD_PER_SESSION} reports wait for a session that has not been opened (a question may be lost)",
+                    dropped.run, dropped.agent, dropped.session
+                ));
+            }
+            reports.push(held);
             return;
-        }
-        let sink = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(sink) = sink {
-            sink(id, agent, report);
-        }
+        };
+        (slot.sink)(id, agent, report);
     }
 
     /// Ends the segment for an idle child: question, interruption, error or final report.
@@ -1993,6 +2022,54 @@ mod tests {
         assert_eq!(one.lock().unwrap().len(), 3, "two milestones and the question");
         r.set_inbox(Some(sink(&one)));
         assert_eq!(one.lock().unwrap().len(), 3, "told once");
+    }
+
+    /// A report of a run of the session opened now does not reach the inbox of the session before when it comes
+    /// between `set_session` and `set_inbox`.
+    #[tokio::test]
+    async fn a_report_of_the_new_session_does_not_reach_the_old_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        let (one, two) = (Arc::default(), Arc::default());
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        // The session switched; its sink is set a moment later.
+        r.set_session(Some("two"));
+        let id = r.launch(req("report", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(one.lock().unwrap().is_empty(), "a report of two went to one");
+        r.set_inbox(Some(sink(&two)));
+        assert_eq!(two.lock().unwrap().len(), 3, "two milestones and the question");
+    }
+
+    /// Reports held for a session that is never opened are capped: the oldest of that session go first and are
+    /// named in the log.
+    #[tokio::test]
+    async fn held_reports_are_capped_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        r.set_session(Some("one"));
+        for i in 0..=HELD_PER_SESSION {
+            r.report(
+                "run-1",
+                "worker",
+                &Report::Progress {
+                    text: format!("{i}"),
+                    track: None,
+                },
+            );
+        }
+        let one = Arc::default();
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), HELD_PER_SESSION);
     }
 
     #[tokio::test]

@@ -395,7 +395,7 @@ async fn a_pending_resume_does_not_follow_into_another_session() {
     agent.set_session_id(Some("one".into()));
     agent.prompt(user("work")).await;
     pending(&agent).await;
-    agent.switch_conversation(Some("two".into()), Vec::new());
+    agent.switch_conversation(Some("two".into()), Vec::new(), true);
     assert!(agent.pending_resume().is_none());
     tokio::time::sleep(HOUR).await;
     assert_eq!(mock.count(), 1, "nothing was sent into the other session");

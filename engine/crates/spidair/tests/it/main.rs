@@ -119,7 +119,6 @@ mod scenario_restart_pty;
 mod scenario_signals_pty;
 mod scenario_tabs_pty;
 mod scenario_views_pty;
-#[cfg(unix)]
 mod secret_guard_settings_e2e;
 mod session_by_id_pty;
 mod session_damage_pty;

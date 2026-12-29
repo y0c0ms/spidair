@@ -172,6 +172,11 @@ impl Registry {
         (self.open_session().as_ref() != Some(&parent)).then_some(parent)
     }
 
+    /// The session run `id` was launched from; `Some(None)` for a run of no session, `None` when the run is unknown.
+    pub fn run_session(&self, id: &str) -> Option<Option<String>> {
+        self.lock().get(id).map(|entry| entry.parent_session.clone())
+    }
+
     /// The session open now.
     pub fn open_session(&self) -> Option<String> {
         self.session.lock().unwrap_or_else(PoisonError::into_inner).clone()

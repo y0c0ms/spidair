@@ -61,8 +61,12 @@ impl Controls {
         // Without a session file there is still an id: the providers key on it (OpenCode refuses a request without), and
         // a job's result finds its conversation by it.
         let id = self.session.as_ref().map(|s| lock(s).id().to_owned());
+        let saved = id.is_some();
         let id = id.unwrap_or_else(spidair_session::new_session_id);
-        self.agent.switch_conversation(Some(id.clone()), messages.to_vec());
+        // The id, the conversation and whether it has a session file in one step: a job of this conversation that ends
+        // now is told of it as it is, and stays with the session it was started in.
+        self.agent
+            .switch_conversation(Some(id.clone()), messages.to_vec(), saved);
         {
             let prompts = self.prompts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(wiring) = &prompts.wiring {
