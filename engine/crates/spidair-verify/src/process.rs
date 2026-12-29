@@ -129,7 +129,7 @@ pub(crate) async fn run(
         pumps.push(pump(err, Arc::clone(&output)));
     }
     let snapshot = |output: &Arc<Mutex<Vec<u8>>>| {
-        String::from_utf8_lossy(&output.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+        spidair_proctree::output::decode(&output.lock().unwrap_or_else(PoisonError::into_inner))
     };
     // The process has ended once it is reaped and its output is closed; a leftover process that keeps the pipes open
     // gets a short grace after the exit, then the readers are ended and the known exit status is kept.

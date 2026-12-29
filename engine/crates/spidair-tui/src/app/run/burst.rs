@@ -6,7 +6,7 @@
 //!   typed on their own are text;
 //! - a terminal that sends no markers: a read of text keys with a line end in it is a paste when a line before that end has
 //!   [`PASTE_MIN_TEXT`] characters or more, when it has a CRLF and text (the Enter key types a CR alone), or when it follows a
-//!   paste (see [`Joiner`]). Its line ends are kept and a trailing one too (it is not submitted, as on unix). Otherwise the
+//!   paste (see [`Joiner`]); without a line end it is one from [`LONG_TEXT`] characters on. Its line ends are kept and a trailing one too (it is not submitted, as on unix). Otherwise the
 //!   read is typing: its Enter is a key and submits.
 //!
 //! Inside a paste the keys that are not text (an Escape, a control or Alt chord, an arrow) are dropped: they are not run.
@@ -33,6 +33,10 @@ const PASTE_END: &str = "[201~";
 /// and the console does not say when each key came; so a line end after fewer characters is a typed Enter, which submits.
 /// A line of a real paste (`single line` and its newline, one read) has more.
 pub(super) const PASTE_MIN_TEXT: usize = 4;
+
+/// The characters from which a read is a paste without a line end in it (minified code, a long URL): nobody types this many in one
+/// read. As keys they would be applied one by one, and 100 KB of them kept the app busy for seconds after they were read.
+const LONG_TEXT: usize = 1000;
 
 /// A paste read with fewer printable characters than this is logged to `spidair.log` with its count (no key contents): the
 /// field data of the work PC shows the typed reads that reach the rule hold at most three characters, so a paste this short
@@ -65,6 +69,25 @@ const LATE_LINE_END_FOR: Duration = Duration::from_secs(2);
 /// machine handed the two over 43 and 51 ms apart (GitHub runs 51958672843 and 51925937596): the last piece of a paste, `o` and
 /// a CRLF, was then read as a typed `o` and Enter, and sent the prompt. An Enter typed that soon after a paste submits this much later.
 pub(super) const LATE_LF_FOR: Duration = Duration::from_millis(150);
+
+/// How much longer than its usual gap a read waits for more, per key it holds. It is a little less than the time the console took to
+/// hand over one key when it was asked for each record by itself: a stall of the sender in that time was never seen, and an Enter
+/// sent in it was a line end of the text, so this wait takes no Enter that was not taken before.
+const PATIENCE_PER_KEY: Duration = Duration::from_micros(250);
+/// The longest such wait, and the most of them in one read together: a key held down after a paste is applied all the same.
+const PATIENCE_AT_ONCE: Duration = Duration::from_millis(95);
+const PATIENCE_IN_ALL: Duration = Duration::from_secs(1);
+
+/// How much longer than its usual gap a read that holds `keys` key presses, and has waited for `waited` so far, waits for the
+/// next one. Three typed keys are not waited for; a paste of some hundred characters whose sender stalls is one paste.
+pub(super) fn patience(keys: usize, waited: Duration) -> Duration {
+    let keys = u32::try_from(keys).unwrap_or(u32::MAX);
+    PATIENCE_PER_KEY
+        .saturating_mul(keys)
+        .min(PATIENCE_IN_ALL)
+        .saturating_sub(waited)
+        .min(PATIENCE_AT_ONCE)
+}
 
 /// Joins the reads of the terminal input: what a read means depends on the paste the reads before it ended in. This is the one
 /// place where the two halves of a CRLF that came in two reads become one line end (inside one read, `key_text` does it).
@@ -150,7 +173,7 @@ pub(super) fn paste_open_after(open: bool, burst: &[Event]) -> bool {
 
 /// The paste text of a read of plain keys, or `None` when it is not a paste. A read is a paste when it has a line end and
 /// a line before its last line end has [`PASTE_MIN_TEXT`] characters, or it follows a paste (`after_paste`), or it has a CRLF
-/// (see [`has_crlf`]) and text. The text keeps its line ends, trailing one too: the newline is not submitted. Focus and resize events are the window's,
+/// (see [`has_crlf`]) and text. Without a line end it is one from [`LONG_TEXT`] characters on. The text keeps its line ends, trailing one too: the newline is not submitted. Focus and resize events are the window's,
 /// not typing: they may come with a paste and do not end it. Any other event (a mouse event) keeps the read as events.
 fn paste_of(burst: &[Event], after_paste: bool) -> Option<String> {
     if burst.iter().any(|e| {
@@ -162,7 +185,9 @@ fn paste_of(burst: &[Event], after_paste: bool) -> Option<String> {
         return None;
     }
     let text = key_text(burst);
-    let (before_last_line_end, _) = text.rsplit_once('\n')?;
+    let Some((before_last_line_end, _)) = text.rsplit_once('\n') else {
+        return (text.chars().count() >= LONG_TEXT).then_some(text);
+    };
     let long_line = before_last_line_end
         .split('\n')
         .any(|line| line.chars().count() >= PASTE_MIN_TEXT);
@@ -206,6 +231,11 @@ pub(super) fn ends_in_cr(burst: &[Event]) -> bool {
         .iter()
         .rfind(|e| press_code(e).is_some())
         .is_some_and(|e| line_end(e) == Some(LineEnd::Cr))
+}
+
+/// Whether the last event of `burst` is a key press.
+pub(super) fn ends_in_press(burst: &[Event]) -> bool {
+    burst.last().is_some_and(|e| press_code(e).is_some())
 }
 
 /// Whether a key is pressed in `burst`.
@@ -737,6 +767,15 @@ mod tests {
         assert_eq!(paste_of(&typed("no newline here"), false), None);
     }
 
+    /// A long text without a line end is a paste, and what is shorter stays keys.
+    #[test]
+    fn a_long_text_without_a_line_end_is_a_paste() {
+        let long = "x".repeat(1000);
+        assert_eq!(events(&typed(&long), false), [pasted(&long)]);
+        let shorter = typed(&"x".repeat(999));
+        assert_eq!(events(&shorter, false), shorter);
+    }
+
     /// A lone Enter, or Enters only, stay keys: each one submits, as a typed Enter does.
     #[test]
     fn enter_alone_is_not_a_paste() {
@@ -857,6 +896,18 @@ mod tests {
         let burst = typed("ab\x1b[200~x\ny\x1b[201~cd");
         let expected = [typed("ab"), vec![Event::Paste("x\ny".into())], typed("cd")].concat();
         assert_eq!(events(&burst, false), expected);
+    }
+
+    /// The wait grows with the text of the read, up to its limits, and is used up by the time already waited.
+    #[test]
+    fn a_read_waits_longer_the_more_text_it_holds() {
+        let ms = Duration::from_millis;
+        assert!(patience(3, Duration::ZERO) < ms(1), "typed keys");
+        assert_eq!(patience(40, Duration::ZERO), ms(10));
+        assert_eq!(patience(40, ms(4)), ms(6));
+        assert_eq!(patience(100_000, ms(800)), ms(95));
+        assert_eq!(patience(100_000, ms(950)), ms(50));
+        assert_eq!(patience(usize::MAX, ms(1000)), Duration::ZERO);
     }
 
     /// An open paste ends with its time or its event count, whichever comes first; a shorter one stays open.

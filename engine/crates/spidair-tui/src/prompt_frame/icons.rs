@@ -99,9 +99,9 @@ pub struct Glyphs {
     pub tail: &'static str,
     /// The mark of a note that is being edited.
     pub editing: &'static str,
-    /// The box of an open note.
+    /// The box of an open reminder.
     pub box_open: &'static str,
-    /// The box of a done note.
+    /// The box of a checked reminder.
     pub box_done: &'static str,
     /// A todo step not started.
     pub pending: &'static str,

@@ -1,6 +1,5 @@
 ---
 source: crates/spidair-tui/tests/it/import_panel.rs
-assertion_line: 111
 expression: screen(&mut app)
 ---
 
@@ -9,13 +8,13 @@ expression: screen(&mut app)
 
 
             ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
-            │Import providers                                                                              │
-            │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │  oh-my-pi (omp)              not installed                                                   │
-            │› Pi                          2 keys, 1 endpoint                                              │
-            │  Claude Code                 1 sign-in                                                       │
-            │  OpenCode                    opencode auth.json: not valid JSON                              │
-            │  Antigravity / Google Cloud  1 sign-in, 1 endpoint                                           │
+            │ Import providers                                                                             │
+            │ ──────────────────────────────────────────────────────────────────────────────────────────── │
+            │   oh-my-pi (omp)              not installed                                                  │
+            │ › Pi                          2 keys, 1 endpoint                                             │
+            │   Claude Code                 1 sign-in                                                      │
+            │   OpenCode                    opencode auth.json: not valid JSON                             │
+            │   Antigravity / Google Cloud  1 sign-in, 1 endpoint                                          │
             │                                                                                              │
             │                                                                                              │
             │                                                                                              │
@@ -35,8 +34,8 @@ expression: screen(&mut app)
             │                                                                                              │
             │                                                                                              │
             │                                                                                              │
-            │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │↑↓ move · enter choose · esc close                                                            │
+            │ ──────────────────────────────────────────────────────────────────────────────────────────── │
+            │ ↑↓ move · enter choose · esc close                                                           │
             ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 

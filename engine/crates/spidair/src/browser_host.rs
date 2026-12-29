@@ -502,6 +502,19 @@ impl BrowserHost {
         }
     }
 
+    /// Closes the browser for the operator, as [`Self::stop`]. A browser that another spidair started goes on: it is shown
+    /// again and the reason comes back.
+    pub(crate) async fn close(&mut self) -> Result<(), String> {
+        if self.chromium.is_none() && profile_in_use(&self.config.profile).is_some() {
+            if let Some(desk) = &self.desk {
+                desk.show();
+            }
+            return Err("The browser was started by another spidair that still runs: close it there.".to_owned());
+        }
+        self.stop().await;
+        Ok(())
+    }
+
     /// Refuses before anything starts: the Chromium binary and the extension dir must exist, and the profile must not be
     /// in use by a live Chromium.
     fn check_chromium(&self) -> Result<(), String> {

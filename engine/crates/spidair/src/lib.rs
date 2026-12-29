@@ -58,6 +58,12 @@ mod cmd_auto_compact;
     reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
 )]
 mod cmd_choices;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
+mod cmd_install;
 mod cmd_io;
 mod cmd_login;
 #[expect(
@@ -263,6 +269,18 @@ pub(crate) fn version_string() -> String {
     build_identity::version_string()
 }
 
+/// The engine's runtime: a worker for each CPU, and at least two. With one CPU (a container, a small machine) a single
+/// worker was all there was, so whatever held it held everything: an extension's slow handler stopped the 2 s wait that
+/// is there to go on without it, and a restart left the screen still for half a second.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // Who sets tokio's own variable has decided.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        builder.worker_threads(std::thread::available_parallelism().map_or(2, |cpus| cpus.get().max(2)));
+    }
+    builder.enable_all().build()
+}
+
 /// Runs the whole CLI with the process arguments. `extra` are compiled-in user extensions and `user_manifests` their
 /// `extension.toml` texts (the generated binary passes both; `spidair` passes none). The manifests feed `ext list`
 /// and `ext doctor` (source user). Passing nothing keeps the behaviour of `spidair` without user extensions.
@@ -412,6 +430,8 @@ where
 {
     // Its drop runs last: when this thread panics, the terminal is given back although another thread draws on it.
     let _screen = spidair_tui::app::GiveBackOnPanic;
+    // Before anything is started, also by the launcher and the subcommands.
+    spidair_proctree::keep_std_handles();
     let compiled = Compiled {
         extra,
         manifests: user_manifests,
@@ -446,6 +466,9 @@ where
     if let Some(args::Command::Update(update)) = &args.command {
         return cmd_update::run(update);
     }
+    if let Some(args::Command::Install) = &args.command {
+        return cmd_install::run();
+    }
     if let Some(args::Command::Choices(choices)) = &args.command {
         return cmd_choices::run(choices);
     }
@@ -465,7 +488,10 @@ where
     // The profile is resolved once here (--profile, SPIDAIR_PROFILE, else interactive) and read by every mode through the config.
     profile::settle(&mut args, &config::Env::process());
     let extra = skip_incompatible(compiled.extra, &compiled.manifests);
-    let code = match tokio::runtime::Runtime::new() {
+    if args.print_mode() {
+        spidair_tools::process::end_everything_at_exit();
+    }
+    let code = match runtime() {
         Ok(rt) => {
             let code = rt.block_on(run(args, extra, side_views));
             // The cancelled bash jobs still have their process groups to end.
@@ -498,4 +524,38 @@ fn leave(code: u8) -> ExitCode {
         signal_hook::low_level::exit(i32::from(code));
     }
     ExitCode::from(code)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_tests {
+    /// Set for the process the test below starts, which is the one that counts.
+    const COUNT: &str = "SPIDAIR_TEST_COUNT_WORKERS";
+
+    #[test]
+    fn count_the_workers_when_asked() {
+        if std::env::var_os(COUNT).is_some() {
+            let workers = super::runtime().unwrap().metrics().num_workers();
+            assert!(workers >= 2, "{workers} worker");
+        }
+    }
+
+    #[test]
+    fn with_one_cpu_the_runtime_still_has_two_workers() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let allowed = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+            .unwrap();
+        let first = allowed.trim().split([',', '-']).next().unwrap();
+        let out = std::process::Command::new("taskset")
+            .args(["--cpu-list", first])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime_tests::count_the_workers_when_asked"])
+            .env(COUNT, "1")
+            .env_remove("TOKIO_WORKER_THREADS")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
 }

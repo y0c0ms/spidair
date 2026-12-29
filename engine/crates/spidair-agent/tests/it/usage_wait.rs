@@ -385,3 +385,19 @@ async fn work_is_pending_from_the_limit_until_the_resume_is_cancelled() {
     assert!(agent.cancel_usage_wait());
     assert!(!agent.work_pending(), "nothing comes any more");
 }
+
+/// The user opens another session while a resume waits: "continue the previous task" must not be said to that one.
+#[tokio::test(start_paused = true)]
+async fn a_pending_resume_does_not_follow_into_another_session() {
+    let mock = Mock::new(vec![Reply::Fail(RATE_LIMIT.into()), text("resumed")]);
+    let windows: Arc<dyn UsageSource> = Arc::new(Windows(vec![exhausted_until(now_ms() + 15 * 60_000)]));
+    let agent = agent(&mock, Some(windows));
+    agent.set_session_id(Some("one".into()));
+    agent.prompt(user("work")).await;
+    pending(&agent).await;
+    agent.switch_conversation(Some("two".into()), Vec::new());
+    assert!(agent.pending_resume().is_none());
+    tokio::time::sleep(HOUR).await;
+    assert_eq!(mock.count(), 1, "nothing was sent into the other session");
+    assert!(!agent.work_pending());
+}

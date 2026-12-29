@@ -204,12 +204,10 @@ fn thinking_without_argument_picks_the_levels_of_the_model() {
     let mut app = app_with(fixture());
     assert_eq!(run_line(&mut app, "/thinking"), None);
     assert_eq!(app.dialogs(), 1);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
     assert_eq!(
         press(&mut app, KeyCode::Enter),
         Some(AppCommand::SetThinking(ThinkingLevel::Medium)),
-        "the third level, medium, is the one in use"
+        "the list starts on medium, the one in use"
     );
 }
 

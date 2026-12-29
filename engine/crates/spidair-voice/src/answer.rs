@@ -2,7 +2,7 @@
 //! utterance is judged against them. An utterance that is not an exact phrase of the set is never an answer: it is a
 //! re-ask, which names what was heard when it is within edit distance 2 of a phrase (VM-75).
 
-use crate::speech::{self, Cutter};
+use crate::speech;
 
 /// The destructive guard classes that have a class phrase (design 10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ impl Destructive {
 /// family has a class, so a destructive question never falls back to the approval phrases.
 #[must_use]
 pub fn destructive_class(rule: &str) -> Option<Destructive> {
-    if rule == "rm.recursive-force-root-or-home" {
+    if ["rm.recursive-force-root-or-home", "rm.remote-home-root-or-system"].contains(&rule) {
         Some(Destructive::DeleteEverything)
     } else if ["rm.", "find.", "shred."].iter().any(|p| rule.starts_with(p)) {
         Some(Destructive::Delete)
@@ -304,24 +304,30 @@ pub fn route_outside_question(utterance: &str) -> Route {
     }
 }
 
-/// What is said when the length cut leaves part of a reply unread.
+/// What is said when a reply goes on for longer than is read out ([`crate::tts::LONGEST_SECONDS`]).
 pub const REST_ON_SCREEN: &str = "The rest is on screen.";
 /// A label that earlier builds asked the model to write; a resumed conversation may still hold the habit, and the label
 /// is not read out.
 const OLD_LABEL: &str = "SPOKEN:";
 
 /// Streams an assistant message and returns what to speak of it as it completes (operator, 2026-12-22: the model keeps no
-/// format, the engine turns the reply into speech): the reply through the speech text pass, sentence by sentence, under
-/// the length cut. The first sentence's first clause is spoken as soon as it is written, for a shorter wait.
+/// format, the engine turns the reply into speech): the whole reply through the speech text pass, sentence by sentence
+/// (operator, 2026-12-28: no cut). The first sentence's first clause is spoken as soon as it is written, for a shorter
+/// wait. What was spoken is forgotten, so a long reply costs no more time and memory for each part of it than a short one.
 #[derive(Debug, Default)]
 pub struct ReplyParser {
+    /// The sentence being written, or as much before it as may still change.
     raw: String,
-    /// Sentences handled.
+    /// [`OLD_LABEL`] was looked for.
+    unlabelled: bool,
+    /// Sentences of `raw` handled.
     emitted: usize,
     /// The words of the first sentence's first clause, when it was spoken ahead of the sentence.
     head: usize,
-    cutter: Cutter,
-    done: bool,
+    /// The first sentence of the reply was spoken.
+    begun: bool,
+    /// Inside a block of code.
+    code: bool,
 }
 
 impl ReplyParser {
@@ -333,80 +339,174 @@ impl ReplyParser {
 
     /// Feeds one streamed text part; returns what is newly ready to speak.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut out = Vec::new();
         self.raw.push_str(delta);
-        self.step(false)
+        while let Some((end, code)) = if self.code {
+            code_end(&self.raw)
+        } else {
+            part_end(&self.raw)
+        } {
+            let rest = self.raw.split_off(end);
+            if !self.code {
+                self.speak(true, &mut out);
+            }
+            self.raw = rest;
+            self.emitted = 0;
+            self.code = code;
+        }
+        self.speak(false, &mut out);
+        out
     }
 
     /// The end of the message: a trailing sentence is spoken.
     pub fn finish(&mut self) -> Vec<String> {
-        self.step(true)
-    }
-
-    /// The whole message as it arrived (shown on screen whatever is spoken, VM-42).
-    #[must_use]
-    pub fn full_answer(&self) -> &str {
-        &self.raw
-    }
-
-    fn step(&mut self, ended: bool) -> Vec<String> {
         let mut out = Vec::new();
-        if self.done {
-            return out;
-        }
-        let Some(body) = unlabelled(&self.raw, ended) else {
-            return out;
-        };
-        let sentences = speech::sentences(&speech::pass(settled(body, ended)));
-        let complete = complete_count(&sentences, ended);
-        for (index, sentence) in sentences.iter().enumerate().take(complete).skip(self.emitted) {
-            if !self.sentence(index, sentence, &mut out) {
-                out.push(REST_ON_SCREEN.to_owned());
-                self.done = true;
-                return out;
-            }
-        }
-        self.emitted = self.emitted.max(complete);
-        if !ended && self.emitted == 0 && self.head == 0 {
-            self.first_clause(sentences.first().map_or("", String::as_str), &mut out);
-        }
-        self.done = ended;
+        self.speak(true, &mut out);
+        self.raw.clear();
         out
     }
 
-    /// Speaks one complete sentence (what of it was not spoken ahead); false when the length cut ends the speech here.
-    fn sentence(&mut self, index: usize, sentence: &str, out: &mut Vec<String>) -> bool {
-        if index == 0 && self.head > 0 {
-            let rest: Vec<&str> = sentence.split_whitespace().skip(self.head).collect();
-            let rest = rest.join(" ");
-            if rest.is_empty() {
-                return true;
-            }
-            let fits = self.cutter.more(&rest);
-            if fits {
-                out.push(rest);
-            }
-            return fits;
+    /// Speaks what is new and final of `raw`; `ended`: nothing more comes of it.
+    fn speak(&mut self, ended: bool, out: &mut Vec<String>) {
+        if self.code {
+            return;
         }
-        let Some(kept) = self.cutter.fit(sentence) else {
-            return false;
-        };
-        if index == 0 {
-            out.extend(speech::first_chunks(&kept));
+        if !self.unlabelled {
+            let Some(body) = unlabelled(&self.raw, ended) else {
+                return;
+            };
+            self.raw = body.to_owned();
+            self.unlabelled = true;
+        }
+        let sentences = speech::sentences(&speech::pass(settled(&self.raw, ended)));
+        let complete = complete_count(&sentences, ended);
+        for sentence in sentences.iter().take(complete).skip(self.emitted) {
+            self.sentence(sentence, out);
+        }
+        self.emitted = self.emitted.max(complete);
+        if !self.begun && self.head == 0 {
+            self.first_clause(sentences.first().map_or("", String::as_str), out);
+        }
+    }
+
+    /// Speaks one complete sentence (what of it was not spoken ahead).
+    fn sentence(&mut self, sentence: &str, out: &mut Vec<String>) {
+        let ahead = std::mem::take(&mut self.head);
+        if ahead > 0 {
+            let rest: Vec<&str> = sentence.split_whitespace().skip(ahead).collect();
+            out.extend(speech::pieces(&rest.join(" ")));
+        } else if self.begun {
+            out.extend(speech::pieces(sentence));
         } else {
-            out.push(kept);
+            out.extend(speech::first_chunks(sentence).iter().flat_map(|c| speech::pieces(c)));
         }
-        true
+        self.begun = true;
     }
 
     /// The first clause of the first sentence, while the sentence is still being written.
     fn first_clause(&mut self, sentence: &str, out: &mut Vec<String>) {
-        if let [head, _] = speech::first_chunks(sentence).as_slice()
-            && let Some(kept) = self.cutter.fit(head)
-        {
-            self.head = kept.split_whitespace().count();
-            out.push(kept);
+        if let [head, _] = speech::first_chunks(sentence).as_slice() {
+            self.head = head.split_whitespace().count();
+            out.extend(speech::pieces(head));
         }
     }
+}
+
+/// The lines of `raw` that have ended, each with the index of its end.
+fn whole_lines(raw: &str) -> impl Iterator<Item = (usize, &str)> {
+    let lines = raw.split_inclusive('\n').take_while(|line| line.ends_with('\n'));
+    lines.scan(0, |end, line| {
+        *end += line.len();
+        Some((*end, line))
+    })
+}
+
+/// A sentence that is written for more characters than this is spoken without its end.
+const OPEN_MAX: usize = 2000;
+
+/// Where the first sentence of `raw`, or its first paragraph, ends for good (see [`paragraph_end`]).
+fn part_end(raw: &str) -> Option<(usize, bool)> {
+    let paragraph = paragraph_end(raw);
+    let within = paragraph.and_then(|(end, _)| raw.get(..end)).unwrap_or(raw);
+    let open = open_end(within);
+    let within = open.and_then(|end| within.get(..end)).unwrap_or(within);
+    sentence_end(within).or(open).map(|end| (end, false)).or(paragraph)
+}
+
+fn is_row(line: &str) -> bool {
+    line.trim_start().starts_with('|')
+}
+
+/// Where [`OPEN_MAX`] characters of text are over, at the end of a word. A table is one thing however long it is.
+fn open_end(text: &str) -> Option<usize> {
+    let mut start = 0;
+    let mut from = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        if is_row(line) {
+            from = end;
+        } else if let Some((at, space)) = line
+            .char_indices()
+            .find(|(at, c)| c.is_whitespace() && start + at >= from + OPEN_MAX)
+        {
+            return Some(start + at + space.len_utf8());
+        }
+        start = end;
+    }
+    None
+}
+
+/// Where the first sentence of a paragraph ends, once the next one has started: nothing that is open there reaches into
+/// it. The line of a list item is one part: the full stop it may get belongs to its end.
+fn sentence_end(text: &str) -> Option<usize> {
+    let item = if speech::is_item(text) { text.find('\n')? } else { 0 };
+    text.match_indices(['.', '!', '?']).find_map(|(at, _)| {
+        if at < item {
+            return None;
+        }
+        let (before, after) = text.split_at(at + 1);
+        let next = after.trim_start();
+        let ends = next.len() < after.len() && next.starts_with(|c: char| c.is_ascii_alphabetic());
+        if !ends || before.lines().last().is_some_and(is_row) {
+            return None;
+        }
+        let whole = first_open(&masked(before).0).is_none();
+        whole.then_some(text.len() - next.len())
+    })
+}
+
+/// Where the first paragraph of `raw` ends, once that is written, and whether code follows: at an empty line, before a
+/// list item or a heading, or after the line that opens a block of code. Nothing after it changes how it is spoken.
+fn paragraph_end(raw: &str) -> Option<(usize, bool)> {
+    let mut start = 0;
+    for (end, line) in whole_lines(raw) {
+        if speech::is_fence(line) {
+            return Some((end, true));
+        }
+        if raw.get(..start).is_some_and(|before| !before.trim().is_empty()) {
+            if line.trim().is_empty() {
+                return Some((end, false));
+            }
+            if speech::is_item(line) {
+                return Some((start, false));
+            }
+        }
+        start = end;
+    }
+    None
+}
+
+/// How much of `raw`, which is inside a block of code, is code for sure, and whether the code goes on after it.
+fn code_end(raw: &str) -> Option<(usize, bool)> {
+    let mut last = None;
+    for (end, line) in whole_lines(raw) {
+        let goes_on = !speech::is_fence(line);
+        last = Some((end, goes_on));
+        if !goes_on {
+            break;
+        }
+    }
+    last
 }
 
 /// The message without [`OLD_LABEL`] at its start; `None` while the start of a stream may still become the label.
@@ -483,21 +583,14 @@ fn stable_len(text: &str) -> usize {
 }
 
 /// The characters of a text as the speech pass sees them before its inline rules, with the byte offset of each: the
-/// lines of a fence or a table are blanked (`block_lines` removes them).
+/// lines of a table are blanked (`block_lines` removes them). The text holds no line that opens a block of code.
 fn masked(text: &str) -> (Vec<char>, Vec<usize>) {
     let mut chars = Vec::new();
     let mut offsets = Vec::new();
-    let mut fence = false;
     let mut line_start = 0;
     for line in text.split_inclusive('\n') {
         let t = line.trim_start();
-        let mut blank = fence;
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = !fence;
-            blank = true;
-        } else if t.starts_with('|') && t.matches('|').count() >= 2 {
-            blank = true;
-        }
+        let blank = t.starts_with('|') && t.matches('|').count() >= 2;
         for (k, c) in line.char_indices() {
             offsets.push(line_start + k);
             chars.push(if blank { ' ' } else { c });
@@ -529,7 +622,7 @@ fn first_open(chars: &[char]) -> Option<usize> {
                 None => return Some(i),
             },
             '(' if i > 0 && chars.get(i - 1).is_some_and(|p| p.is_alphanumeric() || *p == '_') => {
-                match paren_close(chars, i) {
+                match speech::paren_end(chars, i) {
                     Some(after) => {
                         i = after;
                         continue;
@@ -570,22 +663,4 @@ fn link_state(chars: &[char], start: usize) -> LinkState {
         },
         Some(_) => LinkState::Text,
     }
-}
-
-/// The index after the parenthesis that closes the one at `start`, if it is closed.
-fn paren_close(chars: &[char], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (j, c) in chars.iter().enumerate().skip(start) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(j + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

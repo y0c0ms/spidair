@@ -29,6 +29,15 @@ const OWN_COPY: Duration = Duration::from_secs(2);
 /// How often a second the browser draws: as often as the terminal shows a picture.
 const RATE: u32 = 60;
 
+/// How long the pictures of a new size are looked at before they are shown, and the longest the one from before stays.
+const LATE: Duration = Duration::from_millis(700);
+
+/// An edge of the picture is looked at in pieces of this many pixels.
+const PIECE: usize = 32;
+
+/// How many rows of a picture's top are looked at: the browser's bars are there.
+const TOP: u32 = 64;
+
 /// What the display's thread and the view share.
 struct Shared {
     conn: RustConnection,
@@ -47,6 +56,9 @@ struct Shared {
 #[derive(Default)]
 struct Seen {
     frame: Frame,
+    /// For a while after the display got another size. The server clears the whole display then, and the browser first draws its
+    /// old picture at the wrong height: without this the page went black, or jumped, for as long as the browser took.
+    coming: Option<Coming>,
     /// The part that changed since the view looked.
     changed: Option<Span>,
     windows: Windows,
@@ -55,6 +67,17 @@ struct Seen {
     /// The operator's last click or key.
     input: Option<Instant>,
     held: Vec<Button>,
+}
+
+/// The display got another size: what is on it is shown only when the browser has drawn it.
+struct Coming {
+    frame: Frame,
+    since: Instant,
+    /// What was shown before, and the smallest size the display had since then.
+    before: Frame,
+    least: (u32, u32),
+    /// What is on the display now is shown.
+    shown: bool,
 }
 
 impl Shared {
@@ -155,7 +178,8 @@ impl Desk {
     pub fn size(&self) -> (u16, u16) {
         let seen = lock(&self.shared.seen);
         let side = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
-        (side(seen.frame.width()), side(seen.frame.height()))
+        let (width, height) = seen.size();
+        (side(width), side(height))
     }
 
     /// Gives the display another size; the browser's windows follow.
@@ -284,6 +308,65 @@ impl Drop for Desk {
 }
 
 impl Seen {
+    /// The display's size: the picture may still be the one from before.
+    fn size(&self) -> (u32, u32) {
+        let frame = self.coming.as_ref().map_or(&self.frame, |coming| &coming.frame);
+        (frame.width(), frame.height())
+    }
+
+    /// The display has another size. What was on it stays until the browser has drawn the new one.
+    fn resized(&mut self, (width, height): (u32, u32), now: Instant) {
+        let frame = Frame::new(width, height);
+        if !self.windows.drawn {
+            self.frame = frame;
+            self.changed = None;
+            return;
+        }
+        let size = self.size();
+        let (before, least) = match self.coming.take() {
+            Some(coming) => (coming.before, (coming.least.0.min(size.0), coming.least.1.min(size.1))),
+            None => (self.frame.clone(), size),
+        };
+        self.coming = Some(Coming {
+            frame,
+            since: now,
+            before,
+            least,
+            shown: false,
+        });
+    }
+
+    /// Takes in pixels that were read from the display. False when there is nothing new to show yet.
+    fn put(&mut self, span: Span, data: &[u8]) -> bool {
+        let Some(coming) = &mut self.coming else {
+            self.frame.put(span, data);
+            self.changed = Some(self.changed.map_or(span, |before| before.with(span)));
+            return true;
+        };
+        coming.frame.put(span, data);
+        coming.shown = is_drawn(&coming.frame)
+            && has_new_edges(coming.least, &coming.frame)
+            && !is_moved_up(&coming.before, &coming.frame);
+        if !coming.shown {
+            return false;
+        }
+        self.frame = coming.frame.clone();
+        self.all_changed();
+        true
+    }
+
+    /// The time for the size the display got at `since` is over: what is on it is shown as it is. True when it was not yet.
+    fn give_up(&mut self, since: Instant) -> bool {
+        let Some(coming) = self.coming.take_if(|coming| coming.since == since) else {
+            return false;
+        };
+        if !coming.shown {
+            self.frame = coming.frame;
+            self.all_changed();
+        }
+        !coming.shown
+    }
+
     fn all_changed(&mut self) {
         self.changed = Some(Span {
             x: 0,
@@ -425,7 +508,7 @@ fn subscribe(conn: &RustConnection, root: Window) -> std::result::Result<Clipboa
 }
 
 /// The display's thread: it ends with the connection.
-fn run(shared: &Shared, mut manager: Option<Manager>) {
+fn run(shared: &Arc<Shared>, mut manager: Option<Manager>) {
     // On a display that ran before there is a picture already.
     read(shared, whole(shared));
     while let Ok(event) = shared.conn.wait_for_event() {
@@ -438,16 +521,16 @@ fn run(shared: &Shared, mut manager: Option<Manager>) {
 }
 
 fn whole(shared: &Shared) -> Span {
-    let seen = lock(&shared.seen);
+    let (width, height) = lock(&shared.seen).size();
     Span {
         x: 0,
         y: 0,
-        width: seen.frame.width(),
-        height: seen.frame.height(),
+        width,
+        height,
     }
 }
 
-fn handle(shared: &Shared, manager: Option<&mut Manager>, event: &Event) -> std::result::Result<(), ReplyError> {
+fn handle(shared: &Arc<Shared>, manager: Option<&mut Manager>, event: &Event) -> std::result::Result<(), ReplyError> {
     let conn = &shared.conn;
     match event {
         Event::DamageNotify(event) if !shared.watched.load(Ordering::Acquire) => {
@@ -474,11 +557,9 @@ fn handle(shared: &Shared, manager: Option<&mut Manager>, event: &Event) -> std:
             );
         }
         Event::ConfigureNotify(event) if event.window == shared.root => {
-            {
-                let mut seen = lock(&shared.seen);
-                seen.frame = Frame::new(u32::from(event.width), u32::from(event.height));
-                seen.changed = None;
-            }
+            let (size, now) = ((u32::from(event.width), u32::from(event.height)), Instant::now());
+            lock(&shared.seen).resized(size, now);
+            show_late(shared, now);
             if let Some(manager) = manager {
                 manager.fit(conn, (event.width, event.height));
             }
@@ -527,6 +608,19 @@ fn handle(shared: &Shared, manager: Option<&mut Manager>, event: &Event) -> std:
     Ok(())
 }
 
+/// Shows the picture of the size the display got at `since` after a while, whatever is on it.
+fn show_late(shared: &Arc<Shared>, since: Instant) {
+    let shared = Arc::clone(shared);
+    let wait = move || {
+        thread::sleep(LATE);
+        if lock(&shared.seen).give_up(since) {
+            shared.tell();
+        }
+    };
+    // Without the thread the picture comes with the next change on the display that draws it.
+    thread::Builder::new().name("spidair-desk-late".into()).spawn(wait).ok();
+}
+
 /// Reads a part of the display into the picture and tells the view.
 fn read(shared: &Shared, span: Span) {
     let whole = whole(shared);
@@ -550,14 +644,44 @@ fn read(shared: &Shared, span: Span) {
     };
     {
         let mut seen = lock(&shared.seen);
-        seen.frame.put(span, &image.data);
-        seen.changed = Some(seen.changed.map_or(span, |before| before.with(span)));
+        if !seen.put(span, &image.data) {
+            return;
+        }
         // A page that goes white later is still a page.
         if !seen.windows.drawn {
             seen.windows.drawn = is_drawn(&seen.frame);
         }
     }
     shared.tell();
+}
+
+/// Whether a picture that is larger than the size `before` is drawn up to its edges: the server keeps the old picture somewhere
+/// on it (at the top or at the bottom) and leaves the rest black, and the browser fills it piece by piece. A page that is black
+/// at an edge itself is shown after [`LATE`].
+fn has_new_edges(before: (u32, u32), next: &Frame) -> bool {
+    let is_lit = |pixel: &[u8]| pixel.iter().take(3).any(|part| *part != 0);
+    let row = |y: u32| {
+        let pixels = next.row(y, 0, next.width()).as_chunks::<4>().0;
+        pixels
+            .chunks(PIECE)
+            .all(|piece| piece.iter().any(|pixel| is_lit(pixel)))
+    };
+    let column = |x: u32| {
+        let rows: Vec<u32> = (0..next.height()).collect();
+        rows.chunks(PIECE)
+            .all(|piece| piece.iter().any(|y| is_lit(next.row(*y, x, 1))))
+    };
+    let (right, bottom) = (next.width().saturating_sub(1), next.height().saturating_sub(1));
+    (next.height() <= before.1 || row(0) && row(bottom)) && (next.width() <= before.0 || column(0) && column(right))
+}
+
+/// Whether the top of `next` is a lower part of the picture before: the browser drew its old picture from the bottom up on a
+/// display that is less high now, so its own bars are cut off until it has drawn the new size.
+fn is_moved_up(before: &Frame, next: &Frame) -> bool {
+    let width = before.width().min(next.width());
+    let rows = TOP.min(next.height());
+    let is_from = |from: u32| (0..rows).all(|y| next.row(y, 0, width) == before.row(from + y, 0, width));
+    !is_from(0) && (1..=before.height().saturating_sub(rows)).any(is_from)
 }
 
 /// Whether a window has more on it than one empty colour: looked for on a coarse grid.
@@ -577,6 +701,171 @@ fn is_drawn(frame: &Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a browser of `size` pixels draws: bars of ten colours.
+    fn page(size: (u32, u32)) -> Vec<u8> {
+        let pixels = (0..size.0 * size.1).map(|at| [u8::try_from(at / 7 % 10).unwrap() + 1; 4]);
+        pixels.flatten().collect()
+    }
+
+    fn all((width, height): (u32, u32)) -> Span {
+        Span {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_page_stays_until_the_browser_has_drawn_the_new_size() {
+        let (old, new) = ((70, 14), (70, 28));
+        let mut seen = Seen::default();
+        let start = Instant::now();
+        seen.resized(old, start);
+        assert!(
+            seen.put(all(old), &page(old)),
+            "nothing was shown before, so nothing is kept"
+        );
+        seen.windows.drawn = true;
+        seen.changed = None;
+
+        seen.resized(new, start);
+        assert_eq!(seen.size(), new, "the display has its size at once");
+        assert!(
+            !seen.put(all(new), &vec![0; 70 * 28 * 4]),
+            "a cleared display is not shown"
+        );
+        assert_eq!((seen.frame.height(), seen.changed), (14, None));
+        assert!(seen.put(all(new), &page(new)));
+        assert_eq!((seen.frame.height(), seen.changed), (28, Some(all(new))));
+        assert!(!seen.give_up(start), "it came");
+    }
+
+    /// `before` is shown at the size `old`, and the display got the size `new`.
+    fn resized(before: &[u8], old: (u32, u32), new: (u32, u32)) -> Seen {
+        let mut seen = Seen::default();
+        seen.resized(old, Instant::now());
+        assert!(seen.put(all(old), before));
+        seen.windows.drawn = true;
+        seen.resized(new, Instant::now());
+        seen
+    }
+
+    #[test]
+    fn the_old_page_above_black_rows_is_not_the_new_size() {
+        let old = (70, 14);
+        for new in [(70, 28), (140, 14)] {
+            let mut seen = resized(&page(old), old, new);
+            assert!(
+                !seen.put(all(old), &page(old)),
+                "{new:?}: the server kept the old picture"
+            );
+            assert!(seen.put(all(new), &page(new)), "{new:?}");
+        }
+        // The other way: the old picture at the bottom, black above it, and then a part of the top.
+        let mut seen = resized(&page(old), old, (70, 28));
+        assert!(!seen.put(Span { y: 14, ..all(old) }, &page(old)), "black above it");
+        assert!(!seen.put(all((35, 14)), &page((35, 14))), "half of the top");
+        assert!(seen.put(all(old), &page(old)));
+
+        let mut seen = resized(&page((70, 28)), (70, 28), old);
+        assert!(seen.put(all(old), &page(old)), "a smaller one has no new edge");
+    }
+
+    #[test]
+    fn an_old_picture_at_the_right_of_a_wider_display_is_not_the_new_size() {
+        let old = (70, 70);
+        let mut seen = resized(&page(old), old, (140, 70));
+        assert!(!seen.put(Span { x: 70, ..all(old) }, &page(old)), "black at its left");
+        assert!(!seen.put(all((70, 30)), &page((70, 30))), "a part of the left");
+        assert!(seen.put(all(old), &page(old)));
+    }
+
+    /// `page(size)` with black pixels where `black` says so.
+    fn page_without(size: (u32, u32), black: fn((u32, u32), (u32, u32)) -> bool) -> Vec<u8> {
+        let pixels = (0..size.0 * size.1).zip(page(size).as_chunks::<4>().0.to_vec());
+        let shown = |(at, pixel)| {
+            if black((at % size.0, at / size.0), size) {
+                [0; 4]
+            } else {
+                pixel
+            }
+        };
+        pixels.flat_map(shown).collect()
+    }
+
+    #[test]
+    fn a_page_with_a_black_edge_waits_only_where_it_grew() {
+        let old = (70, 70);
+        let wider = page_without((140, 70), |(_, y), (_, height)| y == 0 || y == height - 1);
+        let mut seen = resized(&page(old), old, (140, 70));
+        assert!(seen.put(all((140, 70)), &wider), "black rows, and it got wider");
+        let higher = page_without((70, 140), |(x, _), (width, _)| x == 0 || x == width - 1);
+        let mut seen = resized(&page(old), old, (70, 140));
+        assert!(seen.put(all((70, 140)), &higher), "black columns, and it got higher");
+    }
+
+    /// A page whose rows from `first` on each have their own colour, in bars.
+    fn rows(first: u32, (width, height): (u32, u32)) -> Vec<u8> {
+        let byte = |value: u32| u8::try_from(value).unwrap();
+        let pixel = |at: u32| [byte(at % width / 7 % 10) + 1, byte(first + at / width), 9, 0];
+        (0..width * height).flat_map(pixel).collect()
+    }
+
+    #[test]
+    fn the_lower_part_of_the_old_page_is_not_the_smaller_size() {
+        let (old, new) = ((70, 100), (70, 80));
+        for (what, first, shown) in [
+            ("the old page moved up", 20, false),
+            ("its top stays", 0, true),
+            ("another page", 120, true),
+        ] {
+            let mut seen = resized(&rows(0, old), old, new);
+            assert_eq!(seen.put(all(new), &rows(first, new)), shown, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_old_page_is_not_shown_moved_up_after_its_top_was_right() {
+        // What the browser does: the server keeps the top, then the browser draws its old picture from the bottom up, then the new.
+        let (old, new) = ((70, 100), (70, 80));
+        let start = Instant::now();
+        let mut seen = resized(&rows(0, old), old, (70, 90));
+        seen.resized(new, start);
+        assert!(seen.put(all(new), &rows(0, new)));
+        seen.changed = None;
+        assert!(!seen.put(all(new), &rows(20, new)), "moved up by both steps");
+        assert_eq!((seen.changed, seen.frame.row(0, 0, 70)), (None, &rows(0, (70, 1))[..]));
+        assert!(seen.put(all(new), &rows(0, new)));
+        assert!(!seen.give_up(start), "it is shown");
+        assert!(
+            seen.put(all(new), &rows(20, new)),
+            "later the page may show what it likes"
+        );
+    }
+
+    #[test]
+    fn a_size_that_grows_again_at_once_is_looked_at_from_its_smallest() {
+        let old = (70, 100);
+        let mut seen = resized(&rows(0, old), old, (70, 60));
+        seen.resized((70, 90), Instant::now());
+        assert!(!seen.put(all((70, 60)), &rows(0, (70, 60))), "black below it");
+        assert!(seen.put(all((70, 90)), &rows(0, (70, 90))));
+    }
+
+    #[test]
+    fn a_size_that_is_never_drawn_is_shown_in_the_end() {
+        let start = Instant::now();
+        let mut seen = Seen::default();
+        seen.windows.drawn = true;
+        seen.resized((7, 7), start);
+        let later = start + Duration::from_millis(1);
+        seen.resized((9, 9), later);
+        assert!(!seen.give_up(start), "another size came after it");
+        assert!(seen.give_up(later));
+        assert_eq!((seen.frame.width(), seen.changed), (9, Some(all((9, 9)))));
+    }
 
     #[test]
     fn a_window_is_drawn_once_it_has_more_than_a_few_colours() {

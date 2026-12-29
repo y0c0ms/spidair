@@ -336,13 +336,17 @@ pub(crate) fn session_info(ui: &UnboundedSender<UiRequest>, session: Option<&Sha
                 id: session.id().to_owned(),
                 stats,
             };
-            notify(ui, info.text(), Level::Info);
+            let report = UiRequest::Report {
+                title: "This session".to_owned(),
+                lines: info.lines(),
+            };
+            ui.send(report).ok();
         }
         (Err(e), _) | (_, Err(e)) => notify(ui, format!("Session info not read: {e}"), Level::Error),
     }
 }
 
-/// The `/session` text, one line (notices are one line): Pi's sections as `|`-separated fields.
+/// What `/session` shows: Pi's sections, one on each line.
 struct SessionLine {
     name: Option<String>,
     file: String,
@@ -351,30 +355,25 @@ struct SessionLine {
 }
 
 impl SessionLine {
-    fn text(&self) -> String {
+    fn lines(&self) -> Vec<String> {
         let s = &self.stats;
         // Pi's "Input" is the whole prompt: uncached input plus the cache reads and writes.
         let prompt = s.input + s.cache_read + s.cache_write;
-        let name = self
-            .name
-            .as_deref()
-            .map(|n| format!("Name: {n} | "))
-            .unwrap_or_default();
-        format!(
-            "Session info: {name}File: {} | ID: {} | Messages: {} (user {}, assistant {}, tool calls {}, tool results {}) | Tokens: input {prompt} (cached {}, written {}), output {}, total {} | Cost: ${:.3}",
-            self.file,
-            self.id,
-            s.messages,
-            s.user,
-            s.assistant,
-            s.tool_calls,
-            s.tool_results,
-            s.cache_read,
-            s.cache_write,
-            s.output,
-            s.total_tokens,
-            s.cost,
-        )
+        let name = self.name.as_deref().map(|name| format!("Name      {name}"));
+        let rest = [
+            format!(
+                "Messages  {} (user {}, assistant {}, tool calls {}, tool results {})",
+                s.messages, s.user, s.assistant, s.tool_calls, s.tool_results
+            ),
+            format!(
+                "Tokens    input {prompt} (cached {}, written {}), output {}, total {}",
+                s.cache_read, s.cache_write, s.output, s.total_tokens
+            ),
+            format!("Cost      ${:.3}", s.cost),
+            format!("ID        {}", self.id),
+            format!("File      {}", self.file),
+        ];
+        name.into_iter().chain(rest).collect()
     }
 }
 
@@ -588,14 +587,19 @@ mod tests {
         lock(&shared).append_message(Message::Assistant(answer)).unwrap();
         let (ui, mut rx) = unbounded_channel();
         session_info(&ui, Some(&shared));
-        let text = &drain(&mut rx)[0].0;
-        assert!(text.contains("Messages: 2 (user 1, assistant 1"), "{text}");
+        let Ok(UiRequest::Report { lines, .. }) = rx.try_recv() else {
+            panic!("a report");
+        };
+        let text = lines.join("\n");
+        assert!(text.contains("Messages  2 (user 1, assistant 1"), "{text}");
         // Pi's input is the whole prompt: 10 uncached, 200 read from the cache and 3000 written to it.
         assert!(
-            text.ends_with("| Tokens: input 3210 (cached 200, written 3000), output 40000, total 43210 | Cost: $0.125"),
+            text.contains(
+                "Tokens    input 3210 (cached 200, written 3000), output 40000, total 43210\nCost      $0.125\n"
+            ),
             "{text}"
         );
-        assert!(!text.contains("Name:"), "no name is set: {text}");
+        assert!(!text.contains("Name"), "no name is set: {text}");
     }
 
     #[test]

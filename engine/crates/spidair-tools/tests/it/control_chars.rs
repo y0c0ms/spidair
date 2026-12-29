@@ -29,13 +29,13 @@ async fn read_shows_control_characters_escaped() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("colors.txt"),
-        "\x1b[31mred\x1b[0m\ttab\r\nbell\x07 del\x7f\nplain\n",
+        "\x1b[31mred\x1b[0m\ttab\r!\nbell\x07 del\x7f\nplain\n",
     )
     .unwrap();
     let out = run(&ReadTool, dir.path(), json!({"path": "colors.txt"})).await;
     assert_eq!(
         text(&out),
-        "\\x1b[31mred\\x1b[0m\ttab\\x0d\nbell\\x07 del\\x7f\nplain\n"
+        "\\x1b[31mred\\x1b[0m\ttab\\x0d!\nbell\\x07 del\\x7f\nplain\n"
     );
     assert!(
         !text(&out)
@@ -152,4 +152,23 @@ async fn missing_file_is_reported_by_edit() {
     let out = run(&EditTool, dir.path(), args).await;
     assert!(out.is_error);
     assert_eq!(text(&out), "Could not edit file: missing.txt. Error code: ENOENT.");
+}
+
+/// What `read` shows of a file with CRLF line ends is found by `edit`, which keeps the line ends, also where they are mixed.
+#[tokio::test]
+async fn text_read_from_a_crlf_file_is_edited_with_its_line_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("w.txt");
+    for (raw, want) in [
+        ("one\r\ntwo\r\nthree\r\n", "one\r\n2\r\n2b\r\nthree\r\n"),
+        ("one\ntwo\r\nthree\r\n", "one\n2\r\n2b\r\nthree\r\n"),
+    ] {
+        std::fs::write(&file, raw).unwrap();
+        let shown = run(&ReadTool, dir.path(), json!({"path": "w.txt"})).await;
+        assert!(text(&shown).starts_with("one\ntwo\nthree\n"), "{}", text(&shown));
+        let edit = json!({"path": "w.txt", "edits": [{"oldText": "two\nthree\n", "newText": "2\n2b\nthree\n"}]});
+        let out = run(&EditTool, dir.path(), edit).await;
+        assert!(!out.is_error, "{}", text(&out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+    }
 }

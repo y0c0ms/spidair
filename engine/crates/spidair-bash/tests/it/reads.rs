@@ -239,7 +239,7 @@ fn small_texts_that_a_wrong_reader_reads_otherwise() {
         ("> b", ">b"),
         (">\nE", "unread: a character that is not understood"),
         ("2<<<a", "2<<<a"),
-        ("$ \"\"", "unread: a string that is not understood"),
+        ("$ \"\"", "$ ''"),
         // Bash calls the second one a wrong arithmetic. To find a command too many is the safe side.
         ("((2));((<(a)))", "<((> ; ^^[1.2]<(a) ; ^[1]<(> ; <(>"),
         (" \"${x-$('\"')}\"", "${x-$('\"')}"),
@@ -247,7 +247,7 @@ fn small_texts_that_a_wrong_reader_reads_otherwise() {
         ("for x #\ndo b; done", "^b ; <for> x"),
         ("case a in #\nesac", "<case> a"),
         ("case a in b) c;; # d\nesac", "^c ; <case> a"),
-        ("f ==>f", "unread: a text that is no complete bash command"),
+        ("f ==>f", "f == >f"),
         ("a == b", "a == b"),
         ("1 ==$[]]", "unread: a `$` in a word that is not understood"),
         ("é<<\n\n", "unread: a here-document without a delimiter"),
@@ -263,7 +263,7 @@ fn small_texts_that_a_wrong_reader_reads_otherwise() {
         ("$\"a\"$\"b\"", "'ab'"),
         ("a $ \"\"", "a $ ''"),
         ("a=$\"b\"", "a='b'"),
-        ("\"$ b\"", "unread: a variable that is not understood"),
+        ("\"$ b\"", "'$ b'"),
         ("\"\\ $\"", "unread: a sign of the shell that is not understood"),
         ("${?} ${*} ${1}", "${?} ${*} ${1}"),
         ("${x} ${_1} ${12}", "${x} ${_1} ${12}"),
@@ -409,7 +409,6 @@ fn what_is_not_surely_read_is_refused() {
         "a\u{0}b",
         "a \u{10FFFD}",
         "echo !(a|b)",
-        "[ a > b ]",
         "a (b)",
         "a <<E\n$(b\nE",
         &"$(".repeat(5000),
@@ -550,4 +549,158 @@ fn the_limits_are_where_they_are_said() {
     let deepest = (1..80).take_while(|&depth| nested(depth).is_ok()).count();
     assert_eq!(deepest, 62);
     assert_eq!(nested(deepest + 1).unwrap_err().what, "commands nested too deeply");
+}
+
+/// Not one level of the text may take a piece of the stack: a text that ends the guard ends the whole program.
+/// The stack has a size of its own here: a call for each level took about 200 bytes of it, so these levels need more than it has.
+#[test]
+fn a_long_chain_and_a_deep_nesting_do_not_use_up_the_stack() {
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    small.spawn(long_and_deep_texts_are_read).unwrap().join().unwrap();
+}
+
+fn long_and_deep_texts_are_read() {
+    const LEVELS: usize = 8000;
+    let chain = |operator: &str| parse(&format!("{}x", format!("a {operator} ").repeat(LEVELS)));
+    for operator in ["&&", "||", ";", "|", "&&\n"] {
+        let stages = chain(operator).map(|read| read.pipelines.iter().map(|pipeline| pipeline.stages.len()).sum());
+        assert_eq!(stages, Ok(LEVELS + 1), "{operator}");
+    }
+    let last = |source: &str| parse(source).unwrap().pipelines.pop().unwrap().place;
+    assert!(last("a || b && c").after_success && last("a && b || c").after_failure);
+    assert!(!last("a && b; c").after_success && !last("a && b\nc").after_success);
+    let deep = |open: &str, close: &str| parse(&format!("echo {}1{}", open.repeat(LEVELS), close.repeat(LEVELS)));
+    for (open, close) in [
+        ("$((", "))"),
+        ("${a:-", "}"),
+        ("$(", ")"),
+        ("\"${a:-", "}\""),
+        ("<(", ")"),
+    ] {
+        assert!(deep(open, close).is_err(), "{open}");
+    }
+    let sum = format!("{}1", "1+".repeat(LEVELS));
+    for text in [
+        format!("echo $(({sum}))"),
+        format!("(({sum}))"),
+        format!("echo $(({}1{}))", "(".repeat(LEVELS), ")".repeat(LEVELS)),
+    ] {
+        assert_eq!(parse(&text).unwrap_err().what, "an expression nested too deeply");
+    }
+    for word in ["! ", "time ", "( ", "{ ", "if ", "[[ ( "] {
+        assert!(
+            parse(&format!("{}x", word.repeat(LEVELS))).is_err() || word == "time ",
+            "{word}"
+        );
+    }
+}
+
+/// The scanner of the parser looked up each of these in a table that ends at U+00FF.
+#[test]
+fn a_character_with_a_high_number_does_not_end_the_program() {
+    for icon in [
+        '\u{E9}',
+        '\u{4E2D}',
+        '\u{1F389}',
+        '\u{50000}',
+        '\u{F05A9}',
+        '\u{10FE24}',
+    ] {
+        for text in [
+            format!("a {{{icon} b"),
+            format!("a {{{icon}"),
+            format!("a {{1..{icon}}} b"),
+            format!("a \"{{{icon}\" b"),
+        ] {
+            let read = parse(&text).unwrap_or_else(|unread| panic!("{text}: {unread}"));
+            assert!(script(&read).contains(icon), "{text}: the character is kept");
+        }
+        let text = format!("cat <<E\nformat = {{{icon} }}\nE\necho {icon}{{{icon}");
+        assert_eq!(parse(&text).map(|read| read.pipelines.len()), Ok(2), "{text}");
+    }
+    // To bash it is no letter: this is no assignment.
+    assert_eq!(parse("\u{E9}=1 a").unwrap().pipelines[0].stages[0].words.len(), 2);
+}
+
+/// Signs that the parser stumbles over and that are text to bash (see `signs.rs`): the commands around them are the same as without.
+#[test]
+fn signs_that_are_text_part_no_commands() {
+    table(&[
+        ("a rs$; b", "a rs$ ; b"),
+        ("(a | b rs$); c", "^[1]a | b rs$ ; <(> ; c"),
+        ("a ==; b == c; d", "a == ; b == c ; d"),
+        ("{ a ==; b; }", "^a == ; ^b ; <{>"),
+        ("[ a > b ]", "[ a ] >b"),
+        ("[ a \\< b ] && c", "[ a '<' b ] ; &&c"),
+        ("a -20#; b", "a -20# ; b"),
+        ("a | b -1\n# c (\nd", "a | b -1 ; d"),
+        ("a | b -1 # c (\nd 'e'", "a | b -1 ; d 'e'"),
+        ("a | b | c -20\n# d (\ne && f", "a | b | c -20 ; e ; &&f"),
+    ]);
+    let sources = |source: &str| {
+        let read = parse(source).unwrap_or_else(|unread| panic!("{source}: {unread}"));
+        let words = read
+            .pipelines
+            .into_iter()
+            .flat_map(|pipeline| pipeline.stages)
+            .flat_map(|stage| stage.words);
+        let pieces = words.flat_map(|word| word.pieces).filter_map(|piece| match piece {
+            Piece::Expansion { source, .. } => Some(source),
+            _ => None,
+        });
+        pieces.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sources("a ${x%]} \"${x:-a;b|c}\"; b"),
+        ["${x%]}", "${x:-a;b|c}"],
+        "with its signs"
+    );
+    let empty = parse("a $( ) b$; c").unwrap();
+    assert_eq!(empty.pipelines.len(), 2);
+    let inner = empty.pipelines[0].stages[0].substitutions();
+    assert_eq!(inner[0].script, Script::default(), "no command in it");
+    let body = parse("a <<E\nb$ ==\nE\nc d$; e")
+        .unwrap()
+        .pipelines
+        .remove(0)
+        .stages
+        .remove(0)
+        .redirects
+        .remove(0)
+        .target;
+    assert!(matches!(body, Target::Heredoc { body, .. } if body == "b$ ==\n"));
+}
+
+/// Bash ends `${...}` at the first `}`, whatever `{` is in it, and the `$$` of `$${` is a variable. The parser pairs the braces, and the
+/// commands up to the next `}` were hidden.
+#[test]
+fn an_expansion_hides_no_command() {
+    for text in [
+        "a ${x%{1..2} ; b ; c }",
+        "a ${x%%{*} | b # }",
+        "a ${x#{} ; b # }",
+        "a \"${x%{*}\" ; b ; c \"}\"",
+        "f ]]$${x%;b;}",
+        "a==b}$${x%;b;}$ 12",
+        "[[ ${x%{*} == y ]] ; b ; c }",
+        "a ${y:-${x%{*}} ; b ; c }",
+    ] {
+        let names = |read: &Script| -> Vec<String> {
+            let stages = read.pipelines.iter().flat_map(|pipeline| &pipeline.stages);
+            stages.filter_map(|stage| stage.words.first()?.literal()).collect()
+        };
+        let found = parse(text).map(|read| names(&read));
+        assert!(
+            found
+                .as_ref()
+                .map_or(true, |names| names.iter().any(|name| name == "b")),
+            "{text}: {found:?}"
+        );
+    }
+    table(&[
+        ("a ${x%{*}; b", "a ${x%{*} ; b"),
+        ("a \"${x#*{}\" ; b", "a ${x#*{} ; b"),
+        ("a $$${x%y}; b", "a $$${x%y} ; b"),
+        ("a \\$${x%y}; b", "a '$'${x%y} ; b"),
+    ]);
 }

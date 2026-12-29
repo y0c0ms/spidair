@@ -282,15 +282,25 @@ fn read_card(path: &Path) -> Option<Card> {
     parse(id, path, &text)
 }
 
+/// A git that reads the repository of `dir`. A hook or an alias that started spidair names its own repository in the
+/// environment, and git would ask about that one.
+fn git_in(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    command
+}
+
 /// The card files of the git repository at `root` that git reports as changed (staged, unstaged or untracked), by their
 /// absolute path. Empty when git cannot say (no git, no repository): the Board then marks nothing as unsaved.
 #[must_use]
 pub(super) fn unsaved_paths(root: &Path) -> HashSet<PathBuf> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain", "-z", "--", CHANGES_DIR]);
+    let mut command = git_in(root);
+    command.args(["status", "--porcelain", "-z", "--", CHANGES_DIR]);
     let Ok(out) = git_child::output(&mut command) else {
         return HashSet::new();
     };
@@ -317,8 +327,8 @@ pub(super) fn unsaved_paths(root: &Path) -> HashSet<PathBuf> {
 /// The git top level of `cwd`, `None` outside a repository.
 #[must_use]
 pub(super) fn repo_root(cwd: &Path) -> Option<PathBuf> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel"]);
+    let mut command = git_in(cwd);
+    command.args(["rev-parse", "--show-toplevel"]);
     let out = git_child::output(&mut command).ok()?;
     if !out.status.success() {
         return None;
@@ -476,5 +486,19 @@ mod tests {
         let mut store = CardStore::default();
         let unsaved: HashSet<PathBuf> = [path].into_iter().collect();
         assert!(store.refresh(dir.path(), &unsaved)[0].unsaved);
+    }
+
+    #[test]
+    fn the_boards_git_reads_the_folder_and_no_repository_of_the_environment() {
+        let command = git_in(Path::new("/work"));
+        let gone: Vec<&std::ffi::OsStr> = command
+            .get_envs()
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(gone.contains(&name.as_ref()), "{name}: {gone:?}");
+        }
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        assert_eq!(args, ["-C", "/work"]);
     }
 }

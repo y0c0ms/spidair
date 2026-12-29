@@ -10,6 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{App, Reply};
+use crate::commands::shell_line;
 use crate::component::Component;
 use crate::dialog::Dialog;
 use crate::editor::Editor;
@@ -38,7 +39,15 @@ impl App {
         let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::has_keys);
         self.prompt
             .set_in_browser(browser && self.side.focused() && self.side.current_id() == Some("browser"));
-        self.prompt.set_feedback(self.plan_feedback());
+        let feedback = self.plan_feedback();
+        self.prompt.set_feedback(feedback);
+        // A plan's feedback is always text for the model.
+        self.editor.set_takes_shell(!feedback);
+        self.prompt.set_shell(
+            self.editor
+                .is_shell_line()
+                .then(|| shell_line(&self.editor.text()).hidden),
+        );
         self.editor
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
         let footer = self.prompt_footer();
@@ -104,7 +113,8 @@ impl App {
         });
         // The command list stays out of the way of a dialog.
         let completion_want = if self.dialogs.is_empty() {
-            self.completion.height(width)
+            // One of the two at most: a `/name` and an `@` token are not the same word.
+            self.completion.height(width) + self.mentions.height(width)
         } else {
             0
         };
@@ -160,6 +170,7 @@ impl App {
         self.paint_selection(buf);
         self.widgets.render_above(above, buf, theme);
         self.completion.render(completion, buf, theme);
+        self.mentions.render(completion, buf, theme);
         self.widgets.render_below(below, buf, theme);
         self.footer.render(footer, buf, theme);
         self.input_area = input;

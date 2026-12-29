@@ -32,12 +32,17 @@ impl App {
         }
     }
 
-    /// Esc the prompt gets (it has already closed a command list if one was open). While the run's request waits for a
+    /// Esc the prompt gets (it has already closed a command list if one was open). While a command of the user's own runs
+    /// (`!command`), one press stops it, whatever else goes on and whatever is typed. While the run's request waits for a
     /// usage window or a refusal, one press ends the wait, as its notice says; the text in the editor stays. While idle
     /// with a planned resume, one press on an empty editor cancels it. Otherwise, with text in the editor it does
     /// nothing. Otherwise: while a run goes on, the first Esc interrupts the running tool calls and shows the stop hint,
     /// and a second within [`STOP_WINDOW`] stops the run; while idle, a second within [`DOUBLE_ESCAPE`] opens `/tree`.
     pub(super) fn escape(&mut self, now: Instant) -> Option<AppCommand> {
+        if self.user_shell.is_some() {
+            self.last_escape = None;
+            return Some(AppCommand::StopShell);
+        }
         if self.running && self.prompt.waiting() {
             self.last_escape = None;
             self.prompt.clear_stop();

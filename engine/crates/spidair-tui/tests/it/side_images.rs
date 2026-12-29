@@ -247,6 +247,9 @@ fn a_type_the_decoder_does_not_take_is_listed_with_its_label() {
     let body = rows(&draw(&mut app));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     assert!(body.iter().any(|r| r.contains("[image: image/gif,")), "{body:#?}");
+    let all: String = body.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+    assert!(all.contains("not drawn here"), "the type is the reason: {body:#?}");
+    assert!(!all.contains("this terminal"), "{body:#?}");
 }
 
 #[test]

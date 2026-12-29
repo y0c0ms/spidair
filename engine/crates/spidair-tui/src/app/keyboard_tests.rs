@@ -108,9 +108,7 @@ fn question() -> Dialog {
 
 #[test]
 fn a_key_that_a_side_tab_does_not_use_goes_nowhere() {
-    for tab in [
-        "agents", "diagrams", "files", "git", "notes", "todo", "board", "settings",
-    ] {
+    for tab in ["agents", "diagrams", "files", "git", "todo", "board", "settings"] {
         let (_dir, mut app) = app_with_draft();
         assert!(app.side.focus_view(tab), "{tab}");
         screen(&mut app);

@@ -206,7 +206,7 @@ fn spawn(home: &Path, bin: &Path, agent: &Path, cwd: &Path) -> Term {
     let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
     let output = pair.master.try_clone_reader().unwrap();
     let (s, i, r) = (Arc::clone(&screen), Arc::clone(&input), Arc::clone(&record));
-    thread::spawn(move || pump(output, &s, &i, &r));
+    thread::spawn(move || pump(crate::interactive_pty::whole_frames(output), &s, &i, &r));
     Term {
         child,
         input,

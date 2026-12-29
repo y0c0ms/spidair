@@ -95,7 +95,12 @@ fn f1_linked_reference_confirms_a_barge_in_within_300_ms() {
         erle >= 20.0,
         "the linked reference passes the probe first: ERLE {erle:.1} dB"
     );
-    let events = rig.drain(Duration::from_secs(9));
+    let mut events = rig.drain(Duration::from_secs(9));
+    if of_kind(&events, "played").is_empty() {
+        // The reply goes by the frames of the mic, which a busy machine gives late.
+        events.extend(rig.wait_for("played", WAIT));
+        events.extend(rig.drain(Duration::from_millis(200)));
+    }
     let faults = device_faults(&events);
     assert!(faults.is_empty(), "a device fault in the echo rig: {faults:?}");
     let barges = of_kind(&events, "barge_confirm");
@@ -167,12 +172,12 @@ fn vm55_mic_is_gated_while_speech_plays_with_a_failed_canceller() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mic = barge_clip(dir.path());
     let mut rig = open_run(dir.path(), &mic, "stereo", 0.0, 4);
-    let result = probe(&mut rig, dir.path());
+    // Both at once: sent after the probe's result, a busy machine played the reply later than the second voice.
+    let result = probe_and_reply(&mut rig, dir.path());
     assert!(
         result["erle_db"].as_f64().is_some_and(|e| e < 20.0),
         "the probe must fail first"
     );
-    rig.send(&json!({"cmd": "play", "gen": 1, "pcm_ref": "s1"}));
     let events = rig.drain(Duration::from_secs(9));
     // The reply plays from the end of the tone (about 4 s) for 2.5 s; the second voice comes while it plays. No speech may
     // start until the mic opens 300 ms after the reply (about 6.8 s).

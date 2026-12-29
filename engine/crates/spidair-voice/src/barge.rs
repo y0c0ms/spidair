@@ -130,6 +130,12 @@ impl Barge {
         self.reset_run();
     }
 
+    /// Playback of `generation` goes on after a pause: what interrupted it was not the user, who may still do so.
+    pub fn playback_resumed(&mut self, generation: u64) {
+        self.confirmed = None;
+        self.playback_started(generation);
+    }
+
     /// Playback stopped or ended.
     pub fn playback_stopped(&mut self) {
         self.playing = None;

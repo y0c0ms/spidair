@@ -4,6 +4,8 @@
 
 /// The shortest utterance with voice that is a sentence (operator, 2026-12-21): less is noise, and a final of it is dropped.
 const MIN_VOICED_MS: u64 = 400;
+/// The shortest "yes", "no" or "stop": as Agent Hub takes them.
+const MIN_ANSWER_MS: u64 = 200;
 /// More words than this, plus one per [`MS_PER_WORD`] of voiced audio, were not said: speech is about three words a
 /// second, and a recogniser fills noise with a whole sentence.
 const WORDS_FREE: u64 = 6;
@@ -39,6 +41,42 @@ const DANGLING_UNMARKED: [&str; 23] = [
     "so", "for", "with", "from", "in", "on", "at", "by", "that", "which", "if", "when", "then", "as", "i", "we", "is",
     "are", "was", "were", "like", "also", "than",
 ];
+
+/// The words of a short answer or an order to the voice: said alone they are whole, and shorter than any sentence.
+const ANSWERS: [&str; 16] = [
+    "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "stop", "wait", "cancel", "please", "correct", "right",
+    "continue", "repeat",
+];
+
+/// Whole phrases that are an answer or an order like the words of [`ANSWERS`].
+const ORDERS: [&str; 12] = [
+    "go ahead",
+    "go on",
+    "do it",
+    "stop it",
+    "cancel that",
+    "no thanks",
+    "send it",
+    "faster",
+    "slower",
+    "speed up",
+    "slow down",
+    "say that again",
+];
+
+/// How a sentence sounds in the pause behind it, from the words recognised so far: how long to wait for more of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Over {
+    /// A short answer or an order: nothing more comes.
+    Command,
+    /// It ends like a sentence.
+    Done,
+    /// It stops on a word that wants another one.
+    Open,
+    /// Nothing is known.
+    #[default]
+    Unsure,
+}
 
 /// How finished a transcript is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +140,7 @@ fn is_stock(said: &str) -> bool {
 /// audio can hold. The reason goes to the log; the text does not. `None` when the transcript is kept.
 #[must_use]
 pub fn drop_reason(text: &str, voiced_ms: u64) -> Option<String> {
-    if voiced_ms < MIN_VOICED_MS {
+    if voiced_ms < MIN_VOICED_MS && !(voiced_ms >= MIN_ANSWER_MS && is_short_answer(text)) {
         return Some(format!("{voiced_ms} ms voiced (under {MIN_VOICED_MS} ms)"));
     }
     let spoken = without_tags(text);
@@ -147,6 +185,33 @@ pub fn finish_of(text: &str) -> Finish {
     Finish::Complete
 }
 
+/// Whether `text` is nothing but a short answer ("Yes.", "No, stop.").
+#[must_use]
+pub fn is_short_answer(text: &str) -> bool {
+    let said = words(text);
+    !said.is_empty() && said.iter().all(|w| ANSWERS.contains(&w.as_str()))
+}
+
+/// How `text` sounds in the pause behind it (Agent Hub's rule, tried on 20 recorded sentences there).
+#[must_use]
+pub fn over(text: &str) -> Over {
+    let said = words(&without_tags(text));
+    if said.is_empty() {
+        return Over::Unsure;
+    }
+    if is_short_answer(text) || ORDERS.contains(&said.join(" ").as_str()) {
+        return Over::Command;
+    }
+    if finish_of(text) != Finish::Complete {
+        return Over::Open;
+    }
+    if text.trim_end().ends_with(['.', '?', '!']) {
+        Over::Done
+    } else {
+        Over::Unsure
+    }
+}
+
 /// A held beginning and what came after it, as one message: the beginning loses its trailing ellipsis.
 #[must_use]
 pub fn join(held: &str, next: &str) -> String {
@@ -156,7 +221,7 @@ pub fn join(held: &str, next: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Finish, drop_reason, finish_of, join};
+    use super::{Finish, Over, drop_reason, finish_of, join, over};
 
     /// The fragments that reached the agent on their own (the operator's session, 2026-12-22).
     #[test]
@@ -212,6 +277,37 @@ mod tests {
         assert!(drop_reason("Not a thing.", 160).is_some());
         assert!(drop_reason("Check the failing pods.", 399).is_some());
         assert_eq!(drop_reason("Check the failing pods.", 400), None);
+    }
+
+    /// "Yes" lasts 300 ms: it was dropped as a fragment. Other words that short are still noise.
+    #[test]
+    fn a_short_answer_may_be_as_short_as_it_is_said() {
+        for answer in ["Yes.", "No.", "Stop!", "No, wait."] {
+            assert_eq!(drop_reason(answer, 200), None, "{answer}");
+            assert!(drop_reason(answer, 199).is_some(), "{answer}");
+        }
+        assert!(drop_reason("You.", 300).is_some());
+        assert!(drop_reason("The version.", 399).is_some());
+    }
+
+    #[test]
+    fn the_words_so_far_tell_whether_more_is_to_come() {
+        for (text, sounds) in [
+            ("Yes.", Over::Command),
+            ("stop", Over::Command),
+            ("Go ahead.", Over::Command),
+            ("Check the pods.", Over::Done),
+            ("Is it running?", Over::Done),
+            ("Check the pods", Over::Unsure),
+            ("Check the pods and", Over::Open),
+            ("Check the pods and.", Over::Open),
+            ("Also, we need to...", Over::Open),
+            ("Um,", Over::Open),
+            ("", Over::Unsure),
+            ("[Music]", Over::Unsure),
+        ] {
+            assert_eq!(over(text), sounds, "{text:?}");
+        }
     }
 
     /// The noise the operator heard: whisper writes a tag for music or silence (2026-12-21).

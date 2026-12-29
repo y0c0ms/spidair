@@ -29,6 +29,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "enable_tools",
     "tool_search",
     "todo",
+    // The operator's own list, outside the project: plan mode keeps the project as it is.
+    "reminders",
     "afk",
     "feedback",
     "answer",

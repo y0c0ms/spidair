@@ -10,6 +10,7 @@ mod headless;
 mod index;
 mod merge;
 mod normalize;
+pub use normalize::without_brief;
 mod recall;
 
 pub use headless::{HeadlessInput, KEEP_TOKENS, headless_summary, pi_context_tokens, pi_cut_index, pi_message_tokens};

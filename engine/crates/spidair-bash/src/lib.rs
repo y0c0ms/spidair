@@ -15,6 +15,7 @@ mod heredoc;
 mod lexical;
 mod pieces;
 mod script;
+mod signs;
 mod tokens;
 mod walk;
 mod words;
@@ -24,8 +25,9 @@ pub use script::{
     Kind, Piece, Pipeline, Place, Redirect, Script, Stage, Substitution, SubstitutionKind, Target, Unreadable, Word,
 };
 
-/// Longest command line that is read. A longer one is [`Unreadable`]: the parse of a hostile text can take very long.
-pub const MAX_LEN: usize = 1 << 20;
+/// Longest command line that is read. A longer one is [`Unreadable`]: some texts take a time that grows with the square of their
+/// length. The longest command of the session files has 56 KB (December 2026).
+pub const MAX_LEN: usize = 1 << 18;
 
 /// How the text is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,5 +53,12 @@ pub fn parse(source: &str) -> Result<Script, Unreadable> {
 
 /// [`parse`] for the given platform.
 pub fn parse_with(source: &str, options: Options) -> Result<Script, Unreadable> {
-    walk::read(source, options, walk::MAX_NESTED)
+    let read = |text: &str| walk::read(text, options, walk::MAX_NESTED);
+    read(source).or_else(|unread| {
+        // Once more, with the signs marked that are text and that the parser may have taken for more.
+        let again = signs::mark(source).and_then(|marked| read(&marked).ok());
+        let mut script = again.ok_or(unread)?;
+        signs::restore(&mut script);
+        Ok(script)
+    })
 }

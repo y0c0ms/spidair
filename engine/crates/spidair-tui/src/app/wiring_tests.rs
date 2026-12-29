@@ -1,6 +1,6 @@
 //! The edit pane's wiring into the app shell: the toggle keys, the keys and pastes the pane takes while it has them, Esc
 //! back to the prompt, `/edit`'s path resolution, the `OpenEditView` command that never leaves for the host, and the
-//! side strip's new tabs (Git `alt+4`, Notes `alt+5`, Todo `alt+6`).
+//! side strip's new tabs (Git `alt+4`, Todo `alt+5`, Jobs `alt+6`).
 //!
 //! Everything goes through [`App::handle_terminal`], as the UI loop does, on an explicit clock and a `TestBackend`
 //! screen, so the assertions are the ones the operator would see.
@@ -15,6 +15,8 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
 use super::{App, AppCommand};
+use crate::panel::changes::{Change, ChangeKind};
+use crate::panel::side::files::FilesView;
 use crate::theme::Theme;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -144,14 +146,14 @@ fn edit_resolves_a_relative_path_against_the_session_folder() {
 }
 
 #[test]
-fn alt_four_five_and_six_are_git_notes_and_todo() {
+fn alt_four_five_and_six_are_git_todo_and_jobs() {
     let (_dir, file, mut app, now) = file_in_a_folder("alpha\n");
     // The pane shows, which puts the side column on screen (Files first); the keys need a drawn column.
     open_with_edit(&mut app, &file, now);
     screen_with(&mut app, "alpha");
     assert_eq!(app.side.current_id(), Some("files"), "entering selects Files");
 
-    for (digit, id) in [('4', "git"), ('5', "notes"), ('6', "todo")] {
+    for (digit, id) in [('4', "git"), ('5', "todo"), ('6', "jobs")] {
         assert_eq!(press(&mut app, KeyCode::Char(digit), ALT, now), None);
         assert_eq!(app.side.current_id(), Some(id), "alt+{digit}");
     }
@@ -329,4 +331,18 @@ fn ctrl_enter_is_a_newline_and_does_not_submit() {
         "Ctrl+Enter does not submit"
     );
     assert_eq!(app.editor.text(), "a\n");
+}
+
+#[test]
+fn changed_files_draw_the_column_and_an_unchanged_folder_does_not() {
+    let (_dir, _file, mut app, _now) = file_in_a_folder("alpha\n");
+    assert!(!app.side_wanted(), "nothing to show");
+    let files = app.side.view_mut::<FilesView>().expect("the Files tab");
+    files.set_changes(vec![Change {
+        path: "a.rs".to_owned(),
+        kind: ChangeKind::Modified,
+        added: Some(1),
+        removed: None,
+    }]);
+    assert!(app.side_wanted());
 }
