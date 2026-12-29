@@ -279,8 +279,38 @@ fn the_first_picture_opened_from_a_file_is_drawn() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let screen = terminal.backend().to_string();
-    assert!(screen.contains("image/png"), "{screen}");
+    assert!(screen.contains("photo.png"), "{screen}");
     assert!(!screen.contains("shows no images"), "{screen}");
+}
+
+/// A picture opened from the Files tab is named by its file; a file that is no picture inside says so.
+#[test]
+fn a_picture_is_named_by_its_file_and_a_broken_one_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    std::fs::write(dir.path().join("chart.png"), png.into_inner()).unwrap();
+    std::fs::write(dir.path().join("broken.png"), "no picture").unwrap();
+    let mut app = App::new(Theme::default());
+    // What the terminal answers when it is asked; no view has been told yet.
+    app.browser_caps = Some(Caps {
+        kitty: true,
+        sixel: false,
+        color: true,
+        truecolor: true,
+    });
+    let mut shown = |name: &str| {
+        app.open_tab_file(&dir.path().join(name), Instant::now());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal.backend().to_string()
+    };
+    let chart = shown("chart.png");
+    assert!(chart.contains("chart.png · "), "{chart}");
+    let broken = shown("broken.png");
+    assert!(broken.contains("cannot be read"), "{broken}");
 }
 
 /// A PDF stand-in, not yet opened, as the pack registers it.

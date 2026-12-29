@@ -2959,3 +2959,28 @@ fn a_pasted_line_end_of_a_lone_cr_is_no_part_of_the_query() {
     assert!(v.paste_search("a.txt\r"));
     assert_eq!(v.query.text, "a.txt");
 }
+
+#[test]
+fn ctrl_u_clears_the_search_field_while_a_plain_u_is_text() {
+    let dir = tree(&[("a.txt", "hello")]);
+    let mut v = view_at(dir.path(), Vec::new());
+    v.focus_search();
+    for c in "hello".chars() {
+        v.on_key(typed(c));
+    }
+    assert_eq!(v.query.text, "hello");
+    v.on_key(typed('u'));
+    assert_eq!(v.query.text, "hellou", "a plain u is typed into the query");
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(v.query.text, "", "ctrl+u clears the query");
+    assert_eq!(
+        v.query.at, 0,
+        "and the cursor goes to its start, so the next letter is the start"
+    );
+    // A ctrl key that is no ctrl+u stays the field's own: it types nothing.
+    for c in "abc".chars() {
+        v.on_key(typed(c));
+    }
+    v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(v.query.text, "abc", "ctrl+a is not a letter typed in");
+}

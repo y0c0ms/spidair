@@ -5,8 +5,8 @@ expression: "screen(&mut app, 100, 30)"
  • job job-1 finished                                                 ░┃  D D…  100%  A  D  F  +5 »
    Summary: 42 tests run: 42 passed, 0 skipped                        ░┃ ───────────────────────────
                                                                       ░┃ [image: image/png, 70 B]
- Workspace overview                                                   ░┃ this terminal shows no
-                                                                      ░┃ images
+ Workspace overview                                                   ░┃ This terminal shows no
+                                                                      ░┃ images.
  The engine is a Cargo workspace with seven crates:                   ░┃
                                                                       ░┃
  - spidair-types: the shared contract (messages, events)              ░┃

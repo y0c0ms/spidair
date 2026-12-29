@@ -43,8 +43,8 @@ use spidair_types::{
     without_voice_note,
 };
 
-pub(crate) use self::block::image_label;
 use self::block::{Block, Ctx, Kind, Reveal, content_text};
+pub(crate) use self::block::{image_label, size_text};
 use self::find::Finds;
 use self::history::Older;
 pub use self::history::{OlderHistory, OlderPiece};
