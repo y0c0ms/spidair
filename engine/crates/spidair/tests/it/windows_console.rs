@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use spidair_testkit::console::{ConsoleInput, child_pids};
+use spidair_testkit::console::{ConsoleInput, child_pids, ignore_ctrl_c};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 use crate::support::IsolateState;
@@ -773,10 +773,12 @@ fn restart_leaves_one_engine_under_the_launcher() {
 
 /// The Jobs tab's shell, under the launcher: `ctrl+c` in the focused shell interrupts its running job, and the next line
 /// answers at once. The keys are the operator's: `alt+6` (the Jobs tab), `↑` and `enter` (the shell), and the console's
-/// Ctrl+C. The launcher must not leave a Ctrl+C ignore for the engine, or the shell's `^C` would never reach its job.
+/// Ctrl+C. spidair is started with a Ctrl+C ignore, as from a program that has one: it must not hand it to the shell, or the
+/// shell's `^C` never reaches its job.
 #[test]
 fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
     let _console = console_lock();
+    ignore_ctrl_c().unwrap();
     let engine = Engine::start(Vec::new());
     let console = &engine.console;
 
@@ -805,17 +807,18 @@ fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
     });
     assert!(before_job.contains("224388"), "the shell answered before the job");
 
+    // The clock starts at the interrupt: one that does nothing leaves the job its 30 s, and every wait below waits for them.
+    let interrupted = Instant::now();
     console.press_key(VK_C, '\u{3}', LEFT_CTRL_PRESSED).unwrap();
     wait_for_screen_to_settle(&engine, &before_job);
     type_shell_line(&engine, "echo (123*456)");
-    let asked = Instant::now();
     wait_until("the shell's answer after the interrupt", &engine, || {
         engine.console.screen_text().contains("56088")
     });
     assert!(
-        asked.elapsed() < LINE_WAIT,
-        "the line answered {:?} after it was typed: the job was not interrupted",
-        asked.elapsed()
+        interrupted.elapsed() < LINE_WAIT,
+        "the line answered {:?} after ctrl+c: the job was not interrupted",
+        interrupted.elapsed()
     );
     assert_eq!(
         child_pids(engine.child.id(), ENGINE_IMAGE).unwrap().len(),

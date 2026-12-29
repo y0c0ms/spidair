@@ -349,6 +349,10 @@ fn spawn(program: &str, cwd: &Path, size: (u16, u16)) -> io::Result<Live> {
     // A test's shell that ends by `exit` or ctrl+d would save what the test typed into the developer's ~/.bash_history.
     #[cfg(test)]
     command.env("HISTFILE", "");
+    // A Ctrl+C ignore spidair was started with would be the shell's too, and no `^C` would reach its jobs. A shell whose
+    // interrupt may not work is still a shell, so a failure here does not stop the start.
+    #[cfg(windows)]
+    spidair_proctree::allow_ctrl_c().ok();
     let child = pair.slave.spawn_command(command).map_err(io::Error::other)?;
     drop(pair.slave);
     let tree = ProcessTree::assign(child.process_id());

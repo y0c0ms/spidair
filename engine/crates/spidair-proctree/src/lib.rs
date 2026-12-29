@@ -170,6 +170,18 @@ impl Drop for ConsoleEventHold {
     }
 }
 
+/// Removes this process's Ctrl+C ignore, so that a shell it starts from now on can interrupt its jobs. Windows hands the
+/// ignore down to every child: a spidair started by a program that ignores Ctrl+C, or with `CREATE_NEW_PROCESS_GROUP` (which
+/// sets it), gives it to its shell, and the shell and its jobs then never see a `^C`. Unix needs none of this: portable-pty
+/// resets the signals of the shell it starts.
+///
+/// # Errors
+/// `SetConsoleCtrlHandler` fails.
+#[cfg(windows)]
+pub fn allow_ctrl_c() -> std::io::Result<()> {
+    win::allow_ctrl_c()
+}
+
 /// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
 /// on Linux, `ps` on other Unix. Call it while `pid` lives: a process whose parent has exited is no longer found through
 /// it. On Windows it is `pid` alone, since [`kill`] reaches the live tree there with `taskkill /T`.
