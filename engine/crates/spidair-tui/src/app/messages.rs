@@ -321,6 +321,10 @@ pub enum AppCommand {
 pub enum UiRequest {
     /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
     Voice(SpeechEvent),
+    /// What a hold-to-speak recording reports (see [`crate::voice::hold`]).
+    Hold(crate::voice::hold::Report),
+    /// Whether hold to speak can work here (a speech server is set): its button shows by the prompt.
+    HoldReady(bool),
     /// Whether voice is configured (both endpoints set): the round button shows at the prompt's end even with voice off.
     VoiceConfigured(bool),
     /// A prompt-cache bust (the warning of cache-control): a warning notice that fades, and a warning line in the

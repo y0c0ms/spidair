@@ -389,6 +389,11 @@ impl App {
         std::mem::take(&mut self.clipboard.pending)
     }
 
+    /// Queues a sequence for the terminal; it goes out after the next frame.
+    pub(super) fn queue_terminal_bytes(&mut self, bytes: &[u8]) {
+        self.clipboard.pending.extend_from_slice(bytes);
+    }
+
     /// Sets whether a copy also goes to `wl-copy` (the host's `WAYLAND_DISPLAY`).
     pub(super) fn set_wayland_copy(&mut self) {
         self.clipboard.wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());

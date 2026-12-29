@@ -17,6 +17,7 @@ pub mod synth;
 pub mod transcribe;
 
 mod canceller;
+mod dictate;
 mod dsp;
 mod echo_path;
 mod gen_queue;

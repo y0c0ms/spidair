@@ -53,6 +53,7 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         settings_seen: None,
         looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
+        hold_id: None,
     };
     (live, shown)
 }

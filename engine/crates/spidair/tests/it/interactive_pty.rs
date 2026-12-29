@@ -250,8 +250,15 @@ pub(crate) fn spawn_program(
     });
     let pump_screen = Arc::clone(&screen);
     let pump_raw = Arc::clone(&raw);
-    let pictures = extra.iter().any(|(name, _)| *name == PICTURES);
-    thread::spawn(move || pump(whole_frames(output), &pump_screen, &pump_raw, &answers_tx, pictures));
+    let is_set = |wanted: &str| extra.iter().any(|(name, _)| *name == wanted);
+    let more: MoreAnswers = if is_set(PICTURES) {
+        picture_answers
+    } else if is_set(KEY_RELEASES) {
+        key_release_answers
+    } else {
+        |_| Vec::new()
+    };
+    thread::spawn(move || pump(whole_frames(output), &pump_screen, &pump_raw, &answers_tx, more));
     Term {
         child,
         input,
@@ -602,7 +609,7 @@ fn pump(
     screen: &Mutex<vt100::Parser>,
     raw: &Mutex<Vec<u8>>,
     answers: &std::sync::mpsc::Sender<Vec<u8>>,
-    pictures: bool,
+    more: MoreAnswers,
 ) {
     let mut buf = [0u8; 4096];
     while let Ok(n) = output.read(&mut buf) {
@@ -616,12 +623,7 @@ fn pump(
         let reply = emulate(|| {
             let mut parser = screen.lock().unwrap_or_else(PoisonError::into_inner);
             parser.process(&buf[..n]);
-            let shown = if pictures {
-                picture_answers(&buf[..n])
-            } else {
-                Vec::new()
-            };
-            [shown, terminal_answers(&buf[..n], parser.screen())].concat()
+            [more(&buf[..n]), terminal_answers(&buf[..n], parser.screen())].concat()
         });
         if !reply.is_empty() && answers.send(reply).is_err() {
             break;
@@ -775,6 +777,20 @@ fn terminal_answers(chunk: &[u8], screen: &vt100::Screen) -> Vec<u8> {
         reply.extend_from_slice(b"\x1b[?62c");
     }
     reply
+}
+
+/// What a terminal of some kind answers to an output chunk, besides [`terminal_answers`] and before them.
+type MoreAnswers = fn(&[u8]) -> Vec<u8>;
+
+/// Set among a spawn's variables, the terminal has kitty's keyboard protocol, as Ghostty.
+pub(crate) const KEY_RELEASES: &str = "SPIDAIR_TEST_KEY_RELEASES";
+
+fn key_release_answers(chunk: &[u8]) -> Vec<u8> {
+    if chunk.windows(4).any(|w| w == b"\x1b[?u") {
+        b"\x1b[?0u".to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Set among a spawn's variables, the terminal is one that shows pictures (kitty's graphics protocol).
@@ -1532,7 +1548,7 @@ fn pump_keeps_reading_after_the_emulator_panics() {
     let (answers, _answer_rx) = std::sync::mpsc::channel();
     let panicking: &[u8] = "🎟\u{FE0F} ticket".as_bytes();
     let tail: &[u8] = b"output after the panic";
-    pump(Box::new(panicking.chain(tail)), &screen, &raw, &answers, false);
+    pump(Box::new(panicking.chain(tail)), &screen, &raw, &answers, |_| Vec::new());
     assert!(
         raw.lock().unwrap().ends_with(tail),
         "the reader stopped at the emulator's panic"

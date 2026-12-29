@@ -13,7 +13,8 @@ pub struct Open {
     pub device_in: Option<String>,
     /// Playback device, or null for the default.
     pub device_out: Option<String>,
-    /// `open_mic` or `push_to_talk`.
+    /// `open_mic`, `push_to_talk`, or `dictation`: one recording of hold to speak from now on, with no conversation
+    /// beside it. It opens no output, no echo canceller and no voice detector.
     pub mode: String,
     /// Silence that ends an utterance (default 1000).
     pub silence_ms: u32,
@@ -120,6 +121,14 @@ pub enum Command {
         /// Whether the gate is on.
         on: bool,
     },
+    /// Hold to speak: down starts a recording on the open mic, up ends it. It is written down once and comes back in
+    /// `dictation` events; the conversation hears nothing of it.
+    Dictate {
+        /// Whether the key or the button is held.
+        down: bool,
+    },
+    /// Throw the recording of hold to speak away (Esc).
+    Discard,
     /// Push-to-talk key state.
     Ptt {
         /// Whether the key is down.
@@ -235,6 +244,18 @@ pub enum Event {
         /// Of such a `final`: it was much quieter than the user is when no reply plays, as the rest of an echo is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faint: bool,
+    },
+    /// What a recording of hold to speak says: a `level`, a `transcript`, a `notice` or an `error`.
+    Dictation {
+        /// The event.
+        event: Box<Event>,
+    },
+    /// How loud the mic is while hold to speak records, about ten times a second. The first one says that the mic is open.
+    Level {
+        /// The meter's height, 0 to 100, over the range in which people speak.
+        level: u8,
+        /// Milliseconds recorded so far.
+        ms: u64,
     },
     /// A notice that is not a fault (P3, VM-21): `vocab_prompt_inert` when the vocabulary prompt changed no word (the
     /// detail names the server setting), `not_words` when an utterance has no final, `phrase_ready` when a phrase of

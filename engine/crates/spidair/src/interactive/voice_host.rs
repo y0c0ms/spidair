@@ -43,6 +43,7 @@ use crate::restart::VoiceBefore;
 
 #[cfg(test)]
 mod config_tests;
+mod dictation;
 mod talk;
 
 /// The helper's file name (the install puts it beside spidair, as `spidair-pdf` is).
@@ -235,6 +236,8 @@ struct Live {
     looked: Instant,
     /// The microphone is this session's for as long as the helper runs.
     hold: Arc<Hold>,
+    /// The recording of hold to speak on this helper's mic, by the number the screen gave it.
+    hold_id: Option<u32>,
 }
 
 /// What tells that the settings file was changed.
@@ -263,6 +266,9 @@ fn manners(config: &VoiceConfig) -> Manners {
 #[derive(Default)]
 pub(crate) struct Voice {
     live: Mutex<Option<Live>>,
+    /// The recording of hold to speak with voice off.
+    dictation: Mutex<Option<dictation::Dictation>>,
+    desk: Mutex<Option<dictation::Desk>>,
     next_id: AtomicU64,
     /// The mic is muted. It outlives a helper: a new one listens until it is told, and the panel goes on saying "Muted".
     muted: AtomicBool,
@@ -333,8 +339,9 @@ impl Voice {
             link.notice(NO_HELPER);
             return;
         };
-        // The helper of before gives the microphone back first.
+        // The helper of before gives the microphone back first, and so does hold to speak: its words still come.
         self.stop();
+        self.finish_recording();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let hold = match Hold::take(agent_dir, name, id) {
             Ok(hold) => Arc::new(hold),
@@ -344,29 +351,16 @@ impl Voice {
                 return;
             }
         };
-        let mut helper_process = Process::new(&path);
-        helper_process
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // A group of its own: a terminal that closes hangs up this process and not the helper, which then sees its input
-        // end and unloads the echo canceller (found 2026-12-24: the module stayed loaded after the terminal closed).
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut helper_process, 0);
-        let spawned = helper_process.spawn();
-        let Ok(mut child) = spawned else {
+        let Some((mut helper, stdout)) = Helper::spawn(&path) else {
             link.show(SpeechEvent::Power(false));
             link.notice(NO_HELPER);
             return;
         };
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            reap(child, false);
-            link.show(SpeechEvent::Power(false));
-            link.notice(NO_HELPER);
-            return;
-        };
-        log(&format!("helper started (pid {}, mode {:?})", child.id(), config.mode));
-        let mut helper = Helper { child, stdin };
+        log(&format!(
+            "helper started (pid {}, mode {:?})",
+            helper.child.id(),
+            config.mode
+        ));
         helper.send(&Command::Open(open_of(config, stt_url, tts_url, agent_dir)));
         if config.mode == ModeSetting::PushToTalk {
             self.muted.store(true, Ordering::SeqCst);
@@ -392,6 +386,7 @@ impl Voice {
             settings_seen: settings_stamp(agent_dir),
             looked: Instant::now(),
             hold: Arc::clone(&hold),
+            hold_id: None,
         };
         live.prepare_phrases();
         self.put_in_place(live, muted);
@@ -496,7 +491,11 @@ impl Voice {
     /// What the panel asks is done as it is pressed, not after what the command queue still has to do (a `/compact` takes
     /// minutes, and the room is heard meanwhile). Only an "on" is returned, to take its turn: it reads the settings, which a
     /// command before it may be saving.
-    fn at_once(&self, command: VoiceCommand) -> Option<VoiceCommand> {
+    fn at_once(self: &Arc<Self>, command: VoiceCommand) -> Option<VoiceCommand> {
+        if let Some(ask) = dictation::ask_of(command) {
+            self.hold(ask);
+            return None;
+        }
         match command {
             VoiceCommand::On => {
                 self.off_again.store(false, Ordering::SeqCst);
@@ -524,7 +523,7 @@ impl Voice {
         let mut guard = self.lock();
         let Some(live) = guard.as_mut() else { return };
         match command {
-            VoiceCommand::On | VoiceCommand::Off => {}
+            VoiceCommand::On | VoiceCommand::Off | VoiceCommand::Hold(_) => {}
             VoiceCommand::Mute(on) => live.helper.send(&Command::Mute { on }),
             VoiceCommand::Stop => live.stop_speech(),
             VoiceCommand::Speed(speed) => {
@@ -575,6 +574,8 @@ impl Voice {
             log("helper stopped (its output ended)");
             live.link.show(SpeechEvent::Power(false));
             live.link.notice(HELPER_STOPPED);
+            let mut live = live;
+            live.dictation_ends();
             reap(live.helper.child, false);
         }
     }
@@ -615,6 +616,25 @@ fn read_events(stdout: ChildStdout, id: u64, voice: &Voice) {
 }
 
 impl Helper {
+    /// Starts the helper at `path`; its events come on the output.
+    fn spawn(path: &Path) -> Option<(Self, ChildStdout)> {
+        let mut process = Process::new(path);
+        process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // A group of its own: a terminal that closes hangs up this process and not the helper, which then sees its input
+        // end and unloads the echo canceller (found 2026-12-24: the module stayed loaded after the terminal closed).
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut process, 0);
+        let mut child = process.spawn().ok()?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            reap(child, false);
+            return None;
+        };
+        Some((Self { child, stdin }, stdout))
+    }
+
     /// Writes one command line. A helper that has gone is found by its reader, so a failed write is not reported here.
     fn send(&mut self, command: &Command) {
         let _ = self
@@ -721,7 +741,9 @@ impl Live {
         let now = Instant::now();
         let mut acts = Vec::new();
         match event {
-            Event::Ready { .. } | Event::ProbeResult { .. } => {}
+            // A level is a recording's, and comes in its `dictation` event.
+            Event::Ready { .. } | Event::ProbeResult { .. } | Event::Level { .. } => {}
+            Event::Dictation { event } => self.dictated(*event),
             Event::SpeechStart { .. } => self.talk.speech_start(now),
             Event::SpeechEnd { voiced_ms, .. } => {
                 self.speech_end = Some(now);
@@ -943,8 +965,9 @@ impl Live {
     }
 
     /// Closes the helper: it releases its devices and exits; a helper that does not exit in time is killed.
-    fn close(self) {
-        let Live { mut helper, hold, .. } = self;
+    fn close(mut self) {
+        self.dictation_ends();
+        let Self { mut helper, hold, .. } = self;
         helper.send(&Command::Close);
         drop(helper.stdin);
         reap(helper.child, true);
@@ -1028,16 +1051,22 @@ fn panel_speed(speed: f64) -> spidair_tui::voice::Speed {
     spidair_tui::voice::Speed::spoken(hundredths)
 }
 
+/// The session's name for another one that wants the microphone: its folder's.
+fn session_name(controls: &Controls) -> String {
+    let folder = controls.cwd();
+    folder
+        .file_name()
+        .map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
 /// Voice on from the panel, the round button or the start setting: reads the settings, then starts the helper.
 fn start(controls: &Controls) {
     let link = link(controls);
     match read_config(&controls.agent_dir) {
         Ok(config) => {
-            let folder = controls.cwd();
-            let name = folder
-                .file_name()
-                .map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
-            controls.voice.start(link, &config, &controls.agent_dir, name);
+            controls
+                .voice
+                .start(link, &config, &controls.agent_dir, session_name(controls));
         }
         Err(text) => {
             link.show(SpeechEvent::Power(false));
@@ -1055,6 +1084,14 @@ pub(super) fn start_with_voice(controls: &Controls, before: VoiceBefore) {
         .as_ref()
         .is_ok_and(|config| config.stt_url.is_some() && config.tts_url.is_some());
     controls.ui.send(UiRequest::VoiceConfigured(configured)).ok();
+    controls.voice.set_desk(dictation::Desk {
+        ui: controls.ui.clone(),
+        agent_dir: controls.agent_dir.clone(),
+        name: session_name(controls),
+    });
+    if dictation::ready(config.as_ref().ok()) {
+        controls.ui.send(UiRequest::HoldReady(true)).ok();
+    }
     let mut goes_on = false;
     if let VoiceBefore::On { muted } = before {
         controls.voice.muted.store(muted, Ordering::SeqCst);
@@ -1376,6 +1413,101 @@ mod tests {
         );
         assert!(texts(&mut shown).contains("Muted(true)"));
         voice.stop();
+    }
+
+    /// The sign stayed on "Listening" for good otherwise: nobody was left to end the recording.
+    #[tokio::test]
+    async fn a_helper_that_crashes_while_the_key_is_held_ends_the_recording_and_voice() {
+        use spidair_tui::voice::hold::Ask;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("crashes.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile read -r l; do case $l in *dictate*) exit 1;; esac; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let voice = Arc::new(Voice {
+            helper: Some(script),
+            ..Voice::default()
+        });
+        let (link, mut shown) = test_link();
+        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        voice.hold(Ask::Start(4));
+        let mut all = String::new();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !(all.contains("id: 4") && all.contains(HELPER_STOPPED)) && Instant::now() < until {
+            all += &texts(&mut shown);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(all.contains("id: 4") && all.contains(HELPER_STOPPED), "{all}");
+        assert!(all.contains("Power(false)") && voice.lock().is_none(), "{all}");
+    }
+
+    /// The words of hold to speak go into the prompt with voice on too, and no second helper is started for them.
+    #[tokio::test]
+    async fn with_voice_on_hold_to_speak_uses_the_helper_that_listens_and_nothing_is_sent() {
+        use spidair_tui::voice::hold::Ask;
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let (link, mut shown) = test_link();
+        let (tx, mut asked) = unbounded_channel();
+        let link = Link {
+            commands: tx.downgrade(),
+            ..link
+        };
+        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        let id = voice.lock().as_ref().unwrap().id;
+        let says = |event| {
+            let event = Box::new(event);
+            voice.helper_event(id, Event::Dictation { event });
+        };
+        let words = |text: &str| Event::Transcript {
+            kind: "final".into(),
+            text: text.into(),
+            voiced_ms: Some(900),
+            alone_ms: None,
+            faint: false,
+        };
+        voice.hold(Ask::Finish);
+        voice.hold(Ask::Start(1));
+        says(Event::Level { level: 9, ms: 64 });
+        voice.hold(Ask::Finish);
+        says(words("check the pods"));
+        says(words("twice"));
+        voice.hold(Ask::Start(2));
+        voice.hold(Ask::Cancel);
+        says(words("thrown away"));
+        voice.hold(Ask::Start(3));
+        let sent = commands(&got, 6);
+        let wanted = [
+            "open",
+            "\"down\":true",
+            "\"down\":false",
+            "\"down\":true",
+            "discard",
+            "\"down\":true",
+        ];
+        assert_eq!(sent.len(), wanted.len(), "{sent:?}");
+        assert!(
+            sent.iter().zip(wanted).all(|(line, part)| line.contains(part)),
+            "{sent:?}"
+        );
+        let before = texts(&mut shown);
+        assert!(
+            before.contains("ms: 64") && before.contains("Done(\"check the pods\")"),
+            "{before}"
+        );
+        assert!(!before.contains("twice") && !before.contains("thrown away"), "{before}");
+        assert!(asked.try_recv().is_err(), "nothing goes to the agent");
+        voice.stop();
+        let after = texts(&mut shown);
+        assert!(
+            after.contains("Voice mode was turned off"),
+            "the sign does not stay: {after}"
+        );
     }
 
     #[tokio::test]

@@ -102,6 +102,8 @@ pub struct VoiceStrip {
     on: bool,
     /// The mic is muted (VM-97); the phase below is kept under it.
     muted: bool,
+    /// The talk key is down: the mic is open whatever the mute says.
+    talking: bool,
     /// Nothing the user says is heard: the mic or the transcription is down.
     deaf: bool,
     /// The phase while on and not muted: Listening, Heard, Thinking, Speaking or Interrupted.
@@ -175,10 +177,15 @@ impl VoiceStrip {
         self.on
     }
 
-    /// Whether the mic is muted.
+    /// Whether the mic is muted, and not opened by the talk key.
     #[must_use]
     pub fn muted(&self) -> bool {
-        self.muted
+        self.muted && !self.talking
+    }
+
+    /// The talk key went down or up.
+    pub fn set_talking(&mut self, talking: bool) {
+        self.talking = talking;
     }
 
     /// Whether nothing the user says is heard, because the mic or the transcription is down.
@@ -375,7 +382,7 @@ impl VoiceStrip {
     pub fn state(&self) -> VoiceState {
         if !self.on {
             VoiceState::Off
-        } else if self.muted {
+        } else if self.muted() {
             VoiceState::Muted
         } else {
             self.turn()

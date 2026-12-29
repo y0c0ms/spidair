@@ -2,11 +2,12 @@
 //! opened. The main loop reads commands (a thread reads stdin) and mic frames (a thread paces the WAV at real time), and
 //! answers with events on stdout, one JSON object per line (design 4.2).
 
-mod mic;
+pub(crate) mod mic;
 mod recover;
-mod session;
+pub(crate) mod session;
 
 use crate::clients::{ClientError, Endpoint, reachable, stt_event, tts_event};
+use crate::dictate::{self, Dictation};
 use crate::protocol::{Command, Event, Open, decode_command, event_line};
 use session::Session;
 use std::io::{BufRead, Write};
@@ -36,6 +37,8 @@ pub(crate) enum Msg {
     Frame(Vec<i16>),
     /// A speech-to-text request answered (from its own thread).
     Stt(crate::transcribe::Done),
+    /// A speech-to-text request of a dictation answered (from its own thread).
+    Dictated(u64, dictate::Answer),
     /// The mic clip cannot be read (the detail names why).
     MicFault(String),
     /// A synthesis request answered (from its own thread).
@@ -88,6 +91,10 @@ pub fn run() -> i32 {
     let mut helper = Helper {
         tx,
         session: None,
+        dictation: None,
+        dictations: 0,
+        opened: None,
+        muted: false,
         last_frame: Instant::now(),
         stalled: false,
         exit_code: 0,
@@ -159,6 +166,14 @@ enum Flow {
 struct Helper {
     tx: Sender<Msg>,
     session: Option<Session>,
+    /// The recording of hold to speak: alone after an `open` with the mode `dictation`, else on the session's mic.
+    dictation: Option<Dictation>,
+    /// How many there were.
+    dictations: u64,
+    /// What the session was opened with, as it was last configured.
+    opened: Option<Open>,
+    /// The TUI muted the session. It is muted while a dictation records, too.
+    muted: bool,
     last_frame: Instant,
     stalled: bool,
     /// The exit code the helper returns: 0, or `EXIT_STDIN` when stdin failed.
@@ -185,6 +200,13 @@ impl Helper {
                 self.stalled = false;
             }
             self.check_stall();
+            if let Some(dictation) = self.dictation.as_mut() {
+                dictation.tick(Instant::now());
+                self.keep_mute();
+            }
+        }
+        if let Some(dictation) = self.dictation.take() {
+            dictation.close();
         }
         if let Some(session) = self.session.take() {
             session.close();
@@ -201,10 +223,18 @@ impl Helper {
                 if let Some(session) = self.session.as_mut() {
                     session.frame(&frame);
                 }
+                if let Some(dictation) = self.dictation.as_mut() {
+                    dictation.frame(&frame, self.last_frame);
+                }
             }
             Msg::Stt(done) => {
                 if let Some(session) = self.session.as_mut() {
                     session.stt_done(done);
+                }
+            }
+            Msg::Dictated(id, answer) => {
+                if let Some(dictation) = self.dictation.as_mut() {
+                    dictation.answered(id, answer, Instant::now());
                 }
             }
             Msg::OutputFault(detail) => {
@@ -232,6 +262,9 @@ impl Helper {
                 }
             }
             Msg::MicFault(detail) => {
+                if let Some(dictation) = self.dictation.as_mut() {
+                    dictation.mic_gone(Instant::now());
+                }
                 if let Some(event) = self
                     .session
                     .as_mut()
@@ -261,10 +294,27 @@ impl Helper {
         match command {
             Command::Open(open) => self.open(&open),
             Command::Close => return Flow::Stop,
+            Command::Dictate { down: true } => self.dictate(),
+            Command::Dictate { down: false } => {
+                if let Some(dictation) = self.dictation.as_mut() {
+                    dictation.finish(Instant::now());
+                }
+            }
+            Command::Discard => {
+                if let Some(dictation) = self.dictation.take() {
+                    dictation.close();
+                }
+                self.keep_mute();
+            }
+            Command::Mute { on } if self.session.is_some() => {
+                self.muted = on;
+                self.keep_mute();
+            }
             Command::Configure(open) => match self.session.as_mut() {
                 Some(session) => {
                     check_services(&open);
                     session.configure(&open, Instant::now());
+                    self.opened = Some(open);
                     // Devices that were opened again send nothing for a moment: that is no stall.
                     self.last_frame = Instant::now();
                 }
@@ -279,7 +329,7 @@ impl Helper {
     }
 
     fn open(&mut self, open: &Open) {
-        if self.session.is_some() {
+        if self.session.is_some() || self.dictation.is_some() {
             emit(&Event::Error {
                 kind: "already_open".into(),
                 detail: "the helper is open; close it first".into(),
@@ -288,11 +338,40 @@ impl Helper {
         }
         self.last_frame = Instant::now();
         self.stalled = false;
+        if open.mode == dictate::MODE {
+            self.dictation = Dictation::open(open, self.tx.clone(), 0, Instant::now());
+            return;
+        }
         check_services(open);
         self.session = Some(Session::open(open, self.tx.clone()));
+        self.opened = Some(open.clone());
         // The model load in `Session::open` can take seconds on a debug build: the stall clock starts after it, so frames
         // queued during the load are not a stall.
         self.last_frame = Instant::now();
+    }
+
+    /// Starts a recording of hold to speak on the session's mic.
+    fn dictate(&mut self) {
+        let Some(open) = self.opened.as_ref() else {
+            not_open();
+            return;
+        };
+        self.dictations += 1;
+        self.dictation = Some(Dictation::on_open_mic(
+            open,
+            self.tx.clone(),
+            self.dictations,
+            Instant::now(),
+        ));
+        self.keep_mute();
+    }
+
+    /// The session hears nothing while a dictation records: what is said then is for the prompt.
+    fn keep_mute(&mut self) {
+        let on = self.muted || self.dictation.as_ref().is_some_and(Dictation::records);
+        if let Some(session) = self.session.as_mut() {
+            session.command(Command::Mute { on });
+        }
     }
 
     /// The mic watchdog: a clip that delivers no frame for `STALL` is a stalled source, reported once until frames resume.
@@ -322,7 +401,7 @@ impl Helper {
 mod tests {
     use super::{Helper, Msg, STALL};
     use crate::dsp::FRAME;
-    use crate::protocol::Event;
+    use crate::protocol::{Command, Event};
     use crate::rig::session::Session;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -336,6 +415,10 @@ mod tests {
         let mut helper = Helper {
             tx: tx.clone(),
             session: Some(Session::for_test_live()),
+            dictation: None,
+            dictations: 0,
+            opened: None,
+            muted: false,
             last_frame: Instant::now(),
             stalled: false,
             exit_code: 0,
@@ -396,6 +479,10 @@ mod tests {
             last_frame: Instant::now(),
             stalled: false,
             exit_code: 0,
+            dictation: None,
+            dictations: 0,
+            opened: None,
+            muted: false,
         };
         let mut told = |session: Option<Session>| {
             helper.session = session;
@@ -418,6 +505,35 @@ mod tests {
         );
     }
 
+    /// A recording thrown away has its answer yet to come: it is not taken for the next one's.
+    #[test]
+    fn an_answer_belongs_to_its_own_recording() {
+        use crate::clients::ClientError;
+        use crate::dictate::Answer;
+        let (tx, _rx) = mpsc::channel();
+        let line =
+            r#"{"device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700,"stt_url":"http://127.0.0.1:1"}"#;
+        let mut helper = Helper {
+            tx,
+            session: Some(Session::for_test_live()),
+            last_frame: Instant::now(),
+            stalled: false,
+            exit_code: 0,
+            dictation: None,
+            dictations: 0,
+            opened: Some(serde_json::from_str(line).expect("an open")),
+            muted: false,
+        };
+        let _ = helper.handle(Msg::Cmd(Command::Dictate { down: true }));
+        let _ = helper.handle(Msg::Cmd(Command::Discard));
+        let _ = helper.handle(Msg::Cmd(Command::Dictate { down: true }));
+        let _ = super::emitted();
+        let _ = helper.handle(Msg::Dictated(1, Answer::Down(ClientError::Refused)));
+        assert_eq!(super::emitted(), []);
+        let _ = helper.handle(Msg::Dictated(2, Answer::Down(ClientError::Refused)));
+        assert_eq!(super::emitted().len(), 1);
+    }
+
     /// VM-192: with voice off the helper holds no session (so no device is open) and loads no speech model; the watchdog
     /// and the frame clock change nothing. The control: an open loads the model once, so the counter does measure a load.
     #[test]
@@ -426,6 +542,10 @@ mod tests {
         let mut helper = Helper {
             tx,
             session: None,
+            dictation: None,
+            dictations: 0,
+            opened: None,
+            muted: false,
             last_frame: Instant::now(),
             stalled: false,
             exit_code: 0,

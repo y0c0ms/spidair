@@ -48,6 +48,7 @@ mod footer_context;
 mod git_tab_pty;
 mod golden_path;
 mod headless_compaction_e2e;
+mod hold_to_speak_pty;
 mod hostile_startup_pty;
 mod idle_voice;
 mod import_panel_e2e;

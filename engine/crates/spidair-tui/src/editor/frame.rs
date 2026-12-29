@@ -157,6 +157,13 @@ impl EditorFrame {
         lay_out(self.items(edge), hint, width, edge, self.chrome)
     }
 
+    /// Keeps `columns` of the top border's rule free on a border `width` cells wide: the items of the lowest rank go.
+    pub(crate) fn keep_free(&mut self, width: u16, columns: u16) {
+        let hint = self.hint.as_ref().map_or(0, |h| text::width(&h.text));
+        let budget = usize::from(width).saturating_sub(CHROME + hint + usize::from(columns));
+        self.top = fit_items(&self.top, budget).into_iter().cloned().collect();
+    }
+
     /// The items of `edge`.
     pub fn items(&self, edge: Edge) -> &[FrameItem] {
         match edge {
@@ -191,6 +198,47 @@ impl EditorFrame {
         hits.into_iter()
             .find(|&(start, end, _)| (start..end).contains(&col))
             .map(|(_, _, item)| item)
+    }
+}
+
+#[cfg(test)]
+mod keep_free_tests {
+    use super::{EditorFrame, FrameItem, FrameSegment};
+
+    fn segment(text: &str) -> FrameSegment {
+        FrameSegment {
+            text: text.into(),
+            token: crate::theme::Token::Text,
+            bold: false,
+        }
+    }
+
+    /// The narrowest frame that keeps both items with `columns` kept free and a hint `hint` wide.
+    fn narrowest(columns: u16, hint: usize) -> u16 {
+        let keeps = |width: &u16| {
+            let item = |text, rank| FrameItem {
+                id: None,
+                segments: vec![segment(text)],
+                rank,
+            };
+            let mut frame = EditorFrame {
+                top: vec![item("model", 0), item("folder", 1)],
+                hint: (hint > 0).then(|| segment(&"h".repeat(hint))),
+                ..EditorFrame::default()
+            };
+            frame.keep_free(*width, columns);
+            frame.top.len() == 2
+        };
+        (10..200).find(keeps).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_columns_are_free_beside_the_items_and_the_hint() {
+        let least = narrowest(0, 0);
+        assert!(least > 14, "both items and what is around them: {least}");
+        assert_eq!(narrowest(5, 0), least + 5);
+        assert_eq!(narrowest(0, 7), least + 7);
+        assert_eq!(narrowest(5, 7), least + 12);
     }
 }
 

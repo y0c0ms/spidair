@@ -366,7 +366,7 @@ fn alt_s_toggles_the_picker() {
 #[test]
 fn round_button_glyph_is_the_mic_off_and_the_square_on() {
     // VM-48: the microphone (Nerd Font nf-fa-microphone) when voice is off, the square end icon when on.
-    assert_eq!(render::round_glyph(false), "\u{f130}");
+    assert_eq!(render::round_glyph(false), "\u{f147d}");
     assert_eq!(render::round_glyph(true), "■");
 }
 

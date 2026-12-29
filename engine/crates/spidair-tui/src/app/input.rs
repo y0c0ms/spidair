@@ -54,6 +54,7 @@ impl App {
         if !self.voice.strip.is_on() {
             self.voice.strip.clear_notice();
         }
+        self.voice.hold.clear_message();
         // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
         // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
         // With a question in front the shell does not have the keys, and Ctrl+C is the app's again.
@@ -83,6 +84,9 @@ impl App {
         }
         if self.toggle_focus_key(key, now) {
             return None;
+        }
+        if self.keymap.action(key) == Some(Action::HoldToSpeak) && !self.keys_elsewhere() {
+            return self.hold_key(key, now);
         }
         // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
         if self.voice_key(key, now) {

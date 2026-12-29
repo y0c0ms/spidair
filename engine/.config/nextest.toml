@@ -160,7 +160,7 @@ retries = 1
 slow-timeout = { period = "60s", terminate-after = 60 }
 
 [[profile.default.overrides]]
-filter = 'package(spidair-voice-io) & binary(rig) & test(/^(barge|echo_path|aec|stop|spike|window|quick|speakers)::/)'
+filter = 'package(spidair-voice-io) & binary(rig) & test(/^(barge|echo_path|aec|stop|spike|window|quick|speakers|dictate)::/)'
 test-group = 'voice-rig'
 slow-timeout = { period = "60s", terminate-after = 3 }
 

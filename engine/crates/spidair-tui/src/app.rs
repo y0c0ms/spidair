@@ -27,6 +27,7 @@ mod focus;
 mod git_tab_tests;
 #[cfg(test)]
 mod glyph_tier_tests;
+mod hold;
 mod inbox;
 mod input;
 mod jobs;
@@ -756,6 +757,9 @@ impl App {
     /// Applies a terminal event at `now`; returns what to send to the agent, if anything.
     pub fn handle_terminal(&mut self, ev: Event, now: Instant) -> Option<AppCommand> {
         self.note_presence(&ev, now);
+        if let Some(command) = self.hold_event(&ev, now) {
+            return command;
+        }
         let out = match ev {
             // The browser in the Browser tab has every key while it is used: its own find bar, copy and tab keys. Nothing of
             // the app changes then, and a draw of it would hold back the browser's answer.
@@ -811,6 +815,9 @@ impl App {
             if self.selection.take().is_some() {
                 self.dirty = true;
             }
+        }
+        if let Some(command) = self.hold_mouse(m, now) {
+            return command;
         }
         if self.overlay_open() {
             return self.overlay_mouse(m);
@@ -943,6 +950,7 @@ impl App {
             ("overlay-fade", self.overlay_fade.next_deadline()),
             ("first-frame", self.first_frame.next_deadline()),
             ("voice", self.voice_deadline(now)),
+            ("hold", self.voice.hold.deadline()),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
             ("approval", self.countdown_deadline()),
@@ -976,6 +984,7 @@ impl App {
         self.find_image_caps();
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
+        self.tick_hold(now);
         let abandoned = self.drop_abandoned();
         let counted = self.count_down(now);
         let found = self.read_for_find(now);

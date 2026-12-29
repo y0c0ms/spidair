@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- voice: hold F8 or the microphone on the prompt's frame, speak, and let go: the words stand in the prompt to be edited and sent, as in Agent Hub's chat; nothing is sent by itself and one undo takes them back; it works with voice mode on or off; the button of voice mode shows a sound wave now (engine/hold-to-talk-spidair)
 - engine: spidair always has at least two runtime workers, so a machine or container with one CPU no longer stalls the loading screen and the restart status (engine/flaky-one-worker)
 - tests: the editor test of the edit pane quits with the two quit keys and no third one (no user-visible change) (engine/flaky-quit-keys)
 - tests: the terminal tests show a frame only once it is whole, as a terminal does; a dialog is no longer read half drawn (no user-visible change) (engine/flaky-pty-frames)

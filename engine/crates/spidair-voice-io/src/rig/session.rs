@@ -233,7 +233,7 @@ pub(crate) struct Session {
 }
 
 /// The speech-to-text service `open` names, with its fallback.
-fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
+pub(crate) fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
     let main = open.stt_url.as_deref().and_then(|url| Endpoint::parse(url).ok())?;
     let fallback = open
         .stt_fallback_url
@@ -704,7 +704,8 @@ impl Session {
                 );
                 self.suspend();
             }
-            Command::Open(_) | Command::Configure(_) | Command::Close => {}
+            // The helper's own.
+            Command::Open(_) | Command::Configure(_) | Command::Dictate { .. } | Command::Discard | Command::Close => {}
         }
     }
 

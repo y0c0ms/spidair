@@ -43,7 +43,12 @@ impl App {
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
         let footer = self.prompt_footer();
         let borders = self.prompt.borders(&footer, scrolled_up, self.prompt_width(area.width));
-        self.editor.set_frame(Some(self.prompt.editor_frame(borders)));
+        let mut frame = self.prompt.editor_frame(borders);
+        if self.hold_button_shown(area.width) {
+            let least = crate::voice::hold_render::least_width(self.glyph_tier);
+            frame.keep_free(self.prompt_width(area.width), least);
+        }
+        self.editor.set_frame(Some(frame));
         self.footer.set_native(self.editor.hides_footer());
         self.editor.set_max_rows((area.height * 3 / 10).max(5));
     }
@@ -167,14 +172,24 @@ impl App {
         let held = self.typing_held_until(now).is_some();
         let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme, held);
         let round = self.round_button_shown(width);
+        // With voice on, the sign of hold to speak covers the panel's status line and has a row of its own over it.
+        let signed = u16::from(self.voice.strip.is_on() && self.voice.hold.shows()).min(voice_panel.height);
+        let under_sign = Rect::new(
+            voice_panel.x,
+            voice_panel.y + signed,
+            voice_panel.width,
+            voice_panel.height - signed,
+        );
         Self::paint_voice(
             &mut self.voice,
-            (voice_panel, prompt),
+            (under_sign, prompt),
             buf,
             theme,
             now,
             (round, self.glyph_tier),
         );
+        self.paint_hold((voice_panel, input), width, buf);
+        let theme = &self.theme;
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's

@@ -70,6 +70,7 @@ const GLYPHS: &[(char, &str)] = &[
     ('\u{F107B}', "nf-md-file_cog"),
     ('\u{F11D7}', "nf-md-note_text_outline"),
     ('\u{F11EA}', "nf-md-spider"),
+    ('\u{F147D}', "nf-md-waveform"),
 ];
 
 /// Whether `code` is in a private-use area, where the Nerd Font glyphs are.
