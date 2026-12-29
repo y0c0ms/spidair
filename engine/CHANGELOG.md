@@ -12,6 +12,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - engine: spidair always has at least two runtime workers, so a machine or container with one CPU no longer stalls the loading screen and the restart status (engine/flaky-one-worker)
 - tests: the editor test of the edit pane quits with the two quit keys and no third one (no user-visible change) (engine/flaky-quit-keys)
 - tests: the terminal tests show a frame only once it is whole, as a terminal does; a dialog is no longer read half drawn (no user-visible change) (engine/flaky-pty-frames)
+- Files tab: Tab in the path field completes after a slow folder answers, instead of doing nothing each time (engine/flaky-files-tab)
 - settings: a click works on every row and button of the Settings tab: Manage skills, Restart, Change, choices, toggles and numbers do what Enter does, the item under a held button lights up, a drag still selects text, and the wheel no longer stops at a wrapped row at the top of the list (engine/settings-click-spidair)
 - pickers: text no longer touches the frame, the status of `/model` no longer lies over the list, a narrow screen shows whole model names and titles, `/login` explains itself in whole sentences, and the preview of `/resume` leaves out the files sent with the first message (design/next-tui-2-pickers)
 - pictures: a file that is no picture says so; a picture opened from the Files tab is named by its file; ctrl+u clears the Files search (design/next-tui-5-pictures)
