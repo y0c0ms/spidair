@@ -749,8 +749,8 @@ impl ResumePanel {
         let Some((state, header)) = self.preview_pane() else {
             return;
         };
-        let x = divider + 1;
-        let width = area.width.saturating_sub(list + 1);
+        let x = divider + 2;
+        let width = area.width.saturating_sub(list + 2);
         let lines = resume_preview::lines(state, &header, usize::from(width), usize::from(area.height), &look);
         for (i, line) in lines.iter().enumerate() {
             let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);

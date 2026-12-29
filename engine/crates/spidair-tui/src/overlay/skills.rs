@@ -527,7 +527,12 @@ impl SkillsPanel {
             .filter(|r| matches_filter(&self.filter, &[&r.name, &r.description, &r.source]))
             .collect();
         if rows.is_empty() {
-            lines.push(Line::styled("no skill matches; esc clears the filter", quiet));
+            let text = if self.filter.is_empty() {
+                "no skills yet; tab opens the shop"
+            } else {
+                "no skill matches; esc clears the filter"
+            };
+            lines.push(Line::styled(text, quiet));
             return 0;
         }
         lines.push(Line::styled(

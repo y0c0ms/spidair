@@ -622,6 +622,25 @@ fn the_preview_sits_beside_the_list_at_200_columns() {
 }
 
 #[test]
+fn a_long_message_in_the_preview_stays_inside_the_frame() {
+    let mut app = unread_app(data(), "");
+    let mut body = preview_body();
+    body.lines[0] = PreviewEntry::User("word ".repeat(80));
+    answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), body);
+    let screen = screen_of(&mut app, 120, 40);
+    let rows: Vec<&str> = screen.lines().filter(|row| row.contains("word word")).collect();
+    assert!(!rows.is_empty(), "{screen}");
+    let edge = screen
+        .lines()
+        .find_map(|row| row.chars().position(|c| c == '╮'))
+        .unwrap();
+    for row in rows {
+        let end: String = row.chars().skip(edge - 1).take(2).collect();
+        assert_eq!(end, " │", "text over the frame:\n{screen}");
+    }
+}
+
+#[test]
 fn the_preview_follows_the_cursor_and_is_read_once_per_row() {
     let mut app = unread_app(data(), "");
     answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), preview_body());

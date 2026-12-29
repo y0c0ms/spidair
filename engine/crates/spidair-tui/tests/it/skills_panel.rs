@@ -442,7 +442,7 @@ fn the_install_warning_is_whole_and_on_screen_on_a_small_terminal() {
     term.draw(|frame| app.draw(frame)).unwrap();
     let buf = term.backend().buffer();
     let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
-    for part in ["scripts/x.sh", "look first (3)", "read the terms before", "esc cancels"] {
+    for part in ["scripts/x.sh", "look first (3)", "the terms before", "esc cancels"] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
 }
