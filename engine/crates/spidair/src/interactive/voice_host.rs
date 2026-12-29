@@ -80,6 +80,14 @@ const PUSH_TO_TALK: &str = "Push to talk: the mic starts muted; alt+u opens and 
 const OFF_SINCE_RESTART: &str = "Voice is off since the restart: alt+v turns it on";
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
 
+/// Starts a thread of the voice host, named `voice-*`: with voice off the engine has none (VM-190), and the name is
+/// how that is checked.
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new().name(name.to_owned()).spawn(run) {
+        log(&format!("no thread {name}: {error}"));
+    }
+}
+
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
 fn log(line: &str) {
     spidair_types::log_line(&format!("voice: {line}"));
@@ -280,7 +288,7 @@ impl Voice {
     /// session: this one then stops listening.
     fn keep(self: &Arc<Self>, id: u64, hold: &Arc<Hold>) {
         let (voice, hold) = (Arc::downgrade(self), Arc::downgrade(hold));
-        std::thread::spawn(move || {
+        spawn("voice-hold", move || {
             // `None` once the session is over and its hold is gone.
             let renewed = || {
                 std::thread::sleep(Hold::BEAT);
@@ -397,9 +405,9 @@ impl Voice {
         self.put_in_place(live, muted);
         self.keep(id, &hold);
         let voice = Arc::clone(self);
-        std::thread::spawn(move || read_events(stdout, id, &voice));
+        spawn("voice-events", move || read_events(stdout, id, &voice));
         let voice = Arc::clone(self);
-        std::thread::spawn(move || {
+        spawn("voice-clock", move || {
             while voice.tick(id) {
                 std::thread::sleep(TICK);
             }
@@ -967,7 +975,7 @@ fn failed(messages: &[Message]) -> bool {
 /// Waits for a helper process to exit on a thread of its own (so no zombie is left), killing it first when `kill_after` is
 /// set and it has not exited within the grace period.
 fn reap(mut child: Child, kill_after: bool) {
-    std::thread::spawn(move || {
+    spawn("voice-reaper", move || {
         if kill_after {
             std::thread::sleep(CLOSE_GRACE);
             let _ = child.kill();

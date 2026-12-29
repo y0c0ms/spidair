@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- tests: the pty tests ask no real models.dev, every `_pty` file runs in the pty group, and the idle check can see the voice threads, which are now named `voice-*` (engine/fix-m-a-etests1)
 - engine: spidair always has at least two runtime workers, so a machine or container with one CPU no longer stalls the loading screen and the restart status (engine/flaky-one-worker)
 - settings: a click works on every row and button of the Settings tab: Manage skills, Restart, Change, choices, toggles and numbers do what Enter does, the item under a held button lights up, a drag still selects text, and the wheel no longer stops at a wrapped row at the top of the list (engine/settings-click-spidair)
 - pickers: text no longer touches the frame, the status of `/model` no longer lies over the list, a narrow screen shows whole model names and titles, `/login` explains itself in whole sentences, and the preview of `/resume` leaves out the files sent with the first message (design/next-tui-2-pickers)
