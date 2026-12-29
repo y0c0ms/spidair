@@ -481,6 +481,7 @@ pub(crate) async fn run(
             current: session.as_ref().map(|s| lock(s).path().to_owned()),
             agent_dir: config.dir().path().to_owned(),
             no_context_files: args.child.no_context_files,
+            providers: welcome_recent::reached(&config),
             append_system_prompt: args.append_system_prompt.is_some(),
         };
         controls.prompts.lock().unwrap_or_else(PoisonError::into_inner).welcome = Some(reads.clone());
@@ -3038,6 +3039,7 @@ mod tests {
             current: Some(current),
             agent_dir: dir.path().to_path_buf(),
             no_context_files: true,
+            providers: Vec::new(),
             append_system_prompt: false,
         });
         assert!(apply(&controls, AppCommand::NewSession).await);
