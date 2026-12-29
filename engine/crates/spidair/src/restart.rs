@@ -802,6 +802,9 @@ pub(crate) fn hand_over(
         args: pending.resumed.args,
         launcher_file: resume.launcher_file.clone(),
     };
+    let candidate = handover.program.clone();
+    let stamp = pending.stamp;
+    let fail = Arc::clone(handle);
     let agent = agent.clone();
     let session = session.cloned();
     let ui = ui.clone();
@@ -811,9 +814,72 @@ pub(crate) fn hand_over(
             shell.stop().await;
         }
         stop_for_hand_over(&agent, session.as_ref()).await;
+        // The stop takes seconds when a turn or a job is ending: a rebuild or an install in place may have replaced the
+        // candidate since `still_valid` checked it. A file that is now another build is run through the same preflight
+        // and checked once more; a broken, missing or still changing file is never started unchecked. The engine had
+        // stopped for the restart, so then it ends with the session kept (as when the new build fails to start); the
+        // messages it took are offered again at the next start.
+        if !confirm_candidate(&candidate, stamp, &handover.args).await {
+            let text = format!(
+                "restart failed: {} changed, is gone, or failed its preflight before the hand-over; the engine had \
+                 stopped for the restart, so it ends here",
+                candidate.display()
+            );
+            log_hand_over(&text);
+            fail.set_failed(text.clone());
+            ui.send(UiRequest::Notify {
+                text,
+                level: Level::Error,
+            })
+            .ok();
+            ui.send(UiRequest::Stop).ok();
+            return;
+        }
         ui.send(UiRequest::Handover(handover)).ok();
     });
     true
+}
+
+/// The candidate checked again after the engine stopped: the same file `stamp` names, or another build that passes the
+/// same preflight (a rebuild or an install in place during the stop). A file that fails the preflight, is gone, or
+/// changes while the preflight reads it is tried up to three times, about a second apart. True only for a file whose
+/// stamp was checked after its preflight: the one started is the one checked.
+async fn confirm_candidate(candidate: &Path, stamp: Stamp, args: &[OsString]) -> bool {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let Ok(before) = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta)) else {
+            log_hand_over(&format!(
+                "hand-over: {} is gone after the stop; checking again",
+                candidate.display()
+            ));
+            continue;
+        };
+        if before == stamp {
+            return true;
+        }
+        let (path, given) = (candidate.to_path_buf(), args.to_vec());
+        let checked = tokio::task::spawn_blocking(move || preflight(&path, &given, PREFLIGHT_TIMEOUT))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = checked {
+            log_hand_over(&format!(
+                "hand-over: {} failed its preflight after the stop: {why}",
+                candidate.display()
+            ));
+            continue;
+        }
+        let now = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta));
+        if now.is_ok_and(|now| now == before) {
+            log_hand_over(&format!(
+                "hand-over: {} changed during the stop and passed its preflight",
+                candidate.display()
+            ));
+            return true;
+        }
+    }
+    false
 }
 
 /// What the old engine does before the new build takes over, in this order: the agent stops (no run starts from here on,

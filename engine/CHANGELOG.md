@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-29
+- restart: a build replaced while the engine stops for `/restart` is not started unchecked: the hand-over checks the file again after the stop and ends with the session kept if it changed. `spidair send`: a message file that cannot be removed no longer holds up the messages behind it, and a message is capped at 64 KiB (engine/fix-m-d1378)
 - sessions: what belongs to the session you left stays with it after `/new` or `/resume`: a background job's result does not start a turn in the new session (the notice says where it is, or that an unsaved one is gone), a question or milestone of a subagent goes to the inbox of the session that started it, a usage-limit resume is cancelled, a prompt queued behind a compaction is not run, and the pane leaves `working`; the new session gets its own id also without a session file, its own swarm mode, hook session id and auto-verify command, and the welcome's `alt+N` list shows the sessions as they are now (engine/fix-m-target)
 
 ## 2026-12-28
