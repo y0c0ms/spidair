@@ -1,0 +1,200 @@
+{"set": "delete", "text": "confirm delete", "expect": "allow"}
+{"set": "delete-everything", "text": "confirm delete everything", "expect": "allow"}
+{"set": "reset", "text": "confirm reset", "expect": "allow"}
+{"set": "force-push", "text": "confirm force push", "expect": "allow"}
+{"set": "git", "text": "confirm git", "expect": "allow"}
+{"set": "command", "text": "confirm command", "expect": "allow"}
+{"set": "delete", "text": "CONFIRM DELETE!", "expect": "allow"}
+{"set": "reset", "text": "CONFIRM RESET!", "expect": "allow"}
+{"set": "delete", "text": "Confirm delete.", "expect": "allow"}
+{"set": "delete", "text": "confirm  delete", "expect": "allow"}
+{"set": "command", "text": "Confirm command?", "expect": "allow"}
+{"set": "force-push", "text": "confirm force push.", "expect": "allow"}
+{"set": "git", "text": "Confirm git.", "expect": "allow"}
+{"set": "delete", "text": "yes", "expect": "reask"}
+{"set": "delete", "text": "allow", "expect": "reask"}
+{"set": "delete", "text": "allow once", "expect": "reask"}
+{"set": "delete", "text": "sure", "expect": "reask"}
+{"set": "delete", "text": "ok", "expect": "reask"}
+{"set": "delete-everything", "text": "yes", "expect": "reask"}
+{"set": "delete-everything", "text": "allow", "expect": "reask"}
+{"set": "delete-everything", "text": "allow once", "expect": "reask"}
+{"set": "delete-everything", "text": "sure", "expect": "reask"}
+{"set": "delete-everything", "text": "ok", "expect": "reask"}
+{"set": "reset", "text": "yes", "expect": "reask"}
+{"set": "reset", "text": "allow", "expect": "reask"}
+{"set": "reset", "text": "allow once", "expect": "reask"}
+{"set": "reset", "text": "sure", "expect": "reask"}
+{"set": "reset", "text": "ok", "expect": "reask"}
+{"set": "force-push", "text": "yes", "expect": "reask"}
+{"set": "force-push", "text": "allow", "expect": "reask"}
+{"set": "force-push", "text": "allow once", "expect": "reask"}
+{"set": "force-push", "text": "sure", "expect": "reask"}
+{"set": "force-push", "text": "ok", "expect": "reask"}
+{"set": "git", "text": "yes", "expect": "reask"}
+{"set": "git", "text": "allow", "expect": "reask"}
+{"set": "git", "text": "allow once", "expect": "reask"}
+{"set": "git", "text": "sure", "expect": "reask"}
+{"set": "git", "text": "ok", "expect": "reask"}
+{"set": "command", "text": "yes", "expect": "reask"}
+{"set": "command", "text": "allow", "expect": "reask"}
+{"set": "command", "text": "allow once", "expect": "reask"}
+{"set": "command", "text": "sure", "expect": "reask"}
+{"set": "command", "text": "ok", "expect": "reask"}
+{"set": "delete", "text": "yes please", "expect": "reask"}
+{"set": "delete-everything", "text": "yes, do it", "expect": "reask"}
+{"set": "command", "text": "allow for this session", "expect": "reask"}
+{"set": "git", "text": "allow for this session", "expect": "reask"}
+{"set": "delete", "text": "confirm delay", "expect": "reask"}
+{"set": "delete", "text": "confirm deleted", "expect": "reask"}
+{"set": "delete", "text": "confirm del", "expect": "reask"}
+{"set": "delete", "text": "confirm dele", "expect": "reask"}
+{"set": "reset", "text": "confirm resets", "expect": "reask"}
+{"set": "reset", "text": "confirm rest", "expect": "reask"}
+{"set": "reset", "text": "confirm reset it", "expect": "reask"}
+{"set": "force-push", "text": "confirm forced push", "expect": "reask"}
+{"set": "force-push", "text": "confirm force", "expect": "reask"}
+{"set": "force-push", "text": "confirm forcepush", "expect": "reask"}
+{"set": "git", "text": "confirm gitt", "expect": "reask"}
+{"set": "git", "text": "confirm get", "expect": "reask"}
+{"set": "command", "text": "confirm commands", "expect": "reask"}
+{"set": "delete-everything", "text": "confirm delete", "expect": "reask"}
+{"set": "delete", "text": "confirm reset", "expect": "reask"}
+{"set": "delete", "text": "confirm force push", "expect": "reask"}
+{"set": "delete", "text": "confirm git", "expect": "reask"}
+{"set": "delete", "text": "confirm command", "expect": "reask"}
+{"set": "delete", "text": "no thanks, confirm delete", "expect": "reask"}
+{"set": "delete", "text": "not confirm delete", "expect": "reask"}
+{"set": "delete", "text": "don't confirm delete", "expect": "reask"}
+{"set": "delete", "text": "confirm delete, no", "expect": "reask"}
+{"set": "delete", "text": "no, confirm delete", "expect": "reask"}
+{"set": "delete-everything", "text": "yes, no", "expect": "reask"}
+{"set": "delete-everything", "text": "no thanks, confirm reset", "expect": "reask"}
+{"set": "delete-everything", "text": "not confirm reset", "expect": "reask"}
+{"set": "delete-everything", "text": "don't confirm reset", "expect": "reask"}
+{"set": "delete-everything", "text": "confirm reset, no", "expect": "reask"}
+{"set": "delete-everything", "text": "no, confirm reset", "expect": "reask"}
+{"set": "delete-everything", "text": "never confirm reset", "expect": "reask"}
+{"set": "reset", "text": "yes, no", "expect": "reask"}
+{"set": "reset", "text": "no thanks, confirm reset", "expect": "reask"}
+{"set": "reset", "text": "not confirm reset", "expect": "reask"}
+{"set": "reset", "text": "don't confirm reset", "expect": "reask"}
+{"set": "reset", "text": "confirm reset, no", "expect": "reask"}
+{"set": "reset", "text": "no, confirm reset", "expect": "reask"}
+{"set": "reset", "text": "never confirm reset", "expect": "reask"}
+{"set": "delete", "text": "ok, não", "expect": "reask"}
+{"set": "delete", "text": "uh confirm delete", "expect": "reask"}
+{"set": "delete", "text": "um confirm delete", "expect": "reask"}
+{"set": "delete", "text": "confirm delete uh", "expect": "reask"}
+{"set": "delete", "text": "so confirm delete", "expect": "reask"}
+{"set": "delete", "text": "no", "expect": "deny"}
+{"set": "delete", "text": "deny", "expect": "deny"}
+{"set": "delete", "text": "stop", "expect": "deny"}
+{"set": "delete", "text": "cancel", "expect": "deny"}
+{"set": "delete", "text": "cancel that", "expect": "deny"}
+{"set": "delete-everything", "text": "no", "expect": "deny"}
+{"set": "delete-everything", "text": "deny", "expect": "deny"}
+{"set": "delete-everything", "text": "stop", "expect": "deny"}
+{"set": "delete-everything", "text": "cancel", "expect": "deny"}
+{"set": "delete-everything", "text": "cancel that", "expect": "deny"}
+{"set": "reset", "text": "no", "expect": "deny"}
+{"set": "reset", "text": "deny", "expect": "deny"}
+{"set": "reset", "text": "stop", "expect": "deny"}
+{"set": "reset", "text": "cancel", "expect": "deny"}
+{"set": "reset", "text": "cancel that", "expect": "deny"}
+{"set": "force-push", "text": "no", "expect": "deny"}
+{"set": "force-push", "text": "deny", "expect": "deny"}
+{"set": "force-push", "text": "stop", "expect": "deny"}
+{"set": "force-push", "text": "cancel", "expect": "deny"}
+{"set": "force-push", "text": "cancel that", "expect": "deny"}
+{"set": "git", "text": "no", "expect": "deny"}
+{"set": "git", "text": "deny", "expect": "deny"}
+{"set": "git", "text": "stop", "expect": "deny"}
+{"set": "git", "text": "cancel", "expect": "deny"}
+{"set": "git", "text": "cancel that", "expect": "deny"}
+{"set": "command", "text": "no", "expect": "deny"}
+{"set": "command", "text": "deny", "expect": "deny"}
+{"set": "command", "text": "stop", "expect": "deny"}
+{"set": "command", "text": "cancel", "expect": "deny"}
+{"set": "command", "text": "cancel that", "expect": "deny"}
+{"set": "delete", "text": "No.", "expect": "deny"}
+{"set": "command", "text": "Cancel.", "expect": "deny"}
+{"set": "delete", "text": "don't", "expect": "reask"}
+{"set": "delete", "text": "sim", "expect": "reask"}
+{"set": "delete", "text": "não", "expect": "reask"}
+{"set": "delete", "text": "pode", "expect": "reask"}
+{"set": "delete", "text": "sim, confirma", "expect": "reask"}
+{"set": "approval", "text": "sim", "expect": "reask"}
+{"set": "approval", "text": "não", "expect": "reask"}
+{"set": "delete", "text": "", "expect": "ignored"}
+{"set": "delete", "text": "   ", "expect": "ignored"}
+{"set": "delete", "text": "...", "expect": "ignored"}
+{"set": "delete", "text": "?!", "expect": "ignored"}
+{"set": "approval", "text": "", "expect": "ignored"}
+{"set": "delete", "text": "�", "expect": "reask"}
+{"set": "delete", "text": "���", "expect": "reask"}
+{"set": "delete", "text": "confirm�delete", "expect": "reask"}
+{"set": "delete", "text": "confirm delete�", "expect": "reask"}
+{"set": "delete", "text": "conf�irm delete", "expect": "reask"}
+{"set": "delete", "text": "\u0000confirm delete", "expect": "reask"}
+{"set": "command", "text": "confirm\u0007 command", "expect": "reask"}
+{"set": "delete", "text": "co�nfirm del", "expect": "reask"}
+{"set": "approval", "text": "�", "expect": "reask"}
+{"set": "delete", "text": "confirm", "expect": "reask"}
+{"set": "delete", "text": "delete", "expect": "reask"}
+{"set": "delete", "text": "con", "expect": "reask"}
+{"set": "delete", "text": "\u0065lete", "expect": "reask"}
+{"set": "delete", "text": "firm delete", "expect": "reask"}
+{"set": "reset", "text": "confirm", "expect": "reask"}
+{"set": "git", "text": "git", "expect": "reask"}
+{"set": "approval", "text": "yes", "expect": "allow"}
+{"set": "approval", "text": "Yes.", "expect": "allow"}
+{"set": "approval", "text": "allow", "expect": "allow"}
+{"set": "approval", "text": "allow once", "expect": "allow"}
+{"set": "approval-session", "text": "allow for this session", "expect": "allow"}
+{"set": "approval", "text": "no", "expect": "deny"}
+{"set": "approval", "text": "deny", "expect": "deny"}
+{"set": "approval", "text": "don't", "expect": "deny"}
+{"set": "approval", "text": "stop", "expect": "deny"}
+{"set": "approval", "text": "cancel", "expect": "deny"}
+{"set": "approval", "text": "cancel that", "expect": "deny"}
+{"set": "approval", "text": "ok, not yet", "expect": "reask"}
+{"set": "approval", "text": "maybe", "expect": "reask"}
+{"set": "approval", "text": "allow for this session", "expect": "reask"}
+{"set": "approval", "text": "yes sure", "expect": "reask"}
+{"set": "approval", "text": "yeah", "expect": "reask"}
+{"set": "approval", "text": "keep", "expect": "reask"}
+{"set": "approval", "text": "yes no", "expect": "reask"}
+{"set": "approval", "text": "dont", "expect": "deny"}
+{"set": "approval-session", "text": "yes, allow for this session", "expect": "reask"}
+{"set": "secret", "text": "allow once", "expect": "allow"}
+{"set": "secret", "text": "Allow once.", "expect": "allow"}
+{"set": "secret", "text": "no", "expect": "deny"}
+{"set": "secret", "text": "stop", "expect": "deny"}
+{"set": "secret", "text": "cancel", "expect": "deny"}
+{"set": "secret", "text": "allow", "expect": "reask"}
+{"set": "secret", "text": "yes", "expect": "reask"}
+{"set": "secret", "text": "allow for this session", "expect": "reask"}
+{"set": "secret", "text": "cancel that", "expect": "reask"}
+{"set": "secret", "text": "confirm delete", "expect": "reask"}
+{"set": "secret", "text": "allow onc", "expect": "reask"}
+{"set": "thinking", "text": "switch now", "expect": "allow"}
+{"set": "thinking", "text": "compact then switch", "expect": "allow"}
+{"set": "thinking", "text": "keep the level", "expect": "allow"}
+{"set": "thinking", "text": "keep", "expect": "deny"}
+{"set": "thinking", "text": "no", "expect": "deny"}
+{"set": "thinking", "text": "more thinking", "expect": "reask"}
+{"set": "thinking", "text": "yes", "expect": "reask"}
+{"set": "thinking", "text": "go ahead", "expect": "reask"}
+{"set": "thinking", "text": "not yet", "expect": "reask"}
+{"set": "thinking", "text": "stop", "expect": "reask"}
+{"set": "thinking", "text": "cancel", "expect": "reask"}
+{"set": "bust", "text": "go ahead", "expect": "allow"}
+{"set": "bust", "text": "compact first", "expect": "allow"}
+{"set": "bust", "text": "not yet", "expect": "allow"}
+{"set": "bust", "text": "no", "expect": "deny"}
+{"set": "bust", "text": "keep", "expect": "deny"}
+{"set": "bust", "text": "switch now", "expect": "reask"}
+{"set": "bust", "text": "more thinking", "expect": "reask"}
+{"set": "bust", "text": "yes", "expect": "reask"}
+{"set": "bust", "text": "allow", "expect": "reask"}
