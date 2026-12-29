@@ -190,6 +190,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::SetSubagentCapability { .. }
         | AppCommand::ImportProviders(_)
         | AppCommand::OpenBrowser(_)
+        | AppCommand::CloseBrowser
         | AppCommand::Restart(_)
         | AppCommand::RestartFailed(_)
         | AppCommand::CancelJob(_)

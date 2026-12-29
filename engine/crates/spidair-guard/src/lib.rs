@@ -21,6 +21,7 @@ mod settings;
 
 pub use command::{
     Context, NamedPath, RuleClass, Verdict, check, check_noting, named_paths, referenced_dirs, rule_class,
+    takes_everything,
 };
 pub use gitleaks::rules_compiled;
 pub use redact::Redactor;

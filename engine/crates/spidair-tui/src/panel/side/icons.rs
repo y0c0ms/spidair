@@ -25,8 +25,6 @@ pub enum ViewIcon {
     Tests,
     /// Git log and diff (extension).
     Git,
-    /// The operator's notes (`<cwd>/.spidair/notes/`, one file per note).
-    Notes,
     /// Quota windows and cost (extension).
     Usage,
     /// Job and tool output (extension).
@@ -89,7 +87,7 @@ pub fn cell_width(mode: IconMode) -> u16 {
 }
 
 /// Every view icon.
-pub const ALL: [ViewIcon; 14] = [
+pub const ALL: [ViewIcon; 13] = [
     ViewIcon::Agents,
     ViewIcon::Diagram,
     ViewIcon::Browser,
@@ -97,7 +95,6 @@ pub const ALL: [ViewIcon; 14] = [
     ViewIcon::Todo,
     ViewIcon::Tests,
     ViewIcon::Git,
-    ViewIcon::Notes,
     ViewIcon::Usage,
     ViewIcon::Logs,
     ViewIcon::Jobs,
@@ -119,7 +116,6 @@ fn nerd(icon: ViewIcon) -> &'static str {
         ViewIcon::Todo => "\u{F0135}",     // nf-md-checkbox_marked_outline
         ViewIcon::Tests => "\u{F0096}",    // nf-md-flask_outline
         ViewIcon::Git => "\u{F02A2}",      // nf-md-git
-        ViewIcon::Notes => "\u{F11D7}",    // nf-md-note_text_outline
         ViewIcon::Usage => "\u{F0128}",    // nf-md-chart_bar
         ViewIcon::Logs => "\u{F021A}",     // nf-md-text_box
         ViewIcon::Jobs => "\u{F018D}",     // nf-md-console
@@ -140,7 +136,6 @@ fn initial(icon: ViewIcon) -> &'static str {
         ViewIcon::Todo => "T",
         ViewIcon::Tests => "R",
         ViewIcon::Git => "G",
-        ViewIcon::Notes => "N",
         ViewIcon::Usage => "U",
         ViewIcon::Logs => "L",
         ViewIcon::Jobs => "J",
@@ -164,7 +159,6 @@ mod tests {
         assert_eq!(glyph(ViewIcon::Todo, IconMode::Nerd), "\u{F0135}");
         assert_eq!(glyph(ViewIcon::Tests, IconMode::Nerd), "\u{F0096}");
         assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
-        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
         assert_eq!(glyph(ViewIcon::Usage, IconMode::Nerd), "\u{F0128}");
         assert_eq!(glyph(ViewIcon::Logs, IconMode::Nerd), "\u{F021A}");
         assert_eq!(glyph(ViewIcon::Jobs, IconMode::Nerd), "\u{F018D}");
@@ -183,8 +177,6 @@ mod tests {
         // nf-md-git (the Material range like the other tabs: the Devicons git_branch U+E725 is outside it and blank in
         // the operator's font)
         assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
-        // nf-md-note_text_outline
-        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
         // nf-md-cog
         assert_eq!(glyph(ViewIcon::Settings, IconMode::Nerd), "\u{F0493}");
         // nf-md-text_box (not nf-md-text, U+F09A8)
@@ -267,7 +259,6 @@ mod tests {
         assert_eq!(glyph(ViewIcon::Todo, IconMode::Ascii), "T");
         assert_eq!(glyph(ViewIcon::Tests, IconMode::Ascii), "R");
         assert_eq!(glyph(ViewIcon::Git, IconMode::Ascii), "G");
-        assert_eq!(glyph(ViewIcon::Notes, IconMode::Ascii), "N");
         assert_eq!(glyph(ViewIcon::Usage, IconMode::Ascii), "U");
         assert_eq!(glyph(ViewIcon::Logs, IconMode::Ascii), "L");
         for icon in ALL {

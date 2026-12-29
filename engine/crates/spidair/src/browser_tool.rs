@@ -150,6 +150,17 @@ pub(crate) fn open_for_user(host: Option<SharedHost>, ui: UnboundedSender<UiRequ
     });
 }
 
+/// Closes the browser for the operator (the Browser tab's button or its key), in a task as [`open_for_user`]. The tab says
+/// "closed" already; when the browser is not this spidair's to close, it is shown again, with the reason as a notice.
+pub(crate) fn close_for_user(host: Option<SharedHost>, ui: UnboundedSender<UiRequest>) {
+    let Some(host) = host else { return };
+    tokio::spawn(async move {
+        if let Err(text) = host.lock().await.close().await {
+            ui.send(UiRequest::Notice { text }).ok();
+        }
+    });
+}
+
 /// Makes the browser and daemon run through `host`; or the readable reason it cannot.
 async fn open_with(host: Option<&SharedHost>) -> std::result::Result<Opened, String> {
     let Some(host) = host else {

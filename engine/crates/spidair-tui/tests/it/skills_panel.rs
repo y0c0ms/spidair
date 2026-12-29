@@ -148,7 +148,7 @@ fn space_switches_the_highlighted_skill_for_this_session_and_g_by_default() {
         "pdf is on: the session switch turns it off"
     );
     assert_eq!(
-        press(&mut app, KeyCode::Char('g')),
+        ctrl(&mut app, 'g'),
         Some(AppCommand::SkillsSet {
             name: "pdf".into(),
             scope: SkillScope::Default,
@@ -263,7 +263,7 @@ fn g_sets_the_default_to_the_opposite_of_the_default_on_screen() {
         },
     );
     assert_eq!(
-        press(&mut app, KeyCode::Char('g')),
+        ctrl(&mut app, 'g'),
         Some(AppCommand::SkillsSet {
             name: "pdf".into(),
             scope: SkillScope::Default,
@@ -366,6 +366,55 @@ fn the_confirm_warns_when_no_licence_was_found() {
     );
 }
 
+/// A filter may start with `g`: the switch that is saved for every later session takes a chord.
+#[test]
+fn typing_a_filter_that_starts_with_g_changes_no_default() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    answer(&mut app, manage_data());
+    for c in "git".chars() {
+        assert_eq!(press(&mut app, KeyCode::Char(c)), None, "{c}");
+    }
+    assert!(screen_text(&mut app).contains("git"), "the filter is typed");
+}
+
+/// Esc on a filter leaves the cursor on the row it found, so `space` switches that one.
+#[test]
+fn esc_on_a_filter_keeps_the_row_the_cursor_was_on() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    let data = manage_data();
+    let second = data.rows[1].name.clone();
+    answer(&mut app, data);
+    for c in second.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Esc);
+    let Some(AppCommand::SkillsSet { name, .. }) = press(&mut app, KeyCode::Char(' ')) else {
+        panic!("space switches a skill");
+    };
+    assert_eq!(name, second);
+}
+
+/// The shop keeps its row too, and an Esc with no filter closes the popup.
+#[test]
+fn esc_keeps_the_shop_row_and_closes_an_unfiltered_popup() {
+    let mut app = app();
+    run_line(&mut app, "/skills");
+    let mut data = shop_data();
+    data.shop.reverse();
+    answer(&mut app, data);
+    press(&mut app, KeyCode::Tab);
+    for c in "docx".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Esc);
+    let shown = screen_text(&mut app);
+    assert!(shown.contains("▸ docx"), "{shown}");
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.overlay_open(), "an Esc with no filter closes the popup");
+}
+
 /// The files to look at are on screen when the install asks, whole, on a small terminal and far down the list.
 #[test]
 fn the_install_warning_is_whole_and_on_screen_on_a_small_terminal() {
@@ -393,7 +442,7 @@ fn the_install_warning_is_whole_and_on_screen_on_a_small_terminal() {
     term.draw(|frame| app.draw(frame)).unwrap();
     let buf = term.backend().buffer();
     let shown: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
-    for part in ["scripts/x.sh", "look first (3)", "read the terms before", "esc cancels"] {
+    for part in ["scripts/x.sh", "look first (3)", "the terms before", "esc cancels"] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
 }

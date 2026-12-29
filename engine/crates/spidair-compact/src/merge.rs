@@ -471,6 +471,10 @@ pub(crate) fn summary(prev: Sections, fresh: Sections) -> String {
 
 /// Previous and fresh sections combined (fresh first where a section is newest first).
 fn merge(mut prev: Sections, fresh: Sections) -> Sections {
+    // A summary of an earlier build kept voice mode's note with the message.
+    for item in prev.instructions.iter_mut().chain(&mut prev.user) {
+        *item = spidair_types::without_voice_notes(item);
+    }
     settle(&mut prev.commands, &fresh.ended);
     let newest_first = |f: Vec<String>, p: Vec<String>| dedupe([f, p].concat(), key);
     let oldest_first = |p: Vec<String>, f: Vec<String>, k: fn(&str) -> String| {
@@ -617,6 +621,31 @@ mod tests {
         let rule = "always run the linter first [x18446744073709551615] (#1)".to_owned();
         let folded = fold_repeats(&[rule.clone(), "always run the linter first (#2)".to_owned(), rule]);
         assert_eq!(folded, ["always run the linter first [x18446744073709551615] (#1)"]);
+    }
+
+    /// A summary carried "Reply with only a line starting `SPOKEN:`" on after voice had ended (27 December).
+    #[test]
+    fn a_voice_note_does_not_outlive_its_message() {
+        let old = "[Voice mode. Messages tagged [voice], this one included, are speech the user said. Never add more. \
+                   Reply with only a line starting `SPOKEN:`.]\n\n[voice] never push to main";
+        let kept = render(&Sections {
+            instructions: vec![format!("{old} (#1)")],
+            user: vec![format!("{old} (#1)")],
+            ..Sections::default()
+        });
+        assert!(kept.contains("SPOKEN:"), "{kept}");
+        let phone = format!(
+            "[voice] always run the tests [Voice mode. Never {}]",
+            "begin without `SPOKEN:`."
+        );
+        let fresh = crate::extract::sections(&crate::normalize::items(&[crate::Source {
+            message: &spidair_types::Message::User(spidair_types::UserMessage::new(phone.as_str())),
+            n: Some(9),
+        }]));
+        let text = summary(parse(&kept), fresh);
+        assert!(!text.contains("SPOKEN") && !text.contains("Voice mode"), "{text}");
+        assert!(text.contains("[voice] never push to main (#1)"), "{text}");
+        assert!(text.contains("[voice] always run the tests (#9)"), "{text}");
     }
 
     #[test]

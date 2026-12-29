@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -271,6 +272,8 @@ pub enum AppCommand {
     /// address the operator typed, already normalised. The view navigates to it on the stream's `hello`; a failed open is
     /// reported with `BrowserRequest::OpenFailed`.
     OpenBrowser(String),
+    /// The operator closed the browser of the Browser tab: the host ends it (its tabs and sign-ins stay on disk).
+    CloseBrowser,
     /// `/import-providers` panel: a step for the host (detect, read one harness, apply). The answer comes back as
     /// [`UiRequest::ImportProviders`].
     ImportProviders(crate::overlay::import::ImportRequest),
@@ -424,6 +427,8 @@ pub enum UiRequest {
         id: ApprovalId,
         /// The question: the tool, what the call does and the detail.
         request: spidair_approve::AskRequest,
+        /// When the bridge stops waiting and refuses: the dialog counts down to it.
+        until: Instant,
         /// The user's answer. A dropped reply is a Deny.
         reply: oneshot::Sender<spidair_approve::Answer>,
     },
@@ -522,7 +527,7 @@ pub enum UiRequest {
     /// The program the Jobs tab's shell starts with, found after the start (the detection looks through PATH, which can name a
     /// network drive).
     SetJobsShell(String),
-    /// The run moved to another folder (see `Controls::enter_folder`): the Files, Notes and Git tabs follow `cwd`, and
+    /// The run moved to another folder (see `Controls::enter_folder`): the Files and Git tabs follow `cwd`, and
     /// the pasted blocks are saved to `attachments`, the new session directory's attachments folder.
     SetFolder {
         /// The folder the run moved to.

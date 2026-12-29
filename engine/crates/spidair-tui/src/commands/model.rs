@@ -24,11 +24,18 @@ fn run(args: &str, data: &CommandData) -> CommandOutcome {
         Some(rest) => (true, rest.trim()),
         None => (false, args),
     };
-    let exact: Vec<&ModelInfo> = data
+    let named: Vec<&ModelInfo> = data
         .models
         .iter()
         .filter(|m| (!subagent || m.subagent_capable()) && is_exact(args, m))
         .collect();
+    // `openai/gpt-5` is the provider and its model before it is the bare id another provider lists under that name.
+    let full: Vec<&ModelInfo> = named
+        .iter()
+        .copied()
+        .filter(|m| args.eq_ignore_ascii_case(&format!("{}/{}", m.provider, m.id)))
+        .collect();
+    let exact = if full.is_empty() { named } else { full };
     if let [only] = exact.as_slice() {
         let model = only;
         return CommandOutcome::Send(if subagent {
@@ -208,5 +215,16 @@ mod tests {
     fn the_table_row_has_the_name_and_hint() {
         assert_eq!(COMMAND.name, "model");
         assert_eq!(COMMAND.argument_hint, Some("[filter]"));
+    }
+
+    #[test]
+    fn a_full_name_wins_over_the_same_text_as_another_providers_id() {
+        let mut data = data();
+        data.models.push(info("openrouter", "openai/gpt-5"));
+        assert!(matches!(run("openai/gpt-5", &data), CommandOutcome::Send(c) if c == switch_to("openai", "gpt-5")));
+        assert!(matches!(
+            run("openrouter/openai/gpt-5", &data),
+            CommandOutcome::Send(c) if c == switch_to("openrouter", "openai/gpt-5")
+        ));
     }
 }

@@ -222,8 +222,9 @@ fn cut_at_word(sentence: &str, max: usize) -> String {
     }
 }
 
-/// The fewest characters before the clause mark that ends the first chunk of an answer (faster first audio).
-pub const FIRST_CHUNK_MIN_CHARS: usize = 20;
+/// The fewest characters before the clause mark that ends the first chunk of an answer (faster first audio; as Agent
+/// Hub's bridge cuts it).
+pub const FIRST_CHUNK_MIN_CHARS: usize = 12;
 
 /// The first sentence of an answer, split for speech: at its first comma, semicolon or colon that follows at least
 /// `FIRST_CHUNK_MIN_CHARS` characters and a space, when words follow it. The first part keeps the mark. Any other sentence

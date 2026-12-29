@@ -8,7 +8,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use spidair_image::Fit;
-use spidair_types::{ContentBlock, UserMessage};
+use spidair_types::{ContentBlock, UserContent, UserMessage};
 
 /// The largest image file sent with a prompt (a larger one is left as its path).
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -36,6 +36,20 @@ pub(crate) fn message(text: String, images: Vec<ContentBlock>) -> UserMessage {
     UserMessage::new(blocks)
 }
 
+/// Puts `note` in front of the words of `message`.
+pub(crate) fn put_in_front(message: &mut UserMessage, note: &str) {
+    let text = match &mut message.content {
+        UserContent::Text(text) => Some(text),
+        UserContent::Blocks(blocks) => blocks.iter_mut().find_map(|block| match block {
+            ContentBlock::Text(text) => Some(&mut text.text),
+            _ => None,
+        }),
+    };
+    if let Some(text) = text {
+        *text = format!("{note}\n\n{text}");
+    }
+}
+
 /// The bytes and type of the image file at `path`: an absolute path to a file of at most [`MAX_IMAGE_BYTES`] whose first
 /// bytes are a PNG, JPEG, GIF or WebP signature. An image over the attach limits is scaled (PNG and JPEG); one that cannot
 /// be scaled is `None`, and its path stays in the text.
@@ -61,6 +75,18 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_note_goes_in_front_of_the_words_with_and_without_an_image() {
+        let image = ContentBlock::image("AAAA", "image/png");
+        for images in [Vec::new(), vec![image]] {
+            let blocks = images.len();
+            let mut message = message("look at this".to_owned(), images);
+            put_in_front(&mut message, "[a note]");
+            assert_eq!(message.content.text(), "[a note]\n\nlook at this");
+            assert_eq!(message.content.to_blocks().len(), blocks + 1, "the image stays");
+        }
+    }
+
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIHDR-data";
 
     #[test]
@@ -72,7 +98,7 @@ mod tests {
         let images = image_blocks(&typed, true);
         assert_eq!(images.len(), 1);
         let message = message(typed.clone(), images);
-        let spidair_types::UserContent::Blocks(blocks) = message.content else {
+        let UserContent::Blocks(blocks) = message.content else {
             panic!("the message has blocks")
         };
         assert_eq!(blocks[0], ContentBlock::text(typed), "the text keeps the path");

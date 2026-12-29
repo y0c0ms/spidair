@@ -24,12 +24,14 @@ git.stash-clear: git stash clear deletes ALL stashed changes. Ask the user to ru
 git.worktree-remove-force: git worktree remove --force can delete uncommitted changes. Drop --force.
 rm.powershell-recursive: PowerShell Remove-Item -Recurse, or an encoded command that cannot be checked. Delete explicit files, or ask the user.
 rm.cmd-recursive: rd /s and del /s delete a whole folder tree. Delete explicit files, or ask the user.
+rm.robocopy-delete: robocopy /MIR and /PURGE delete everything in the target that the source does not have, /MOVE and /MOV the source. Copy without them (/E), preview with /L, or ask the user.
 rm.git-metadata: Git metadata and hooks are protected. Ask the user before modifying them.
 rm.recursive-force-root-or-home: rm -rf of the root or home directory is always blocked.
 rm.recursive-force-home-cwd: rm -rf while working in the home directory. Change to a project directory first.
 rm.recursive-force-cwd-self: rm -rf of the current directory. Delete explicit paths inside it instead.
 rm.recursive-force-outside-cwd: rm -rf outside the working directory. Delete only paths inside it or /tmp.
 rm.recursive-force-dynamic-target: rm -rf of a path known only at run time. Use literal paths in cwd or /tmp.
+rm.remote-home-root-or-system: Through ssh this deletes a home folder, the root or a system folder of the other computer. Delete only the folders you made there, by their full path.
 find.delete: find -delete removes files permanently. Run with -print first to preview.
 find.exec-rm-recursive-force: find -exec rm -rf is dangerous. Use an explicit file list instead.
 xargs.rm-recursive-force-dynamic: xargs rm -rf with dynamic input is dangerous. Use an explicit file list.
@@ -91,11 +93,17 @@ pub fn rule_class(rule: &str) -> RuleClass {
     }
 }
 
+/// Whether the rule `rule` is about a delete of a whole home folder, the root or (through `ssh`) a system folder: one key press must not
+/// allow it, and no answer for the session does.
+pub fn takes_everything(rule: &str) -> bool {
+    ["rm.recursive-force-root-or-home", "rm.remote-home-root-or-system"].contains(&rule)
+}
+
 /// How bad a broken rule is, the worst first: a call that broke several is blocked by the first of them.
 pub(super) fn severity(rule: &str) -> u8 {
     match rule_class(rule) {
         RuleClass::Refuse => 0,
-        RuleClass::Destructive if rule == "rm.recursive-force-root-or-home" => 1,
+        RuleClass::Destructive if takes_everything(rule) => 1,
         RuleClass::Secret => 2,
         RuleClass::Destructive => 3,
         RuleClass::Unread => 4,

@@ -14,8 +14,9 @@ use spidair_types::{ContentBlock, ToolOutput};
 
 use super::ask;
 use super::block::{Ctx, content_text};
-use super::card::{CARD_MIN_WIDTH, card};
+use super::card::{CARD_MIN_WIDTH, card, inner_width, line_width};
 use super::ending;
+use super::line_text;
 use super::subagent::{SubagentInfo, exchange_lines, subagent_call_rows, subagent_info};
 use super::view::{
     CallState, HeaderInfo, Live, Outcome, PULSE_MS, RESULT_INDENT, ResultInput, Row, Seg, card_running_label, glyph,
@@ -184,7 +185,7 @@ impl Tool {
             diff_stat: self.diff().map(diff_stat),
         };
         if self.name == "subagent" {
-            let rows = self.subagent_rows(state, ctx.tools_expanded, &text, icons);
+            let rows = self.subagent_rows(state, ctx, &text, icons);
             return plain_lines(&rows, theme, width, ctx.tools_expanded);
         }
         let mut head = vec![match &self.title {
@@ -212,7 +213,7 @@ impl Tool {
         }
         let mut body = if self.done {
             let refused = outcome == Some(Outcome::NotRun);
-            self.result_body(&text, ctx.tools_expanded, refused, icons)
+            self.result_body(&text, ctx, refused, icons)
         } else {
             let tail = live_tail_rows(&text);
             if tail.is_empty() && elapsed.is_some_and(|e| e > QUIET_AFTER_MS) {
@@ -265,10 +266,28 @@ impl Tool {
         } else {
             Token::Success
         };
+        // Expanded, nothing is cut: a command the border cannot hold comes first inside the box, and long rows wrap.
+        let inner = inner_width(usize::from(ctx.width));
+        let command = self.args.get("command").and_then(Value::as_str).unwrap_or_default();
+        let first = command.split('\n').next().unwrap_or_default();
+        let cut = line_width(&header) > inner.saturating_sub(2) || !line_text(&header).contains(first);
+        let first: Vec<Row> = if ctx.tools_expanded && self.name == "bash" && cut {
+            text_rows(&[first.to_owned()], Token::ToolOutput)
+        } else {
+            Vec::new()
+        };
         let rows = rest
             .iter()
+            .chain(first.iter())
             .chain(body.iter())
-            .map(|row| row_line(&unindent(row), theme));
+            .map(|row| row_line(&unindent(row), theme))
+            .flat_map(|line| {
+                if ctx.tools_expanded {
+                    text::wrap(&line, inner)
+                } else {
+                    vec![line]
+                }
+            });
         card(
             Some(header),
             rows.collect(),
@@ -280,11 +299,15 @@ impl Tool {
 
     /// The header and the state of a subagent call, and its result rows once done. Collapsed, the header is one line
     /// and only the first few tasks show.
-    fn subagent_rows(&self, state: CallState, expanded: bool, text: &str, icons: IconMode) -> Vec<Row> {
+    fn subagent_rows(&self, state: CallState, ctx: &Ctx<'_>, text: &str, icons: IconMode) -> Vec<Row> {
+        let expanded = ctx.tools_expanded;
         let info: Option<SubagentInfo> = self.done.then(|| {
             let details = self.output.as_ref().and_then(|o| o.details.as_ref());
             let mut info = subagent_info(details, &self.args);
             info.job = self.in_job;
+            if self.in_job {
+                info.run_id = started_ids(text).or(info.run_id);
+            }
             info
         });
         let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded, icons);
@@ -312,13 +335,13 @@ impl Tool {
                 .map(|(line, tone)| vec![seg(format!("{RESULT_INDENT}{line}"), tone)]),
         );
         if self.done {
-            rows.extend(self.result_body(text, expanded, false, icons));
+            rows.extend(self.result_body(text, ctx, false, icons));
         }
         rows
     }
 
     /// The body of a finished call: an edit's diff, else the result as the work view shows it.
-    fn result_body(&self, text: &str, expanded: bool, refused: bool, icons: IconMode) -> Vec<Row> {
+    fn result_body(&self, text: &str, ctx: &Ctx<'_>, refused: bool, icons: IconMode) -> Vec<Row> {
         let image = self
             .output
             .as_ref()
@@ -328,8 +351,9 @@ impl Tool {
             is_error: self.is_error(),
             refused,
             image,
+            cap: ctx.cap,
         };
-        result_rows(&self.name, &input, expanded, EXPAND_HINT, icons)
+        result_rows(&self.name, &input, ctx.tools_expanded, EXPAND_HINT, icons)
     }
 
     /// Expanded, a multi-line command shows its lines after the first (the header has the first).
@@ -428,4 +452,25 @@ fn plain_lines(rows: &[Row], theme: &Theme, width: usize, expanded: bool) -> Vec
         })
         .collect();
     pad(lines, Style::new())
+}
+
+/// The run ids of a spawn's receipt, `Started r-1, r-2 (…`: the runs the operator can ask about.
+fn started_ids(receipt: &str) -> Option<String> {
+    let ids = receipt.strip_prefix("Started ")?.split_once(" (")?.0;
+    (!ids.is_empty() && !ids.contains('\n')).then(|| ids.to_owned())
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::started_ids;
+
+    #[test]
+    fn only_a_receipt_of_runs_gives_ids() {
+        assert_eq!(
+            started_ids("Started r-1, r-2 (a, b). The result").as_deref(),
+            Some("r-1, r-2")
+        );
+        assert_eq!(started_ids("Started  (nothing)"), None);
+        assert_eq!(started_ids("Started the watcher\nfor the folder (as asked)"), None);
+    }
 }

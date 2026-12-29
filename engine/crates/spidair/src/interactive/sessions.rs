@@ -413,14 +413,15 @@ impl Controls {
         let Some(level) = recorded.and_then(|l| l.parse::<ThinkingLevel>().ok()) else {
             return;
         };
-        // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
-        // chosen level becomes the request effort, which is what the requests send.
-        if spidair_rpc::set_thinking(&self.agent, level).is_ok() {
-            // The session's level is the operator's choice, also on a model that sends another for it.
-            let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
-            self.agent.set_thinking_as(level, sent);
-        } else if let Some(effort) = self.agent.request_thinking() {
-            self.agent.set_thinking(effort);
+        // The session's level is the operator's choice, also on a model that sends another for it.
+        let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
+        match self.agent.request_thinking() {
+            // The conversation was sent with thinking off, or on: the requests go on so, and the level says it.
+            Some(effort) if spidair_provider::crosses_off(effort, sent) => self.agent.set_thinking(effort),
+            _ => {
+                spidair_rpc::set_thinking(&self.agent, level);
+                self.agent.set_thinking_as(level, sent);
+            }
         }
     }
 

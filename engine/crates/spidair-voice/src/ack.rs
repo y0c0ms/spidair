@@ -12,8 +12,9 @@ pub const FAILED_PHRASE: &str = "That failed. The details are on screen.";
 pub const WAITING_PHRASE: &str = "I need your answer on screen.";
 /// Said once when the run stops to wait for a usage window or after a refusal, which can last hours.
 pub const HELD_UP_PHRASE: &str = "I have to wait before I can go on. The screen says why.";
-/// How long an answer may take before the engine says something.
-pub const SLOW_ANSWER_MS: u64 = 1500;
+/// How long after his words are sent the user hears nothing before the engine says something: with the way to the
+/// speaker it is under a second (operator, 2026-12-27: he heard no acknowledgement).
+pub const SLOW_ANSWER_MS: u64 = 700;
 
 /// The phrase of `set` for the `seq`-th time: the set in rotation.
 #[must_use]

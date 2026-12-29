@@ -163,6 +163,24 @@ impl SettingsPage {
         self.button
     }
 
+    /// Focuses button `at` of the cursor's buttons row, when there is one. False when the cursor is on another kind
+    /// of row or the row has no such button.
+    pub fn focus_button(&mut self, at: usize) -> bool {
+        let count = match self.cursor_row() {
+            Some(SettingRow {
+                kind: RowKind::Buttons(buttons),
+                ..
+            }) => buttons.len(),
+            _ => 0,
+        };
+        if at < count {
+            self.button = at;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The indices (into [`SettingsPage::rows`]) of the rows shown, in order: every row unless a filter hides some.
     pub fn shown_rows(&self) -> Vec<usize> {
         self.items

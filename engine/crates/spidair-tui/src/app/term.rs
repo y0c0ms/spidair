@@ -51,7 +51,11 @@ impl<W: Write> Term<W> {
     /// One frame inside a synchronized update, so the terminal shows it at once.
     pub(super) fn draw(&mut self, app: &mut App) -> io::Result<()> {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        self.terminal.draw(|frame| app.draw(frame))?;
+        let pictures = self.terminal.backend().pictures();
+        self.terminal.draw(|frame| {
+            app.draw(frame);
+            pictures.set(app.shows_picture());
+        })?;
         // A sixel picture that moved or was removed leaves its old cells behind (they are blank in both frames), so the
         // screen is cleared and drawn once more, before the synchronized update ends.
         if app.take_full_repaint() {
@@ -61,6 +65,11 @@ impl<W: Write> Term<W> {
         }
         // Kitty images go out after the frame, placed at the cells the frame left blank.
         if let Some(bytes) = app.take_kitty_write() {
+            let last = |escape: &[u8]| bytes.windows(escape.len()).rposition(|part| part == escape);
+            debug_assert!(
+                app.shows_picture() || last(b"\x1b_Ga=p,") <= last(b"\x1b_Ga=d,"),
+                "a view places a picture and does not say so (`SideView::shows_picture`): a scroll would move it"
+            );
             self.terminal.backend_mut().write_all(&bytes)?;
         }
         // Clipboard sequences of a copied selection (OSC 52), queued by the app's mouse handling.
@@ -332,6 +341,8 @@ mod tests {
     use super::*;
     use crate::Theme;
 
+    mod pictures;
+
     /// Output the test can take the bytes of, frame by frame.
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -399,7 +410,8 @@ mod tests {
         s
     }
 
-    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC) and text.
+    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC), text, and the pictures
+    /// (see [`pictures`]), which a scroll moves with the rows they are on.
     struct Screen {
         w: usize,
         h: usize,
@@ -407,6 +419,9 @@ mod tests {
         row: usize,
         col: usize,
         region: (usize, usize),
+        saved: (usize, usize),
+        /// What of which picture each cell shows, the one on top last.
+        under: Vec<Vec<Vec<pictures::Part>>>,
         /// Cells written a second time within one [`Screen::feed`], over all feeds.
         rewritten: usize,
     }
@@ -420,6 +435,8 @@ mod tests {
                 row: 0,
                 col: 0,
                 region: (0, h - 1),
+                saved: (0, 0),
+                under: vec![vec![Vec::new(); w]; h],
                 rewritten: 0,
             }
         }
@@ -448,7 +465,20 @@ mod tests {
                         }
                         i = j + 1;
                     }
-                    '\x1b' => i += 2,
+                    '\x1b' if matches!(cs.get(i + 1), Some('_' | 'P')) => {
+                        let end = (i + 2..cs.len()).find(|&j| cs[j] == '\x1b').unwrap_or(cs.len());
+                        let body: String = cs[i + 2..end].iter().collect();
+                        self.picture(cs[i + 1], &body);
+                        i = end + 2;
+                    }
+                    '\x1b' => {
+                        match cs.get(i + 1) {
+                            Some('7') => self.saved = (self.row, self.col),
+                            Some('8') => (self.row, self.col) = self.saved,
+                            _ => {}
+                        }
+                        i += 2;
+                    }
                     '\r' => {
                         self.col = 0;
                         i += 1;
@@ -459,6 +489,7 @@ mod tests {
                             self.rows[self.row][self.col] = c;
                             let again = std::mem::replace(&mut written[self.row * self.w + self.col], true);
                             self.rewritten += usize::from(again);
+                            self.write_over();
                         }
                         self.col += 1;
                         i += 1;
@@ -496,10 +527,10 @@ mod tests {
                     let n = p1.max(1);
                     let (top, bottom) = self.region;
                     for y in top..=bottom {
-                        self.rows[y] = if y + n <= bottom {
-                            self.rows[y + n].clone()
+                        (self.rows[y], self.under[y]) = if y + n <= bottom {
+                            (self.rows[y + n].clone(), self.under[y + n].clone())
                         } else {
-                            self.blank_row()
+                            (self.blank_row(), vec![Vec::new(); self.w])
                         };
                     }
                 }
@@ -605,6 +636,16 @@ mod tests {
             }
         }
 
+        /// Draws the app as it is; returns the frame's bytes.
+        fn draw(&mut self, screen: &mut Screen) -> Vec<u8> {
+            self.app.tick(self.now);
+            self.app.fix_draw_clock(Some(self.now));
+            self.term.draw(&mut self.app).unwrap();
+            let bytes = self.sink.take();
+            screen.feed(&bytes);
+            bytes
+        }
+
         /// Draws the next frame (16 ms later); returns the frame's bytes and whether the screen matches ratatui's.
         fn step(&mut self, screen: &mut Screen) -> Split {
             while self.next < self.deltas.len() && self.next * 10 <= self.frame * 16 {
@@ -618,11 +659,7 @@ mod tests {
                 self.app.handle_agent(&ev, self.now);
                 self.next += 1;
             }
-            self.app.tick(self.now);
-            self.app.fix_draw_clock(Some(self.now));
-            self.term.draw(&mut self.app).unwrap();
-            let bytes = self.sink.take();
-            screen.feed(&bytes);
+            let bytes = self.draw(screen);
             let mut expected = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
             expected.draw(|f| self.app.draw(f)).unwrap();
             screen.assert_shows(expected.backend().buffer(), self.frame);

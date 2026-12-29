@@ -133,14 +133,18 @@ fn a_blank_top_row_stays_above_the_same_paragraph() {
 
 /// The rows of a block that is cut to the width, not wrapped, are the same at every width.
 #[test]
-fn the_rows_of_a_call_are_the_same_ones_at_another_width() {
+fn a_call_keeps_its_place_at_another_width() {
     let (mut t, now) = conversation();
     t.set_tools_expanded(true);
     call(&mut t, "c", 60, now);
     rows(&mut t, 80, 10);
     t.scroll_by(-20);
+    // The first numbered line on screen: the top row may be the wrapped rest of the line before it.
     let number = |rows: &[String]| {
-        let word = rows[0].split_whitespace().find(|w| w.starts_with("out"));
+        let word = rows
+            .iter()
+            .flat_map(|row| row.split_whitespace())
+            .find(|w| w.starts_with("out"));
         word.expect("a row of the output").to_owned()
     };
     let before = number(&rows(&mut t, 80, 10));
@@ -221,7 +225,7 @@ fn a_block_collapsed_at_the_top_row_keeps_the_view_at_it() {
     t.push(&answer(&words("tail", 400)), now);
     rows(&mut t, 80, 20);
     t.scroll_by(-60);
-    assert!(rows(&mut t, 80, 20)[0].contains("c out"));
+    assert!(rows(&mut t, 80, 20)[0].starts_with(" │"), "inside the call");
     t.set_tools_expanded(false);
     let collapsed = rows(&mut t, 80, 20);
     assert!(collapsed[0].starts_with(" ╰"), "its last row: {collapsed:#?}");
