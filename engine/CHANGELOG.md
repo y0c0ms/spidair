@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- tests: the editor test of the edit pane quits with the two quit keys and no third one (no user-visible change) (engine/flaky-quit-keys)
 - settings: a click works on every row and button of the Settings tab: Manage skills, Restart, Change, choices, toggles and numbers do what Enter does, the item under a held button lights up, a drag still selects text, and the wheel no longer stops at a wrapped row at the top of the list (engine/settings-click-spidair)
 - pickers: text no longer touches the frame, the status of `/model` no longer lies over the list, a narrow screen shows whole model names and titles, `/login` explains itself in whole sentences, and the preview of `/resume` leaves out the files sent with the first message (design/next-tui-2-pickers)
 - tests: the test of a program left in the background waits until it runs (no user-visible change) (engine/leftover-test-waits)
