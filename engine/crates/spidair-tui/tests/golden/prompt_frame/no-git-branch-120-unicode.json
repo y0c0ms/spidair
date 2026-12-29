@@ -7,7 +7,9 @@
     "thinking": "medium",
     "cwdLabel": "~/projects/spidair-dev",
     "git": {
-      "dirty": 0
+      "changed": 0,
+      "added": 0,
+      "deleted": 0
     },
     "pulse": true,
     "totals": {

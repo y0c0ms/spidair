@@ -505,7 +505,7 @@ fn the_hint_is_drawn_on_the_top_border_of_the_editor() {
 }
 
 #[test]
-fn nerd_chrome_puts_angle_marks_between_the_items() {
+fn nerd_chrome_puts_the_nerd_chevron_between_the_items() {
     let mut e = editor(
         "text",
         Some(EditorFrame {
@@ -514,7 +514,11 @@ fn nerd_chrome_puts_angle_marks_between_the_items() {
         }),
     );
     let (buf, _, _) = render(&mut e, 40);
-    assert_eq!(rows(&buf)[0], "╭─ model-x › ~/src/spidair › ⎇ main ───╮");
+    // nf-md-chevron_right U+F0142 between the items.
+    assert_eq!(
+        rows(&buf)[0],
+        "╭─ model-x \u{F0142} ~/src/spidair \u{F0142} ⎇ main ───╮"
+    );
 }
 
 #[test]

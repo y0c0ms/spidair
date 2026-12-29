@@ -35,10 +35,8 @@ pub struct Glyphs {
     pub spinner: &'static [&'static str],
     /// Folder item.
     pub folder: &'static str,
-    /// Branch item.
+    /// Branch item. The changed-file counts after it use the plain signs `~`, `+` and `-` in every tier.
     pub branch: &'static str,
-    /// Prefix of the untracked count after the branch.
-    pub dirty_prefix: &'static str,
     /// Input tokens.
     pub up: &'static str,
     /// Output tokens.
@@ -143,8 +141,7 @@ pub struct Glyphs {
 pub static NERD: Glyphs = Glyphs {
     spinner: &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
     folder: "⌂",
-    branch: "⑂",
-    dirty_prefix: "?",
+    branch: "\u{F062C}", // nf-md-source_branch
     up: "↑",
     down: "↓",
     cache_hit: "⟲",
@@ -154,7 +151,7 @@ pub static NERD: Glyphs = Glyphs {
     jobs: "⚙",
     duration: "◷",
     ttft: "◷",
-    separator: "›",
+    separator: "\u{F0142}", // nf-md-chevron_right
     frame_top: "╭─",
     frame_bottom: "╰─",
     frame_top_end: "╮",
@@ -201,7 +198,6 @@ pub static UNICODE: Glyphs = Glyphs {
     spinner: &["-", "\\", "|", "/"],
     folder: "/",
     branch: "±",
-    dirty_prefix: "?",
     up: "↑",
     down: "↓",
     cache_hit: "~",
@@ -258,7 +254,6 @@ pub static ASCII: Glyphs = Glyphs {
     spinner: &["|", "/", "-", "\\"],
     folder: "/",
     branch: "^",
-    dirty_prefix: "?",
     up: "^",
     down: "v",
     cache_hit: "~",
@@ -321,7 +316,7 @@ pub fn glyphs(mode: IconMode) -> &'static Glyphs {
 
 /// Config value to mode: `"ascii"` is ascii, `"unicode"` is unicode, `"nerd"` and anything else is nerd. Only the names
 /// that are a set; a setting that may be `auto` is read with [`parse_glyph_setting`].
-/// The prompt frame draws the same glyphs for nerd as for unicode; only the side panel's view icons differ.
+/// The nerd tier adds its branch and separator glyphs to the frame; the side panel's view icons differ too.
 pub fn parse_icon_mode(value: &str) -> IconMode {
     match value {
         "ascii" => IconMode::Ascii,
@@ -465,7 +460,6 @@ mod tests {
         all.extend([
             g.folder,
             g.branch,
-            g.dirty_prefix,
             g.up,
             g.down,
             g.cache_hit,
@@ -540,13 +534,21 @@ mod tests {
         }
     }
 
-    /// The nerd tier keeps the symbols of its terminals (the same glyphs as before the tiers were split).
+    /// The nerd tier keeps the symbols of its terminals, with the Nerd Font branch and converging-item chevrons the
+    /// operator asked for (both in the Material range the operator's font draws).
     #[test]
     fn the_nerd_tier_keeps_its_symbols() {
         assert_eq!(NERD.mark, "●");
         assert_eq!(NERD.pointer, "❯");
-        assert_eq!(NERD.branch, "⑂");
+        assert_eq!(NERD.branch, "\u{F062C}", "nf-md-source_branch");
+        assert_eq!(NERD.separator, "\u{F0142}", "nf-md-chevron_right");
         assert_eq!(NERD.spinner[0], "⠋");
+        // The plain tiers keep the console repertoire: branch and separator of their own, and the counts use only
+        // `~`, `+` and `-` in every tier.
+        assert_eq!(UNICODE.branch, "±");
+        assert_eq!(ASCII.branch, "^");
+        assert_eq!(UNICODE.separator, "|");
+        assert_eq!(ASCII.separator, "|");
     }
 
     #[test]

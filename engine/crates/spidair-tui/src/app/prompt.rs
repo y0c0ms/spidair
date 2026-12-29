@@ -31,7 +31,7 @@ const GIT_POLL: Duration = Duration::from_millis(50);
 /// How often the folder's repository is checked while the frame is shown (the 1 s tick). A check reads the repository's
 /// stamp (see [`RepoStamp`]); git runs only when the stamp moved since the last read.
 const GIT_PERIOD: Duration = Duration::from_secs(1);
-/// The longest a status goes unread. An edit to a working file moves no stamp, so its dirty count comes at this read.
+/// The longest a status goes unread. An edit to a working file moves no stamp, so its changed counts come at this read.
 const GIT_FALLBACK: Duration = Duration::from_secs(30);
 /// The period once nothing runs and [`GIT_QUIET_READS`] reads in a row found the same status: two git processes a
 /// second were most of an idle session's CPU (2 % on the welcome screen, 2026-12-03). A run, its end, or a change
@@ -413,7 +413,9 @@ impl Stats {
             thinking: footer.thinking_level.clone(),
             cwd_label: self.cwd_label.clone(),
             branch: self.git.branch.clone(),
-            dirty: self.git.dirty,
+            changed: self.git.changed,
+            added: self.git.added,
+            deleted: self.git.deleted,
             working: self.run_started.map(|start| {
                 let elapsed_ms = millis(now.saturating_duration_since(start));
                 Working {
@@ -789,7 +791,9 @@ mod run_tests {
         let mut stats = Stats::new(Instant::now());
         let main = GitStatus {
             branch: Some("main".into()),
-            dirty: 2,
+            changed: 2,
+            added: 0,
+            deleted: 0,
         };
         assert_eq!(
             stats.adopt_git(main.clone()),
@@ -798,7 +802,7 @@ mod run_tests {
         );
         assert_eq!(stats.adopt_git(main.clone()), None, "the same status again is not");
         assert_eq!(stats.git_quiet, 1, "and counts as a quiet read");
-        let dirtier = GitStatus { dirty: 3, ..main };
+        let dirtier = GitStatus { deleted: 1, ..main };
         assert!(stats.adopt_git(dirtier).is_some(), "a changed count is a change");
     }
 }

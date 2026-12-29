@@ -425,10 +425,10 @@ fn marks_follow_the_change_list_and_a_folder_holding_one_shows_a_dim_mark() {
     let keep = row(&buf, 8);
     assert!(
         keep.starts_with(&format!(
-            "? {} keep.txt",
+            "+ {} keep.txt",
             icons::glyph(icons::Kind::Plain, IconMode::Nerd)
         )),
-        "{keep:?}"
+        "a new file wears the status line's + mark: {keep:?}"
     );
     assert!(keep.ends_with('U'), "untracked files carry the U letter: {keep:?}");
 }

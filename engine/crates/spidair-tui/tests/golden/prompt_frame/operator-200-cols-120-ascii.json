@@ -8,7 +8,9 @@
     "cwdLabel": "~/ops-folder12",
     "git": {
       "branch": "main",
-      "dirty": 7
+      "changed": 7,
+      "added": 0,
+      "deleted": 0
     },
     "pulse": false,
     "totals": {
@@ -89,7 +91,7 @@
       "text"
     ],
     [
-      " ?7",
+      " ~7",
       "warning"
     ],
     [

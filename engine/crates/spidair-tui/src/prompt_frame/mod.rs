@@ -101,8 +101,12 @@ pub struct FrameInput {
     pub cwd_label: String,
     /// Git branch, `None` outside a repository.
     pub branch: Option<String>,
-    /// Untracked file count of the branch.
-    pub dirty: usize,
+    /// Files changed in the worktree (modified, renamed or conflicted).
+    pub changed: usize,
+    /// New files (untracked or staged-new).
+    pub added: usize,
+    /// Files deleted.
+    pub deleted: usize,
     /// The live run, present only while the agent works.
     pub working: Option<Working>,
     /// Duration of the last finished answer, shown frozen until the next run starts.

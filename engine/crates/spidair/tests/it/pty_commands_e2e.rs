@@ -500,7 +500,7 @@ fn model_command_completes_and_switches_the_next_request_to_the_new_model() {
     // The footer shows the model in use now. The prompt frame's model segment is the model id alone (Node's frame; the
     // provider is in the "Model: provider/model" notice above).
     term.wait_settled(Duration::from_millis(100));
-    let footer = format!("{ALT_MODEL} ›");
+    let footer = format!("{ALT_MODEL} \u{F0142}");
     assert!(
         footer_rows(&term.screen()).contains(&footer),
         "footer does not show {footer:?}:\n{}",

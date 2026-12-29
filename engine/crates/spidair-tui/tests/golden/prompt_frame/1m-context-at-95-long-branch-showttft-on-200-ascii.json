@@ -8,7 +8,9 @@
     "cwdLabel": "~/projects/a-very-long-folder-name-for-the-preview",
     "git": {
       "branch": "feature/a-long-branch-name-for-preview",
-      "dirty": 12
+      "changed": 12,
+      "added": 0,
+      "deleted": 0
     },
     "pulse": true,
     "totals": {
@@ -89,7 +91,7 @@
       "text"
     ],
     [
-      " ?12",
+      " ~12",
       "warning"
     ],
     [

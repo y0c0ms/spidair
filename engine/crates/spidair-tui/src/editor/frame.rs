@@ -1,8 +1,8 @@
-//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model › main ───╮`.
+//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model | main ───╮`.
 //!
 //! An extension sets it with a `{top, bottom, hideFooter}` payload or removes it with `{clear: true}`
 //! ([`parse_editor_frame`]). Items carry an optional `id` (reported on click), a `rank` (higher ranks are dropped
-//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with ` › `.
+//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with the chrome's separator.
 
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -60,7 +60,7 @@ pub enum Chrome {
     /// `╭─ … ─╮`, `│` sides, ` | ` between items: the console repertoire only.
     #[default]
     Unicode,
-    /// The unicode frame with ` › ` between items, for the nerd set (its terminals draw the symbol).
+    /// The unicode frame with a Nerd Font chevron (`nf-md-chevron_right`) between items, for the nerd set.
     Nerd,
     /// `+- … -+`, `|` sides, ` | ` between items.
     Ascii,
@@ -88,7 +88,8 @@ const UNICODE_MARKS: Marks = Marks {
 };
 
 const NERD_MARKS: Marks = Marks {
-    separator: " › ",
+    // nf-md-chevron_right between the parts, as the prompt frame's nerd tier uses.
+    separator: " \u{F0142} ",
     ..UNICODE_MARKS
 };
 
@@ -265,7 +266,7 @@ fn parse_item(item: &Value) -> Option<FrameItem> {
     })
 }
 
-/// The items that fit in `budget` cells (joined with ` › `), in their order. Drops the highest rank first, the
+/// The items that fit in `budget` cells (joined with a separator), in their order. Drops the highest rank first, the
 /// later item on ties, and never rank 0 (rank-0 items over the budget are clipped when drawn).
 pub fn fit_items(items: &[FrameItem], budget: usize) -> Vec<&FrameItem> {
     let sep = text::width(SEPARATOR);
