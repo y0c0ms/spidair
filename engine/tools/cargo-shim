@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# cargo shim for spidair agents (first in their PATH): inside an engine/ worktree of y0c0ms/spidair every cargo call
+# goes through eb, the machine-wide build-slot queue, so parallel workers cannot overload the machine. Everything
+# else, and calls already inside an eb slot (EB_SLOT set), go straight to the real cargo.
+real="$HOME/.cargo/bin/cargo"
+if [ -z "${EB_SLOT:-}" ] && [ -x "$HOME/bin/eb" ] && top=$(git rev-parse --show-toplevel 2>/dev/null) \
+   && [ -f "$top/engine/tools/gate.sh" ] && case "$PWD/" in "$top/engine/"*) true ;; *) false ;; esac; then
+  exec "$HOME/bin/eb" "$real" "$@"
+fi
+exec "$real" "$@"

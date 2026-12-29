@@ -1,0 +1,10 @@
+---
+source: crates/spidair-tui/tests/it/mermaid_stream.rs
+expression: f.screen
+---
+
+ The flow:
+
+ ◆ diagram: Start — in the side panel; click to reopen
+
+ After the
