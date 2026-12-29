@@ -166,6 +166,17 @@ impl Registry {
         })
     }
 
+    /// The session run `id` belongs to, when that is not the one open now.
+    pub fn elsewhere(&self, id: &str) -> Option<String> {
+        let parent = self.lock().get(id)?.parent_session.clone()?;
+        (self.open_session().as_ref() != Some(&parent)).then_some(parent)
+    }
+
+    /// The session open now.
+    pub fn open_session(&self) -> Option<String> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Sets the session the runs started from now on belong to; their results are delivered to that session only.
     pub fn set_session(&self, session: Option<String>) {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;

@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-29
+- sessions: what belongs to the session you left stays with it after `/new` or `/resume`: a background job's result does not start a turn in the new session (the notice says where it is, or that an unsaved one is gone), a question or milestone of a subagent goes to the inbox of the session that started it, a usage-limit resume is cancelled, a prompt queued behind a compaction is not run, and the pane leaves `working`; the new session gets its own id also without a session file, its own swarm mode, hook session id and auto-verify command, and the welcome's `alt+N` list shows the sessions as they are now (engine/fix-m-target)
+
 ## 2026-12-28
 - settings: a click works on every row and button of the Settings tab: Manage skills, Restart, Change, choices, toggles and numbers do what Enter does, the item under a held button lights up, a drag still selects text, and the wheel no longer stops at a wrapped row at the top of the list (engine/settings-click-spidair)
 - pickers: text no longer touches the frame, the status of `/model` no longer lies over the list, a narrow screen shows whole model names and titles, `/login` explains itself in whole sentences, and the preview of `/resume` leaves out the files sent with the first message (design/next-tui-2-pickers)

@@ -478,6 +478,7 @@ pub(crate) async fn run(
             no_context_files: args.child.no_context_files,
             append_system_prompt: args.append_system_prompt.is_some(),
         };
+        controls.prompts.lock().unwrap_or_else(PoisonError::into_inner).welcome = Some(reads.clone());
         welcome_recent::spawn(reads, ui_tx.clone());
     }
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -2963,6 +2964,67 @@ mod tests {
         assert!(!runner.budget().may_spawn(2), "and back to Simple it is 2 again");
     }
 
+    /// A session opened in this run brings its swarm mode to the runner too: the screen and the children's depth limit
+    /// speak of the same one.
+    #[tokio::test]
+    async fn a_switch_takes_the_sessions_swarm_mode_to_the_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut leads = Session::create(dir.path(), dir.path()).unwrap();
+        leads.set_leads_mode(true).unwrap();
+        chat(&mut leads, &["alpha", "answer"]);
+        let id = leads.id().to_owned();
+        drop(leads);
+        let (mut controls, _ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+        let runner = Runner::new(
+            spidair_subagents::settings::Settings::default(),
+            Vec::new(),
+            dir.path().join("runs"),
+            dir.path().to_path_buf(),
+            1,
+            None,
+        );
+        controls.runner = Some(Arc::clone(&runner));
+        assert!(apply(&controls, AppCommand::Resume(id)).await);
+        assert!(runner.budget().may_spawn(2), "the Leads session's limit");
+        assert!(apply(&controls, AppCommand::NewSession).await);
+        assert!(!runner.budget().may_spawn(2), "a new session is Simple again");
+    }
+
+    /// The ids of the next Resume list the screen is sent.
+    async fn recent_sessions(ui: &mut UnboundedReceiver<UiRequest>) -> Vec<String> {
+        while let Some(request) = ui.recv().await {
+            if let UiRequest::SetRecent(recent) = request {
+                return recent.sessions.into_iter().map(|s| s.id).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// After `/new` the welcome is back: its Resume list is read again, so it has the session just left.
+    #[tokio::test]
+    async fn a_new_session_reads_the_welcome_list_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut talked = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut talked, &["alpha", "answer"]);
+        let left = talked.id().to_owned();
+        let current = talked.path().to_owned();
+        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(talked));
+        controls.prompts.lock().unwrap_or_else(PoisonError::into_inner).welcome = Some(welcome_recent::Reads {
+            dir: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            current: Some(current),
+            agent_dir: dir.path().to_path_buf(),
+            no_context_files: true,
+            append_system_prompt: false,
+        });
+        assert!(apply(&controls, AppCommand::NewSession).await);
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(20), recent_sessions(&mut ui))
+            .await
+            .expect("the welcome is read again");
+        assert_eq!(listed, [left]);
+    }
+
     #[tokio::test]
     async fn set_swarm_is_stored_on_the_session_and_takes_effect_at_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -3136,9 +3198,15 @@ mod tests {
         controls
             .agent
             .replace_messages(vec![Message::User(UserMessage::new("x"))]);
+        controls.agent.set_session_id(Some("start".into()));
         assert!(apply(&controls, AppCommand::NewSession).await);
         assert_eq!(controls.agent.messages().len(), 0);
         assert!(controls.session.is_none());
+        // Each conversation has an id of its own also without a file: providers and job results key on it.
+        let first = controls.agent.config().session_id;
+        assert!(first.as_deref().is_some_and(|id| id != "start"), "{first:?}");
+        assert!(apply(&controls, AppCommand::NewSession).await);
+        assert_ne!(controls.agent.config().session_id, first);
         assert!(
             notices(&drain(&mut ui))
                 .iter()

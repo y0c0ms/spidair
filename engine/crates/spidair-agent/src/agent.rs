@@ -74,6 +74,8 @@ pub(crate) struct State {
     left_riders: Vec<(Option<String>, Message)>,
     /// Finished job results waiting for the next batch boundary.
     pub(crate) deliveries: Vec<Message>,
+    /// How many callers wait in [`Agent::take_over`]: a run that ends then starts no next one.
+    taking: u32,
     /// Results of jobs that another session started (see [`Agent::deliver_owed`]).
     pub(crate) owed: Vec<Owed>,
     /// Cancel token of the running run; `None` when idle.
@@ -253,6 +255,22 @@ pub(crate) struct Inner {
 /// What a run awaits before its first model request (see [`Agent::set_request_barrier`]).
 pub type RequestBarrier = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Counts one caller of [`Agent::take_over`] while it waits, also when its future is dropped.
+struct Taking<'a>(&'a Agent);
+
+impl<'a> Taking<'a> {
+    fn new(agent: &'a Agent) -> Self {
+        agent.lock().taking += 1;
+        Self(agent)
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().taking -= 1;
+    }
+}
+
 /// The agent, kept idle while its conversation is replaced (see [`Agent::take_over`]). Dropped, it goes on: with the results
 /// the conversation now in place is owed, and with what asked for a run meanwhile.
 #[must_use = "the agent is only kept idle while this is held"]
@@ -298,6 +316,7 @@ impl Agent {
             input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
             deliveries: Vec::new(),
+            taking: 0,
             owed: Vec::new(),
             run: None,
             tool_batch: None,
@@ -634,6 +653,9 @@ impl Agent {
     /// other. What comes in meanwhile waits, and a prompt or a job's result starts a run then. Must not be called, nor
     /// [`Agent::compact`] or [`Agent::wait_idle`], by who holds it.
     pub async fn take_over(&self) -> Held {
+        // Counted while this waits: what is queued, or a job that ends meanwhile, would else start a run in the
+        // conversation that is about to be left, and be waited for to its end.
+        let _waits = Taking::new(self);
         while !self.take_or_cancel() {
             self.wait_idle().await;
         }
@@ -926,7 +948,9 @@ impl Agent {
     /// operator.
     pub fn work_pending(&self) -> bool {
         let st = self.lock();
-        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(|j| j.info.status == JobStatus::Running)
+        // A job of another session starts nothing here: its result waits for that session.
+        let brings_a_run = |job| crate::jobs::reports_here(&st, job);
+        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(brings_a_run)
     }
 
     /// Esc: aborts the run and, once it has ended, sends the queued messages (steering, then follow-ups) as the message of
@@ -1089,7 +1113,7 @@ impl Agent {
     fn release(&self, st: &mut State) {
         st.run = None;
         self.inner.busy.send_replace(false);
-        if std::mem::take(&mut st.run_wanted) {
+        if std::mem::take(&mut st.run_wanted) && st.taking == 0 {
             self.start_queued_in(st);
         }
     }
@@ -1302,6 +1326,8 @@ impl Agent {
             return;
         }
         let before = std::mem::replace(&mut st.cfg.session_id, id);
+        // A resume waiting for a usage limit belongs to the conversation that hit it, not to the one that takes its place.
+        usage_wait::on_input(st);
         let waiting = std::mem::take(&mut st.deliveries);
         st.owed.extend(waiting.into_iter().map(|message| Owed {
             session: before.clone(),
