@@ -251,7 +251,7 @@ pub(crate) fn spawn_program(
     let pump_screen = Arc::clone(&screen);
     let pump_raw = Arc::clone(&raw);
     let pictures = extra.iter().any(|(name, _)| *name == PICTURES);
-    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx, pictures));
+    thread::spawn(move || pump(whole_frames(output), &pump_screen, &pump_raw, &answers_tx, pictures));
     Term {
         child,
         input,
@@ -627,6 +627,117 @@ fn pump(
             break;
         }
     }
+}
+
+/// Marks of a synchronized update: what the app writes between them is one frame.
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+const FRAME_ENDS: &[u8] = b"\x1b[?2026l";
+
+/// The app's output as a terminal shows it: a frame only once it is whole. Read in the pieces the pty happens to give, a
+/// screen showed a dialog half painted, and a test that had waited for its first line did not find its last one.
+pub(crate) fn whole_frames(output: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
+    Box::new(WholeFrames {
+        output,
+        held: Vec::new(),
+        ready: 0,
+    })
+}
+
+struct WholeFrames {
+    output: Box<dyn Read + Send>,
+    /// Read and not yet passed on: the first `ready` bytes may go, the rest is of a frame that has not ended.
+    held: Vec<u8>,
+    ready: usize,
+}
+
+/// How much of `bytes` may be passed on: all but a frame that has begun and not ended, or the start of the mark that
+/// begins one.
+fn whole(bytes: &[u8]) -> usize {
+    let last = |mark: &[u8]| bytes.windows(mark.len()).rposition(|w| w == mark);
+    match (last(FRAME_BEGINS), last(FRAME_ENDS)) {
+        (Some(begun), ended) if ended.is_none_or(|ended| ended < begun) => begun,
+        _ => {
+            let cut = (1..FRAME_BEGINS.len())
+                .rev()
+                .find(|&n| bytes.ends_with(&FRAME_BEGINS[..n]))
+                .unwrap_or(0);
+            bytes.len() - cut
+        }
+    }
+}
+
+impl WholeFrames {
+    /// Reads until some bytes may be passed on, or the output is over.
+    fn fill(&mut self) -> std::io::Result<()> {
+        while self.ready == 0 && self.take_piece()? {}
+        Ok(())
+    }
+
+    /// Reads one piece (up to 4096 bytes) and says whether there is more to read for: false at the end of the output.
+    fn take_piece(&mut self) -> std::io::Result<bool> {
+        let mut piece = [0u8; 4096];
+        match self.output.read(&mut piece) {
+            Ok(n) if n > 0 => {
+                self.held.extend_from_slice(&piece[..n]);
+                self.ready = whole(&self.held);
+                Ok(true)
+            }
+            // The output is over: what is left goes, ended or not.
+            other => {
+                if self.held.is_empty() {
+                    other.map(|_| ())?;
+                    return Ok(false);
+                }
+                self.ready = self.held.len();
+                Ok(true)
+            }
+        }
+    }
+}
+
+impl Read for WholeFrames {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.fill()?;
+        let n = self.ready.min(buf.len());
+        buf[..n].copy_from_slice(&self.held[..n]);
+        self.held.drain(..n);
+        self.ready -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_frame_is_shown_only_once_it_is_whole() {
+    /// Gives one piece per read, as a pty does.
+    struct Pieces(std::collections::VecDeque<&'static [u8]>);
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let piece = self.0.pop_front().unwrap_or_default();
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+    let pieces: [&[u8]; 5] = [
+        b"a\x1b[?20",
+        b"26hfirst line ",
+        b"last line\x1b[?2026",
+        b"lb",
+        b"\x1b[?2026hcut off",
+    ];
+    let mut shown = whole_frames(Box::new(Pieces(pieces.into())));
+    let mut reads = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = shown.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        reads.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert_eq!(
+        reads,
+        ["a", "\x1b[?2026hfirst line last line\x1b[?2026lb", "\x1b[?2026hcut off"]
+    );
 }
 
 /// Runs one emulator step on an output chunk: the screen parse and the answers it yields. The emulator can panic (vt100
