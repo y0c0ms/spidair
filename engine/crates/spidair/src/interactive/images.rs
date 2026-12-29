@@ -19,11 +19,27 @@ pub(crate) fn image_blocks(typed: &str, takes_images: bool) -> Vec<ContentBlock>
     if !takes_images {
         return Vec::new();
     }
-    typed
-        .split_whitespace()
+    words(typed)
+        .into_iter()
         .filter_map(|word| image_file(Path::new(word)))
         .map(|(bytes, mime)| ContentBlock::image(STANDARD.encode(bytes), mime))
         .collect()
+}
+
+/// The words of `typed`: what stands between two spaces, and what stands in double quotes with its spaces (a path the prompt's
+/// `@` list or a paste put there).
+fn words(typed: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for line in typed.lines() {
+        // The quotes pair up within a line: every second piece was between two of them.
+        for (i, piece) in line.split('"').enumerate() {
+            if i % 2 == 1 && piece.contains(char::is_whitespace) {
+                words.push(piece);
+            }
+            words.extend(piece.split_whitespace());
+        }
+    }
+    words
 }
 
 /// The message of `text` with its image blocks after the text (the text alone when there are none).
@@ -103,6 +119,36 @@ mod tests {
         };
         assert_eq!(blocks[0], ContentBlock::text(typed), "the text keeps the path");
         assert_eq!(blocks[1], ContentBlock::image(STANDARD.encode(PNG), "image/png"));
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_is_an_image_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("my shot.png");
+        std::fs::write(&png, PNG).expect("write");
+        let typed = format!("say \"hi\" and look at \"{}\" please", png.display());
+        assert_eq!(image_blocks(&typed, true).len(), 1);
+        let plain = dir.path().join("shot.png");
+        std::fs::write(&plain, PNG).expect("write");
+        assert_eq!(
+            image_blocks(&format!("\"{}\"", plain.display()), true).len(),
+            1,
+            "not twice"
+        );
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_at_the_start_is_one_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("my shot.png");
+        std::fs::write(&png, PNG).expect("write");
+        // The first quoted piece is the first word: its index in the split is odd and it holds a space.
+        assert_eq!(image_blocks(&format!("\"{}\"", png.display()), true).len(), 1);
+        assert_eq!(image_blocks(&format!("\"said\" \"{}\"", png.display()), true).len(), 1);
+        assert_eq!(
+            image_blocks(&format!("\"{}\"", png.display()), true)[0],
+            ContentBlock::image(STANDARD.encode(PNG), "image/png")
+        );
     }
 
     #[test]

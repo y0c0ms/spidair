@@ -607,7 +607,7 @@ fn every_event_kind() {
         "job job-7 failed",
         "Error: overloaded",
         "Operation aborted",
-        "$ ls",
+        "! ls",
         "[note] from an extension…",
         "[branch summary] Tried another approach",
         "[compaction: 12345 tokens summarized]",

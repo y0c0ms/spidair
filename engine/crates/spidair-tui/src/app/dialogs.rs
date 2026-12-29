@@ -404,6 +404,7 @@ impl App {
                 };
                 self.editor.set_text(&draft);
             }
+            UiRequest::UserShell(update) => self.user_shell_update(update, now),
             UiRequest::ReturnPrompt(text) => self.put_back(&[text]),
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,

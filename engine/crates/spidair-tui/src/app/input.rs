@@ -10,6 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::plan::PlanRequest;
 use super::plan_tab::{self, PlanKey};
 use super::{App, AppCommand, QUIT_WINDOW, Reply, is_program_notice};
+use crate::clipboard_paste::image_mime;
 use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
@@ -163,8 +164,8 @@ impl App {
         // A key that the file pane or the side column has and does not use goes nowhere: the prompt is not looked at then. (A
         // `/` of the column can have given the prompt the keys just now.)
         let editing = free && self.keyboard.is(KeyOwner::Prompt);
-        if editing && self.completion.handle_key(key) == Handled::Consumed {
-            return self.accept_completion(now);
+        if editing && let Err(sent) = self.list_key(key, now) {
+            return sent;
         }
         let handled = match action {
             Some(key @ (Action::Dequeue | Action::PasteImage)) if editing => Some(self.prompt_key(key, now)),
@@ -356,14 +357,17 @@ impl App {
         self.editor
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let pastes = self.editor.take_submitted_pastes();
-        self.editor
-            .take_submit()
-            .and_then(|text| self.run_line(&text, &pastes, true, now))
+        let shell = self.editor.take_submitted_shell();
+        let text = self.editor.take_submit()?;
+        if shell {
+            return self.run_shell_line(&text, now);
+        }
+        self.run_line(&text, &pastes, true, now)
     }
 
     /// A run's tab is read-only: a prompt typed there is not sent (it is the Agent's), and a notice says so. True when the
     /// tab is a run's, so the caller must not send.
-    fn run_tab_read_only(&mut self, now: Instant) -> bool {
+    pub(super) fn run_tab_read_only(&mut self, now: Instant) -> bool {
         if !matches!(self.tabs.current(), crate::panel::tabs::Current::Run(_)) {
             return false;
         }
@@ -452,7 +456,11 @@ impl App {
     pub(super) fn submitted(&mut self, now: Instant) -> Option<AppCommand> {
         // Taken first, so a command leaves no pastes behind.
         let pastes = self.editor.take_submitted_pastes();
+        let shell = self.editor.take_submitted_shell();
         let text = self.editor.take_submit()?;
+        if shell && !is_program_notice(&text) {
+            return self.run_shell_line(&text, now);
+        }
         self.run_line(&text, &pastes, false, now)
     }
 
@@ -488,6 +496,7 @@ impl App {
             self.editor.set_text(text);
             return None;
         }
+        self.say_shell_goes_later(now);
         self.submit_prompt(commands::unescape(text), pastes, follow_up, now)
     }
 
@@ -520,6 +529,46 @@ impl App {
             }
         }
         None
+    }
+
+    /// The list above the editor, the commands' or the files', takes the key first: `Err` when it used it, with what it sent.
+    fn list_key(&mut self, key: KeyEvent, now: Instant) -> Result<(), Option<AppCommand>> {
+        if self.completion.handle_key(key) == Handled::Consumed {
+            return Err(self.accept_completion(now));
+        }
+        if self.mentions.handle_key(key) == Handled::Consumed {
+            self.accept_mention();
+            return Err(None);
+        }
+        Ok(())
+    }
+
+    /// Tab or Enter on the `@` list: the editor takes the file or folder in place of what was typed. A picture is attached as a
+    /// pasted one is, by its path: the host reads and scales it when the message is sent, so no disk is read here. After a
+    /// file a space follows, unless there is one; after a folder the list goes on with what is in it.
+    fn accept_mention(&mut self) {
+        let Some(taken) = self.mentions.take() else {
+            return;
+        };
+        self.last_typed = None;
+        let text = self.editor.text();
+        let spaced = slice_or_empty(&text, taken.token.end..).starts_with(char::is_whitespace);
+        let picture = !taken.dir && image_mime(&taken.path).is_some();
+        if picture {
+            self.editor.replace_range(taken.token, "");
+            let path = taken.path.display().to_string();
+            let quoted = path.contains(char::is_whitespace);
+            let path = if quoted { format!("\"{path}\"") } else { path };
+            self.editor.insert_image(&path, None);
+        } else {
+            self.editor.replace_range(taken.token, &taken.text);
+        }
+        if taken.dir && taken.text.ends_with('"') {
+            // Inside the quotes, where the name goes on.
+            self.editor.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        } else if !taken.dir && !spaced {
+            self.editor.insert_text(" ");
+        }
     }
 
     /// Runs what a slash command answered: sends it, shows its notice, or opens its pick. Crate-visible for the tests.

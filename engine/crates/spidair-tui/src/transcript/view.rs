@@ -35,6 +35,8 @@ pub(super) const INTERRUPT_HINT: &str = "esc to interrupt";
 pub(super) const STOP_AGAIN_HINT: &str = "esc again to stop";
 /// The last lines of streamed output while a call runs (no gutter).
 const LIVE_TAIL_LINES: usize = 3;
+/// Rows of the output of the user's own command that show without ctrl+o (Pi's `PREVIEW_LINES`).
+const OWN_LINES: usize = 20;
 /// A running call spins its glyph one frame every this many milliseconds.
 pub(super) const PULSE_MS: u64 = 120;
 
@@ -509,6 +511,23 @@ pub(super) fn bounded(body: Vec<Row>, expanded: bool, hint: &str) -> Vec<Row> {
     rows.push(hidden_row(hidden, hint));
     rows.extend_from_slice(&body[body.len() - WORK_TAIL_LINES..]);
     rows
+}
+
+/// The rows of what the user's own command printed. It was run to be read, so far more of it shows than of a call's result:
+/// up to [`OWN_LINES`] rows, the last ones of a longer output, below the count of the hidden ones.
+pub(super) fn own_rows(output: &str, expanded: bool, cap: usize, hint: &str) -> Vec<Row> {
+    let lines = trim_end(output.split('\n').map(str::to_owned).collect());
+    let rows = text_rows(&lines, Token::ToolOutput);
+    if rows.len() <= if expanded { cap } else { OWN_LINES } {
+        return rows;
+    }
+    if expanded {
+        return bounded(rows, true, hint);
+    }
+    let hidden = rows.len() - OWN_LINES;
+    let mut shown = vec![hidden_row(hidden, hint)];
+    shown.extend(rows.into_iter().skip(hidden));
+    shown
 }
 
 /// Text lines as result rows in `tone`, indented.

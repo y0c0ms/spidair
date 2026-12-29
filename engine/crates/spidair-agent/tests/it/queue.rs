@@ -711,3 +711,149 @@ async fn work_is_pending_during_a_run_and_while_its_job_runs() {
     assert_eq!(mock.count(), 3, "the result was answered");
     assert!(!agent.work_pending(), "a finished job is no work");
 }
+
+/// Waits until the model was asked `count` times.
+async fn asked(mock: &Mock, count: usize) {
+    let wait = tokio::time::timeout(Duration::from_secs(5), async {
+        while mock.count() < count {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    assert!(wait.await.is_ok(), "the model was not asked");
+}
+
+/// What a command the user ran themselves gave.
+fn ran(command: &str) -> Message {
+    Message::BashExecution(spidair_types::BashExecutionMessage {
+        command: command.into(),
+        output: format!("out of {command}"),
+        exit_code: Some(0),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn a_command_of_the_user_starts_no_run_and_goes_with_the_next_message() {
+    let mock = Mock::new(vec![text("one"), text("two")]);
+    let agent = agent(&mock);
+    agent.prompt(UserMessage::new("first")).await;
+
+    agent.tell_with_next(ran("ls"));
+    assert!(agent.is_idle(), "no run is started");
+    assert_eq!(mock.count(), 1);
+    assert!(
+        matches!(agent.messages().last(), Some(Message::BashExecution(b)) if b.command == "ls"),
+        "it is in the conversation at once, so it is saved"
+    );
+
+    agent.prompt(UserMessage::new("second")).await;
+    assert_eq!(
+        user_texts(&mock.request(1)),
+        ["first", "Ran `ls`\n```\nout of ls\n```", "second"]
+    );
+    let (before, after) = (mock.request(0).messages, mock.request(1).messages);
+    assert_eq!(
+        after[..before.len()],
+        before,
+        "append only: the prefix sent before is unchanged"
+    );
+}
+
+#[tokio::test]
+async fn a_command_during_a_run_waits_for_the_message_sent_into_that_run() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "gated", json!({}))]),
+        calls(vec![call("c2", "gated", json!({}))]),
+        text("done"),
+    ]);
+    let (gate, entered) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
+
+    agent.start(UserMessage::new("hi"));
+    entered.notified().await;
+    agent.tell_with_next(ran("ls"));
+    gate.notify_one();
+    entered.notified().await;
+    assert_eq!(
+        user_texts(&mock.request(1)),
+        ["hi"],
+        "the model is not told in the middle of its work"
+    );
+
+    agent.steer(UserMessage::new("look at that"));
+    gate.notify_one();
+    agent.wait_idle().await;
+    assert_eq!(
+        user_texts(&mock.request(2)),
+        ["hi", "Ran `ls`\n```\nout of ls\n```", "look at that"]
+    );
+}
+
+#[tokio::test]
+async fn a_command_during_a_run_joins_at_its_end_and_with_a_follow_up() {
+    for follow_up in [false, true] {
+        let gate = Arc::new(Notify::new());
+        let mock = Mock::new(vec![
+            Reply::Gate(Arc::clone(&gate), Box::new(text("done"))),
+            text("again"),
+        ]);
+        let agent = agent(&mock);
+        agent.start(UserMessage::new("hi"));
+        asked(&mock, 1).await;
+        agent.tell_with_next(ran("ls"));
+        assert_eq!(agent.messages().len(), 1, "not between the prompt and its answer");
+        if follow_up {
+            agent.follow_up(UserMessage::new("next"));
+        }
+        gate.notify_one();
+        agent.wait_idle().await;
+        if follow_up {
+            assert_eq!(user_texts(&mock.request(1)).len(), 3, "in front of the follow-up");
+        } else {
+            assert_eq!(mock.count(), 1, "it makes the run take no turn of its own");
+            assert!(matches!(agent.messages().last(), Some(Message::BashExecution(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_command_during_a_run_is_kept_when_the_agent_stops() {
+    let mock = Mock::new(vec![Reply::Hang]);
+    let agent = agent(&mock);
+    agent.start(UserMessage::new("hi"));
+    asked(&mock, 1).await;
+    agent.tell_with_next(ran("ls"));
+    agent.shutdown().await;
+    assert!(matches!(agent.messages().last(), Some(Message::BashExecution(_))));
+}
+
+/// While the agent is held for a compaction or a switch nothing joins the conversation; what came meanwhile joins after, and
+/// only in the session it belongs to.
+#[tokio::test]
+async fn a_command_that_ends_while_the_agent_is_held_stays_with_its_session() {
+    let mock = Mock::new(vec![text("ok")]);
+    let agent = agent(&mock);
+    agent.set_session_id(Some("a".into()));
+    let held = agent.take_over().await;
+    agent.tell_with_next(ran("ls"));
+    assert_eq!(agent.messages(), []);
+    drop(held);
+    assert_eq!(agent.messages().len(), 1, "the same session: it joins");
+
+    let held = agent.take_over().await;
+    agent.tell_with_next(ran("pwd"));
+    agent.switch_conversation(Some("b".into()), Vec::new());
+    drop(held);
+    assert_eq!(agent.messages(), [], "nothing of it is in another session");
+    agent.switch_conversation(Some("a".into()), Vec::new());
+    agent.prompt(UserMessage::new("back")).await;
+    assert!(
+        user_texts(&mock.request(0)).iter().any(|t| t.contains("out of pwd")),
+        "it waited for its own"
+    );
+}

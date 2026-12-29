@@ -129,6 +129,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
             command(&t, runs, ui);
         }
         AppCommand::InterruptTools | AppCommand::Abort | AppCommand::EndWait => notify(ui, "no stop in the demo"),
+        AppCommand::Shell { .. } | AppCommand::StopShell => notify(ui, "no commands in the demo"),
         AppCommand::Dequeue => {
             // The demo keeps no queue: nothing to take back.
             ui.send(UiRequest::Dequeued(Vec::new())).ok();

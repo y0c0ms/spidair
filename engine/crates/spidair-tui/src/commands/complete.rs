@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 
 use super::{Command, TABLE};
 use crate::component::{Component, Handled};
-use crate::text::slice_or_empty;
+use crate::text::{self, slice_or_empty};
 use crate::theme::{Theme, Token};
 
 /// Rows of the list window (Pi's `autocompleteMaxVisible` default).
@@ -102,40 +102,82 @@ impl Completion {
 
     /// Visible window of `matches`: first index and end (exclusive), keeping the highlight in view.
     fn window(&self) -> (usize, usize) {
-        let len = self.matches.len();
-        let start = self
-            .selected
-            .saturating_sub(MAX_VISIBLE / 2)
-            .min(len.saturating_sub(MAX_VISIBLE));
-        (start, (start + MAX_VISIBLE).min(len))
+        list_window(self.selected, self.matches.len())
     }
 
     fn lines(&self, theme: &Theme) -> Vec<Line<'static>> {
         let (start, end) = self.window();
-        let shown = &self.matches[start..end];
-        let column = shown.iter().map(|c| c.name.len()).max().unwrap_or(0) + 2;
-        let mut lines: Vec<Line<'static>> = shown
+        let rows: Vec<ListRow> = self.matches[start..end]
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let (mark, name) = if start + i == self.selected {
-                    (Span::styled("→ ", theme.fg(Token::Accent)), theme.fg(Token::Accent))
-                } else {
-                    (Span::raw("  "), theme.fg(Token::Text))
-                };
-                Line::from(vec![
-                    mark,
-                    Span::styled(c.name, name),
-                    Span::raw(" ".repeat(column - c.name.len())),
-                    Span::styled(c.summary(), theme.fg(Token::Muted)),
-                ])
+            .map(|c| ListRow {
+                name: c.name.to_owned(),
+                detail: c.summary(),
             })
             .collect();
-        if start > 0 || end < self.matches.len() {
-            let info = format!("  ({}/{})", self.selected + 1, self.matches.len());
-            lines.push(Line::styled(info, theme.fg(Token::Muted)));
-        }
-        lines
+        let len = self.matches.len();
+        list_lines(&rows, self.selected, (len, len), theme)
+    }
+}
+
+/// One row of a list above the editor: what is taken, and what is said about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListRow {
+    pub(crate) name: String,
+    pub(crate) detail: String,
+}
+
+/// The rows of `len` a list above the editor shows with row `selected` highlighted: the first and the end (exclusive).
+pub(crate) fn list_window(selected: usize, len: usize) -> (usize, usize) {
+    let start = selected
+        .saturating_sub(MAX_VISIBLE / 2)
+        .min(len.saturating_sub(MAX_VISIBLE));
+    (start, (start + MAX_VISIBLE).min(len))
+}
+
+/// The height of a list of `len` rows that stand for `total` matches: its window, and the count when there is more.
+pub(crate) fn list_height(len: usize, total: usize) -> u16 {
+    let shown = len.min(MAX_VISIBLE);
+    u16::try_from(shown + usize::from(total > shown)).unwrap_or(u16::MAX)
+}
+
+/// The lines of a list above the editor, the one look of them all: `rows` are the ones in the window ([`list_window`]) of a
+/// list of `len` rows that stand for `total` matches, and the row `selected` is marked.
+pub(crate) fn list_lines(
+    rows: &[ListRow],
+    selected: usize,
+    (len, total): (usize, usize),
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let (start, _) = list_window(selected, len);
+    let column = rows.iter().map(|row| text::width(&row.name)).max().unwrap_or(0) + 2;
+    let mut lines: Vec<Line<'static>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let (mark, name) = if start + i == selected {
+                (Span::styled("→ ", theme.fg(Token::Accent)), theme.fg(Token::Accent))
+            } else {
+                (Span::raw("  "), theme.fg(Token::Text))
+            };
+            Line::from(vec![
+                mark,
+                Span::styled(row.name.clone(), name),
+                Span::raw(" ".repeat(column.saturating_sub(text::width(&row.name)))),
+                Span::styled(row.detail.clone(), theme.fg(Token::Muted)),
+            ])
+        })
+        .collect();
+    if total > rows.len() {
+        let info = format!("  ({}/{total})", selected + 1);
+        lines.push(Line::styled(info, theme.fg(Token::Muted)));
+    }
+    lines
+}
+
+/// Draws the lines of a list in `area`, as many as fit.
+pub(crate) fn draw_list(lines: &[Line<'static>], area: Rect, buf: &mut Buffer) {
+    for (line, y) in lines.iter().zip(area.y..area.y.saturating_add(area.height)) {
+        buf.set_line(area.x, y, line, area.width);
     }
 }
 
@@ -144,21 +186,14 @@ impl Component for Completion {
         if !self.is_open() {
             return 0;
         }
-        let (start, end) = self.window();
-        let info = usize::from(start > 0 || end < self.matches.len());
-        u16::try_from(end - start + info).unwrap_or(u16::MAX)
+        list_height(self.matches.len(), self.matches.len())
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         if !self.is_open() {
             return;
         }
-        for (i, line) in self.lines(theme).iter().enumerate() {
-            let Some(y) = u16::try_from(i).ok().filter(|&y| y < area.height) else {
-                break;
-            };
-            buf.set_line(area.x, area.y + y, line, area.width);
-        }
+        draw_list(&self.lines(theme), area, buf);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {

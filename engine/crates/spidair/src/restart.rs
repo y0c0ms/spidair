@@ -46,6 +46,7 @@ use crate::args::Args;
 use crate::compact_host::{SharedSession, lock};
 use crate::ext_host::ExtHost;
 use crate::ext_screen::Ext;
+use crate::interactive::user_shell::UserShell;
 use crate::interactive::waiting::{TICK, seconds};
 
 mod argv;
@@ -255,6 +256,8 @@ type CarriedVoice = Box<dyn Fn() -> Option<Value> + Send + Sync>;
 /// the refusal reads, and the request waiting for the end of the turn.
 pub(crate) struct Handle {
     resume: OnceLock<Resume>,
+    /// The user's own command: it ends, and its result is saved, before the session is handed over.
+    shell: OnceLock<Arc<UserShell>>,
     agent: OnceLock<Agent>,
     runs: OnceLock<Arc<Registry>>,
     plan: OnceLock<PlanMode>,
@@ -268,6 +271,7 @@ impl Default for Handle {
     fn default() -> Self {
         Self {
             resume: OnceLock::new(),
+            shell: OnceLock::new(),
             agent: OnceLock::new(),
             runs: OnceLock::new(),
             plan: OnceLock::new(),
@@ -320,6 +324,11 @@ impl Handle {
             .ok();
         self.agent.set(agent).ok();
         self.runs.set(runs).ok();
+    }
+
+    /// Gives the handle the user's own commands (`!command`), which the hand-over stops.
+    pub(crate) fn follow_shell(&self, shell: Arc<UserShell>) {
+        self.shell.set(shell).ok();
     }
 
     /// Gives the handle the plan mode of this run, which the new engine goes on with.
@@ -796,7 +805,11 @@ pub(crate) fn hand_over(
     let agent = agent.clone();
     let session = session.cloned();
     let ui = ui.clone();
+    let shell = handle.shell.get().cloned();
     tokio::spawn(async move {
+        if let Some(shell) = shell {
+            shell.stop().await;
+        }
         stop_for_hand_over(&agent, session.as_ref()).await;
         ui.send(UiRequest::Handover(handover)).ok();
     });

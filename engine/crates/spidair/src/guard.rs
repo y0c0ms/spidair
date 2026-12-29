@@ -224,6 +224,13 @@ impl GuardHook {
             .into_owned()
     }
 
+    /// Redacts `text`, the text or the output of a `command` the user runs themselves: as [`Self::redact`], with the values
+    /// of the secret files the command names, as for a command of the agent. The command is not judged.
+    pub fn redact_run(&self, command: &str, text: &str) -> String {
+        self.verdict("bash", &serde_json::json!({ "command": command }));
+        self.redact(text)
+    }
+
     /// Learns the values of the credential files in the working directory and home as they are now.
     fn learn_credentials(&self) {
         let files = {

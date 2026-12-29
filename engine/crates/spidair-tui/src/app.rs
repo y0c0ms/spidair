@@ -71,6 +71,9 @@ mod term;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
+mod user_shell;
+#[cfg(test)]
+mod user_shell_tests;
 #[cfg(test)]
 mod view_keys_tests;
 pub mod view_names;
@@ -113,6 +116,7 @@ pub use self::restart_draft::RESTART_DRAFT_FILE_ENV;
 use self::restart_draft::RestartDraft;
 use self::side::SideMouse;
 pub use self::term::{GiveBackOnPanic, set_panic_log, terminal_taken};
+pub use self::user_shell::{SHELL_BUSY, ShellUpdate};
 use crate::boot::first_frame::FirstFrame;
 use crate::boot::glyph::GlyphTier;
 use crate::boot::welcome_data::{self, WelcomeInfo};
@@ -125,6 +129,7 @@ use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
 use crate::keyboard::Keyboard;
 use crate::keys::Keymap;
+use crate::mention::Mentions;
 use crate::panel::browser_feed::{BrowserFeed, Wake};
 use crate::panel::cell;
 use crate::panel::changes_local;
@@ -177,6 +182,8 @@ pub struct App {
     editor: Editor,
     /// The text of the last prompt the run took: a refused prompt goes back to the editor (see `App::handle_agent`).
     submitted_prompt: Option<String>,
+    /// The user's own command (`!command`) that runs now, by its [`ShellUpdate`] id.
+    user_shell: Option<u64>,
     widgets: Widgets,
     footer: Footer,
     /// The prompt frame's values: run timer, tokens, timing, git status (see [`prompt`]).
@@ -224,6 +231,8 @@ pub struct App {
     /// read is dropped, since two of them may land in either order.
     models_generation: u64,
     completion: Completion,
+    /// The `@` list above the editor.
+    mentions: Mentions,
     /// The side panel: the Agents, Diagrams, Files, Git and Todo views, one shown at a time (see
     /// [`side`]).
     side: SidePanel,
@@ -297,6 +306,7 @@ pub struct App {
 
 impl App {
     /// An empty, idle app drawn with `theme`.
+    #[expect(clippy::too_many_lines, reason = "one line for each field of the app")]
     pub fn new(theme: Theme) -> Self {
         let keyboard = Keyboard::default();
         Self {
@@ -313,6 +323,7 @@ impl App {
             glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
             submitted_prompt: None,
+            user_shell: None,
             footer: Footer::new(FooterData::default()),
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
@@ -343,6 +354,7 @@ impl App {
             commands: CommandData::default(),
             models_generation: 0,
             completion: Completion::default(),
+            mentions: Mentions::default(),
             side: side::side_panel(keyboard.clone()),
             edit: EditViews::sharing(keyboard),
             tabs: tabs::Tabs::new(),
@@ -790,12 +802,20 @@ impl App {
         // The command list and the command highlight follow the editor text: refresh them after every event that may
         // have changed the text.
         let text = self.editor.text();
-        self.completion.set_text(&text, self.editor.cursor_offset());
+        let cursor = self.editor.cursor_offset();
+        // A `!command` is the shell's text: a `/` is a path in it, and an `@` whatever the program takes it for.
+        let shell = self.editor.is_shell_line();
+        self.completion
+            .set_text(if shell { "" } else { &text }, if shell { 0 } else { cursor });
+        let folder = self.session_cwd.as_deref().filter(|_| !shell);
+        self.mentions.set_text(&text, cursor, folder);
         // A command brought back from the history opens no list: it would take the Up and Down that browse on.
         if self.editor.is_browsing() {
             self.completion.hide();
+            self.mentions.hide();
         }
-        self.editor.set_command_mark(crate::commands::runnable_range(&text));
+        let mark = crate::commands::runnable_range(&text).filter(|_| !shell);
+        self.editor.set_command_mark(mark);
         out
     }
 
@@ -944,6 +964,7 @@ impl App {
             ("first-frame", self.first_frame.next_deadline()),
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
+            ("mentions", self.mentions.next_deadline(now)),
             ("find-read", self.find_read_due().then_some(now)),
             ("approval", self.countdown_deadline()),
         ]
@@ -979,6 +1000,7 @@ impl App {
         let abandoned = self.drop_abandoned();
         let counted = self.count_down(now);
         let found = self.read_for_find(now);
+        let mentions = self.mentions.tick(now);
         let woke = [
             ("transcript", transcript),
             ("edit", edit),
@@ -994,6 +1016,7 @@ impl App {
             ("abandoned", abandoned),
             ("approval", counted),
             ("find-read", found),
+            ("mentions", mentions),
             ("running", self.running),
             ("voice", self.voice_moved(now)),
         ]

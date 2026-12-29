@@ -38,7 +38,7 @@ pub mod process {
     pub use spidair_proctree::ProcessTree;
 }
 
-pub use bash::BashTool;
+pub use bash::{BashTool, UserRun, run_user};
 pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;

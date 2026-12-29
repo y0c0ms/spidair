@@ -311,30 +311,92 @@ async fn execute(
     if cancel.is_cancelled() {
         return ToolOutput::error("Command aborted");
     }
+    let timeout = args.timeout.map(Duration::from_secs_f64);
+    match run_command(&args.command, cwd, timeout, cancel, updates, progress).await {
+        Ok((out, end)) => finish(&out, end, args.timeout.unwrap_or_default()),
+        Err(why) => ToolOutput::error(why),
+    }
+}
+
+/// Runs `command` in `cwd` until it ends, its time is up or it is cancelled: its output and how it ended, or why it could not
+/// be started.
+async fn run_command(
+    command: &str,
+    cwd: &Path,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+    updates: &ToolUpdates,
+    progress: mpsc::UnboundedSender<JobProgress>,
+) -> std::result::Result<(Output, End), String> {
     if !cwd.is_dir() {
-        return ToolOutput::error(format!(
+        return Err(format!(
             "Working directory does not exist: {}\nCannot execute bash commands.",
             cwd.display()
         ));
     }
     let Some(shell) = platform::find_shell() else {
-        return ToolOutput::error("No bash shell found. Install Git for Windows or add bash to PATH.");
+        return Err("No bash shell found. Install Git for Windows or add bash to PATH.".to_owned());
     };
     updates.send(ToolOutput::default());
-    let timeout = args.timeout.map(Duration::from_secs_f64);
     // The script is removed when this returns, after the command has ended (or been killed).
-    let script = match platform::Script::write(&args.command) {
-        Ok(script) => script,
-        Err(e) => return ToolOutput::error(format!("Could not write the command script: {e}")),
-    };
-    let mut run = Run::new(updates, progress, purpose(&args.command));
-    let end = match run.go(&shell, script.path(), cwd, timeout, cancel).await {
-        Ok(end) => end,
-        Err(e) => return ToolOutput::error(format!("Could not start {}: {e}", shell.display())),
-    };
+    let script = platform::Script::write(command).map_err(|e| format!("Could not write the command script: {e}"))?;
+    let mut run = Run::new(updates, progress, purpose(command));
+    let end = run
+        .go(&shell, script.path(), cwd, timeout, cancel)
+        .await
+        .map_err(|e| format!("Could not start {}: {e}", shell.display()))?;
     run.out.finish();
     run.emit();
-    finish(&run.out, end, args.timeout.unwrap_or_default())
+    Ok((run.out, end))
+}
+
+/// How a command the user typed ended (see [`run_user`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserRun {
+    /// The merged output, or its tail when it is over the tool's limits.
+    pub output: String,
+    /// The shell's exit code; `None` when it has none (the command was stopped, or never started).
+    pub exit_code: Option<i32>,
+    /// The user stopped it.
+    pub cancelled: bool,
+    /// `output` is only the tail.
+    pub truncated: bool,
+    /// Where the whole output of a truncated run is.
+    pub full_output_path: Option<String>,
+    /// Why the whole output of a truncated run could not be saved.
+    pub full_output_error: Option<String>,
+}
+
+/// Runs a command the user typed (`!command` in the prompt) in `cwd`, with the shell, the process group and the output limits
+/// of the `bash` tool. It has no time limit and never moves to the background: `cancel` is what stops it, with everything it
+/// started. `updates` gets the output so far as it grows. The guard and the approval gate are not asked: the command is the
+/// user's own, as one typed into the Jobs tab's shell is.
+///
+/// # Errors
+/// The command could not be started; the text says why.
+pub async fn run_user(
+    command: &str,
+    cwd: &Path,
+    cancel: &CancelToken,
+    updates: &ToolUpdates,
+) -> std::result::Result<UserRun, String> {
+    // Nobody reads the reports of a job here.
+    let (progress, _) = mpsc::unbounded_channel();
+    let (out, end) = run_command(command, cwd, None, cancel, updates, progress).await?;
+    let (_, details) = out.render(None);
+    let text = |key: &str| Some(details.as_ref()?.get(key)?.as_str()?.to_owned());
+    let output = truncate_tail(&out.retained(), Limits::default()).content;
+    Ok(UserRun {
+        output: output.trim_end_matches('\n').to_owned(),
+        exit_code: match end {
+            End::Exited(code) => code,
+            End::TimedOut(_) | End::Aborted => None,
+        },
+        cancelled: end == End::Aborted,
+        truncated: out.is_truncated(),
+        full_output_path: text("fullOutputPath"),
+        full_output_error: text("fullOutputError"),
+    })
 }
 
 /// How the command ended.

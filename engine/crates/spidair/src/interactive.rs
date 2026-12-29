@@ -98,6 +98,7 @@ pub(crate) mod scope;
 mod sessions;
 mod small;
 mod trust;
+pub(crate) mod user_shell;
 mod voice_host;
 pub(crate) mod waiting;
 
@@ -283,6 +284,8 @@ pub(crate) async fn run(
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
     restart.follow_plan(wiring.plan_mode());
+    let shell: Arc<user_shell::UserShell> = Arc::default();
+    restart.follow_shell(Arc::clone(&shell));
     let restarting = Arc::clone(&restart);
     host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
@@ -442,6 +445,8 @@ pub(crate) async fn run(
             patience: cache_notice::unattended_after(&env),
         },
         mail: Arc::default(),
+        shell: Arc::clone(&shell),
+        guard: Some(wiring.guard()),
     };
     controls.mail.follow(&controls);
     controls.refresh_commands();
@@ -922,6 +927,10 @@ pub(crate) struct Controls {
     attendance: Attendance,
     /// The messages of `spidair send`.
     mail: Arc<mail::Mail>,
+    /// The user's own command that runs (`!command`, see [`user_shell`]).
+    shell: Arc<user_shell::UserShell>,
+    /// The guard that hides the secrets of the user's own commands; `None` in tests.
+    guard: Option<Arc<spidair::guard::GuardHook>>,
 }
 
 impl Controls {
@@ -1587,6 +1596,14 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
             controls.say_if_not_sent(taken, text);
         }
+        AppCommand::Shell { command, hidden } => {
+            let line = format!("{}{command}", if hidden { "!!" } else { "!" });
+            if !user_shell::run(controls, command, hidden) {
+                controls.ui.send(UiRequest::ReturnPrompt(line)).ok();
+                controls.notify(spidair_tui::app::SHELL_BUSY.to_owned(), Level::Warning);
+            }
+        }
+        AppCommand::StopShell => controls.shell.cancel(),
         AppCommand::InterruptTools => controls.agent.interrupt_tools(),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
@@ -1791,6 +1808,8 @@ async fn apply_commands(controls: Controls, commands: UnboundedReceiver<AppComma
             break;
         }
     }
+    // The relay still saves what is said now: what the user's command printed is in the session that is resumed later.
+    controls.shell.stop().await;
     controls.session
 }
 
@@ -1858,6 +1877,7 @@ mod tests {
 
     mod first_request;
     mod switches;
+    mod user_shell;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {
@@ -2418,6 +2438,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         (controls, requests)
     }
@@ -3003,6 +3025,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -3085,6 +3109,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         (controls, requests, cmd_tx, commands)
     }

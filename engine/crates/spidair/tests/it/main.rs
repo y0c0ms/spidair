@@ -84,6 +84,7 @@ mod plan_mode_pty;
 mod poison_corpus;
 mod profile_e2e;
 mod prompt_selection_pty;
+mod prompt_shell_pty;
 mod provider_switch_e2e;
 mod providers_import;
 mod pty_commands_e2e;
