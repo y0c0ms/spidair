@@ -425,10 +425,10 @@ fn marks_follow_the_change_list_and_a_folder_holding_one_shows_a_dim_mark() {
     let keep = row(&buf, 8);
     assert!(
         keep.starts_with(&format!(
-            "? {} keep.txt",
+            "+ {} keep.txt",
             icons::glyph(icons::Kind::Plain, IconMode::Nerd)
         )),
-        "{keep:?}"
+        "a new file wears the status line's + mark: {keep:?}"
     );
     assert!(keep.ends_with('U'), "untracked files carry the U letter: {keep:?}");
 }
@@ -2191,6 +2191,20 @@ fn going_to_a_folder_with_a_query_in_the_field_shows_the_folder() {
     assert_eq!((v.showing(), v.dir()), (Showing::Tree, d.path()));
 }
 
+/// The search field's keys go to what is on screen: an open roots menu closes first.
+#[test]
+fn a_search_closes_the_roots_menu() {
+    let (d, mut v) = on_d();
+    v.set_pins(vec![d.path().join("sub")]);
+    v.open_menu(Menu::Overflow);
+    let lit = v.lit.clone();
+    v.focus_search();
+    assert_eq!(v.menu, None);
+    v.on_key(typed('d'));
+    v.on_key(key(KeyCode::Enter));
+    assert_eq!(v.lit, lit, "enter opened no root");
+}
+
 #[test]
 fn esc_closes_a_menu_on_the_row_the_list_had() {
     let (d, mut v) = on_d();
@@ -2944,4 +2958,29 @@ fn a_pasted_line_end_of_a_lone_cr_is_no_part_of_the_query() {
     v.focus_search();
     assert!(v.paste_search("a.txt\r"));
     assert_eq!(v.query.text, "a.txt");
+}
+
+#[test]
+fn ctrl_u_clears_the_search_field_while_a_plain_u_is_text() {
+    let dir = tree(&[("a.txt", "hello")]);
+    let mut v = view_at(dir.path(), Vec::new());
+    v.focus_search();
+    for c in "hello".chars() {
+        v.on_key(typed(c));
+    }
+    assert_eq!(v.query.text, "hello");
+    v.on_key(typed('u'));
+    assert_eq!(v.query.text, "hellou", "a plain u is typed into the query");
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(v.query.text, "", "ctrl+u clears the query");
+    assert_eq!(
+        v.query.at, 0,
+        "and the cursor goes to its start, so the next letter is the start"
+    );
+    // A ctrl key that is no ctrl+u stays the field's own: it types nothing.
+    for c in "abc".chars() {
+        v.on_key(typed(c));
+    }
+    v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(v.query.text, "abc", "ctrl+a is not a letter typed in");
 }

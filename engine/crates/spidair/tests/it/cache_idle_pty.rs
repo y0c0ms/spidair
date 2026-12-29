@@ -78,17 +78,13 @@ fn prompt_after_idle(h: &Harness) -> crate::interactive_pty::Term {
     term.send(ENTER);
     term.wait_for("The provider cache expired");
     let screen = term.screen();
-    for answer in [
-        "Send as is",
-        "Compact first, then send",
-        "Cancel (keep the prompt in the editor)",
-    ] {
+    for answer in ["Send now", "Compact first, then send", "your text stays in the prompt"] {
         assert!(screen.contains(answer), "the answer {answer:?} is shown:\n{screen}");
     }
-    assert!(screen.contains("idle 2.0 h"), "the idle time:\n{screen}");
+    assert!(screen.contains("was 2.0 h ago"), "the idle time:\n{screen}");
     let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("(about $0.30)"),
+        flat.contains("costs about $0.30"),
         "the re-write of 50k tokens at the 1 h write price, $6/M (2x the $3 input):\n{screen}"
     );
     term

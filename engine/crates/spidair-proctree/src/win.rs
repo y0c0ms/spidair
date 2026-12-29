@@ -4,15 +4,19 @@
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, SetHandleInformation,
+};
+use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, CPINFO, GetCPInfo, MultiByteToWideChar};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -56,6 +60,51 @@ pub(crate) fn set_console_event_hold(hold: bool) -> std::io::Result<()> {
     }
 }
 
+/// Removes this process's Ctrl+C ignore (see [`crate::allow_ctrl_c`]).
+pub(crate) fn allow_ctrl_c() -> std::io::Result<()> {
+    // SAFETY: a NULL handler routine with FALSE only removes the ignore; no pointer is passed.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `bytes` read in the ANSI code page of the system.
+pub(crate) fn ansi_text(bytes: &[u8]) -> String {
+    page_text(CP_ACP, bytes)
+}
+
+/// `bytes` read in the OEM code page of the system.
+pub(crate) fn oem_text(bytes: &[u8]) -> String {
+    page_text(CP_OEMCP, bytes)
+}
+
+/// Whether both code pages of the system have one byte a character.
+pub(crate) fn single_byte_pages() -> bool {
+    [CP_ACP, CP_OEMCP].into_iter().all(|page| {
+        // SAFETY: an all-zero CPINFO is valid (plain integers).
+        let mut info: CPINFO = unsafe { zeroed() };
+        // SAFETY: `info` is a valid out pointer for the call.
+        unsafe { GetCPInfo(page, &raw mut info) != 0 && info.MaxCharSize == 1 }
+    })
+}
+
+/// `bytes` read in `page`; what the page does not have is `U+FFFD` or a control character. As `from_utf8_lossy` when the system
+/// refuses.
+fn page_text(page: u32, bytes: &[u8]) -> String {
+    let mut wide = vec![0u16; bytes.len()];
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: both pointers are valid for `len` elements, and no code page gives more UTF-16 units than it has bytes. (A length
+    // of 0 is refused by the call.)
+    let written = unsafe { MultiByteToWideChar(page, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    match usize::try_from(written) {
+        Ok(written @ 1..) => String::from_utf16_lossy(&wide[..written]),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// `CREATE_NO_WINDOW`: a `taskkill` started from a GUI or service must not flash a console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -75,6 +124,38 @@ pub(crate) fn terminate(job: &OwnedHandle) {
     let _ = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
 }
 
+/// Whether the job has a process that runs; no when the system does not say.
+pub(crate) fn has_processes(job: &OwnedHandle) -> bool {
+    // SAFETY: an all-zero JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is valid (plain integers).
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    let Ok(len) = u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()) else {
+        return false;
+    };
+    // SAFETY: `job` is a live job handle, `info` is the struct of that class and `len` its size; the last pointer may be null.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            len,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    read && info.ActiveProcesses > 0
+}
+
+/// Takes the inherit flag from the standard handles. Errors are ignored: a handle that is none has no flag to lose.
+pub(crate) fn keep_std_handles() {
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a plain call with no pointers.
+        let handle = unsafe { GetStdHandle(id) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `handle` is a standard handle of this process, which stays open; the call changes its flag only.
+            let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 /// Clears `KILL_ON_JOB_CLOSE` (the only limit we set), so processes left in the job survive its closing. Errors are
 /// ignored.
 pub(crate) fn clear_kill_on_close(job: &OwnedHandle) {
@@ -83,11 +164,7 @@ pub(crate) fn clear_kill_on_close(job: &OwnedHandle) {
 
 /// `taskkill /T /F /PID <pid>`, waited. Best effort: the process may already be gone, and the error is ignored.
 pub(crate) fn taskkill_tree(pid: u32) {
-    let exe = std::env::var_os("SystemRoot").map_or_else(
-        || PathBuf::from("taskkill"),
-        |root| PathBuf::from(root).join("System32").join("taskkill.exe"),
-    );
-    let _ = Command::new(exe)
+    let _ = Command::new(crate::system_program("taskkill.exe"))
         .args(["/T", "/F", "/PID"])
         .arg(pid.to_string())
         .stdin(Stdio::null())

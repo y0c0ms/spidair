@@ -16,6 +16,12 @@ pub(super) fn line_width(line: &Line<'_>) -> usize {
     line.spans.iter().map(|s| text::width(&s.content)).sum()
 }
 
+/// The columns of a row inside a box `width` columns wide.
+pub(super) fn inner_width(width: usize) -> usize {
+    let pad = usize::from(width > CARD_MIN_WIDTH);
+    width.saturating_sub(pad).max(4).saturating_sub(4).max(1)
+}
+
 /// `line` cut to `inner` columns, then padded with spaces to exactly `inner`.
 fn fit(line: &Line<'_>, inner: usize) -> Line<'static> {
     let mut cut = text::truncate(line, inner, "…");

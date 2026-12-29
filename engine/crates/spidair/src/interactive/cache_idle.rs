@@ -5,29 +5,16 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::AWAY_STATUS;
-use spidair_provider::{bills_input, cache_ttl, expiry_question, rewrite_cost, should_ask_before_resend};
+use spidair_provider::{bills_input, cache_ttl, expiry_reason, rewrite_cost, should_ask_before_resend};
 use spidair_types::{Message, Model};
 
 use super::money_question::{Answer, ask, compact_alone};
 use super::predicted_bust;
+use super::predicted_bust::{PROGRAM_CHOICES, RESUME_CHOICES, grouped, send_title};
 use super::{Controls, lock_state};
 use crate::cache_notice::ask_after_idle_enabled;
 use crate::config::Env;
 use crate::ext_host::log_line;
-
-/// The answers of the question, in the order the dialog shows them.
-const CHOICES: [&str; 3] = [
-    "Send as is",
-    "Compact first, then send",
-    "Cancel (keep the prompt in the editor)",
-];
-
-/// The answers when a program's message raised the question.
-const PROGRAM_CHOICES: [&str; 3] = [
-    "Send as is",
-    "Compact first, then send",
-    "Not now (it goes with my next message)",
-];
 
 /// What the prompt does, as decided from the state before it is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +146,11 @@ pub(super) async fn before_prompt(controls: &Controls, program: Option<&str>) ->
     };
     let expired = || {
         let cost = rewrite_cost(&model, context_tokens, long_retention);
-        expiry_question(idle, ttl, context_tokens, cost)
+        format!(
+            "{}\n{}",
+            send_title(cost),
+            expiry_reason(idle, ttl, &grouped(context_tokens))
+        )
     };
     match step(&facts) {
         Step::Send => true,
@@ -176,10 +167,10 @@ pub(super) async fn before_prompt(controls: &Controls, program: Option<&str>) ->
             let (question, choices) = match program {
                 // The operator did not send anything: the question says what did.
                 Some(text) => (
-                    format!("A program's message waits: {}\n{}", first_words(text), expired()),
+                    format!("{}\nA program's message waits: {}", expired(), first_words(text)),
                     &PROGRAM_CHOICES,
                 ),
-                None => (expired(), &CHOICES),
+                None => (expired(), &RESUME_CHOICES),
             };
             let answer = ask(controls, &question, choices, "it compacts first by itself").await;
             if answer != Answer::Nobody {

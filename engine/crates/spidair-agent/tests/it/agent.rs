@@ -1512,6 +1512,29 @@ async fn a_result_delivered_to_a_session_waits_until_that_session_is_open() {
     assert!(agent.is_idle(), "taken once");
 }
 
+/// A run without a session file has nothing to `/resume`: the notice must not send the user there.
+#[tokio::test(start_paused = true)]
+async fn a_job_of_an_unsaved_conversation_is_not_offered_to_resume() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 100}))]), text("ok")]);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(common::Bg)];
+    cfg.session_id = Some("a".into());
+    cfg.saved = false;
+    let sink = Arc::clone(&told);
+    cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
+    let agent = Agent::new(cfg);
+    agent.prompt(user("go")).await;
+    agent.switch_conversation(Some("b".into()), Vec::new());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let told = told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("no model gets it") && !told[0].contains("/resume"),
+        "{told:?}"
+    );
+}
+
 /// A job that ends while the host opens another session (a question may be open for minutes): no turn starts, the result waits
 /// for its session, and the user is told.
 #[tokio::test]
@@ -1832,4 +1855,43 @@ async fn what_a_running_job_reports_reaches_the_subscribers() {
         matches!(told, AgentEvent::JobProgress { job_id, last_line } if job_id == id && last_line == "compiling 3 of 9")
     );
     assert_eq!(agent.jobs()[0].status, JobStatus::Running);
+}
+
+/// The rows of the table for one job state: the session open and whether the conversation holds the job's call.
+fn assert_work_pending_rows(agent: &Agent, one: &[Message], done: bool) {
+    let sources = [Vec::new(), one.to_vec()];
+    for (session, held, want) in [
+        ("one", true, !done),
+        ("one", false, !done),
+        ("two", true, !done),
+        ("two", false, false),
+    ] {
+        agent.switch_conversation(Some(session.into()), sources[usize::from(held)].clone());
+        assert_eq!(
+            agent.work_pending(),
+            want,
+            "a {} job: session {session}, its call held {held}",
+            if done { "finished" } else { "running" }
+        );
+    }
+}
+
+/// `work_pending` is what herdr reads to leave `working`: a background job counts only while it runs and its result
+/// would join (or start) a run of the conversation now open — it was started in this session, or the conversation
+/// holds its call. Every row: whether it runs, the session open, whether the conversation holds the job's call, and
+/// whether it counts.
+#[tokio::test]
+async fn work_pending_is_a_running_job_only_where_its_result_would_go() {
+    for (ms, done) in [(60_000, false), (100, true)] {
+        let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": ms}))]), text("started")]);
+        let agent = agent(&mock);
+        agent.set_session_id(Some("one".into()));
+        agent.prompt(user("go")).await;
+        let one = agent.messages();
+        if done {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(agent.jobs()[0].status, JobStatus::Done);
+        }
+        assert_work_pending_rows(&agent, &one, done);
+    }
 }

@@ -276,22 +276,69 @@ async fn finishing_the_groups_ends_a_command_that_was_never_cancelled() {
     assert_gone(&sleeper);
 }
 
-/// What a command left running when it ended on its own is not the engine's to end.
-#[tokio::test]
-async fn finishing_the_groups_spares_what_an_ended_command_left_behind() {
-    let out = run("sleep 30 >/dev/null 2>&1 & echo $!").await;
-    let left = text(&out);
-    let left = first_line(&left);
-    spidair_tools::process::finish_group_kills();
-    std::thread::sleep(Duration::from_millis(200));
-    let runs = Path::new(&format!("/proc/{left}/stat"))
-        .exists()
-        .then(|| std::fs::read_to_string(format!("/proc/{left}/stat")).unwrap());
-    let _ = std::process::Command::new("kill").arg(left).status();
-    assert!(
-        runs.is_some_and(|stat| !stat.contains(") Z")),
-        "the left process was ended"
+/// Whether process `pid` runs (a zombie has ended).
+fn runs(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z"))
+}
+
+/// The programs that three commands left running: one for the session, one that was detached and one opened for the user.
+async fn left_programs() -> [String; 3] {
+    let dir = tempfile::tempdir().unwrap();
+    // As `xdg-open` does: the program goes on when it returns.
+    let opener = "#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $!\n";
+    std::fs::write(dir.path().join("xdg-open"), opener).unwrap();
+    let open = format!(
+        "chmod +x '{0}/xdg-open'; PATH=\"{0}:$PATH\" xdg-open a.pdf",
+        dir.path().display()
     );
+    let mut pids = Vec::new();
+    for command in [
+        "sleep 30 >/dev/null 2>&1 & echo $!",
+        "nohup sleep 30 >/dev/null 2>&1 & echo $!",
+        &open,
+    ] {
+        pids.push(first_line(&text(&run(command).await)).to_owned());
+    }
+    pids.try_into().unwrap()
+}
+
+/// `server &` ends with the engine. What was detached from it, or opened for the user, is not the engine's to end.
+#[tokio::test]
+async fn the_exit_ends_what_a_command_left_running_unless_it_was_meant_to_stay() {
+    let [session, detached, opened] = left_programs().await;
+    // A `nohup` that the command does not show: the exit is the hang-up of a terminal. It holds once the program runs.
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        "nohup sh -c 'echo up > up; exec sleep 30' >/dev/null 2>&1 &\necho $!\nuntil [ -s up ]; do sleep 0.02; done\n";
+    std::fs::write(dir.path().join("start.sh"), script).unwrap();
+    let started = run(&format!("cd '{}' && bash start.sh", dir.path().display())).await;
+    let hidden = first_line(&text(&started)).to_owned();
+    // The commands after it do not end it.
+    assert!(runs(&session));
+    spidair_tools::process::finish_group_kills();
+    assert_gone(&session);
+    std::thread::sleep(Duration::from_millis(200));
+    let kept = [&detached, &opened, &hidden].map(|pid| runs(pid));
+    for pid in [detached, opened, hidden] {
+        let _ = std::process::Command::new("kill").arg(pid).status();
+    }
+    assert_eq!(kept, [true; 3]);
+}
+
+/// A run of one prompt (`-p`) leaves nothing behind that a command detached, also when it ignores the hang-up and SIGTERM.
+#[tokio::test]
+async fn the_exit_of_a_print_run_ends_what_was_detached_too() {
+    spidair_tools::process::end_everything_at_exit();
+    let [session, detached, opened] = left_programs().await;
+    let stubborn = run("nohup bash -c 'trap \"\" TERM; sleep 30; sleep 30' >/dev/null 2>&1 & echo $!; sleep 0.3").await;
+    let stubborn = first_line(&text(&stubborn)).to_owned();
+    spidair_tools::process::finish_group_kills();
+    for pid in [&session, &detached, &stubborn] {
+        assert_gone(pid);
+    }
+    let kept = runs(&opened);
+    let _ = std::process::Command::new("kill").arg(opened).status();
+    assert!(kept, "it may hold work that is not saved");
 }
 
 /// A background job running `command`, and the first line it printed.
@@ -826,4 +873,59 @@ async fn output_that_is_no_text_at_all_is_saved_whole() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(saved.len(), 420_000);
     assert!(saved.iter().all(|b| *b == 0x80));
+}
+
+/// Runs a command as the user's own, with the partial outputs it sent.
+async fn user_run(command: &str, cancel: &CancelToken) -> (spidair_tools::UserRun, Vec<String>) {
+    let (updates, mut partials) = ToolUpdates::channel();
+    let run = spidair_tools::run_user(command, &std::env::temp_dir(), cancel, &updates).await;
+    drop(updates);
+    let mut seen = Vec::new();
+    while let Some(partial) = partials.recv().await {
+        seen.push(text(&partial));
+    }
+    (run.unwrap(), seen)
+}
+
+#[tokio::test]
+async fn a_users_command_gives_its_output_and_code_without_the_tools_words() {
+    let (run, seen) = user_run("pwd; echo err >&2; exit 3", &CancelToken::new()).await;
+    let here = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert_eq!(run.output, format!("{}\nerr", here.display()));
+    assert_eq!((run.exit_code, run.cancelled, run.truncated), (Some(3), false, false));
+    assert!(
+        seen.last().unwrap().contains("err"),
+        "the output is shown as it grows: {seen:?}"
+    );
+
+    let (silent, _) = user_run("true", &CancelToken::new()).await;
+    assert_eq!((silent.output.as_str(), silent.exit_code), ("", Some(0)));
+}
+
+#[tokio::test]
+async fn a_stopped_users_command_ends_with_everything_it_started() {
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stop.cancel();
+    });
+    let (run, _) = user_run("sleep 300 & echo $!; wait", &cancel).await;
+    assert!(run.cancelled);
+    assert_eq!(run.exit_code, None);
+    assert_gone(run.output.trim());
+}
+
+#[tokio::test]
+async fn a_long_output_of_a_users_command_is_its_tail_and_a_file_with_all_of_it() {
+    let (run, _) = user_run("seq 1 5000", &CancelToken::new()).await;
+    assert!(run.truncated);
+    assert!(
+        run.output.starts_with("3001\n") && run.output.ends_with("\n5000"),
+        "{}",
+        run.output.len()
+    );
+    let path = run.full_output_path.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 5000);
+    std::fs::remove_file(path).unwrap();
 }

@@ -563,10 +563,10 @@ fn fingerprint(todo: Option<&TodoState>, messages: &[Message]) -> String {
 /// bash tool uses, see [`shell`]), killed after `timeout_ms`. The facts [`evaluate`] reads: an exit status (or none),
 /// whether the deadline passed, the output of a failed command, and why a command could not start at all.
 async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> ConditionRun {
+    use spidair_proctree::output::decode;
     use spidair_tools::process;
-    let mut shell = shell();
+    let mut shell = shell(&condition.command);
     shell
-        .arg(&condition.command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -607,11 +607,7 @@ async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> Co
     match waited {
         Ok(output) => ConditionRun {
             exit_code: output.status.code(),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ),
+            output: format!("{}{}", decode(&output.stdout), decode(&output.stderr)),
             ..ConditionRun::default()
         },
         Err(e) => ConditionRun {
@@ -625,21 +621,23 @@ async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> Co
 /// ([`spidair_tools::process::find_shell`]: Git Bash when it is installed), so a `--until '/loop …'` condition reads the
 /// same command line a bash tool call does; `cmd /C` when Git Bash is absent (there the bash tool refuses to run at
 /// all). On unix `sh -c`, as before (the bash tool's `/bin/bash` would change what an existing condition means).
-fn shell() -> tokio::process::Command {
+fn shell(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     let shell = if let Some(bash) = spidair_tools::process::find_shell() {
         let mut shell = tokio::process::Command::new(bash);
-        shell.arg("-c");
+        shell
+            .arg("-c")
+            .arg(format!("{}\n{command}", spidair_proctree::utf8_console()));
         shell
     } else {
         let mut shell = tokio::process::Command::new("cmd");
-        shell.arg("/C");
+        shell.arg("/C").arg(command);
         shell
     };
     #[cfg(not(windows))]
     let shell = {
         let mut shell = tokio::process::Command::new("sh");
-        shell.arg("-c");
+        shell.arg("-c").arg(command);
         shell
     };
     shell
@@ -1174,6 +1172,15 @@ mod tests {
         };
         let run = run_condition(dir.path(), &slow, 0).await;
         assert_eq!(run.exit_code, Some(1), "{run:?}");
+        #[cfg(windows)]
+        {
+            let accents = Condition {
+                command: "powershell -NoProfile -Command \"Write-Output 'ação €'\"".to_owned(),
+                until: true,
+            };
+            let run = run_condition(dir.path(), &accents, 60_000).await;
+            assert_eq!(run.output.trim_end(), "ação €", "{run:?}");
+        }
         assert!(!run.timed_out, "no deadline");
     }
 

@@ -200,10 +200,11 @@ impl GitView {
                     .branches
                     .as_ref()
                     .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&name));
-                let set_upstream = !self
-                    .branches
-                    .as_ref()
-                    .is_some_and(|all| all.local.iter().any(|local| local.name == name && local.tracks));
+                let set_upstream = !self.branches.as_ref().is_some_and(|all| {
+                    all.local
+                        .iter()
+                        .any(|local| local.name == name && local.upstream_remote.is_some())
+                });
                 let question = format!("push {name} to {remote}");
                 self.ask(
                     question,

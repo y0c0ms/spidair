@@ -86,19 +86,24 @@ fn vm34_number_words() {
     assert_eq!(speech::number_words(1_000_005), "one million five");
 }
 
-// ---- Faster first audio: the first chunk of an answer ends at a clause mark after 20 characters ----
+// ---- Faster first audio: the first chunk of an answer ends at a clause mark after 12 characters ----
 
 #[test]
-fn first_chunk_ends_at_the_first_clause_mark_after_20_characters() {
+fn first_chunk_ends_at_the_first_clause_mark_after_12_characters() {
     assert_eq!(
         speech::first_chunks("Checking the failing pods in the staging namespace, then the logs."),
         ["Checking the failing pods in the staging namespace,", "then the logs."],
-        "the first comma after 20 characters ends the first chunk; the rest stays one chunk"
+        "the first comma after 12 characters ends the first chunk; the rest stays one chunk"
     );
     assert_eq!(
         speech::first_chunks("Sure, I can look at the pods in the staging namespace now."),
         ["Sure, I can look at the pods in the staging namespace now."],
-        "a comma within the first 20 characters does not split"
+        "a comma within the first 12 characters does not split"
+    );
+    assert_eq!(
+        speech::first_chunks("Two jobs ran, one for the tests and one for the song list."),
+        ["Two jobs ran,", "one for the tests and one for the song list."],
+        "as short as Agent Hub's first piece"
     );
 }
 
@@ -115,7 +120,7 @@ fn first_chunk_keeps_numbers_and_times_whole_and_splits_at_semicolons_and_colons
             "Three checks ran on the cluster today;",
             "two of them failed on staging."
         ],
-        "a semicolon after 20 characters ends the first chunk"
+        "a semicolon after 12 characters ends the first chunk"
     );
     assert_eq!(
         speech::first_chunks("Meeting notes for the release review: nothing is blocked."),

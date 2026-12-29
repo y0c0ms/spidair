@@ -219,6 +219,12 @@ impl Pages {
         (up, std::mem::take(&mut self.down))
     }
 
+    /// Whether the terminal has a picture of a page.
+    pub fn on_terminal(&self) -> bool {
+        let mut shown = self.slots.values().filter_map(|slot| slot.shown.as_ref());
+        shown.any(|picture| picture.view.on_terminal())
+    }
+
     /// Whether the screen must be cleared because a sixel picture moved.
     pub fn take_full_repaint(&mut self) -> bool {
         let mut repaint = std::mem::take(&mut self.repaint);

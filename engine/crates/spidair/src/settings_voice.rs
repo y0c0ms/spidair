@@ -222,7 +222,7 @@ fn listening_speech_and_service_rows(
             "voice.bargeInWithoutCanceller",
             "Barge-in without canceller",
             |c| c.barge_in_without_canceller,
-            "Headphones and speakers are told apart by themselves. On: an output that does not say what it is counts as headphones.",
+            "Headphones and speakers are told apart by themselves, and speakers always get the echo canceller. On: an output that does not say what it is counts as headphones when no canceller can be loaded for it.",
         ),
         // Speech (VM-37, VM-30, VM-96, VM-142, VM-64).
         speed_row(saved),
@@ -492,7 +492,7 @@ fn mode_row(saved: &Map<String, Value>) -> SettingRow {
         "Listening mode",
         RowKind::Choice(MODES.iter().map(|(text, _)| (*text).to_owned()).collect()),
         json!(value),
-        "auto, openMic: the mic listens while voice is on. pushToTalk: it starts muted, and alt+u opens and closes it. Takes effect at the next start.",
+        "auto, openMic: the mic listens while voice is on. pushToTalk: it starts muted, and alt+u opens and closes it. A change is used at once.",
         warn,
     )
 }
@@ -530,7 +530,7 @@ fn speed_row(saved: &Map<String, Value>) -> SettingRow {
             whole: false,
         },
         number_value(value),
-        "Speech speed, from 0.75 to 2.0. Saved here; voice starts at this speed at the next start.",
+        "Speech speed, from 0.75 to 2.0. A change is used at once, from the next sentence on.",
         warn,
     )
 }
@@ -725,7 +725,7 @@ fn cached_devices() -> Option<AudioDevices> {
 }
 
 /// A device row: a choice of the system default and the listed devices (Enter or right cycles them). The row saves the node
-/// name; the help gives the selected device's description. A change applies the next time voice turns on.
+/// name; the help gives the selected device's description. A change is used at once.
 fn device_row(
     saved: &Map<String, Value>,
     key: &str,
@@ -755,7 +755,7 @@ fn device_row(
         label,
         RowKind::Choice(device_choices(&list, &current)),
         json!(current),
-        &format!("{help} Enter or right cycles the devices; a change applies the next time voice turns on."),
+        &format!("{help} Enter or right cycles the devices; a change is used at once."),
         warn,
     )
 }

@@ -2,8 +2,8 @@
 source: crates/spidair-tui/src/panel/git/tests.rs
 expression: rendered
 ---
-G repo · main v  ↑2 ↓0
-CHANGES · 5 files
+G repo · main v
+2 files ready
 STAGED (2)
   A crates/spidair-tui/src/panel/git/mod.rs   +86 -0
   M …ates/spidair-tui/src/panel/side/files.rs +12 -3
@@ -15,10 +15,10 @@ UNTRACKED (2)
   U notes.md
   U crates/spidair-tui/src/panel/git/mod.rs
 ╭ Commit ──────────────────────────────────────────╮
-│                                                  │
+│message                                           │
 │                                                  │
 │[ ] amend (alt+a)   [ ] sign-off (alt+s)          │
-│2 staged · 5 changed · on main ↑2 ↓0              │
-│[ Cancel ]                             [ Commit ] │
+│c writes the message                              │
+│                            [ Commit 2 files  c ] │
 ╰──────────────────────────────────────────────────╯
-enter open · g graph · / filter · space stage · …
+b branches · g history · ? all keys

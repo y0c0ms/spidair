@@ -239,8 +239,16 @@ impl Inbox {
 #[cfg(not(unix))]
 fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
     let mut joiner = super::burst::Joiner::default();
+    let mut full = false;
     loop {
-        match gate.try_recv() {
+        // After a full burst crossterm may hold records it has taken from the console: they are read before a park, or the
+        // engine that starts next would never see them.
+        let order = if full {
+            Err(TryRecvError::Empty)
+        } else {
+            gate.try_recv()
+        };
+        match order {
             Ok(Gate::Park) => {
                 parked.send(()).ok();
                 if !wait_for_resume(gate, parked) {
@@ -252,21 +260,25 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
         }
         match event::poll(POLL) {
             Ok(true) => {}
-            Ok(false) => continue,
+            Ok(false) => {
+                full = false;
+                continue;
+            }
             Err(e) => {
                 out.send(Msg::Input(e));
                 return;
             }
         }
-        let (started, burst) = match read_burst(&mut Terminal, joiner.may_continue(Instant::now())) {
+        let burst = match read_burst(&mut Terminal, joiner.may_continue(Instant::now())) {
             Ok(read) => read,
             Err(e) => {
                 out.send(Msg::Input(e));
                 return;
             }
         };
-        let read = burst.len();
-        let events = joiner.join(burst, started, Instant::now);
+        full = burst.full;
+        let read = burst.events.len();
+        let events = joiner.join(burst.events, burst.started, Instant::now);
         super::trace::line(|| format!("burst of {read} events is {} messages", events.len()));
         for msg in events.into_iter().map(Msg::Term) {
             if !out.send(msg) {
@@ -283,6 +295,18 @@ trait Records {
     fn poll(&mut self, wait: Duration) -> io::Result<bool>;
     /// The next event, waiting for it when none is ready.
     fn read(&mut self) -> io::Result<event::Event>;
+    /// The time the waits are measured with.
+    fn now(&self) -> Instant;
+}
+
+/// One read of the terminal (see [`read_burst`]).
+#[cfg(any(not(unix), test))]
+struct Burst {
+    /// When its first event was read.
+    started: Instant,
+    events: Vec<event::Event>,
+    /// Whether it ended because it was full, not because nothing more was ready.
+    full: bool,
 }
 
 /// The terminal's events, from crossterm.
@@ -298,6 +322,10 @@ impl Records for Terminal {
     fn read(&mut self) -> io::Result<event::Event> {
         event::read()
     }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Reads one burst of terminal events: the event that woke the thread and every event that follows within
@@ -305,35 +333,48 @@ impl Records for Terminal {
 /// when the paste has been open for [`PASTE_MAX_OPEN`] or is [`PASTE_MAX_EVENTS`] long (see `burst::open_paste_is_full`). A
 /// pasted block arrives in one burst, and a typed key is a burst of its own, so a key costs a few milliseconds at most. An Enter does
 /// not hold the burst open: the keys after it are a burst of their own, and whether the Enter submits is judged by the burst's
-/// content (see `burst::Joiner`). Only soon after a paste (`after_paste`) a CR waits for its LF (`burst::LATE_LF_FOR`). Returns the instant the first event was read
-/// with the burst.
+/// content (see `burst::Joiner`). Only soon after a paste (`after_paste`) a CR waits for its LF (`burst::LATE_LF_FOR`), and a
+/// read that holds much text already waits longer for the rest of it (`burst::patience`).
 #[cfg(any(not(unix), test))]
-fn read_burst(records: &mut impl Records, after_paste: bool) -> io::Result<(Instant, Vec<event::Event>)> {
+fn read_burst(records: &mut impl Records, after_paste: bool) -> io::Result<Burst> {
     let first = records.read()?;
-    let started = Instant::now();
+    let started = records.now();
     let mut burst = vec![first];
     trace_record(&burst);
-    let mut paste_since = super::burst::paste_open_after(false, &burst).then(Instant::now);
+    let mut paste_since = super::burst::paste_open_after(false, &burst).then_some(started);
+    let mut keys = usize::from(super::burst::ends_in_press(&burst));
+    let mut waited = Duration::ZERO;
     loop {
+        let asked = records.now();
         let wait = match paste_since {
             Some(since) => {
-                let open_for = since.elapsed();
+                let open_for = asked.duration_since(since);
                 if super::burst::open_paste_is_full(open_for, burst.len()) {
-                    return Ok((started, burst));
+                    return Ok(Burst {
+                        started,
+                        events: burst,
+                        full: true,
+                    });
                 }
                 PASTE_STALL.min(super::burst::PASTE_MAX_OPEN.saturating_sub(open_for))
             }
             None if after_paste && super::burst::ends_in_cr(&burst) => super::burst::LATE_LF_FOR,
-            None => BURST_GAP,
+            None => BURST_GAP + super::burst::patience(keys, waited),
         };
         if !records.poll(wait)? {
-            return Ok((started, burst));
+            return Ok(Burst {
+                started,
+                events: burst,
+                full: false,
+            });
         }
+        waited += records.now().duration_since(asked);
         let next = records.read()?;
         burst.push(next);
         trace_record(&burst);
+        keys += usize::from(super::burst::ends_in_press(&burst));
         let open = super::burst::paste_open_after(paste_since.is_some(), &burst);
-        paste_since = open.then(|| paste_since.unwrap_or_else(Instant::now));
+        paste_since = open.then(|| paste_since.unwrap_or_else(|| records.now()));
     }
 }
 
@@ -612,6 +653,7 @@ mod read_burst_tests {
     /// passes it, nothing sleeps.
     struct Script {
         events: VecDeque<(Duration, Event)>,
+        start: Instant,
         clock: Duration,
     }
 
@@ -619,6 +661,7 @@ mod read_burst_tests {
         fn new(events: VecDeque<(Duration, Event)>) -> Self {
             Self {
                 events,
+                start: Instant::now(),
                 clock: Duration::ZERO,
             }
         }
@@ -643,6 +686,10 @@ mod read_burst_tests {
                 .ok_or_else(|| io::Error::other("the script is over"))?;
             self.clock += gap;
             Ok(event)
+        }
+
+        fn now(&self) -> Instant {
+            self.start + self.clock
         }
     }
 
@@ -672,7 +719,7 @@ mod read_burst_tests {
     fn reads(mut script: Script) -> Vec<Vec<Event>> {
         let mut bursts = Vec::new();
         while !script.events.is_empty() {
-            bursts.push(read_burst(&mut script, false).unwrap().1);
+            bursts.push(read_burst(&mut script, false).unwrap().events);
         }
         bursts
     }
@@ -691,8 +738,8 @@ mod read_burst_tests {
         assert_eq!(bursts[1], enter, "the Enter is keys, and submits");
     }
 
-    /// A 64 KB unbracketed paste split into four pieces by pauses (no line end anywhere) is four reads of text keys: none of
-    /// them is a paste or an Enter, so nothing is sent before a line end comes.
+    /// A 64 KB unbracketed paste split into four pieces by pauses (no line end anywhere) is four pastes: none of them has an Enter key,
+    /// so nothing is sent.
     #[test]
     fn a_split_unbracketed_flood_sends_nothing_before_its_line_end() {
         let piece = "x".repeat(16 * 1024);
@@ -702,20 +749,8 @@ mod read_burst_tests {
         }
         let bursts = reads(Script::new(records));
         assert_eq!(bursts.len(), 4, "each piece is its own read");
-        for events in bursts.iter().map(|burst| burst::events(burst, false)) {
-            assert!(
-                events.iter().all(|event| !matches!(
-                    event,
-                    Event::Paste(_)
-                        | Event::Key(KeyEvent {
-                            code: KeyCode::Enter,
-                            kind: KeyEventKind::Press,
-                            ..
-                        })
-                )),
-                "a piece sends nothing: {} events",
-                events.len()
-            );
+        for burst in &bursts {
+            assert_eq!(burst::events(burst, false), [Event::Paste(piece.clone())]);
         }
     }
 
@@ -754,15 +789,14 @@ mod read_burst_tests {
 
     /// What the editor holds after the script's reads went through the reader and its [`burst::Joiner`].
     fn typed_into_the_editor(records: VecDeque<(Duration, Event)>) -> String {
-        let start = Instant::now();
         let mut script = Script::new(records);
         let mut joiner = burst::Joiner::default();
         let mut text = String::new();
         while let Some((gap, _)) = script.events.front_mut() {
             script.clock += std::mem::take(gap);
-            let started = start + script.clock;
-            let read = read_burst(&mut script, joiner.may_continue(started)).unwrap().1;
-            let events = joiner.join(read, started, || start + script.clock);
+            let after_paste = joiner.may_continue(script.now());
+            let read = read_burst(&mut script, after_paste).unwrap();
+            let events = joiner.join(read.events, read.started, || script.now());
             text.extend(events.into_iter().map(in_the_editor));
         }
         text
@@ -870,6 +904,66 @@ mod read_burst_tests {
         let cr = expected.replace('\n', "\r");
         wrong.extend(wrong_cuts(&cr, 0..cr.len(), &CUT_GAPS[..2], expected));
         assert!(wrong.is_empty(), "{} wrong cuts:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A long paste is one read when its sender stalls in it, wherever that is: the reader is faster than what sends the paste, and
+    /// two reads would be two pastes in the prompt.
+    #[test]
+    fn a_long_paste_whose_sender_stalls_is_one_read() {
+        let paste = format!("{}\r\n", "y".repeat(78)).repeat(100);
+        for cut in [1000, 4097, 8159, 9999] {
+            let mut records = conpty_records(&paste, Duration::ZERO);
+            for later in 0..5 {
+                records[cut + later * 1000].0 = Duration::from_millis(60);
+            }
+            assert_eq!(reads(Script::new(records)).len(), 1, "stalls from record {cut} on");
+        }
+    }
+
+    /// The wait goes by the keys pressed: 40 characters are waited for 15 ms, so a program that sends a prompt and 20 ms later its
+    /// Enter sends the prompt.
+    #[test]
+    fn an_enter_sent_shortly_after_a_text_is_its_own_read() {
+        let reads_with = |gap| {
+            let mut records = conpty_records(&"y".repeat(40), Duration::ZERO);
+            records.extend(conpty_records("\r", Duration::from_millis(gap)));
+            reads(Script::new(records)).len()
+        };
+        assert_eq!((reads_with(14), reads_with(20)), (1, 2));
+    }
+
+    /// The longer wait of a long read is no endless one: a key held down after it, one press every 33 ms, is applied within a second
+    /// or so and not only when it is let go. What is typed is not waited for at all.
+    #[test]
+    fn a_key_held_after_a_long_paste_is_not_held_back() {
+        let mut records = conpty_records(&"y".repeat(10_000), Duration::ZERO);
+        for _ in 0..300 {
+            records.extend(conpty_records("x", Duration::from_millis(33)));
+        }
+        let mut script = Script::new(records);
+        read_burst(&mut script, false).unwrap();
+        assert!(
+            script.clock < Duration::from_millis(1200),
+            "read for {:?}",
+            script.clock
+        );
+        let next = script.clock;
+        read_burst(&mut script, false).unwrap();
+        assert!(script.clock < next + Duration::from_millis(50), "the next key alone");
+    }
+
+    /// A paste that stays open too long ends as a full read: the reader then goes on reading before it lets go of the terminal.
+    #[test]
+    fn an_open_paste_that_does_not_end_is_a_full_read() {
+        let mut records = conpty_records("\x1b[200~", Duration::ZERO);
+        for _ in 0..40 {
+            records.extend(conpty_records("x", Duration::from_millis(400)));
+        }
+        let mut script = Script::new(records);
+        let read = read_burst(&mut script, false).unwrap();
+        assert!(read.full && !script.events.is_empty());
+        let typed = read_burst(&mut Script::new(conpty_records("x", Duration::ZERO)), false).unwrap();
+        assert!(!typed.full, "nothing more was ready");
     }
 
     /// Keys typed 40 ms apart are one read each.

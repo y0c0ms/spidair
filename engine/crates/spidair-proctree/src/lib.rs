@@ -13,6 +13,8 @@
 #[expect(unsafe_code, reason = "Win32 Job Object FFI, confined to this module")]
 mod win;
 
+/// The text of what a program printed, on Windows also in the code pages of the system.
+pub mod output;
 /// CPU, memory and GPU use of a process tree (the Jobs tab samples its rows with it; the `/proc` reader is Linux only).
 pub mod usage;
 
@@ -45,6 +47,44 @@ pub fn pid_alive(pid: u32) -> bool {
         Ok(()) | Err(nix::errno::Errno::EPERM) => true,
         Err(_) => false,
     }
+}
+
+/// Keeps this process's standard handles to itself: a parent that gave it a pipe made the handle one that every child
+/// inherits, also a child with streams of its own. A program left in the background then held the pipe open, and whoever read
+/// it waited for that program. A child that is meant to have them (`Stdio::inherit`) still gets them. Call it at the start of
+/// `main`. Elsewhere there is nothing to do: a child has the streams it is given.
+pub fn keep_std_handles() {
+    #[cfg(windows)]
+    win::keep_std_handles();
+}
+
+/// What a bash command line on Windows starts with so that the programs it runs print UTF-8: it sets the code page of the
+/// console they share. Windows PowerShell, `cmd` and most console tools print in that code page, 850 in western Europe, which
+/// has no `€`. Give the command a console of its own (`CREATE_NO_WINDOW`), or the user's terminal is changed.
+#[cfg(windows)]
+pub fn utf8_console() -> String {
+    format!(
+        "'{}' 65001 >/dev/null 2>&1",
+        system_program("chcp.com").replace('\\', "/")
+    )
+}
+
+/// [`utf8_console`] for a `cmd` command line.
+#[cfg(windows)]
+pub fn utf8_console_cmd() -> String {
+    format!("\"{}\" 65001 >nul 2>&1", system_program("chcp.com"))
+}
+
+/// The path of `name` in `System32`, whatever `PATH` says.
+#[cfg(windows)]
+fn system_program(name: &str) -> String {
+    std::env::var_os("SystemRoot").map_or_else(
+        || name.to_owned(),
+        |root| {
+            let path = std::path::PathBuf::from(root).join("System32").join(name);
+            path.to_string_lossy().into_owned()
+        },
+    )
 }
 
 /// Reads the environment variable `key` and removes it from this process's environment, so the children this process
@@ -128,6 +168,18 @@ impl Drop for ConsoleEventHold {
     fn drop(&mut self) {
         let _ = win::set_console_event_hold(false);
     }
+}
+
+/// Removes this process's Ctrl+C ignore, so that a shell it starts from now on can interrupt its jobs. Windows hands the
+/// ignore down to every child: a spidair started by a program that ignores Ctrl+C, or with `CREATE_NEW_PROCESS_GROUP` (which
+/// sets it), gives it to its shell, and the shell and its jobs then never see a `^C`. Unix needs none of this: portable-pty
+/// resets the signals of the shell it starts.
+///
+/// # Errors
+/// `SetConsoleCtrlHandler` fails.
+#[cfg(windows)]
+pub fn allow_ctrl_c() -> std::io::Result<()> {
+    win::allow_ctrl_c()
 }
 
 /// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
@@ -497,6 +549,11 @@ impl ProcessTree {
         if let Some(job) = &self.job {
             win::terminate(job);
         }
+    }
+
+    /// Whether a process of the tree still runs. Without a job nobody knows: no.
+    pub fn is_running(&self) -> bool {
+        self.job.as_ref().is_some_and(win::has_processes)
     }
 
     /// The child ended on its own. Clears `KILL_ON_JOB_CLOSE`, so processes it left behind keep running, as they do

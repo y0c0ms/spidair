@@ -9,16 +9,18 @@ use crate::capture::{FrontEnd, LATENCY};
 use crate::clients::{Endpoint, Stt, synthesize_timed, tts_event};
 use crate::dsp::{FRAME, db, resample_tts_to_capture, s16_le_to_f32, samples_of_ms, tone};
 use crate::echo_path::EchoPath;
+use crate::endpoint::{answer_sent_to_stt, sent_to_stt};
 use crate::gate::HalfDuplex;
 use crate::gen_queue::PlayQueue;
 use crate::live;
 use crate::mode::{self, Mode, Platform};
+use crate::phrases;
 use crate::protocol::{Command, Event, Open};
 use crate::rig::Synth;
 use crate::route;
 use crate::silero::{self, Detector};
-use crate::speak_queue::{Audio, Next, Request, SpeakQueue};
-use crate::transcribe::{Done, Turn};
+use crate::speak_queue::{Audio, Next, Request, SpeakQueue, WARM_UP};
+use crate::transcribe::{Done, Turn, asleep};
 use crate::vad::{Decision, Segmenter, ms_of};
 use spidair_voice::AecState;
 use spidair_voice::barge::{Action, Barge};
@@ -32,6 +34,17 @@ use std::time::{Duration, Instant};
 const DEVICES_SETTLE: Duration = Duration::from_millis(300);
 /// A playback tool that fails again this soon after it was reopened is a fault to report, not a device that went.
 const OUTPUT_RETRY: Duration = Duration::from_secs(5);
+/// The sound of a reply on speakers, in samples, that a canceller just loaded gets before the mic is opened over it (8 s).
+/// Until then it leaves enough of the reply to be taken for a voice: in a simulated room, 16 of 16 runs heard the reply as the
+/// mic opened after 1.5 s, and 12 of 16 after 4 s (2026-12-28). It is once for each time voice or the output is switched on,
+/// not for each reply.
+const CONVERGE: u64 = 128_000;
+/// An utterance that starts this long after a reply, in samples (10 s), may be a one-word answer to it.
+const ANSWER_WITHIN: u64 = 160_000;
+/// A speech service that was asked nothing for this long takes seconds for its next sentence.
+const TTS_COLD: Duration = Duration::from_secs(60);
+/// How long the room sounds after the last sample of a reply, in samples (300 ms).
+const ROOM_TAIL: u64 = 4_800;
 /// The generation id that is not a generation: a stop or a play of it is refused with an error (review finding 7). The
 /// probe's tone is not a generation at all: it has a lane of its own in the queue.
 const RESERVED_GEN: u64 = u64::MAX;
@@ -153,8 +166,23 @@ pub(crate) struct Session {
     shut: u8,
     /// `voice.bargeIn`.
     barge_allowed: bool,
-    /// `voice.bargeInWithoutCanceller`: an output that does not say what it is counts as headphones.
+    /// `voice.bargeInWithoutCanceller`: an output that does not say what it is, and for which no canceller can be loaded,
+    /// counts as headphones.
     unknown_is_headphones: bool,
+    /// Samples of reply a canceller just loaded still gets with the mic closed.
+    converging: u64,
+    /// The user spoke over the reply: the playback waits until it is known whether it was meant.
+    held: bool,
+    /// Until when the room sounds of the reply.
+    sounds_until: u64,
+    /// The last frame a reply played in.
+    replied: Option<u64>,
+    /// Where the engine's own phrases are kept, and the speech service's name for them.
+    phrase_dir: Option<PathBuf>,
+    tts_name: String,
+    /// The voice asked for last, to wake the speech service with, and when it was asked.
+    tts_voice: Option<(String, f64)>,
+    tts_asked: Option<Instant>,
     /// The half-duplex gate as last reported (a `gate` notice goes out when it changes).
     gate_closed: bool,
     sink_name: String,
@@ -205,7 +233,7 @@ pub(crate) struct Session {
 }
 
 /// The speech-to-text service `open` names, with its fallback.
-fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
+pub(crate) fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
     let main = open.stt_url.as_deref().and_then(|url| Endpoint::parse(url).ok())?;
     let fallback = open
         .stt_fallback_url
@@ -217,7 +245,9 @@ fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
 impl Session {
     /// Opens the rig for `open`: starts the mic clock (when a clip is named) and emits `ready`.
     pub(crate) fn open(open: &Open, tx: Sender<Msg>) -> Self {
-        let headphones = open.barge_in_without_canceller == Some(true);
+        // In the rig the setting says what the output is; a live session looks at the device (`apply_route`).
+        let setting = open.barge_in_without_canceller == Some(true);
+        let headphones = setting && open.mic_file.is_some();
         let stt = speech_to_text(open);
         let mut session = Self {
             tx: tx.clone(),
@@ -234,7 +264,15 @@ impl Session {
             repair: Repair::default(),
             shut: 0,
             barge_allowed: open.barge_in.unwrap_or(true),
-            unknown_is_headphones: headphones,
+            unknown_is_headphones: setting,
+            converging: 0,
+            held: false,
+            sounds_until: 0,
+            replied: None,
+            phrase_dir: open.phrase_dir.as_deref().map(PathBuf::from),
+            tts_name: open.tts_url.clone().unwrap_or_default(),
+            tts_voice: None,
+            tts_asked: None,
             gate_closed: false,
             sink_name: open.sink.clone().unwrap_or_else(|| DEFAULT_SINK.into()),
             linked: open.reference_map.as_deref().unwrap_or("aux") == "aux",
@@ -276,27 +314,53 @@ impl Session {
             word_ends: std::collections::HashMap::new(),
             keep_alive_tick: 0,
         };
-        session.barge.voice_on(0);
+        session.start(open, tx);
+        session
+    }
+
+    /// The detector, the start-up checks and the devices (or the rig's clip) of a new session.
+    fn start(&mut self, open: &Open, tx: Sender<Msg>) {
+        self.barge.voice_on(0);
         match Detector::new() {
-            Ok(detector) => session.detector = Some(detector),
+            Ok(detector) => self.detector = Some(detector),
             Err(detail) => emit(&Event::Error {
                 kind: "vad_unavailable".into(),
                 detail,
             }),
         }
-        session.turn.start_vocab_check();
+        self.turn.start_vocab_check();
         match open.mic_file.as_deref() {
             Some(path) => {
-                session.apply_mode();
+                self.apply_mode();
                 super::mic::spawn(PathBuf::from(path), tx);
-                session.mic_live = true;
+                self.mic_live = true;
             }
-            None => session.open_live(),
+            None => self.open_live(),
         }
         // The keep-alive starts the sink at open: a sink that opened SUSPENDED is running before any probe (F2).
-        session.keep_alive();
-        session.report_ready();
-        session
+        self.keep_alive();
+        self.report_ready();
+    }
+
+    /// The settings changed while voice is on: takes over the services, the silence, the barge-in and the devices of `open`.
+    /// What is queued and playing goes on.
+    pub(crate) fn configure(&mut self, open: &Open, now: Instant) {
+        self.turn.set_service(speech_to_text(open));
+        self.tts = open.tts_url.as_deref().and_then(|url| Endpoint::parse(url).ok());
+        self.tts_name = open.tts_url.clone().unwrap_or_default();
+        self.segmenter.set_silence(open.silence_ms);
+        self.barge_allowed = open.barge_in.unwrap_or(true);
+        let setting = open.barge_in_without_canceller == Some(true);
+        let moved = (&self.named_input, &self.named_output, self.unknown_is_headphones)
+            != (&open.device_in, &open.device_out, setting);
+        self.unknown_is_headphones = setting;
+        self.named_input.clone_from(&open.device_in);
+        self.named_output.clone_from(&open.device_out);
+        if self.live && moved {
+            self.reopen(now);
+        } else {
+            self.arm_barge();
+        }
     }
 
     /// The live session's devices. With `pactl` the route follows the output device (see [`route`]); without it the
@@ -362,6 +426,7 @@ impl Session {
 
     /// A device event came: the route is looked at again shortly (a change comes as several events).
     pub(crate) fn devices_changed(&mut self, now: Instant) {
+        // Until it is known what plays now, the mic is not trusted to be out of its hearing (see `trusted`).
         self.devices_due.get_or_insert(now + DEVICES_SETTLE);
     }
 
@@ -453,9 +518,7 @@ impl Session {
         let was_lost = self.route.as_ref().is_some_and(|r| r.sink.is_none());
         self.close_devices();
         let cancelled = match (&next.source, &next.sink) {
-            (Some(source), Some(sink)) if next.needs_canceller(self.unknown_is_headphones) => {
-                route::Canceller::load(source, sink)
-            }
+            (Some(source), Some(sink)) if next.needs_canceller() => route::Canceller::load(source, sink),
             _ => None,
         };
         let source = cancelled
@@ -467,7 +530,6 @@ impl Session {
         if let Some(sink) = sink.as_deref() {
             self.open_output(Some(sink));
         }
-        self.apply_route(&next, cancelled.is_some());
         if next.sink.is_none() {
             emit(&Event::Device {
                 event: "output_lost".into(),
@@ -490,6 +552,8 @@ impl Session {
                 ),
             });
         }
+        // After the output's own notice: this one may say that the mic is closed while a reply plays.
+        self.apply_route(&next, cancelled.is_some());
         self.canceller_module = cancelled;
         self.route = Some(next);
         true
@@ -497,29 +561,37 @@ impl Session {
 
     /// The canceller and barge-in state for a new route.
     fn apply_route(&mut self, next: &route::Route, cancelled: bool) {
-        self.headphones = next.sink.is_some() && !next.needs_canceller(self.unknown_is_headphones);
+        self.headphones = !cancelled && next.is_out_of_hearing(self.unknown_is_headphones);
         self.aec = if cancelled { Aec::Ok } else { Aec::Missing };
-        let now = ms_of(self.timeline);
-        self.barge = Barge::new(self.barge_allowed).without_canceller(self.headphones);
-        self.barge.voice_on(now);
-        if cancelled {
-            let _ = self.barge.probe_result(AecState::Ok, now);
-        }
-        if let Some(generation) = self.playing_gen {
-            self.barge.playback_started(generation);
-        }
+        self.converging = if cancelled { CONVERGE } else { 0 };
+        self.arm_barge();
         if next.sink.is_some() {
             self.apply_mode();
             self.report_ready();
         }
     }
 
-    /// The echo canceller let the reply through: it is not trusted until the output changes.
+    /// The barge-in rule for the settings and the canceller as they are now.
+    fn arm_barge(&mut self) {
+        let now = ms_of(self.timeline);
+        self.barge = Barge::new(self.barge_allowed).without_canceller(self.headphones);
+        self.barge.voice_on(now);
+        if self.aec == Aec::Ok {
+            let _ = self.barge.probe_result(AecState::Ok, now);
+        }
+        if let Some(generation) = self.playing_gen {
+            self.barge.playback_started(generation);
+        }
+    }
+
+    /// The mic heard the reply: neither the echo canceller nor the headphones are trusted until the output changes.
     fn distrust_canceller(&mut self) {
-        if self.aec != Aec::Ok {
+        if self.aec != Aec::Ok && !self.headphones {
             return;
         }
         self.aec = Aec::Failed;
+        self.headphones = false;
+        self.arm_barge();
         if self
             .barge
             .probe_result(AecState::Failed, ms_of(self.timeline))
@@ -607,10 +679,18 @@ impl Session {
                 text,
                 voice,
                 speed,
-            } => self.speak(generation, text, voice, speed),
+                ahead,
+            } => self.speak(Request {
+                generation: Some(generation),
+                text,
+                voice,
+                speed,
+                ahead,
+            }),
             Command::Probe { tone_ms } => self.start_probe(tone_ms),
             Command::Play { generation, pcm_ref } => self.play(generation, &pcm_ref),
             Command::Stop { generation } => self.stop(generation),
+            Command::Hold { on } => self.hold(on),
             Command::Gate { on } => self.switches.gate = on,
             Command::Prepare { texts, voice, speed } => self.prepare(texts, &voice, speed),
             Command::DistrustCanceller => self.distrust_canceller(),
@@ -624,7 +704,8 @@ impl Session {
                 );
                 self.suspend();
             }
-            Command::Open(_) | Command::Close => {}
+            // The helper's own.
+            Command::Open(_) | Command::Configure(_) | Command::Dictate { .. } | Command::Discard | Command::Close => {}
         }
     }
 
@@ -639,14 +720,20 @@ impl Session {
             });
         }
         self.keep_alive_tick(base);
-        // With the named output gone, nothing is taken: the speech goes on where it was once the device is back.
-        let taken = if self.output_lost() {
+        // With the named output gone, or the playback held, nothing is taken: the speech goes on where it was afterwards.
+        let held = self.held && self.playing_gen.is_some();
+        let taken = if held || self.output_lost() {
             crate::gen_queue::Taken::silence(FRAME)
         } else {
             self.queue.take(FRAME)
         };
-        let speaking = taken.speaking;
-        self.track_playback(speaking, base);
+        if !held {
+            self.track_playback(taken.speaking, base);
+        }
+        if self.playing_gen.is_some() {
+            self.replied = Some(base);
+        }
+        let taken_speaks = taken.speaking.is_some();
         let reference = taken.samples;
         if let Some(output) = &self.output {
             output.write(&reference);
@@ -687,7 +774,11 @@ impl Session {
         // The front end runs on the canceller's residual; its output is delayed by LATENCY, so its frame starts there.
         let fe = self.front.process(&out);
         let start = base.saturating_sub(LATENCY as u64);
-        let gated = self.half.closed(ms_of(base), self.aec == Aec::Ok || self.headphones);
+        let gated = self.half.closed(ms_of(base), self.trusted());
+        if taken_speaks {
+            self.sounds_until = base + FRAME as u64 + ROOM_TAIL;
+            self.converging = self.converging.saturating_sub(FRAME as u64);
+        }
         if gated != self.gate_closed {
             self.gate_closed = gated;
             emit(&Event::Notice {
@@ -702,6 +793,24 @@ impl Session {
         self.hear(&fe, start, forwarded, voiced);
         self.timeline = base + FRAME as u64;
         self.finish_probe();
+    }
+
+    /// Whether the mic may be open over a reply: it does not hear the output, or the canceller takes the output away.
+    fn trusted(&self) -> bool {
+        // Headphones that are being pulled out are speakers by now: the reply plays on, and nobody has looked yet.
+        self.aec == Aec::Ok && self.converging == 0 || self.headphones && self.devices_due.is_none()
+    }
+
+    /// The playback waits (`on`), or goes on from where it was: then what interrupted it was not the user, who may still
+    /// do so.
+    fn hold(&mut self, on: bool) {
+        if self.held
+            && !on
+            && let Some(generation) = self.playing_gen
+        {
+            self.barge.playback_resumed(generation);
+        }
+        self.held = on;
     }
 
     /// Whether the user closed the mic for the audio the front end gives now: muted, gated, or the talk key up.
@@ -725,13 +834,33 @@ impl Session {
             return;
         }
         if forwarded {
-            self.turn.push(fe, start, voiced);
+            // Headphones are out of the mic's hearing: nothing said over them is an echo.
+            let alone = start >= self.sounds_until || self.headphones;
+            self.turn.push(fe, start, voiced, alone);
         } else {
             self.turn.forget();
         }
         if let Some(decision) = self.segment(start, forwarded, voiced) {
             self.decided(decision, start + FRAME as u64);
         }
+        self.listen_ahead(start + FRAME as u64);
+    }
+
+    /// In a pause the words so far are recognised, and how they sound says how long the pause may last.
+    fn listen_ahead(&mut self, now: u64) {
+        match self.segmenter.paused(now) {
+            Some(voiced_ms) if sent_to_stt(voiced_ms) || self.answers(now) && answer_sent_to_stt(voiced_ms) => {
+                self.turn.pause();
+            }
+            Some(_) => {}
+            None => self.turn.go_on(),
+        }
+        self.segmenter.sounds(self.turn.over());
+    }
+
+    /// Whether an utterance now may be an answer to a reply.
+    fn answers(&self, now: u64) -> bool {
+        self.replied.is_some_and(|at| now.saturating_sub(at) < ANSWER_WITHIN)
     }
 
     /// The segmenter's step for one frame that starts at `start`. A frame that is not forwarded (gate, mute, push to talk
@@ -812,9 +941,32 @@ impl Session {
     fn decided(&mut self, decision: Decision, now: u64) {
         report_decision(decision);
         match decision {
-            Decision::Start { onset } => self.turn.start(onset, now),
-            Decision::End { voiced_ms, .. } => self.turn.end(voiced_ms),
+            Decision::Start { onset } => {
+                self.turn.start(onset, now);
+                self.wake_speech(Instant::now());
+            }
+            Decision::End { voiced_ms, .. } => {
+                for event in self.turn.end(voiced_ms, self.answers(now)) {
+                    emit(&event);
+                }
+            }
         }
+    }
+
+    /// A speech service that was idle is woken while the user still speaks, so that the answer does not wait for it.
+    fn wake_speech(&mut self, now: Instant) {
+        let cold = asleep(self.tts_asked, now, TTS_COLD);
+        let Some((voice, speed)) = self.tts_voice.clone().filter(|_| cold && self.speech.is_idle()) else {
+            return;
+        };
+        self.speech.push(Request {
+            generation: None,
+            text: WARM_UP.to_owned(),
+            voice,
+            speed,
+            ahead: false,
+        });
+        self.synthesise();
     }
 
     /// A speech-to-text answer from its thread: its events go out in order.
@@ -925,7 +1077,8 @@ impl Session {
     /// `speak`: the sentence joins the synthesis queue; its PCM comes back as `Msg::Synth`, and the main loop queues it
     /// for playback. Without a speech service the request is refused with a `tts_down` error. Every sentence gets its
     /// `played`, also one that cannot be played: the host waits for it.
-    fn speak(&mut self, generation: u64, text: String, voice: String, speed: f64) {
+    fn speak(&mut self, request: Request) {
+        let Some(generation) = request.generation else { return };
         if self.tts.is_none() {
             emit(&Event::Error {
                 kind: "tts_down".into(),
@@ -938,27 +1091,36 @@ impl Session {
             self.report_played(generation, "no_output");
             return;
         }
-        self.speech.push(Request {
-            generation: Some(generation),
-            text,
-            voice,
-            speed,
-        });
+        self.tts_voice = Some((request.voice.clone(), request.speed));
+        self.speech.push(request);
         self.synthesise();
     }
 
-    /// `prepare`: the phrases are rendered when nothing else waits, and kept.
+    /// `prepare`: the phrases are rendered when nothing else waits, and kept, also for the next start.
     fn prepare(&mut self, texts: Vec<String>, voice: &str, speed: f64) {
         if self.tts.is_none() {
             return;
         }
+        self.tts_voice = Some((voice.to_owned(), speed));
         for text in texts {
-            self.speech.push(Request {
+            let request = Request {
                 generation: None,
                 text,
                 voice: voice.to_owned(),
                 speed,
-            });
+                ahead: false,
+            };
+            let kept = self
+                .phrase_dir
+                .as_deref()
+                .and_then(|dir| phrases::load(dir, &self.tts_name, &request));
+            match kept {
+                Some(audio) => {
+                    self.speech.keep(&request, audio);
+                    phrase_ready(&request);
+                }
+                None => self.speech.push(request),
+            }
         }
         self.synthesise();
     }
@@ -968,7 +1130,11 @@ impl Session {
         while let Some(next) = self.speech.next() {
             match next {
                 Next::Play(generation, audio) => self.queue_audio(generation, audio),
-                Next::Ask(request) => self.request(request),
+                Next::Ask(request) => {
+                    self.tts_asked = Some(Instant::now());
+                    self.request(request);
+                }
+                Next::Skip(generation) => self.report_played(generation, "not_ready"),
             }
         }
     }
@@ -1019,6 +1185,14 @@ impl Session {
             }
         };
         self.speech.done(&request, audio.as_ref());
+        if let (None, Some(audio)) = (request.generation, &audio)
+            && request.text != WARM_UP
+        {
+            if let Some(dir) = &self.phrase_dir {
+                phrases::save(dir, &self.tts_name, &request, audio);
+            }
+            phrase_ready(&request);
+        }
         match (request.generation, audio) {
             (Some(generation), Some(audio)) => self.queue_audio(generation, audio),
             (Some(generation), None) => self.report_played(generation, "failed"),
@@ -1191,6 +1365,14 @@ impl Session {
             shut: 0,
             barge_allowed: true,
             unknown_is_headphones: false,
+            converging: 0,
+            held: false,
+            sounds_until: 0,
+            replied: None,
+            phrase_dir: None,
+            tts_name: String::new(),
+            tts_voice: None,
+            tts_asked: None,
             gate_closed: false,
             sink_name: DEFAULT_SINK.into(),
             linked: true,
@@ -1235,6 +1417,14 @@ fn ask(endpoint: Endpoint, request: Request, tx: Sender<Msg>) {
             elapsed: started.elapsed(),
             result,
         }));
+    });
+}
+
+/// Tells the host that a phrase of `prepare` plays without a wait.
+fn phrase_ready(request: &Request) {
+    emit(&Event::Notice {
+        kind: "phrase_ready".into(),
+        detail: request.text.clone(),
     });
 }
 

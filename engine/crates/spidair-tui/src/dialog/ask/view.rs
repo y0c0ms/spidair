@@ -25,7 +25,6 @@ const CHECKED: &str = "[✔] ";
 const UNCHECKED: &str = "[ ] ";
 const CONFIRMED: &str = " ✔";
 pub(super) const NUMBER_SEPARATOR: &str = ". ";
-const SEPARATOR: &str = " · ";
 
 /// Lines of a laid-out part: the lines, the clickable lines (relative row) and the cursor (relative column, row).
 #[derive(Debug, Default)]
@@ -134,9 +133,9 @@ pub(super) fn highlight(theme: &Theme) -> Style {
     theme.bg(Token::SelectedBg).patch(theme.fg(Token::Text))
 }
 
-/// Dim text joined with the separator: the key hints.
-pub(super) fn hint_line(parts: &[&str], theme: &Theme) -> Line<'static> {
-    Line::styled(parts.join(SEPARATOR), theme.fg(Token::Dim))
+/// The key hints, drawn as the other dialogs draw theirs.
+pub(super) fn hint_line(parts: &[(&'static str, &'static str)], theme: &Theme) -> Line<'static> {
+    crate::dialog::hints(parts, theme)
 }
 
 /// The checkbox of a multi-select row.
@@ -428,17 +427,17 @@ impl AskDialog {
 
     fn question_hints(&self, question: &Question, theme: &Theme) -> Line<'static> {
         let typing = self.on_other();
-        let mut parts = vec!["Enter to select", "↑/↓ to navigate"];
+        let mut parts = vec![("↑↓", "navigate"), ("enter", "select")];
         if question.multi_select {
-            parts.push("Space to toggle");
+            parts.push(("space", "toggle"));
         }
         if self.multi_question() {
-            parts.push("Tab to switch questions");
+            parts.push(("tab", "next question"));
         }
         if typing {
-            parts.push("Ctrl+U to clear");
+            parts.push(("ctrl+u", "clear"));
         }
-        parts.push("Esc to cancel");
+        parts.push(("esc", "cancel"));
         hint_line(&parts, theme)
     }
 }

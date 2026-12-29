@@ -65,6 +65,9 @@ fn alt_four_in_a_clean_repository_shows_the_branch_line() {
         screen.contains(&format!("· {branch}")),
         "the branch line names {branch}:\n{screen}"
     );
-    assert!(screen.contains("STAGED"), "the STAGED header:\n{screen}");
+    assert!(
+        screen.contains("branch is only on this PC"),
+        "the state in words:\n{screen}"
+    );
     term.quit();
 }

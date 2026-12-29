@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use spidair_types::{AgentEvent, ThinkingLevel};
 use tokio::sync::oneshot;
 
 use super::ApprovalId;
+use super::user_shell::ShellUpdate;
 use crate::boot::welcome_data::Recent;
 use crate::commands::{CommandData, SwarmMode};
 use crate::footer::FooterData;
@@ -49,6 +51,16 @@ pub enum AppCommand {
     /// The messages a restart carried from the old engine's queues are in the agent's queues: start a run with the
     /// next queued batch when no run is active (the host adds this after a restart; the app never sends it).
     StartQueued,
+    /// A `!command` line: the host runs the command in the run's folder as the user's own, and answers with
+    /// [`UiRequest::UserShell`].
+    Shell {
+        /// The command, without the `!`.
+        command: String,
+        /// `!!command`: the model is not told of it.
+        hidden: bool,
+    },
+    /// Esc while the user's own command runs: stops it.
+    StopShell,
     /// Esc while the agent runs: interrupts the tool call it waits for (the run goes on).
     InterruptTools,
     /// Esc twice while the agent runs: stops the run.
@@ -271,6 +283,8 @@ pub enum AppCommand {
     /// address the operator typed, already normalised. The view navigates to it on the stream's `hello`; a failed open is
     /// reported with `BrowserRequest::OpenFailed`.
     OpenBrowser(String),
+    /// The operator closed the browser of the Browser tab: the host ends it (its tabs and sign-ins stay on disk).
+    CloseBrowser,
     /// `/import-providers` panel: a step for the host (detect, read one harness, apply). The answer comes back as
     /// [`UiRequest::ImportProviders`].
     ImportProviders(crate::overlay::import::ImportRequest),
@@ -318,6 +332,10 @@ pub enum AppCommand {
 pub enum UiRequest {
     /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
     Voice(SpeechEvent),
+    /// What a hold-to-speak recording reports (see [`crate::voice::hold`]).
+    Hold(crate::voice::hold::Report),
+    /// Whether hold to speak can work here (a speech server is set): its button shows by the prompt.
+    HoldReady(bool),
     /// Whether voice is configured (both endpoints set): the round button shows at the prompt's end even with voice off.
     VoiceConfigured(bool),
     /// A prompt-cache bust (the warning of cache-control): a warning notice that fades, and a warning line in the
@@ -424,6 +442,8 @@ pub enum UiRequest {
         id: ApprovalId,
         /// The question: the tool, what the call does and the detail.
         request: spidair_approve::AskRequest,
+        /// When the bridge stops waiting and refuses: the dialog counts down to it.
+        until: Instant,
         /// The user's answer. A dropped reply is a Deny.
         reply: oneshot::Sender<spidair_approve::Answer>,
     },
@@ -522,7 +542,7 @@ pub enum UiRequest {
     /// The program the Jobs tab's shell starts with, found after the start (the detection looks through PATH, which can name a
     /// network drive).
     SetJobsShell(String),
-    /// The run moved to another folder (see `Controls::enter_folder`): the Files, Notes and Git tabs follow `cwd`, and
+    /// The run moved to another folder (see `Controls::enter_folder`): the Files and Git tabs follow `cwd`, and
     /// the pasted blocks are saved to `attachments`, the new session directory's attachments folder.
     SetFolder {
         /// The folder the run moved to.
@@ -545,6 +565,8 @@ pub enum UiRequest {
     /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored
     /// before the host shuts the agent down.
     Stop,
+    /// The user's own command (`!command`) started, printed something or ended.
+    UserShell(ShellUpdate),
     /// The browser tool's request: open, close or report the browser view in the side panel (see [`BrowserRequest`]).
     /// The answer is the status line the tool shows the model.
     Browser {

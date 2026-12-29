@@ -28,10 +28,12 @@ use spidair_desk::{Button, Desk, Key, Mods, Pointer};
 use super::{Badge, KeyHelp, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::cell::cell_px;
 use crate::panel::image::{Caps, Carrier, ImageMode, Live};
+use crate::theme::Theme;
 
 /// How long the column's size must rest before the browser gets it.
 const SETTLE: Duration = Duration::from_millis(60);
-/// The same for a few rows less or more: a notice that comes and goes leaves the page alone.
+/// The same for a few rows less: a notice that comes and goes leaves the page alone. Rows that come back are empty until the
+/// browser has them, so it gets them at once.
 const SETTLE_ROWS: Duration = Duration::from_secs(3);
 /// How many rows such a notice takes at most.
 const FEW_ROWS: u16 = 4;
@@ -70,6 +72,14 @@ pub struct Agent {
     reason = "each says one thing about the mouse, the keys or a request, and they are independent"
 )]
 pub struct LiveBrowser {
+    /// The buttons in the panel's foot row: hide the panel, close the browser.
+    foot: [Rect; 2],
+    /// F6 opened the browser: its address bar gets the keys as soon as its window is there (a restored page takes them).
+    to_address: bool,
+    /// The operator asked to close the browser.
+    close: bool,
+    /// The operator asked to hide the panel.
+    hide: bool,
     state: State,
     live: Live,
     caps: Option<(ImageMode, Caps)>,
@@ -114,6 +124,10 @@ pub struct LiveBrowser {
 impl Default for LiveBrowser {
     fn default() -> Self {
         Self {
+            foot: [Rect::ZERO; 2],
+            to_address: false,
+            close: false,
+            hide: false,
             state: State::Closed { again: false },
             live: Live::default(),
             caps: None,
@@ -170,6 +184,7 @@ impl LiveBrowser {
     pub fn stopped(&mut self) {
         self.live.hide();
         self.keys = false;
+        self.to_address = false;
         self.state = State::Closed { again: true };
     }
 
@@ -211,6 +226,27 @@ impl LiveBrowser {
         std::mem::take(&mut self.resume)
     }
 
+    /// Closes the browser, when one runs: the tab says so at once and the host ends it. False without one.
+    pub fn close_browser(&mut self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        self.stopped();
+        self.agent = Agent::default();
+        self.close = true;
+        true
+    }
+
+    /// Whether the browser is to be closed, once.
+    pub fn take_close(&mut self) -> bool {
+        std::mem::take(&mut self.close)
+    }
+
+    /// Whether the panel is to be hidden, once.
+    pub fn take_hide(&mut self) -> bool {
+        std::mem::take(&mut self.hide)
+    }
+
     /// The operator clicked or typed while the agent was using the browser: it must wait.
     pub fn take_stop(&mut self) -> bool {
         std::mem::take(&mut self.stop)
@@ -232,7 +268,10 @@ impl LiveBrowser {
             };
             desk.key(Key::Char('l'), ctrl);
             self.keys = true;
-        } else if !matches!(self.state, State::Starting(_)) {
+            return;
+        }
+        self.to_address = true;
+        if !matches!(self.state, State::Starting(_)) {
             self.ask_to_open(Instant::now());
         }
     }
@@ -291,6 +330,9 @@ impl LiveBrowser {
         let windows = desk.windows();
         if windows.browsers > 0 {
             self.empty = None;
+            if windows.drawn && std::mem::take(&mut self.to_address) {
+                self.go_to_address();
+            }
         } else if self.given != (0, 0) && self.empty.is_none() && self.live_shown() {
             self.empty = Some(now);
         }
@@ -333,7 +375,8 @@ impl LiveBrowser {
     /// How long the wanted size must rest.
     fn settle(&self) -> Duration {
         let (want, given) = (self.want.0, self.given);
-        let few = want.0 == given.0 && want.1.abs_diff(given.1) <= FEW_ROWS.saturating_mul(self.cell.1);
+        let few = want.0 == given.0
+            && (given.1.saturating_sub(FEW_ROWS.saturating_mul(self.cell.1))..given.1).contains(&want.1);
         if few { SETTLE_ROWS } else { SETTLE }
     }
 
@@ -366,7 +409,10 @@ impl LiveBrowser {
     #[must_use]
     pub fn wants_mouse(&self, column: u16, row: u16) -> bool {
         let at = Position::new(column, row);
-        self.held.is_some() || self.page.contains(at) || self.button.contains(at)
+        self.held.is_some()
+            || self.page.contains(at)
+            || self.button.contains(at)
+            || self.foot.iter().any(|b| b.contains(at))
     }
 
     /// Lets go of a press on the page whose release never came (a dialog that opened in between took it), or the page would keep
@@ -424,6 +470,14 @@ impl SideView for LiveBrowser {
         }
     }
 
+    fn draw_foot(&mut self, row: Rect, buf: &mut Buffer, theme: &Theme) -> bool {
+        self.foot(row, buf, theme)
+    }
+
+    fn runs(&self) -> bool {
+        self.is_running()
+    }
+
     fn is_picture(&self) -> bool {
         self.is_running()
     }
@@ -458,6 +512,10 @@ impl SideView for LiveBrowser {
         (!out.is_empty()).then_some(out)
     }
 
+    fn shows_picture(&self) -> bool {
+        self.live_shown()
+    }
+
     fn hide_images(&mut self) {
         // Nothing of the page is on the screen, so none of it has to be read.
         if let Some(desk) = self.desk() {
@@ -468,6 +526,7 @@ impl SideView for LiveBrowser {
         }
         self.page = Rect::ZERO;
         self.button = Rect::ZERO;
+        self.foot = [Rect::ZERO; 2];
         self.over = false;
         self.show_pointer();
         self.report_moves(false);
@@ -478,14 +537,30 @@ impl SideView for LiveBrowser {
             key: "enter",
             action: "open the page in my browser",
         }];
-        const PAGE: &[KeyHelp] = &[KeyHelp {
-            key: "ctrl+\\",
-            action: "back to the prompt",
-        }];
-        const REST: &[KeyHelp] = &[KeyHelp {
-            key: "click",
-            action: "or type: the browser gets the keys",
-        }];
+        const HIDE: KeyHelp = KeyHelp {
+            key: "alt+\\",
+            action: "hide the panel, the browser goes on",
+        };
+        const CLOSE: KeyHelp = KeyHelp {
+            key: "shift+f6",
+            action: "close the browser (tabs and sign-ins are kept)",
+        };
+        const PAGE: &[KeyHelp] = &[
+            KeyHelp {
+                key: "ctrl+\\",
+                action: "back to the prompt",
+            },
+            HIDE,
+            CLOSE,
+        ];
+        const REST: &[KeyHelp] = &[
+            KeyHelp {
+                key: "click",
+                action: "or type: the browser gets the keys",
+            },
+            HIDE,
+            CLOSE,
+        ];
         const CARD: &[KeyHelp] = &[KeyHelp {
             key: "enter",
             action: "open the browser",

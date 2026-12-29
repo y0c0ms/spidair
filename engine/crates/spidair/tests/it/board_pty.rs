@@ -1,4 +1,4 @@
-//! The Board tab as the operator drives it in a real `spidair` in a pty: `alt+8` shows it with the repository's cards in
+//! The Board tab as the operator drives it in a real `spidair` in a pty: `alt+7` shows it with the repository's cards in
 //! their rows; a click on a card and then `enter` opens its details, and `esc` closes them; `alt+shift+b` shows the tab at
 //! the full width of the screen. `shift+↓` and a drag of a card to another row move it, and the scrollbar's thumb is
 //! dragged, past the panel's edge too. The session's repository holds the change records the Board reads
@@ -74,7 +74,7 @@ fn alt_eight_shows_the_board_with_the_repository_cards_in_their_rows() {
         "Alpha review",
         "ready, with proof",
     );
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Update shlex");
     settled(&term);
     let screen = term.screen();
@@ -106,7 +106,7 @@ fn a_click_selects_a_card_and_enter_opens_its_details_until_esc() {
         "Alpha review",
         "ready, with proof",
     );
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Alpha review");
     settled(&term);
     let screen = term.screen();
@@ -139,7 +139,7 @@ fn alt_b_shows_the_board_at_full_width() {
         "Update shlex to 2.0.1",
         "shlex failed at budget",
     );
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Update shlex");
     settled(&term);
     let before = divider(&term.screen()).1;
@@ -175,7 +175,7 @@ fn the_board_icon_is_a_tab_and_one_click_shows_it() {
 fn shift_down_moves_the_selected_card_one_row_and_writes_its_status() {
     let (h, mut term) = session_at(Some(200));
     write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Alpha card");
     // The Board's only card is selected as it shows: a click would open it.
     term.wait_settled(Duration::from_millis(300));
@@ -191,7 +191,7 @@ fn shift_down_moves_the_selected_card_one_row_and_writes_its_status() {
 fn a_card_dragged_to_another_row_moves_there() {
     let (h, mut term) = session_at(Some(200));
     write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Alpha card");
     settled(&term);
     let screen = term.screen();
@@ -214,7 +214,7 @@ fn the_scrollbar_thumb_is_dragged_and_followed_past_the_panel() {
         let id = format!("2026-12-01-b{i:02}");
         write_card(&h.cwd, &id, "backlog", &format!("Card {i:02}"), "item");
     }
-    term.send(&[0x1b, b'8']);
+    term.send(&[0x1b, b'7']);
     term.wait_for("Card 11");
     term.wait_settled(Duration::from_millis(300));
     let screen = term.screen();

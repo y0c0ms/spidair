@@ -153,7 +153,7 @@ pub async fn install(
             return Err(e);
         }
     };
-    std::fs::rename(&staging, &dir)?;
+    crate::layout::move_dir(&staging, &dir).await?;
 
     let previous = layout.swap_to(&version)?;
     layout.prune(crate::layout::KEEP)?;
@@ -288,18 +288,13 @@ async fn stage(
 /// TODO(engine/restart): when `--restart-preflight` is on main (`engine/restart-away` has it, with `PREFLIGHT_FLAG`),
 /// this is the one preflight: the minimal `--version` fallback below stays only for binaries older than that flag.
 pub async fn preflight(exe: &std::path::Path, expected: &Version) -> Result<Preflight> {
-    let output = run(exe, "--version", VERSION_TIMEOUT).await?;
-    let version = parse_version(&output.stdout).ok_or_else(|| UpdateError::Preflight {
-        path: exe.to_path_buf(),
-        message: format!("--version did not name a version: {:?}", output.stdout.trim()),
-    })?;
+    let Reported { version, commit, .. } = reported(exe).await?;
     if &version != expected {
         return Err(UpdateError::Preflight {
             path: exe.to_path_buf(),
             message: format!("reports {version}, the release is {expected}"),
         });
     }
-    let commit = parse_commit(&output.stdout);
     let restart = match run(exe, "--restart-preflight", PREFLIGHT_TIMEOUT).await {
         // The flag is not on main yet: the version line above is then the whole preflight.
         Ok(output) if output.unsupported_flag => false,
@@ -321,6 +316,28 @@ pub async fn preflight(exe: &std::path::Path, expected: &Version) -> Result<Pref
         version,
         commit,
         restart,
+    })
+}
+
+/// What a binary's `--version` line says.
+pub(crate) struct Reported {
+    pub(crate) version: Version,
+    pub(crate) commit: Option<String>,
+    /// Whether it is a development build (`spidair 0.2.4 (dev, <commit>, built <date>)`).
+    pub(crate) dev: bool,
+}
+
+/// Runs `exe --version` and reads its answer.
+pub(crate) async fn reported(exe: &std::path::Path) -> Result<Reported> {
+    let output = run(exe, "--version", VERSION_TIMEOUT).await?;
+    let version = parse_version(&output.stdout).ok_or_else(|| UpdateError::Preflight {
+        path: exe.to_path_buf(),
+        message: format!("--version did not name a version: {:?}", output.stdout.trim()),
+    })?;
+    Ok(Reported {
+        version,
+        commit: parse_commit(&output.stdout),
+        dev: output.stdout.contains("(dev"),
     })
 }
 

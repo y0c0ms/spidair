@@ -418,6 +418,8 @@ fn unnamed_control_deep() -> Vec<Message> {
     vec![
         user("an older note with a soh \u{1} in it"),
         reply(vec![ContentBlock::text("noted")]),
+        user("a benign previous note"),
+        reply(vec![ContentBlock::text("ok")]),
     ]
 }
 

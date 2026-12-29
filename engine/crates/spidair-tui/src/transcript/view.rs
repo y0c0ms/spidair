@@ -35,6 +35,8 @@ pub(super) const INTERRUPT_HINT: &str = "esc to interrupt";
 pub(super) const STOP_AGAIN_HINT: &str = "esc again to stop";
 /// The last lines of streamed output while a call runs (no gutter).
 const LIVE_TAIL_LINES: usize = 3;
+/// Rows of the output of the user's own command that show without ctrl+o (Pi's `PREVIEW_LINES`).
+const OWN_LINES: usize = 20;
 /// A running call spins its glyph one frame every this many milliseconds.
 pub(super) const PULSE_MS: u64 = 120;
 
@@ -482,6 +484,11 @@ pub(super) fn trim_end(lines: Vec<String>) -> Vec<String> {
     lines
 }
 
+/// The rows an expanded result stops at: none where find widens the block.
+pub(super) fn expanded_cap(widened: bool) -> usize {
+    if widened { usize::MAX } else { WORK_EXPANDED_LINES }
+}
+
 /// The rows of a body, bounded: expanded up to [`WORK_EXPANDED_LINES`]; collapsed, the head and the tail with the
 /// hidden count between. A body of up to [`WORK_WHOLE_LINES`] shows whole.
 pub(super) fn bounded(body: Vec<Row>, expanded: bool, hint: &str) -> Vec<Row> {
@@ -506,6 +513,23 @@ pub(super) fn bounded(body: Vec<Row>, expanded: bool, hint: &str) -> Vec<Row> {
     rows
 }
 
+/// The rows of what the user's own command printed. It was run to be read, so far more of it shows than of a call's result:
+/// up to [`OWN_LINES`] rows, the last ones of a longer output, below the count of the hidden ones.
+pub(super) fn own_rows(output: &str, expanded: bool, cap: usize, hint: &str) -> Vec<Row> {
+    let lines = trim_end(output.split('\n').map(str::to_owned).collect());
+    let rows = text_rows(&lines, Token::ToolOutput);
+    if rows.len() <= if expanded { cap } else { OWN_LINES } {
+        return rows;
+    }
+    if expanded {
+        return bounded(rows, true, hint);
+    }
+    let hidden = rows.len() - OWN_LINES;
+    let mut shown = vec![hidden_row(hidden, hint)];
+    shown.extend(rows.into_iter().skip(hidden));
+    shown
+}
+
 /// Text lines as result rows in `tone`, indented.
 pub(super) fn text_rows(lines: &[String], tone: Token) -> Vec<Row> {
     lines
@@ -522,6 +546,8 @@ pub(super) struct ResultInput<'a> {
     pub(super) refused: bool,
     /// The result carries an image block (read of an image file).
     pub(super) image: bool,
+    /// The rows an expanded result stops at (see [`expanded_cap`]).
+    pub(super) cap: usize,
 }
 
 /// Rows for a finished call's result. A failure is a red ✗ line with its body; an image read and a read of text show
@@ -535,6 +561,13 @@ pub(super) fn result_rows(
 ) -> Vec<Row> {
     let g = glyphs(icons);
     let body = trim_end(result.text.split('\n').map(str::to_owned).collect());
+    let cut = |rows: Vec<Row>| {
+        if expanded && rows.len() <= result.cap {
+            rows
+        } else {
+            bounded(rows, expanded, hint)
+        }
+    };
     if result.is_error {
         let (mark, tone) = if result.refused {
             ("!", Token::Warning)
@@ -545,7 +578,7 @@ pub(super) fn result_rows(
             return vec![vec![seg(format!("{mark} tool failed"), tone).bold()]];
         };
         let mut rows = vec![vec![seg(format!("{mark} {first}"), tone).bold()]];
-        rows.extend(bounded(text_rows(rest, tone), expanded, hint));
+        rows.extend(cut(text_rows(rest, tone)));
         return rows;
     }
     if tool == "read" && (result.image || !expanded) {
@@ -554,7 +587,7 @@ pub(super) fn result_rows(
     if body.is_empty() {
         return Vec::new();
     }
-    bounded(text_rows(&body, Token::Dim), expanded, hint)
+    cut(text_rows(&body, Token::Dim))
 }
 
 /// The mark of a notice by its level: ✗ error, ! warning, ✓ success, · the rest.
@@ -622,6 +655,7 @@ mod tests {
     }
     fn result(text: &str, is_error: bool) -> ResultInput<'_> {
         ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text,
             is_error,
             refused: false,
@@ -803,6 +837,7 @@ mod tests {
     #[test]
     fn an_image_read_leaves_no_body() {
         let image = ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text: "Read image file [image/png]",
             is_error: false,
             refused: false,
@@ -1091,6 +1126,7 @@ mod tests {
                 .map(String::from),
         );
         let failed = ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text: "boom",
             is_error: true,
             refused: false,

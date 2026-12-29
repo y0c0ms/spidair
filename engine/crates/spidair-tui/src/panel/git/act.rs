@@ -16,7 +16,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
-use super::{branches, stash, status};
+use super::{branches, said, stash, status};
 
 /// Upper bound for the small git calls around a write: a probe, one patch.
 pub(crate) const SHORT: Duration = Duration::from_secs(30);
@@ -43,6 +43,15 @@ pub(crate) enum Act {
         message: String,
         /// `--amend`: replace the last commit.
         amend: bool,
+        /// `--signoff`: add the `Signed-off-by` trailer.
+        signoff: bool,
+    },
+    /// `git add -A -- <paths>` and then the commit: nothing was staged, and the operator said yes to all of these.
+    CommitAll {
+        /// The changed files, as they were asked about.
+        paths: Vec<String>,
+        /// The message.
+        message: String,
         /// `--signoff`: add the `Signed-off-by` trailer.
         signoff: bool,
     },
@@ -134,6 +143,12 @@ impl Act {
                 }
                 args
             }
+            Self::CommitAll { message, signoff, .. } => Self::Commit {
+                message: message.clone(),
+                amend: false,
+                signoff: *signoff,
+            }
+            .args(),
             Self::Fetch => list(&["fetch"]),
             Self::Init => list(&["init"]),
             Self::Discard(paths) => [list(&["restore", "--worktree", "--"]), paths.clone()].concat(),
@@ -200,7 +215,7 @@ impl Act {
         match self {
             Self::Stage(_) | Self::StageAll => "add",
             Self::Unstage(_) | Self::UnstageAll | Self::Discard(_) => "restore",
-            Self::Commit { .. } => "commit",
+            Self::Commit { .. } | Self::CommitAll { .. } => "commit",
             Self::Fetch => "fetch",
             Self::Init => "init",
             Self::Clean(_) => "clean",
@@ -232,6 +247,8 @@ pub(crate) struct Done {
     pub(crate) result: Result<String, String>,
     /// What git wrote to stderr while it succeeded (a CRLF notice, say): shown dimmed, never as a failure.
     pub(crate) warnings: String,
+    /// What the verb did, in words (`Pushed 2 commits to origin/main`); `None` where the list shows it.
+    pub(crate) said: Option<String>,
 }
 
 /// Runs `act` in the repository at `repo` and blocks until it is done: the timeout of the verb at most.
@@ -270,6 +287,12 @@ pub(crate) fn run_output(repo: &Path, act: &Act) -> Result<status::Output, Strin
             status::git_output(repo, &args, act.timeout())
         }),
         Act::Stage(paths) => in_batches(paths, |batch| call(repo, &Act::Stage(batch.to_vec()))),
+        Act::CommitAll { paths, .. } => {
+            let staged = in_batches(paths, |batch| call(repo, &Act::Stage(batch.to_vec())))?;
+            let output = call(repo, act)?;
+            let warnings = [staged.warnings, output.warnings].join("\n").trim().to_owned();
+            Ok(status::Output { warnings, ..output })
+        }
         Act::Unstage(paths) => in_batches(paths, |batch| call(repo, &Act::Unstage(batch.to_vec()))),
         Act::Discard(paths) => in_batches(paths, |batch| call(repo, &Act::Discard(batch.to_vec()))),
         Act::Clean(paths) => in_batches(paths, |batch| call(repo, &Act::Clean(batch.to_vec()))),
@@ -441,15 +464,20 @@ fn apply(repo: &Path, patch: &[u8], mode: &str) -> Result<String, String> {
 /// Runs `act` on its own thread and sends the result to `tx`; the caller keeps its loop and drains `tx` in its tick.
 pub(crate) fn spawn(repo: PathBuf, act: Act, tx: Sender<Done>) {
     thread::spawn(move || {
-        let (result, warnings) = match run_output(&repo, &act) {
-            Ok(output) => (Ok(output.stdout), output.warnings),
-            Err(error) => (Err(error), String::new()),
+        let before = said::Before::of(&repo, &act);
+        let (result, warnings, said) = match run_output(&repo, &act) {
+            Ok(output) => {
+                let said = before.said(&repo, &act);
+                (Ok(output.stdout), said::notices(&act, output.warnings), said)
+            }
+            Err(error) => (Err(error), String::new(), None),
         };
         let done = Done {
             repo,
             act,
             result,
             warnings,
+            said,
         };
         let _ = tx.send(done);
     });
