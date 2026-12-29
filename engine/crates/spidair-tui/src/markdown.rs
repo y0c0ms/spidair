@@ -174,7 +174,10 @@ impl Finished {
         if self.blank && !line.starts_with(char::is_whitespace) && !text.is_empty() && !is_list_item(text) {
             self.split = start;
         }
-        self.fence = fence_marker(text).map(str::to_owned);
+        // As `open_code_with` reads it: a backtick fence cannot have a backtick after it, so such a line is prose.
+        let opens = fence_marker(text)
+            .filter(|fence| !(fence.starts_with('`') && slice_or_empty(text, fence.len()..).contains('`')));
+        self.fence = opens.map(str::to_owned);
         self.blank = text.is_empty();
     }
 }

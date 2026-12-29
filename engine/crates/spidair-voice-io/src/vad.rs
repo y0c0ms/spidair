@@ -2,9 +2,21 @@
 //! frames come from the voice detector (`silero`, P3); the segmenter only counts them. Times are sample indexes at 16 kHz.
 
 use crate::dsp::{FRAME, RATE};
+use spidair_voice::transcript::Over;
 
 /// Consecutive voiced frames that make a speech start: 5 frames, 160 ms, is at least the 150 ms of design 5.1 (VM-11).
 const RUN: u64 = 5;
+/// Consecutive voiced frames that end a pause: 96 ms. A step or two that sound like speech are a chair or a voice nearby;
+/// somebody who goes on does it with a word (Agent Hub's rule).
+const GOES_ON: u64 = 3;
+/// The silence after which the sentence so far is worth recognising.
+const PAUSE_MS: u64 = 256;
+/// The silence after an order or a short answer.
+const COMMAND_MS: u64 = 500;
+/// The share of the silence of the setting, in percent, for a sentence that sounds finished and for one that does not. In
+/// 20 recorded sentences the longest pause behind a text that only seemed over was 736 ms (Agent Hub, voice-mode-phone.md).
+const DONE_PERCENT: u64 = 45;
+const OPEN_PERCENT: u64 = 180;
 /// The hard cap of an utterance (VM-14): 18 s of samples.
 const CAP: u64 = 600 * RATE as u64;
 
@@ -35,6 +47,8 @@ enum State {
         last_voiced: u64,
         last_end: u64,
         voiced: u64,
+        /// Voiced frames in a row that may end the pause.
+        again: u64,
     },
 }
 
@@ -43,6 +57,8 @@ enum State {
 pub(crate) struct Segmenter {
     silence: u64,
     state: State,
+    /// How the open utterance sounds in its pause, as far as it was recognised.
+    over: Over,
 }
 
 impl Segmenter {
@@ -52,6 +68,39 @@ impl Segmenter {
         Self {
             silence: u64::from(silence_ms) * u64::from(RATE) / 1000,
             state: State::Quiet { run: 0, onset: 0 },
+            over: Over::Unsure,
+        }
+    }
+
+    /// The setting changed: `silence_ms` from now on.
+    pub(crate) fn set_silence(&mut self, silence_ms: u32) {
+        self.silence = Self::new(silence_ms).silence;
+    }
+
+    /// How the utterance sounds in the pause under way.
+    pub(crate) fn sounds(&mut self, over: Over) {
+        self.over = over;
+    }
+
+    /// The silence that ends the open utterance.
+    fn limit(&self) -> u64 {
+        let ms = |ms: u64| ms * u64::from(RATE) / 1000;
+        let shortest = ms(PAUSE_MS) + FRAME as u64;
+        match self.over {
+            Over::Command => ms(COMMAND_MS).min(self.silence).max(shortest),
+            Over::Done => (self.silence * DONE_PERCENT / 100).max(shortest),
+            Over::Open => self.silence * OPEN_PERCENT / 100,
+            Over::Unsure => self.silence,
+        }
+    }
+
+    /// The voiced milliseconds of the open utterance, once it is in a pause at sample `now` that is worth a look.
+    pub(crate) fn paused(&self, now: u64) -> Option<u64> {
+        match self.state {
+            State::Speech { last_end, voiced, .. } if ms_of(now.saturating_sub(last_end)) >= PAUSE_MS => {
+                Some(ms_of(voiced))
+            }
+            _ => None,
         }
     }
 
@@ -76,12 +125,13 @@ impl Segmenter {
             last_voiced,
             last_end,
             voiced: count,
+            again,
         } = self.state
         else {
             return None;
         };
         let end = start + FRAME as u64;
-        if start - last_voiced >= self.silence {
+        if start - last_voiced >= self.limit() {
             // The window is complete: the utterance ends here, and a voiced frame starts the next one.
             self.state = State::Quiet { run: 0, onset: 0 };
             let decision = Decision::End {
@@ -94,10 +144,13 @@ impl Segmenter {
             }
             return Some(decision);
         }
-        let (count, last_voiced, last_end) = if voiced {
-            (count + FRAME as u64, start, end)
+        // In the middle of speech every voiced frame counts; behind a pause only a run of them ends it.
+        let again = if voiced { again + 1 } else { 0 };
+        let in_pause = ms_of(start.saturating_sub(last_end)) >= PAUSE_MS;
+        let (count, last_voiced, last_end, again) = if voiced && (!in_pause || again >= GOES_ON) {
+            (count + again * FRAME as u64, start, end, 0)
         } else {
-            (count, last_voiced, last_end)
+            (count, last_voiced, last_end, again)
         };
         if end - began >= CAP {
             self.state = State::Quiet { run: 0, onset: 0 };
@@ -112,6 +165,7 @@ impl Segmenter {
             last_voiced,
             last_end,
             voiced: count,
+            again,
         };
         None
     }
@@ -136,7 +190,9 @@ impl Segmenter {
             last_voiced: start,
             last_end: end,
             voiced: RUN * FRAME as u64,
+            again: 0,
         };
+        self.over = Over::Unsure;
         Some(Decision::Start { onset })
     }
 
@@ -274,6 +330,60 @@ mod p3_red {
         );
     }
 
+    /// The first frame at which `heard` frames of voice and then silence end, with the words `over`, at 2 s of silence.
+    fn ends_after(over: super::Over) -> u64 {
+        let mut seg = Segmenter::new(2000);
+        for i in 0..20u64 {
+            seg.push(i * FRAME as u64, true);
+        }
+        for i in 20..400u64 {
+            if seg.paused(i * FRAME as u64).is_some() {
+                seg.sounds(over);
+            }
+            if let Some(Decision::End { at, .. }) = seg.push(i * FRAME as u64, false) {
+                return (at - 20 * FRAME as u64) / 16;
+            }
+        }
+        panic!("it ends");
+    }
+
+    /// The silence that ends a sentence follows its words, as on Agent Hub.
+    #[test]
+    fn the_silence_is_shorter_for_a_finished_sentence_and_longer_for_an_open_one() {
+        use super::Over;
+        assert!((500..=544).contains(&ends_after(Over::Command)));
+        assert!((900..=944).contains(&ends_after(Over::Done)));
+        assert!((2000..=2044).contains(&ends_after(Over::Unsure)));
+        assert!((3600..=3644).contains(&ends_after(Over::Open)));
+    }
+
+    /// However short the setting, the words of the pause are waited for: 256 ms and a frame.
+    #[test]
+    fn the_shortest_silence_still_hears_the_words_of_the_pause() {
+        let mut seg = Segmenter::new(600);
+        seg.sounds(super::Over::Done);
+        assert_eq!(seg.limit(), 288 * 16);
+        seg.sounds(super::Over::Command);
+        assert_eq!(seg.limit(), 500 * 16);
+    }
+
+    /// Two frames that sound like speech, a second into the pause, are no word: the pause goes on. Three are.
+    #[test]
+    fn a_click_in_the_pause_does_not_begin_it_again() {
+        for (click, end) in [(2, 20 + 32), (3, 20 + 16 + 3 + 31)] {
+            let mut frames = vec![true; 20];
+            frames.extend(vec![false; 16]);
+            frames.extend(vec![true; click]);
+            frames.extend(vec![false; 60]);
+            let decisions = run(1000, &frames);
+            let at = decisions
+                .iter()
+                .find(|(_, d)| matches!(d, Decision::End { .. }))
+                .map(|(i, _)| *i);
+            assert!(at.is_some_and(|at| at.abs_diff(end) <= 1), "{click}: {decisions:?}");
+        }
+    }
+
     #[test]
     fn vm13_speech_end_reports_the_decision_time() {
         // Voice ends at frame 9 (the frame ends at 320 ms); 1000 ms of silence after that is the decision time.
@@ -357,7 +467,15 @@ mod p3_red {
                         prop_assert!(span <= CAP_SAMPLES + FRAME as u64, "an utterance of {span} samples is over the 10 min cap (VM-14)");
                         // A cap end (within one frame of the cap) has no silence; any other end needs silenceMs.
                         if (span + FRAME as u64) < CAP_SAMPLES {
-                            let last_voiced = (onset_frame..*i).rev().find(|&k| frames[k]);
+                            // Behind a pause, one or two voiced frames are no speech.
+                            let (mut last_voiced, mut run) = (None, 0);
+                            for (k, voiced) in frames.iter().enumerate().take(*i).skip(onset_frame) {
+                                run = if *voiced { run + 1 } else { 0 };
+                                let gap = last_voiced.map_or(0, |last| k - last - 1);
+                                if *voiced && (gap < 8 || run >= 3) {
+                                    last_voiced = Some(k);
+                                }
+                            }
                             let Some(last) = last_voiced else {
                                 return Err(TestCaseError::fail("speech_end with no voiced frame in the utterance"));
                             };

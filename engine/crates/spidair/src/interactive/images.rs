@@ -8,7 +8,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use spidair_image::Fit;
-use spidair_types::{ContentBlock, UserMessage};
+use spidair_types::{ContentBlock, UserContent, UserMessage};
 
 /// The largest image file sent with a prompt (a larger one is left as its path).
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -19,11 +19,27 @@ pub(crate) fn image_blocks(typed: &str, takes_images: bool) -> Vec<ContentBlock>
     if !takes_images {
         return Vec::new();
     }
-    typed
-        .split_whitespace()
+    words(typed)
+        .into_iter()
         .filter_map(|word| image_file(Path::new(word)))
         .map(|(bytes, mime)| ContentBlock::image(STANDARD.encode(bytes), mime))
         .collect()
+}
+
+/// The words of `typed`: what stands between two spaces, and what stands in double quotes with its spaces (a path the prompt's
+/// `@` list or a paste put there).
+fn words(typed: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for line in typed.lines() {
+        // The quotes pair up within a line: every second piece was between two of them.
+        for (i, piece) in line.split('"').enumerate() {
+            if i % 2 == 1 && piece.contains(char::is_whitespace) {
+                words.push(piece);
+            }
+            words.extend(piece.split_whitespace());
+        }
+    }
+    words
 }
 
 /// The message of `text` with its image blocks after the text (the text alone when there are none).
@@ -34,6 +50,20 @@ pub(crate) fn message(text: String, images: Vec<ContentBlock>) -> UserMessage {
     let mut blocks = vec![ContentBlock::text(text)];
     blocks.extend(images);
     UserMessage::new(blocks)
+}
+
+/// Puts `note` in front of the words of `message`.
+pub(crate) fn put_in_front(message: &mut UserMessage, note: &str) {
+    let text = match &mut message.content {
+        UserContent::Text(text) => Some(text),
+        UserContent::Blocks(blocks) => blocks.iter_mut().find_map(|block| match block {
+            ContentBlock::Text(text) => Some(&mut text.text),
+            _ => None,
+        }),
+    };
+    if let Some(text) = text {
+        *text = format!("{note}\n\n{text}");
+    }
 }
 
 /// The bytes and type of the image file at `path`: an absolute path to a file of at most [`MAX_IMAGE_BYTES`] whose first
@@ -61,6 +91,18 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_note_goes_in_front_of_the_words_with_and_without_an_image() {
+        let image = ContentBlock::image("AAAA", "image/png");
+        for images in [Vec::new(), vec![image]] {
+            let blocks = images.len();
+            let mut message = message("look at this".to_owned(), images);
+            put_in_front(&mut message, "[a note]");
+            assert_eq!(message.content.text(), "[a note]\n\nlook at this");
+            assert_eq!(message.content.to_blocks().len(), blocks + 1, "the image stays");
+        }
+    }
+
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIHDR-data";
 
     #[test]
@@ -72,11 +114,27 @@ mod tests {
         let images = image_blocks(&typed, true);
         assert_eq!(images.len(), 1);
         let message = message(typed.clone(), images);
-        let spidair_types::UserContent::Blocks(blocks) = message.content else {
+        let UserContent::Blocks(blocks) = message.content else {
             panic!("the message has blocks")
         };
         assert_eq!(blocks[0], ContentBlock::text(typed), "the text keeps the path");
         assert_eq!(blocks[1], ContentBlock::image(STANDARD.encode(PNG), "image/png"));
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_is_an_image_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("my shot.png");
+        std::fs::write(&png, PNG).expect("write");
+        let typed = format!("say \"hi\" and look at \"{}\" please", png.display());
+        assert_eq!(image_blocks(&typed, true).len(), 1);
+        let plain = dir.path().join("shot.png");
+        std::fs::write(&plain, PNG).expect("write");
+        assert_eq!(
+            image_blocks(&format!("\"{}\"", plain.display()), true).len(),
+            1,
+            "not twice"
+        );
     }
 
     #[test]

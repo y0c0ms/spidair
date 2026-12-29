@@ -23,6 +23,7 @@ use spidair_types::{
     BoxFuture, CancelToken, Message, Model, Result, Secret, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome,
     ToolOutput,
 };
+use spidair_types::{VOICE_NOTE, VOICE_NOTE_ANEW, VOICE_OFF_NOTE, voice_note_due, voice_off_due};
 
 use crate::cache_common::{bundle, notice, tool_use, user};
 
@@ -752,59 +753,76 @@ fn assert_no_voice_bust(replay: &Replay, seen: usize) {
     assert_eq!(replay.busts.lock().unwrap().len(), seen, "no bust beyond the expected");
 }
 
-/// How many copies of the contract and of the off line each request carried, in order.
-fn voice_notices(replay: &Replay) -> Vec<(usize, usize)> {
+/// How many copies of the voice note and of the off note each request carried, in order.
+fn voice_notes(replay: &Replay) -> Vec<(usize, usize)> {
     replay
         .mock
         .requests()
         .iter()
         .map(|body| {
             let text = body.to_string();
-            let copies = |notice: &str| text.matches(notice).count();
-            (
-                copies(ext_voice::notice::CONTRACT),
-                copies(ext_voice::notice::VOICE_OFF),
-            )
+            let copies = |note: &str| text.matches(note).count();
+            (copies(VOICE_NOTE) + copies(VOICE_NOTE_ANEW), copies(VOICE_OFF_NOTE))
         })
         .collect()
 }
 
-/// Voice on: one hidden notice carries the contract; turns before and after keep the prefix (VM-06, VM-100, VM-101).
+/// What the user says, as voice mode sends it.
+fn spoken(replay: &Replay, words: &str) -> String {
+    match replay.agent.read_messages(voice_note_due) {
+        Some(note) => format!("{note}\n\n[voice] {words}"),
+        None => format!("[voice] {words}"),
+    }
+}
+
+/// What the user types with voice off, as the host sends it.
+fn typed(replay: &Replay, words: &str) -> String {
+    if replay.agent.read_messages(voice_off_due) {
+        format!("{VOICE_OFF_NOTE}\n\n{words}")
+    } else {
+        words.to_owned()
+    }
+}
+
+/// Voice on: the first spoken message carries the note; turns before and after keep the prefix (VM-06, VM-100, VM-101).
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_on_then_turns() {
     let mut replay = Replay::start().await;
     let mut seen = 0;
-    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
-    seen = voice_turn(&mut replay, seen, "plain turn", "again", "again").await;
-    let contract = ext_voice::notice::Contract::new()
-        .set_voice(true)
-        .expect("the contract is due at voice on");
-    replay.agent.tell(notice(contract));
-    seen = voice_turn(&mut replay, seen, "voice turn", "one", "one").await;
-    seen = voice_turn(&mut replay, seen, "voice turn", "two", "two").await;
-    seen = voice_turn(&mut replay, seen, "voice turn", "three", "three").await;
+    for words in ["hello", "again"] {
+        let text = typed(&replay, words);
+        seen = voice_turn(&mut replay, seen, "plain turn", &text, "hi").await;
+    }
+    for words in ["one", "two", "three"] {
+        let text = spoken(&replay, words);
+        seen = voice_turn(&mut replay, seen, "voice turn", &text, "yes").await;
+    }
     assert_no_voice_bust(&replay, seen);
-    assert_eq!(voice_notices(&replay), [(0, 0), (0, 0), (1, 0), (1, 0), (1, 0)]);
+    assert_eq!(voice_notes(&replay), [(0, 0), (0, 0), (1, 0), (1, 0), (1, 0)]);
 }
 
-/// Voice off in the middle: the off line is one notice; the turns before and after carry no bust (VM-06, VM-100).
+/// Voice off in the middle, in a session that holds the note of an earlier build: the first typed message says that it is
+/// off, voice on again overrules the old note, and nothing before the new message changes (VM-06, VM-100).
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_off_mid_session() {
     let mut replay = Replay::start().await;
-    let mut seen = 0;
-    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
-    let mut contract = ext_voice::notice::Contract::new();
-    replay
-        .agent
-        .tell(notice(contract.set_voice(true).expect("contract at voice on")));
-    seen = voice_turn(&mut replay, seen, "voice turn", "one", "one").await;
-    replay
-        .agent
-        .tell(notice(contract.set_voice(false).expect("the off line at voice off")));
-    seen = voice_turn(&mut replay, seen, "plain turn", "two", "two").await;
-    seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
+    let old = "[Voice mode. Messages tagged [voice], this one included, are speech the user said. Reply with only a line \
+               starting `SPOKEN:`.]\n\n[voice] hello";
+    let mut seen = voice_turn(&mut replay, 0, "voice turn", old, "SPOKEN: hi").await;
+    for words in ["two", "three"] {
+        let text = typed(&replay, words);
+        seen = voice_turn(&mut replay, seen, "plain turn", &text, "yes").await;
+    }
+    for words in ["four", "five"] {
+        let text = spoken(&replay, words);
+        seen = voice_turn(&mut replay, seen, "voice turn", &text, "yes").await;
+    }
+    let text = typed(&replay, "six");
+    seen = voice_turn(&mut replay, seen, "plain turn", &text, "yes").await;
     assert_no_voice_bust(&replay, seen);
-    assert_eq!(voice_notices(&replay), [(0, 0), (1, 0), (1, 1), (1, 1)]);
+    assert_eq!(voice_notes(&replay), [(0, 0), (0, 1), (0, 1), (1, 1), (1, 1), (1, 2)]);
+    let violations = replay.mock.cache_violations();
+    assert!(violations.is_empty(), "the request prefix moved: {violations:?}");
 }
 
 /// A tool that waits for the test to release it, so a steer can arrive during the run.
@@ -974,23 +992,20 @@ async fn vm100_speed_change_keeps_the_request_prefix() {
     assert_no_voice_bust(&replay, seen);
 }
 
-/// VM-103, F17: a model switch with voice on. The live order: turns, voice on (the contract notice from `ext_voice`), turns,
-/// a large turn, the switch, turns. The switch's warning is for the screen only: `Contract::model_switched` gives no notice,
-/// so nothing is told to the agent, and no request after the switch carries a second copy of the contract. The switch is
-/// the one bust of the run.
+/// VM-103, F17: a model switch with voice on. The live order: turns, the first spoken message with its note, turns, a
+/// large turn, the switch, turns. The switch's warning is for the screen only: nothing is told to the agent, and no request
+/// after the switch carries a second copy of the note. The switch is the one bust of the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_model_switch_no_notice() {
     let mut replay = Replay::start().await;
-    let mut contract = ext_voice::notice::Contract::new();
     let mut seen = replay
         .prompt("plain turn", user("hello"), vec![thinking(1, "hi")], false, 0)
         .await;
-    let on = contract.set_voice(true).expect("the contract is due at voice on");
-    replay.agent.tell(notice(on));
+    let first = spoken(&replay, "listening");
     seen = replay
         .prompt(
-            "voice on (one contract notice)",
-            user("listening"),
+            "voice on (one note)",
+            user(&first),
             vec![thinking(2, "listening")],
             false,
             seen,
@@ -1020,15 +1035,12 @@ async fn voice_model_switch_no_notice() {
     replay
         .agent
         .set_model(native_model(replay.model_id, &replay.mock.base_url()));
-    // The Contract is asked what a model switch sends: nothing (VM-103). The screen warning is not part of it.
-    if let Some(notice_text) = contract.model_switched() {
-        replay.agent.tell(notice(notice_text));
-    }
-    assert!(contract.model_switched().is_none(), "a model switch sends no notice");
+    let after = spoken(&replay, "still there?");
+    assert_eq!(after, "[voice] still there?", "a model switch sends no note");
     seen = replay
         .prompt(
             "first turn after the switch",
-            user("still there?"),
+            user(&after),
             vec![thinking(5, "yes")],
             true,
             seen,
@@ -1046,11 +1058,11 @@ async fn voice_model_switch_no_notice() {
     assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
     let bodies = replay.mock.requests();
     for (i, body) in bodies[before..].iter().enumerate() {
-        let copies = body.to_string().matches(ext_voice::notice::CONTRACT).count();
+        let copies = body.to_string().matches(VOICE_NOTE).count();
         assert_eq!(
             copies,
             1,
-            "request {} after the switch carries {copies} copies of the contract (one, from voice on)",
+            "request {} after the switch carries {copies} copies of the note (one, from voice on)",
             before + i
         );
     }

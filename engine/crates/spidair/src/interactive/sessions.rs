@@ -113,6 +113,7 @@ impl Controls {
 
     async fn start_new_session(&self) {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
             Ok(fresh) => fresh,
@@ -173,6 +174,7 @@ impl Controls {
 
     async fn write_copy(&self) {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let messages = self.agent.messages();
         if messages.is_empty() {
@@ -201,6 +203,7 @@ impl Controls {
     /// Puts the branch in place and returns the text it wants in the editor.
     async fn show_branch(&self, branch: Branch) -> Option<String> {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
@@ -280,6 +283,7 @@ impl Controls {
     /// that ended while another was open, and by an earlier process.
     async fn put_in_place(&self, shared: &SharedSession, session: Session) -> Result<Vec<Message>> {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
         let context = session.build_context()?;
@@ -413,14 +417,15 @@ impl Controls {
         let Some(level) = recorded.and_then(|l| l.parse::<ThinkingLevel>().ok()) else {
             return;
         };
-        // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
-        // chosen level becomes the request effort, which is what the requests send.
-        if spidair_rpc::set_thinking(&self.agent, level).is_ok() {
-            // The session's level is the operator's choice, also on a model that sends another for it.
-            let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
-            self.agent.set_thinking_as(level, sent);
-        } else if let Some(effort) = self.agent.request_thinking() {
-            self.agent.set_thinking(effort);
+        // The session's level is the operator's choice, also on a model that sends another for it.
+        let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
+        match self.agent.request_thinking() {
+            // The conversation was sent with thinking off, or on: the requests go on so, and the level says it.
+            Some(effort) if spidair_provider::crosses_off(effort, sent) => self.agent.set_thinking(effort),
+            _ => {
+                spidair_rpc::set_thinking(&self.agent, level);
+                self.agent.set_thinking_as(level, sent);
+            }
         }
     }
 

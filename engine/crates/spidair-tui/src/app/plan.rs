@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(finish(handle), "dismissed");
         assert!(mode.enabled());
         let shown = screen(&mut app);
-        assert!(shown.lines().any(|l| l == "dismissed"), "{shown}");
+        assert!(shown.lines().any(|l| l.trim() == "dismissed"), "{shown}");
     }
 
     #[test]

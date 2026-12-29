@@ -91,6 +91,8 @@ pub(super) struct Stats {
     in_browser: bool,
     /// The prompt is a plan's feedback box: the top border says so (see [`Stats::set_feedback`]).
     feedback: bool,
+    /// The prompt holds a command of the user's own (`!command`); true inside when the model is not told of it (`!!`).
+    shell: Option<bool>,
 }
 
 impl Stats {
@@ -124,6 +126,7 @@ impl Stats {
             keys_owner: None,
             in_browser: false,
             feedback: false,
+            shell: None,
         }
     }
 
@@ -370,6 +373,12 @@ impl Stats {
         self.feedback = feedback;
     }
 
+    /// The prompt is a command of the user's own (`!command`), and whether the model is not told of it: the top border says
+    /// what Enter does.
+    pub(super) fn set_shell(&mut self, shell: Option<bool>) {
+        self.shell = shell;
+    }
+
     /// The frame's borders for `width` columns: the frame's values, `scrolled_up` from the transcript.
     pub(super) fn borders(&self, footer: &FooterData, scrolled_up: bool, width: u16) -> Borders {
         let input = self.input(footer, scrolled_up);
@@ -449,6 +458,7 @@ impl Stats {
             keys_owner: self.keys_owner.clone(),
             in_browser: self.in_browser,
             feedback: self.feedback,
+            shell: self.shell,
             usage: footer.usage.clone(),
             wait_note: self
                 .waiting

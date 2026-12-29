@@ -7,6 +7,9 @@ use std::collections::{HashMap, VecDeque};
 
 /// The longest text whose audio is kept (the engine's own phrases are shorter).
 const KEPT_CHARS: usize = 48;
+/// What a speech service that was idle is asked for while the user still speaks: its first sentence after a while takes
+/// seconds. Nobody hears it, and it is not kept.
+pub(crate) const WARM_UP: &str = "Ready.";
 /// The most phrases kept.
 const KEPT: usize = 64;
 
@@ -17,6 +20,8 @@ pub(crate) struct Request {
     pub(crate) text: String,
     pub(crate) voice: String,
     pub(crate) speed: f64,
+    /// It goes ahead of the sentences that wait for their audio, or not at all (an acknowledgement).
+    pub(crate) ahead: bool,
 }
 
 /// The synthesised audio of a sentence: the PCM and the word ends the service gave.
@@ -33,6 +38,8 @@ pub(crate) enum Next {
     Play(u64, Audio),
     /// Ask the speech service.
     Ask(Request),
+    /// An acknowledgement that is not ready: by the time it was, nobody would need it.
+    Skip(u64),
 }
 
 type Key = (String, String, u64);
@@ -58,9 +65,25 @@ impl SpeakQueue {
         self.waiting.push_back(request);
     }
 
-    /// The next step, if one can be taken now: nothing while a request is in flight. Speech for a generation goes first,
-    /// in the order asked.
+    /// The next step, if one can be taken now. What is kept waits for no request (operator, 2026-12-27: no
+    /// acknowledgement was heard while the service took seconds for each sentence), but it does not overtake a sentence
+    /// unless it is to go ahead. Else nothing while a request is in flight; speech for a generation goes first, in the
+    /// order asked.
     pub(crate) fn next(&mut self) -> Option<Next> {
+        if let Some(at) = self.waiting.iter().position(|r| r.ahead) {
+            let request = self.waiting.remove(at)?;
+            let generation = request.generation?;
+            return Some(match self.kept.get(&key(&request)) {
+                Some(audio) => Next::Play(generation, audio.clone()),
+                None => Next::Skip(generation),
+            });
+        }
+        if self.flight == Some(Flight(None))
+            && let Some(at) = self.waiting.iter().position(|r| r.generation.is_some())
+            && let Some(audio) = self.waiting.get(at).and_then(|r| self.kept.get(&key(r))).cloned()
+        {
+            return Some(Next::Play(self.waiting.remove(at)?.generation?, audio));
+        }
         while self.flight.is_none() {
             let at = self.waiting.iter().position(|r| r.generation.is_some()).unwrap_or(0);
             let request = self.waiting.remove(at)?;
@@ -83,11 +106,22 @@ impl SpeakQueue {
             self.flight = None;
         }
         if let Some(audio) = audio
+            && request.text != WARM_UP
             && request.text.chars().count() <= KEPT_CHARS
             && self.kept.len() < KEPT
         {
             self.kept.insert(key(request), audio.clone());
         }
+    }
+
+    /// Whether nothing waits and nothing is asked.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.flight.is_none() && self.waiting.is_empty()
+    }
+
+    /// Keeps the audio of a phrase that was rendered before (see [`crate::phrases`]).
+    pub(crate) fn keep(&mut self, request: &Request, audio: Audio) {
+        self.kept.insert(key(request), audio);
     }
 
     /// Drops the waiting sentences of a stopped generation. Its request in flight is not waited for: a speech service that
@@ -110,6 +144,7 @@ mod tests {
             text: text.to_owned(),
             voice: "v".to_owned(),
             speed: 1.0,
+            ahead: false,
         }
     }
 
@@ -147,6 +182,41 @@ mod tests {
             Some(Next::Play(2, audio())),
             "no request for a kept phrase"
         );
+    }
+
+    /// The operator heard no acknowledgement: it waited behind a sentence that took 3 to 12 seconds.
+    #[test]
+    fn an_acknowledgement_goes_ahead_when_it_is_ready_and_not_at_all_when_it_is_not() {
+        let ahead = |generation, text: &str| Request {
+            ahead: true,
+            ..request(Some(generation), text)
+        };
+        let mut queue = SpeakQueue::default();
+        queue.keep(&request(None, "Checking."), audio());
+        queue.push(request(Some(1), "The answer."));
+        assert!(matches!(queue.next(), Some(Next::Ask(_))));
+        queue.push(request(Some(2), "And more."));
+        queue.push(ahead(3, "Checking."));
+        assert_eq!(queue.next(), Some(Next::Play(3, audio())));
+        queue.push(ahead(4, "One moment."));
+        assert_eq!(queue.next(), Some(Next::Skip(4)));
+        // A sentence of the reply that is kept keeps its place.
+        queue.push(request(Some(5), "Checking."));
+        assert_eq!(queue.next(), None, "the answer is still being made");
+        queue.done(&request(Some(1), "The answer."), Some(&audio()));
+        assert_eq!(queue.next(), Some(Next::Ask(request(Some(2), "And more."))));
+        queue.done(&request(Some(2), "And more."), None);
+        assert_eq!(queue.next(), Some(Next::Play(5, audio())));
+        assert!(queue.is_idle());
+        // Behind a phrase that is only rendered in advance it does not wait.
+        queue.push(request(None, "On it."));
+        assert!(!queue.is_idle(), "one waits");
+        assert!(matches!(queue.next(), Some(Next::Ask(_))));
+        assert!(!queue.is_idle(), "one is asked");
+        queue.push(request(Some(6), "Checking."));
+        assert_eq!(queue.next(), Some(Next::Play(6, audio())));
+        queue.push(request(Some(7), "Not kept."));
+        assert_eq!(queue.next(), None);
     }
 
     #[test]

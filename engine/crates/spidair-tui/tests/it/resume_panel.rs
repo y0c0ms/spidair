@@ -746,6 +746,27 @@ fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
     );
 }
 
+/// Esc clears the filter and keeps the highlighted session, so Enter opens that one.
+#[test]
+fn esc_on_a_filter_keeps_the_highlighted_session() {
+    let mut app = app(data(), "");
+    let data = data();
+    let second = data
+        .sessions
+        .iter()
+        .filter(|s| s.cwd == data.folder)
+        .nth(1)
+        .expect("two sessions here");
+    for c in second.title.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::ResumeFile(second.path.clone()))
+    );
+}
+
 /// The question says `y/N`: Enter is its No. Ctrl+Y is the editor's key, not a yes.
 #[test]
 fn enter_or_a_chord_on_the_delete_question_deletes_nothing() {

@@ -387,7 +387,7 @@ fn digest(dropped: &[Message], previous: Option<&str>, notes: &str) -> String {
     let mut tally = Tally::default();
     for message in dropped {
         match message {
-            Message::User(u) => tally.request(&user_text(&u.content)),
+            Message::User(u) => tally.request(&spidair_types::without_voice_notes(&user_text(&u.content))),
             Message::Assistant(a) => tally.calls(&a.content, &answered),
             Message::ToolResult(r) => tally.result(r),
             _ => {}

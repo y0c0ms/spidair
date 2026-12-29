@@ -35,7 +35,7 @@ pub(crate) enum Problem {
 
 /// Reads an ended command. A refusal that was read holds however the command ended.
 pub(crate) fn read(done: &Finished, timeout: Duration) -> Result<Reply, Problem> {
-    let stderr = String::from_utf8_lossy(&done.stderr.bytes);
+    let stderr = spidair_proctree::output::decode(&done.stderr.bytes);
     let code = done.status.and_then(|s| s.code());
     if code == Some(2) && !done.timed_out {
         return Ok(Reply {
@@ -71,7 +71,7 @@ fn parse(stdout: &Captured) -> Result<Reply, Problem> {
     if stdout.cut {
         return unreadable("stdout is longer than 64 KiB".to_owned());
     }
-    let text = String::from_utf8_lossy(&stdout.bytes);
+    let text = spidair_proctree::output::decode(&stdout.bytes);
     let text = text.trim();
     let value = serde_json::from_str::<Value>(text);
     if let Ok(Value::Object(map)) = &value {

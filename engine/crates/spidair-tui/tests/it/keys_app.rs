@@ -306,7 +306,7 @@ fn hotkeys_lists_every_binding_in_a_read_only_list() {
     // The end of the list: the last panel key's row and the last known clash.
     press(&mut app, KeyCode::End, NONE, now);
     let end = screen(&mut app, 100, 30);
-    assert!(end.contains("Notes: filter the notes by title"), "{end}");
+    assert!(end.contains("Todo: the keys to the agent's list, and back"), "{end}");
     assert!(
         end.contains("Alt+\\ (side panel) is rebindable as app.sidePanel.toggle"),
         "{end}"

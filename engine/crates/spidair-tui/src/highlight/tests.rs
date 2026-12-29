@@ -382,3 +382,38 @@ fn a_block_that_runs_past_the_window_is_coloured_inside_it() {
         assert!(rows[1][0].style.fg.is_some(), "{language}: the block is coloured");
     }
 }
+
+/// The scanner of the bash grammar looked up a character with a high number behind the end of a table: the program ended.
+#[test]
+fn an_icon_behind_a_brace_in_bash_is_text() {
+    for icon in ["\u{E9}", "\u{1F389}", "\u{F004D}", "\u{10FE24}"] {
+        let doc = format!("# {icon}\necho {{{icon} x\nfor f in {{{icon}; do\n  echo \"{icon}$f\"\ndone");
+        let rows = fresh("bash", &doc);
+        let shown: Vec<String> = rows.iter().map(|row| text(row)).collect();
+        assert_eq!(shown.join("\n"), doc);
+        assert!(
+            rows[4].iter().any(|span| span.style.fg.is_some()),
+            "`done` has its colour"
+        );
+    }
+}
+
+/// The other grammars read such characters themselves: they are letters of a name.
+#[test]
+fn a_name_with_an_accent_has_the_colour_of_a_name() {
+    let colours = |doc: &str| -> Vec<(String, Option<Color>)> {
+        let row = fresh("rust", doc).remove(0);
+        row.iter()
+            .map(|span| (span.content.to_string(), span.style.fg))
+            .collect()
+    };
+    let plain = colours("fn grosse() -> u8 { 1 }");
+    let accented = colours("fn größe() -> u8 { 1 }");
+    let named = |spans: &[(String, Option<Color>)], name: &str| {
+        let span = spans.iter().find(|(text, _)| text == name);
+        span.unwrap_or_else(|| panic!("{name} is a span of its own: {spans:?}"))
+            .1
+    };
+    assert!(named(&plain, "grosse").is_some());
+    assert_eq!(named(&accented, "größe"), named(&plain, "grosse"));
+}

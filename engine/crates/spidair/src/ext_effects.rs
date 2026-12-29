@@ -45,7 +45,7 @@ pub(crate) fn run_process(
         if let Some(mut pipe) = stderr {
             pipe.read_to_end(&mut bytes).ok();
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        spidair_proctree::output::decode(&bytes)
     });
     let limit = Duration::from_millis(timeout_ms.min(MAX_WAIT_MS));
     let started = Instant::now();

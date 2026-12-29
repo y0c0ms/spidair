@@ -6,7 +6,7 @@
 //! SHA-384 of the archive, unpacks the engine into `versions/<version>` and repoints the `current` symlink atomically.
 //! Nothing unverified is ever unpacked or installed; the previous version stays for `--rollback`.
 //!
-//! Layout (see `engine/tools/install.sh`, which creates it):
+//! Layout (created by `spidair install` from an unpacked release, [`install_local`], or by `engine/tools/install.sh`):
 //!
 //! ```text
 //! ~/.local/lib/spidair/versions/<version>/spidair   the real binaries
@@ -31,6 +31,7 @@ mod hex;
 mod install;
 mod key;
 mod layout;
+mod local;
 mod release;
 pub mod release_key;
 mod verify;
@@ -39,7 +40,8 @@ pub use client::ReleaseClient;
 pub use config::{DEFAULT_BASE_URL, DEFAULT_REPO, REPO_VAR, TOKEN_VAR, URL_VAR, UpdateConfig};
 pub use error::{Result, UpdateError};
 pub use install::{Check, InstallOutcome, Preflight, check, check_version, install, preflight, rollback};
-pub use layout::Layout;
+pub use layout::{Layout, PathCheck};
+pub use local::{LocalInstall, install_local};
 pub use release::{Asset, MAX_ASSET_BYTES, Release, SUMS_ASSET, SUMS_SIG_ASSET, newest};
 pub use verify::{ReleaseTrust, Sums};
 

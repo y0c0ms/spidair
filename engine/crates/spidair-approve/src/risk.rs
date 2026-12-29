@@ -134,6 +134,15 @@ mod tests {
         assert_eq!(edit_dir(cwd, "../other/z"), "/work/other");
     }
 
+    /// A project in the temp folder, and a file of it by the name the shell has for the folder.
+    #[test]
+    fn a_file_in_tmp_is_inside_a_project_that_is_there() {
+        let cwd = PathBuf::from(spidair_types::path::shell_path("/tmp")).join("proj");
+        assert_eq!(edit_dir(&cwd, "/tmp/proj/src/a.rs"), "src");
+        let outside = edit_dir(&cwd, "/tmp/other/a.rs");
+        assert_eq!(outside, key_path(&cwd.with_file_name("other")));
+    }
+
     /// The key of a Windows path is the same as the user's `/` pattern: no backslash in the key on any OS.
     #[test]
     fn key_path_uses_forward_slashes() {

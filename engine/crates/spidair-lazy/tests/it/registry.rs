@@ -835,3 +835,23 @@ fn a_place_whose_tools_never_came_is_not_on_the_menu() {
         json!(["subagent", "web"])
     );
 }
+
+#[test]
+fn an_unlisted_bundle_is_on_no_menu_and_still_loads_by_its_words() {
+    let quiet = Bundle::unlisted(
+        "reminders",
+        &["remind me"],
+        vec![Fake::arc("reminders", "The reminders.")],
+    );
+    let reg = Registry::new(core(), vec![web_bundle(), quiet], None);
+    let menu = reg
+        .declared_tools(false)
+        .iter()
+        .map(|tool| tool.definition())
+        .find(|def| def.name == "enable_tools")
+        .expect("enable_tools");
+    let menu = serde_json::to_string(&menu).expect("json");
+    assert!(menu.contains("web") && !menu.contains("remind"), "{menu}");
+    reg.on_prompt("remind me to call").expect("a load");
+    assert_eq!(reg.loaded_bundles(), ["reminders"]);
+}

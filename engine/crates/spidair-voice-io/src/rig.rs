@@ -117,6 +117,14 @@ fn spawn_stdin(tx: Sender<Msg>) {
     });
 }
 
+/// A command came before `open`.
+fn not_open() {
+    emit(&Event::Error {
+        kind: "not_open".into(),
+        detail: "the command needs an open helper".into(),
+    });
+}
+
 /// The speech services named in `open` are checked by a connection (nothing is sent). A refused one is an `error` of kind
 /// `stt_down` or `tts_down` (F12, F13), with no text in it.
 fn check_services(open: &Open) {
@@ -253,12 +261,18 @@ impl Helper {
         match command {
             Command::Open(open) => self.open(&open),
             Command::Close => return Flow::Stop,
+            Command::Configure(open) => match self.session.as_mut() {
+                Some(session) => {
+                    check_services(&open);
+                    session.configure(&open, Instant::now());
+                    // Devices that were opened again send nothing for a moment: that is no stall.
+                    self.last_frame = Instant::now();
+                }
+                None => not_open(),
+            },
             other => match self.session.as_mut() {
                 Some(session) => session.command(other),
-                None => emit(&Event::Error {
-                    kind: "not_open".into(),
-                    detail: "the command needs an open helper".into(),
-                }),
+                None => not_open(),
             },
         }
         Flow::Go
@@ -369,6 +383,38 @@ mod tests {
             helper.stall_event(resumed + Duration::from_millis(500)),
             None,
             "frames resumed: the next stall is 1 s after them"
+        );
+    }
+
+    /// New settings reach an open session, and without one they are refused like any other command.
+    #[test]
+    fn settings_are_for_an_open_helper() {
+        let (tx, _rx) = mpsc::channel();
+        let mut helper = Helper {
+            tx,
+            session: None,
+            last_frame: Instant::now(),
+            stalled: false,
+            exit_code: 0,
+        };
+        let mut told = |session: Option<Session>| {
+            helper.session = session;
+            let line = r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700,"tts_url":"http://127.0.0.1:1"}"#;
+            let _ = super::emitted();
+            let _ = helper.handle(Msg::Cmd(crate::protocol::decode_command(line).expect("settings")));
+            super::emitted()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Error { kind, .. } => Some(kind),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told(None), ["not_open"]);
+        assert_eq!(
+            told(Some(Session::for_test_live())),
+            ["tts_down"],
+            "the new service is looked at"
         );
     }
 

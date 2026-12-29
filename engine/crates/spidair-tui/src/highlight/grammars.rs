@@ -14,6 +14,9 @@ pub(super) struct Config {
     pub(super) query: Query,
     /// The colour of capture `i` of `query`.
     pub(super) colours: Vec<Option<Color>>,
+    /// The parser may not see a character outside ASCII: the scanner of the bash grammar reads behind the end of a table for one with
+    /// a high number (`{` in front of an icon), which ends the program.
+    pub(super) ascii_only: bool,
 }
 
 struct Grammar {
@@ -146,6 +149,7 @@ fn load(grammar: &Grammar) -> Option<Config> {
         language,
         query,
         colours,
+        ascii_only: grammar.names.contains(&"bash"),
     })
 }
 

@@ -120,9 +120,14 @@ pub fn runnable_range(text: &str) -> Option<Range<usize>> {
     inline_token(text).map(|token| token.range)
 }
 
-/// `text` with each escaped command token (`\/rename`, the backslash after the start or whitespace) made a plain `/rename`.
-/// Other backslashes stay.
+/// `text` with each escaped command token (`\/rename`, the backslash after the start or whitespace) made a plain `/rename`, and
+/// a `\!` it starts with made a plain `!`. Other backslashes stay.
 pub fn unescape(text: &str) -> String {
+    let text = if text.starts_with("\\!") {
+        slice_or_empty(text, 1..)
+    } else {
+        text
+    };
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for (at, _) in text.match_indices("\\/") {

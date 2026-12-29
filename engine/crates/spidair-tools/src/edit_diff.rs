@@ -558,6 +558,17 @@ mod tests {
         );
     }
 
+    /// Only a few places of the file are compared character by character. The one the text is from has to be among them, also
+    /// behind many lines of its length made of other letters.
+    #[test]
+    fn the_nearest_line_is_found_behind_many_lines_of_the_same_length() {
+        let file = format!("{}abcdefghix\n", "mnopqrstuv\n".repeat(8));
+        assert_eq!(
+            hint(&file, "abcdefghij").0,
+            "Closest match at line 9 (90% similar); first difference at line 9."
+        );
+    }
+
     /// The model reads the hint to correct its text: the line that differs must be in it.
     #[test]
     fn a_difference_late_in_a_long_block_is_the_last_line_shown() {

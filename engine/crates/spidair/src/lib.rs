@@ -58,6 +58,12 @@ mod cmd_auto_compact;
     reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
 )]
 mod cmd_choices;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
+mod cmd_install;
 mod cmd_io;
 mod cmd_login;
 #[expect(
@@ -412,6 +418,8 @@ where
 {
     // Its drop runs last: when this thread panics, the terminal is given back although another thread draws on it.
     let _screen = spidair_tui::app::GiveBackOnPanic;
+    // Before anything is started, also by the launcher and the subcommands.
+    spidair_proctree::keep_std_handles();
     let compiled = Compiled {
         extra,
         manifests: user_manifests,
@@ -446,6 +454,9 @@ where
     if let Some(args::Command::Update(update)) = &args.command {
         return cmd_update::run(update);
     }
+    if let Some(args::Command::Install) = &args.command {
+        return cmd_install::run();
+    }
     if let Some(args::Command::Choices(choices)) = &args.command {
         return cmd_choices::run(choices);
     }
@@ -465,6 +476,9 @@ where
     // The profile is resolved once here (--profile, SPIDAIR_PROFILE, else interactive) and read by every mode through the config.
     profile::settle(&mut args, &config::Env::process());
     let extra = skip_incompatible(compiled.extra, &compiled.manifests);
+    if args.print_mode() {
+        spidair_tools::process::end_everything_at_exit();
+    }
     let code = match tokio::runtime::Runtime::new() {
         Ok(rt) => {
             let code = rt.block_on(run(args, extra, side_views));

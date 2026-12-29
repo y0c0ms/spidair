@@ -25,7 +25,15 @@ const HINTS: &[(&str, &str)] = &[
     ("esc", "cancel"),
 ];
 
-/// One entry of a [`Select`].
+/// The most choices a list offers without naming the filter: they are read at a glance. Typing filters them all the same.
+const FEW: usize = 6;
+/// The hints of a list of at most [`FEW`] choices.
+const HINTS_FEW: &[(&str, &str)] = &[("↑↓", "navigate"), ("enter", "select"), ("esc", "cancel")];
+
+/// The hints of a list that is only read (`/hotkeys`).
+const HINTS_READ: &[(&str, &str)] = &[("↑↓", "scroll"), ("type", "filter"), ("esc", "close")];
+
+/// One entry of a [`Select`]. A text with a tab is the label and, after the tab, its description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectItem {
     /// What is shown and filtered on.
@@ -36,9 +44,16 @@ pub struct SelectItem {
 
 impl<S: Into<String>> From<S> for SelectItem {
     fn from(label: S) -> Self {
-        Self {
-            label: label.into(),
-            description: None,
+        let label = label.into();
+        match label.split_once('\t') {
+            Some((label, description)) => Self {
+                label: label.to_owned(),
+                description: Some(description.to_owned()),
+            },
+            None => Self {
+                label,
+                description: None,
+            },
         }
     }
 }
@@ -90,11 +105,18 @@ pub struct Select {
 }
 
 impl Select {
-    /// A dialog titled `title` over `items`; the first item is highlighted.
+    /// A dialog titled `title` over `items`; the first item is highlighted. The first line of `title` is the heading, and
+    /// what follows it explains it in the text colour.
     pub fn new<I: Into<SelectItem>>(title: impl Into<String>, items: impl IntoIterator<Item = I>) -> Self {
         let items: Vec<SelectItem> = items.into_iter().map(Into::into).collect();
+        let title: String = title.into();
+        let (title, description) = match title.split_once('\n') {
+            Some((title, more)) => (title.to_owned(), Some(more.trim_start_matches('\n').to_owned())),
+            None => (title, None),
+        };
+        let hints = if items.len() > FEW { HINTS } else { HINTS_FEW };
         Self {
-            chrome: Chrome::new(title, None, HINTS),
+            chrome: Chrome::new(title, description, hints),
             matches: (0..items.len()).collect(),
             items,
             filter: String::new(),
@@ -110,6 +132,25 @@ impl Select {
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.chrome.description = Some(description.into());
         self
+    }
+
+    /// The list is only read: its key hints offer no choice.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.chrome.hints = HINTS_READ;
+        self
+    }
+
+    /// Starts on item `index` (the value in use), when there is one.
+    #[must_use]
+    pub fn starting_at(mut self, index: usize) -> Self {
+        self.selected = index.min(self.items.len().saturating_sub(1));
+        self
+    }
+
+    /// The frame around the list.
+    pub(super) fn chrome(&self) -> &Chrome {
+        &self.chrome
     }
 
     /// The text typed so far.
@@ -290,12 +331,22 @@ impl Component for Select {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let gap = self.gap(area.width, theme);
-        let mut body = self.body(theme);
+        // A choice longer than the screen says that it goes on.
+        let room = usize::from(area.width.saturating_sub(2));
+        let mut body: Vec<_> = self
+            .body(theme)
+            .iter()
+            .map(|line| crate::text::truncate(line, room, "…"))
+            .collect();
         body.resize(self.list_rows(), Line::default());
         self.chrome.render(area, buf, theme, gap, body);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
+        // A description that does not fit has the paging keys; a list that long has none to read.
+        if self.chrome.page(key.code) {
+            return Handled::Consumed;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = isize::try_from(MAX_VISIBLE).unwrap_or(isize::MAX);
         match key.code {

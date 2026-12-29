@@ -79,6 +79,8 @@ pub(super) struct Ctx<'a> {
     pub(super) thinking_label: Option<&'a str>,
     pub(super) thinking_style: ThinkingStyle,
     pub(super) tools_expanded: bool,
+    /// The rows an expanded result stops at; every row where find widens the block, as a match may be on any of them.
+    pub(super) cap: usize,
     /// One esc press has armed the stop of the run: the running calls say so (see `view::STOP_AGAIN_HINT`).
     pub(super) stop_armed: bool,
 }
@@ -92,8 +94,8 @@ pub(super) struct Block {
 /// The lines of a block at one width.
 struct Cache {
     width: u16,
-    /// The tools were expanded when these lines were laid out (see [`Block::lines`]).
-    expanded: bool,
+    /// The `tools_expanded` and `cap` it was laid out with.
+    expanded: (bool, usize),
     lines: Vec<Line<'static>>,
     /// Rows of diagram placeholders in `lines`, with the diagram each one opens.
     diagrams: Vec<(usize, DiagramId)>,
@@ -125,7 +127,7 @@ impl Cache {
         }
         Self {
             width,
-            expanded: false,
+            expanded: (false, 0),
             lines,
             diagrams,
             fresh: true,
@@ -156,17 +158,16 @@ impl Block {
     /// The lines at `ctx.width`: a blank separator line, then the content (nothing when the block is empty).
     pub(super) fn lines(&mut self, ctx: &Ctx<'_>) -> &[Line<'static>] {
         // A running call and a hidden thinking run change with the clock: their lines are laid out on every frame.
-        let current = self
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.width == ctx.width && c.expanded == ctx.tools_expanded && c.fresh && !self.clocked(ctx));
+        let current = self.cache.as_ref().is_some_and(|c| {
+            c.width == ctx.width && c.expanded == (ctx.tools_expanded, ctx.cap) && c.fresh && !self.clocked(ctx)
+        });
         if !current {
             let old = self
                 .cache
                 .take()
-                .filter(|c| c.width == ctx.width && c.expanded == ctx.tools_expanded);
+                .filter(|c| c.width == ctx.width && c.expanded == (ctx.tools_expanded, ctx.cap));
             let mut cache = self.layout(ctx, old);
-            cache.expanded = ctx.tools_expanded;
+            cache.expanded = (ctx.tools_expanded, ctx.cap);
             self.cache = Some(cache);
         }
         self.cache.as_ref().map_or(&[], |c| &c.lines)
@@ -504,6 +505,7 @@ mod tests {
                 low_motion: false,
             },
             tools_expanded: false,
+            cap: crate::transcript::view::WORK_EXPANDED_LINES,
             stop_armed: false,
         }
     }
@@ -549,6 +551,16 @@ mod tests {
             assert_eq!(got, whole_text(&visible, &theme), "after {visible:?}");
         }
         open_frames
+    }
+
+    /// A line that only looks like a fence (a backtick fence has no backtick after it) opens no code block: the split
+    /// stays out of the real one below it.
+    #[test]
+    fn a_line_that_only_looks_like_a_fence_does_not_split_the_code_below_it() {
+        let doc = "```npm i``` installs it\n\n```\nline one\n\nline two\n```\n\nafter\n";
+        for chunk in [3, 7] {
+            streamed_matches_whole(doc, chunk, 10_000);
+        }
     }
 
     #[test]

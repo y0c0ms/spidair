@@ -5,6 +5,8 @@ pub const STOCK_PHRASES: [&str; 2] = ["Thank you.", "[BLANK_AUDIO]"];
 
 /// The voiced audio an utterance needs before it is sent to recognition (VM-12).
 const MIN_VOICED_MS: u64 = 500;
+/// The same for an utterance that may answer a reply: "yes" is 300 ms (Agent Hub's least).
+const MIN_ANSWER_MS: u64 = 200;
 /// The voiced audio under which a stock phrase is dropped (F5, VM-25).
 const STOCK_BELOW_MS: u64 = 800;
 
@@ -12,6 +14,12 @@ const STOCK_BELOW_MS: u64 = 800;
 #[must_use]
 pub fn sent_to_stt(voiced_ms: u64) -> bool {
     voiced_ms >= MIN_VOICED_MS
+}
+
+/// [`sent_to_stt`] for an utterance during a reply or soon after it.
+#[must_use]
+pub fn answer_sent_to_stt(voiced_ms: u64) -> bool {
+    voiced_ms >= MIN_ANSWER_MS
 }
 
 /// Whether a final transcript of an utterance with `voiced_ms` of voiced audio is shown and sent as a prompt (VM-25:

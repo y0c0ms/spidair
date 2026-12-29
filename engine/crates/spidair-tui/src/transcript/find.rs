@@ -203,6 +203,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: self.tools_expanded || self.find.is_some(),
+            cap: super::view::expanded_cap(self.find.is_some()),
             stop_armed: self.stop_armed,
         };
         let mut seen = 0;
