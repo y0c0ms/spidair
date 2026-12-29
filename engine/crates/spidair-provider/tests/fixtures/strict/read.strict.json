@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "required": [
+    "path",
+    "offset",
+    "limit"
+  ],
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Path to the file to read (relative or absolute)"
+    },
+    "offset": {
+      "anyOf": [
+        {
+          "type": "number",
+          "description": "Line number to start reading from (1-indexed)"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "limit": {
+      "anyOf": [
+        {
+          "type": "number",
+          "description": "Maximum number of lines to read"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

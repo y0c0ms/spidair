@@ -1,0 +1,14 @@
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant D as Store
+    C->>S: POST /session
+    loop every 2s
+        S->>D: poll events
+    end
+    alt has events
+        D-->>S: batch
+        S-->>C: SSE batch
+    else empty
+        S-->>C: heartbeat
+    end
