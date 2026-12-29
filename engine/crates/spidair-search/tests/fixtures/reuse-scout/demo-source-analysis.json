@@ -1,0 +1,626 @@
+{
+  "id": "demo-source-analysis",
+  "stack": "rust",
+  "part": {
+    "name": "TypeScript source analysis",
+    "role": "parse a TypeScript extension file and walk its AST"
+  },
+  "expected": [
+    "oxc_parser",
+    "swc_ecma_parser"
+  ],
+  "expectVerdict": "BORROW",
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "oxc_parser",
+      "url": "https://crates.io/crates/oxc_parser",
+      "verified": true,
+      "description": "A collection of JavaScript tools written in Rust.",
+      "license": "MIT",
+      "lastRelease": "2026-11-23T10:52:10.149361Z",
+      "downloads": 13127154,
+      "repo": "oxc-project/oxc",
+      "facts": {
+        "keywords": [
+          "javascript",
+          "linter",
+          "minifier",
+          "parser",
+          "typescript"
+        ],
+        "categories": [
+          "development-tools",
+          "compilers",
+          "web-programming"
+        ],
+        "docItems": [
+          "ParseOptions",
+          "Parser",
+          "ParserReturn",
+          "Token",
+          "Kind"
+        ],
+        "dependentsTotal": 288,
+        "dependents": [
+          {
+            "name": "oxc_semantic",
+            "categories": [
+              "development-tools",
+              "compilers",
+              "web-programming"
+            ],
+            "keywords": [
+              "javascript",
+              "linter",
+              "minifier",
+              "parser",
+              "typescript"
+            ],
+            "description": "A collection of JavaScript tools written in Rust.",
+            "downloads": 7006402
+          },
+          {
+            "name": "oxc_codegen",
+            "categories": [
+              "development-tools",
+              "compilers",
+              "web-programming"
+            ],
+            "keywords": [
+              "javascript",
+              "linter",
+              "minifier",
+              "parser",
+              "typescript"
+            ],
+            "description": "A collection of JavaScript tools written in Rust.",
+            "downloads": 4774522
+          },
+          {
+            "name": "oxc_transformer",
+            "categories": [
+              "development-tools",
+              "compilers",
+              "web-programming"
+            ],
+            "keywords": [
+              "javascript",
+              "linter",
+              "minifier",
+              "parser",
+              "typescript"
+            ],
+            "description": "A collection of JavaScript tools written in Rust.",
+            "downloads": 2780178
+          },
+          {
+            "name": "oxc_mangler",
+            "categories": [
+              "development-tools",
+              "compilers",
+              "web-programming"
+            ],
+            "keywords": [
+              "javascript",
+              "linter",
+              "minifier",
+              "parser",
+              "typescript"
+            ],
+            "description": "A collection of JavaScript tools written in Rust.",
+            "downloads": 2605685
+          },
+          {
+            "name": "oxc_isolated_declarations",
+            "categories": [
+              "development-tools",
+              "compilers",
+              "web-programming"
+            ],
+            "keywords": [
+              "javascript",
+              "linter",
+              "minifier",
+              "parser",
+              "typescript"
+            ],
+            "description": "A collection of JavaScript tools written in Rust.",
+            "downloads": 2561908
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "swc_ecma_parser",
+      "url": "https://crates.io/crates/swc_ecma_parser",
+      "verified": true,
+      "description": "Feature-complete es2019 parser.",
+      "license": "Apache-2.0",
+      "lastRelease": "2026-11-23T13:44:51.070788Z",
+      "downloads": 45800296,
+      "repo": "swc-project/swc",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Context",
+          "EsSyntax",
+          "FlowSyntax",
+          "Parser",
+          "ParserCheckpoint",
+          "StringInput",
+          "SyntaxFlags",
+          "TsSyntax",
+          "Syntax",
+          "Input",
+          "byte_search",
+          "declare_keyword",
+          "ident_like",
+          "known_ident",
+          "known_ident_token",
+          "safe_byte_match_table",
+          "parse_file_as_commonjs",
+          "parse_file_as_expr",
+          "parse_file_as_module",
+          "parse_file_as_program",
+          "parse_file_as_script",
+          "with_file_parser",
+          "PResult"
+        ],
+        "dependentsTotal": 184,
+        "dependents": [
+          {
+            "name": "swc_ecma_transforms_base",
+            "categories": [],
+            "keywords": [],
+            "description": "rust port of babel and closure compiler.",
+            "downloads": 16529465
+          },
+          {
+            "name": "swc_ecma_utils",
+            "categories": [],
+            "keywords": [],
+            "description": "Utilities for swc ecmascript ast nodes",
+            "downloads": 16347688
+          },
+          {
+            "name": "swc_ecma_codegen",
+            "categories": [],
+            "keywords": [],
+            "description": "Ecmascript code generator for the swc project.",
+            "downloads": 16066720
+          },
+          {
+            "name": "swc_ecma_transforms_react",
+            "categories": [],
+            "keywords": [],
+            "description": "rust port of babel and closure compiler.",
+            "downloads": 12210542
+          },
+          {
+            "name": "swc_ecma_transforms_typescript",
+            "categories": [],
+            "keywords": [],
+            "description": "rust port of babel and closure compiler.",
+            "downloads": 11997659
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "ezno",
+      "url": "https://crates.io/crates/ezno",
+      "verified": true,
+      "description": "A fast and correct TypeScript type checker and compiler with additional experiments. For use as a library or through the CLI",
+      "license": "MIT",
+      "lastRelease": "2024-11-13T19:53:35.126244Z",
+      "downloads": 27696,
+      "repo": "kaleidawave/ezno",
+      "facts": {
+        "keywords": [
+          "javascript",
+          "type-checker",
+          "typescript"
+        ],
+        "categories": [
+          "compilers"
+        ],
+        "dependentsTotal": 0,
+        "dependents": [],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "tree-sitter-typescript",
+      "url": "https://crates.io/crates/tree-sitter-typescript",
+      "verified": true,
+      "description": "TypeScript and TSX grammars for tree-sitter",
+      "license": "MIT",
+      "lastRelease": "2024-11-11T02:33:46.110337Z",
+      "downloads": 21538306,
+      "repo": "tree-sitter/tree-sitter-typescript",
+      "facts": {
+        "keywords": [
+          "incremental",
+          "parsing",
+          "tree-sitter",
+          "tsx",
+          "typescript"
+        ],
+        "categories": [
+          "parsing",
+          "text-editors"
+        ],
+        "docItems": [
+          "HIGHLIGHTS_QUERY",
+          "LANGUAGE_TSX",
+          "LANGUAGE_TYPESCRIPT",
+          "LOCALS_QUERY",
+          "TAGS_QUERY",
+          "TSX_NODE_TYPES",
+          "TYPESCRIPT_NODE_TYPES"
+        ],
+        "dependentsTotal": 957,
+        "dependents": [
+          {
+            "name": "ast-grep-core",
+            "categories": [
+              "command-line-utilities",
+              "development-tools",
+              "parsing"
+            ],
+            "keywords": [
+              "ast",
+              "codemod",
+              "pattern",
+              "rewrite",
+              "search"
+            ],
+            "description": "Search and Rewrite code at large scale using precise AST pattern",
+            "downloads": 3262809
+          },
+          {
+            "name": "ast-grep-language",
+            "categories": [],
+            "keywords": [
+              "ast",
+              "codemod",
+              "pattern",
+              "rewrite",
+              "search"
+            ],
+            "description": "Search and Rewrite code at large scale using precise AST pattern",
+            "downloads": 2718706
+          },
+          {
+            "name": "gpui-component",
+            "categories": [],
+            "keywords": [
+              "desktop",
+              "gpui",
+              "shadcn",
+              "ui",
+              "uikit"
+            ],
+            "description": "GPUI Component: the styled component library of GPUI Kit, with 60+ desktop UI components for GPUI.",
+            "downloads": 849418
+          },
+          {
+            "name": "ast-grep-config",
+            "categories": [],
+            "keywords": [
+              "ast",
+              "codemod",
+              "pattern",
+              "rewrite",
+              "search"
+            ],
+            "description": "Search and Rewrite code at large scale using precise AST pattern",
+            "downloads": 595348
+          },
+          {
+            "name": "rust-code-analysis",
+            "categories": [],
+            "keywords": [
+              "metrics"
+            ],
+            "description": "Tool to compute and export code metrics",
+            "downloads": 210250
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "syn",
+      "url": "https://crates.io/crates/syn",
+      "verified": true,
+      "description": "Parser for Rust source code",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-09T05:53:12.392384Z",
+      "downloads": 3244819663,
+      "repo": "dtolnay/syn",
+      "facts": {
+        "keywords": [
+          "macros",
+          "syn"
+        ],
+        "categories": [
+          "development-tools::procedural-macro-helpers",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Abi",
+          "AngleBracketedGenericArguments",
+          "Arm",
+          "AssocConst",
+          "AssocType",
+          "Attribute",
+          "Block",
+          "BlockModifiers",
+          "BoundLifetimes",
+          "ClosureModifiers",
+          "ConstModifiers",
+          "ConstParam",
+          "Constraint",
+          "DataEnum",
+          "DataStruct",
+          "DataUnion",
+          "DeriveInput",
+          "Error",
+          "ExprArray",
+          "ExprAssign",
+          "ExprAsync",
+          "ExprAwait",
+          "ExprBinary",
+          "ExprBlock",
+          "ExprBreak",
+          "ExprCall",
+          "ExprCast",
+          "ExprClosure",
+          "ExprConst",
+          "ExprContinue",
+          "ExprField",
+          "ExprForLoop",
+          "ExprGroup",
+          "ExprIf",
+          "ExprIndex",
+          "ExprInfer",
+          "ExprLet",
+          "ExprLit",
+          "ExprLoop",
+          "ExprMacro",
+          "ExprMatch",
+          "ExprMethodCall",
+          "ExprParen",
+          "ExprPath",
+          "ExprRange",
+          "ExprRawAddr",
+          "ExprReference",
+          "ExprRepeat",
+          "ExprReturn",
+          "ExprStruct",
+          "ExprTry",
+          "ExprTryBlock",
+          "ExprTuple",
+          "ExprUnary",
+          "ExprUnsafe",
+          "ExprWhile",
+          "ExprYield",
+          "Field",
+          "FieldModifiers",
+          "FieldPat",
+          "FieldValue",
+          "FieldsNamed",
+          "FieldsUnnamed",
+          "File",
+          "FnModifiers",
+          "FnPtrVariadic",
+          "ForeignItemFn",
+          "ForeignItemMacro",
+          "ForeignItemStatic",
+          "ForeignItemType",
+          "Frontmatter",
+          "Generics",
+          "Ident",
+          "ImplGenerics",
+          "ImplItemConst",
+          "ImplItemFn",
+          "ImplItemMacro",
+          "ImplItemType",
+          "ImplModifiers",
+          "Index",
+          "ItemConst",
+          "ItemEnum",
+          "ItemExternCrate",
+          "ItemFn",
+          "ItemForeignMod",
+          "ItemImpl",
+          "ItemMacro",
+          "ItemMod",
+          "ItemStatic",
+          "ItemStruct",
+          "ItemTrait",
+          "ItemTraitAlias",
+          "ItemType",
+          "ItemUnion",
+          "ItemUse",
+          "Label",
+          "Lifetime",
+          "LifetimeParam",
+          "LitBool",
+          "LitByte",
+          "LitByteStr",
+          "LitCStr",
+          "LitChar",
+          "LitFloat",
+          "LitInt",
+          "LitStr",
+          "Local",
+          "LocalInit",
+          "LocalModifiers",
+          "Macro",
+          "MetaList",
+          "MetaNameValue",
+          "NamedArg",
+          "ParenthesizedGenericArguments",
+          "PatConst",
+          "PatGuard",
+          "PatIdent",
+          "PatLit",
+          "PatMacro",
+          "PatOr",
+          "PatParen",
+          "PatPath",
+          "PatRange",
+          "PatReference",
+          "PatRest",
+          "PatSlice",
+          "PatStruct",
+          "PatTuple",
+          "PatTupleStruct",
+          "PatType",
+          "PatWild",
+          "Path",
+          "PathSegment",
+          "PreciseCapture",
+          "PredicateLifetime",
+          "PredicateType",
+          "QSelf",
+          "Receiver",
+          "Signature",
+          "StmtMacro",
+          "TraitBound",
+          "TraitBoundModifiers",
+          "TraitItemConst",
+          "TraitItemFn",
+          "TraitItemMacro",
+          "TraitItemType",
+          "TraitModifiers",
+          "Turbofish",
+          "TypeArray",
+          "TypeFnPtr",
+          "TypeGenerics",
+          "TypeGroup",
+          "TypeImplTrait",
+          "TypeInfer",
+          "TypeMacro",
+          "TypeModifiers",
+          "TypeNever",
+          "TypeParam",
+          "TypeParen",
+          "TypePath",
+          "TypePtr",
+          "TypeReference",
+          "TypeSlice",
+          "TypeTraitObject",
+          "TypeTuple",
+          "UseGlob",
+          "UseGroup",
+          "UseName",
+          "UsePath",
+          "UseRename",
+          "Variadic",
+          "Variant",
+          "VisRestricted",
+          "WhereClause",
+          "AttrStyle",
+          "BinOp",
+          "CapturedParam",
+          "Data",
+          "Expr",
+          "Fields",
+          "FnArg",
+          "ForeignItem",
+          "GenericArgument",
+          "GenericParam",
+          "ImplItem",
+          "Item",
+          "Lit",
+          "MacroDelimiter",
+          "Member",
+          "Meta",
+          "Pat",
+          "PathArguments",
+          "PointerMutability",
+          "RangeLimits",
+          "ReceiverKind",
+          "ReturnType",
+          "Safety",
+          "StaticMutability",
+          "Stmt",
+          "TraitItem"
+        ],
+        "dependentsTotal": 19797,
+        "dependents": [
+          {
+            "name": "thiserror-impl",
+            "categories": [],
+            "keywords": [],
+            "description": "Implementation detail of the `thiserror` crate",
+            "downloads": 1969663441
+          },
+          {
+            "name": "serde_derive",
+            "categories": [
+              "no-std",
+              "no-std::no-alloc"
+            ],
+            "keywords": [
+              "derive",
+              "no_std",
+              "serde",
+              "serialization"
+            ],
+            "description": "Macros 1.1 implementation of #[derive(Serialize, Deserialize)]",
+            "downloads": 1714333785
+          },
+          {
+            "name": "anyhow",
+            "categories": [
+              "no-std",
+              "rust-patterns"
+            ],
+            "keywords": [
+              "error",
+              "error-handling"
+            ],
+            "description": "Flexible concrete Error type built on std::error::Error",
+            "downloads": 1233803716
+          },
+          {
+            "name": "tokio-macros",
+            "categories": [
+              "asynchronous"
+            ],
+            "keywords": [],
+            "description": "Tokio's proc macros.",
+            "downloads": 1034437330
+          },
+          {
+            "name": "futures-macro",
+            "categories": [],
+            "keywords": [],
+            "description": "The futures-rs procedural macro implementations.",
+            "downloads": 1016015144
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

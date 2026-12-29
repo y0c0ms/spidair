@@ -1,0 +1,75 @@
+{
+  "id": "node-yaml",
+  "stack": "node",
+  "part": {
+    "name": "YAML documents",
+    "role": "parse and stringify YAML documents"
+  },
+  "expected": [
+    "yaml",
+    "js-yaml"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "npm",
+      "name": "yaml",
+      "url": "https://www.npmjs.com/package/yaml",
+      "verified": true,
+      "description": "JavaScript parser and stringifier for YAML",
+      "license": "ISC",
+      "lastRelease": "2026-09-11T20:30:10.905Z",
+      "repo": "eemeli/yaml",
+      "facts": {
+        "keywords": [
+          "YAML",
+          "parser",
+          "stringifier"
+        ],
+        "categories": [],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "js-yaml",
+      "url": "https://www.npmjs.com/package/js-yaml",
+      "verified": true,
+      "description": "YAML 1.2 parser and serializer",
+      "license": "MIT",
+      "lastRelease": "2026-10-15T23:28:37.500Z",
+      "repo": "nodeca/js-yaml",
+      "facts": {
+        "keywords": [
+          "yaml",
+          "parser",
+          "serializer",
+          "pyyaml"
+        ],
+        "categories": [],
+        "readme": "YAML 1.2 parser and serializer for JavaScript.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "yaml-js",
+      "url": "https://www.npmjs.com/package/yaml-js",
+      "verified": true,
+      "description": "Pure Javascript YAML loader and dumper, ported from PyYAML",
+      "license": "WTFPL",
+      "lastRelease": "2021-09-19T20:32:11.845Z",
+      "repo": "connec/yaml-js",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "readme": "This project is now abandoned and the repository archived. The license should allow you to fork and do whatever you want, in case you cannot migrate to a different YAML library.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    }
+  ],
+  "missing": []
+}

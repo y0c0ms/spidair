@@ -113,7 +113,9 @@ fn enable_tools_describes_every_standard_bundle_with_its_tools_and_summary() {
         );
     }
     assert!(
-        definition.description.contains("- web (web_search): search the web,"),
+        definition
+            .description
+            .contains("- web (web_search): search the web, read pages;"),
         "the tools a bundle adds are named: {}",
         definition.description
     );

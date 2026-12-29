@@ -1,0 +1,632 @@
+{
+  "id": "pdf-parser",
+  "stack": "rust",
+  "part": {
+    "name": "PDF parser",
+    "role": "read PDF objects, xref and object streams"
+  },
+  "expected": [
+    "lopdf"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "lopdf",
+      "url": "https://crates.io/crates/lopdf",
+      "verified": true,
+      "description": "A Rust library for PDF document manipulation.",
+      "license": "MIT",
+      "lastRelease": "2026-11-04T02:14:10.293460Z",
+      "downloads": 33666205,
+      "repo": "J-F-Liu/lopdf",
+      "facts": {
+        "keywords": [
+          "editing",
+          "manipulation",
+          "merge",
+          "pdf"
+        ],
+        "categories": [
+          "text-processing"
+        ],
+        "docItems": [
+          "Bookmark",
+          "DateTime",
+          "Destination",
+          "Dictionary",
+          "Document",
+          "IncrementalDocument",
+          "Linearization",
+          "LoadOptions",
+          "ObjectStream",
+          "ObjectStreamBuilder",
+          "ObjectStreamConfig",
+          "PdfMetadata",
+          "Reader",
+          "SaveOptions",
+          "SaveOptionsBuilder",
+          "Stream",
+          "Toc",
+          "TocType",
+          "Writer",
+          "DecompressError",
+          "Encoding",
+          "Error",
+          "Object",
+          "Outline",
+          "ParseError",
+          "StringFormat",
+          "dictionary",
+          "decode_text_string",
+          "encode_utf16_be",
+          "encode_utf8",
+          "substr",
+          "substring",
+          "text_string",
+          "FilterFunc",
+          "ObjectId",
+          "Result",
+          "DEFAULT_MAX_DECOMPRESSED_SIZE"
+        ],
+        "dependentsTotal": 470,
+        "dependents": [
+          {
+            "name": "c2pa",
+            "categories": [
+              "api-bindings"
+            ],
+            "keywords": [
+              "metadata",
+              "xmp"
+            ],
+            "description": "Rust SDK for C2PA (Coalition for Content Provenance and Authenticity) implementors",
+            "downloads": 10958041
+          },
+          {
+            "name": "pdf-extract",
+            "categories": [],
+            "keywords": [
+              "pdf",
+              "pdf2text",
+              "pdf2txt",
+              "text"
+            ],
+            "description": "A library to extract content from pdfs",
+            "downloads": 9128571
+          },
+          {
+            "name": "rig-core",
+            "categories": [],
+            "keywords": [],
+            "description": "An opinionated library for building LLM powered applications.",
+            "downloads": 4842224
+          },
+          {
+            "name": "printpdf",
+            "categories": [
+              "gui"
+            ],
+            "keywords": [
+              "graphics",
+              "gui",
+              "pdf",
+              "wkhtmltopdf"
+            ],
+            "description": "Rust library for reading and writing PDF files",
+            "downloads": 4347362
+          },
+          {
+            "name": "pdf-inspector",
+            "categories": [],
+            "keywords": [],
+            "description": "Fast PDF inspection, classification, and text extraction with smart scanned vs text-based detection",
+            "downloads": 1830811
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "pdf-extract",
+      "url": "https://crates.io/crates/pdf-extract",
+      "verified": true,
+      "description": "A library to extract content from pdfs",
+      "license": "MIT",
+      "lastRelease": "2026-09-16T15:12:00.778645Z",
+      "downloads": 9128571,
+      "repo": "jrmuizel/pdf-extract",
+      "facts": {
+        "keywords": [
+          "pdf",
+          "pdf2text",
+          "pdf2txt",
+          "text"
+        ],
+        "categories": [],
+        "docItems": [
+          "Bookmark",
+          "CalGray",
+          "CalRGB",
+          "Destination",
+          "Dictionary",
+          "Document",
+          "EncryptionState",
+          "FontData",
+          "HTMLOutput",
+          "IncrementalDocument",
+          "Lab",
+          "LoadOptions",
+          "MediaBox",
+          "ObjectStream",
+          "ObjectStreamBuilder",
+          "ObjectStreamConfig",
+          "Path",
+          "PdfMetadata",
+          "Permissions",
+          "PlainTextOutput",
+          "Reader",
+          "SVGOutput",
+          "SaveOptions",
+          "SaveOptionsBuilder",
+          "Separation",
+          "Space",
+          "Stream",
+          "Toc",
+          "WriteAdapter",
+          "AlternateColorSpace",
+          "ColorSpace",
+          "Encoding",
+          "EncryptionVersion",
+          "Error",
+          "Object",
+          "Outline",
+          "OutputError",
+          "PathOp",
+          "StringFormat",
+          "ConvertToFmt",
+          "OutputDev",
+          "dictionary",
+          "decode_text_string",
+          "encode_utf16_be",
+          "encode_utf8",
+          "extract_text",
+          "extract_text_by_pages",
+          "extract_text_by_pages_encrypted",
+          "extract_text_encrypted",
+          "extract_text_from_mem",
+          "extract_text_from_mem_by_pages",
+          "extract_text_from_mem_by_pages_encrypted",
+          "extract_text_from_mem_encrypted",
+          "output_doc",
+          "output_doc_encrypted",
+          "output_doc_page",
+          "print_metadata",
+          "substr",
+          "substring",
+          "text_string",
+          "FilterFunc",
+          "ObjectId",
+          "Transform"
+        ],
+        "dependentsTotal": 302,
+        "dependents": [
+          {
+            "name": "omniparse",
+            "categories": [
+              "parsing",
+              "text-processing"
+            ],
+            "keywords": [
+              "extraction",
+              "metadata",
+              "ocr",
+              "parser",
+              "pdf"
+            ],
+            "description": "A Rust toolkit for detecting and extracting metadata, text, and content from various file formats",
+            "downloads": 574113
+          },
+          {
+            "name": "langchain-rust",
+            "categories": [],
+            "keywords": [
+              "chain",
+              "chatgpt",
+              "langchain",
+              "llm"
+            ],
+            "description": "LangChain for Rust, the easiest way to write LLM-based programs in Rust",
+            "downloads": 165856
+          },
+          {
+            "name": "havocompare",
+            "categories": [
+              "filesystem"
+            ],
+            "keywords": [
+              "compare",
+              "csv",
+              "diff",
+              "difference",
+              "image"
+            ],
+            "description": "A flexible rule-based file and folder comparison tool and crate including nice html reporting. Compares CSVs, JSON, text files, pdf-texts and images.",
+            "downloads": 112160
+          },
+          {
+            "name": "pmat",
+            "categories": [
+              "development-tools::testing",
+              "command-line-utilities",
+              "development-tools"
+            ],
+            "keywords": [
+              "ai",
+              "code-analysis",
+              "mcp",
+              "quality",
+              "refactoring"
+            ],
+            "description": "PMAT - Zero-config AI context generation and code quality toolkit (CLI, MCP, HTTP)",
+            "downloads": 75391
+          },
+          {
+            "name": "morsels_indexer",
+            "categories": [
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "search"
+            ],
+            "description": "A complete and more scalable pre-built index approach to client-side search.",
+            "downloads": 43209
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "pdfium-render",
+      "url": "https://crates.io/crates/pdfium-render",
+      "verified": true,
+      "description": "A high-level idiomatic Rust wrapper around Pdfium, the C++ PDF library used by the Google Chromium project.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-21T18:10:48.921287Z",
+      "downloads": 4347013,
+      "repo": "ajrcarey/pdfium-render",
+      "facts": {
+        "keywords": [
+          "pdf",
+          "pdfium"
+        ],
+        "categories": [
+          "api-bindings",
+          "wasm",
+          "multimedia::images",
+          "visualization"
+        ],
+        "docItems": [],
+        "dependentsTotal": 84,
+        "dependents": [
+          {
+            "name": "pdf_oxide",
+            "categories": [
+              "parsing",
+              "text-processing"
+            ],
+            "keywords": [
+              "document-parser",
+              "pdf",
+              "pdf-parser",
+              "pdf-to-markdown",
+              "text-extraction"
+            ],
+            "description": "The fastest Rust PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, PDF creation and editing.",
+            "downloads": 1791300
+          },
+          {
+            "name": "pdfium-auto",
+            "categories": [
+              "command-line-utilities",
+              "external-ffi-bindings",
+              "rendering"
+            ],
+            "keywords": [
+              "download",
+              "pdf",
+              "pdfium",
+              "rendering",
+              "setup"
+            ],
+            "description": "Auto-download and cache PDFium binaries — zero-friction setup for pdfium-render",
+            "downloads": 155930
+          },
+          {
+            "name": "seekstorm",
+            "categories": [
+              "data-structures",
+              "database-implementations"
+            ],
+            "keywords": [
+              "information",
+              "retrieval",
+              "search"
+            ],
+            "description": "Vector & lexical search engine library & multi-tenancy server",
+            "downloads": 57827
+          },
+          {
+            "name": "docling-pdf",
+            "categories": [
+              "parser-implementations",
+              "text-processing"
+            ],
+            "keywords": [
+              "converter",
+              "docling",
+              "document",
+              "markdown",
+              "pdf"
+            ],
+            "description": "PDF/image backend for docling.rs: pure-Rust text layer and page renderer + ONNX layout/table/OCR pipeline.",
+            "downloads": 37252
+          },
+          {
+            "name": "edgequake-pdf2md",
+            "categories": [
+              "command-line-utilities",
+              "text-processing"
+            ],
+            "keywords": [
+              "llm",
+              "markdown",
+              "ocr",
+              "pdf",
+              "vision"
+            ],
+            "description": "Convert PDF documents to Markdown using Vision Language Models — CLI and library",
+            "downloads": 36800
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "pdf_oxide",
+      "url": "https://crates.io/crates/pdf_oxide",
+      "verified": true,
+      "description": "The fastest Rust PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, PDF creation and editing.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-09-08T17:25:37.869598Z",
+      "downloads": 1791300,
+      "repo": "yfedoseev/pdf_oxide",
+      "facts": {
+        "keywords": [
+          "document-parser",
+          "pdf",
+          "pdf-parser",
+          "pdf-to-markdown",
+          "text-extraction"
+        ],
+        "categories": [
+          "parsing",
+          "text-processing"
+        ],
+        "docItems": [
+          "extract_log_debug",
+          "extract_log_error",
+          "extract_log_info",
+          "extract_log_trace",
+          "extract_log_warn",
+          "NAME",
+          "VERSION"
+        ],
+        "dependentsTotal": 34,
+        "dependents": [
+          {
+            "name": "doc_extractor",
+            "categories": [
+              "text-processing"
+            ],
+            "keywords": [
+              "document",
+              "extract",
+              "markdown"
+            ],
+            "description": "Extract text chunks from common document formats.",
+            "downloads": 69301
+          },
+          {
+            "name": "memvid-core",
+            "categories": [
+              "data-structures",
+              "database"
+            ],
+            "keywords": [
+              "ai",
+              "embeddings",
+              "memory",
+              "search",
+              "vector"
+            ],
+            "description": "Core library for Memvid v2, a crash-safe, deterministic, single-file AI memory.",
+            "downloads": 30677
+          },
+          {
+            "name": "deformat",
+            "categories": [
+              "parser-implementations",
+              "text-processing"
+            ],
+            "keywords": [
+              "document",
+              "html",
+              "nlp",
+              "pdf",
+              "text-extraction"
+            ],
+            "description": "Extract plain text from HTML, PDF, and other document formats",
+            "downloads": 30642
+          },
+          {
+            "name": "cli-pdf-to-text",
+            "categories": [
+              "command-line-utilities",
+              "text-processing",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "cli",
+              "parser",
+              "pdf",
+              "terminal",
+              "utility"
+            ],
+            "description": "A CLI pdf to plain text converter",
+            "downloads": 21386
+          },
+          {
+            "name": "provenant-cli",
+            "categories": [
+              "command-line-utilities",
+              "development-tools"
+            ],
+            "keywords": [
+              "compliance",
+              "copyright",
+              "license",
+              "provenance",
+              "sbom"
+            ],
+            "description": "Fast Rust scanner for licenses, copyrights, package metadata, SBOMs, and provenance data.",
+            "downloads": 18041
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "flate2",
+      "url": "https://crates.io/crates/flate2",
+      "verified": true,
+      "description": "DEFLATE compression and decompression exposed as Read/BufRead/Write streams.\nSupports miniz_oxide and multiple zlib implementations. Supports zlib, gzip,\nand raw deflate streams.\n",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-06T09:20:41.620132Z",
+      "downloads": 905610164,
+      "repo": "rust-lang/flate2-rs",
+      "facts": {
+        "keywords": [
+          "deflate",
+          "encoding",
+          "gzip",
+          "zlib",
+          "zlib-ng"
+        ],
+        "categories": [
+          "api-bindings",
+          "compression"
+        ],
+        "docItems": [
+          "Compress",
+          "CompressError",
+          "Compression",
+          "Crc",
+          "CrcReader",
+          "CrcWriter",
+          "Decompress",
+          "DecompressError",
+          "GzBuilder",
+          "GzHeader",
+          "FlushCompress",
+          "FlushDecompress",
+          "Status"
+        ],
+        "dependentsTotal": 9180,
+        "dependents": [
+          {
+            "name": "syn",
+            "categories": [
+              "development-tools::procedural-macro-helpers",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Parser for Rust source code",
+            "downloads": 3244819663
+          },
+          {
+            "name": "proc-macro2",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case.",
+            "downloads": 2058393657
+          },
+          {
+            "name": "rustix",
+            "categories": [
+              "network-programming",
+              "os::unix-apis",
+              "date-and-time",
+              "filesystem"
+            ],
+            "keywords": [
+              "api",
+              "file",
+              "network",
+              "safe",
+              "syscall"
+            ],
+            "description": "Safe Rust bindings to POSIX/Unix/Linux/Winsock-like syscalls",
+            "downloads": 1485495805
+          },
+          {
+            "name": "reqwest",
+            "categories": [
+              "wasm",
+              "web-programming::http-client"
+            ],
+            "keywords": [
+              "client",
+              "http",
+              "request"
+            ],
+            "description": "higher level HTTP client library",
+            "downloads": 968497644
+          },
+          {
+            "name": "object",
+            "categories": [],
+            "keywords": [
+              "coff",
+              "elf",
+              "mach-o",
+              "object",
+              "pe"
+            ],
+            "description": "A unified interface for reading and writing object file formats.",
+            "downloads": 749368507
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

@@ -664,3 +664,16 @@ async fn a_pool_never_dropped_is_ended_at_exit() {
         "processes left after the exit"
     );
 }
+
+#[test]
+fn available_follows_the_configured_browser_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = dir.path().join("chrome");
+    std::fs::write(&chrome, b"").unwrap();
+    let mut o = opts(&dir.path().join("profile"), "http://127.0.0.1:1");
+    o.browser = Some(chrome);
+    assert!(GeminiPool::with_opts(o).available());
+    let mut o = opts(&dir.path().join("profile"), "http://127.0.0.1:1");
+    o.browser = Some(dir.path().join("missing-chrome"));
+    assert!(!GeminiPool::with_opts(o).available());
+}

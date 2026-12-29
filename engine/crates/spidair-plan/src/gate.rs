@@ -42,6 +42,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "gemini_answer",
     "codex_answer",
     "source_check",
+    "reuse_scout",
 ];
 
 /// Checks tool calls while plan mode is on: `edit` and `write` are refused, `bash` only when its classifier says it is

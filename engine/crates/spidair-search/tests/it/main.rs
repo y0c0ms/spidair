@@ -3,6 +3,7 @@
 
 mod codex_live;
 mod live;
+mod scout;
 mod search_log;
 mod tools;
 

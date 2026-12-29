@@ -45,6 +45,7 @@ mod parallel;
 mod pdf;
 mod primary;
 pub mod repos;
+mod scout;
 mod searxng;
 mod source_check;
 mod ssrf;
@@ -57,7 +58,8 @@ pub use config::{
     set_provider_enabled,
 };
 pub use parallel::WARNING as PARALLEL_WARNING;
-pub use tools::tools;
+pub use scout::Bases;
+pub use tools::{reuse_scout_tool, tools};
 
 /// Ends the headless browsers this process started, with all of their processes. The engine calls it as it exits, in
 /// every mode; a build without the `gemini` feature starts none.

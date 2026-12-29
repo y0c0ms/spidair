@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-29
+- agents: `reuse_scout` asks whether a feature, library or change in a program already exists before you write it; it checks registries, GitHub and the web live, searches a project's issues, pull requests, docs and release notes and says which release has it and which one you run; `web_search` keeps only web and answer modes (engine/reuse-scout-spidair)
+
 ## 2026-12-28
 - tests: the test of a program left in the background waits until it runs (no user-visible change) (engine/leftover-test-waits)
 - command guard: `robocopy` with `/MIR`, `/PURGE`, `/MOVE` or `/MOV` is asked about, also inside `cmd` and PowerShell; it emptied a folder without a question (engine/win-small-fixes, #115)
