@@ -13,7 +13,7 @@ use std::any::Any;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use serde_json::{Value, json};
@@ -156,6 +156,45 @@ struct ListLine {
     part: usize,
 }
 
+/// A row as drawn on the screen: every cell of its line is the row's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowHit {
+    rect: Rect,
+    row: usize,
+}
+
+/// A button as drawn on a buttons row: only its own cells press it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ButtonHit {
+    rect: Rect,
+    row: usize,
+    button: usize,
+}
+
+/// What a click (or a held button) is on in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickTarget {
+    /// The row, by its index in the page's rows.
+    Row(usize),
+    /// A button of the row's buttons row, by the row and the button.
+    Button(usize, usize),
+}
+
+/// The rectangle of a span drawn at `x` on `y`, clipped to `area`, when it has any cells there.
+fn drawn_rect(area: Rect, x: usize, y: u16, cols: usize) -> Option<Rect> {
+    let left = x.max(usize::from(area.x));
+    let right = x.saturating_add(cols).min(usize::from(area.right()));
+    if right <= left {
+        return None;
+    }
+    Some(Rect::new(
+        u16::try_from(left).ok()?,
+        y,
+        u16::try_from(right - left).ok()?,
+        1,
+    ))
+}
+
 /// A piece of a row's line, styled when it is drawn.
 #[derive(Debug, Clone, PartialEq)]
 enum Part {
@@ -294,6 +333,11 @@ pub struct SettingsSide {
     from_slash: bool,
     /// Where the last frame drew the search field and its `×`.
     search_hits: search::Hits,
+    /// Where the last frame drew each row and each button, for a click: from the drawn lines, never from counted rows.
+    row_hits: Vec<RowHit>,
+    button_hits: Vec<ButtonHit>,
+    /// What a held left button is on, lit while it is down (as path links are, see `press_at`).
+    pressed: Option<ClickTarget>,
     /// The theme `settings.json` names (the saved one). A Theme row that holds another value is a preview.
     theme_saved: Option<String>,
     /// The newer release the last check found, which the update button offers to install.
@@ -328,6 +372,9 @@ impl SettingsSide {
             filtering: false,
             from_slash: false,
             search_hits: search::Hits::default(),
+            row_hits: Vec::new(),
+            button_hits: Vec::new(),
+            pressed: None,
             theme_saved: None,
             update: None,
             check_row: None,
@@ -426,21 +473,89 @@ impl SettingsSide {
         self.search_changed();
     }
 
-    /// A click on the search field takes the typing (an unfinished number is dropped), one on its `×` clears it. False
-    /// elsewhere.
+    /// A click on the search field takes the typing (an unfinished number is dropped), one on its `×` clears it. On a
+    /// row it does what Enter does there, and on a button of a buttons row it presses that button. False on empty
+    /// space (the tab then only gets the keys).
     fn click(&mut self, column: u16, row: u16) -> bool {
         match self.search_hits.at(column, row) {
-            Some(search::Target::Clear) => self.clear_search(),
+            Some(search::Target::Clear) => {
+                self.clear_search();
+                return true;
+            }
             Some(search::Target::Field) => {
                 if self.page.is_editing() {
                     self.page_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                 }
                 self.filtering = true;
                 self.from_slash = false;
+                return true;
             }
-            None => return false,
+            None => {}
         }
+        let Some(target) = self.target_at(Position::new(column, row)) else {
+            return false;
+        };
+        self.activate(target);
         true
+    }
+
+    /// What is drawn under `pos` in the list: a button before the row it sits on.
+    fn target_at(&self, pos: Position) -> Option<ClickTarget> {
+        if let Some(hit) = self.button_hits.iter().find(|hit| hit.rect.contains(pos)) {
+            return Some(ClickTarget::Button(hit.row, hit.button));
+        }
+        self.row_hits
+            .iter()
+            .find(|hit| hit.rect.contains(pos))
+            .map(|hit| ClickTarget::Row(hit.row))
+    }
+
+    /// Leaves the search field and drops an open number edit, as a click elsewhere does.
+    fn leave_fields(&mut self) {
+        if self.page.is_editing() {
+            self.page_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        if self.filtering {
+            self.filtering = false;
+            self.from_slash = false;
+        }
+    }
+
+    /// Enter on the cursor's row, through the same path as the key: a pinned folder's key first, the theme's keep,
+    /// else the page's Enter.
+    fn enter_cursor(&mut self) {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        if self.pin_key(enter) {
+            return;
+        }
+        if self.page.cursor_row().is_some_and(|row| row.id == THEME_ID) {
+            self.keep_theme();
+        } else {
+            self.page_key(enter);
+        }
+    }
+
+    /// Does what a click on `target` means, via the same paths as Enter on that row or button.
+    fn activate(&mut self, target: ClickTarget) {
+        self.leave_fields();
+        match target {
+            ClickTarget::Row(index) => {
+                self.page.select_row(index);
+                // A buttons row's buttons take the click; its rest selects the row without pressing a button.
+                if !matches!(
+                    self.page.rows().get(index).map(|row| &row.kind),
+                    Some(RowKind::Buttons(_))
+                ) {
+                    self.enter_cursor();
+                }
+            }
+            ClickTarget::Button(index, at) => {
+                self.page.select_row(index);
+                if self.page.focus_button(at) {
+                    self.enter_cursor();
+                }
+            }
+        }
     }
 
     /// The lines of the list at the last frame's width, and the first line of the cursor's row.
@@ -503,7 +618,14 @@ impl SettingsSide {
             return;
         }
         let mut rows = inside.filter_map(|line| row_of(&lines, line));
-        let nearest = if cursor < start { rows.next() } else { rows.next_back() };
+        let current = self.page.cursor_index();
+        let nearest = if by.is_positive() {
+            // A wrapped row takes several lines: do not pick the cursor's own row again from its middle, which would
+            // leave the cursor where it was and stall the wheel at the top of that row.
+            rows.find(|&row| Some(row) != current)
+        } else {
+            rows.next_back()
+        };
         if let Some(row) = nearest {
             self.page.select_row(row);
         }
@@ -773,9 +895,8 @@ impl SettingsSide {
         lines
     }
 
-    /// Line `part` of the row at `index`.
-    fn render_row(&self, (index, part): (usize, usize), area: Rect, y: u16, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        let row = &self.page.rows()[index];
+    /// Line `part` of the row at `index`: drawn, and its cells and buttons recorded for a click.
+    fn render_row(&mut self, (index, part): (usize, usize), area: Rect, y: u16, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         let on_cursor = self.page.cursor_index() == Some(index);
         let label_style = if on_cursor {
             cx.theme.fg(Token::Accent)
@@ -785,27 +906,59 @@ impl SettingsSide {
         let Some(line) = self.row_layout(index).into_iter().nth(part) else {
             return;
         };
+        let line_rect = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        };
+        self.row_hits.push(RowHit {
+            rect: line_rect,
+            row: index,
+        });
+        let pressed_row = self.pressed == Some(ClickTarget::Row(index));
         let mut spans = Vec::new();
+        let mut x = usize::from(area.x);
         for piece in line {
+            let mut pushed: Vec<Span<'static>> = Vec::new();
             match piece {
-                Part::Label(text) => spans.push(Span::styled(text, label_style)),
-                Part::Gap(text) => spans.push(Span::raw(text)),
-                Part::Text(text) => spans.push(Span::styled(text, cx.theme.fg(Token::Text))),
+                Part::Label(text) => pushed.push(Span::styled(text, label_style)),
+                Part::Gap(text) => pushed.push(Span::raw(text)),
+                Part::Text(text) => pushed.push(Span::styled(text, cx.theme.fg(Token::Text))),
                 Part::Value(text) => {
+                    let row = &self.page.rows()[index];
                     let style = match row.kind {
                         RowKind::Toggle if row.value == Value::Bool(true) => cx.theme.fg(Token::Success),
                         _ => cx.theme.fg(Token::Text),
                     };
-                    spans.push(Span::styled(text, style));
+                    pushed.push(Span::styled(text, style));
                 }
-                Part::Dot => spans.extend(self.waiting_dot(row, cx)),
+                Part::Dot => {
+                    let row = &self.page.rows()[index];
+                    pushed.extend(self.waiting_dot(row, cx));
+                }
                 Part::Button(at, button) => {
                     let focused = on_cursor && self.page.button() == at;
-                    spans.push(button_span(&button, focused, cx));
+                    let pressed = self.pressed == Some(ClickTarget::Button(index, at));
+                    let span = button_span(&button, focused || pressed, cx);
+                    self.button_hits
+                        .extend(drawn_rect(area, x, y, width(&span.content)).map(|rect| ButtonHit {
+                            rect,
+                            row: index,
+                            button: at,
+                        }));
+                    pushed.push(span);
                 }
+            }
+            for span in pushed {
+                x = x.saturating_add(width(&span.content));
+                spans.push(span);
             }
         }
         buf.set_line(area.x, y, &Line::from(spans), area.width);
+        if pressed_row {
+            buf.set_style(line_rect, cx.theme.bg(Token::SelectedBg).add_modifier(Modifier::BOLD));
+        }
     }
 
     /// What stands in place of the rows when the search finds none, with the way out.
@@ -935,6 +1088,8 @@ impl SideView for SettingsSide {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         let area = area.intersection(buf.area);
+        self.row_hits.clear();
+        self.button_hits.clear();
         if area.is_empty() {
             return;
         }
@@ -1044,6 +1199,10 @@ impl SideView for SettingsSide {
         true
     }
 
+    fn press_at(&mut self, at: Option<Position>) {
+        self.pressed = at.and_then(|pos| self.target_at(pos));
+    }
+
     fn take_request(&mut self) -> Option<ViewRequest> {
         self.request.take()
     }
@@ -1070,6 +1229,7 @@ impl SideView for SettingsSide {
 
     fn lost_focus(&mut self) {
         self.filtering = false;
+        self.pressed = None;
     }
 
     fn slash_filters(&self) -> bool {
@@ -2093,6 +2253,406 @@ mod tests {
         );
         let nerd = lines_with(&mut tab, 60, 8, IconMode::Nerd);
         assert!(nerd.iter().any(|l| l.contains('\u{f1e6}')), "{nerd:?}");
+    }
+
+    /// The cell where `needle` starts on the drawn lines, and its row.
+    fn cell_of(lines: &[String], needle: &str) -> (u16, u16) {
+        let y = lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is on the screen: {lines:?}"));
+        let x = lines[y]
+            .split_once(needle)
+            .unwrap_or_else(|| panic!("{needle} in {:?}", lines[y]))
+            .0
+            .chars()
+            .count();
+        (u16::try_from(x).expect("a column"), u16::try_from(y).expect("a row"))
+    }
+
+    fn click_at(tab: &mut SettingsSide, width: u16, height: u16, column: u16, row: u16) -> bool {
+        tab.on_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            Rect::new(0, 0, width, height),
+            Wheel::default(),
+        )
+    }
+
+    #[test]
+    fn a_click_on_a_toggle_row_turns_it_over_like_enter() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![harness("View", "tui.bootAnimation", json!(true))]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "label of tui.bootAnimation");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert_eq!(tab.cursor_index(), Some(0));
+        assert_eq!(tab.rows()[0].value, json!(false));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["tui".into(), "bootAnimation".into()],
+                },
+                value: json!(false),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_choice_row_steps_it_like_enter() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            kind: RowKind::Choice(vec!["a".into(), "b".into(), "c".into()]),
+            value: json!("a"),
+            ..harness("View", "pick", json!("a"))
+        }]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "label of pick");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert_eq!(tab.rows()[0].value, json!("b"));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["pick".into()],
+                },
+                value: json!("b"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_number_row_opens_the_edit_like_enter() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            kind: RowKind::Number {
+                min: Some(1.0),
+                max: Some(100.0),
+                step: 5.0,
+                whole: false,
+            },
+            value: json!(60),
+            ..harness("Side panel", "panel.maxWidthPct", json!(60))
+        }]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "label of panel.maxWidthPct");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert!(tab.page.is_editing(), "the edit is open");
+        type_text(&mut tab, "75");
+        assert!(tab.on_key(key(KeyCode::Enter)));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["panel".into(), "maxWidthPct".into()],
+                },
+                value: json!(75),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_button_presses_that_button_and_no_other() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![actions()]);
+        let lines = lines_of(&mut tab, 60, 6);
+        let (x, y) = cell_of(&lines, "Restart");
+        assert!(click_at(&mut tab, 60, 6, x, y));
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("restart".into())));
+        let lines = lines_of(&mut tab, 60, 6);
+        let (x, y) = cell_of(&lines, "Update · 0.2.9");
+        assert!(click_at(&mut tab, 60, 6, x, y));
+        assert_eq!(tab.page.button(), 1, "the clicked button has the focus");
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("update".into())));
+    }
+
+    #[test]
+    fn a_click_on_the_change_button_of_the_model_row_runs_model() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            id: "session.model".into(),
+            group: "Model".into(),
+            label: "Model".into(),
+            kind: RowKind::Buttons(vec![Button {
+                label: "Change…".into(),
+                tone: Tone::Accent,
+                command: "model".into(),
+            }]),
+            value: json!("anthropic/claude-opus-5-5"),
+            help: "The model of this session.".into(),
+            ..actions()
+        }]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "Change…");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("model".into())));
+    }
+
+    #[test]
+    fn a_click_on_a_button_row_outside_its_buttons_selects_and_runs_nothing() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![actions()]);
+        let lines = lines_of(&mut tab, 60, 6);
+        let (_, y) = cell_of(&lines, "Restart");
+        assert!(click_at(&mut tab, 60, 6, 59, y), "the end of the row is the row's");
+        assert_eq!(tab.take_request(), None, "no button was pressed");
+        assert_eq!(tab.cursor_index(), Some(0));
+    }
+
+    #[test]
+    fn a_click_on_a_pin_row_removes_it_like_enter() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            id: "files.pin.0".into(),
+            section: Section::Harness,
+            owner: None,
+            group: "Files".into(),
+            label: "pinned folder".into(),
+            kind: RowKind::Pin,
+            value: json!("/tmp/one"),
+            help: "pinned".into(),
+            warn: None,
+            save: None,
+        }]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "pinned folder");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Pins {
+                    before: vec!["/tmp/one".into()],
+                },
+                value: json!([]),
+            })
+        );
+        assert_eq!(tab.rows()[0].id, "files.pins.none");
+    }
+
+    #[test]
+    fn a_click_on_the_theme_row_keeps_it_like_enter() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![theme_row("dark")]);
+        let lines = lines_of(&mut tab, 60, 8);
+        let (x, y) = cell_of(&lines, "label of theme");
+        assert!(click_at(&mut tab, 60, 8, x, y));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["theme".into()],
+                },
+                value: json!("dark"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_filtered_row_acts_and_leaves_the_field() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![
+            harness("View", "tui.bootAnimation", json!(true)),
+            harness("View", "panel.autoOpenBrowser", json!(false)),
+        ]);
+        lines_of(&mut tab, 60, 10);
+        tab.on_key(key(KeyCode::Char('/')));
+        type_text(&mut tab, "boot");
+        let lines = lines_of(&mut tab, 60, 10);
+        assert!(!lines.iter().any(|l| l.contains("autoOpenBrowser")));
+        let (x, y) = cell_of(&lines, "label of tui.bootAnimation");
+        assert!(tab.takes_text(), "the field has the keys before the click");
+        assert!(click_at(&mut tab, 60, 10, x, y));
+        assert!(!tab.takes_text(), "the click took the keys out of the field");
+        assert_eq!(tab.filter(), "boot", "the search stays active");
+        assert_eq!(tab.rows()[0].value, json!(false));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["tui".into(), "bootAnimation".into()],
+                },
+                value: json!(false),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_scrolled_list_hits_the_row_it_is_drawn_on() {
+        let mut tab = long_tab(30);
+        for _ in 0..14 {
+            wheel(&mut tab, MouseEventKind::ScrollDown, 1);
+        }
+        let lines = lines_of(&mut tab, 40, 12);
+        let y = lines
+            .iter()
+            .position(|line| line.contains("label of r"))
+            .expect("a row is on the screen");
+        let drawn = lines[y].clone();
+        let y = u16::try_from(y).expect("a row");
+        let id = drawn
+            .split("label of ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("a row id")
+            .to_owned();
+        let index: usize = id.strip_prefix('r').expect("rNN").parse().expect("a row number");
+        assert!(y > 0, "the list is scrolled (its first line is not the first row)");
+        assert!(click_at(&mut tab, 40, 12, 3, y));
+        assert_eq!(tab.rows()[index].value, json!(true), "the clicked row {id}");
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting { path: vec![id] },
+                value: json!(true),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_row_works_on_any_of_its_lines() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![SettingRow {
+            label: "a very long setting label that wraps onto several lines at a narrow width".into(),
+            ..harness("View", "long", json!(true))
+        }]);
+        let lines = lines_of(&mut tab, 22, 14);
+        let (x, y) = cell_of(&lines, "narrow");
+        assert!(click_at(&mut tab, 22, 14, x, y));
+        assert_eq!(tab.rows()[0].value, json!(false));
+        assert_eq!(
+            tab.take_request(),
+            Some(ViewRequest::SaveSetting {
+                save: SaveKey::Setting {
+                    path: vec!["long".into()],
+                },
+                value: json!(false),
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_on_empty_space_or_a_heading_is_not_a_row() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![harness("View", "a", json!(true))]);
+        let lines = lines_of(&mut tab, 40, 12);
+        let (_, heading) = cell_of(&lines, "Harness · every session");
+        assert!(!click_at(&mut tab, 40, 12, 4, heading), "a heading is not a row");
+        assert!(!click_at(&mut tab, 40, 12, 4, 11), "the detail is not a row");
+        assert_eq!(tab.take_request(), None);
+        assert_eq!(tab.rows()[0].value, json!(true));
+    }
+
+    #[test]
+    fn a_held_button_lights_the_row_and_releasing_clears_it() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![harness("View", "a", json!(true))]);
+        let lines = lines_of(&mut tab, 40, 10);
+        let (x, y) = cell_of(&lines, "label of a");
+        let theme = Theme::default();
+        let cx = RenderCtx {
+            theme: &theme,
+            low_motion: true,
+            now: std::time::Instant::now(),
+            icons: IconMode::Unicode,
+        };
+        let area = Rect::new(0, 0, 40, 10);
+        tab.press_at(Some(Position::new(x, y)));
+        let mut buf = Buffer::empty(area);
+        tab.render(area, &mut buf, &cx);
+        assert_eq!(buf[(x, y)].bg, theme.color(Token::SelectedBg), "the held row is lit");
+        tab.press_at(None);
+        let mut buf = Buffer::empty(area);
+        tab.render(area, &mut buf, &cx);
+        assert_ne!(buf[(x, y)].bg, theme.color(Token::SelectedBg));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_past_a_wrapped_cursor_row() {
+        let mut tab = SettingsSide::new();
+        let mut rows: Vec<SettingRow> = (0..12)
+            .map(|i| harness("View", &format!("r{i:02}"), json!(false)))
+            .collect();
+        rows[0].label = "a setting name long enough to wrap over several lines in a narrow column".into();
+        tab.set_rows(rows);
+        let area = Rect::new(0, 0, 20, 12);
+        let mut before = lines_of(&mut tab, 20, 12);
+        for step in 0..6 {
+            assert!(tab.on_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 3,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                },
+                area,
+                Wheel::default(),
+            ));
+            let after = lines_of(&mut tab, 20, 12);
+            assert_ne!(after, before, "wheel step {step} moved the window");
+            before = after;
+        }
+        assert_eq!(
+            tab.cursor_index(),
+            Some(1),
+            "the wrapped row no longer holds the cursor after it scrolls"
+        );
+    }
+
+    #[test]
+    fn the_wheel_up_takes_the_nearest_row_above() {
+        let mut tab = long_tab(30);
+        on_screen(&mut tab, 12);
+        assert!(tab.on_key(key(KeyCode::End)));
+        assert_eq!(tab.cursor_index(), Some(29));
+        on_screen(&mut tab, 12);
+        assert!(wheel(&mut tab, MouseEventKind::ScrollUp, 1));
+        on_screen(&mut tab, 12);
+        assert_eq!(tab.cursor_index(), Some(28), "the nearest row above the window");
+    }
+
+    #[test]
+    fn a_button_that_ends_exactly_at_the_column_edge_takes_a_click_on_its_last_cell() {
+        let mut tab = SettingsSide::new();
+        let label = "B".repeat(25);
+        tab.set_rows(vec![SettingRow {
+            label: String::new(),
+            kind: RowKind::Buttons(vec![Button {
+                label: label.clone(),
+                tone: Tone::Accent,
+                command: "edge".into(),
+            }]),
+            value: Value::Null,
+            ..actions()
+        }]);
+        let lines = lines_of(&mut tab, 30, 8);
+        let y = lines
+            .iter()
+            .position(|line| line.contains(&label))
+            .expect("the button is on the screen");
+        assert!(
+            lines[y].trim_end().ends_with(&label),
+            "the button ends at the right edge: {:?}",
+            lines[y]
+        );
+        assert!(
+            click_at(&mut tab, 30, 8, 29, u16::try_from(y).expect("a row")),
+            "the last cell of the button is the button's"
+        );
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("edge".into())));
+    }
+
+    #[test]
+    fn focus_button_refuses_an_index_one_past_the_last_button() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![actions()]);
+        assert!(tab.page.focus_button(1), "Update is the second of two buttons");
+        assert!(!tab.page.focus_button(2), "there is no third button");
+        assert_eq!(tab.page.button(), 1, "the focus stays on the last button");
     }
 
     /// A list of `n` harness rows (`r00`, `r01`, …) in groups of five: taller than the windows below.

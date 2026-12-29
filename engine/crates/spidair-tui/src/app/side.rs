@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use spidair_subagents::RunNode;
 use spidair_todo::TodoState;
 use spidair_types::ContentBlock;
@@ -869,6 +869,7 @@ impl App {
             && crate::panel::side::divider_at(m.column, area);
         if !on_column && !on_divider && m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.side.set_focused(false);
+            self.side.press_at(None);
         }
         if self.side.shows_rail() {
             let outcome = self.rail_mouse(m, on_column);
@@ -876,6 +877,9 @@ impl App {
             return outcome;
         }
         if let Some(outcome) = self.view_drag_mouse(m, on_column, now) {
+            return outcome;
+        }
+        if let Some(outcome) = self.side_body_mouse(m, area, on_column, on_divider, now) {
             return outcome;
         }
         match m.kind {
@@ -911,12 +915,6 @@ impl App {
                 }
                 SideMouse::Ended(AppCommand::SetPanelWidth(self.side.width_pct()))
             }
-            // A press in the body with no drag is a click: the view gets it on the release (the text selection ends
-            // there, see `select_release`), and the column takes the keys (see [`App::side_body_click`]).
-            MouseEventKind::Up(MouseButton::Left) if on_column && m.row > area.y && self.panel_click() => {
-                self.side_body_click(m, now);
-                SideMouse::Ignored
-            }
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
@@ -930,6 +928,39 @@ impl App {
                 SideMouse::Used
             }
             _ => SideMouse::Ignored,
+        }
+    }
+
+    /// The body's press feedback and click: a left press lights what is under it until the button goes up (the
+    /// Settings tab, as path links do), a drag or a release clears it, and a release on the same cell is the click the
+    /// view gets (see [`App::side_body_click`]). Returns `Some` when the event is the body's and is to stop here.
+    fn side_body_mouse(
+        &mut self,
+        m: MouseEvent,
+        area: Rect,
+        on_column: bool,
+        on_divider: bool,
+        now: Instant,
+    ) -> Option<SideMouse> {
+        let on_body = on_column && !on_divider && m.row > area.y;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_body => {
+                self.side.press_at(Some(Position::new(m.column, m.row)));
+                Some(SideMouse::Ignored)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.side.press_at(None);
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.side.press_at(None);
+                if on_body && self.panel_click() {
+                    self.side_body_click(m, now);
+                    return Some(SideMouse::Ignored);
+                }
+                None
+            }
+            _ => None,
         }
     }
 

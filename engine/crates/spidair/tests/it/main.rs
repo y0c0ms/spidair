@@ -120,6 +120,7 @@ mod scenario_views_pty;
 mod secret_guard_settings_e2e;
 mod session_by_id_pty;
 mod session_damage_pty;
+mod settings_click_pty;
 mod side_focus_pty;
 mod side_tabs_pty;
 mod slow_subscriber_pty;

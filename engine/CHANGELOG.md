@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- settings: a click works on every row and button of the Settings tab: Manage skills, Restart, Change, choices, toggles and numbers do what Enter does, the item under a held button lights up, a drag still selects text, and the wheel no longer stops at a wrapped row at the top of the list (engine/settings-click-spidair)
 - tests: the test of a program left in the background waits until it runs (no user-visible change) (engine/leftover-test-waits)
 - command guard: `robocopy` with `/MIR`, `/PURGE`, `/MOVE` or `/MOV` is asked about, also inside `cmd` and PowerShell; it emptied a folder without a question (engine/win-small-fixes, #115)
 - read: a UTF-16 file (what `>` of Windows PowerShell writes) and a Windows-1252 file (a CSV from Excel) show their text, and one line names the encoding, because `edit` and `write` take UTF-8 (engine/win-small-fixes, #115)

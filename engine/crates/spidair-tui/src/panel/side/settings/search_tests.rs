@@ -333,9 +333,18 @@ fn a_click_on_the_field_takes_the_typing() {
 fn a_click_below_the_field_is_not_the_fields() {
     let mut tab = tab();
     let area = Rect::new(0, 0, 40, 20);
-    lines_of(&mut tab, 40, 20);
+    let lines = lines_of(&mut tab, 40, 20);
     assert!(!click(&mut tab, area, 10, 1), "the rule");
-    assert!(!click(&mut tab, area, 10, 5), "a row");
+    let heading = lines
+        .iter()
+        .position(|line| line.contains("Harness · every session"))
+        .expect("the Harness heading");
+    assert!(
+        !click(&mut tab, area, 10, u16::try_from(heading).expect("a row")),
+        "a heading is not a row"
+    );
+    assert!(!tab.takes_text());
+    assert!(click(&mut tab, area, 10, 5), "a row takes the click");
     assert!(!tab.takes_text());
 }
 

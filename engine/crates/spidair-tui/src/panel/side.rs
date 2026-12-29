@@ -411,6 +411,10 @@ pub trait SideView: Any {
     fn on_mouse(&mut self, _ev: MouseEvent, _area: Rect, _wheel: Wheel) -> bool {
         false
     }
+    /// A left button is down on the body at `at`, or it moved off or came up (`None`): a view lights the item under the
+    /// button before the click, as the transcript's path links do. The click itself still comes through
+    /// [`SideView::on_mouse`] on release. Does nothing by default.
+    fn press_at(&mut self, _at: Option<Position>) {}
     /// The request this view's last key press left for the app ([`ViewRequest`]), taken once. `None` by default.
     fn take_request(&mut self) -> Option<ViewRequest> {
         None
@@ -822,6 +826,13 @@ impl SidePanel {
         match self.hosted_index() {
             Some(i) => self.hosted.get(i).map(AsRef::as_ref),
             None => self.views.get(self.current).map(AsRef::as_ref),
+        }
+    }
+
+    /// Tells the view on show where the held left button is (see [`SideView::press_at`]).
+    pub(crate) fn press_at(&mut self, at: Option<Position>) {
+        if let Some(view) = self.active_mut() {
+            view.press_at(at);
         }
     }
 
