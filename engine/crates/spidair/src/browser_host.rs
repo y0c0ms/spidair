@@ -133,6 +133,11 @@ pub(crate) enum Output {
 /// A process spidair started. Killing it (and its process tree) is the only action spidair takes on it: the process
 /// group on unix, the Job Object tree on Windows.
 pub(crate) trait Process: Send + Sync {
+    /// Its process id.
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        None
+    }
     /// Whether the process has exited (it is reaped then).
     fn has_exited(&mut self) -> bool;
     /// Asks the process to end by itself (Chromium then saves its tabs and cookies). False where that is
@@ -230,6 +235,11 @@ pub(crate) fn stop_started() {
 }
 
 impl Process for Arc<Mutex<ChildProcess>> {
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        self.lock().unwrap_or_else(PoisonError::into_inner).id()
+    }
+
     fn has_exited(&mut self) -> bool {
         self.lock().unwrap_or_else(PoisonError::into_inner).has_exited()
     }
@@ -262,6 +272,11 @@ struct ChildProcess {
 }
 
 impl Process for ChildProcess {
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        Some(self.child.id())
+    }
+
     fn has_exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
@@ -270,6 +285,11 @@ impl Process for ChildProcess {
     fn ask_to_end(&mut self) -> bool {
         self.group
             .is_some_and(|pid| nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok())
+    }
+
+    #[cfg(windows)]
+    fn ask_to_end(&mut self) -> bool {
+        spidair_desk::ask_to_close(self.child.id())
     }
 
     fn force_kill(&mut self) {
@@ -562,12 +582,22 @@ impl BrowserHost {
                 chromium_args(&config.profile, &config.extension),
             )
         });
+        #[cfg(windows)]
+        let (args, wire) = with_wire(args, config)?;
         let child = self
             .spawner
             .spawn(&program, &args, Output::Log(config.log.clone()))
             .map_err(|e| format!("Chromium did not start ({}): {e}", config.chromium.display()))?;
+        #[cfg(windows)]
+        if let Some(wire) = wire {
+            crate::browser_wire::load(wire, &config.extension, &config.log);
+        }
         // A Chromium that still runs without a window opens the new one itself, and the process started here ends.
         if self.chromium.as_mut().is_none_or(|child| child.has_exited()) {
+            #[cfg(windows)]
+            if let Some(desk) = &self.desk {
+                desk.browser_is(child.id());
+            }
             self.chromium = Some(child);
         }
         Ok(())
@@ -707,10 +737,37 @@ fn kill_blocking(mut child: Box<dyn Process>) {
 
 /// The pid of the live Chromium that holds `profile`, from its `SingletonLock` (a symlink to `host-pid`), or `None` when
 /// no lock is there or its pid is gone.
+#[cfg(not(windows))]
 pub(crate) fn profile_in_use(profile: &Path) -> Option<u32> {
     let target = fs::read_link(profile.join("SingletonLock")).ok()?;
     let pid: u32 = target.to_string_lossy().rsplit('-').next()?.parse().ok()?;
     Path::new("/proc").join(pid.to_string()).exists().then_some(pid)
+}
+
+/// `Some` when a Chromium has `profile`: on Windows it holds `lockfile` open for itself alone, so nobody else can open it. Whose
+/// it is stays unknown (0).
+#[cfg(windows)]
+pub(crate) fn profile_in_use(profile: &Path) -> Option<u32> {
+    /// `ERROR_SHARING_VIOLATION`.
+    const IN_USE: i32 = 32;
+    let held = OpenOptions::new().read(true).open(profile.join("lockfile"));
+    held.err()
+        .and_then(|error| error.raw_os_error())
+        .filter(|code| *code == IN_USE)
+        .map(|_| 0)
+}
+
+/// The arguments of a browser that gets the agent's extension over a line of its own, and that line; as they are for one that
+/// needs none.
+#[cfg(windows)]
+fn with_wire(mut args: Vec<String>, config: &HostConfig) -> Result<(Vec<String>, Option<spidair_desk::Wire>), String> {
+    if !config.extension.is_dir() || !crate::browser_wire::needs_wire(&config.chromium) {
+        return Ok((args, None));
+    }
+    let wire = spidair_desk::Wire::new().map_err(|e| format!("The browser's line could not be made: {e}"))?;
+    crate::browser_wire::without_flag(&mut args);
+    args.extend(wire.args());
+    Ok((args, Some(wire)))
 }
 
 /// Creates `dir` (and its missing parents) with mode 0700 when it is missing (off unix: the user profile's own ACL).
@@ -1042,6 +1099,30 @@ mod tests {
         );
     }
 
+    /// A Chrome that gets the extension over the wire is started with its pipes instead of the flag.
+    #[cfg(windows)]
+    fn check_started_args(args: &[String], config: &HostConfig) {
+        let mut expected = chromium_args(&config.profile, &config.extension);
+        if !(config.extension.is_dir() && crate::browser_wire::needs_wire(&config.chromium)) {
+            assert_eq!(args, expected);
+            return;
+        }
+        crate::browser_wire::without_flag(&mut expected);
+        assert_eq!(args[..expected.len()], expected[..]);
+        let wire = &args[expected.len()..];
+        assert_eq!(
+            wire.first().map(String::as_str),
+            Some("--remote-debugging-pipe"),
+            "{wire:?}"
+        );
+        assert!(
+            wire.get(1)
+                .is_some_and(|arg| arg.starts_with("--remote-debugging-io-pipes=")),
+            "{wire:?}"
+        );
+        assert_eq!(wire.len(), 2, "{wire:?}");
+    }
+
     #[tokio::test]
     async fn open_starts_the_daemon_and_chromium_and_stop_kills_only_those() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -1059,7 +1140,10 @@ mod tests {
         );
         let calls = spawner.spawned.lock().unwrap_or_else(|e| panic!("{e}")).clone();
         assert_eq!(calls[0].1, [config.daemon_entry.display().to_string()]);
+        #[cfg(not(windows))]
         assert_eq!(calls[1].1, chromium_args(&config.profile, &config.extension));
+        #[cfg(windows)]
+        check_started_args(&calls[1].1, &config);
         assert_eq!(spawner.killed(), Vec::<PathBuf>::new());
 
         host.stop().await;

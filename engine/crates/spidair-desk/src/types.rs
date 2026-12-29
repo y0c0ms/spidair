@@ -17,6 +17,9 @@ pub enum Error {
     /// The X server did not start, or it stopped.
     #[error("the hidden display does not run: {0}")]
     Server(String),
+    /// Another spidair shows this browser.
+    #[error("the browser is open in another spidair")]
+    Taken,
     /// Files of the display could not be written.
     #[error("the hidden display: {0}")]
     Io(#[from] std::io::Error),

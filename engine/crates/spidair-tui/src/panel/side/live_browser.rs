@@ -1,7 +1,7 @@
 //! The Browser tab: the operator's own Chromium, live, in the side column.
 //!
 //! The browser is a real one (tabs, address bar, menus, dialogs, sign-ins) on a hidden display ([`Desk`]). This view shows
-//! that display's pixels one to one ([`Live`]) and gives it the mouse and the keys. It draws nothing of its own over the
+//! that display's pixels one to one ([`Painter`]) and gives it the mouse and the keys. It draws nothing of its own over the
 //! page; one line under it says who is using the browser and how to get back.
 //!
 //! **Keys.** A click on the page, `alt+<n>` or Enter gives the browser every key, Esc and Ctrl+C too, until `ctrl+\`, as the
@@ -9,11 +9,12 @@
 //!
 //! **Clipboard.** What the operator copies in the browser goes to his clipboard; a paste brings his clipboard's text in.
 //!
-//! **Pictures.** The page needs Linux (the hidden display) and a terminal with kitty's picture protocol. Elsewhere the tab says
-//! so in a line and offers the page in the computer's browser.
+//! **Pictures.** The page needs Linux or Windows (the hidden display) and a terminal with pictures, kitty's protocol or sixel. Elsewhere
+//! the tab says so in a line and offers the page in the computer's browser.
 
 mod draw;
 mod input;
+mod painter;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -25,9 +26,11 @@ use ratatui::layout::{Position, Rect};
 use spidair_browser_view::PauseReason;
 use spidair_desk::{Button, Desk, Key, Mods, Pointer};
 
+use self::painter::Painter;
 use super::{Badge, KeyHelp, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::cell::cell_px;
-use crate::panel::image::{Caps, Carrier, ImageMode, Live};
+use crate::panel::image::{Caps, Carrier, ImageMode};
+use crate::panel::pointer_grid::PointerGrid;
 use crate::theme::Theme;
 
 /// How long the column's size must rest before the browser gets it.
@@ -81,11 +84,17 @@ pub struct LiveBrowser {
     /// The operator asked to hide the panel.
     hide: bool,
     state: State,
-    live: Live,
+    live: Painter,
+    /// Something of the app's lies over the tab, and the cells must be written anew: both matter for a picture in the cells.
+    covered: bool,
+    repaint: bool,
     caps: Option<(ImageMode, Caps)>,
     /// Reads the computer's clipboard for a paste.
     read_clipboard: fn() -> std::io::Result<Option<String>>,
-    /// This system has the hidden display the browser runs on (Linux).
+    /// Reads the mouse's pixel on the screen, where the terminal tells only its cell; and where the cells are, as far as it is known.
+    screen_pointer: fn() -> Option<(i32, i32)>,
+    grid: PointerGrid,
+    /// This system has the hidden display the browser runs on (Linux, Windows).
     has_display: bool,
     agent: Agent,
     /// The address of the page in front, when the agent's connection told it.
@@ -95,6 +104,8 @@ pub struct LiveBrowser {
     cell: (u16, u16),
     /// The button drawn last: a click on it is Enter, or lets the agent go on.
     button: Rect,
+    /// The browser's window is wider than the tab: it has a least width.
+    is_cut: bool,
     /// The size the page's cells ask for, since when, and the size the browser was given.
     want: ((u16, u16), Option<Instant>),
     given: (u16, u16),
@@ -129,15 +140,20 @@ impl Default for LiveBrowser {
             close: false,
             hide: false,
             state: State::Closed { again: false },
-            live: Live::default(),
+            live: Painter::default(),
+            covered: false,
+            repaint: false,
             caps: None,
             read_clipboard: crate::clipboard_image::read_text,
-            has_display: cfg!(target_os = "linux"),
+            screen_pointer: spidair_desk::screen_pointer,
+            grid: PointerGrid::default(),
+            has_display: cfg!(any(target_os = "linux", windows)),
             agent: Agent::default(),
             url: None,
             page: Rect::ZERO,
             cell: (0, 0),
             button: Rect::ZERO,
+            is_cut: false,
             want: ((0, 0), None),
             given: (0, 0),
             given_at: None,
@@ -163,7 +179,7 @@ impl LiveBrowser {
     /// The browser runs on `desk`.
     pub fn started(&mut self, desk: Arc<Desk>) {
         desk.heard();
-        self.live.hide();
+        self.take_off();
         self.given = (0, 0);
         self.empty = None;
         // Who asked for the browser goes on in it: its address bar waits for an address.
@@ -176,16 +192,31 @@ impl LiveBrowser {
         if self.is_running() {
             return;
         }
-        self.live.hide();
+        self.take_off();
         self.state = State::Failed(why);
     }
 
     /// The browser was stopped (the agent closed it, or the session ends).
     pub fn stopped(&mut self) {
-        self.live.hide();
+        self.take_off();
         self.keys = false;
         self.to_address = false;
         self.state = State::Closed { again: true };
+    }
+
+    /// Takes the page off the terminal.
+    fn take_off(&mut self) {
+        self.repaint |= self.live.is_in_cells() && self.live_shown();
+        self.live.hide();
+    }
+
+    /// Something of the app's lies over the tab (a panel, a box). A picture that is part of the cells must not be drawn over it,
+    /// and is gone where that was.
+    pub fn set_covered(&mut self, covered: bool) {
+        if std::mem::replace(&mut self.covered, covered) && !covered && self.live.is_in_cells() {
+            self.live.hide();
+            self.repaint = true;
+        }
     }
 
     /// What the agent does with the browser now.
@@ -286,7 +317,7 @@ impl LiveBrowser {
     /// The terminal shows pictures; `true` until it was asked, so the first frame does not say no too early.
     fn has_pictures(&self) -> bool {
         self.caps
-            .is_none_or(|(mode, caps)| mode != ImageMode::Off && caps.kitty)
+            .is_none_or(|(mode, caps)| mode != ImageMode::Off && Painter::can_draw(caps))
     }
 
     /// Whether the browser can be shown here at all.
@@ -405,6 +436,14 @@ impl LiveBrowser {
         self.pointer_event(event, at, now);
     }
 
+    /// The place in cells of a mouse the terminal reported in this cell: exact where the system tells its pixel, else the middle.
+    pub fn place_in_cell(&mut self, column: u16, row: u16) -> (f32, f32) {
+        match (self.screen_pointer)() {
+            Some(at) => self.grid.moved((column, row), at, cell_px()),
+            None => (f32::from(column) + 0.5, f32::from(row) + 0.5),
+        }
+    }
+
     /// Whether a mouse event at this cell is the page's: it is over it, or a button pressed there is still held.
     #[must_use]
     pub fn wants_mouse(&self, column: u16, row: u16) -> bool {
@@ -503,6 +542,7 @@ impl SideView for LiveBrowser {
     }
 
     fn set_image_caps(&mut self, mode: ImageMode, caps: Caps) {
+        self.live.choose(caps);
         self.caps = Some((mode, caps));
     }
 
@@ -516,13 +556,17 @@ impl SideView for LiveBrowser {
         self.live_shown()
     }
 
+    fn take_full_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.repaint)
+    }
+
     fn hide_images(&mut self) {
         // Nothing of the page is on the screen, so none of it has to be read.
         if let Some(desk) = self.desk() {
             desk.watch(false);
         }
         if self.live_shown() {
-            self.live.hide();
+            self.take_off();
         }
         self.page = Rect::ZERO;
         self.button = Rect::ZERO;
@@ -640,7 +684,11 @@ impl SideView for LiveBrowser {
         let waits = matches!(self.state, State::Starting(_)) || self.desk().is_some() && !self.live_shown();
         [
             waits.then(|| now + Duration::from_millis(250)),
-            self.want.1.map(|since| since + self.settle()),
+            // Without a browser nobody takes the size: waiting for that would never end.
+            self.want
+                .1
+                .filter(|_| self.desk().is_some())
+                .map(|since| since + self.settle()),
             self.empty.map(|since| since + GONE),
         ]
         .into_iter()

@@ -72,6 +72,18 @@ impl Frame {
         self.height
     }
 
+    /// The rectangle over all of it; `None` when it has no pixels.
+    #[must_use]
+    pub fn whole(&self) -> Option<Span> {
+        let whole = Span {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
+        whole.within(self.width, self.height)
+    }
+
     /// The bytes of `width` pixels of row `y` from column `x`; empty outside the picture.
     #[must_use]
     pub fn row(&self, y: u32, x: u32, width: u32) -> &[u8] {

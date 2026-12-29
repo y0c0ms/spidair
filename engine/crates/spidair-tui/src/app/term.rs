@@ -269,8 +269,9 @@ fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     if on {
         // The probe runs once (raw mode is on): the terminal's reply to the pixel-mouse request and its cell size. Only a
         // terminal the environment says draws kitty graphics is asked: the pen needs those pictures, and the probe reads
-        // the terminal's input for up to 300 ms, which would swallow keys typed at a terminal that does not answer.
-        if crate::panel::image::env_hint(|key| env::var(key).ok(), cfg!(windows)).kitty {
+        // the terminal's input for up to 300 ms, which would swallow keys typed at a terminal that does not answer. On Windows
+        // every one is asked now: later the thread that reads the input would take the answer.
+        if cfg!(windows) || crate::panel::image::env_hint(|key| env::var(key).ok(), cfg!(windows)).kitty {
             let _ = crate::panel::image::detect();
         }
         let pixels = crate::panel::image::pixel_mouse_supported() && crate::panel::cell::cell_px_known().is_some();

@@ -87,6 +87,10 @@ impl App {
         self.sync_plan();
         self.dirty = false;
         let (area, width) = (frame.area(), frame.area().width);
+        let covered = self.overlay_open() || self.side.overlay().is_some();
+        if let Some(view) = self.side.view_mut::<LiveBrowser>() {
+            view.set_covered(covered);
+        }
         self.sync_prompt_frame(area);
         let (side, main_width) = self.layout_columns(width);
         let mut left = area.height;

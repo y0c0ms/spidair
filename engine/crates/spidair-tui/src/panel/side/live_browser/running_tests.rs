@@ -667,6 +667,8 @@ fn the_foot_names_hide_and_close_and_drops_the_keys_first() {
     assert_eq!(foot(&mut tab, 22), "Hide   Close browser");
     tab.keys = true;
     assert!(foot(&mut tab, 70).ends_with("ctrl+\\ to prompt"));
+    tab.is_cut = true;
+    assert!(foot(&mut tab, 70).ends_with("page is cut: drag edge"));
     tab.stopped();
     let row = Rect::new(0, 0, 70, 1);
     assert!(!tab.draw_foot(row, &mut Buffer::empty(row), &Theme::default()));

@@ -15,9 +15,60 @@ getrandom.workspace = true
 nix = { workspace = true, features = ["signal"] }
 x11rb = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Foundation", "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com",
+    "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 spidair-testkit.workspace = true
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Not `workspace = true`: the workspace forbids unsafe_code, and the calls into Windows live in this crate's one module
+# (src/windows/win.rs). Everything else mirrors the workspace lint tables in engine/Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+exit = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+todo = "warn"
+unimplemented = "warn"
+string_add = "warn"
+verbose_file_reads = "warn"
+fallible_impl_from = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+mutex_integer = "warn"
+path_buf_push_overwrite = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+too_many_arguments = "warn"
+fn_params_excessive_bools = "warn"
+large_enum_variant = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+manual_let_else = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

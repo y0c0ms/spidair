@@ -189,13 +189,7 @@ impl Live {
             return;
         }
         self.hide();
-        let main = area.width.saturating_sub(EDGE);
-        self.blocks = (0..main)
-            .step_by(usize::from(BLOCK))
-            .map(|left| left..(left + BLOCK).min(main))
-            .chain(std::iter::once(main..area.width))
-            .filter(|block| !block.is_empty())
-            .collect();
+        self.blocks = blocks(area.width);
         self.cell = cell;
         self.lines = vec![vec![0; lines]; self.blocks.len()];
         self.area = area;
@@ -493,9 +487,20 @@ fn sheet_top(row: usize, tall: u16, moved: bool) -> u32 {
     to_u32(row.saturating_sub(usize::from(moved))) * u32::from(tall)
 }
 
+/// The cell columns of each block of a picture this many cells wide.
+pub(super) fn blocks(width: u16) -> Vec<Range<u16>> {
+    let main = width.saturating_sub(EDGE);
+    (0..main)
+        .step_by(usize::from(BLOCK))
+        .map(|left| left..(left + BLOCK).min(main))
+        .chain(std::iter::once(main..width))
+        .filter(|block| !block.is_empty())
+        .collect()
+}
+
 /// The rectangles of blocks with no source. The last block (the scroll bar) has its own, and rows are put together only
 /// while that sends little that the terminal has.
-fn missing(found: &[Vec<Option<Source>>]) -> Vec<(Range<usize>, Range<usize>)> {
+pub(super) fn missing<T>(found: &[Vec<Option<T>>]) -> Vec<(Range<usize>, Range<usize>)> {
     let edge = found.first().map_or(0, |line| line.len().saturating_sub(1));
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     for part in [0..edge, edge..edge + 1] {

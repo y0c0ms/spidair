@@ -14,6 +14,13 @@ const CARD: u16 = 56;
 /// The longest step of the agent's that is shown.
 const STEP: usize = 120;
 
+/// What a terminal without pictures is told, with those that people have on this system.
+const NO_PICTURES: &str = if cfg!(windows) {
+    "This terminal cannot show pictures. The browser needs one that can, such as WezTerm or Windows Terminal."
+} else {
+    "This terminal cannot show pictures. The browser needs one that can, such as Ghostty or kitty."
+};
+
 /// A card in the middle of the tab: a heading, a text and a button.
 struct Card {
     heading: String,
@@ -70,12 +77,19 @@ impl LiveBrowser {
         if !self.has_pictures() || self.caps.is_none() || !desk.windows().drawn {
             return false;
         }
+        if self.covered && self.live.is_in_cells() {
+            return true;
+        }
         let desk = std::sync::Arc::clone(desk);
         if self.live.needs_whole(page, self.cell) {
             desk.redraw();
         }
         let (live, cell) = (&mut self.live, self.cell);
-        desk.look(&mut |frame, changed| live.paint(frame, changed, page, cell, now));
+        let (width, is_cut) = (u32::from(page.width) * u32::from(cell.0), &mut self.is_cut);
+        desk.look(&mut |frame, changed| {
+            *is_cut = frame.width() > width;
+            live.paint(frame, changed, page, cell, now);
+        });
         true
     }
 
@@ -129,7 +143,9 @@ impl LiveBrowser {
             buf.set_style(self.foot[i], theme.bg(Token::SelectedBg));
             x = (x + 1).min(row.right());
         }
-        let hint = if self.keys {
+        let hint = if self.is_cut {
+            "page is cut: drag edge"
+        } else if self.keys {
             "ctrl+\\ to prompt"
         } else {
             "click: type in the page"
@@ -153,9 +169,9 @@ impl LiveBrowser {
                 None => "Nothing is open now.".to_owned(),
             };
             let heading = if self.has_display {
-                "This terminal cannot show pictures. The browser needs one that can, such as Ghostty or kitty."
+                NO_PICTURES
             } else {
-                "The live browser works on Linux only for now."
+                "The live browser does not work on this system yet."
             };
             return card(
                 heading,

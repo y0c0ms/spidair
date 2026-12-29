@@ -77,6 +77,16 @@ fn a_tab_with_no_browser_offers_one_and_says_what_it_waits_for() {
 }
 
 #[test]
+fn a_tab_without_a_browser_wakes_nobody() {
+    let mut view = with_pictures(true);
+    let now = Instant::now();
+    buffer_at(&mut view, AREA, now);
+    let later = now + Duration::from_secs(60);
+    assert!(!view.tick_shown(later, true));
+    assert_eq!(view.deadline_shown(later, true), None);
+}
+
+#[test]
 fn letters_typed_before_the_browser_is_there_do_not_go_to_the_prompt() {
     let mut view = with_pictures(true);
     let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
@@ -141,12 +151,42 @@ fn a_terminal_without_pictures_says_so_and_opens_the_page_in_the_computers_brows
 }
 
 #[test]
+fn a_terminal_that_tells_only_the_cell_gets_the_screens_pixel() {
+    let mut view = with_pictures(true);
+    view.screen_pointer = || None;
+    assert_eq!(view.place_in_cell(50, 7), (50.5, 7.5));
+    view.screen_pointer = || Some((900, 500));
+    // Again at the same pixel: it rested there.
+    for _ in 0..3 {
+        let (column, row) = view.place_in_cell(50, 7);
+        assert!((50.0..51.0).contains(&column) && (7.0..8.0).contains(&row));
+    }
+}
+
+#[test]
+fn a_terminal_with_sixel_only_shows_the_browser_too() {
+    let mut view = with_pictures(false);
+    let caps = Caps {
+        sixel: true,
+        ..Caps::default()
+    };
+    view.set_image_caps(ImageMode::Auto, caps);
+    assert!(view.live.is_in_cells());
+    assert!(screen(&mut view).contains("Open the browser"));
+    view.set_image_caps(ImageMode::Off, caps);
+    assert!(screen(&mut view).contains("cannot show pictures"));
+    let kitty = Caps { kitty: true, ..caps };
+    view.set_image_caps(ImageMode::Auto, kitty);
+    assert!(!view.live.is_in_cells(), "its pictures are better");
+}
+
+#[test]
 fn a_system_without_the_hidden_display_says_so_and_opens_the_page_in_the_computers_browser() {
     let mut view = with_pictures(true);
     view.has_display = false;
     let text = screen(&mut view);
     assert!(
-        text.contains("works on Linux only for now") && text.contains("Nothing is open now"),
+        text.contains("does not work on this system yet") && text.contains("Nothing is open now"),
         "{text}"
     );
     assert!(
@@ -315,4 +355,60 @@ fn a_closed_browser_takes_no_paste_and_no_command_keys() {
     assert!(!view.on_key(key('x', KeyModifiers::CONTROL)) && !view.on_key(key('x', KeyModifiers::ALT)));
     assert!(!view.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
     assert!(!view.is_picture() && !view.takes_quit_keys() && !view.takes_alt_digits());
+}
+
+/// A sixel view with a page painted, as the desk would have given it.
+fn sixel_page() -> LiveBrowser {
+    let mut view = with_pictures(false);
+    view.set_image_caps(
+        ImageMode::Auto,
+        Caps {
+            sixel: true,
+            ..Caps::default()
+        },
+    );
+    let (area, cell) = (AREA, (2, 4));
+    let mut frame = spidair_desk::Frame::new(area.width.into(), area.height.into());
+    frame.put(
+        frame.whole().unwrap(),
+        &[1, 2, 3, 0].repeat(usize::from(area.width) * usize::from(area.height)),
+    );
+    view.live
+        .paint(&frame, frame.whole().unwrap(), area, cell, Instant::now());
+    view
+}
+
+#[test]
+fn a_sixel_picture_taken_off_asks_for_the_whole_screen_once() {
+    let mut view = sixel_page();
+    assert!(view.live_shown() && !view.take_full_repaint());
+    view.take_off();
+    assert!(view.take_full_repaint() && !view.take_full_repaint(), "once");
+    assert!(view.live.is_empty());
+    let mut fresh = with_pictures(false);
+    fresh.set_image_caps(
+        ImageMode::Auto,
+        Caps {
+            sixel: true,
+            ..Caps::default()
+        },
+    );
+    fresh.take_off();
+    assert!(!fresh.take_full_repaint(), "nothing was on the screen");
+}
+
+#[test]
+fn a_panel_over_a_sixel_page_takes_it_off_and_puts_it_back_whole() {
+    let mut view = sixel_page();
+    view.set_covered(false);
+    assert!(view.live_shown(), "nothing changed");
+    view.set_covered(true);
+    assert!(view.live_shown(), "the panel can still be drawn over it");
+    view.set_covered(false);
+    assert!(!view.live_shown(), "it is gone under the panel");
+    assert!(view.take_full_repaint(), "the cells it left are written anew");
+    let mut kitty = with_pictures(true);
+    kitty.set_covered(true);
+    kitty.set_covered(false);
+    assert!(!kitty.take_full_repaint() && !kitty.covered);
 }
