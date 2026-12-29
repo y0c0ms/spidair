@@ -1,0 +1,73 @@
+[package]
+name = "spidair-testkit"
+description = "Dev-only test support for the spidair engine: a mock Anthropic Messages API server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Not `workspace = true`: the workspace forbids unsafe_code, and the Win32 console FFI lives in this crate's one module
+# (src/console.rs). Everything else mirrors the workspace lint tables in engine/Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"            # public items of library crates are documented
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unreachable_pub = "warn"         # keep the public surface minimal
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Embark v6 set (those not already in all/pedantic)
+dbg_macro = "warn"
+exit = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+todo = "warn"
+unimplemented = "warn"
+string_add = "warn"
+verbose_file_reads = "warn"
+fallible_impl_from = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+mutex_integer = "warn"
+path_buf_push_overwrite = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+# Lean code: keep functions and types small, no needless ceremony
+too_many_lines = "warn"          # threshold in clippy.toml
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+too_many_arguments = "warn"
+fn_params_excessive_bools = "warn"
+large_enum_variant = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+manual_let_else = "warn"
+unwrap_used = "warn"             # errors are handled or propagated, not unwrapped (tests excepted)
+expect_used = "warn"
+allow_attributes = "warn"           # use #[expect(..., reason)] so stale exceptions fail
+allow_attributes_without_reason = "warn"
+# pedantic lints that only add noise for us
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[dependencies]
+proptest.workspace = true
+spidair-image.workspace = true
+serde_json.workspace = true
+shuttle.workspace = true  # the randomised schedules of the race tests (src/race.rs)
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true }
