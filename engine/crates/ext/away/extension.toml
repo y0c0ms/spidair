@@ -1,0 +1,6 @@
+id = "away"
+name = "Away mode"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Keeps a run going while the user is away: stall watchdog, todo-list progress, and no questions to the user."
