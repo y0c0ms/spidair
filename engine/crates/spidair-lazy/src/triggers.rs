@@ -88,7 +88,7 @@ pub const STANDARD_BUNDLES: &[StandardBundle] = &[
     // frozen list, unchanged.
     StandardBundle {
         id: "web",
-        summary: "search the web, answer a web question from Gemini, fetch and read pages",
+        summary: "search the web, read pages; before you design something larger yourself, check with reuse_scout whether it exists",
         tools: &[
             "web_search",
             "gemini_answer",
@@ -96,6 +96,7 @@ pub const STANDARD_BUNDLES: &[StandardBundle] = &[
             "fetch_content",
             "get_search_content",
             "source_check",
+            "reuse_scout",
             "web_enable",
         ],
         triggers: &[
@@ -362,6 +363,7 @@ mod tests {
                 "fetch_content",
                 "get_search_content",
                 "source_check",
+                "reuse_scout",
                 "web_enable"
             ]
         );
@@ -418,7 +420,7 @@ mod tests {
             );
         }
         assert!(CORE_TOOLS.iter().all(|name| is_core(name)));
-        assert!(!is_core("job") && !is_core("web_search"));
+        assert!(!is_core("job") && !is_core("web_search") && !is_core("reuse_scout"));
     }
 
     #[test]

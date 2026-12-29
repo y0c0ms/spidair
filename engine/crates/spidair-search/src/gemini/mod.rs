@@ -137,6 +137,11 @@ impl GeminiPool {
         platform::find_browser(self.inner.opts.browser.as_deref()).is_none()
     }
 
+    /// True when a browser is there to ask: the check `reuse_scout` makes before it asks for repo hints.
+    pub(crate) fn available(&self) -> bool {
+        !self.browser_missing()
+    }
+
     /// Why the tool cannot run: `None` when its browser is there.
     pub(crate) fn browser_unavailable(&self) -> Option<String> {
         self.browser_missing()

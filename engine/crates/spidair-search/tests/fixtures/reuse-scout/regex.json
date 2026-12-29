@@ -1,0 +1,422 @@
+{
+  "id": "regex",
+  "stack": "rust",
+  "part": {
+    "name": "regular expressions",
+    "role": "compile and run regular expressions over text"
+  },
+  "expected": [
+    "regex"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "regex",
+      "url": "https://crates.io/crates/regex",
+      "verified": true,
+      "description": "An implementation of regular expressions for Rust. This implementation uses\nfinite automata and guarantees linear time matching on all inputs.\n",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-18T02:53:15.314583Z",
+      "downloads": 1463776488,
+      "repo": "rust-lang/regex",
+      "facts": {
+        "keywords": [],
+        "categories": [
+          "text-processing"
+        ],
+        "docItems": [
+          "CaptureLocations",
+          "CaptureMatches",
+          "CaptureNames",
+          "Captures",
+          "Match",
+          "Matches",
+          "NoExpand",
+          "Regex",
+          "RegexBuilder",
+          "RegexSet",
+          "RegexSetBuilder",
+          "ReplacerRef",
+          "SetMatches",
+          "SetMatchesIntoIter",
+          "SetMatchesIter",
+          "Split",
+          "SplitN",
+          "SubCaptureMatches",
+          "Error",
+          "Replacer",
+          "regex",
+          "escape",
+          "Locations"
+        ],
+        "dependentsTotal": 25830,
+        "dependents": [
+          {
+            "name": "once_cell",
+            "categories": [
+              "memory-management",
+              "rust-patterns"
+            ],
+            "keywords": [
+              "lazy",
+              "static"
+            ],
+            "description": "Single assignment cells and lazy values.",
+            "downloads": 1616366079
+          },
+          {
+            "name": "zerocopy",
+            "categories": [
+              "no-std::no-alloc",
+              "encoding",
+              "parsing",
+              "embedded",
+              "rust-patterns"
+            ],
+            "keywords": [
+              "cast",
+              "convert",
+              "transmutation",
+              "transmute",
+              "type-punning"
+            ],
+            "description": "Zerocopy makes zero-cost memory manipulation effortless. We write \"unsafe\" so you don't have to.",
+            "downloads": 1218461663
+          },
+          {
+            "name": "tracing-subscriber",
+            "categories": [
+              "development-tools::debugging",
+              "development-tools::profiling",
+              "asynchronous"
+            ],
+            "keywords": [
+              "logging",
+              "metrics",
+              "subscriber",
+              "tracing"
+            ],
+            "description": "Utilities for implementing and composing `tracing` subscribers.",
+            "downloads": 789492934
+          },
+          {
+            "name": "schemars",
+            "categories": [
+              "encoding",
+              "no-std"
+            ],
+            "keywords": [
+              "json-schema",
+              "rust",
+              "serde"
+            ],
+            "description": "Generate JSON Schemas from Rust code",
+            "downloads": 704417560
+          },
+          {
+            "name": "const-oid",
+            "categories": [
+              "no-std",
+              "data-structures",
+              "encoding",
+              "cryptography",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "iec",
+              "iso",
+              "itu",
+              "oid"
+            ],
+            "description": "Const-friendly implementation of the ISO/IEC Object Identifier (OID) standard\nas defined in ITU X.660, with support for BER/DER encoding/decoding as well as\nno_std + no_alloc (i.e. embedded) support",
+            "downloads": 699979898
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "fancy-regex",
+      "url": "https://crates.io/crates/fancy-regex",
+      "verified": true,
+      "description": "An implementation of regexes, supporting a relatively rich set of features, including backreferences and look-around. Aims to be compatible with Oniguruma syntax when the relevant flag is set.",
+      "license": "MIT",
+      "lastRelease": "2026-11-11T21:09:13.234865Z",
+      "downloads": 330420581,
+      "repo": "fancy-regex/fancy-regex",
+      "facts": {
+        "keywords": [],
+        "categories": [
+          "text-processing"
+        ],
+        "docItems": [
+          "ByteSet",
+          "CaptureMatches",
+          "CaptureNames",
+          "Captures",
+          "Expander",
+          "Match",
+          "MatchBytes",
+          "Matches",
+          "NoExpand",
+          "Regex",
+          "RegexBuilder",
+          "RegexInput",
+          "RegexOptionsBuilder",
+          "RegexSet",
+          "RegexSetMatch",
+          "RegexSetOptions",
+          "ReplacerRef",
+          "Split",
+          "SplitN",
+          "SubCaptureMatches",
+          "Absent",
+          "Assertion",
+          "AstNode",
+          "BacktrackingControlVerb",
+          "BytesMode",
+          "CaptureGroupTarget",
+          "CompileError",
+          "Error",
+          "Expr",
+          "ExprChildrenIter",
+          "ExprChildrenIterMut",
+          "LookAround",
+          "ParseError",
+          "RuntimeError",
+          "Input",
+          "Replacer",
+          "escape",
+          "seek_pattern_is_useful",
+          "Result"
+        ],
+        "dependentsTotal": 727,
+        "dependents": [
+          {
+            "name": "jsonschema",
+            "categories": [
+              "web-programming"
+            ],
+            "keywords": [
+              "jsonschema",
+              "validation"
+            ],
+            "description": "JSON schema validaton library",
+            "downloads": 133252423
+          },
+          {
+            "name": "tokenizers",
+            "categories": [],
+            "keywords": [
+              "bpe",
+              "huggingface",
+              "simd",
+              "tokenizer",
+              "wordpiece"
+            ],
+            "description": "Fastest implementation of the most used tokenizers in AI.",
+            "downloads": 51091193
+          },
+          {
+            "name": "syntect",
+            "categories": [
+              "text-processing",
+              "parser-implementations",
+              "parsing"
+            ],
+            "keywords": [
+              "colouring",
+              "highlighter",
+              "highlighting",
+              "parsing",
+              "syntax"
+            ],
+            "description": "library for high quality syntax highlighting and code intelligence using Sublime Text's grammars",
+            "downloads": 44805085
+          },
+          {
+            "name": "termwiz",
+            "categories": [],
+            "keywords": [
+              "console",
+              "curses",
+              "readline",
+              "terminal"
+            ],
+            "description": "Terminal Wizardry for Unix and Windows",
+            "downloads": 36128765
+          },
+          {
+            "name": "tiktoken-rs",
+            "categories": [],
+            "keywords": [
+              "ai",
+              "bpe",
+              "gpt",
+              "openai"
+            ],
+            "description": "Library for encoding and decoding with the tiktoken library in Rust",
+            "downloads": 27225730
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "regex-lite",
+      "url": "https://crates.io/crates/regex-lite",
+      "verified": true,
+      "description": "A lightweight regex engine that optimizes for binary size and compilation time.\n",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-02-03T13:47:43.407798Z",
+      "downloads": 250261087,
+      "repo": "rust-lang/regex",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "CaptureLocations",
+          "CaptureMatches",
+          "CaptureNames",
+          "Captures",
+          "Error",
+          "Match",
+          "Matches",
+          "NoExpand",
+          "Regex",
+          "RegexBuilder",
+          "ReplacerRef",
+          "Split",
+          "SplitN",
+          "SubCaptureMatches",
+          "Replacer",
+          "escape"
+        ],
+        "dependentsTotal": 901,
+        "dependents": [
+          {
+            "name": "aws-sdk-sts",
+            "categories": [],
+            "keywords": [],
+            "description": "AWS SDK for AWS Security Token Service",
+            "downloads": 169170615
+          },
+          {
+            "name": "aws-runtime",
+            "categories": [],
+            "keywords": [],
+            "description": "Runtime support code for the AWS SDK. This crate isn't intended to be used directly.",
+            "downloads": 163644625
+          },
+          {
+            "name": "aws-sdk-sso",
+            "categories": [],
+            "keywords": [],
+            "description": "AWS SDK for AWS Single Sign-On",
+            "downloads": 140740593
+          },
+          {
+            "name": "aws-sdk-ssooidc",
+            "categories": [],
+            "keywords": [],
+            "description": "AWS SDK for AWS SSO OIDC",
+            "downloads": 124845686
+          },
+          {
+            "name": "aws-sdk-s3",
+            "categories": [],
+            "keywords": [],
+            "description": "AWS SDK for Amazon Simple Storage Service",
+            "downloads": 116917655
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "pcre2",
+      "url": "https://crates.io/crates/pcre2",
+      "verified": true,
+      "description": "High level wrapper library for PCRE2.",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2025-09-25T18:28:09.432835Z",
+      "downloads": 5854097,
+      "repo": "BurntSushi/rust-pcre2",
+      "facts": {
+        "keywords": [
+          "jit",
+          "pcre",
+          "pcre2",
+          "perl",
+          "regex"
+        ],
+        "categories": [
+          "text-processing"
+        ],
+        "docItems": [
+          "Error",
+          "ErrorKind",
+          "escape",
+          "is_jit_available",
+          "version"
+        ],
+        "dependentsTotal": 39,
+        "dependents": [
+          {
+            "name": "grok",
+            "categories": [
+              "text-processing"
+            ],
+            "keywords": [],
+            "description": "A Rust implementation of the popular Java & Ruby grok library\nwhich allows easy text and log file processing with composable \npatterns.",
+            "downloads": 10175419
+          },
+          {
+            "name": "fastokens",
+            "categories": [],
+            "keywords": [],
+            "description": "Fast Tokenizer",
+            "downloads": 2681476
+          },
+          {
+            "name": "basetenkenizer",
+            "categories": [],
+            "keywords": [],
+            "description": "High-performance tokenization for inference",
+            "downloads": 1420071
+          },
+          {
+            "name": "grep-pcre2",
+            "categories": [],
+            "keywords": [
+              "backreference",
+              "grep",
+              "look",
+              "pcre",
+              "regex"
+            ],
+            "description": "Use PCRE2 with the 'grep' crate.",
+            "downloads": 524388
+          },
+          {
+            "name": "hyperpolyglot",
+            "categories": [],
+            "keywords": [],
+            "description": "A fast programming language detector",
+            "downloads": 94980
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

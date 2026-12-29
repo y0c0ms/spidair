@@ -1,0 +1,763 @@
+{
+  "id": "demo-code-emitter",
+  "stack": "rust",
+  "part": {
+    "name": "Rust code emitter",
+    "role": "generate Rust code and a plugin scaffold from the analysis"
+  },
+  "expected": [
+    "quote"
+  ],
+  "expectVerdict": "BORROW",
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "quote",
+      "url": "https://crates.io/crates/quote",
+      "verified": true,
+      "description": "Quasi-quoting macro quote!(...)",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-07-19T00:16:57.083778Z",
+      "downloads": 2068954392,
+      "repo": "dtolnay/quote",
+      "facts": {
+        "keywords": [
+          "macros",
+          "syn"
+        ],
+        "categories": [
+          "development-tools::procedural-macro-helpers"
+        ],
+        "docItems": [
+          "IdentFragment",
+          "ToTokens",
+          "TokenStreamExt",
+          "format_ident",
+          "quote",
+          "quote_spanned"
+        ],
+        "dependentsTotal": 19029,
+        "dependents": [
+          {
+            "name": "syn",
+            "categories": [
+              "development-tools::procedural-macro-helpers",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Parser for Rust source code",
+            "downloads": 3244819663
+          },
+          {
+            "name": "proc-macro2",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case.",
+            "downloads": 2058393657
+          },
+          {
+            "name": "thiserror-impl",
+            "categories": [],
+            "keywords": [],
+            "description": "Implementation detail of the `thiserror` crate",
+            "downloads": 1969663441
+          },
+          {
+            "name": "serde_derive",
+            "categories": [
+              "no-std",
+              "no-std::no-alloc"
+            ],
+            "keywords": [
+              "derive",
+              "no_std",
+              "serde",
+              "serialization"
+            ],
+            "description": "Macros 1.1 implementation of #[derive(Serialize, Deserialize)]",
+            "downloads": 1714333785
+          },
+          {
+            "name": "tokio-macros",
+            "categories": [
+              "asynchronous"
+            ],
+            "keywords": [],
+            "description": "Tokio's proc macros.",
+            "downloads": 1034437330
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "syn",
+      "url": "https://crates.io/crates/syn",
+      "verified": true,
+      "description": "Parser for Rust source code",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-09T05:53:12.392384Z",
+      "downloads": 3244819663,
+      "repo": "dtolnay/syn",
+      "facts": {
+        "keywords": [
+          "macros",
+          "syn"
+        ],
+        "categories": [
+          "development-tools::procedural-macro-helpers",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Abi",
+          "AngleBracketedGenericArguments",
+          "Arm",
+          "AssocConst",
+          "AssocType",
+          "Attribute",
+          "Block",
+          "BlockModifiers",
+          "BoundLifetimes",
+          "ClosureModifiers",
+          "ConstModifiers",
+          "ConstParam",
+          "Constraint",
+          "DataEnum",
+          "DataStruct",
+          "DataUnion",
+          "DeriveInput",
+          "Error",
+          "ExprArray",
+          "ExprAssign",
+          "ExprAsync",
+          "ExprAwait",
+          "ExprBinary",
+          "ExprBlock",
+          "ExprBreak",
+          "ExprCall",
+          "ExprCast",
+          "ExprClosure",
+          "ExprConst",
+          "ExprContinue",
+          "ExprField",
+          "ExprForLoop",
+          "ExprGroup",
+          "ExprIf",
+          "ExprIndex",
+          "ExprInfer",
+          "ExprLet",
+          "ExprLit",
+          "ExprLoop",
+          "ExprMacro",
+          "ExprMatch",
+          "ExprMethodCall",
+          "ExprParen",
+          "ExprPath",
+          "ExprRange",
+          "ExprRawAddr",
+          "ExprReference",
+          "ExprRepeat",
+          "ExprReturn",
+          "ExprStruct",
+          "ExprTry",
+          "ExprTryBlock",
+          "ExprTuple",
+          "ExprUnary",
+          "ExprUnsafe",
+          "ExprWhile",
+          "ExprYield",
+          "Field",
+          "FieldModifiers",
+          "FieldPat",
+          "FieldValue",
+          "FieldsNamed",
+          "FieldsUnnamed",
+          "File",
+          "FnModifiers",
+          "FnPtrVariadic",
+          "ForeignItemFn",
+          "ForeignItemMacro",
+          "ForeignItemStatic",
+          "ForeignItemType",
+          "Frontmatter",
+          "Generics",
+          "Ident",
+          "ImplGenerics",
+          "ImplItemConst",
+          "ImplItemFn",
+          "ImplItemMacro",
+          "ImplItemType",
+          "ImplModifiers",
+          "Index",
+          "ItemConst",
+          "ItemEnum",
+          "ItemExternCrate",
+          "ItemFn",
+          "ItemForeignMod",
+          "ItemImpl",
+          "ItemMacro",
+          "ItemMod",
+          "ItemStatic",
+          "ItemStruct",
+          "ItemTrait",
+          "ItemTraitAlias",
+          "ItemType",
+          "ItemUnion",
+          "ItemUse",
+          "Label",
+          "Lifetime",
+          "LifetimeParam",
+          "LitBool",
+          "LitByte",
+          "LitByteStr",
+          "LitCStr",
+          "LitChar",
+          "LitFloat",
+          "LitInt",
+          "LitStr",
+          "Local",
+          "LocalInit",
+          "LocalModifiers",
+          "Macro",
+          "MetaList",
+          "MetaNameValue",
+          "NamedArg",
+          "ParenthesizedGenericArguments",
+          "PatConst",
+          "PatGuard",
+          "PatIdent",
+          "PatLit",
+          "PatMacro",
+          "PatOr",
+          "PatParen",
+          "PatPath",
+          "PatRange",
+          "PatReference",
+          "PatRest",
+          "PatSlice",
+          "PatStruct",
+          "PatTuple",
+          "PatTupleStruct",
+          "PatType",
+          "PatWild",
+          "Path",
+          "PathSegment",
+          "PreciseCapture",
+          "PredicateLifetime",
+          "PredicateType",
+          "QSelf",
+          "Receiver",
+          "Signature",
+          "StmtMacro",
+          "TraitBound",
+          "TraitBoundModifiers",
+          "TraitItemConst",
+          "TraitItemFn",
+          "TraitItemMacro",
+          "TraitItemType",
+          "TraitModifiers",
+          "Turbofish",
+          "TypeArray",
+          "TypeFnPtr",
+          "TypeGenerics",
+          "TypeGroup",
+          "TypeImplTrait",
+          "TypeInfer",
+          "TypeMacro",
+          "TypeModifiers",
+          "TypeNever",
+          "TypeParam",
+          "TypeParen",
+          "TypePath",
+          "TypePtr",
+          "TypeReference",
+          "TypeSlice",
+          "TypeTraitObject",
+          "TypeTuple",
+          "UseGlob",
+          "UseGroup",
+          "UseName",
+          "UsePath",
+          "UseRename",
+          "Variadic",
+          "Variant",
+          "VisRestricted",
+          "WhereClause",
+          "AttrStyle",
+          "BinOp",
+          "CapturedParam",
+          "Data",
+          "Expr",
+          "Fields",
+          "FnArg",
+          "ForeignItem",
+          "GenericArgument",
+          "GenericParam",
+          "ImplItem",
+          "Item",
+          "Lit",
+          "MacroDelimiter",
+          "Member",
+          "Meta",
+          "Pat",
+          "PathArguments",
+          "PointerMutability",
+          "RangeLimits",
+          "ReceiverKind",
+          "ReturnType",
+          "Safety",
+          "StaticMutability",
+          "Stmt",
+          "TraitItem"
+        ],
+        "dependentsTotal": 19796,
+        "dependents": [
+          {
+            "name": "thiserror-impl",
+            "categories": [],
+            "keywords": [],
+            "description": "Implementation detail of the `thiserror` crate",
+            "downloads": 1969663441
+          },
+          {
+            "name": "serde_derive",
+            "categories": [
+              "no-std",
+              "no-std::no-alloc"
+            ],
+            "keywords": [
+              "derive",
+              "no_std",
+              "serde",
+              "serialization"
+            ],
+            "description": "Macros 1.1 implementation of #[derive(Serialize, Deserialize)]",
+            "downloads": 1714333785
+          },
+          {
+            "name": "anyhow",
+            "categories": [
+              "no-std",
+              "rust-patterns"
+            ],
+            "keywords": [
+              "error",
+              "error-handling"
+            ],
+            "description": "Flexible concrete Error type built on std::error::Error",
+            "downloads": 1233803716
+          },
+          {
+            "name": "tokio-macros",
+            "categories": [
+              "asynchronous"
+            ],
+            "keywords": [],
+            "description": "Tokio's proc macros.",
+            "downloads": 1034437330
+          },
+          {
+            "name": "futures-macro",
+            "categories": [],
+            "keywords": [],
+            "description": "The futures-rs procedural macro implementations.",
+            "downloads": 1016015144
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "prettyplease",
+      "url": "https://crates.io/crates/prettyplease",
+      "verified": true,
+      "description": "A minimal `syn` syntax tree pretty-printer",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-07-18T20:47:50.263251Z",
+      "downloads": 642607128,
+      "repo": "dtolnay/prettyplease",
+      "facts": {
+        "keywords": [
+          "rustfmt"
+        ],
+        "categories": [
+          "development-tools"
+        ],
+        "docItems": [
+          "unparse"
+        ],
+        "dependentsTotal": 1098,
+        "dependents": [
+          {
+            "name": "zerocopy-derive",
+            "categories": [],
+            "keywords": [],
+            "description": "Custom derive for traits from the zerocopy crate",
+            "downloads": 818230094
+          },
+          {
+            "name": "bindgen",
+            "categories": [
+              "development-tools::ffi",
+              "external-ffi-bindings"
+            ],
+            "keywords": [
+              "bindings",
+              "code-generation",
+              "ffi"
+            ],
+            "description": "Automatically generates Rust FFI bindings to C and C++ libraries.",
+            "downloads": 487002483
+          },
+          {
+            "name": "prost-build",
+            "categories": [],
+            "keywords": [],
+            "description": "Generate Prost annotated Rust types from Protocol Buffers files.",
+            "downloads": 451682765
+          },
+          {
+            "name": "libsqlite3-sys",
+            "categories": [
+              "external-ffi-bindings"
+            ],
+            "keywords": [
+              "ffi",
+              "sqlcipher",
+              "sqlite"
+            ],
+            "description": "Native bindings to the libsqlite3 library",
+            "downloads": 343709380
+          },
+          {
+            "name": "tonic-build",
+            "categories": [
+              "asynchronous",
+              "network-programming"
+            ],
+            "keywords": [
+              "async",
+              "codegen",
+              "grpc",
+              "protobuf",
+              "rpc"
+            ],
+            "description": "Codegen module of `tonic` gRPC implementation.",
+            "downloads": 303892890
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "proc-macro2",
+      "url": "https://crates.io/crates/proc-macro2",
+      "verified": true,
+      "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-07-19T00:18:25.189787Z",
+      "downloads": 2058393657,
+      "repo": "dtolnay/proc-macro2",
+      "facts": {
+        "keywords": [
+          "macros",
+          "syn"
+        ],
+        "categories": [
+          "development-tools::procedural-macro-helpers"
+        ],
+        "docItems": [
+          "Group",
+          "Ident",
+          "LexError",
+          "LineColumn",
+          "Literal",
+          "Punct",
+          "Span",
+          "TokenStream",
+          "ConversionErrorKind",
+          "Delimiter",
+          "EscapeError",
+          "Spacing",
+          "TokenTree"
+        ],
+        "dependentsTotal": 17236,
+        "dependents": [
+          {
+            "name": "syn",
+            "categories": [
+              "development-tools::procedural-macro-helpers",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Parser for Rust source code",
+            "downloads": 3244819663
+          },
+          {
+            "name": "quote",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Quasi-quoting macro quote!(...)",
+            "downloads": 2068954392
+          },
+          {
+            "name": "thiserror-impl",
+            "categories": [],
+            "keywords": [],
+            "description": "Implementation detail of the `thiserror` crate",
+            "downloads": 1969663441
+          },
+          {
+            "name": "serde_derive",
+            "categories": [
+              "no-std",
+              "no-std::no-alloc"
+            ],
+            "keywords": [
+              "derive",
+              "no_std",
+              "serde",
+              "serialization"
+            ],
+            "description": "Macros 1.1 implementation of #[derive(Serialize, Deserialize)]",
+            "downloads": 1714333785
+          },
+          {
+            "name": "log",
+            "categories": [
+              "development-tools::debugging"
+            ],
+            "keywords": [
+              "logging"
+            ],
+            "description": "A lightweight logging facade for Rust",
+            "downloads": 1619974986
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "codegen",
+      "url": "https://crates.io/crates/codegen",
+      "verified": true,
+      "description": "Library for generating Rust code",
+      "license": "MIT",
+      "lastRelease": "2025-12-06T07:42:07.738667Z",
+      "downloads": 2741989,
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "AssociatedConst",
+          "AssociatedType",
+          "Block",
+          "Enum",
+          "Field",
+          "Formatter",
+          "Function",
+          "Impl",
+          "Import",
+          "Module",
+          "Scope",
+          "Struct",
+          "Trait",
+          "Type",
+          "Variant",
+          "fmt_bound_rhs",
+          "fmt_bounds",
+          "fmt_generics"
+        ],
+        "dependentsTotal": 52,
+        "dependents": [
+          {
+            "name": "can-dbc",
+            "categories": [
+              "no-std",
+              "parsing",
+              "encoding",
+              "embedded"
+            ],
+            "keywords": [
+              "automotive",
+              "can",
+              "dbc",
+              "ecu"
+            ],
+            "description": "A parser for the DBC format. The DBC format is used to exchange CAN network data.",
+            "downloads": 5545863
+          },
+          {
+            "name": "zkevm_test_harness",
+            "categories": [
+              "cryptography"
+            ],
+            "keywords": [
+              "blockchain",
+              "zksync"
+            ],
+            "description": "ZKsync Era proving utilities",
+            "downloads": 192596
+          },
+          {
+            "name": "tower-grpc-build",
+            "categories": [],
+            "keywords": [],
+            "description": "Code generation for tower-grpc",
+            "downloads": 145943
+          },
+          {
+            "name": "miden-node-proto-build",
+            "categories": [],
+            "keywords": [
+              "miden",
+              "node",
+              "protobuf",
+              "rpc"
+            ],
+            "description": "Miden node protobuf bindings builder",
+            "downloads": 137200
+          },
+          {
+            "name": "asn1rs",
+            "categories": [
+              "encoding",
+              "parsing"
+            ],
+            "keywords": [
+              "sql",
+              "uper",
+              "asn1",
+              "compiler",
+              "protobuf"
+            ],
+            "description": "ASN.1 to Rust, Protobuf and SQL compiler/code generator. Supports ASN.1 UPER",
+            "downloads": 71865
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "genco",
+      "url": "https://crates.io/crates/genco",
+      "verified": true,
+      "description": "A whitespace-aware quasiquoter for beautiful code generation.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-28T20:30:26.414266Z",
+      "downloads": 3523643,
+      "repo": "udoprog/genco",
+      "facts": {
+        "keywords": [
+          "code-generation",
+          "template"
+        ],
+        "categories": [
+          "template-engine"
+        ],
+        "docItems": [
+          "Tokens",
+          "impl_lang",
+          "quote",
+          "quote_fn",
+          "quote_in"
+        ],
+        "dependentsTotal": 45,
+        "dependents": [
+          {
+            "name": "cairo-lang-syntax-codegen",
+            "categories": [],
+            "keywords": [],
+            "description": "Cairo syntax code generation.",
+            "downloads": 2578711
+          },
+          {
+            "name": "pdl-compiler",
+            "categories": [
+              "parsing"
+            ],
+            "keywords": [
+              "grammar",
+              "parser",
+              "pdl",
+              "serializer"
+            ],
+            "description": "Parser and serializer generator for protocol binary packets",
+            "downloads": 249984
+          },
+          {
+            "name": "postcard-bindgen-core",
+            "categories": [
+              "no-std",
+              "embedded",
+              "encoding"
+            ],
+            "keywords": [
+              "generating",
+              "javascript",
+              "postcard",
+              "serde",
+              "serialize"
+            ],
+            "description": "A crate to generate bindings for the postcard binary format for other languages than Rust - Core Crate",
+            "downloads": 144289
+          },
+          {
+            "name": "postcard-bindgen-derive",
+            "categories": [
+              "no-std",
+              "embedded",
+              "encoding"
+            ],
+            "keywords": [
+              "generating",
+              "javascript",
+              "postcard",
+              "serde",
+              "serialize"
+            ],
+            "description": "A crate to generate bindings for the postcard binary format for other languages than Rust - Derive Crate",
+            "downloads": 143189
+          },
+          {
+            "name": "reproto",
+            "categories": [],
+            "keywords": [],
+            "description": "reproto compiler",
+            "downloads": 49333
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

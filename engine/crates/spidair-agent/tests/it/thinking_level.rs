@@ -1,6 +1,6 @@
 //! The chosen thinking level and the request effort. The first request of a session fixes the effort (and the first one
 //! after a compaction): later requests send the same `thinking` level, and a change of the chosen level does not reach
-//! them (the RPC protocol and the TUI refuse or ask first, see `spidair_rpc::fixed_effort_refusal`). A resumed session keeps
+//! them (the RPC protocol and the TUI refuse or ask first, see `spidair_rpc::level_refusal`). A resumed session keeps
 //! the effort its conversation was sent with.
 
 use std::sync::{Arc, Mutex};
@@ -265,6 +265,46 @@ fn a_change_moves_the_fixed_effort_only_where_it_keeps_the_cache() {
             "{keeps} {effort:?}"
         );
     }
+}
+
+/// The API refuses thinking behind an answer that called a tool without it: thinking goes on or off after the tool loop.
+#[tokio::test]
+async fn thinking_is_not_turned_on_or_off_in_the_middle_of_a_tool_loop() {
+    use ThinkingLevel::{High, Low, Medium, Off};
+    for (sent, then, in_loop) in [(Off, High, Off), (High, Off, High), (High, Medium, Medium)] {
+        let mock = Mock::new(Vec::new());
+        let mut model = common::model();
+        model.reasoning = true;
+        let agent = Agent::new(AgentConfig::new(mock.clone(), model));
+        agent.set_thinking(sent);
+        // The operator agrees to the change while the answer with the call is made.
+        let switched = agent.clone();
+        mock.push_fn(move |_| {
+            switched.set_thinking(then);
+            switched.set_request_thinking(Some(then));
+            common::calls(vec![common::call("c1", "none", json!({}))])
+        });
+        mock.push(text("done"));
+        mock.push(text("next"));
+        agent.prompt(UserMessage::new("first")).await;
+        agent.prompt(UserMessage::new("second")).await;
+        let levels: Vec<ThinkingLevel> = (0..3).map(|i| mock.request(i).thinking).collect();
+        assert_eq!(levels, [sent, in_loop, then], "{sent:?} to {then:?}");
+    }
+    // A model that always thinks sends "off" as its lowest level: nothing is turned on.
+    let mock = Mock::new(vec![common::calls(vec![common::call("c1", "none", json!({}))])]);
+    let mut model = common::model();
+    model.reasoning = true;
+    model.thinking_level_map = Some([("off".to_owned(), None)].into());
+    let agent = Agent::new(AgentConfig::new(mock.clone(), model));
+    let hook = agent.clone();
+    agent.set_thinking(Off);
+    mock.push_fn(move |_| {
+        hook.set_request_thinking(Some(Low));
+        common::calls(vec![common::call("c2", "none", json!({}))])
+    });
+    agent.prompt(UserMessage::new("first")).await;
+    assert_eq!(mock.request(2).thinking, Low);
 }
 
 #[tokio::test]

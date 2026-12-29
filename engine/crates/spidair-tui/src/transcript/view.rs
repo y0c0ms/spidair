@@ -482,6 +482,11 @@ pub(super) fn trim_end(lines: Vec<String>) -> Vec<String> {
     lines
 }
 
+/// The rows an expanded result stops at: none where find widens the block.
+pub(super) fn expanded_cap(widened: bool) -> usize {
+    if widened { usize::MAX } else { WORK_EXPANDED_LINES }
+}
+
 /// The rows of a body, bounded: expanded up to [`WORK_EXPANDED_LINES`]; collapsed, the head and the tail with the
 /// hidden count between. A body of up to [`WORK_WHOLE_LINES`] shows whole.
 pub(super) fn bounded(body: Vec<Row>, expanded: bool, hint: &str) -> Vec<Row> {
@@ -522,6 +527,8 @@ pub(super) struct ResultInput<'a> {
     pub(super) refused: bool,
     /// The result carries an image block (read of an image file).
     pub(super) image: bool,
+    /// The rows an expanded result stops at (see [`expanded_cap`]).
+    pub(super) cap: usize,
 }
 
 /// Rows for a finished call's result. A failure is a red ✗ line with its body; an image read and a read of text show
@@ -535,6 +542,13 @@ pub(super) fn result_rows(
 ) -> Vec<Row> {
     let g = glyphs(icons);
     let body = trim_end(result.text.split('\n').map(str::to_owned).collect());
+    let cut = |rows: Vec<Row>| {
+        if expanded && rows.len() <= result.cap {
+            rows
+        } else {
+            bounded(rows, expanded, hint)
+        }
+    };
     if result.is_error {
         let (mark, tone) = if result.refused {
             ("!", Token::Warning)
@@ -545,7 +559,7 @@ pub(super) fn result_rows(
             return vec![vec![seg(format!("{mark} tool failed"), tone).bold()]];
         };
         let mut rows = vec![vec![seg(format!("{mark} {first}"), tone).bold()]];
-        rows.extend(bounded(text_rows(rest, tone), expanded, hint));
+        rows.extend(cut(text_rows(rest, tone)));
         return rows;
     }
     if tool == "read" && (result.image || !expanded) {
@@ -554,7 +568,7 @@ pub(super) fn result_rows(
     if body.is_empty() {
         return Vec::new();
     }
-    bounded(text_rows(&body, Token::Dim), expanded, hint)
+    cut(text_rows(&body, Token::Dim))
 }
 
 /// The mark of a notice by its level: ✗ error, ! warning, ✓ success, · the rest.
@@ -622,6 +636,7 @@ mod tests {
     }
     fn result(text: &str, is_error: bool) -> ResultInput<'_> {
         ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text,
             is_error,
             refused: false,
@@ -803,6 +818,7 @@ mod tests {
     #[test]
     fn an_image_read_leaves_no_body() {
         let image = ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text: "Read image file [image/png]",
             is_error: false,
             refused: false,
@@ -1091,6 +1107,7 @@ mod tests {
                 .map(String::from),
         );
         let failed = ResultInput {
+            cap: WORK_EXPANDED_LINES,
             text: "boom",
             is_error: true,
             refused: false,

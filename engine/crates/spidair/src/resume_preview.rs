@@ -181,7 +181,8 @@ fn text_of(content: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    collapse(&raw)
+    // The files the engine put behind the first prompt are not what was said.
+    collapse(&spidair_compact::without_brief(&raw))
 }
 
 /// What a tool call was called with: its command or path, else the first string argument.
@@ -292,6 +293,12 @@ mod tests {
         assert_eq!(body.created, "2026-11-20 10:00");
         assert!(!body.updated.is_empty(), "the file's last change");
         assert_eq!(body.messages, None, "the row's own count stands for this store");
+    }
+
+    #[test]
+    fn the_files_sent_with_a_message_are_not_in_its_preview() {
+        let content = serde_json::json!([{"type": "text", "text": "fix the pool\n\n<workspace>\nREADME.md: hello\n</workspace>"}]);
+        assert_eq!(text_of(&content).as_deref(), Some("fix the pool"));
     }
 
     #[test]

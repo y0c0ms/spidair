@@ -43,7 +43,6 @@ mod mcp_tests;
 mod messages;
 #[cfg(test)]
 mod narrow_open_tests;
-mod notes;
 mod opening;
 mod overlay;
 mod paste;
@@ -56,6 +55,7 @@ mod prompt;
 mod queue;
 #[cfg(test)]
 mod refused_prompt_tests;
+mod reminders;
 mod resize;
 mod restart_draft;
 mod run;
@@ -137,7 +137,6 @@ use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
 use crate::paste_file::PasteFileConfig;
@@ -225,7 +224,7 @@ pub struct App {
     /// read is dropped, since two of them may land in either order.
     models_generation: u64,
     completion: Completion,
-    /// The side panel: the Agents, Diagrams, Files, Git, Notes and Todo views, one shown at a time (see
+    /// The side panel: the Agents, Diagrams, Files, Git and Todo views, one shown at a time (see
     /// [`side`]).
     side: SidePanel,
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
@@ -538,9 +537,6 @@ impl App {
         }
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.set_icon_mode(mode);
-        }
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_icon_mode(mode);
         }
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_icon_mode(mode);
@@ -949,6 +945,7 @@ impl App {
             ("voice", self.voice_deadline(now)),
             ("typing-hold", self.typing_held_until(now)),
             ("find-read", self.find_read_due().then_some(now)),
+            ("approval", self.countdown_deadline()),
         ]
         .into_iter()
         .chain(side)
@@ -980,6 +977,7 @@ impl App {
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         let abandoned = self.drop_abandoned();
+        let counted = self.count_down(now);
         let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
@@ -994,6 +992,7 @@ impl App {
             ("widgets", widgets),
             ("typing-hold", held),
             ("abandoned", abandoned),
+            ("approval", counted),
             ("find-read", found),
             ("running", self.running),
             ("voice", self.voice_moved(now)),
@@ -1018,6 +1017,11 @@ impl App {
         if let Some(view) = self.side.view_mut::<LiveBrowser>() {
             view.set_carrier(crate::panel::image::carrier());
         }
+    }
+
+    /// Whether a picture (kitty or sixel) is on the terminal's screen: its rows must not be scrolled then.
+    pub(crate) fn shows_picture(&mut self) -> bool {
+        self.side.views_mut().any(|view| view.shows_picture())
     }
 
     /// The kitty escapes the side tabs queued while drawing: write them to the terminal after the frame is

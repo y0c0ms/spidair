@@ -29,6 +29,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "enable_tools",
     "tool_search",
     "todo",
+    // The operator's own list, outside the project: plan mode keeps the project as it is.
+    "reminders",
     "afk",
     "feedback",
     "answer",
@@ -40,6 +42,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "gemini_answer",
     "codex_answer",
     "source_check",
+    "reuse_scout",
 ];
 
 /// Checks tool calls while plan mode is on: `edit` and `write` are refused, `bash` only when its classifier says it is

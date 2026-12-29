@@ -201,9 +201,8 @@ pub(crate) fn print_problems(problems: &[String]) {
     }
 }
 
-/// The problems worth showing at every start: all but a tool an agent file names that the engine has not ported yet
-/// (`reuse_scout` in the shipped lead, manager and worker files). Those are known and the same each time, so they go
-/// to `spidair.log` only; a broken agent file still shows.
+/// The problems worth showing at every start: all but a tool an agent file names that the engine has not ported yet.
+/// Such a line is known and the same each time, so it goes to `spidair.log` only; a broken agent file still shows.
 pub(crate) fn on_screen(problems: &[String]) -> impl Iterator<Item = &String> {
     problems
         .iter()

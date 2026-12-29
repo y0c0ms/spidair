@@ -23,7 +23,6 @@ mod inline;
 mod label;
 pub mod motion;
 mod nav;
-pub mod notes;
 mod rail;
 pub mod settings;
 pub mod side;

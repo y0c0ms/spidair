@@ -73,7 +73,7 @@ impl AskDialog {
         }
         out.push(Line::default());
         out.push(hint_line(
-            &["Enter to select", "↑/↓ to navigate", "Esc to cancel"],
+            &[("↑↓", "navigate"), ("enter", "select"), ("esc", "cancel")],
             theme,
         ));
         out

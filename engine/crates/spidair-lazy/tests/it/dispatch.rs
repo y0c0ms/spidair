@@ -285,7 +285,7 @@ async fn enable_tools_describes_each_bundle_with_the_tools_it_adds() {
     // A standard bundle: the tools it adds and what they are for.
     assert!(
         description
-            .contains("- web (web_search): search the web, answer a web question from Gemini, fetch and read pages"),
+            .contains("- web (web_search): search the web, read pages; before you design something larger yourself, check with reuse_scout whether it exists"),
         "{description}"
     );
     // A bundle added at runtime (an MCP server): its tools are the summary.

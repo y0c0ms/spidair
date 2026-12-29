@@ -445,18 +445,20 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
             .clone()
     };
     let (old_menu, new_menu) = (menu(&saved["tools"]), menu(&first["tools"]));
-    let without_ask_user: String = new_menu["description"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .filter(|line| !line.starts_with("- ask_user (") && *line != "- usage")
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        without_ask_user,
-        old_menu["description"].as_str().unwrap(),
-        "the menu's other lines"
-    );
+    // The `web` line changed on purpose: `web_search` lost `mode=repos` and `reuse_scout` joined the bundle
+    // (docs/CACHE-BUSTS.md H7, 2026-12-29); the rest of the menu is as it was.
+    // The `web` line changed on purpose: `web_search` lost `mode=repos` and `reuse_scout` joined the bundle
+    // (docs/CACHE-BUSTS.md H7, 2026-12-29); the rest of the menu is as it was.
+    let other_lines = |menu: &Value| -> String {
+        menu["description"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("- ask_user (") && !line.starts_with("- web (") && *line != "- usage")
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(other_lines(&new_menu), other_lines(&old_menu), "the menu's other lines");
     // The bundle enum lists `ask_user` and `usage` too, for the same reason.
     let mut schema = without_cache_control(&new_menu["input_schema"]);
     if let Some(ids) = schema["properties"]["bundle"]["enum"].as_array_mut() {
@@ -473,7 +475,14 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
             .unwrap()
             .iter()
             // `ask` and `progress` changed their guidance on 2026-12-16 (docs/CACHE-BUSTS.md B6): one bust per session.
-            .filter(|tool| !matches!(tool["name"].as_str(), Some("enable_tools" | "ask" | "progress")))
+            // `web_search` lost mode=repos (engine/reuse-scout-spidair): its changed definition is set aside in
+            // docs/CACHE-BUSTS.md, so the rest of the tool list is what this keeps.
+            .filter(|tool| {
+                !matches!(
+                    tool["name"].as_str(),
+                    Some("enable_tools" | "ask" | "progress" | "web_search")
+                )
+            })
             .map(without_cache_control)
             .collect()
     };
@@ -485,6 +494,23 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         "the resumed request adds the new prompt"
     );
     assert_mid_convo_upgrade(&first, saved_messages, messages);
+}
+
+/// `messages` without the `web_search` `tool_addition` block: `web_search` lost `mode=repos`, a deliberate tool change
+/// of engine/reuse-scout-spidair (docs/CACHE-BUSTS.md). The other tool additions stay as they were.
+fn without_web_search_definition(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+                content.retain(|block| {
+                    !(block["type"] == "tool_addition" && block["tool"]["definition"]["name"] == "web_search")
+                });
+            }
+            without_cache_control(&message)
+        })
+        .collect()
 }
 
 /// The first request of a saved conversation sent by a build with the fixed effort, resumed by this build, on a model that
@@ -512,15 +538,18 @@ fn assert_mid_convo_upgrade(first: &Value, saved_messages: &[Value], messages: &
         without_cache_control(&messages[2]),
         "message 1 of origin/main's last request"
     );
-    // Every saved message, in order, once the effort markers (the one addition between them) are taken out.
+    // Every saved message, in order, once the effort markers (the one addition between them) are taken out and the
+    // deliberate `web_search` definition change (mode=repos removed, engine/reuse-scout-spidair) is set aside.
     let is_effort_marker =
         |m: &&Value| m["role"] == "system" && m["content"] == json!([]) && m.get("output_config").is_some();
-    let kept: Vec<Value> = messages
-        .iter()
-        .filter(|m| !is_effort_marker(m))
-        .take(saved_messages.len())
-        .map(without_cache_control)
-        .collect();
-    let saved: Vec<Value> = saved_messages.iter().map(without_cache_control).collect();
+    let kept: Vec<Value> = without_web_search_definition(
+        &messages
+            .iter()
+            .filter(|m| !is_effort_marker(m))
+            .take(saved_messages.len())
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let saved: Vec<Value> = without_web_search_definition(saved_messages);
     assert_eq!(kept, saved, "the saved messages are the prefix of the resumed request");
 }

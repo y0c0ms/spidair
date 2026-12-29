@@ -46,7 +46,6 @@ impl EditView {
                 true
             }
             KeyCode::Char('s') if ctrl => self.save(now),
-            KeyCode::Char(' ') if self.title_override.is_some() && self.toggle_checkbox() => true,
             KeyCode::Char('t') if ctrl => {
                 self.set_mode(self.mode.other());
                 true

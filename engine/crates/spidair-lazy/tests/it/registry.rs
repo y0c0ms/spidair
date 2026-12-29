@@ -113,7 +113,9 @@ fn enable_tools_describes_every_standard_bundle_with_its_tools_and_summary() {
         );
     }
     assert!(
-        definition.description.contains("- web (web_search): search the web,"),
+        definition
+            .description
+            .contains("- web (web_search): search the web, read pages;"),
         "the tools a bundle adds are named: {}",
         definition.description
     );
@@ -834,4 +836,24 @@ fn a_place_whose_tools_never_came_is_not_on_the_menu() {
         menu.parameters["properties"]["bundle"]["enum"],
         json!(["subagent", "web"])
     );
+}
+
+#[test]
+fn an_unlisted_bundle_is_on_no_menu_and_still_loads_by_its_words() {
+    let quiet = Bundle::unlisted(
+        "reminders",
+        &["remind me"],
+        vec![Fake::arc("reminders", "The reminders.")],
+    );
+    let reg = Registry::new(core(), vec![web_bundle(), quiet], None);
+    let menu = reg
+        .declared_tools(false)
+        .iter()
+        .map(|tool| tool.definition())
+        .find(|def| def.name == "enable_tools")
+        .expect("enable_tools");
+    let menu = serde_json::to_string(&menu).expect("json");
+    assert!(menu.contains("web") && !menu.contains("remind"), "{menu}");
+    reg.on_prompt("remind me to call").expect("a load");
+    assert_eq!(reg.loaded_bundles(), ["reminders"]);
 }

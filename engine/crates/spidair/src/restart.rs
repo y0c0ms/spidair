@@ -248,6 +248,9 @@ pub(crate) struct RestartStart {
     pub(crate) queued: CarriedQueues,
 }
 
+/// What asks for the state of voice mode (`None`: it is off).
+type CarriedVoice = Box<dyn Fn() -> Option<Value> + Send + Sync>;
+
 /// The accepted restart of one session: the session to resume, the command line to resume it with, the agent and runs
 /// the refusal reads, and the request waiting for the end of the turn.
 pub(crate) struct Handle {
@@ -255,6 +258,7 @@ pub(crate) struct Handle {
     agent: OnceLock<Agent>,
     runs: OnceLock<Arc<Registry>>,
     plan: OnceLock<PlanMode>,
+    voice: OnceLock<CarriedVoice>,
     pending: Mutex<Option<Pending>>,
     /// Why the hand-over could not start the new build, for the line the engine leaves on the normal screen.
     failed: OnceLock<String>,
@@ -267,6 +271,7 @@ impl Default for Handle {
             agent: OnceLock::new(),
             runs: OnceLock::new(),
             plan: OnceLock::new(),
+            voice: OnceLock::new(),
             pending: Mutex::new(None),
             failed: OnceLock::new(),
         }
@@ -320,6 +325,11 @@ impl Handle {
     /// Gives the handle the plan mode of this run, which the new engine goes on with.
     pub(crate) fn follow_plan(&self, plan: PlanMode) {
         self.plan.set(plan).ok();
+    }
+
+    /// Gives the handle what asks for the state of voice mode, which the new engine goes on with.
+    pub(crate) fn follow_voice(&self, voice: impl Fn() -> Option<Value> + Send + Sync + 'static) {
+        self.voice.set(Box::new(voice)).ok();
     }
 
     /// The hand-over failed after this engine had stopped, so it ends (see [`Handle::failure`]).
@@ -706,11 +716,13 @@ fn write_carried(
     from: &str,
     host: &ExtHost,
     agent: &Agent,
+    voice: Option<Value>,
 ) -> std::result::Result<(), String> {
     let carried = host.carried_state();
     let (steering, follow_up) = agent.take_for_hand_over();
     let queued = CarriedQueues { steering, follow_up };
     let mut data = json!({"from": from, "extensions": carried});
+    data["voice"] = voice.unwrap_or_default();
     if !queued.is_empty() {
         match serde_json::to_value(&queued) {
             Ok(value) => data["queued"] = value,
@@ -763,7 +775,8 @@ pub(crate) fn hand_over(
         lock(session)
             .flush_pending()
             .map_err(|e| format!("restart cancelled: the session could not be flushed: {e}"))?;
-        write_carried(session, &pending.meta.from, host, agent)
+        let voice = handle.voice.get().and_then(|voice| voice());
+        write_carried(session, &pending.meta.from, host, agent, voice)
     });
     if let Err(why) = ready {
         cancel(agent, ui, why);
@@ -926,6 +939,38 @@ fn carried_data_of<'a>(entries: &'a [Entry], from: &str) -> Option<&'a Value> {
 
 fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
     carried_data_of(entries, from)?.get("extensions").cloned()
+}
+
+/// Voice mode before the restart this process came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceBefore {
+    /// An ordinary start, or voice was off.
+    Off,
+    /// The engine before was a build that does not say.
+    Unknown,
+    /// It was on, and the mic muted or not.
+    On { muted: bool },
+}
+
+/// Voice mode before the restart this process came from. Read before [`after_restart`] writes its marker.
+pub(crate) fn carried_voice(session: Option<&SharedSession>) -> VoiceBefore {
+    let Some(report) = report() else {
+        return VoiceBefore::Off;
+    };
+    let entries = session
+        .map(|session| carried_entries(&lock(session)))
+        .unwrap_or_default();
+    carried_voice_of(&entries, &report.from)
+}
+
+pub(crate) fn carried_voice_of(entries: &[Entry], from: &str) -> VoiceBefore {
+    match carried_data_of(entries, from).and_then(|data| data.get("voice")) {
+        None => VoiceBefore::Unknown,
+        Some(Value::Null) => VoiceBefore::Off,
+        Some(voice) => VoiceBefore::On {
+            muted: voice["muted"].as_bool().unwrap_or(false),
+        },
+    }
 }
 
 /// The queues the hand-over of this restart carried, from the session entries; empty when none were carried or the

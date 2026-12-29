@@ -1,0 +1,115 @@
+{
+  "id": "node-fuzzy-search",
+  "stack": "node",
+  "part": {
+    "name": "fuzzy search",
+    "role": "fuzzy match strings and rank the matches by score"
+  },
+  "expected": [
+    "fuse.js",
+    "fuzzysort"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "npm",
+      "name": "fuse.js",
+      "url": "https://www.npmjs.com/package/fuse.js",
+      "verified": true,
+      "description": "Lightweight fuzzy-search",
+      "license": "Apache-2.0",
+      "lastRelease": "2026-07-13T17:23:36.705Z",
+      "repo": "krisk/Fuse",
+      "facts": {
+        "keywords": [
+          "fuzzy",
+          "search",
+          "bitap"
+        ],
+        "categories": [],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "fuzzysort",
+      "url": "https://www.npmjs.com/package/fuzzysort",
+      "verified": true,
+      "description": "Fast SublimeText-like fuzzy search for JavaScript",
+      "license": "MIT",
+      "lastRelease": "2026-08-13T07:17:32.878Z",
+      "repo": "farzher/fuzzysort",
+      "facts": {
+        "keywords": [
+          "fuzzy-search",
+          "fuzzy-matching",
+          "fuzzy",
+          "search",
+          "ranking",
+          "autocomplete",
+          "typeahead",
+          "filter",
+          "javascript",
+          "esm",
+          "sublime"
+        ],
+        "categories": [],
+        "readme": "Fast, tiny, good fuzzy search for JavaScript.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "fuzzy-search",
+      "url": "https://www.npmjs.com/package/fuzzy-search",
+      "verified": true,
+      "description": "Simple fuzzy search",
+      "license": "ISC",
+      "lastRelease": "2026-09-19T19:49:46.211Z",
+      "repo": "wouterrutgers/fuzzy-search",
+      "facts": {
+        "keywords": [
+          "fuzzy",
+          "search",
+          "javascript"
+        ],
+        "categories": [],
+        "readme": "*Simple lightweight fuzzy search library written in JavaScript, with zero runtime dependencies!*",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "string-similarity",
+      "url": "https://www.npmjs.com/package/string-similarity",
+      "verified": true,
+      "description": "Finds degree of similarity between strings, based on Dice's Coefficient, which is mostly better than Levenshtein distance.",
+      "license": "ISC",
+      "lastRelease": "2021-01-06T08:44:44.129Z",
+      "repo": "aceakash/string-similarity",
+      "facts": {
+        "keywords": [
+          "strings",
+          "similar",
+          "difference",
+          "similarity",
+          "compare",
+          "comparison",
+          "degree",
+          "match",
+          "matching",
+          "dice",
+          "levenshtein"
+        ],
+        "categories": [],
+        "readme": "Finds degree of similarity between two strings, based on Dice's Coefficient, which is mostly better than Levenshtein distance.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    }
+  ],
+  "missing": []
+}

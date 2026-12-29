@@ -63,6 +63,10 @@ fn destructive_phrases_allow_only_their_class() {
 
 fn guard_rules_map_to_their_class() {
     assert_eq!(
+        spidair_voice::answer::destructive_class("rm.remote-home-root-or-system"),
+        Some(Destructive::DeleteEverything)
+    );
+    assert_eq!(
         spidair_voice::answer::destructive_class("rm.recursive-force-root-or-home"),
         Some(Destructive::DeleteEverything)
     );

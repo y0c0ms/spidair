@@ -168,11 +168,21 @@ fn with_no_speaker_sentences_wait_for_the_repair_and_are_then_reported_as_not_pl
     assert!(matches!(told, Some(Event::Error { kind, .. }) if kind == "no_output"));
     assert_eq!(played(&emitted()), [(1, "no_output")]);
     assert!(session.repair.stale, "a device event opens them again");
-    session.speak(2, "Hello.".into(), "v".into(), 1.0);
+    session.speak(say(2, "Hello."));
     assert_eq!(played(&emitted()), [(2, "no_output")]);
     session.synth_done(synth(Some(3), Ok(vec![0; 14_400])));
     assert_eq!(played(&emitted()), [(3, "no_output")]);
     assert!(!session.queue.pending_of(3));
+}
+
+fn say(generation: u64, text: &str) -> Request {
+    Request {
+        generation: Some(generation),
+        text: text.into(),
+        voice: "v".into(),
+        speed: 1.0,
+        ahead: false,
+    }
 }
 
 fn synth(generation: Option<u64>, result: Result<Vec<i16>, ClientError>) -> Synth {
@@ -182,6 +192,7 @@ fn synth(generation: Option<u64>, result: Result<Vec<i16>, ClientError>) -> Synt
             text: "Checking.".into(),
             voice: "v".into(),
             speed: 1.0,
+            ahead: false,
         },
         elapsed: Duration::ZERO,
         result: result.map(|pcm| crate::clients::Timed {
@@ -195,7 +206,7 @@ fn synth(generation: Option<u64>, result: Result<Vec<i16>, ClientError>) -> Synt
 #[test]
 fn a_sentence_that_cannot_be_spoken_is_reported_as_failed() {
     let mut session = session();
-    session.speak(1, "Checking.".into(), "v".into(), 1.0);
+    session.speak(say(1, "Checking."));
     let events = emitted();
     assert_eq!(errors(&events), ["tts_down"], "no speech service");
     assert_eq!(played(&events), [(1, "failed")]);
@@ -294,4 +305,178 @@ fn a_sentence_plays_at_the_loudness_the_speech_service_sent() {
     );
     let played = session.queue.take(100).samples;
     assert_eq!(played, vec![0.5_f32; 100]);
+}
+
+/// The user spoke over the reply: it waits, and goes on from the same sample when it was no words.
+#[test]
+fn a_held_reply_goes_on_where_it_was_and_may_be_interrupted_again() {
+    let mut session = session();
+    session.headphones = true;
+    session.arm_barge();
+    #[expect(clippy::cast_precision_loss, reason = "a small index")]
+    let ramp: Vec<f32> = (0..FRAME * 40).map(|i| (i / FRAME) as f32 / 100.0).collect();
+    session.queue.enqueue(1, ramp);
+    let confirms = |session: &mut Session| {
+        let _ = emitted();
+        for i in 0..10 {
+            session.barge_frame(i * FRAME as u64, true);
+        }
+        emitted()
+            .iter()
+            .filter(|e| matches!(e, Event::BargeConfirm { .. }))
+            .count()
+    };
+    session.frame(&[0; FRAME]);
+    session.frame(&[0; FRAME]);
+    assert_eq!(confirms(&mut session), 1);
+    session.hold(true);
+    for _ in 0..5 {
+        session.frame(&[0; FRAME]);
+    }
+    assert_eq!(confirms(&mut session), 0, "once for a reply");
+    session.hold(false);
+    session.frame(&[0; FRAME]);
+    assert!(
+        !emitted()
+            .iter()
+            .any(|e| matches!(e, Event::Speaking { .. } | Event::Played { .. })),
+        "the same sentence: it neither ended nor began"
+    );
+    let at = |frame: usize| (session.recorded[frame * FRAME] * 100.0).round();
+    assert_eq!([at(1), at(2), at(6), at(7)], [1.0, 0.0, 0.0, 2.0]);
+    assert_eq!(confirms(&mut session), 1, "the user may still interrupt");
+    // A held reply that is stopped does not hold back the next one.
+    session.hold(true);
+    session.stop(1);
+    session.hold(false);
+    session.queue.enqueue(2, vec![0.5; FRAME]);
+    session.frame(&[0; FRAME]);
+    assert!(session.recorded.last().is_some_and(|s| *s > 0.4));
+}
+
+/// A canceller that was just loaded lets the reply through for a moment, and headphones that are being pulled out are
+/// speakers already.
+#[test]
+fn the_mic_is_closed_over_a_reply_until_it_is_known_not_to_hear_it() {
+    let mut session = session();
+    session.queue.enqueue(1, vec![0.2; FRAME * 300]);
+    session.aec = super::Aec::Ok;
+    session.converging = super::CONVERGE;
+    for _ in 0..super::CONVERGE / FRAME as u64 {
+        session.frame(&[0; FRAME]);
+        assert!(session.gate_closed);
+    }
+    session.frame(&[0; FRAME]);
+    session.frame(&[0; FRAME]);
+    assert!(!session.gate_closed, "8 s of the reply later");
+    session.aec = super::Aec::Missing;
+    session.headphones = true;
+    session.frame(&[0; FRAME]);
+    assert!(!session.gate_closed);
+    session.devices_changed(Instant::now());
+    session.frame(&[0; FRAME]);
+    assert!(session.gate_closed, "a device changed: nobody has looked yet");
+}
+
+/// The settings of a `configure` line.
+fn settings(line: &str) -> crate::protocol::Open {
+    match crate::protocol::decode_command(line).unwrap() {
+        crate::protocol::Command::Configure(open) => open,
+        other => panic!("not settings: {other:?}"),
+    }
+}
+
+/// A change of the speed or the silence must not interrupt the call: only another device, or what counts as headphones, has
+/// the devices opened again. Here no tool can be started, so that shows as an error.
+#[test]
+fn the_devices_are_opened_again_only_when_a_setting_of_theirs_changed() {
+    let settings = |device: Option<&str>, headphones: bool| {
+        let mut open =
+            settings(r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700}"#);
+        open.device_out = device.map(str::to_owned);
+        open.barge_in_without_canceller = Some(headphones);
+        open
+    };
+    let mut session = session();
+    let mut reopens = |open| {
+        let _ = emitted();
+        session.configure(&open, Instant::now());
+        errors(&emitted()).contains(&"no_output")
+    };
+    assert!(!reopens(settings(Some("desk"), false)), "the rig has no devices");
+    session.live = true;
+    let mut reopens = |open| {
+        let _ = emitted();
+        session.configure(&open, Instant::now());
+        (errors(&emitted()).contains(&"no_output"), session.unknown_is_headphones)
+    };
+    assert_eq!(reopens(settings(Some("desk"), false)), (false, false), "nothing new");
+    assert_eq!(reopens(settings(Some("phones"), false)), (true, false));
+    assert_eq!(reopens(settings(Some("phones"), true)), (true, true));
+    assert_eq!(reopens(settings(Some("phones"), true)), (false, true));
+}
+
+/// The room sounds of a reply for 300 ms after its last sample. What is heard then may still be the reply.
+#[test]
+fn the_user_is_alone_once_the_room_has_fallen_silent() {
+    let mut session = session();
+    session.aec = super::Aec::Ok;
+    session.queue.enqueue(1, vec![0.2; FRAME]);
+    let mut alone = Vec::new();
+    for _ in 0..13 {
+        session.frame(&[0; FRAME]);
+        alone.push(session.turn.is_alone());
+    }
+    // One frame of the reply and 300 ms are 332 ms; what comes out of the front end is a frame old.
+    let first = alone.iter().position(|alone| *alone);
+    assert_eq!(first, Some(12), "{alone:?}");
+}
+
+/// The operator turned the setting off in the file, and voice went on with the old one.
+#[test]
+fn new_settings_are_taken_over_while_voice_is_on() {
+    let mut session = session();
+    session.headphones = true;
+    session.arm_barge();
+    session.queue.enqueue(1, vec![0.2; FRAME * 9]);
+    session.frame(&[0; FRAME]);
+    assert!(session.barge.armed());
+    let line = r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700,"barge_in":false,"tts_url":"http://127.0.0.1:2"}"#;
+    session.configure(&settings(line), Instant::now());
+    assert!(!session.barge.armed());
+    assert!(session.queue.pending_of(1), "the reply goes on");
+    assert_eq!(session.tts_name, "http://127.0.0.1:2");
+    assert!(session.tts.is_some());
+    for i in 0..10 {
+        session.hear(&[SAID; FRAME], i * FRAME as u64, true, true);
+    }
+    let _ = emitted();
+    for i in 10..34 {
+        session.hear(&[0.0; FRAME], i * FRAME as u64, true, false);
+    }
+    assert!(emitted().iter().any(|e| matches!(e, Event::SpeechEnd { .. })), "700 ms");
+}
+
+/// The first sentence after a while took the speech service seconds. It is woken while the user still speaks.
+#[test]
+fn a_speech_service_that_was_idle_is_woken_while_the_user_speaks() {
+    let t = Instant::now();
+    let mut session = session();
+    session.tts = Some(Endpoint::parse("http://127.0.0.1:1").unwrap());
+    session.tts_voice = Some(("v".into(), 1.0));
+    session.tts_asked = Some(t);
+    session.wake_speech(t + super::TTS_COLD);
+    assert!(session.speech.is_idle(), "it spoke a minute ago");
+    session.wake_speech(t + super::TTS_COLD * 2);
+    assert!(!session.speech.is_idle(), "it is asked for a word nobody hears");
+}
+
+/// "Yes" is an answer for ten seconds after a reply. After that a sound that short is a cough.
+#[test]
+fn a_short_word_answers_a_reply_for_ten_seconds() {
+    let mut session = session();
+    assert!(!session.answers(0), "nothing was said yet");
+    session.replied = Some(1000);
+    assert!(session.answers(1000 + super::ANSWER_WITHIN - 1));
+    assert!(!session.answers(1000 + super::ANSWER_WITHIN));
 }

@@ -1,0 +1,497 @@
+{
+  "id": "flate-decode",
+  "stack": "rust",
+  "part": {
+    "name": "stream decoding",
+    "role": "Flate compression and decompression of byte streams"
+  },
+  "expected": [
+    "flate2"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "flate2",
+      "url": "https://crates.io/crates/flate2",
+      "verified": true,
+      "description": "DEFLATE compression and decompression exposed as Read/BufRead/Write streams.\nSupports miniz_oxide and multiple zlib implementations. Supports zlib, gzip,\nand raw deflate streams.\n",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-06T09:20:41.620132Z",
+      "downloads": 905610164,
+      "repo": "rust-lang/flate2-rs",
+      "facts": {
+        "keywords": [
+          "deflate",
+          "encoding",
+          "gzip",
+          "zlib",
+          "zlib-ng"
+        ],
+        "categories": [
+          "api-bindings",
+          "compression"
+        ],
+        "docItems": [
+          "Compress",
+          "CompressError",
+          "Compression",
+          "Crc",
+          "CrcReader",
+          "CrcWriter",
+          "Decompress",
+          "DecompressError",
+          "GzBuilder",
+          "GzHeader",
+          "FlushCompress",
+          "FlushDecompress",
+          "Status"
+        ],
+        "dependentsTotal": 9180,
+        "dependents": [
+          {
+            "name": "syn",
+            "categories": [
+              "development-tools::procedural-macro-helpers",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Parser for Rust source code",
+            "downloads": 3244819663
+          },
+          {
+            "name": "proc-macro2",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case.",
+            "downloads": 2058393657
+          },
+          {
+            "name": "rustix",
+            "categories": [
+              "network-programming",
+              "os::unix-apis",
+              "date-and-time",
+              "filesystem"
+            ],
+            "keywords": [
+              "api",
+              "file",
+              "network",
+              "safe",
+              "syscall"
+            ],
+            "description": "Safe Rust bindings to POSIX/Unix/Linux/Winsock-like syscalls",
+            "downloads": 1485495805
+          },
+          {
+            "name": "reqwest",
+            "categories": [
+              "wasm",
+              "web-programming::http-client"
+            ],
+            "keywords": [
+              "client",
+              "http",
+              "request"
+            ],
+            "description": "higher level HTTP client library",
+            "downloads": 968497644
+          },
+          {
+            "name": "object",
+            "categories": [],
+            "keywords": [
+              "coff",
+              "elf",
+              "mach-o",
+              "object",
+              "pe"
+            ],
+            "description": "A unified interface for reading and writing object file formats.",
+            "downloads": 749368507
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "miniz_oxide",
+      "url": "https://crates.io/crates/miniz_oxide",
+      "verified": true,
+      "description": "DEFLATE compression and decompression library rewritten in Rust based on miniz",
+      "license": "MIT OR Zlib OR Apache-2.0",
+      "lastRelease": "2026-03-13T00:19:26.378812Z",
+      "downloads": 1187168516,
+      "facts": {
+        "keywords": [
+          "deflate",
+          "encoding",
+          "miniz",
+          "zlib"
+        ],
+        "categories": [
+          "compression"
+        ],
+        "docItems": [
+          "StreamResult",
+          "DataFormat",
+          "MZError",
+          "MZFlush",
+          "MZStatus",
+          "MZResult"
+        ],
+        "dependentsTotal": 642,
+        "dependents": [
+          {
+            "name": "flate2",
+            "categories": [
+              "api-bindings",
+              "compression"
+            ],
+            "keywords": [
+              "deflate",
+              "encoding",
+              "gzip",
+              "zlib",
+              "zlib-ng"
+            ],
+            "description": "DEFLATE compression and decompression exposed as Read/BufRead/Write streams.\nSupports miniz_oxide and multiple zlib implementations. Supports zlib, gzip,\nand raw deflate streams.",
+            "downloads": 905610164
+          },
+          {
+            "name": "backtrace",
+            "categories": [],
+            "keywords": [],
+            "description": "A library to acquire a stack trace (backtrace) at runtime in a Rust program.",
+            "downloads": 568040080
+          },
+          {
+            "name": "png",
+            "categories": [
+              "multimedia::images"
+            ],
+            "keywords": [],
+            "description": "PNG decoding and encoding library in pure Rust",
+            "downloads": 339362500
+          },
+          {
+            "name": "fdeflate",
+            "categories": [
+              "compression"
+            ],
+            "keywords": [],
+            "description": "Fast specialized deflate implementation",
+            "downloads": 248527544
+          },
+          {
+            "name": "zopfli",
+            "categories": [
+              "compression",
+              "no-std"
+            ],
+            "keywords": [
+              "compression"
+            ],
+            "description": "A Rust implementation of the Zopfli compression algorithm.",
+            "downloads": 177902149
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "weezl",
+      "url": "https://crates.io/crates/weezl",
+      "verified": true,
+      "description": "Fast LZW compression and decompression.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-05-15T22:35:10.230480Z",
+      "downloads": 205443083,
+      "repo": "image-rs/weezl",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "BufferResult",
+          "StreamResult",
+          "BitOrder",
+          "LzwError",
+          "LzwStatus"
+        ],
+        "dependentsTotal": 86,
+        "dependents": [
+          {
+            "name": "gif",
+            "categories": [],
+            "keywords": [],
+            "description": "GIF de- and encoder",
+            "downloads": 190920901
+          },
+          {
+            "name": "tiff",
+            "categories": [
+              "multimedia::encoding",
+              "multimedia::images"
+            ],
+            "keywords": [],
+            "description": "TIFF decoding and encoding library in pure Rust",
+            "downloads": 167981695
+          },
+          {
+            "name": "lopdf",
+            "categories": [
+              "text-processing"
+            ],
+            "keywords": [
+              "editing",
+              "manipulation",
+              "merge",
+              "pdf"
+            ],
+            "description": "A Rust library for PDF document manipulation.",
+            "downloads": 33666205
+          },
+          {
+            "name": "printpdf",
+            "categories": [
+              "gui"
+            ],
+            "keywords": [
+              "graphics",
+              "gui",
+              "pdf",
+              "wkhtmltopdf"
+            ],
+            "description": "Rust library for reading and writing PDF files",
+            "downloads": 4347362
+          },
+          {
+            "name": "pdf_oxide",
+            "categories": [
+              "parsing",
+              "text-processing"
+            ],
+            "keywords": [
+              "document-parser",
+              "pdf",
+              "pdf-parser",
+              "pdf-to-markdown",
+              "text-extraction"
+            ],
+            "description": "The fastest Rust PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, PDF creation and editing.",
+            "downloads": 1791300
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "zune-inflate",
+      "url": "https://crates.io/crates/zune-inflate",
+      "verified": true,
+      "description": "A heavily optimized deflate decompressor in Pure Rust",
+      "license": "MIT OR Apache-2.0 OR Zlib",
+      "lastRelease": "2023-04-30T12:46:39.401773Z",
+      "downloads": 90051122,
+      "facts": {
+        "keywords": [
+          "inflate",
+          "deflate",
+          "compression"
+        ],
+        "categories": [
+          "compression"
+        ],
+        "docItems": [
+          "DeflateDecoder",
+          "DeflateEncoder",
+          "DeflateOptions"
+        ],
+        "dependentsTotal": 19,
+        "dependents": [
+          {
+            "name": "exr",
+            "categories": [
+              "encoding",
+              "graphics",
+              "multimedia",
+              "filesystem"
+            ],
+            "keywords": [
+              "binary",
+              "exr",
+              "file",
+              "io",
+              "openexr"
+            ],
+            "description": "Read and write OpenEXR files without any unsafe code",
+            "downloads": 94599943
+          },
+          {
+            "name": "zune-png",
+            "categories": [
+              "multimedia::images"
+            ],
+            "keywords": [
+              "decoder",
+              "png",
+              "png-decoder"
+            ],
+            "description": "A fast, correct and safe png decoder",
+            "downloads": 331289
+          },
+          {
+            "name": "zenflate",
+            "categories": [
+              "compression"
+            ],
+            "keywords": [
+              "compression",
+              "decompression",
+              "deflate",
+              "gzip",
+              "zlib"
+            ],
+            "description": "Pure Rust DEFLATE/zlib/gzip compression and decompression",
+            "downloads": 43155
+          },
+          {
+            "name": "xc3_lib",
+            "categories": [],
+            "keywords": [],
+            "description": "Xenoblade Chronicles file format library",
+            "downloads": 21421
+          },
+          {
+            "name": "makepad-zune-png",
+            "categories": [
+              "multimedia::images"
+            ],
+            "keywords": [
+              "decoder",
+              "png",
+              "png-decoder"
+            ],
+            "description": "A fast, correct and safe png decoder",
+            "downloads": 14779
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "deflate",
+      "url": "https://crates.io/crates/deflate",
+      "verified": true,
+      "description": "A DEFLATE, zlib and gzip encoder written in Rust.\n",
+      "license": "MIT/Apache-2.0",
+      "lastRelease": "2021-11-10T17:02:27.957683Z",
+      "downloads": 42856559,
+      "repo": "image-rs/deflate-rs",
+      "facts": {
+        "keywords": [
+          "flate",
+          "gzip",
+          "deflate",
+          "compression",
+          "zlib"
+        ],
+        "categories": [
+          "compression"
+        ],
+        "docItems": [
+          "CompressionOptions",
+          "Compression",
+          "MatchingType",
+          "SpecialOptions",
+          "deflate_bytes",
+          "deflate_bytes_conf",
+          "deflate_bytes_gzip",
+          "deflate_bytes_gzip_conf",
+          "deflate_bytes_zlib",
+          "deflate_bytes_zlib_conf"
+        ],
+        "dependentsTotal": 39,
+        "dependents": [
+          {
+            "name": "rouille",
+            "categories": [
+              "web-programming::http-server",
+              "web-programming::websocket"
+            ],
+            "keywords": [
+              "rest",
+              "web",
+              "http",
+              "framework"
+            ],
+            "description": "High-level idiomatic web framework.",
+            "downloads": 21066451
+          },
+          {
+            "name": "coveralls-api",
+            "categories": [
+              "api-bindings",
+              "web-programming::http-client"
+            ],
+            "keywords": [
+              "api",
+              "coveralls"
+            ],
+            "description": "API Bindings for coveralls.io. Deals with report creation and submission.",
+            "downloads": 2648757
+          },
+          {
+            "name": "pdf",
+            "categories": [],
+            "keywords": [
+              "pdf"
+            ],
+            "description": "PDF reader",
+            "downloads": 672568
+          },
+          {
+            "name": "dmi",
+            "categories": [],
+            "keywords": [
+              "byond",
+              "dmi",
+              "dreammaker",
+              "spacestation13",
+              "ss13"
+            ],
+            "description": "DMI library written in Rust. Provides helpers to manipulate and produce DMI format files.",
+            "downloads": 367378
+          },
+          {
+            "name": "rain-metadata",
+            "categories": [],
+            "keywords": [],
+            "description": "Tooling and utilities for RainLanguage metadata.",
+            "downloads": 181631
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

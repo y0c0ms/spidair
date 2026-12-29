@@ -1,0 +1,150 @@
+{
+  "id": "node-glob",
+  "stack": "node",
+  "part": {
+    "name": "glob matching",
+    "role": "match file paths against glob patterns"
+  },
+  "expected": [
+    "picomatch",
+    "micromatch",
+    "minimatch"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "npm",
+      "name": "picomatch",
+      "url": "https://www.npmjs.com/package/picomatch",
+      "verified": true,
+      "description": "Blazing fast and accurate glob matcher written in JavaScript, with no dependencies and full support for standard and extended Bash glob features, including braces, extglobs, POSIX brackets, and regular expressions.",
+      "license": "MIT",
+      "lastRelease": "2026-08-24T14:36:23.690Z",
+      "repo": "micromatch/picomatch",
+      "facts": {
+        "keywords": [
+          "glob",
+          "match",
+          "picomatch"
+        ],
+        "categories": [],
+        "readme": "Picomatch",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "micromatch",
+      "url": "https://www.npmjs.com/package/micromatch",
+      "verified": true,
+      "description": "Glob matching for javascript/node.js. A replacement and faster alternative to minimatch and multimatch.",
+      "license": "MIT",
+      "lastRelease": "2024-08-23T16:31:18.748Z",
+      "repo": "micromatch/micromatch",
+      "facts": {
+        "keywords": [
+          "bash",
+          "bracket",
+          "character-class",
+          "expand",
+          "expansion",
+          "expression",
+          "extglob",
+          "extglobs",
+          "file",
+          "files",
+          "filter",
+          "find",
+          "glob",
+          "globbing",
+          "globs",
+          "globstar",
+          "lookahead",
+          "lookaround",
+          "lookbehind",
+          "match",
+          "matcher",
+          "matches",
+          "matching",
+          "micromatch",
+          "minimatch",
+          "multimatch",
+          "negate",
+          "negation",
+          "path",
+          "pattern",
+          "patterns",
+          "posix",
+          "regex",
+          "regexp",
+          "regular",
+          "shell",
+          "star",
+          "wildcard"
+        ],
+        "categories": [],
+        "readme": "Glob matching for javascript/node.js. A replacement and faster alternative to minimatch and multimatch.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "minimatch",
+      "url": "https://www.npmjs.com/package/minimatch",
+      "verified": true,
+      "description": "a glob matcher in javascript",
+      "license": "BlueOak-1.0.0",
+      "lastRelease": "2026-11-16T21:52:08.927Z",
+      "repo": "isaacs/minimatch",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "readme": "A glob matching utility.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "fast-glob",
+      "url": "https://www.npmjs.com/package/fast-glob",
+      "verified": true,
+      "description": "It's a very fast and efficient glob library for Node.js",
+      "license": "MIT",
+      "lastRelease": "2025-01-05T10:38:42.236Z",
+      "repo": "mrmlnc/fast-glob",
+      "facts": {
+        "keywords": [
+          "glob",
+          "patterns",
+          "fast",
+          "implementation"
+        ],
+        "categories": [],
+        "readme": "It's a very fast and efficient [glob][glob_definition] library for [Node.js][node_js].",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "npm",
+      "name": "glob",
+      "url": "https://www.npmjs.com/package/glob",
+      "verified": true,
+      "description": "the most correct and second fastest glob implementation in JavaScript",
+      "license": "BlueOak-1.0.0",
+      "lastRelease": "2026-11-12T12:02:26.469Z",
+      "repo": "isaacs/node-glob",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "readme": "Match files using the patterns the shell uses.",
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    }
+  ],
+  "missing": []
+}

@@ -40,7 +40,7 @@ impl Destructive {
 /// family has a class, so a destructive question never falls back to the approval phrases.
 #[must_use]
 pub fn destructive_class(rule: &str) -> Option<Destructive> {
-    if rule == "rm.recursive-force-root-or-home" {
+    if ["rm.recursive-force-root-or-home", "rm.remote-home-root-or-system"].contains(&rule) {
         Some(Destructive::DeleteEverything)
     } else if ["rm.", "find.", "shred."].iter().any(|p| rule.starts_with(p)) {
         Some(Destructive::Delete)

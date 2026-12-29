@@ -1,0 +1,495 @@
+{
+  "id": "date-time",
+  "stack": "rust",
+  "part": {
+    "name": "date and time",
+    "role": "parse, format and compute with dates and times in time zones"
+  },
+  "expected": [
+    "chrono",
+    "jiff",
+    "time"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "chrono",
+      "url": "https://crates.io/crates/chrono",
+      "verified": true,
+      "description": "Date and time library for Rust",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-06-04T12:16:42.063037Z",
+      "downloads": 1032477105,
+      "repo": "chronotope/chrono",
+      "facts": {
+        "keywords": [
+          "calendar",
+          "date",
+          "time"
+        ],
+        "categories": [
+          "date-and-time"
+        ],
+        "docItems": [
+          "Date",
+          "DateTime",
+          "Days",
+          "FixedOffset",
+          "Local",
+          "Months",
+          "NaiveDate",
+          "NaiveDateTime",
+          "NaiveTime",
+          "OutOfRange",
+          "TimeDelta",
+          "Utc",
+          "WeekdaySet",
+          "Locale",
+          "Month",
+          "Weekday",
+          "Datelike",
+          "Offset",
+          "TimeZone",
+          "Timelike",
+          "Duration"
+        ],
+        "dependentsTotal": 39400,
+        "dependents": [
+          {
+            "name": "foldhash",
+            "categories": [
+              "no-std",
+              "algorithms"
+            ],
+            "keywords": [
+              "hash",
+              "hasher",
+              "no-std"
+            ],
+            "description": "A fast, non-cryptographic, minimally DoS-resistant hashing algorithm.",
+            "downloads": 907872718
+          },
+          {
+            "name": "tracing-subscriber",
+            "categories": [
+              "development-tools::debugging",
+              "development-tools::profiling",
+              "asynchronous"
+            ],
+            "keywords": [
+              "logging",
+              "metrics",
+              "subscriber",
+              "tracing"
+            ],
+            "description": "Utilities for implementing and composing `tracing` subscribers.",
+            "downloads": 789492934
+          },
+          {
+            "name": "schemars",
+            "categories": [
+              "encoding",
+              "no-std"
+            ],
+            "keywords": [
+              "json-schema",
+              "rust",
+              "serde"
+            ],
+            "description": "Generate JSON Schemas from Rust code",
+            "downloads": 704417560
+          },
+          {
+            "name": "prost-types",
+            "categories": [],
+            "keywords": [],
+            "description": "Prost definitions of Protocol Buffers well known types.",
+            "downloads": 577146025
+          },
+          {
+            "name": "humantime",
+            "categories": [
+              "date-and-time"
+            ],
+            "keywords": [
+              "duration",
+              "human",
+              "human-friendly",
+              "parser",
+              "time"
+            ],
+            "description": "A parser and formatter for std::time::{Duration, SystemTime}",
+            "downloads": 508502976
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "time",
+      "url": "https://crates.io/crates/time",
+      "verified": true,
+      "description": "Date and time library. Fully interoperable with the standard library. Mostly compatible with #![no_std].",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-08-01T08:08:34.139758Z",
+      "downloads": 1130813582,
+      "repo": "time-rs/time",
+      "facts": {
+        "keywords": [
+          "calendar",
+          "date",
+          "duration",
+          "time"
+        ],
+        "categories": [
+          "no-std",
+          "date-and-time",
+          "value-formatting",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Date",
+          "OffsetDateTime",
+          "PlainDateTime",
+          "SignedDuration",
+          "Time",
+          "Timestamp",
+          "UtcDateTime",
+          "UtcOffset",
+          "Month",
+          "Weekday",
+          "Duration",
+          "PrimitiveDateTime",
+          "Result"
+        ],
+        "dependentsTotal": 7358,
+        "dependents": [
+          {
+            "name": "rustls",
+            "categories": [
+              "cryptography",
+              "network-programming"
+            ],
+            "keywords": [],
+            "description": "Rustls is a modern TLS library written in Rust.",
+            "downloads": 1182574915
+          },
+          {
+            "name": "tracing-subscriber",
+            "categories": [
+              "development-tools::debugging",
+              "development-tools::profiling",
+              "asynchronous"
+            ],
+            "keywords": [
+              "logging",
+              "metrics",
+              "subscriber",
+              "tracing"
+            ],
+            "description": "Utilities for implementing and composing `tracing` subscribers.",
+            "downloads": 789492934
+          },
+          {
+            "name": "axum",
+            "categories": [
+              "network-programming",
+              "asynchronous",
+              "web-programming::http-server"
+            ],
+            "keywords": [
+              "http",
+              "routing",
+              "web"
+            ],
+            "description": "HTTP routing and request handling library that focuses on ergonomics and modularity",
+            "downloads": 628918986
+          },
+          {
+            "name": "der",
+            "categories": [
+              "data-structures",
+              "cryptography",
+              "no-std",
+              "encoding",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "asn1",
+              "crypto",
+              "itu",
+              "no-alloc",
+              "pkcs"
+            ],
+            "description": "Pure Rust embedded-friendly implementation of the Distinguished Encoding Rules\n(DER) for Abstract Syntax Notation One (ASN.1) as described in ITU X.690 with\nfull support for heapless `no_std`/`no_alloc` targets",
+            "downloads": 619458846
+          },
+          {
+            "name": "humantime",
+            "categories": [
+              "date-and-time"
+            ],
+            "keywords": [
+              "duration",
+              "human",
+              "human-friendly",
+              "parser",
+              "time"
+            ],
+            "description": "A parser and formatter for std::time::{Duration, SystemTime}",
+            "downloads": 508502976
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "jiff",
+      "url": "https://crates.io/crates/jiff",
+      "verified": true,
+      "description": "A date-time library that encourages you to jump into the pit of success.\n\nThis library is heavily inspired by the Temporal project.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-24T11:54:44.498191Z",
+      "downloads": 313423222,
+      "repo": "BurntSushi/jiff",
+      "facts": {
+        "keywords": [
+          "calendar",
+          "date",
+          "duration",
+          "time",
+          "zone"
+        ],
+        "categories": [
+          "date-and-time",
+          "no-std"
+        ],
+        "docItems": [
+          "Error",
+          "SignedDuration",
+          "SignedDurationRound",
+          "Span",
+          "SpanArithmetic",
+          "SpanCompare",
+          "SpanFieldwise",
+          "SpanRelativeTo",
+          "SpanRound",
+          "SpanTotal",
+          "Timestamp",
+          "TimestampArithmetic",
+          "TimestampDifference",
+          "TimestampDisplayWithOffset",
+          "TimestampRound",
+          "TimestampSeries",
+          "ZonedDateTime",
+          "ZonedDateTimeArithmetic",
+          "ZonedDateTimeDifference",
+          "ZonedDateTimeRound",
+          "ZonedDateTimeSeries",
+          "ZonedDateTimeWith",
+          "RoundMode",
+          "Unit",
+          "ToSpan"
+        ],
+        "dependentsTotal": 2614,
+        "dependents": [
+          {
+            "name": "clap",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "arg",
+              "argument",
+              "cli",
+              "parse",
+              "parser"
+            ],
+            "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
+            "downloads": 1396458756
+          },
+          {
+            "name": "schemars",
+            "categories": [
+              "encoding",
+              "no-std"
+            ],
+            "keywords": [
+              "json-schema",
+              "rust",
+              "serde"
+            ],
+            "description": "Generate JSON Schemas from Rust code",
+            "downloads": 704417560
+          },
+          {
+            "name": "env_logger",
+            "categories": [
+              "development-tools::debugging"
+            ],
+            "keywords": [
+              "log",
+              "logger",
+              "logging"
+            ],
+            "description": "A logging implementation for `log` which is configured via an environment\nvariable.",
+            "downloads": 646600765
+          },
+          {
+            "name": "serde_with",
+            "categories": [
+              "encoding",
+              "no-std::no-alloc",
+              "no-std"
+            ],
+            "keywords": [
+              "deserialization",
+              "serde",
+              "serialization",
+              "utilities"
+            ],
+            "description": "Custom de/serialization functions for Rust's serde",
+            "downloads": 467533536
+          },
+          {
+            "name": "zip",
+            "categories": [
+              "compression",
+              "filesystem",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "archive",
+              "compression",
+              "zip"
+            ],
+            "description": "Library to support the reading and writing of zip files.",
+            "downloads": 367315976
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "humantime",
+      "url": "https://crates.io/crates/humantime",
+      "verified": true,
+      "description": "A parser and formatter for std::time::{Duration, SystemTime}",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-07-02T11:38:57.566374Z",
+      "downloads": 508502976,
+      "repo": "chronotope/humantime",
+      "facts": {
+        "keywords": [
+          "duration",
+          "human",
+          "human-friendly",
+          "parser",
+          "time"
+        ],
+        "categories": [
+          "date-and-time"
+        ],
+        "docItems": [
+          "Duration",
+          "FormattedDuration",
+          "Rfc3339Timestamp",
+          "Timestamp",
+          "DurationError",
+          "TimestampError",
+          "format_duration",
+          "format_rfc3339",
+          "format_rfc3339_micros",
+          "format_rfc3339_millis",
+          "format_rfc3339_nanos",
+          "format_rfc3339_seconds",
+          "parse_duration",
+          "parse_rfc3339",
+          "parse_rfc3339_weak"
+        ],
+        "dependentsTotal": 1428,
+        "dependents": [
+          {
+            "name": "jiff",
+            "categories": [
+              "date-and-time",
+              "no-std"
+            ],
+            "keywords": [
+              "calendar",
+              "date",
+              "duration",
+              "time",
+              "zone"
+            ],
+            "description": "A date-time library that encourages you to jump into the pit of success.\n\nThis library is heavily inspired by the Temporal project.",
+            "downloads": 313423222
+          },
+          {
+            "name": "object_store",
+            "categories": [],
+            "keywords": [
+              "cloud",
+              "object",
+              "storage"
+            ],
+            "description": "A generic object store interface for uniformly interacting with AWS S3, Google Cloud Storage, Azure Blob Storage and local files.",
+            "downloads": 117053659
+          },
+          {
+            "name": "humantime-serde",
+            "categories": [],
+            "keywords": [
+              "humantime",
+              "duration",
+              "time",
+              "serde"
+            ],
+            "description": "Serde support for the `humantime` crate",
+            "downloads": 87208908
+          },
+          {
+            "name": "fern",
+            "categories": [
+              "development-tools::debugging"
+            ],
+            "keywords": [
+              "log",
+              "logger",
+              "logging"
+            ],
+            "description": "Simple, efficient logging",
+            "downloads": 58036966
+          },
+          {
+            "name": "console-subscriber",
+            "categories": [
+              "asynchronous",
+              "development-tools::debugging",
+              "development-tools::profiling"
+            ],
+            "keywords": [
+              "async",
+              "debugging",
+              "tokio-console",
+              "tracing",
+              "tracing-subscriber"
+            ],
+            "description": "A `tracing-subscriber::Layer` for collecting Tokio console telemetry.",
+            "downloads": 57212418
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

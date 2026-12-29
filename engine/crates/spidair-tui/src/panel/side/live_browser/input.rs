@@ -70,6 +70,10 @@ impl LiveBrowser {
             self.request = Some(ViewRequest::GivePromptKeys);
             return true;
         }
+        // The foot names this key: the page never gets it, also when it has no keys yet.
+        if key.code == KeyCode::F(6) && key.modifiers == KeyModifiers::SHIFT && self.close_browser() {
+            return true;
+        }
         let State::Running(desk) = &self.state else {
             if key.code == KeyCode::Enter && !matches!(self.state, State::Starting(_)) {
                 self.ask_to_open(Instant::now());
@@ -139,6 +143,16 @@ impl LiveBrowser {
         if self.held.is_none() && self.button.contains(cell) {
             if event.kind == MouseEventKind::Up(MouseButton::Left) {
                 self.press_button(now);
+            }
+            return;
+        }
+        if self.held.is_none()
+            && let Some(which) = self.foot.iter().position(|button| button.contains(cell))
+        {
+            match (event.kind, which) {
+                (MouseEventKind::Up(MouseButton::Left), 0) => self.hide = true,
+                (MouseEventKind::Up(MouseButton::Left), _) => _ = self.close_browser(),
+                _ => {}
             }
             return;
         }

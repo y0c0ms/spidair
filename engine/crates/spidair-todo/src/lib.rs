@@ -8,9 +8,13 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 pub mod list;
+pub mod reminders;
 pub mod store;
 pub mod tool;
 
 pub use list::{Action, NewItem, TodoItem, TodoParams, TodoState, TodoStatus, list_text};
+pub use reminders::{
+    Change, FileError, REMINDERS_FILE, REMINDERS_TOOL, Refused, Reminder, Reminders, RemindersFile, RemindersTool,
+};
 pub use store::{TodoStore, rebuild};
 pub use tool::{TOOL_NAME, TodoTool};

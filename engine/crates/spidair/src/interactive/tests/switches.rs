@@ -125,7 +125,10 @@ async fn a_resume_asks_before_an_owed_report_rewrites_the_prompt() {
 
         let resuming = tokio::spawn(async move { controls.switch_to(&path).await });
         let (title, reply) = question(&mut ui).await;
-        assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+        assert!(
+            title.contains("reads the conversation again, about 50,000 tokens"),
+            "{title}"
+        );
         assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
         reply.send(choice).unwrap();
         resuming.await.unwrap();

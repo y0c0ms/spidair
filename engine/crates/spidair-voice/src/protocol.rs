@@ -41,18 +41,19 @@ pub struct Open {
     pub tts_url: Option<String>,
     /// Barge-in (`voice.bargeIn`, VM-51): when false, the voice of a reply never confirms a barge-in. Absent means on.
     pub barge_in: Option<bool>,
-    /// Barge-in without a canceller (`voice.bargeInWithoutCanceller`): when true, the mic stays open while a reply plays
-    /// and barge-in is armed without a passing probe. Absent means off.
+    /// Barge-in without a canceller (`voice.bargeInWithoutCanceller`): when true, an output that does not say what it is,
+    /// and for which no echo canceller can be loaded, counts as headphones: the mic stays open while a reply plays. It
+    /// never does on an output that says it is a speaker. Absent means off.
     pub barge_in_without_canceller: Option<bool>,
+    /// The folder that keeps the audio of the phrases of `prepare`, so they are ready when voice turns on and the speech
+    /// service is slow. Only those fixed phrases are written, never a reply. Absent means they are kept in memory only.
+    #[serde(default)]
+    pub phrase_dir: Option<String>,
 }
 
 /// A command from the TUI to the helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one `Open` per voice session; boxing it would change every constructor and the wire shape stays the same"
-)]
 pub enum Command {
     /// Start capture and playback.
     Open(Open),
@@ -89,7 +90,19 @@ pub enum Command {
         voice: String,
         /// The speaking speed (`voice.speed`), 0.75 to 2.0.
         speed: f64,
+        /// It goes ahead of the sentences that still wait for their audio, when its own is ready (an acknowledgement).
+        #[serde(default)]
+        ahead: bool,
     },
+    /// Stop the playback where it is (`on`), or go on from there: the user spoke over the reply, and it is not known yet
+    /// whether it was meant.
+    Hold {
+        /// Whether the playback waits.
+        on: bool,
+    },
+    /// The settings changed while voice is on: take over the devices, the services, the silence and the barge-in of this
+    /// `open`. What is queued and playing goes on.
+    Configure(Open),
     /// Render these phrases ahead of time (no playback): a later `speak` of one of them plays at once.
     Prepare {
         /// The phrases.
@@ -187,7 +200,8 @@ pub enum Event {
         generation: u64,
         /// Time of the end in milliseconds from `open`.
         t_ms: u64,
-        /// `done`, `stopped`, `device_lost`, `failed` (it could not be synthesised) or `no_output` (no speaker works).
+        /// `done`, `stopped`, `device_lost`, `failed` (it could not be synthesised), `not_ready` (an `ahead`
+        /// phrase that was not rendered yet) or `no_output` (no speaker works).
         reason: String,
     },
     /// A device changed: `lost`, `fallback` or `restored`.
@@ -214,9 +228,17 @@ pub enum Event {
         /// Milliseconds of voiced audio in the utterance of a `final`. The latest `speech_end` may be of a later one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voiced_ms: Option<u64>,
+        /// Of a `final` that began over a reply: the milliseconds of voice while nothing of the reply sounded. The reply
+        /// waits once it is spoken over: the user goes on, an echo does not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alone_ms: Option<u64>,
+        /// Of such a `final`: it was much quieter than the user is when no reply plays, as the rest of an echo is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faint: bool,
     },
     /// A notice that is not a fault (P3, VM-21): `vocab_prompt_inert` when the vocabulary prompt changed no word (the
-    /// detail names the server setting), `not_words` when an utterance has no final. No transcript text.
+    /// detail names the server setting), `not_words` when an utterance has no final, `phrase_ready` when a phrase of
+    /// `prepare` (the detail) plays without a wait. No transcript text.
     Notice {
         /// The notice class.
         kind: String,
@@ -310,6 +332,7 @@ mod tests {
             tts_url: None,
             barge_in: None,
             barge_in_without_canceller: None,
+            phrase_dir: None,
         }
     }
 

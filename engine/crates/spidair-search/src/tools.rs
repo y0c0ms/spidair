@@ -25,7 +25,7 @@ use crate::gemini_tool;
 use crate::log;
 use crate::parallel;
 use crate::primary;
-use crate::repos::{Repo, parse_repos, repos_prompt};
+use crate::scout::{self, Bases, WebSource};
 use crate::source_check;
 use crate::store::{self, Kind, Store, Stored};
 use crate::tool_common::{def, error, mode_name, parse_args, ready};
@@ -43,26 +43,10 @@ const PORT_FILE: &str = "server.json";
 /// The failure of a `SearXNG` search when no URL is configured (the chain goes on to the next provider).
 const SEARXNG_NOT_CONFIGURED: &str =
     "no SearXNG URL is configured (SPIDAIR_SEARXNG_URL, or searxngBaseUrl in web-search.json)";
-/// First path segments of github.com that are not owners.
-const NOT_OWNERS: [&str; 12] = [
-    "topics",
-    "orgs",
-    "features",
-    "marketplace",
-    "sponsors",
-    "collections",
-    "search",
-    "settings",
-    "about",
-    "explore",
-    "trending",
-    "apps",
-];
-
 /// The search tools for the agent, sharing one HTTP client and one Gemini pool.
 pub fn tools(cfg: SearchConfig) -> Vec<Arc<dyn Tool>> {
     let agent_dir = cfg.agent_dir.clone();
-    let shared = Shared::new(cfg, ddg::BASE_URL);
+    let shared = Arc::new(Shared::new(cfg, ddg::BASE_URL));
     let fetch = FetchContent::new(
         shared.fetch_client.clone(),
         shared.ssrf_allow.clone(),
@@ -72,14 +56,21 @@ pub fn tools(cfg: SearchConfig) -> Vec<Arc<dyn Tool>> {
     let content = content_tool::get_search_content(Arc::clone(&shared.store), shared.log_dir.clone());
     let codex: Arc<dyn Tool> = codex_tool::codex_answer(shared.client.clone(), &agent_dir);
     let check = source_check::tool(shared.fetch_client.clone(), shared.ssrf_allow.clone());
+    let scouting = scout::tool(
+        Arc::new(SharedWeb(Arc::clone(&shared))),
+        Bases::default(),
+        agent_dir,
+        None,
+    );
     #[cfg(feature = "gemini")]
     let answer = gemini_tool::gemini_answer(Arc::clone(&shared.gemini));
     let base: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(WebSearch(Arc::new(shared))),
+        Arc::new(WebSearch(Arc::clone(&shared))),
         Arc::new(fetch),
         content,
         codex,
         check,
+        scouting,
     ];
     #[cfg(not(feature = "gemini"))]
     {
@@ -88,6 +79,40 @@ pub fn tools(cfg: SearchConfig) -> Vec<Arc<dyn Tool>> {
     #[cfg(feature = "gemini")]
     {
         base.into_iter().chain([answer]).collect()
+    }
+}
+
+/// `reuse_scout` with bases a test can point at mock servers, and an optional fixed clock (epoch milliseconds).
+pub fn reuse_scout_tool(cfg: SearchConfig, bases: Bases, fixed_now: Option<i64>) -> Arc<dyn Tool> {
+    let agent_dir = cfg.agent_dir.clone();
+    let shared = Arc::new(Shared::new(cfg, ddg::BASE_URL));
+    scout::tool(Arc::new(SharedWeb(shared)), bases, agent_dir, fixed_now)
+}
+
+/// The two search tools' share of `Shared` as `reuse_scout` sees it: web hits and Gemini repo hints.
+struct SharedWeb(Arc<Shared>);
+
+impl WebSource for SharedWeb {
+    fn web_hits<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<Hit>, Vec<String>>> {
+        Box::pin(async move { self.0.web(query).await.map(|found| found.hits) })
+    }
+
+    fn gemini_available(&self) -> bool {
+        self.0.gemini.available()
+    }
+
+    fn gemini_repo_hints<'a>(
+        &'a self,
+        question: &'a str,
+        cancel: &'a CancelToken,
+    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let answer = self.0.gemini.ask(question, cancel).await.map_err(|e| e.to_string())?;
+            Ok(crate::repos::parse_repos(&answer.text)
+                .into_iter()
+                .map(|r| r.name)
+                .collect())
+        })
     }
 }
 
@@ -415,7 +440,7 @@ impl Shared {
         let fields = json!({
             "query_len": args.label().chars().count(),
             "queries": args.terms().len(),
-            "results": count("hits") + count("repos"),
+            "results": count("hits"),
             "backends": backends(details),
             "failures": failure_kinds(details),
         });
@@ -437,7 +462,6 @@ impl Shared {
                 hits_output(&self.store, &args.label(), max, found, started)
             }
             Mode::Answer => self.answer(&args.label(), max, cancel, started).await,
-            Mode::Repos => self.repos(&args.label(), max, cancel, started).await,
         }
     }
 
@@ -466,52 +490,6 @@ impl Shared {
         set_detail(&mut out, "mode", json!("answer"));
         set_detail(&mut out, "geminiError", json!(err));
         out
-    }
-
-    async fn repos(&self, query: &str, max: usize, cancel: &CancelToken, started: Instant) -> ToolOutput {
-        let gemini_failure = match self.gemini.ask(&repos_prompt(query), cancel).await {
-            Ok(answer) => {
-                let repos = parse_repos(&answer.text);
-                if !repos.is_empty() {
-                    let how = format!(
-                        "gemini, {:.1} s{}",
-                        answer.secs,
-                        if answer.cached { ", cached" } else { "" }
-                    );
-                    return repos_output(query, &repos[..repos.len().min(max)], "gemini", &how, None);
-                }
-                "gemini: no repositories in the answer".to_owned()
-            }
-            Err(e) => format!("gemini: {e}"),
-        };
-        let mut failures = vec![gemini_failure];
-        match self.web_many(&[format!("site:github.com {query}")], None).await {
-            Ok(found) => {
-                let repos = github_repos(&found.hits);
-                if !repos.is_empty() {
-                    let how = format!(
-                        "{} via web search, {:.1} s; {}",
-                        found.engine.as_str(),
-                        secs(started),
-                        failures[0]
-                    );
-                    return repos_output(
-                        query,
-                        &repos[..repos.len().min(max)],
-                        found.engine.as_str(),
-                        &how,
-                        found.notice,
-                    );
-                }
-                failures.push(format!("{}: no github.com/<owner>/<repo> hits", found.engine.as_str()));
-            }
-            Err(more) => failures.extend(more),
-        }
-        ToolOutput::error(format!(
-            "web_search found no repositories for \"{query}\": {}",
-            failures.join("; ")
-        ))
-        .with_details(json!({"mode": "repos", "query": query, "failures": failures, "secs": secs(started)}))
     }
 }
 
@@ -635,59 +613,6 @@ fn hits_output(
     }))
 }
 
-fn repos_output(query: &str, repos: &[Repo], engine: &str, how: &str, notice: Option<&str>) -> ToolOutput {
-    let mut text = format!("Repositories for \"{query}\" ({how}):\n");
-    for repo in repos {
-        let _ = write!(text, "\n- {} - {} - {}", repo.name, repo.url, repo.line);
-    }
-    if let Some(notice) = notice {
-        let _ = write!(text, "\n\n{notice}");
-    }
-    let list: Vec<Value> = repos
-        .iter()
-        .map(|r| json!({"name": r.name, "url": r.url, "line": r.line}))
-        .collect();
-    ToolOutput::text(text).with_details(json!({"mode": "repos", "query": query, "engine": engine, "repos": list}))
-}
-
-/// The repositories github.com hits point into, without duplicates.
-fn github_repos(hits: &[Hit]) -> Vec<Repo> {
-    let mut repos: Vec<Repo> = Vec::new();
-    for repo in hits.iter().filter_map(github_repo) {
-        if !repos.iter().any(|r| r.url == repo.url) {
-            repos.push(repo);
-        }
-    }
-    repos
-}
-
-/// The repository a github.com hit points into (`github.com/<owner>/<repo>[/...]`).
-fn github_repo(hit: &Hit) -> Option<Repo> {
-    let url = Url::parse(&hit.url).ok()?;
-    if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
-        return None;
-    }
-    let mut segments = url.path_segments()?.filter(|s| !s.is_empty());
-    let owner = segments.next()?;
-    let repo = segments.next()?.trim_end_matches(".git");
-    if repo.is_empty() || NOT_OWNERS.contains(&owner.to_ascii_lowercase().as_str()) {
-        return None;
-    }
-    let name = format!("{owner}/{repo}");
-    let source = if hit.snippet.trim().is_empty() {
-        &hit.title
-    } else {
-        &hit.snippet
-    };
-    let source = source.trim();
-    let sentence = source.find(". ").map_or(source, |end| &source[..=end]);
-    Some(Repo {
-        url: format!("https://github.com/{name}"),
-        line: sentence.chars().take(200).collect(),
-        name,
-    })
-}
-
 /// How recent a web search's pages must be (`recency`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -752,7 +677,6 @@ enum Mode {
     #[default]
     Web,
     Answer,
-    Repos,
 }
 
 #[derive(Debug, Deserialize)]
@@ -788,7 +712,7 @@ impl SearchArgs {
             (None, None) => Err("give query (one search) or queries (2 to 5 searches)".to_owned()),
             (Some(query), None) if query.trim().is_empty() => Err("query is empty".to_owned()),
             (None, Some(_)) if !matches!(self.mode, Mode::Web) => {
-                Err("queries is for web mode; answer and repos take one query".to_owned())
+                Err("queries is for web mode; answer takes one query".to_owned())
             }
             (None, Some(queries)) if !(1..=MAX_QUERIES).contains(&queries.len()) => Err(format!(
                 "queries takes 1 to {MAX_QUERIES} phrasings, not {}",
@@ -906,7 +830,7 @@ fn failure_kinds(details: &Value) -> Vec<Value> {
 }
 
 /// The engines named in a search's details: the one that answered, and those in its failures (`searxng: ...`).
-/// Duplicates are dropped; a repos search that answered from web hits does not name Gemini's failure.
+/// Duplicates are dropped.
 fn backends(details: &Value) -> Vec<&'static str> {
     let mut named: Vec<String> = Vec::new();
     if details.get("geminiError").is_some() {
@@ -937,10 +861,10 @@ impl WebSearch {
         text.push_str(
             " A search that ends within about 1.5 s (most web searches) returns its result directly; a slower one \
              (answer mode, a slow provider) returns a job receipt, and its result arrives later as a message, so keep \
-             working meanwhile. Modes: web (titles, URLs, snippets; default), answer (a written answer from Gemini), \
-             repos (GitHub repositories that solve the problem in query). In web mode, queries (2 to 5 phrasings) search \
-             several angles at once and merge the hits. It waits for nothing; gemini_answer, when offered, is the same \
-             answer in the foreground (use it when you need the answer before going on).",
+             working meanwhile. Modes: web (titles, URLs, snippets; default), answer (a written answer from Gemini). In \
+             web mode, queries (2 to 5 phrasings) search several angles at once and merge the hits. It waits for \
+             nothing; gemini_answer, when offered, is the same answer in the foreground (use it when you need the answer \
+             before going on). To check whether a feature, library or upstream change already exists, use reuse_scout.",
         );
         text
     }
@@ -954,7 +878,7 @@ impl Tool for WebSearch {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "What to search for (for repos: the problem to solve)."},
+                    "query": {"type": "string", "description": "What to search for."},
                     "queries": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -966,7 +890,7 @@ impl Tool for WebSearch {
                         "type": "string", "enum": ["day", "week", "month", "year"],
                         "description": "Web mode: only pages published in the last day, week, month or year, where the engine can filter by date. Operators in query (site:, filetype:, quotes, -word) are passed to the engines as written."
                     },
-                    "mode": {"type": "string", "enum": ["web", "answer", "repos"], "description": "Default web."},
+                    "mode": {"type": "string", "enum": ["web", "answer"], "description": "Default web."},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Default 8."}
                 },
                 "additionalProperties": false
@@ -1392,43 +1316,6 @@ mod tests {
         assert!(text_of(&out.content[0]).contains("searxng: http: "));
     }
 
-    #[tokio::test]
-    async fn repos_fail_names_every_engine() {
-        let dir = tempfile::tempdir().unwrap();
-        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
-        mock(
-            &searxng,
-            "GET",
-            ResponseTemplate::new(200).set_body_json(json!({"results": []})),
-            1,
-        )
-        .await;
-        mock(&ddg, "POST", ResponseTemplate::new(503), 1).await;
-        let out = shared(&searxng, &ddg, dir.path())
-            .repos("x", 8, &CancelToken::new(), Instant::now())
-            .await;
-        let text = text_of(&out.content[0]);
-        assert!(out.is_error);
-        assert!(text.contains("gemini: "), "{text}");
-        assert!(
-            text.contains("searxng: no results; duckduckgo: http: HTTP 503"),
-            "{text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn repos_from_duckduckgo_without_github_hits() {
-        let dir = tempfile::tempdir().unwrap();
-        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
-        mock(&searxng, "GET", ResponseTemplate::new(500), 1).await;
-        let page = RESULTS.replace("github.com%2Fletmutex", "gitlab.com%2Fletmutex");
-        mock(&ddg, "POST", ResponseTemplate::new(200).set_body_string(page), 1).await;
-        let out = shared(&searxng, &ddg, dir.path())
-            .repos("x", 8, &CancelToken::new(), Instant::now())
-            .await;
-        assert!(text_of(&out.content[0]).ends_with("duckduckgo: no github.com/<owner>/<repo> hits"));
-    }
-
     /// The state file of the test's agent dir, after `ddg_state::path`.
     fn state_file(dir: &Path) -> PathBuf {
         ddg_state::path(dir)
@@ -1697,37 +1584,6 @@ mod tests {
         assert_eq!(
             text,
             "\n1. Dated (2026-12-10)\nhttps://example.com/x\ns\n\n2. Undated\nhttps://example.com/x\ns\n"
-        );
-    }
-
-    #[test]
-    fn github_hits_map_to_repos() {
-        let hit = |url: &str, snippet: &str| Hit {
-            title: "GitHub - o/r: Title".into(),
-            url: url.into(),
-            snippet: snippet.into(),
-            engine: "searxng".into(),
-            published: None,
-        };
-        let repos = github_repos(&[
-            hit("https://github.com/o/r", "Parses ANSI. Fast too."),
-            hit("https://github.com/o/r/blob/main/README.md", "dup"),
-            hit("https://www.github.com/a/b.git", ""),
-            hit("https://github.com/topics/ansi", "topic"),
-            hit("https://github.com/solo", "owner only"),
-            hit("https://gitlab.com/o/r", "elsewhere"),
-            hit("not a url", ""),
-        ]);
-        let got: Vec<(&str, &str, &str)> = repos
-            .iter()
-            .map(|r| (r.name.as_str(), r.url.as_str(), r.line.as_str()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("o/r", "https://github.com/o/r", "Parses ANSI."),
-                ("a/b", "https://github.com/a/b", "GitHub - o/r: Title"),
-            ]
         );
     }
 

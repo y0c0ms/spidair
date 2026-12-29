@@ -241,11 +241,11 @@ pub fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-/// The absolute path a tool's `path` names: as given when absolute, else under `cwd`. Lexical: `.` and `..` are folded
-/// and nothing is read from the disk; a `\\?\` prefix is stripped.
+/// The absolute path a tool's `path` names: as given when absolute, else under `cwd`; `/tmp` and `/c/x` on Windows as in Git
+/// Bash. Lexical: `.` and `..` are folded and nothing is read from the disk; a `\\?\` prefix is stripped.
 #[must_use]
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let given = PathBuf::from(strip_verbatim(path));
+    let given = PathBuf::from(spidair_types::path::shell_path(&strip_verbatim(path)));
     let joined = if given.is_absolute() {
         given
     } else {

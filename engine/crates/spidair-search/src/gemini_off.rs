@@ -35,6 +35,12 @@ impl GeminiPool {
         Self { note: NOTE }
     }
 
+    /// A build without the feature can never ask Gemini.
+    #[expect(clippy::unused_self, reason = "same call shape as the gemini feature pool")]
+    pub(crate) fn available(&self) -> bool {
+        false
+    }
+
     /// Always fails with [`NOTE`]: this build has no browser.
     pub(crate) fn ask(
         &self,

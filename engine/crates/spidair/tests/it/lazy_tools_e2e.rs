@@ -26,7 +26,13 @@ const MODEL: &str = "claude-haiku-5-5";
 ///
 /// `codex_answer` is not here: it needs an `openai-codex` login in the agent `auth.json`, and these tests' agent dir
 /// has none, so the engine does not offer it at all (see `codex_answer_is_offered_only_with_its_login`).
-const WEB: [&str; 4] = ["web_search", "fetch_content", "get_search_content", "source_check"];
+const WEB: [&str; 5] = [
+    "web_search",
+    "fetch_content",
+    "get_search_content",
+    "source_check",
+    "reuse_scout",
+];
 
 /// The operator's pre-split baseline: the token cost (bytes / 4) of the schemas the same first request carried on
 /// `origin/main`, measured in `crates/spidair/src/setup.rs::schema_size_of_the_eager_set_before_and_after` (the
@@ -205,7 +211,7 @@ async fn the_first_request_offers_the_core_tools_and_the_three_entry_points_only
             "tool_search",
             "enable_tools"
         ],
-        "the core tools (and `todo`, `afk` and `feedback`, which Node declares on every request), then the entry points, no dormant tool"
+        "the core tools (and `todo`, `afk` and `feedback`, which are declared on every request), then the entry points, no dormant tool"
     );
     // The folded three and the dormant `job` are absent from the first request: the operator's steer is that bash
     // carries ls, grep and find (Node's tool list and its bash snippet), and that `job` only costs a bundle.
@@ -298,6 +304,7 @@ async fn a_bare_web_in_the_prompt_loads_the_web_bundle() {
         "fetch_content".to_owned(),
         "get_search_content".to_owned(),
         "source_check".to_owned(),
+        "reuse_scout".to_owned(),
     ];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer".to_owned());
@@ -404,6 +411,28 @@ async fn enable_tools_declares_the_bundle_appended_after_the_prefix() {
     let appended = &after[before.len()..];
     assert!(appended.iter().any(|n| n == "subagent"), "{appended:?}");
     assert!(!WEB.iter().any(|w| appended.iter().any(|n| n == w)), "{appended:?}");
+}
+
+/// `reuse_scout` is dormant in the `web` bundle; `tool_search` finds it by the words a model would use before
+/// designing something of its own (engine/reuse-scout-spidair).
+#[tokio::test]
+async fn tool_search_finds_reuse_scout_for_library_already_exists_alternative() {
+    for query in ["library", "already exists", "alternative"] {
+        let script = vec![Reply::ToolUse {
+            id: "toolu_find".into(),
+            name: "tool_search".into(),
+            input: json!({"query": query}),
+            then_text: "done".into(),
+        }];
+        let env = Env::new(script).await;
+        let requests = env.run(&["hi"]).await;
+        assert_eq!(requests.len(), 2, "{query}: the tool call, then the reply");
+        let second = requests[1].to_string();
+        assert!(
+            second.contains("reuse_scout"),
+            "{query}: tool_search did not find reuse_scout: {second}"
+        );
+    }
 }
 
 /// Runs print mode once with the session file `session` (created by the first run, resumed by the next) and `prompt`.

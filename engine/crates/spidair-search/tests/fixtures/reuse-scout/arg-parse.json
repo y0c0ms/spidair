@@ -1,0 +1,436 @@
+{
+  "id": "arg-parse",
+  "stack": "rust",
+  "part": {
+    "name": "command line parsing",
+    "role": "parse command-line arguments, subcommands and help text"
+  },
+  "expected": [
+    "clap"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "clap",
+      "url": "https://crates.io/crates/clap",
+      "verified": true,
+      "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-24T21:41:19.477913Z",
+      "downloads": 1396458756,
+      "repo": "clap-rs/clap",
+      "facts": {
+        "keywords": [
+          "arg",
+          "argument",
+          "cli",
+          "parse",
+          "parser"
+        ],
+        "categories": [
+          "command-line-interface"
+        ],
+        "docItems": [
+          "Arg",
+          "ArgGroup",
+          "ArgMatches",
+          "Command",
+          "Id",
+          "ArgAction",
+          "ColorChoice",
+          "ValueHint",
+          "Args",
+          "CommandFactory",
+          "FromArgMatches",
+          "Parser",
+          "Subcommand",
+          "ValueEnum",
+          "arg",
+          "command",
+          "crate_authors",
+          "crate_description",
+          "crate_name",
+          "crate_version",
+          "value_parser",
+          "Error"
+        ],
+        "dependentsTotal": 52435,
+        "dependents": [
+          {
+            "name": "base64",
+            "categories": [
+              "encoding"
+            ],
+            "keywords": [
+              "base64",
+              "decode",
+              "encode",
+              "no_std",
+              "utf8"
+            ],
+            "description": "encodes and decodes base64 as bytes or utf8",
+            "downloads": 2093155819
+          },
+          {
+            "name": "addr2line",
+            "categories": [
+              "development-tools::debugging"
+            ],
+            "keywords": [
+              "atos",
+              "debug",
+              "dwarf",
+              "elf",
+              "symbolicate"
+            ],
+            "description": "A cross-platform symbolication library written in Rust, using `gimli`",
+            "downloads": 603454330
+          },
+          {
+            "name": "zstd",
+            "categories": [
+              "api-bindings",
+              "compression"
+            ],
+            "keywords": [
+              "compression",
+              "zstandard",
+              "zstd"
+            ],
+            "description": "Binding for the zstd compression library.",
+            "downloads": 509190295
+          },
+          {
+            "name": "bindgen",
+            "categories": [
+              "development-tools::ffi",
+              "external-ffi-bindings"
+            ],
+            "keywords": [
+              "bindings",
+              "code-generation",
+              "ffi"
+            ],
+            "description": "Automatically generates Rust FFI bindings to C and C++ libraries.",
+            "downloads": 487002483
+          },
+          {
+            "name": "quinn",
+            "categories": [
+              "asynchronous",
+              "network-programming"
+            ],
+            "keywords": [
+              "quic"
+            ],
+            "description": "Versatile QUIC transport protocol implementation",
+            "downloads": 454114647
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "argh",
+      "url": "https://crates.io/crates/argh",
+      "verified": true,
+      "description": "Derive-based argument parsing optimized for code size",
+      "license": "BSD-3-Clause",
+      "lastRelease": "2026-03-16T21:42:12.185358Z",
+      "downloads": 18916418,
+      "repo": "google/argh",
+      "facts": {
+        "keywords": [
+          "args",
+          "arguments",
+          "cli",
+          "derive"
+        ],
+        "categories": [
+          "command-line-interface"
+        ],
+        "docItems": [
+          "EarlyExit",
+          "ErrorCodeInfo",
+          "FlagInfo",
+          "PositionalInfo",
+          "FlagInfoKind",
+          "Optionality",
+          "ArgsInfo",
+          "DynamicSubCommand",
+          "Flag",
+          "FromArgValue",
+          "FromArgs",
+          "SubCommand",
+          "SubCommands",
+          "TopLevelCommand",
+          "cargo_from_env",
+          "from_env",
+          "CommandInfo",
+          "CommandInfoWithArgs",
+          "SubCommandInfo"
+        ],
+        "dependentsTotal": 516,
+        "dependents": [
+          {
+            "name": "tokio-rustls",
+            "categories": [
+              "asynchronous",
+              "network-programming",
+              "cryptography"
+            ],
+            "keywords": [],
+            "description": "Asynchronous TLS/SSL streams for Tokio using Rustls.",
+            "downloads": 995819883
+          },
+          {
+            "name": "prodash",
+            "categories": [],
+            "keywords": [],
+            "description": "A dashboard for visualizing progress of asynchronous and possibly blocking tasks",
+            "downloads": 67398482
+          },
+          {
+            "name": "bevy",
+            "categories": [
+              "gui",
+              "rendering",
+              "graphics",
+              "game-engines"
+            ],
+            "keywords": [
+              "bevy",
+              "engine",
+              "game",
+              "gamedev",
+              "graphics"
+            ],
+            "description": "A refreshingly simple data-driven game engine and app framework",
+            "downloads": 9352907
+          },
+          {
+            "name": "tui",
+            "categories": [],
+            "keywords": [
+              "terminal",
+              "dashboard",
+              "tui"
+            ],
+            "description": "A library to build rich terminal user interfaces or dashboards",
+            "downloads": 7500647
+          },
+          {
+            "name": "cros-codecs",
+            "categories": [],
+            "keywords": [],
+            "description": "Hardware-accelerated codecs for Linux",
+            "downloads": 4220739
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "pico-args",
+      "url": "https://crates.io/crates/pico-args",
+      "verified": true,
+      "description": "An ultra simple CLI arguments parser.",
+      "license": "MIT",
+      "lastRelease": "2022-06-04T12:11:35.198777Z",
+      "downloads": 101634804,
+      "repo": "RazrFalcon/pico-args",
+      "facts": {
+        "keywords": [
+          "cli",
+          "args"
+        ],
+        "categories": [],
+        "docItems": [
+          "Arguments",
+          "Error"
+        ],
+        "dependentsTotal": 214,
+        "dependents": [
+          {
+            "name": "codespan-reporting",
+            "categories": [
+              "command-line-interface",
+              "compilers"
+            ],
+            "keywords": [
+              "diagnostic-reporting"
+            ],
+            "description": "Beautiful diagnostic reporting for text-based programming languages",
+            "downloads": 178502799
+          },
+          {
+            "name": "ttf-parser",
+            "categories": [
+              "parser-implementations"
+            ],
+            "keywords": [
+              "opentype",
+              "truetype",
+              "ttf"
+            ],
+            "description": "A high-level, safe, zero-allocation font parser for TrueType, OpenType, and AAT.",
+            "downloads": 148580545
+          },
+          {
+            "name": "lalrpop",
+            "categories": [
+              "parsing"
+            ],
+            "keywords": [
+              "generator",
+              "grammar",
+              "lr",
+              "parser",
+              "yacc"
+            ],
+            "description": "convenient LR(1) parser generator",
+            "downloads": 82953743
+          },
+          {
+            "name": "usvg",
+            "categories": [
+              "multimedia::images"
+            ],
+            "keywords": [
+              "svg"
+            ],
+            "description": "An SVG simplification library.",
+            "downloads": 46866527
+          },
+          {
+            "name": "rustybuzz",
+            "categories": [
+              "text-processing"
+            ],
+            "keywords": [
+              "opentype",
+              "shaping",
+              "text",
+              "truetype"
+            ],
+            "description": "A complete harfbuzz shaping algorithm port to Rust.",
+            "downloads": 44002235
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "lexopt",
+      "url": "https://crates.io/crates/lexopt",
+      "verified": true,
+      "description": "Minimalist pedantic command line parser",
+      "license": "MIT",
+      "lastRelease": "2026-02-28T22:31:39.383874Z",
+      "downloads": 16023965,
+      "repo": "blyxxyz/lexopt",
+      "facts": {
+        "keywords": [
+          "args",
+          "arguments",
+          "cli",
+          "getopt",
+          "parser"
+        ],
+        "categories": [
+          "command-line-interface"
+        ],
+        "docItems": [
+          "Parser",
+          "RawArgs",
+          "ValuesIter",
+          "Arg",
+          "Error",
+          "ValueExt"
+        ],
+        "dependentsTotal": 213,
+        "dependents": [
+          {
+            "name": "winnow",
+            "categories": [
+              "parsing"
+            ],
+            "keywords": [
+              "bit",
+              "parser",
+              "parser-combinators",
+              "parsing",
+              "streaming"
+            ],
+            "description": "A byte-oriented, zero-copy, parser combinators library",
+            "downloads": 1256589350
+          },
+          {
+            "name": "anstyle",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "ansi",
+              "color",
+              "no_std",
+              "terminal"
+            ],
+            "description": "ANSI text styling",
+            "downloads": 964786296
+          },
+          {
+            "name": "anstream",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "ansi",
+              "color",
+              "strip",
+              "terminal",
+              "wincon"
+            ],
+            "description": "IO stream adapters for writing colored text that will gracefully degrade according to your terminal's capabilities.",
+            "downloads": 887570199
+          },
+          {
+            "name": "cargo-config2",
+            "categories": [],
+            "keywords": [
+              "cargo",
+              "config"
+            ],
+            "description": "Load and resolve Cargo configuration.",
+            "downloads": 19521601
+          },
+          {
+            "name": "human_bytes",
+            "categories": [
+              "value-formatting"
+            ],
+            "keywords": [
+              "value-formatting",
+              "conversion",
+              "bytes",
+              "format",
+              "utility"
+            ],
+            "description": "Crate to convert bytes into human-readable values",
+            "downloads": 9709678
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

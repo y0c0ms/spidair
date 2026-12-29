@@ -7,7 +7,7 @@ use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use spidair_browser_view::ViewEvent;
 
 use super::{App, AppCommand};
-use crate::keys::{self, PanelAction, PanelContext};
+use crate::keys::{self, Action, PanelAction, PanelContext};
 use crate::panel::browser_feed::{BrowserRequest, Wake};
 use crate::panel::cell;
 use crate::panel::side::live_browser::{Agent, LiveBrowser};
@@ -107,6 +107,7 @@ impl App {
         };
         match keys::panel_action(key, PanelContext::Browser) {
             Some(PanelAction::StopBrowser) if drawn => view.stop_or_go_on(),
+            Some(PanelAction::CloseBrowser) => view.close_browser(),
             Some(PanelAction::FocusUrl) => {
                 view.go_to_address();
                 // He asked for the browser: a column that is shut opens, as for `/settings`.
@@ -159,6 +160,14 @@ impl App {
         if !front || !self.live_browser_drawn() || !self.live_browser().is_some_and(|view| view.has_keys()) {
             return false;
         }
+        // Two keys the page never gets: the ones the foot's buttons name, which have to work from inside it too.
+        if self.keymap.action(key) == Some(Action::ToggleSidePanel) {
+            self.toggle_side(now);
+            return true;
+        }
+        if keys::panel_action(key, PanelContext::Browser) == Some(PanelAction::CloseBrowser) {
+            return self.browser_key(key);
+        }
         self.side_key_now(key, now)
     }
 
@@ -185,7 +194,11 @@ impl App {
             self.side.set_focused(true);
             self.dirty = true;
         }
+        let hide = self.live_browser().is_some_and(LiveBrowser::take_hide);
         self.drain_view_request(now);
+        if hide {
+            self.toggle_side(now);
+        }
         true
     }
 
@@ -193,6 +206,7 @@ impl App {
     pub(super) fn live_browser_wants(&mut self) -> Option<AppCommand> {
         let view = self.live_browser()?;
         let (open, stop, resume) = (view.take_open(), view.take_stop(), view.take_resume());
+        let close = view.take_close();
         if let Some(feed) = &self.browser_feed {
             if stop {
                 feed.take_over();
@@ -201,7 +215,11 @@ impl App {
                 feed.resume();
             }
         }
-        self.dirty |= open || stop || resume;
+        self.dirty |= open || stop || resume || close;
+        if close {
+            self.give_prompt_keys();
+            return Some(AppCommand::CloseBrowser);
+        }
         open.then(|| AppCommand::OpenBrowser(String::new()))
     }
 }

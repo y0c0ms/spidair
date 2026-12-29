@@ -45,7 +45,7 @@ fn an_answer_to_a_run_that_has_finished_revives_it() {
     term.wait_for(MODEL);
     term.type_line("delegate this to a subagent");
     term.wait_for("PARENT-DONE");
-    term.send(b"\x1b6");
+    term.send(b"\x1b5");
     term.wait_for("Which branch?");
     term.send(b"\x1b[C");
     term.send(b"\r");
@@ -77,12 +77,12 @@ fn the_report_of_an_answered_run_waits_for_the_session_it_was_answered_in() {
     let file = the_session_file(&h.agent);
     let header: Value = serde_json::from_str(&complete_lines(&file)[0]).expect("a header");
     let id = header["id"].as_str().expect("an id").to_owned();
-    term.send(b"\x1b6");
+    term.send(b"\x1b5");
     term.wait_for("Which branch?");
     term.send(b"\x1b[C");
     term.send(b"\r");
     term.wait_until_gone("Which branch?");
-    term.send(b"\x1b6");
+    term.send(b"\x1b5");
     term.type_line("/new");
     term.wait_for("New session started");
     std::fs::write(&gate, "").expect("the gate opens");
@@ -141,7 +141,7 @@ fn an_answer_while_a_sibling_works_brings_each_report_once() {
     term.wait_for(MODEL);
     term.type_line("delegate this to a subagent");
     term.wait_for("running");
-    term.send(b"\x1b6");
+    term.send(b"\x1b5");
     term.wait_for("Which branch?");
     // The one that asked has ended. Answered before that, it goes on with the answer and reports once.
     term.wait_for("swarm 1");
@@ -194,7 +194,7 @@ fn an_answer_to_a_run_that_still_works_is_read_by_it() {
     term.wait_for(MODEL);
     term.type_line("delegate this to a subagent");
     term.wait_for("running");
-    term.send(b"\x1b6");
+    term.send(b"\x1b5");
     term.wait_for("Which branch?");
     term.send(b"\x1b[C");
     term.send(b"\r");

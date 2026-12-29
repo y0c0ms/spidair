@@ -1,0 +1,385 @@
+{
+  "id": "cron-schedule",
+  "stack": "rust",
+  "part": {
+    "name": "cron schedule",
+    "role": "parse cron expressions and compute the next run times"
+  },
+  "expected": [
+    "cron",
+    "croner"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "cron",
+      "url": "https://crates.io/crates/cron",
+      "verified": true,
+      "description": "A cron expression parser and schedule explorer.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-06-18T07:39:48.316778Z",
+      "downloads": 32848229,
+      "repo": "zslayton/cron",
+      "facts": {
+        "keywords": [
+          "cron",
+          "periodic",
+          "repeat",
+          "schedule",
+          "time"
+        ],
+        "categories": [],
+        "docItems": [
+          "OwnedScheduleIterator",
+          "Schedule",
+          "ScheduleIterator",
+          "TimeUnitSpec"
+        ],
+        "dependentsTotal": 481,
+        "dependents": [
+          {
+            "name": "gitlab",
+            "categories": [
+              "api-bindings",
+              "web-programming"
+            ],
+            "keywords": [
+              "api",
+              "gitlab"
+            ],
+            "description": "Gitlab API client.",
+            "downloads": 6370499
+          },
+          {
+            "name": "spider",
+            "categories": [
+              "command-line-utilities",
+              "web-programming"
+            ],
+            "keywords": [
+              "crawler",
+              "scraper",
+              "spider"
+            ],
+            "description": "A web crawler and scraper, building blocks for data curation workloads.",
+            "downloads": 2132403
+          },
+          {
+            "name": "apalis-cron",
+            "categories": [],
+            "keywords": [],
+            "description": "A simple and extensible library for scheduling recurring tasks in rust.",
+            "downloads": 653199
+          },
+          {
+            "name": "job_scheduler_ng",
+            "categories": [
+              "date-and-time"
+            ],
+            "keywords": [
+              "cron",
+              "crontab",
+              "job",
+              "scheduler"
+            ],
+            "description": "A simple cron-like job scheduling library for Rust (Updated since 2022).",
+            "downloads": 415787
+          },
+          {
+            "name": "holochain_state",
+            "categories": [],
+            "keywords": [],
+            "description": "Holochain persisted state datatypes and functions",
+            "downloads": 388131
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "croner",
+      "url": "https://crates.io/crates/croner",
+      "verified": true,
+      "description": "Fully-featured, lightweight, and efficient Rust library designed for parsing and evaluating cron patterns",
+      "license": "MIT",
+      "lastRelease": "2026-11-25T19:56:09.099667Z",
+      "downloads": 14418412,
+      "repo": "hexagon/croner-rust",
+      "facts": {
+        "keywords": [
+          "cron",
+          "job",
+          "scheduler",
+          "task",
+          "time"
+        ],
+        "categories": [
+          "date-and-time",
+          "no-std",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Cron",
+          "CronComponent",
+          "CronIterator",
+          "CronPattern",
+          "Direction",
+          "JobType",
+          "TimeComponent",
+          "from_naive",
+          "YEAR_LOWER_LIMIT",
+          "YEAR_UPPER_LIMIT"
+        ],
+        "dependentsTotal": 143,
+        "dependents": [
+          {
+            "name": "tokio-cron-scheduler",
+            "categories": [
+              "date-and-time"
+            ],
+            "keywords": [
+              "cron",
+              "nats",
+              "postgres",
+              "scheduler",
+              "tokio"
+            ],
+            "description": "Schedule tasks on tokio using cron-like annotation, at an instant or repeat them at a fixed duration. Tasks can optionally be persisted using PostgreSQL or Nats.",
+            "downloads": 7766062
+          },
+          {
+            "name": "job_scheduler_ng",
+            "categories": [
+              "date-and-time"
+            ],
+            "keywords": [
+              "cron",
+              "crontab",
+              "job",
+              "scheduler"
+            ],
+            "description": "A simple cron-like job scheduling library for Rust (Updated since 2022).",
+            "downloads": 415787
+          },
+          {
+            "name": "autumn-web",
+            "categories": [
+              "web-programming",
+              "web-programming::http-server"
+            ],
+            "keywords": [
+              "axum",
+              "composable",
+              "fullstack",
+              "htmx",
+              "web"
+            ],
+            "description": "An opinionated, convention-over-configuration web framework for Rust",
+            "downloads": 179621
+          },
+          {
+            "name": "railwayapp",
+            "categories": [],
+            "keywords": [],
+            "description": "Interact with Railway via CLI",
+            "downloads": 103731
+          },
+          {
+            "name": "cronexpr",
+            "categories": [],
+            "keywords": [],
+            "description": "A library to parse and drive the crontab expression.",
+            "downloads": 98533
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "saffron",
+      "url": "https://crates.io/crates/saffron",
+      "verified": true,
+      "description": "A Quartz-like cron parser used as part of Cron Triggers in Cloudflare Workers",
+      "license": "non-standard",
+      "lastRelease": "2021-02-01T21:08:52.997429Z",
+      "downloads": 2285532,
+      "repo": "cloudflare/saffron",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Cron",
+          "CronTimesIter"
+        ],
+        "dependentsTotal": 8,
+        "dependents": [
+          {
+            "name": "wasmer-config",
+            "categories": [
+              "parser-implementations",
+              "wasm"
+            ],
+            "keywords": [
+              "toml",
+              "wasm",
+              "wasmer"
+            ],
+            "description": "Configuration types for Wasmer.",
+            "downloads": 2993483
+          },
+          {
+            "name": "cronexpr",
+            "categories": [],
+            "keywords": [],
+            "description": "A library to parse and drive the crontab expression.",
+            "downloads": 98533
+          },
+          {
+            "name": "shinyframework_jobs",
+            "categories": [],
+            "keywords": [],
+            "description": "Shiny Jobs",
+            "downloads": 4761
+          },
+          {
+            "name": "ic-jobs",
+            "categories": [],
+            "keywords": [],
+            "description": "Optional UTC cron and interval jobs with explicit recovery for Internet Computer canisters",
+            "downloads": 2573
+          },
+          {
+            "name": "aion-rs",
+            "categories": [
+              "asynchronous",
+              "development-tools"
+            ],
+            "keywords": [
+              "aion",
+              "durable-execution",
+              "engine",
+              "replay",
+              "workflow"
+            ],
+            "description": "Transport-agnostic Aion workflow engine with durability, replay, timers, and supervision.",
+            "downloads": 1753
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "tokio-cron-scheduler",
+      "url": "https://crates.io/crates/tokio-cron-scheduler",
+      "verified": true,
+      "description": "Schedule tasks on tokio using cron-like annotation, at an instant or repeat them at a fixed duration. Tasks can optionally be persisted using PostgreSQL or Nats.",
+      "license": "MIT/Apache-2.0",
+      "lastRelease": "2025-10-28T06:20:03.269591Z",
+      "downloads": 7766062,
+      "repo": "mvniekerk/tokio-cron-scheduler",
+      "facts": {
+        "keywords": [
+          "cron",
+          "nats",
+          "postgres",
+          "scheduler",
+          "tokio"
+        ],
+        "categories": [
+          "date-and-time"
+        ],
+        "docItems": [
+          "Context",
+          "JobScheduler",
+          "SimpleJobCode",
+          "SimpleMetadataStore",
+          "SimpleNotificationCode",
+          "SimpleNotificationStore",
+          "JobSchedulerError"
+        ],
+        "dependentsTotal": 107,
+        "dependents": [
+          {
+            "name": "elusion",
+            "categories": [
+              "data-structures"
+            ],
+            "keywords": [
+              "analysis",
+              "data",
+              "dataframe",
+              "engineering"
+            ],
+            "description": "Elusion is a modern DataFrame / Data Engineering / Data Analysis library that combines the familiarity of DataFrame operations (like those in PySpark, Pandas, and Polars) with the power of SQL query building. It provides flexible query construction without enforcing strict operation ordering, enabling developers to write intuitive and maintainable data transformations.",
+            "downloads": 61583
+          },
+          {
+            "name": "rong_cron",
+            "categories": [
+              "api-bindings"
+            ],
+            "keywords": [
+              "embedding",
+              "javascript",
+              "runtime"
+            ],
+            "description": "Cron module for RongJS",
+            "downloads": 35954
+          },
+          {
+            "name": "adk-graph",
+            "categories": [
+              "asynchronous",
+              "science"
+            ],
+            "keywords": [
+              "agents",
+              "ai",
+              "graph",
+              "langgraph",
+              "workflow"
+            ],
+            "description": "Graph-based workflow orchestration for ADK-Rust agents",
+            "downloads": 33784
+          },
+          {
+            "name": "auditor",
+            "categories": [],
+            "keywords": [
+              "accounting",
+              "batch-systems",
+              "grid-computing",
+              "opportunistic"
+            ],
+            "description": "AccoUnting Data handlIng Toolbox for Opportunistic Resources",
+            "downloads": 30096
+          },
+          {
+            "name": "bacup",
+            "categories": [
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "backup",
+              "easy-to-use",
+              "server",
+              "ssh"
+            ],
+            "description": "An easy-to-use backup tool designed for servers.",
+            "downloads": 19068
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}
