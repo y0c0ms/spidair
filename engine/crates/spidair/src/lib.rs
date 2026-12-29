@@ -58,6 +58,12 @@ mod cmd_auto_compact;
     reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
 )]
 mod cmd_choices;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
+mod cmd_install;
 mod cmd_io;
 mod cmd_login;
 #[expect(
@@ -445,6 +451,9 @@ where
     }
     if let Some(args::Command::Update(update)) = &args.command {
         return cmd_update::run(update);
+    }
+    if let Some(args::Command::Install) = &args.command {
+        return cmd_install::run();
     }
     if let Some(args::Command::Choices(choices)) = &args.command {
         return cmd_choices::run(choices);

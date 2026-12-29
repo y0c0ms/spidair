@@ -52,6 +52,7 @@ mod hostile_startup_pty;
 mod idle_voice;
 mod import_panel_e2e;
 mod imported_session_folder;
+mod install;
 mod interactive_commands_pty;
 mod interactive_pty;
 mod io_cmds_pty;

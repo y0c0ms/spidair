@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-28
+- install: `spidair install`, run in the folder of an unpacked release, sets up the install that `spidair update` works with: no script, no download, no admin rights, no Developer Mode. Programs copied by hand are taken over, with settings and sessions as they were. `spidair update` says in plain words why it refuses and names this command (engine/install-without-script-spidair, #107)
 - tests: the survivors of the mutation run of 27 Dec are tested or excluded with a reason: the redactor, rewind, approvals, resume records and the interface's logic (engine/mutation-weekly)
 - send: `spidair send` to a session that is just restarting no longer says that it does not run, and the session no longer misses its messages (engine/send-while-starting)
 - tests: the terminal tests read the screen row by row, so a click on Windows hits the button it means (no user-visible change) (engine/win-pin-click)

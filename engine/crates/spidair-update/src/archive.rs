@@ -174,7 +174,7 @@ fn write_entry(reader: &mut impl Read, dest_file: &Path) -> Result<()> {
 
 /// Gives an unpacked binary its executable bit (Windows takes executability from the `.exe` name, not from a mode).
 #[cfg(unix)]
-fn set_mode(path: &Path) -> Result<()> {
+pub(crate) fn set_mode(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let mut permissions = fs::metadata(path)?.permissions();
     permissions.set_mode(0o755);

@@ -10,8 +10,10 @@
 //! first (see [`replace`]).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use semver::Version;
 
@@ -199,6 +201,89 @@ impl Layout {
         Ok(old)
     }
 
+    /// The launcher a user starts: `~/.local/bin/spidair`, a link into `current`; on Windows the shim `spidair.cmd`.
+    pub fn launcher(&self) -> PathBuf {
+        self.bin_dir.join(if cfg!(windows) { "spidair.cmd" } else { "spidair" })
+    }
+
+    /// Makes the launcher, as `engine/tools/install.sh` does. A program that lies in its place, or beside it under a name
+    /// that starts first (Windows runs `spidair.exe` before `spidair.cmd`), is renamed to `<name>.old`, never deleted.
+    /// Returns the new names.
+    pub(crate) fn place_launcher(&self) -> Result<Vec<PathBuf>> {
+        fs::create_dir_all(&self.bin_dir)?;
+        let mut moved = Vec::new();
+        for name in COMMAND_NAMES {
+            let path = self.bin_dir.join(name);
+            // Unix: a link is replaced and not kept; what it points to stays where it is.
+            let in_the_way = |meta: fs::Metadata| cfg!(windows) || !meta.is_symlink();
+            if fs::symlink_metadata(&path).is_ok_and(in_the_way) && !is_shim(&path) {
+                moved.push(set_aside(&path)?);
+            }
+        }
+        #[cfg(unix)]
+        repoint(
+            &self.launcher(),
+            &Path::new("../lib/spidair").join(CURRENT).join(binary_name()),
+        )?;
+        #[cfg(windows)]
+        {
+            let temp = self.bin_dir.join(format!(".spidair.cmd.tmp-{}", std::process::id()));
+            fs::write(&temp, SHIM)?;
+            fs::rename(&temp, self.launcher())?;
+        }
+        Ok(moved)
+    }
+
+    /// Renames a real folder that lies where the `current` or `previous` link belongs (an install laid out by hand), so
+    /// the link can be made. Returns the new names.
+    pub(crate) fn clear_link_places(&self) -> Result<Vec<PathBuf>> {
+        let mut moved = Vec::new();
+        for link in [self.current_link(), self.previous_link()] {
+            if link.symlink_metadata().is_ok() && fs::read_link(&link).is_err() {
+                moved.push(set_aside(&link)?);
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Whether a running process executes from the folder of `version`, where the system can say so (Linux, Windows).
+    #[cfg(not(windows))]
+    pub(crate) fn is_running(&self, version: &Version) -> bool {
+        running_exes().is_some_and(|running| running_versions(&self.versions(), &running).contains(version))
+    }
+
+    /// Windows opens no running program for writing (`ERROR_SHARING_VIOLATION`, 32). It does rename the folder of one,
+    /// seen on Windows 11, 2026-12-28, so a rename that works says nothing.
+    #[cfg(windows)]
+    pub(crate) fn is_running(&self, version: &Version) -> bool {
+        let dir = self.version_dir(version);
+        [binary_name(), helper_binary_name(), voice_helper_binary_name()]
+            .iter()
+            .any(|name| {
+                let opened = fs::OpenOptions::new().write(true).open(dir.join(name));
+                opened.is_err_and(|error| error.raw_os_error() == Some(32))
+            })
+    }
+
+    /// What typing `spidair` starts with this `PATH`.
+    pub fn check_path(&self, path: &OsStr) -> PathCheck {
+        let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let bin = resolved(&self.bin_dir);
+        let mut other = None;
+        for dir in std::env::split_paths(path).filter(|dir| !dir.as_os_str().is_empty()) {
+            if resolved(&dir) == bin {
+                return PathCheck { on_path: true, other };
+            }
+            if other.is_none() {
+                other = COMMAND_NAMES
+                    .iter()
+                    .map(|name| dir.join(name))
+                    .find(|file| file.is_file() && !self.is_managed(file));
+            }
+        }
+        PathCheck { on_path: false, other }
+    }
+
     /// Makes the `previous` version active again, and the version that was active the rollback target. Returns
     /// `(from, to)`: what was active, and what is active now.
     pub fn rollback(&self) -> Result<(Version, Version)> {
@@ -249,6 +334,81 @@ impl Layout {
         }
         Ok(removed)
     }
+}
+
+/// What typing `spidair` starts, as far as `PATH` says ([`Layout::check_path`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCheck {
+    /// Whether the launcher's folder is on `PATH`.
+    pub on_path: bool,
+    /// Another `spidair` that `PATH` finds before the launcher.
+    pub other: Option<PathBuf>,
+}
+
+/// The file names that typing `spidair` finds in a folder, the first one first (Windows: `PATHEXT`; PowerShell puts a
+/// `.ps1` before all of them).
+const COMMAND_NAMES: &[&str] = if cfg!(windows) {
+    &[
+        "spidair.ps1",
+        "spidair.com",
+        "spidair.exe",
+        "spidair.bat",
+        "spidair.cmd",
+    ]
+} else {
+    &["spidair"]
+};
+
+/// The Windows launcher, the same bytes as `write_shim` of `engine/tools/install.sh`: CRLF, as `cmd` reads it.
+#[cfg(any(windows, test))]
+const SHIM: &str = "@echo off\r\n\"%~dp0..\\lib\\spidair\\current\\spidair.exe\" %*\r\n";
+
+/// Whether `path` is the launcher already.
+#[cfg(windows)]
+fn is_shim(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes == SHIM.as_bytes())
+}
+
+/// Unix has a link for a launcher, never a file.
+#[cfg(unix)]
+fn is_shim(_path: &Path) -> bool {
+    false
+}
+
+/// Renames `path` to the first free of `<name>.old`, `<name>.old-2`, ... and returns that name.
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let free = (1..=999)
+        .map(|n| {
+            path.with_file_name(if n == 1 {
+                format!("{name}.old")
+            } else {
+                format!("{name}.old-{n}")
+            })
+        })
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        .unwrap_or_default();
+    fs::rename(path, &free).map_err(|error| {
+        UpdateError::Refused(format!(
+            "{} is in the way and cannot be renamed ({error}). Close every spidair that runs from it, then try again",
+            path.display()
+        ))
+    })?;
+    Ok(free)
+}
+
+/// Renames the folder `from` to `to`. Windows refuses that for as long as a virus scanner reads a program in it that was
+/// just written or run, so there it is tried again for a few seconds.
+pub(crate) async fn move_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..50 {
+        match fs::rename(from, to) {
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            done => return done,
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// The suffix the kernel adds to a `/proc/<pid>/exe` whose file was replaced or removed while the process ran.
@@ -340,8 +500,8 @@ fn repoint(link: &Path, target: &Path) -> Result<()> {
 
 /// Renames `temp` over `link`. On Unix the rename replaces the old link atomically. Windows refuses to rename over an
 /// existing link, so the old one is removed first: the window between the two is one `RemoveDirectory`. A crash inside
-/// it leaves no `current` (and the new junction under its temporary name); running `engine/tools/install.sh` again
-/// points `current` at the version (`docs/engine/UPDATE.md`, "Windows").
+/// it leaves no `current` (and the new junction under its temporary name); `spidair install`, run with the version's own
+/// binary, points `current` at it again (`docs/engine/UPDATE.md`, "Windows").
 fn replace(temp: &Path, link: &Path) -> Result<()> {
     #[cfg(windows)]
     if link.symlink_metadata().is_ok() {
@@ -667,6 +827,77 @@ mod tests {
         assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
     }
 
+    /// `spidair install` and `install.sh` leave the same launcher on Windows.
+    #[test]
+    fn the_shim_is_the_one_of_the_install_script() {
+        let script = include_str!("../../../tools/install.sh");
+        assert!(script.contains(r#"printf '@echo off\r\n%s %%*\r\n' "$2" > "$bin/$1.cmd""#));
+        assert!(script.contains(r#"write_shim spidair "\"%~dp0..\\lib\\spidair\\current\\$binary\"""#));
+        assert_eq!(
+            SHIM,
+            "@echo off\r\n\"%~dp0..\\lib\\spidair\\current\\spidair.exe\" %*\r\n"
+        );
+    }
+
+    /// A second copy in the way does not overwrite the first one that was kept.
+    #[test]
+    fn a_file_set_aside_never_replaces_one_kept_before() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        fs::create_dir_all(layout.bin_dir()).unwrap();
+        let hand = layout.bin_dir().join(binary_name());
+        let mut kept = Vec::new();
+        for text in ["one", "two"] {
+            // The launcher of the round before is a link on Unix: writing through it would change the install.
+            fs::remove_file(layout.launcher()).ok();
+            fs::write(&hand, text).unwrap();
+            kept.extend(layout.place_launcher().unwrap());
+        }
+        let names: Vec<_> = kept
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [format!("{}.old", binary_name()), format!("{}.old-2", binary_name())]
+        );
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&kept[1]).unwrap(), "two");
+        assert_eq!(
+            layout.place_launcher().unwrap(),
+            Vec::<PathBuf>::new(),
+            "its own launcher is not in the way"
+        );
+        assert!(layout.launcher().symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn the_path_check_finds_the_spidair_that_starts_first() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.1.0"]);
+        layout.place_launcher().unwrap();
+        let (tools, empty) = (home.path().join("tools"), home.path().join("empty"));
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        let hand = tools.join(binary_name());
+        fs::write(&hand, "by hand").unwrap();
+        let bin = layout.bin_dir().to_path_buf();
+        let version = layout.version_dir(&version("0.1.0"));
+        let check = |dirs: &[&PathBuf]| {
+            let found = layout.check_path(&std::env::join_paths(dirs).unwrap());
+            (found.on_path, found.other)
+        };
+        assert_eq!(check(&[&empty, &bin, &tools]), (true, None));
+        assert_eq!(check(&[&empty, &tools, &bin]), (true, Some(hand.clone())));
+        assert_eq!(check(&[&tools]), (false, Some(hand)));
+        assert_eq!(check(&[&empty]), (false, None));
+        assert_eq!(
+            check(&[&version, &bin]),
+            (true, None),
+            "a version of the layout is no other spidair"
+        );
+    }
+
     /// The environment belongs to the whole process, so each case is this test again in a process of its own.
     #[test]
     fn the_install_is_found_in_home_and_an_empty_home_is_refused() {
@@ -762,12 +993,7 @@ mod tests {
             let layout = with_versions(home.path(), &["0.1.0"]);
             assert!(layout.current_link().is_dir());
             let target = fs::read_link(layout.current_link()).unwrap();
-            assert_eq!(
-                target.file_name(),
-                Some(std::ffi::OsStr::new("0.1.0")),
-                "{}",
-                target.display()
-            );
+            assert_eq!(target.file_name(), Some(OsStr::new("0.1.0")), "{}", target.display());
             assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
             assert!(layout.current_link().join(binary_name()).is_file());
         }
@@ -793,6 +1019,28 @@ mod tests {
                 3,
                 "current, previous and versions, no temporary junction: {names:?}"
             );
+        }
+
+        /// Another build of the same version must not replace the files of a spidair that runs.
+        #[test]
+        fn a_running_program_is_found_and_a_closed_one_is_not() {
+            let home = tempfile::tempdir().unwrap();
+            let layout = with_versions(home.path(), &["0.1.0"]);
+            assert!(!layout.is_running(&version("0.1.0")));
+            let ping = Path::new(&std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("PING.EXE");
+            fs::copy(ping, layout.binary(&version("0.1.0"))).unwrap();
+            let mut child = std::process::Command::new(layout.binary(&version("0.1.0")))
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let running = layout.is_running(&version("0.1.0"));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(running);
+            assert!(!layout.is_running(&version("0.1.0")));
         }
 
         #[test]
