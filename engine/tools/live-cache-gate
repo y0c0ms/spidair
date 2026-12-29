@@ -1,0 +1,244 @@
+"""Live cache gate (docs/engine/CACHE-INVARIANT.md, #53): one Anthropic session driven through the real spidair binary with
+the operator's own credentials, in print mode, one invocation per turn on one session file.
+
+Each turn is a `read` tool loop with thinking. The schedule (`--plan`) gives the level of each turn: `medium-high` (the
+default: ten turns at medium, then four at high) or `medium-high-max-low` (three at medium, two at high, two at max, then
+seven at low). A change of level reaches the model as the effort marker of a model that takes mid-conversation effort, and
+as the text directive of any other model. Every request (each assistant message of the session file) must read at least
+95 % of the previous request's cached total (`cacheRead + cacheWrite`). The gate fails on the first request that does
+not, and stops early when the reported cost passes the budget.
+
+Usage: live-cache-gate [--spidair BIN] [--model PROVIDER/ID] [--budget USD] [--keep DIR]
+Exit status: 0 pass, 1 fail (a request below 95 %, a failed run, or the budget), 2 usage or setup error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+THRESHOLD = 0.95
+DEFAULT_MODEL = "anthropic/claude-opus-5-5"
+DEFAULT_BUDGET_USD = 2.5
+REFERENCE_LINES = 400
+
+# (level, prompt) per invocation. Levels are passed on every invocation: an unchanged level is no change. Each prompt
+# makes the model read three lines with the read tool (a new read each turn: the file would otherwise be answered from the
+# history) and asks for a small piece of reasoning, so the model thinks (the gate needs thinking in the history).
+def reasoning(n: int) -> str:
+    return (
+        f"Use the read tool on ref.txt from line {n}, three lines (offset {n}, limit 3). For each of those lines add up the "
+        "digits of its sentence number and say whether that sum is a prime number. Reply with the three answers, nothing else."
+    )
+
+
+# The schedules: `medium-high` (the default, the 2026-12-17 gate of the thinking-level branch) and `medium-high-max-low`
+# (the mid-conversation effort gate: a level change to high, max and low, each held for several turns).
+PLANS: dict[str, list[str]] = {
+    "medium-high": ["medium"] * 10 + ["high"] * 4,
+    "medium-high-max-low": ["medium"] * 3 + ["high"] * 2 + ["max"] * 2 + ["low"] * 3 + ["low"] * 4,
+}
+NUMBERS = [3, 17, 42, 88, 120, 151, 199, 240, 301, 355, 77, 150, 250, 399]
+# The turns with thinking before the first level change: the thinking the gate needs in the history.
+MEDIUM_TURNS = 10
+
+
+def turns_of(plan: str) -> list[tuple[str, str]]:
+    return [(level, reasoning(n)) for level, n in zip(PLANS[plan], NUMBERS)]
+
+
+def reference_text() -> str:
+    """About 20 KB of numbered lines: the cached prefix is the reference the turns read."""
+    return "".join(
+        f"line {n}: the quick brown fox jumps over the lazy dog, reference sentence {n:04d} for the cache gate.\n"
+        for n in range(1, REFERENCE_LINES + 1)
+    )
+
+
+def assistant_usages(session: Path) -> list[dict]:
+    """The usage of every assistant message of the session file, in order (one per model request)."""
+    usages = []
+    for line in session.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        message = entry.get("message") if entry.get("type") == "message" else None
+        if not message or message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        if usage is not None:
+            usages.append(usage)
+    return usages
+
+
+def thinking_lengths(session: Path) -> list[int]:
+    """Per assistant message (one per request): the characters of its thinking blocks. A level change shows in them."""
+    lengths = []
+    for line in session.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        message = entry.get("message") if entry.get("type") == "message" else None
+        if not message or message.get("role") != "assistant" or message.get("usage") is None:
+            continue
+        content = message.get("content")
+        lengths.append(
+            sum(len(block.get("thinking", "")) for block in content if block.get("type") == "thinking")
+            if isinstance(content, list)
+            else 0
+        )
+    return lengths
+
+
+def thinking_blocks(session: Path) -> int:
+    """The thinking blocks of the session's assistant messages (the history the cache holds)."""
+    count = 0
+    for line in session.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        message = entry.get("message") if entry.get("type") == "message" else None
+        if not message or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            count += sum(1 for block in content if block.get("type") == "thinking")
+    return count
+
+
+def tool_calls(session: Path) -> int:
+    """The tool calls of the session's assistant messages (each one a tool loop the gate measures)."""
+    count = 0
+    for line in session.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        message = entry.get("message") if entry.get("type") == "message" else None
+        if not message or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            count += sum(1 for block in content if block.get("type") == "toolCall")
+    return count
+
+
+def cost_of(usage: dict) -> float:
+    cost = usage.get("cost")
+    if isinstance(cost, dict):
+        return float(cost.get("total", 0.0))
+    return float(cost or 0.0)
+
+
+def run_turn(spidair: str, workdir: Path, session: Path, model: str, level: str, prompt: str) -> None:
+    env = dict(os.environ, PI_CACHE_RETENTION="long")
+    command = [
+        spidair,
+        "-p",
+        "--session",
+        str(session),
+        "--model",
+        model,
+        "--thinking",
+        level,
+        "--tools",
+        "read",
+        prompt,
+    ]
+    result = subprocess.run(command, cwd=workdir, env=env, capture_output=True, text=True, timeout=900)
+    if result.returncode != 0:
+        raise RuntimeError(f"spidair exited {result.returncode}: {result.stderr.strip()[-800:]}")
+
+
+def check(usages: list[dict], levels: list[str], thinking: list[int]) -> tuple[list[str], bool]:
+    rows = []
+    ok = True
+    previous = None
+    for index, usage in enumerate(usages):
+        read = int(usage.get("cacheRead", 0))
+        write = int(usage.get("cacheWrite", 0))
+        cost = cost_of(usage)
+        if previous is None:
+            verdict = "first request (writes the prefix)"
+        else:
+            total = previous
+            ratio = read / total if total else 0.0
+            verdict = f"{ratio:.1%}"
+            if ratio < THRESHOLD:
+                ok = False
+                verdict += "  BELOW 95 %"
+        rows.append(
+            f"{index + 1:>3}  {levels[index]:<6}  read {read:>8}  write {write:>7}  thinking {thinking[index]:>6}  "
+            f"${cost:.4f}  {verdict}"
+        )
+        previous = read + write
+    return rows, ok
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--spidair", default=os.environ.get("SPIDAIR_BIN", "spidair"))
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET_USD, help="stop above this cost (USD)")
+    parser.add_argument("--keep", type=Path, help="keep the workspace in this directory")
+    parser.add_argument("--plan", default="medium-high", choices=sorted(PLANS), help="the level schedule")
+    args = parser.parse_args()
+    turns = turns_of(args.plan)
+
+    if shutil.which(args.spidair) is None and not Path(args.spidair).is_file():
+        print(f"live-cache-gate: no spidair binary at {args.spidair}", file=sys.stderr)
+        return 2
+
+    workdir = Path(args.keep) if args.keep else Path(tempfile.mkdtemp(prefix="live-cache-gate-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    (workdir / "ref.txt").write_text(reference_text(), encoding="utf-8")
+    session = workdir / "gate-session.jsonl"
+    if session.exists():
+        session.unlink()
+
+    print(f"live-cache-gate: {args.model}, plan {args.plan}, {len(turns)} invocations, workspace {workdir}")
+    usages: list[dict] = []
+    levels: list[str] = []
+    for number, (level, prompt) in enumerate(turns, start=1):
+        try:
+            run_turn(args.spidair, workdir, session, args.model, level, prompt)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"live-cache-gate: invocation {number} failed: {error}")
+            return 1
+        before = len(usages)
+        usages = assistant_usages(session)
+        levels.extend([level] * (len(usages) - before))
+        spent = sum(cost_of(u) for u in usages)
+        print(f"invocation {number:>2} ({level}): {len(usages)} requests so far, ${spent:.4f}")
+        if spent > args.budget:
+            print(f"live-cache-gate: cost ${spent:.2f} is above the budget ${args.budget:.2f}; stopped")
+            return 1
+
+    if not usages:
+        print("live-cache-gate: the session file has no assistant usage; the usage field names may have changed")
+        return 2
+    thinking = thinking_blocks(session)
+    calls = tool_calls(session)
+    print(f"thinking blocks in the session: {thinking}; tool calls: {calls}")
+    if thinking < MEDIUM_TURNS:
+        print(f"live-cache-gate: fewer than {MEDIUM_TURNS} thinking blocks: the gate measures thinking in the history")
+        return 1
+    if calls < len(turns):
+        print(f"live-cache-gate: fewer than {len(turns)} tool calls: every turn must be a tool loop")
+        return 1
+    rows, ok = check(usages, levels, thinking_lengths(session))
+    print("request  level   cacheRead  cacheWrite  thinking chars  cost  read / previous cached total")
+    print("\n".join(rows))
+    total = sum(cost_of(u) for u in usages)
+    print(f"total ${total:.4f} over {len(usages)} requests")
+    print("PASS" if ok else "FAIL: a request read below 95 % of the previous cached total")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
