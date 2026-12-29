@@ -686,7 +686,8 @@ impl Handler for Stream {
                 },
                 Block::Tool(t) => {
                     let (arguments, error) = parse_arguments(&t.args);
-                    let mut tool_call = ToolCall::new(t.id, t.name, arguments);
+                    let id = id_or_new(t.id, &t.name);
+                    let mut tool_call = ToolCall::new(id, t.name, arguments);
                     tool_call.arguments_error = error;
                     AssistantEvent::ToolCallEnd {
                         content_index,
@@ -708,6 +709,15 @@ impl Handler for Stream {
             return Err("Stream ended without finish_reason".to_owned());
         }
         Ok(())
+    }
+}
+
+/// The id of a streamed call. A server that sends none: the call gets one, or every such call and its result are one.
+fn id_or_new(id: String, name: &str) -> String {
+    if id.is_empty() {
+        spidair_types::ids::new_tool_call_id(name)
+    } else {
+        id
     }
 }
 
@@ -1886,6 +1896,25 @@ mod tests {
         let calls: Vec<&ToolCall> = msg.tool_calls().collect();
         assert_eq!(calls.len(), 1);
         assert_eq!((calls[0].id.as_str(), &calls[0].arguments), ("c1", &json!({"p": 1})));
+    }
+
+    /// A server that never sends an id: each call still has one of its own, so each result finds its call.
+    #[test]
+    fn calls_of_a_server_without_ids_get_ids_of_their_own() {
+        let (_, msg) = streamed(
+            &model(),
+            false,
+            &[json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"name": "read", "arguments": "{}"}},
+                {"index": 1, "function": {"name": "read", "arguments": "{}"}},
+            ]}}]})],
+        );
+        let ids: Vec<&str> = msg.tool_calls().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            ids.iter().all(|id| id.starts_with("read_")) && ids[0] != ids[1],
+            "{ids:?}"
+        );
     }
 
     #[test]

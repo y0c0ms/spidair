@@ -45,6 +45,14 @@ pub type ChildHook = Arc<dyn Fn(&AgentDef) -> BoxFuture<'static, ChildSetup> + S
 /// Receives what the runs report to their owner's inbox (see [`Report`]): the run id, its agent's name and the report.
 pub type InboxSink = Arc<dyn Fn(&str, &str, &Report) + Send + Sync>;
 
+/// A report that waits for its session (see `Runner::report`).
+struct HeldReport {
+    session: String,
+    run: String,
+    agent: String,
+    report: Report,
+}
+
 /// What to run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRequest {
@@ -408,6 +416,8 @@ pub struct Runner {
     restarted: bool,
     child_hook: Option<ChildHook>,
     inbox: Mutex<Option<InboxSink>>,
+    /// Reports of runs whose session is not open, with that session: they go to its inbox when it is opened again.
+    held_reports: Mutex<Vec<HeldReport>>,
     /// In a fixed order: a race test's schedule decides everything else.
     runs: Mutex<BTreeMap<RunId, Arc<Run>>>,
     /// See [`Runner::granting`].
@@ -474,6 +484,7 @@ impl Runner {
             parent,
             child_hook,
             inbox: Mutex::new(None),
+            held_reports: Mutex::new(Vec::new()),
             runs: Mutex::new(BTreeMap::new()),
             grants: Mutex::new(()),
         });
@@ -485,9 +496,28 @@ impl Runner {
         runner
     }
 
-    /// Sets where the runs' reports go (`None`: nowhere). The owner sets it with its session (see `set_runs_session`).
+    /// Sets where the runs' reports go (`None`: nowhere). The owner sets it with its session (see `set_runs_session`),
+    /// after [`Runner::set_session`]: what runs of that session reported while another was open goes to it now.
     pub fn set_inbox(&self, sink: Option<InboxSink>) {
-        *self.inbox.lock().unwrap_or_else(PoisonError::into_inner) = sink;
+        self.inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&sink);
+        let Some(sink) = sink else {
+            return;
+        };
+        let open = self.registry.open_session();
+        let due: Vec<HeldReport> = {
+            let mut held = self.held_reports.lock().unwrap_or_else(PoisonError::into_inner);
+            let (due, later) = std::mem::take(&mut *held)
+                .into_iter()
+                .partition(|held| open.as_ref() == Some(&held.session));
+            *held = later;
+            due
+        };
+        for held in due {
+            sink(&held.run, &held.agent, &held.report);
+        }
     }
 
     /// The run registry.
@@ -1320,6 +1350,20 @@ impl Runner {
 
     /// Hands a child's report to the inbox sink, if one is set.
     fn report(&self, id: &str, agent: &str, report: &Report) {
+        // Written now, a question of a session that is not open would show up in another conversation's inbox.
+        if let Some(session) = self.registry.elsewhere(id) {
+            let held = HeldReport {
+                session,
+                run: id.to_owned(),
+                agent: agent.to_owned(),
+                report: report.clone(),
+            };
+            self.held_reports
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(held);
+            return;
+        }
         let sink = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(sink) = sink {
             sink(id, agent, report);
@@ -1924,6 +1968,31 @@ mod tests {
             ),
         ];
         assert_eq!(seen, want);
+    }
+
+    /// The sink records into the session open now. What a run of another session says waits for that session.
+    #[tokio::test]
+    async fn a_report_of_a_run_of_another_session_waits_until_that_session_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        let (one, two) = (Arc::default(), Arc::default());
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        let id = r.launch(req("report", dir.path())).unwrap();
+        // The operator opens another session before the child has said anything.
+        r.set_session(Some("two"));
+        r.set_inbox(Some(sink(&two)));
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(two.lock().unwrap().is_empty(), "nothing of it in the other session");
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), 3, "two milestones and the question");
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), 3, "told once");
     }
 
     #[tokio::test]

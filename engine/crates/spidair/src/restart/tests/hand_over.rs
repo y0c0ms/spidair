@@ -83,7 +83,7 @@ fn messages_of_a_failed_restart_come_back_to_the_editor_once() {
     ));
     agent.steer(UserMessage::new("a steer"));
     agent.follow_up(UserMessage::new("a follow-up"));
-    write_carried(&shared, "aaaa", &host(), &agent).unwrap();
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
     let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
     offer_unsent(&shared, &ui);
     let (notices, editor) = told(&mut rx);
@@ -91,6 +91,28 @@ fn messages_of_a_failed_restart_come_back_to_the_editor_once() {
     assert!(notices[0].starts_with("The last restart failed"), "{notices:?}");
     offer_unsent(&shared, &ui);
     assert_eq!(told(&mut rx), (Vec::new(), Vec::new()), "once");
+}
+
+/// Voice was on, the engine restarted, and voice was off without a word (27 December).
+#[test]
+fn voice_goes_over_a_restart_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared: SharedSession = Arc::new(Mutex::new(session_on_disk(dir.path())));
+    let agent = Agent::new(spidair_agent::AgentConfig::new(
+        Arc::new(Silent),
+        spidair_types::Model::default(),
+    ));
+    let carried = |from: &str| carried_voice_of(&carried_entries(&lock(&shared)), from);
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::Off);
+    let muted = json!({"muted": true});
+    write_carried(&shared, "aaaa", &host(), &agent, Some(muted)).unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::On { muted: true });
+    assert_eq!(carried("bbbb"), VoiceBefore::Unknown, "another restart's");
+    lock(&shared)
+        .append_custom(ENTRY_TYPE, Some(json!({"from": "aaaa"})))
+        .unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::Unknown, "a later start of the session");
 }
 
 /// A restart that worked has its marker behind the queues it carried: they were sent, and a later start leaves them alone.
@@ -103,7 +125,7 @@ fn messages_the_new_engine_sent_are_not_offered_again() {
         spidair_types::Model::default(),
     ));
     agent.steer(UserMessage::new("a steer"));
-    write_carried(&shared, "aaaa", &host(), &agent).unwrap();
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
     lock(&shared)
         .append_custom(ENTRY_TYPE, Some(json!({"from": "aaaa"})))
         .unwrap();
@@ -201,6 +223,7 @@ async fn the_hand_over_carries_the_plan_mode_of_the_moment() {
     let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
     handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
     plan.set(true);
+    handle.follow_voice(|| Some(json!({"muted": false})));
     assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host()));
     let UiRequest::Handover(handover) = next_within(&mut rx).await else {
         panic!("the hand-over request")
@@ -210,4 +233,7 @@ async fn the_hand_over_carries_the_plan_mode_of_the_moment() {
         value.as_ref().map(|value| value.to_str().unwrap().to_owned())
     };
     assert_eq!(plan_at_start(read), Some(true));
+    let from = read("SPIDAIR_RESTARTED").unwrap();
+    let voice = carried_voice_of(&carried_entries(&lock(&shared)), &from);
+    assert_eq!(voice, VoiceBefore::On { muted: false });
 }

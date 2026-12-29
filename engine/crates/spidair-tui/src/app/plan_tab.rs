@@ -70,7 +70,9 @@ impl PlanView {
     pub(super) fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let (text, token) = self.header();
-        buf.set_line(head.x, head.y, &Line::styled(text, theme.fg(token)), head.width);
+        // Under the plan's own left margin.
+        let line = Line::styled(text, theme.fg(token));
+        buf.set_line(head.x + 1, head.y, &line, head.width.saturating_sub(1));
         self.transcript.render(body, buf, theme);
     }
 }

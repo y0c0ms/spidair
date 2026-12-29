@@ -68,5 +68,8 @@ pub use tool::{
     ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
 };
 pub use usage::{Cost, StopReason, Usage};
-pub use voice::{VOICE_NOTE, VOICE_TAG, is_spoken, without_voice_note};
+pub use voice::{
+    VOICE_NOTE, VOICE_NOTE_ANEW, VOICE_OFF_NOTE, VOICE_TAG, is_spoken, voice_note_due, voice_off_due,
+    without_voice_note, without_voice_notes,
+};
 pub use wait::{LONGEST_WAIT_HOURS, RequestWait, WAIT_TOO_LONG_KEY, WaitReason};

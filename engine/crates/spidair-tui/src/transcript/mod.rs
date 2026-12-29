@@ -39,18 +39,18 @@ use ratatui::text::Line;
 use serde_json::{Value, json};
 use spidair_anim::FRAME_CAP;
 use spidair_types::{
-    AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, RequestWait, StopReason, ToolOutput, ids,
-    without_voice_note,
+    AgentEvent, AssistantEvent, AssistantMessage, BashExecutionMessage, ContentBlock, Message, RequestWait, StopReason,
+    ToolOutput, ids, without_voice_note,
 };
 
-pub(crate) use self::block::image_label;
 use self::block::{Block, Ctx, Kind, Reveal, content_text};
+pub(crate) use self::block::{image_label, size_text};
 use self::find::Finds;
 use self::history::Older;
 pub use self::history::{OlderHistory, OlderPiece};
 use self::place::Place;
 use self::thinking::{ThinkingStyle, next_step_ms};
-use self::tool::Tool;
+use self::tool::{Tool, UserShell};
 use crate::component::Component;
 use crate::panel::diagram;
 use crate::panel::viewer::DiagramId;
@@ -89,6 +89,27 @@ struct View {
     height: u16,
     /// Block and line of the top row.
     top: (usize, usize),
+}
+
+/// The lines under the output of the user's own command: where the rest of a long one is, and how it ended.
+fn shell_notes(b: &BashExecutionMessage) -> Vec<(String, Token)> {
+    let mut notes = Vec::new();
+    if b.truncated {
+        let rest = match (&b.full_output_path, &b.full_output_error) {
+            (Some(path), _) => format!("only the end is shown, all of it is in {path}"),
+            (None, Some(why)) => format!("only the end is shown, all of it could not be saved: {why}"),
+            (None, None) => "only the end is shown".to_owned(),
+        };
+        notes.push((rest, Token::Muted));
+    }
+    if b.cancelled {
+        notes.push(("stopped".to_owned(), Token::Warning));
+    } else if let Some(code) = b.exit_code.filter(|code| *code != 0) {
+        notes.push((format!("exit {code}"), Token::Error));
+    } else if b.output.trim().is_empty() {
+        notes.push(("no output".to_owned(), Token::Muted));
+    }
+    notes
 }
 
 /// The conversation view.
@@ -276,6 +297,7 @@ impl Transcript {
                 args,
             } => {
                 let now = self.now;
+                self.call_block(tool_call_id, tool_name);
                 self.update_tool(tool_call_id, tool_name, |t| {
                     t.args.clone_from(args);
                     t.start(now);
@@ -321,6 +343,64 @@ impl Transcript {
     pub fn push_note(&mut self, text: &str, token: Token, now: Instant) {
         self.now = now;
         self.add(Kind::Label(text.to_owned(), token));
+    }
+
+    /// The user's own command (`!command`) `id` started: its card runs until [`Transcript::user_shell_ended`].
+    pub fn user_shell_started(&mut self, id: u64, command: &str, hidden: bool, now: Instant) {
+        self.now = now;
+        self.find_stale();
+        self.update_shell(id, |t| {
+            t.args = json!({ "command": command });
+            t.user = Some(UserShell {
+                hidden,
+                ..UserShell::default()
+            });
+            t.start(now);
+        });
+    }
+
+    /// The output of the user's own command `id` so far.
+    pub fn user_shell_output(&mut self, id: u64, output: &str, now: Instant) {
+        self.now = now;
+        self.find_stale();
+        self.update_shell(id, |t| t.output = Some(ToolOutput::text(output)));
+    }
+
+    /// The user's own command ended. The session's own event for the message comes too, now or once the active run is over:
+    /// whichever is first ends the card, and the other changes nothing.
+    pub fn user_shell_ended(&mut self, message: &BashExecutionMessage, now: Instant) {
+        self.now = now;
+        self.find_stale();
+        self.user_shell_done(message);
+    }
+
+    fn user_shell_done(&mut self, b: &BashExecutionMessage) {
+        let output = ToolOutput {
+            is_error: b.cancelled || b.exit_code.is_some_and(|code| code != 0),
+            ..ToolOutput::text(b.output.clone())
+        };
+        let now = self.now;
+        self.update_shell(b.timestamp, |t| {
+            t.args = json!({ "command": b.command });
+            t.user = Some(UserShell {
+                hidden: b.exclude_from_context == Some(true),
+                stopped: b.cancelled,
+                notes: shell_notes(b),
+            });
+            t.complete(output, now, None);
+        });
+    }
+
+    /// Changes the card of the user's own command `id`, unless it has ended.
+    fn update_shell(&mut self, id: u64, f: impl FnOnce(&mut Tool)) {
+        let key = format!("user-shell-{id}");
+        let ended = self
+            .tools
+            .get(&key)
+            .is_some_and(|&i| matches!(&self.blocks[i].kind, Kind::Tool(t) if t.done));
+        if !ended {
+            self.update_tool(&key, "bash", f);
+        }
     }
 
     /// Appends `text` as finished markdown at the end (a whole plan, which must stay readable after the dialog).
@@ -412,26 +492,24 @@ impl Transcript {
         let frames = self
             .live
             .iter()
-            .any(|&i| self.wave_start(i).is_none())
+            .any(|&i| self.next_step(i, now).is_none())
             .then(|| now + FRAME_CAP.saturating_sub(into));
-        let steps = self
-            .live
-            .iter()
-            .filter_map(|&i| self.wave_start(i))
-            .map(|start| {
-                let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
-                start + Duration::from_millis(next_step_ms(run_ms))
-            })
-            .min();
+        let steps = self.live.iter().filter_map(|&i| self.next_step(i, now)).min();
         [frames, steps, self.find_deadline()].into_iter().flatten().min()
     }
 
-    /// When the hidden thinking run in block `i` started, while it still goes on: its line moves on the wave's clock.
-    fn wave_start(&self, i: usize) -> Option<Instant> {
-        match &self.blocks.get(i)?.kind {
-            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => r.started,
-            _ => None,
-        }
+    /// When block `i` next changes by the clock alone: a running call at its spinner's next step, a hidden thinking run
+    /// that goes on at the next step of its wave. `None` for a text that is being revealed.
+    fn next_step(&self, i: usize, now: Instant) -> Option<Instant> {
+        let (start, step): (_, fn(u64) -> u64) = match &self.blocks.get(i)?.kind {
+            Kind::Tool(tool) if tool.is_running() => (tool.started?, |ms| {
+                (ms / view::PULSE_MS + 1).saturating_mul(view::PULSE_MS)
+            }),
+            Kind::Thinking(r) if !self.show_thinking && r.ended.is_none() => (r.started?, next_step_ms),
+            _ => return None,
+        };
+        let run_ms = u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+        Some(start + Duration::from_millis(step(run_ms)))
     }
 
     /// Scrolls by `lines`: negative toward older output, positive toward the bottom. Needs a previous render.
@@ -521,10 +599,18 @@ impl Transcript {
                 id,
                 name,
             } => {
-                let i = self.tool_block(id, name);
+                // A first piece with no id is a new call: its id comes with its end.
+                if id.is_empty() {
+                    self.tools.remove(id);
+                }
+                let i = self.call_block(id, name);
                 self.map_content(*content_index, i);
             }
-            AssistantEvent::ToolCallEnd { tool_call, .. } => {
+            AssistantEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => {
+                self.name_call(*content_index, &tool_call.id);
                 self.update_tool(&tool_call.id, &tool_call.name, |t| {
                     t.args.clone_from(&tool_call.arguments);
                 });
@@ -587,15 +673,7 @@ impl Transcript {
                 let now = self.now;
                 self.update_tool(&r.tool_call_id, &r.tool_name, |t| t.complete(output, now, None));
             }
-            Message::BashExecution(b) => {
-                let failed = b.cancelled || b.exit_code.is_some_and(|c| c != 0);
-                let output = ToolOutput {
-                    is_error: failed,
-                    ..ToolOutput::text(b.output.clone())
-                };
-                let tool = Tool::finished("bash", json!({ "command": b.command }), output);
-                self.add(Kind::Tool(Box::new(tool)));
-            }
+            Message::BashExecution(b) => self.user_shell_done(b),
             Message::Custom(c) if c.display => {
                 let text = format!("[{}] {}", c.custom_type, c.content.text());
                 self.add(Kind::Label(text, Token::CustomMessageLabel));
@@ -636,6 +714,7 @@ impl Transcript {
                     self.add(Kind::Thinking(Reveal::done(&t.thinking, self.now)));
                 }
                 (ContentBlock::ToolCall(c), _) => {
+                    self.place_call(ci, &c.id, &c.name);
                     self.update_tool(&c.id, &c.name, |t| t.args.clone_from(&c.arguments));
                 }
                 (ContentBlock::Image(img), None) => {
@@ -678,6 +757,35 @@ impl Transcript {
 
     fn content_block(&self, content_index: usize) -> Option<usize> {
         self.message.get(content_index).copied().flatten()
+    }
+
+    /// The block a call that begins is drawn in: its own. An id can come again (a server that numbers the calls of each
+    /// answer, or sends none), and the call that ended under it keeps its block and its result.
+    fn call_block(&mut self, id: &str, name: &str) -> usize {
+        let ended = self
+            .tools
+            .get(id)
+            .is_some_and(|&i| matches!(&self.blocks[i].kind, Kind::Tool(t) if t.done));
+        if ended {
+            self.tools.remove(id);
+        }
+        self.tool_block(id, name)
+    }
+
+    /// Gives the streamed block of content `content_index` the call's `id`: the first piece of a call may have had none.
+    fn name_call(&mut self, content_index: usize, id: &str) {
+        if let Some(i) = self.content_block(content_index) {
+            self.tools.insert(id.to_owned(), i);
+        }
+    }
+
+    /// The block of a call of the finished message: the one streamed at `content_index`, else one of its own.
+    fn place_call(&mut self, content_index: usize, id: &str, name: &str) {
+        if self.content_block(content_index).is_some() {
+            self.name_call(content_index, id);
+        } else {
+            self.call_block(id, name);
+        }
     }
 
     /// The block of tool call `id`, created when new.
@@ -819,6 +927,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: expanded,
+            cap: view::expanded_cap(self.widened(i)),
             stop_armed: self.stop_armed,
         };
         self.blocks[i].lines(&ctx)
@@ -948,6 +1057,7 @@ impl Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             let texts: Vec<String> = self.blocks[i].lines(&ctx).iter().map(line_text).collect();
@@ -1040,6 +1150,7 @@ impl Component for Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                cap: view::expanded_cap(self.widened(i)),
                 stop_armed: self.stop_armed,
             };
             // The find bar's highlights: the query again over the rows of a block with matches, so a frame reads the

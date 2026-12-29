@@ -391,6 +391,19 @@ fn job_offered(only: Option<&[String]>) -> bool {
     only.is_none_or(|only| only.iter().any(|name| name == JOB_TOOL_NAME))
 }
 
+/// The operator's reminders (`spidair_todo::reminders`, the file the Todo tab shows) for the model of a top-level run.
+///
+/// Dormant, and unlisted: a prompt that speaks of reminders loads it (so does `tool_search`), and nothing that a request
+/// declared before changes because this tool exists, so no session re-reads its cached prompt for it.
+fn reminders_bundle(agent_dir: &Path) -> Bundle {
+    let tool = spidair_todo::RemindersTool::new(spidair_todo::RemindersFile::in_dir(agent_dir));
+    Bundle::unlisted(
+        spidair_todo::REMINDERS_TOOL,
+        &["reminder", "remind me"],
+        vec![Arc::new(tool)],
+    )
+}
+
 /// Gives the registry of a top-level run the dormant `job` bundle, bound to `agent`, and restores what a resumed branch
 /// loaded.
 ///
@@ -398,17 +411,25 @@ fn job_offered(only: Option<&[String]>) -> bool {
 /// explicit `background: true` starts a job and the tool is rarely needed). `Bundle::new` appends the id as a trigger,
 /// so the bare word `job` loads it, beside the phrases of a status check or a cancellation.
 ///
-/// The restore of a resumed session runs after the bundle exists, so a branch that loaded `job` keeps it. It replays the
+/// The `reminders` tool is dormant too, in a bundle `enable_tools` does not name (see [`reminders_bundle`]).
+///
+/// The restore of a resumed session runs after the bundles exist, so a branch that loaded `job` keeps it. It replays the
 /// registry over the whole active path (see [`crate::resume_loads`]): the loads the earlier processes made, by prompt,
 /// `enable_tools`, `tool_search` and compaction, in order. The agent then sends the tool changes of those loads with its
 /// requests, so the first request of this process places them where the earlier process did.
-fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<&SharedSession>) -> Result<()> {
+fn register_job_and_restore(
+    registry: &Registry,
+    agent: &Agent,
+    session: Option<&SharedSession>,
+    agent_dir: &Path,
+) -> Result<()> {
     let tool = spidair_agent::job_tool(agent);
     registry.add_bundle(Bundle::new(
         JOB_TOOL_NAME,
         &["job status", "cancel the job", "job list"],
         vec![tool],
     ));
+    registry.add_bundle(reminders_bundle(agent_dir));
     match session {
         Some(shared) => restore_loads(registry, agent, shared, None),
         None => Ok(()),
@@ -458,9 +479,8 @@ pub(crate) fn restore_loads(
 
 /// The refusal of the thinking level `chosen` at startup on a resumed session whose recorded level is `recorded` and whose
 /// requests are fixed at `effort` on `model` (see [`resumed_effort`]; `None`: nothing is cached, any level goes). A startup
-/// change has no question to ask, so a change the cached requests cannot take is refused in every mode: one to or from off on
-/// any model (`spidair_rpc::off_refusal`), and any other on a model without a cache-safe switch
-/// (`spidair_rpc::fixed_effort_refusal`).
+/// change has no question to ask, so one that re-reads the cached prompt is refused in every mode
+/// (`spidair_rpc::level_refusal`).
 fn startup_thinking_refusal(
     effort: Option<ThinkingLevel>,
     model: &Model,
@@ -468,8 +488,7 @@ fn startup_thinking_refusal(
     chosen: ThinkingLevel,
 ) -> Option<String> {
     let effort = effort.filter(|_| chosen != recorded)?;
-    spidair_rpc::off_refusal(model, effort, chosen)
-        .or_else(|| spidair_rpc::fixed_effort_refusal(model, true, recorded, chosen))
+    spidair_rpc::level_refusal(model, Some(effort), recorded, chosen)
 }
 
 /// Records the model and the chosen thinking level (which the model may lack, see `spidair_rpc::sent_level`) in the session:
@@ -970,6 +989,7 @@ pub(crate) fn build_with(
             .as_ref()
             .map_or_else(|| session_id.clone(), |s| lock(s).id().to_owned()),
     );
+    cfg.saved = session.is_some();
     cfg.cwd = cwd.to_path_buf();
     cfg.tool_hook = Some(Arc::clone(&wiring.tool_hook));
     cfg.lifecycle_hooks.clone_from(&wiring.lifecycle);
@@ -993,7 +1013,7 @@ pub(crate) fn build_with(
     let agent = Agent::new(cfg);
     agent.set_thinking_as(chosen, thinking);
     if let Some(registry) = &lazy {
-        register_job_and_restore(registry, &agent, session.as_ref())?;
+        register_job_and_restore(registry, &agent, session.as_ref(), config.dir().path())?;
     }
     spidair_types::startup_mark("job_restore");
     if let Some(ctx) = resumed {
@@ -1816,6 +1836,31 @@ mod tests {
             "no summary, no recall: {:?}",
             registry.loaded_bundles()
         );
+    }
+
+    #[test]
+    fn reminders_are_dormant_unlisted_and_a_prompt_about_them_loads_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let session = session_args(dir.path());
+        let (built, _dir) = built_for(None, &[session[0].as_str(), session[1].as_str()]);
+        let cfg = built.agent.config();
+        let registry = cfg.lazy_tools.as_ref().expect("the lazy registry stays");
+        // Nothing a request declares, and no line of the system prompt, names the tool: adding it re-reads no session's
+        // cached prompt.
+        let mut defs: Vec<_> = cfg.tools.iter().map(|t| t.definition()).collect();
+        defs.extend(registry.declared_tools(false).iter().map(|t| t.definition()));
+        let declared = serde_json::to_string(&defs).expect("definitions");
+        assert!(!declared.contains(spidair_todo::REMINDERS_TOOL), "{declared}");
+        assert!(!cfg.system_prompt.contains("reminder"), "{}", cfg.system_prompt);
+
+        registry.on_prompt("remind me to call the bank").expect("a load");
+        assert_eq!(registry.loaded_bundles(), [spidair_todo::REMINDERS_TOOL]);
+        let after: Vec<String> = registry
+            .declared_tools(true)
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        assert!(after.contains(&spidair_todo::REMINDERS_TOOL.to_owned()), "{after:?}");
     }
 
     #[test]

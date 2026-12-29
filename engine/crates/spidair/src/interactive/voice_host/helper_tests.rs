@@ -41,10 +41,17 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         talk: Talk::new(Manners {
             acknowledge: false,
             progress_every: Duration::from_secs(30),
+            interrupts: true,
         }),
         speech_end: None,
         note_queued: false,
-        acknowledge: false,
+        config: VoiceConfig {
+            acknowledge: false,
+            ..VoiceConfig::default()
+        },
+        agent_dir: dir.path().to_path_buf(),
+        settings_seen: None,
+        looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
     };
     (live, shown)
@@ -65,6 +72,26 @@ fn fault(kind: &str) -> Event {
         kind: kind.into(),
         detail: String::new(),
     }
+}
+
+/// What the helper says of the mic and of the phrases decides what counts as an echo and what is said at once.
+#[tokio::test]
+async fn the_notices_of_the_helper_reach_the_conversation() {
+    let (mut live, mut ui) = session();
+    let notice = |kind: &str, detail: &str| Event::Notice {
+        kind: kind.into(),
+        detail: detail.into(),
+    };
+    assert_eq!(live.talk.told(), (false, 0));
+    live.apply(notice("output", "Desk: speakers, echo canceller on"));
+    live.apply(notice("phrase_ready", "Checking."));
+    assert_eq!((live.talk.told(), shown(&mut ui)), ((true, 1), vec![]));
+    live.apply(notice("half_duplex", "the mic is closed"));
+    assert_eq!(live.talk.told(), (false, 1));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Note("the mic is closed".into())]);
+    live.apply(notice("not_spoken", "not spoken"));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Notice("not spoken".into())]);
+    live.close();
 }
 
 #[tokio::test]
@@ -138,6 +165,8 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
         kind: kind.into(),
         text: text.into(),
         voiced_ms,
+        alone_ms: None,
+        faint: false,
     };
     live.apply(transcript("final", "Run the tests again.", Some(3000)));
     let heard = SpeechEvent::Heard("Run the tests again.".into());
@@ -167,6 +196,8 @@ async fn the_panel_follows_the_start_and_the_end_of_a_run() {
         kind: "final".into(),
         text: "Check the pods.".into(),
         voiced_ms: Some(2000),
+        alone_ms: None,
+        faint: false,
     });
     shown(&mut ui);
     live.agent_event(&AgentEvent::AgentStart);
@@ -197,6 +228,8 @@ fn say(live: &mut Live, words: &str) {
         kind: "final".into(),
         text: words.into(),
         voiced_ms: Some(2000),
+        alone_ms: None,
+        faint: false,
     });
 }
 
@@ -288,4 +321,18 @@ async fn words_that_are_no_command_go_to_the_agent_as_a_spoken_prompt() {
     };
     assert!(prompt.ends_with("[voice] Check the pods."), "{prompt}");
     live.close();
+}
+
+/// A helper that does not exit when told to is killed and waited for: no process is left behind, and no zombie.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_does_not_exit_is_killed_and_reaped() {
+    let child = Process::new("sleep").arg("60").spawn().unwrap();
+    let there = PathBuf::from(format!("/proc/{}", child.id()));
+    reap(child, true);
+    let begun = Instant::now();
+    while there.exists() {
+        assert!(begun.elapsed() < CLOSE_GRACE + Duration::from_secs(20), "still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -166,16 +166,28 @@ impl Engine {
         Some(rows_of(text, start, end, |at| colour[at - start]))
     }
 
+    /// Parses `text` with the bytes that the grammar can take. Where they are not its own, they are as many.
+    fn parse(&mut self, text: &str, old: Option<&Tree>) -> Option<Tree> {
+        if !self.config.ascii_only || text.is_ascii() {
+            return self.parser.parse(text, old);
+        }
+        let plain: Vec<u8> = text
+            .bytes()
+            .map(|byte| if byte.is_ascii() { byte } else { 1 })
+            .collect();
+        self.parser.parse(plain, old)
+    }
+
     /// Parses `new`, which differs from `old` (the text of the last parse) in one edit: the tree is edited and parsed
     /// again from the old one. Returns the first byte whose syntax may have changed. `None`: the parser gave up.
     fn reparse(&mut self, old: &str, new: &str) -> Option<usize> {
         let Some(mut tree) = self.tree.take() else {
-            self.tree = Some(self.parser.parse(new, None)?);
+            self.tree = Some(self.parse(new, None)?);
             return Some(0);
         };
         let (start, edit) = edit_between(old, new);
         tree.edit(&edit);
-        let next = self.parser.parse(new, Some(&tree))?;
+        let next = self.parse(new, Some(&tree))?;
         let first = tree
             .changed_ranges(&next)
             .map(|r| r.start_byte)
@@ -192,9 +204,9 @@ impl Engine {
         let parsed = match self.tree.take() {
             Some(mut tree) => {
                 tree.edit(&edit_between(old, new).1);
-                self.parser.parse(new, Some(&tree))
+                self.parse(new, Some(&tree))
             }
-            None => self.parser.parse(new, None),
+            None => self.parse(new, None),
         };
         let Some(tree) = parsed else {
             return false;

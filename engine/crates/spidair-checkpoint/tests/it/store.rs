@@ -598,3 +598,32 @@ fn the_plan_of_a_restore_names_every_file_it_puts_back() {
         ["a.txt", "b.txt", "c.txt"]
     );
 }
+
+/// A rewind drops the turns it undid. A record that is gone already is no error; one whose record cannot be removed is
+/// reported, so that the turn does not come back unsaid at the next start.
+#[cfg(unix)]
+#[test]
+fn a_rewind_says_when_it_cannot_drop_an_undone_turn() {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn turns_dir(under: &Path) -> Option<PathBuf> {
+        let dirs = fs::read_dir(under)
+            .ok()?
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.is_dir());
+        dirs.into_iter()
+            .find_map(|d| if d.ends_with("turns") { Some(d) } else { turns_dir(&d) })
+    }
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    let turns = turns_dir(fx.session.path()).expect("the turns' records");
+
+    // A copy of a record, as a file sync leaves one on a conflict: the turn is there twice, and dropping its record once is enough.
+    fs::copy(turns.join("3.json"), turns.join("3.conflict.json")).expect("a copy of the record of turn 3");
+    cp.restore(3, false).expect("the record is gone at the second drop");
+    fs::remove_file(turns.join("3.conflict.json")).expect("the copy");
+
+    fs::set_permissions(&turns, fs::Permissions::from_mode(0o555)).expect("lock");
+    let report = cp.restore(2, false);
+    fs::set_permissions(&turns, fs::Permissions::from_mode(0o755)).expect("unlock");
+    assert!(report.is_err(), "{report:?}");
+}

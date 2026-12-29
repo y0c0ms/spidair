@@ -371,6 +371,17 @@ mod tests {
         }
     }
 
+    /// `~` alone or before a `/` is the operator's home. A name that only begins with `~` is a file of that name, not one in
+    /// the home folder with the rest of the name glued to it.
+    #[test]
+    fn a_name_that_only_begins_with_a_tilde_is_not_a_file_of_the_home_folder() {
+        let mut files = files();
+        files.protect(vec![PathBuf::from("/home/user/settings.json")]);
+        let edits = |path: &str| changes_file(&files, Path::new("/w"), &classify("edit", &json!({ "path": path })));
+        assert!(edits("/home/user/settings.json"));
+        assert!(!edits("~ser/settings.json"));
+    }
+
     /// A script that writes another file and only mentions an agent file cannot be told from one that writes it (the
     /// path may be built, split or passed on): it is still asked about.
     #[test]
@@ -428,6 +439,24 @@ mod tests {
             dir.path(),
             &classify("edit", &json!({"path": "link"}))
         ));
+    }
+
+    /// Git Bash on Windows has its own names for the folders.
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_file_is_known_by_the_paths_of_git_bash() {
+        let agent = PathBuf::from(spidair_types::path::shell_path("/tmp")).join("agent");
+        let mut files = AgentFiles::new(agent, Some(PathBuf::from(r"C:\Users\u")));
+        files.protect(vec![PathBuf::from(r"C:\Users\u\.config\spidair\user-settings.json")]);
+        let touches = |tool: &str, args: Value| changes_file(&files, Path::new(r"C:\w"), &classify(tool, &args));
+        for path in [
+            "/tmp/agent/models.json",
+            "/c/Users/u/.config/spidair/user-settings.json",
+        ] {
+            assert!(touches("write", json!({"path": path})), "{path}");
+            assert!(touches("bash", json!({"command": format!("cp x {path}")})), "{path}");
+        }
+        assert!(!touches("write", json!({"path": "/tmp/models.json"})));
     }
 
     #[test]

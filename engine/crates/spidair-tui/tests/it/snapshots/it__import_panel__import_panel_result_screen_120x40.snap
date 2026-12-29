@@ -1,7 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/import_panel.rs
-assertion_line: 126
-expression: screen(&mut app)
+expression: text
 ---
 
 
@@ -9,12 +8,12 @@ expression: screen(&mut app)
 
 
             ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
-            │Import providers                                                                              │
-            │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │  mistral  added                                                                              │
-            │  openai  replaced                                                                            │
-            │  groq  already imported                                                                      │
-            │  anthropic  sign in: /login anthropic                                                        │
+            │ Import providers                                                                             │
+            │ ──────────────────────────────────────────────────────────────────────────────────────────── │
+            │   mistral  added                                                                             │
+            │   openai  replaced                                                                           │
+            │   groq  already imported                                                                     │
+            │   anthropic  sign in: /login anthropic                                                       │
             │                                                                                              │
             │                                                                                              │
             │                                                                                              │
@@ -35,8 +34,8 @@ expression: screen(&mut app)
             │                                                                                              │
             │                                                                                              │
             │                                                                                              │
-            │──────────────────────────────────────────────────────────────────────────────────────────────│
-            │enter sign in · esc back                                                                      │
+            │ ──────────────────────────────────────────────────────────────────────────────────────────── │
+            │ enter sign in · esc back                                                                     │
             ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 

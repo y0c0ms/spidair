@@ -57,7 +57,11 @@ pub(super) fn initial<'a>(settings: &Settings, available: &[&'a Model]) -> Resul
         .or_else(|| available.first())
         .map(|m| (*m, None))
         .ok_or_else(|| {
-            Error::Config("no model has credentials; start spidair and use /login, or set a provider's API key".into())
+            Error::Config(
+                "no model has credentials, and spidair needs one to start. Set the API key of a provider and start again, \
+                 for example: ANTHROPIC_API_KEY=... spidair. More sign-ins are under /login once it runs"
+                    .into(),
+            )
         })
 }
 

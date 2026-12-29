@@ -38,6 +38,7 @@ mod rewind;
 mod session;
 mod settings;
 mod share;
+mod shell;
 mod skills;
 mod swarm;
 mod thinking;
@@ -49,6 +50,7 @@ mod usage;
 
 pub use inline::{runnable_range, unescape};
 pub use resume::{preview, session_label};
+pub use shell::{ShellLine, shell_line};
 pub use swarm::SwarmMode;
 
 use crate::app::AppCommand;

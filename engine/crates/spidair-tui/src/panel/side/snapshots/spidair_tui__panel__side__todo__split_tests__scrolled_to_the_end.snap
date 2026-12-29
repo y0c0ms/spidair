@@ -1,0 +1,16 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: at_end
+---
+ Reminders             12 open
+  + add a reminder            
+  o item 8                    
+  o item 9                    
+  o item 10                   
+▎ o item 11                   
+─ Agent ──────────────────────
+no items                      
+the agent keeps its task list 
+here while it works through   
+several steps                 
+a add · space done · e edit

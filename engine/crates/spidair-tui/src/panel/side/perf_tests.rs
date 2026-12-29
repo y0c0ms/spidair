@@ -47,14 +47,13 @@ use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{SidePanel, SideView};
 use crate::panel::viewer::ViewerConfig;
-use crate::prompt_frame::icons::IconMode;
 use crate::theme::Theme;
 use spidair_proctree::usage::Usage;
+use spidair_todo::{Change, Reminders, RemindersFile};
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message, StopReason, UserMessage};
 
 #[global_allocator]
@@ -77,7 +76,6 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
         "browser" => Box::new(LiveBrowser::default()),
         "files" => Box::new(files_fixture(now)),
         "git" => Box::new(git_fixture(now)),
-        "notes" => Box::new(notes_fixture(now)),
         "todo" => Box::new(todo_fixture()),
         "jobs" => Box::new(jobs_fixture(now)),
         "board" => Box::new(board_fixture(now)),
@@ -173,27 +171,7 @@ fn git_fixture(now: Instant) -> GitView {
     view
 }
 
-/// A notes folder with 500 notes.
-fn notes_fixture(now: Instant) -> NotesView {
-    let dir = leak_dir("tab-bench-notes");
-    for i in 0..500 {
-        fs::write(
-            dir.join(format!("note-{i:03}.md")),
-            format!("# Note {i}\n\nA paragraph of the note with a few words in it.\n"),
-        )
-        .expect("write");
-    }
-    let mut view = NotesView::new();
-    view.set_icon_mode(IconMode::Unicode);
-    view.set_dir(dir);
-    settle(|| {
-        view.tick(now, true);
-        view.count() == 500
-    });
-    view
-}
-
-/// 300 todo items, a third done.
+/// 500 reminders, and 300 todo items, a third done.
 fn todo_fixture() -> TodoView {
     let items = (1..=300)
         .map(|id| TodoItem {
@@ -208,7 +186,23 @@ fn todo_fixture() -> TodoView {
         .collect();
     let mut view = TodoView::default();
     view.set_state(TodoState { items, next_id: 301 });
+    view.set_reminders(reminders_fixture());
     view
+}
+
+/// A reminders file of 500, written in one go.
+fn reminders_fixture() -> RemindersFile {
+    let file = RemindersFile::in_dir(&leak_dir("tab-bench-reminders"));
+    let mut list = Reminders::default();
+    for i in 1..=500 {
+        list.apply(
+            &Change::Add(format!("reminder {i}: something to do before the week is out")),
+            i,
+        )
+        .expect("added");
+    }
+    fs::write(file.path(), serde_json::to_string(&list).expect("json")).expect("write");
+    file
 }
 
 /// 50 jobs, all running, each with a usage reading; 10 runs beside them.

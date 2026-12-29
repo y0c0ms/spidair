@@ -26,6 +26,24 @@ impl Walker<'_> {
         self.between(at..range.end)
     }
 
+    /// `a && b && c`. The parser puts the list `a && b` into the list with `c`, and so on: thousands of them are walked here one
+    /// by one, from the innermost out, as a call for each would use up the stack.
+    fn list(&mut self, node: Node<'_>) -> Read<()> {
+        fn within<'tree>(node: &Node<'tree>) -> Option<Node<'tree>> {
+            node.child(0).filter(|first| first.kind() == "list")
+        }
+        let lists: Vec<Node<'_>> = std::iter::successors(Some(node), within).collect();
+        let mut walked = None;
+        for list in lists.into_iter().rev() {
+            let mut cursor = list.walk();
+            let children: Vec<Node<'_>> = list.children(&mut cursor).collect();
+            let from = walked.map_or(0, |_| 1);
+            self.each(&children[from..], walked.unwrap_or(list.start_byte())..list.end_byte())?;
+            walked = Some(list.end_byte());
+        }
+        Ok(())
+    }
+
     /// The text between two nodes: blanks, and line ends that part commands.
     pub(crate) fn between(&mut self, range: Range<usize>) -> Read<()> {
         let (start, end) = (range.start, range.end);
@@ -53,13 +71,10 @@ impl Walker<'_> {
 
     pub(crate) fn statement(&mut self, node: Node<'_>) -> Read<()> {
         match node.kind() {
-            "list"
-            | "pipeline"
-            | "redirected_statement"
-            | "negated_command"
-            | "do_group"
-            | "elif_clause"
-            | "else_clause" => self.children(node, node.byte_range()),
+            "list" => self.list(node),
+            "pipeline" | "redirected_statement" | "negated_command" | "do_group" | "elif_clause" | "else_clause" => {
+                self.children(node, node.byte_range())
+            }
             "variable_assignment" => {
                 self.begin(Kind::Command)?;
                 self.argument(node)

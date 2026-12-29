@@ -2,10 +2,13 @@
 
 use super::split::{DYNAMIC, Line};
 use super::{Blocked, Check, Cmd, Shell, Valued, abbreviated, expand_home, is_assign, normalize, secret, short, when};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
-const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tty"];
+/// Entries of `/dev` that are no disk: the streams, terminals, files in memory, and the sockets of bash (`/dev/tcp/HOST/PORT`).
+const SAFE_DEVICES: [&str; 12] = [
+    "null", "zero", "full", "stdout", "stderr", "tty", "pts", "ptmx", "shm", "mqueue", "tcp", "udp",
+];
 /// The names `PowerShell` has for `Remove-Item`.
 const PS_REMOVERS: [&str; 7] = ["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase"];
 /// The names `cmd` has for its deletes, which take a whole tree with `/s`.
@@ -51,7 +54,7 @@ const PARALLEL: Valued = Valued {
     ],
 };
 
-/// A `/dev` path other than null, zero, full, the standard streams and `/dev/fd/*`. The path is normalized first, so
+/// A `/dev` path other than [`SAFE_DEVICES`] and `/dev/fd/*`. The path is normalized first, so
 /// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file. Only the entry directly under `/dev`
 /// names the device: `/dev/null/x` is not one.
 pub(super) fn is_device(t: &str) -> bool {
@@ -75,9 +78,31 @@ pub(super) fn is_device(t: &str) -> bool {
     *first == "dev" && !SAFE_DEVICES.contains(&entry) && !(entry == "fd" && rest.len() > 1)
 }
 
-fn rm_recursive(cmd: &Cmd<'_>) -> bool {
+/// Whether the command is a recursive `rm`.
+pub(super) fn rm_recursive(cmd: &Cmd<'_>) -> bool {
     let (opts, _) = cmd.split_opts();
     cmd.head == "rm" && (abbreviated(&opts, "--recursive") || short(&opts, 'r') || short(&opts, 'R'))
+}
+
+/// The switches of `robocopy` that delete: `/mir` and `/purge` what only the target has, `/move` and `/mov` the source.
+const ROBOCOPY_DELETES: [&str; 4] = ["mir", "purge", "move", "mov"];
+
+fn is_robocopy(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    name == "robocopy" || name == "robocopy.exe"
+}
+
+/// Whether the words hold a `robocopy` that deletes files. `/l` only lists what it would do. Git Bash makes a path of a switch
+/// with one slash, so it is written with two there (`//MIR`).
+fn robocopy_deletes<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
+    let switches: Vec<String> = words
+        .into_iter()
+        .skip_while(|word| !is_robocopy(word))
+        .filter(|word| word.starts_with('/'))
+        .map(|word| word.trim_start_matches('/').to_ascii_lowercase())
+        .collect();
+    let has = |switch: &str| switches.iter().any(|word| word == switch);
+    ROBOCOPY_DELETES.iter().any(|switch| has(switch)) && !has("l")
 }
 
 /// `powershell` and `pwsh`: a recursive `Remove-Item` in one statement of the script, or a script given encoded.
@@ -98,6 +123,10 @@ pub(super) fn powershell(args: &[String]) -> Check {
         words.iter().any(|w| PS_REMOVERS.contains(w)) && words.iter().any(recurse)
     });
     when(encoded || removes, "rm.powershell-recursive")?;
+    let copies = script
+        .split([';', '\n', '|', '&'])
+        .any(|statement| robocopy_deletes(statement.split(|c: char| c.is_whitespace() || "{}()\"'".contains(c))));
+    when(copies, "rm.robocopy-delete")?;
     let formats = script
         .split(|c: char| c.is_whitespace() || ";|&{}()\"'".contains(c))
         .any(|w| PS_FORMATTERS.contains(&w));
@@ -121,6 +150,8 @@ pub(super) fn cmd_script(args: &[String]) -> Option<String> {
 pub(super) fn cmd_exe(script: &str) -> Check {
     let script = script.replace('^', "").to_ascii_lowercase();
     for statement in script.split(['&', '|', '\n']) {
+        let words = statement.split(|c: char| c.is_whitespace() || "()@\"".contains(c));
+        when(robocopy_deletes(words), "rm.robocopy-delete")?;
         let mut remover = false;
         let mut format = false;
         for word in statement.split(|c: char| c.is_whitespace() || "()@\"',;=".contains(c)) {
@@ -152,8 +183,14 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
             blocked.next().map_or(Ok(()), Err)
         }
         "dd" => when(of_device, "dd.device-write"),
+        "tee" => when(to_device, "redirect.block-device"),
+        "cp" => when(pos.last().is_some_and(|t| is_device(t)), "redirect.block-device"),
         h if (h.starts_with("mk") && h.contains("fs")) || FORMATTERS.contains(&h) => when(to_device, "mkfs.device"),
         "shred" => Err("shred.target".into()),
+        head if is_robocopy(head) => {
+            let words = std::iter::once(head).chain(cmd.args.iter().map(String::as_str));
+            when(robocopy_deletes(words), "rm.robocopy-delete")
+        }
         _ => Ok(()),
     }
 }
@@ -164,14 +201,14 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>, vars: &secret::Known) -> Chec
 fn classify(target: &str, sh: &Shell<'_>, vars: &secret::Known) -> Option<Blocked> {
     let target = secret::expand(target, vars);
     let unknown = || Some("rm.recursive-force-dynamic-target".into());
-    for word in expand_braces(&target) {
-        let word = expand_home(&word, &sh.cx.home);
+    for written in expand_braces(&target) {
+        let word = expand_home(&written, &sh.cx.home);
         // A brace that is left is a placeholder (`xargs -I{}`), a `~` another user's home.
         if word.contains(['$', '`', '{']) || word.starts_with('~') {
             return unknown();
         }
         // Were `mktemp` to fail, `$d/*` would be `/*`.
-        let made = word.strip_prefix(MKTEMP).and_then(|rest| rest.strip_prefix('/'));
+        let made = written.strip_prefix(MKTEMP).and_then(|rest| rest.strip_prefix('/'));
         if made.is_some_and(|rest| rest.split('/').next().is_none_or(is_glob)) {
             return unknown();
         }
@@ -203,7 +240,10 @@ fn judge(p: &Path, sh: &Shell<'_>, doubtful: bool) -> Option<Blocked> {
             target: Some(probe.to_path_buf()),
             ..Blocked::from("rm.recursive-force-root-or-home")
         })
-    } else if TEMP_ROOTS.iter().any(|r| p.starts_with(r) && p != Path::new(r)) {
+    } else if TEMP_ROOTS.iter().any(|root| {
+        let folder = PathBuf::from(spidair_types::path::shell_path(root));
+        in_temp(p, Path::new(root), &folder, &sh.cx.home)
+    }) {
         None
     } else if sh.cx.cwd == sh.cx.home {
         Some("rm.recursive-force-home-cwd".into())
@@ -219,6 +259,13 @@ fn judge(p: &Path, sh: &Shell<'_>, doubtful: bool) -> Option<Blocked> {
         };
         p.components().any(hits_git).then(|| "rm.git-metadata".into())
     }
+}
+
+/// Whether `p` is something in `folder`, which the shell opens for the temp folder `root`. On Windows the two differ, and the
+/// user's `TEMP` can be their home or a folder above it: that is no temp folder.
+fn in_temp(p: &Path, root: &Path, folder: &Path, home: &Path) -> bool {
+    let own = folder == root || !home.starts_with(folder);
+    own && p.starts_with(folder) && p != folder
 }
 
 fn is_glob(name: &str) -> bool {
@@ -298,6 +345,13 @@ pub(super) fn certain(line: &Line) -> secret::Known {
         if let ([stage], true) = (&pipe[..], surely)
             && stage.words.iter().all(|w| is_assign(w))
         {
+            // `ARGS=(push --force)` is what `"${ARGS[@]}"` stands for.
+            if let ([word], [items]) = (&stage.words[..], &stage.arrays[..])
+                && let Some((name, _)) = word.split_once('=')
+                && is_named_once(name, &words)
+            {
+                vars.insert(format!("{name}[@]"), items.join(" "));
+            }
             let assigned = stage.words.iter().filter_map(|w| w.split_once('='));
             let certain = assigned.filter(|(name, _)| is_named_once(name, &words) && !is_used(name, &words[..before]));
             vars.extend(certain.map(|(name, value)| (name.to_owned(), known_value(value, &stage.subs).to_owned())));
@@ -391,7 +445,7 @@ pub(super) fn children<'a>(cmd: &Cmd<'a>) -> Result<Vec<Cmd<'a>>, Blocked> {
 }
 
 /// The words after the leading options (a `-` alone is one: `env - CMD` is `env -i CMD`).
-fn skip_opts(args: &[String], valued: Valued) -> &[String] {
+pub(super) fn skip_opts(args: &[String], valued: Valued) -> &[String] {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
         i += 1;
@@ -401,4 +455,34 @@ fn skip_opts(args: &[String], valued: Valued) -> &[String] {
         i += usize::from(valued.read(a).2);
     }
     args.get(i..).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temp_folder_that_holds_the_home_is_none() {
+        let (tmp, home) = (Path::new("/tmp"), Path::new("/c/Users/u"));
+        let elsewhere = Path::new("/c/Users/u/Temp");
+        for (p, folder, want) in [
+            ("/tmp/x", tmp, true),
+            ("/tmp", tmp, false),
+            ("/etc", tmp, false),
+            ("/c/Users/u/Temp/x", elsewhere, true),
+            ("/c/Users/u/Temp", elsewhere, false),
+            ("/c/Users/u/x", elsewhere, false),
+            ("/c/Users/u/x", home, false),
+            ("/c/work", Path::new("/c"), false),
+        ] {
+            assert_eq!(
+                in_temp(Path::new(p), tmp, folder, home),
+                want,
+                "{p} in {}",
+                folder.display()
+            );
+        }
+        // The folder of that name itself is one wherever the home is.
+        assert!(in_temp(Path::new("/tmp/x"), tmp, tmp, Path::new("/tmp/home")));
+    }
 }

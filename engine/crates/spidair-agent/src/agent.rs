@@ -72,8 +72,13 @@ pub(crate) struct State {
     /// The notices of sessions left behind, each with its session: they join that session's next request once it is in place
     /// again (see [`Agent::set_session_id`]).
     left_riders: Vec<(Option<String>, Message)>,
+    /// What the user's own commands (`!command`) gave while a run was active: they go in front of the user's next message, or
+    /// join the conversation when the run ends (see [`Agent::tell_with_next`]).
+    beside: Vec<Message>,
     /// Finished job results waiting for the next batch boundary.
     pub(crate) deliveries: Vec<Message>,
+    /// How many callers wait in [`Agent::take_over`]: a run that ends then starts no next one.
+    taking: u32,
     /// Results of jobs that another session started (see [`Agent::deliver_owed`]).
     pub(crate) owed: Vec<Owed>,
     /// Cancel token of the running run; `None` when idle.
@@ -180,11 +185,29 @@ impl State {
         }
     }
 
+    /// Writes what waited for the user's next message into the conversation: the run is over and no message took it.
+    fn write_beside(&mut self) {
+        for message in std::mem::take(&mut self.beside) {
+            self.add_message(message);
+        }
+    }
+
+    /// `next`, with what waits for the user's next message in front when `next` holds one.
+    fn with_beside(&mut self, next: Vec<Message>) -> Vec<Message> {
+        if !next.iter().any(|m| matches!(m, Message::User(_))) {
+            return next;
+        }
+        let mut all = std::mem::take(&mut self.beside);
+        all.extend(next);
+        all
+    }
+
     /// Steering messages and job results to add before the next request.
     pub(crate) fn take_steering(&mut self) -> Vec<Message> {
         let queued = !self.steering.is_empty();
         let steering = self.steering.drain(..).collect();
-        let mut next = lazy::announced(&self.cfg, steering);
+        let steering = lazy::announced(&self.cfg, steering);
+        let mut next = self.with_beside(steering);
         if queued {
             self.emit_queues();
         }
@@ -253,6 +276,22 @@ pub(crate) struct Inner {
 /// What a run awaits before its first model request (see [`Agent::set_request_barrier`]).
 pub type RequestBarrier = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Counts one caller of [`Agent::take_over`] while it waits, also when its future is dropped.
+struct Taking<'a>(&'a Agent);
+
+impl<'a> Taking<'a> {
+    fn new(agent: &'a Agent) -> Self {
+        agent.lock().taking += 1;
+        Self(agent)
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().taking -= 1;
+    }
+}
+
 /// The agent, kept idle while its conversation is replaced (see [`Agent::take_over`]). Dropped, it goes on: with the results
 /// the conversation now in place is owed, and with what asked for a run meanwhile.
 #[must_use = "the agent is only kept idle while this is held"]
@@ -293,11 +332,13 @@ impl Agent {
             messages: Vec::new(),
             steering: VecDeque::new(),
             riders: Vec::new(),
+            beside: Vec::new(),
             left_riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
             input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
             deliveries: Vec::new(),
+            taking: 0,
             owed: Vec::new(),
             run: None,
             tool_batch: None,
@@ -559,6 +600,20 @@ impl Agent {
         }
     }
 
+    /// Adds `message` to the conversation for the user's next message to go with, and never starts or lengthens a run: what a
+    /// command the user ran themselves gave (`!command`). Idle, it joins now, as [`Agent::tell`] does. While a run is active it
+    /// waits, so the model does not read it in the middle of its work: it goes in front of the next message the user sends
+    /// into that run, else it joins when the run ends (Pi's `_flushPendingBashMessages`). Only ever at the end of the
+    /// conversation, so the cached prefix stays.
+    pub fn tell_with_next(&self, message: impl Into<Message>) {
+        let mut st = self.lock();
+        if st.run.is_some() {
+            st.beside.push(message.into());
+        } else {
+            st.add_message(message.into());
+        }
+    }
+
     /// Queues `message` for when the agent would stop (Pi's `followUp`). Only queues: it never starts a run. A
     /// queued follow-up waits for the next run when the agent is idle.
     pub fn follow_up(&self, message: impl Into<Message>) {
@@ -634,6 +689,9 @@ impl Agent {
     /// other. What comes in meanwhile waits, and a prompt or a job's result starts a run then. Must not be called, nor
     /// [`Agent::compact`] or [`Agent::wait_idle`], by who holds it.
     pub async fn take_over(&self) -> Held {
+        // Counted while this waits: what is queued, or a job that ends meanwhile, would else start a run in the
+        // conversation that is about to be left, and be waited for to its end.
+        let _waits = Taking::new(self);
         while !self.take_or_cancel() {
             self.wait_idle().await;
         }
@@ -701,7 +759,8 @@ impl Agent {
             st.emit_queues();
             log_queues("follow-up delivered at run end", st.steering.len(), st.follow_up.len());
             st.run_start();
-            next = lazy::announced(&st.cfg, vec![message]);
+            let message = lazy::announced(&st.cfg, vec![message]);
+            next = st.with_beside(message);
         } else if steering_waiting > 0 && !next.is_empty() {
             log_queues("steer delivered at run end", st.steering.len(), st.follow_up.len());
         }
@@ -796,6 +855,7 @@ impl Agent {
         if st.stop_after_turn == StopAfterTurn::Asked {
             st.stop_after_turn = StopAfterTurn::No;
         }
+        st.write_beside();
         self.inner.busy.send_replace(false);
         st.emit(&AgentEvent::AgentEnd {
             messages: added.to_vec(),
@@ -926,7 +986,9 @@ impl Agent {
     /// operator.
     pub fn work_pending(&self) -> bool {
         let st = self.lock();
-        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(|j| j.info.status == JobStatus::Running)
+        // A job of another session starts nothing here: its result waits for that session.
+        let brings_a_run = |job| crate::jobs::reports_here(&st, job);
+        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(brings_a_run)
     }
 
     /// Esc: aborts the run and, once it has ended, sends the queued messages (steering, then follow-ups) as the message of
@@ -995,6 +1057,11 @@ impl Agent {
     /// The conversation so far.
     pub fn messages(&self) -> Vec<Message> {
         self.lock().messages.clone()
+    }
+
+    /// What `read` makes of the conversation so far, read under the lock: for a question that needs no copy of it.
+    pub fn read_messages<R>(&self, read: impl FnOnce(&[Message]) -> R) -> R {
+        read(&self.lock().messages)
     }
 
     /// The `details` of the newest tool result of `tool`, with the id of the call that produced it: read and cloned
@@ -1083,8 +1150,9 @@ impl Agent {
     /// Makes the agent idle after a compaction or a [`Held`], and starts the run that was asked for meanwhile.
     fn release(&self, st: &mut State) {
         st.run = None;
+        st.write_beside();
         self.inner.busy.send_replace(false);
-        if std::mem::take(&mut st.run_wanted) {
+        if std::mem::take(&mut st.run_wanted) && st.taking == 0 {
             self.start_queued_in(st);
         }
     }
@@ -1220,7 +1288,7 @@ impl Agent {
     }
 
     /// Sets the chosen thinking level. It does not change the request effort: a model that cannot change its effort
-    /// mid-session refuses the change or asks first (see `spidair_rpc::fixed_effort_refusal`), and the effort changes at
+    /// mid-session refuses the change or asks first (see `spidair_rpc::level_refusal`), and the effort changes at
     /// the next compaction (see [`Agent::request_thinking`]).
     pub fn set_thinking(&self, thinking: ThinkingLevel) {
         self.set_thinking_as(thinking, thinking);
@@ -1244,9 +1312,12 @@ impl Agent {
         }
         st.cfg.thinking = level;
         st.chosen_thinking = None;
-        if level != before
-            && st.request_thinking.is_some()
-            && spidair_provider::keeps_cache_on_level_change(&st.cfg.model)
+        // The markers of a model that takes them carry the level: only thinking on or off is fixed there.
+        let model = &st.cfg.model;
+        let follows = st.request_thinking.is_some_and(|effort| {
+            spidair_provider::crosses_off(effort, level) || !spidair_provider::takes_mid_convo_effort(model)
+        });
+        if level != before && follows && !spidair_provider::rereads_the_cache(model, st.request_thinking, before, level)
         {
             st.request_thinking = Some(level);
         }
@@ -1294,13 +1365,16 @@ impl Agent {
             return;
         }
         let before = std::mem::replace(&mut st.cfg.session_id, id);
+        // A resume waiting for a usage limit belongs to the conversation that hit it, not to the one that takes its place.
+        usage_wait::on_input(st);
         let waiting = std::mem::take(&mut st.deliveries);
         st.owed.extend(waiting.into_iter().map(|message| Owed {
             session: before.clone(),
             message,
             told: false,
         }));
-        let riders = std::mem::take(&mut st.riders);
+        let mut riders = std::mem::take(&mut st.riders);
+        riders.append(&mut st.beside);
         let mut left = std::mem::take(&mut st.left_riders);
         left.extend(riders.into_iter().map(|message| (before.clone(), message)));
         let (back, left) = left

@@ -22,28 +22,55 @@ const CLASHES: &[&str] = &[
     "Alt+\\ (side panel) is rebindable as app.sidePanel.toggle in keybindings.json.",
 ];
 
+/// What the prompt reads in the text itself.
+const PROMPT: &[(&str, &str)] = &[
+    ("/", "Commands"),
+    ("@", "Files and folders of the project: Tab or Enter takes one"),
+    (
+        "!command",
+        "Run it in your shell here; its output goes with your next message (Esc stops it)",
+    ),
+    ("!!command", "The same, and the model is not told"),
+    (
+        "\\! or \\/name",
+        "The text as it is, for a message that starts with one of these",
+    ),
+];
+
 fn run(_args: &str, _data: &CommandData) -> CommandOutcome {
     CommandOutcome::Notice(listing())
+}
+
+/// The keys as the list shows them; an action without a key says so (it takes one in `keybindings.json`).
+fn keys_text(keys: &[&str]) -> String {
+    if keys.is_empty() {
+        "no key set".to_owned()
+    } else {
+        keys.join(" / ")
+    }
 }
 
 /// The title and one line per binding: its keys (the defaults, `/`-separated) and its description.
 fn listing() -> String {
     let table = TABLE
         .iter()
-        .map(|row| format!("{:<24}{}", row.keys.join(" / "), row.description));
+        .map(|row| format!("{:<24}{}", keys_text(row.keys), row.description));
     let panel = PANEL.iter().map(|row| {
         let scope = match row.context {
             PanelContext::Column => "side panel shown",
             PanelContext::Focused => "side panel focused",
             PanelContext::Diagrams => "Diagrams tab focused",
             PanelContext::Git => "Git tab focused",
-            PanelContext::Notes => "Notes tab focused",
+            PanelContext::Todo => "Todo tab focused",
             PanelContext::Browser => "browser tab shown",
             PanelContext::Agents => "Agents tab focused",
         };
         format!("{:<24}{} ({scope})", row.keys.join(" / "), row.description)
     });
-    let rows = table.chain(panel);
+    let prompt = PROMPT
+        .iter()
+        .map(|(typed, does)| format!("{typed:<24}{does} (in the prompt)"));
+    let rows = table.chain(panel).chain(prompt);
     std::iter::once("Keyboard shortcuts".to_owned())
         .chain(rows)
         .chain(CLASHES.iter().map(|&line| line.to_owned()))
@@ -61,9 +88,9 @@ mod tests {
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("Keyboard shortcuts"));
         let rows: Vec<&str> = lines.collect();
-        assert_eq!(rows.len(), TABLE.len() + PANEL.len() + CLASHES.len());
+        assert_eq!(rows.len(), TABLE.len() + PANEL.len() + PROMPT.len() + CLASHES.len());
         for (line, row) in rows.iter().zip(TABLE) {
-            assert!(line.starts_with(&format!("{:<24}", row.keys.join(" / "))), "{line}");
+            assert!(line.starts_with(&format!("{:<24}", keys_text(row.keys))), "{line}");
             assert!(line.ends_with(row.description), "{line}");
         }
     }
@@ -94,5 +121,17 @@ mod tests {
         assert!(tail.iter().any(|l| l.contains("GNOME Terminal")), "{tail:?}");
         assert!(tail.iter().any(|l| l.contains("Windows Terminal")), "{tail:?}");
         assert!(tail.iter().any(|l| l.contains("app.sidePanel.toggle")), "{tail:?}");
+    }
+
+    #[test]
+    fn lists_what_the_prompt_reads_in_the_text() {
+        let text = listing();
+        for (typed, does) in PROMPT {
+            let row = format!("{typed:<24}{does}");
+            assert!(
+                text.lines().any(|line| line.starts_with(&row)),
+                "{typed} missing from {text}"
+            );
+        }
     }
 }

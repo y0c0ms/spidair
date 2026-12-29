@@ -291,6 +291,11 @@ impl spidair_rpc::Host for RpcHost {
         changed
     }
 
+    fn expect_rewrite(&self) {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.stats.forget_previous();
+    }
+
     fn provider_for(&self, model: &Model) -> Result<Arc<dyn Provider>, String> {
         let auth = self.config.auth_for(&model.provider).map_err(|e| e.to_string())?;
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner).clone();

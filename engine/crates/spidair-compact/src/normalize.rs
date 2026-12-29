@@ -218,7 +218,8 @@ fn exit_in(text: &str) -> Option<i64> {
 
 /// `text` without the workspace brief the engine appended to it (`spidair_brief::add_brief`). The files in it are not the
 /// user's words: a "never" in one of them would become a standing instruction.
-fn without_brief(text: &str) -> Cow<'_, str> {
+#[must_use]
+pub fn without_brief(text: &str) -> Cow<'_, str> {
     // From the first opening to the last end: a file in the brief may hold either.
     let around = text.split_once("\n\n<workspace>").and_then(|(own, rest)| {
         let (_, after) = rest.rsplit_once("\n</workspace>")?;
@@ -236,7 +237,8 @@ fn clean_user(text: &str) -> Option<String> {
     {
         return None;
     }
-    let mut out = text.into_owned();
+    // Voice mode's notes hold while the message stands: in a summary they would be an instruction for good.
+    let mut out = spidair_types::without_voice_notes(&text);
     for tag in NOISE_TAGS {
         out = replace_tags(&out, tag, |_| String::new());
     }

@@ -5,6 +5,8 @@ mod client;
 #[cfg(unix)]
 mod install;
 #[cfg(unix)]
+mod local;
+#[cfg(unix)]
 mod release_key_cli;
 mod server;
 mod verify;

@@ -1,8 +1,8 @@
 //! `spidair update` and the terminal UI's `/update`: the release install under `~/.local/lib/spidair`.
 //!
-//! The engine never updates itself from a checkout: a development build (`target/release/spidair`) is told to run
-//! `engine/tools/install.sh` first, and only a binary under `~/.local/lib/spidair` is replaced. [`spidair_update`] does
-//! the work; this module is the command line's and the terminal's wording.
+//! Only the layout under `~/.local/lib/spidair` is updated. A spidair that runs from anywhere else (a checkout's build, a
+//! program copied by hand) is told why, and that `spidair install` sets the layout up (`cmd_install`). [`spidair_update`]
+//! does the work; this module is the command line's and the terminal's wording.
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
@@ -30,7 +30,7 @@ pub(crate) fn run(args: &UpdateArgs) -> ExitCode {
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("spidair update: {error}");
+            eprintln!("spidair update: {}", explain(&error));
             ExitCode::FAILURE
         }
     }
@@ -50,7 +50,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
         println!("restart spidair to run {to}");
         return Ok(ExitCode::SUCCESS);
     }
-    // A checkout's binary is told how to get a release install before any network request.
+    // A spidair outside the layout is told how to install itself before any network request.
     if !args.check {
         require_managed(layout, &config)?;
     }
@@ -94,25 +94,69 @@ fn settings_update() -> Result<serde_json::Value, UpdateError> {
     Ok(settings.update)
 }
 
-/// A checkout's binary is not a release install: it says how to get one instead of replacing itself.
-fn require_managed(layout: &Layout, config: &UpdateConfig) -> Result<(), UpdateError> {
+/// Why this spidair cannot be updated or rolled back, or `None` when it can.
+fn refusal(layout: &Layout, config: &UpdateConfig) -> Result<Option<String>, UpdateError> {
     let exe = std::env::current_exe().map_err(UpdateError::Io)?;
-    if layout.is_managed(&exe) {
-        return Ok(());
-    }
-    Err(UpdateError::Refused(dev_build_text(&exe, layout, config)))
+    refusal_of(&exe, layout, config)
 }
 
-/// The refusal of a development build. The installer is named by its URL at this version's tag (the public copy), never
-/// by a path: a path would be the one of the machine that built the binary (CI's workspace, on the release).
-fn dev_build_text(exe: &Path, layout: &Layout, config: &UpdateConfig) -> String {
+/// [`refusal`] for the program `exe`: it has to run from the layout, and nothing else may lie where the `current` link
+/// belongs. A link that is only missing is no reason: the update makes it.
+fn refusal_of(exe: &Path, layout: &Layout, config: &UpdateConfig) -> Result<Option<String>, UpdateError> {
+    let link_can_be_made = || Ok::<_, UpdateError>(layout.current()?.is_some() || !layout.current_link().exists());
+    if layout.is_managed(exe) && link_can_be_made()? {
+        return Ok(None);
+    }
+    let dev = crate::build_identity::is_dev_build();
+    Ok(Some(refusal_text(exe, layout, config, dev)))
+}
+
+fn require_managed(layout: &Layout, config: &UpdateConfig) -> Result<(), UpdateError> {
+    refusal(layout, config)?.map_or(Ok(()), |text| Err(UpdateError::Refused(text)))
+}
+
+/// The refusal: what is wrong, and the command that puts it right, on a line of its own. The command is for the program's
+/// own folder, so it is the same in cmd and PowerShell, with or without a space in the path. Short: `/update` shows it in
+/// a dialog of ten rows.
+fn refusal_text(exe: &Path, layout: &Layout, config: &UpdateConfig, dev: bool) -> String {
+    let folder = exe.parent().unwrap_or(exe).display();
+    let install = crate::cmd_install::COMMAND;
+    if layout.is_managed(exe) {
+        return format!(
+            "Nothing was changed: something else is in the place of the link to the active version.\n  its place: \
+             {}\nTo put that right, run this in a terminal in {folder}:\n  {install}",
+            layout.current_link().display()
+        );
+    }
+    if dev {
+        return format!(
+            "Nothing was changed: this spidair is a development build, which no release updates.\n  it runs from: \
+             {folder}\nTo get a release, download its archive from {}, unpack it, and run this in a terminal in its \
+             folder:\n  {install}",
+            config.releases_page()
+        );
+    }
     format!(
-        "this spidair is a development build ({}), and /update only replaces a release install under {}.\n\
-         Run the installer once ({}), then use the installed spidair.",
-        exe.display(),
-        layout.root().display(),
-        config.install_script_url(&spidair_update::running_version())
+        "Nothing was changed: this spidair was put in its folder by hand, so there is no install to update.\n  it runs \
+         from: {folder}\nTo make an install of the files you have (no download, no admin rights), run this in a terminal \
+         in that folder:\n  {install}\nSettings, keys and sessions stay as they are."
     )
+}
+
+/// The error in words, with a way on when the network refuses the download.
+fn explain(error: &UpdateError) -> String {
+    match error {
+        UpdateError::Http {
+            status: 403 | 407 | 451,
+            ..
+        } => format!(
+            "{error}\nThe server, or a filter of this network, refuses this download; nothing was changed. On a company \
+             network, ask IT to allow it. A release archive that you may download is installed with `{}` in its unpacked \
+             folder.",
+            crate::cmd_install::COMMAND
+        ),
+        _ => error.to_string(),
+    }
 }
 
 /// The release and its notes: `latest` is the newest stable one; `target` is the version `--to` named (which can be
@@ -186,7 +230,7 @@ pub(crate) fn spawn_tui(ui: UnboundedSender<UiRequest>, agent_dir: &Path, args: 
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
-            notify(&ui, &format!("update: {error}"), Level::Error);
+            tell_failure(&ui, &explain(&error));
         }
     });
 }
@@ -320,14 +364,27 @@ async fn show_available(
     Ok(())
 }
 
-/// Whether this binary is a release install; a checkout's binary is told how to get one and the command stops there.
+/// Whether this binary can be updated; one that cannot is told why and how to change that, and the command stops there.
 fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout, config: &UpdateConfig) -> Result<bool, UpdateError> {
-    let exe = std::env::current_exe().map_err(UpdateError::Io)?;
-    if layout.is_managed(&exe) {
-        return Ok(true);
+    let refused = refusal(layout, config)?;
+    if let Some(text) = &refused {
+        tell_failure(ui, text);
     }
-    notify(ui, &dev_build_text(&exe, layout, config), Level::Error);
-    Ok(false)
+    Ok(refused.is_none())
+}
+
+/// Why an update did not happen: one line is a notice; a text with steps to take is a dialog, because a notice joins the
+/// lines, is cut after a few of them and fades.
+fn tell_failure(ui: &UnboundedSender<UiRequest>, text: &str) {
+    if text.contains('\n') {
+        ui.send(UiRequest::Report {
+            title: "spidair was not updated".to_owned(),
+            lines: text.lines().map(str::to_owned).collect(),
+        })
+        .ok();
+    } else {
+        notify(ui, &format!("update: {text}"), Level::Error);
+    }
 }
 
 /// Tells the Settings tab which newer release its button installs (`None`: the button checks again).
@@ -350,24 +407,88 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_refusal_names_the_installer_by_its_url_at_this_version_not_a_build_path() {
+    fn the_refusal_says_why_and_names_the_install_command() {
         let layout = Layout::for_home(Path::new("/home/user"));
-        let text = dev_build_text(
-            Path::new("/repo/engine/target/release/spidair"),
-            &layout,
-            &UpdateConfig::github(),
-        );
-        let url = format!(
-            "https://github.com/y0c0ms/spidair/blob/v{}/engine/tools/install.sh",
-            spidair_update::RUNNING_VERSION
-        );
-        assert!(text.contains(&url), "{text}");
+        let exe = Path::new("/opt/my tools/spidair");
+        let hand = refusal_text(exe, &layout, &UpdateConfig::github(), false);
+        for part in [
+            "Nothing was changed",
+            "by hand",
+            "it runs from: /opt/my tools\n",
+            &format!("\n  {}\n", crate::cmd_install::COMMAND),
+            "Settings, keys and sessions stay",
+        ] {
+            assert!(hand.contains(part), "{part:?} in {hand}");
+        }
         assert!(
-            text.contains("development build") && text.contains("then use the installed spidair"),
+            !hand.contains("development build") && !hand.contains("install.sh"),
+            "{hand}"
+        );
+        // A checkout's build is no release: it is sent to one, not told to install itself.
+        let dev = refusal_text(exe, &layout, &UpdateConfig::github(), true);
+        assert!(
+            dev.contains("development build") && dev.contains("https://github.com/y0c0ms/spidair/releases"),
+            "{dev}"
+        );
+        assert!(dev.contains(crate::cmd_install::COMMAND), "{dev}");
+        // In the layout, but with a folder in the place of `current`.
+        let inside = layout.binary(&Version::new(0, 2, 13));
+        let broken = refusal_text(&inside, &layout, &UpdateConfig::github(), true);
+        let link = layout.current_link().display().to_string();
+        assert!(broken.contains(&link) && broken.contains("something else"), "{broken}");
+        assert!(broken.contains(crate::cmd_install::COMMAND), "{broken}");
+        // The path of the machine that built this binary is never named (CI's workspace, on a release build).
+        assert!(!dev.contains(env!("CARGO_MANIFEST_DIR")), "{dev}");
+    }
+
+    #[test]
+    fn only_an_install_that_an_update_can_replace_is_not_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        let version = Version::new(0, 1, 0);
+        let exe = layout.binary(&version);
+        std::fs::create_dir_all(layout.version_dir(&version)).unwrap();
+        std::fs::write(&exe, "x").unwrap();
+        let refused = |exe: &Path| refusal_of(exe, &layout, &UpdateConfig::github()).unwrap().is_some();
+        // A crash in the middle of a swap leaves no link: the update makes it again.
+        assert!(!refused(&exe), "a missing link");
+        layout.swap_to(&version).unwrap();
+        assert!(!refused(&exe), "a whole install");
+        assert!(
+            refused(&home.path().join("Downloads/spidair")),
+            "a program put there by hand"
+        );
+        // An install laid out by hand: a real folder in the place of the link.
+        let other = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(other.path());
+        std::fs::create_dir_all(layout.current_link()).unwrap();
+        let inside = layout.current_link().join("spidair");
+        assert!(refusal_of(&inside, &layout, &UpdateConfig::github()).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failure_of_one_line_is_a_notice() {
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tell_failure(&ui, "network: no route");
+        let Some(UiRequest::Notify { text, level }) = rx.try_recv().ok() else {
+            panic!("a notice")
+        };
+        assert_eq!((text.as_str(), level), ("update: network: no route", Level::Error));
+    }
+
+    #[test]
+    fn a_download_that_a_filter_refuses_is_explained_and_other_errors_are_not() {
+        let refused = |status| UpdateError::Http {
+            status,
+            url: "https://github.com/x".to_owned(),
+        };
+        let text = explain(&refused(403));
+        assert!(text.starts_with("http 403 from https://github.com/x\n"), "{text}");
+        assert!(
+            text.contains("ask IT") && text.contains(crate::cmd_install::COMMAND),
             "{text}"
         );
-        // The path of the machine that built this binary is never named (CI's workspace, on a release build).
-        assert!(!text.contains(env!("CARGO_MANIFEST_DIR")), "{text}");
+        assert_eq!(explain(&refused(500)), "http 500 from https://github.com/x");
     }
 
     #[test]
@@ -459,6 +580,14 @@ mod tests {
             panic!("a notice")
         };
         (text, level)
+    }
+
+    /// The dialog of a refusal, in which the command can be read whole.
+    async fn report_of(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (String, Vec<String>) {
+        let Some(UiRequest::Report { title, lines }) = rx.recv().await else {
+            panic!("a dialog")
+        };
+        (title, lines)
     }
 
     fn seen_as(request: UiRequest) -> String {
@@ -725,7 +854,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_checkout_refuses_to_install_or_roll_back_and_names_the_installer() {
+    async fn a_checkout_refuses_to_install_or_roll_back_and_names_the_install_command() {
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
@@ -734,7 +863,7 @@ mod tests {
             panic!("a refusal: {install:?}")
         };
         assert!(
-            message.contains("development build") && message.contains("install.sh"),
+            message.contains("development build") && message.contains(crate::cmd_install::COMMAND),
             "{message}"
         );
 
@@ -810,9 +939,11 @@ mod tests {
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for action in ["rollback", ""] {
             run_tui(&ui, source(&server), &layout, action, None).await.unwrap();
-            let (text, level) = notice_of(&mut rx).await;
-            assert_eq!(level, Level::Error);
-            assert!(text.contains("development build"), "{action}: {text}");
+            let (title, lines) = report_of(&mut rx).await;
+            assert_eq!(title, "spidair was not updated");
+            assert!(lines[0].contains("development build"), "{action}: {lines:?}");
+            let command = format!("  {}", crate::cmd_install::COMMAND);
+            assert!(lines.contains(&command), "on a line of its own: {lines:?}");
         }
         run_tui(&ui, source(&server), &layout, "bogus", None).await.unwrap();
         let (text, level) = notice_of(&mut rx).await;

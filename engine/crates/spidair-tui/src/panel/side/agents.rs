@@ -152,17 +152,20 @@ impl SideView for AgentsView {
     fn on_key(&mut self, key: KeyEvent) -> bool {
         // `j`/`k` are plain letters: a Ctrl or Alt chord is not the panel's.
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // A key the tab names stays the tab's also where it does nothing (`k` on the first row, Enter with no runs): a
+        // refused one is typed into the prompt, and Enter sends it.
         match key.code {
-            KeyCode::Up => self.runs.select_row_by(-1),
-            KeyCode::Down => self.runs.select_row_by(1),
-            KeyCode::Char('k') if plain => self.runs.select_row_by(-1),
-            KeyCode::Char('j') if plain => self.runs.select_row_by(1),
-            KeyCode::Enter => self.open_selected(),
-            KeyCode::Char(' ') => self.runs.toggle_selected(),
+            KeyCode::Up => _ = self.runs.select_row_by(-1),
+            KeyCode::Down => _ = self.runs.select_row_by(1),
+            KeyCode::Char('k') if plain => _ = self.runs.select_row_by(-1),
+            KeyCode::Char('j') if plain => _ = self.runs.select_row_by(1),
+            KeyCode::Enter => _ = self.open_selected(),
+            KeyCode::Char(' ') => _ = self.runs.toggle_selected(),
             // `o`: the same as Enter, for the operator who learned it first.
-            KeyCode::Char('o') if plain => self.open_selected(),
-            _ => false,
+            KeyCode::Char('o') if plain => _ = self.open_selected(),
+            _ => return false,
         }
+        true
     }
 
     fn take_request(&mut self) -> Option<ViewRequest> {
@@ -342,12 +345,18 @@ mod tests {
         assert_eq!(view(&mut p).runs.selected(), Some("run-b"));
         assert!(p.handle_key(key(KeyCode::Up)));
         assert_eq!(view(&mut p).runs.selected(), Some("run-a"));
-        assert!(!p.handle_key(key(KeyCode::Up)), "no row above the first");
+        assert!(
+            p.handle_key(key(KeyCode::Up)),
+            "no row above the first, and the key stays the tab's"
+        );
         assert_eq!(view(&mut p).runs.selected(), Some("run-a"));
         assert!(p.handle_key(key(KeyCode::Down)));
         assert!(p.handle_key(key(KeyCode::Down)));
         assert_eq!(view(&mut p).runs.selected(), Some("run-c"));
-        assert!(!p.handle_key(key(KeyCode::Down)), "no row below the last");
+        assert!(
+            p.handle_key(key(KeyCode::Down)),
+            "no row below the last, the key the tab's"
+        );
     }
 
     #[test]
@@ -365,11 +374,14 @@ mod tests {
         assert_eq!(view(&mut p).runs.selected(), Some("run-b"));
         assert!(p.handle_key(key(KeyCode::Char('k'))));
         assert_eq!(view(&mut p).runs.selected(), Some("run-a"));
-        assert!(!p.handle_key(key(KeyCode::Char('k'))), "clamped at the first row");
+        assert!(
+            p.handle_key(key(KeyCode::Char('k'))),
+            "clamped at the first row, the key the tab's"
+        );
         assert!(p.handle_key(key(KeyCode::Char('j'))));
         assert!(p.handle_key(key(KeyCode::Char('j'))));
         assert_eq!(view(&mut p).runs.selected(), Some("run-c"));
-        assert!(!p.handle_key(key(KeyCode::Char('j'))), "clamped at the last row");
+        assert!(p.handle_key(key(KeyCode::Char('j'))), "clamped at the last row");
         let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
         assert!(!p.handle_key(ctrl_j), "a Ctrl chord is not a move");
         assert_eq!(view(&mut p).runs.selected(), Some("run-c"));
@@ -450,7 +462,10 @@ mod tests {
                 label: "task of run-c".into(),
             })
         );
-        assert!(!p.handle_key(key(KeyCode::Char(' '))), "a leaf has nothing to fold");
+        assert!(
+            p.handle_key(key(KeyCode::Char(' '))),
+            "a leaf has nothing to fold, the key the tab's"
+        );
     }
 
     #[test]
@@ -595,5 +610,29 @@ mod tests {
         let _ = view.tick(now + Duration::from_secs(2), true);
         assert!(!view.tick(now + Duration::from_secs(3), true), "no run is running");
         assert_eq!(view.next_deadline(now + Duration::from_secs(3), true), None);
+    }
+
+    /// A key the tab names is the tab's also where it has nothing to do: refused, it would be typed into the prompt.
+    #[test]
+    fn a_key_of_the_tab_that_moves_nothing_is_still_the_tabs() {
+        let mut view = AgentsView::new();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Char('k'),
+            KeyCode::Char('j'),
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('o'),
+        ] {
+            assert!(view.on_key(KeyEvent::new(code, KeyModifiers::NONE)), "{code:?}");
+        }
+        assert!(!view.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        for chord in ['j', 'k', 'o'] {
+            assert!(
+                !view.on_key(KeyEvent::new(KeyCode::Char(chord), KeyModifiers::CONTROL)),
+                "{chord}"
+            );
+        }
     }
 }
