@@ -121,13 +121,20 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    /// Whether the mic hears what the sink plays, so an echo canceller goes between them.
-    pub(crate) fn needs_canceller(&self, unknown_is_headphones: bool) -> bool {
+    /// Whether the mic may hear what the sink plays, so an echo canceller goes between them.
+    pub(crate) fn needs_canceller(&self) -> bool {
+        self.sink.is_some() && self.kind != Kind::Headphones
+    }
+
+    /// Whether the mic is taken not to hear the sink with no canceller between them. The setting for headphones
+    /// (`unknown_is_headphones`) speaks only for a sink that does not say what it is: on the operator's line out it had
+    /// the reply interrupt itself (2026-12-27).
+    pub(crate) fn is_out_of_hearing(&self, unknown_is_headphones: bool) -> bool {
         self.sink.is_some()
             && match self.kind {
-                Kind::Speakers => true,
-                Kind::Headphones => false,
-                Kind::Unknown => !unknown_is_headphones,
+                Kind::Speakers => false,
+                Kind::Headphones => true,
+                Kind::Unknown => unknown_is_headphones,
             }
     }
 }
@@ -345,10 +352,10 @@ mod tests {
         let both = vec![phones, speakers];
         let on = resolve(&snapshot("phones", both.clone()), None, None, None);
         assert_eq!((on.sink.as_deref(), on.kind), (Some("phones"), Kind::Headphones));
-        assert!(!on.needs_canceller(false));
+        assert!(!on.needs_canceller() && on.is_out_of_hearing(false));
         let off = resolve(&snapshot("speakers", both), None, None, Some(&on));
         assert_eq!((off.sink.as_deref(), off.kind), (Some("speakers"), Kind::Speakers));
-        assert!(off.needs_canceller(false));
+        assert!(off.needs_canceller() && !off.is_out_of_hearing(true));
         assert_eq!(off.source.as_deref(), Some("mic"));
     }
 
@@ -374,7 +381,10 @@ mod tests {
             (None, "The phones"),
             "no switch to the default, and the device keeps its name in the message"
         );
-        assert!(!gone.needs_canceller(false), "nothing plays: nothing to cancel");
+        assert!(
+            !gone.needs_canceller() && !gone.is_out_of_hearing(true),
+            "nothing plays: nothing to cancel"
+        );
         let again = resolve(
             &snapshot("speakers", vec![speakers.clone()]),
             Some("phones"),
@@ -406,10 +416,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_sink_is_cancelled_unless_the_setting_says_headphones() {
+    fn an_unknown_sink_is_cancelled_and_the_setting_only_speaks_for_it_without_a_canceller() {
         let route = resolve(&snapshot("v", vec![sink(r#"{"name":"v"}"#)]), None, None, None);
-        assert!(route.needs_canceller(false));
-        assert!(!route.needs_canceller(true));
+        assert!(route.needs_canceller());
+        assert!(!route.is_out_of_hearing(false));
+        assert!(route.is_out_of_hearing(true));
     }
 
     #[test]

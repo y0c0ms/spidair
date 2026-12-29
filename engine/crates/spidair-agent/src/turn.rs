@@ -287,7 +287,16 @@ fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
 ///
 /// The level is chosen and fixed as one step: a level set while the hooks map the one before is taken instead of it, so a
 /// change that was accepted (see [`Agent::change_thinking`]) is in the request, or is told that it came too late.
+///
+/// Thinking is not turned on or off between the calls of a tool loop: the API refuses a request with thinking whose last
+/// answer has a tool call and no thinking. Such a change waits for the first request after the loop.
 fn request_effort(agent: &Agent) -> ThinkingLevel {
+    let level = fixed_effort(agent);
+    agent.with(|st| effort::loop_effort(&st.cfg.model, &st.messages, level).unwrap_or(level))
+}
+
+/// [`request_effort`] without the tool loop in hand.
+fn fixed_effort(agent: &Agent) -> ThinkingLevel {
     loop {
         let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
             (

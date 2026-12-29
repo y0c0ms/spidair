@@ -75,7 +75,14 @@ pub(crate) fn tree_of(text: &str) -> Read<Tree> {
         None => ControlFlow::Break(()),
     };
     let options = ParseOptions::new().progress_callback(&mut in_time);
-    let mut input = |at: usize, _| text.as_bytes().get(at..).unwrap_or_default();
+    // A character outside ASCII is a part of a word to bash, whatever it is. The scanner of the parser asks `isdigit` about it, which
+    // on Linux looks far behind the end of a table: `{` in front of an icon (U+F05A9) ended the program. So the parser gets a control
+    // character for each byte of it, a part of a word too, and the walk takes every text from `text` itself.
+    let plain: Vec<u8> = text
+        .bytes()
+        .map(|byte| if byte.is_ascii() { byte } else { 1 })
+        .collect();
+    let mut input = |at: usize, _| plain.get(at..).unwrap_or_default();
     let tree = parser.parse_with_options(&mut input, None, Some(options));
     tree.map_or_else(|| refuse("a text that takes too long to read"), Ok)
 }

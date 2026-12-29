@@ -10,6 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::plan::PlanRequest;
 use super::plan_tab::{self, PlanKey};
 use super::{App, AppCommand, QUIT_WINDOW, Reply, is_program_notice};
+use crate::clipboard_paste::image_mime;
 use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
@@ -54,6 +55,7 @@ impl App {
         if !self.voice.strip.is_on() {
             self.voice.strip.clear_notice();
         }
+        self.voice.hold.clear_message();
         // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
         // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
         // With a question in front the shell does not have the keys, and Ctrl+C is the app's again.
@@ -83,6 +85,9 @@ impl App {
         }
         if self.toggle_focus_key(key, now) {
             return None;
+        }
+        if self.keymap.action(key) == Some(Action::HoldToSpeak) && !self.keys_elsewhere() {
+            return self.hold_key(key, now);
         }
         // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
         if self.voice_key(key, now) {
@@ -163,8 +168,8 @@ impl App {
         // A key that the file pane or the side column has and does not use goes nowhere: the prompt is not looked at then. (A
         // `/` of the column can have given the prompt the keys just now.)
         let editing = free && self.keyboard.is(KeyOwner::Prompt);
-        if editing && self.completion.handle_key(key) == Handled::Consumed {
-            return self.accept_completion(now);
+        if editing && let Err(sent) = self.list_key(key, now) {
+            return sent;
         }
         let handled = match action {
             Some(key @ (Action::Dequeue | Action::PasteImage)) if editing => Some(self.prompt_key(key, now)),
@@ -269,6 +274,7 @@ impl App {
     /// `?` on an empty prompt names the frame's glyphs in the notice line instead of being typed.
     fn legend_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let question = key.code == KeyCode::Char('?') && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        // With the side column focused the key is its tab's: the panel lists the tab's keys.
         if !question || self.keys_elsewhere() || !self.editor.is_empty() {
             return false;
         }
@@ -355,14 +361,17 @@ impl App {
         self.editor
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let pastes = self.editor.take_submitted_pastes();
-        self.editor
-            .take_submit()
-            .and_then(|text| self.run_line(&text, &pastes, true, now))
+        let shell = self.editor.take_submitted_shell();
+        let text = self.editor.take_submit()?;
+        if shell {
+            return self.run_shell_line(&text, now);
+        }
+        self.run_line(&text, &pastes, true, now)
     }
 
     /// A run's tab is read-only: a prompt typed there is not sent (it is the Agent's), and a notice says so. True when the
     /// tab is a run's, so the caller must not send.
-    fn run_tab_read_only(&mut self, now: Instant) -> bool {
+    pub(super) fn run_tab_read_only(&mut self, now: Instant) -> bool {
         if !matches!(self.tabs.current(), crate::panel::tabs::Current::Run(_)) {
             return false;
         }
@@ -451,7 +460,11 @@ impl App {
     pub(super) fn submitted(&mut self, now: Instant) -> Option<AppCommand> {
         // Taken first, so a command leaves no pastes behind.
         let pastes = self.editor.take_submitted_pastes();
+        let shell = self.editor.take_submitted_shell();
         let text = self.editor.take_submit()?;
+        if shell && !is_program_notice(&text) {
+            return self.run_shell_line(&text, now);
+        }
         self.run_line(&text, &pastes, false, now)
     }
 
@@ -487,6 +500,7 @@ impl App {
             self.editor.set_text(text);
             return None;
         }
+        self.say_shell_goes_later(now);
         self.submit_prompt(commands::unescape(text), pastes, follow_up, now)
     }
 
@@ -521,6 +535,46 @@ impl App {
         None
     }
 
+    /// The list above the editor, the commands' or the files', takes the key first: `Err` when it used it, with what it sent.
+    fn list_key(&mut self, key: KeyEvent, now: Instant) -> Result<(), Option<AppCommand>> {
+        if self.completion.handle_key(key) == Handled::Consumed {
+            return Err(self.accept_completion(now));
+        }
+        if self.mentions.handle_key(key) == Handled::Consumed {
+            self.accept_mention();
+            return Err(None);
+        }
+        Ok(())
+    }
+
+    /// Tab or Enter on the `@` list: the editor takes the file or folder in place of what was typed. A picture is attached as a
+    /// pasted one is, by its path: the host reads and scales it when the message is sent, so no disk is read here. After a
+    /// file a space follows, unless there is one; after a folder the list goes on with what is in it.
+    fn accept_mention(&mut self) {
+        let Some(taken) = self.mentions.take() else {
+            return;
+        };
+        self.last_typed = None;
+        let text = self.editor.text();
+        let spaced = slice_or_empty(&text, taken.token.end..).starts_with(char::is_whitespace);
+        let picture = !taken.dir && image_mime(&taken.path).is_some();
+        if picture {
+            self.editor.replace_range(taken.token, "");
+            let path = taken.path.display().to_string();
+            let quoted = path.contains(char::is_whitespace);
+            let path = if quoted { format!("\"{path}\"") } else { path };
+            self.editor.insert_image(&path, None);
+        } else {
+            self.editor.replace_range(taken.token, &taken.text);
+        }
+        if taken.dir && taken.text.ends_with('"') {
+            // Inside the quotes, where the name goes on.
+            self.editor.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        } else if !taken.dir && !spaced {
+            self.editor.insert_text(" ");
+        }
+    }
+
     /// Runs what a slash command answered: sends it, shows its notice, or opens its pick. Crate-visible for the tests.
     pub(crate) fn run_outcome(&mut self, outcome: CommandOutcome, now: Instant) -> Option<AppCommand> {
         match outcome {
@@ -545,11 +599,8 @@ impl App {
             CommandOutcome::Notice(text) if text.contains('\n') => {
                 let mut lines = text.lines();
                 let title = lines.next().unwrap_or_default();
-                let items = lines.map(|line| SelectItem {
-                    label: line.to_owned(),
-                    description: None,
-                });
-                let select = Select::new(title, items);
+                let items = lines.map(SelectItem::from);
+                let select = Select::new(title, items).read_only();
                 self.dialogs
                     .push_back((Dialog::Select(select), Reply::Pick(Vec::new())));
                 None
@@ -567,7 +618,9 @@ impl App {
                     label: item.label.clone(),
                     description: item.detail.clone(),
                 });
-                let select = Select::new(title, choices);
+                // The value in use is where the choice starts.
+                let current = items.iter().position(|item| item.detail.as_deref() == Some("current"));
+                let select = Select::new(title, choices).starting_at(current.unwrap_or(0));
                 let commands = items.into_iter().map(|item| item.command).collect();
                 self.dialogs.push_back((Dialog::Select(select), Reply::Pick(commands)));
                 None
@@ -632,14 +685,6 @@ impl App {
         }
         if let Reply::SaveConflict(path) = reply {
             self.answer_save_conflict(&path, &outcome, now);
-            return None;
-        }
-        if let Reply::OpenNote { path, title, discard } = reply {
-            // The answer to "Discard the changes to <file> and open <note>?": a yes opens the note, anything else
-            // (no, Esc) keeps the buffer as it is.
-            if outcome == DialogOutcome::Confirmed(true) {
-                self.open_note_discarding(path, title, &discard, now);
-            }
             return None;
         }
         if let Reply::OpenEditView { open, discard } = reply {
@@ -761,10 +806,8 @@ impl App {
     /// keys), the browser's keys (Ctrl+X stops or resumes the agent, F6 focuses the URL line, and with the view or the URL
     /// line focused every key but Ctrl+C and Ctrl+L, which stay the app's), and the run panel's keys. Three exceptions:
     /// with the browser view focused, Alt+Left and Alt+Right are its history (back, forward) and not the side panel's tab
-    /// steps; the edit pane only takes keys without Alt, so alt+5 still shows the Git tab while a file is being edited;
-    /// and `enter` on the Notes tab is the note's to open even while the pane has the keys, because the pane's own
-    /// `enter` would enter Edit on the file it shows instead of opening the note the operator asked for. True when `key`
-    /// was one.
+    /// steps; and the edit pane only takes keys without Alt, so alt+4 still shows the Git tab while a file is being edited.
+    /// True when `key` was one.
     pub(super) fn app_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         // A focused shell keeps every key: Ctrl+P is its previous command and Ctrl+F its cursor's way right.
         if self.side.takes_quit_keys() && self.dialogs.is_empty() {
@@ -819,10 +862,10 @@ impl App {
         if self.legend_key(key, now) {
             return true;
         }
-        // Ctrl+N starts a note from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
+        // Ctrl+N starts a reminder from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
         // buffer owns every key it understands, and a file being edited must not lose a character to the tab).
         if key.code == KeyCode::Char('n') && key.modifiers == KeyModifiers::CONTROL && !self.edit.is_focused() {
-            self.new_note(now);
+            self.new_reminder(now);
             return true;
         }
         // The edit pane in the main area, while it has the keys. Alt-prefixed keys are the app's (and the panel's), so

@@ -10,7 +10,7 @@ use spidair_session::{
     Entry, EventSource, NewCompaction, SaveNotice, SaveWatch, Saver, Session, save_event, save_history,
 };
 use spidair_types::{
-    AgentEvent, AssistantEvent, AssistantMessage, BoxFuture, BranchSummaryMessage, CancelToken,
+    AgentEvent, AssistantEvent, AssistantMessage, BashExecutionMessage, BoxFuture, BranchSummaryMessage, CancelToken,
     CompactionSummaryMessage, ContentBlock, CustomMessage, Extra, Message, Model, Provider, RepairSpec, StreamRequest,
     ThinkingLevel, UserContent, UserMessage,
 };
@@ -567,4 +567,33 @@ async fn history_is_every_message_of_the_branch_and_none_without_a_session() {
     let saver = Saver::start(rx, None);
     assert!(saver.handle().history().await.unwrap().is_none());
     saver.finish().await.unwrap();
+}
+
+/// A `!command` of the user is in the session file as it ran, so a resumed session has the conversation the model had: the
+/// ones it was told of, and the `!!` ones it was not.
+#[test]
+fn a_command_of_the_user_is_saved_and_is_back_after_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::create(dir.path(), dir.path()).unwrap();
+    let ran = |command: &str, hidden: Option<bool>| {
+        Message::BashExecution(BashExecutionMessage {
+            command: command.into(),
+            output: "out".into(),
+            exit_code: Some(1),
+            timestamp: 7,
+            exclude_from_context: hidden,
+            ..BashExecutionMessage::default()
+        })
+    };
+    let messages = [ran("ls", None), ran("env", Some(true))];
+    save_event(&mut session, &user("hi")).unwrap();
+    save_event(&mut session, &assistant("hello")).unwrap();
+    for message in &messages {
+        let event = AgentEvent::MessageEnd {
+            message: Box::new(message.clone()),
+        };
+        save_event(&mut session, &event).unwrap();
+    }
+    let resumed = Session::open(session.path()).unwrap().build_context().unwrap().messages;
+    assert_eq!(resumed[resumed.len() - 2..], messages);
 }

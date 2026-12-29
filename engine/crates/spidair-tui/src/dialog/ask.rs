@@ -810,14 +810,14 @@ mod tests {
         )]));
         assert!(d.height(60) > 16);
         let shown = drawn(&mut d, 60, 16);
-        assert!(shown.contains("first") && shown.contains("Enter to select"), "{shown}");
+        assert!(shown.contains("first") && shown.contains("enter select"), "{shown}");
         for (name, downs) in [("second", 1), ("fourth", 2)] {
             for _ in 0..downs {
                 d.key(key(KeyCode::Down));
             }
             let shown = drawn(&mut d, 60, 16);
             assert!(shown.contains(&format!("{name} ")), "{name}:\n{shown}");
-            assert!(shown.contains("Enter to select") && shown.starts_with('─'), "{shown}");
+            assert!(shown.contains("enter select") && shown.starts_with('─'), "{shown}");
             // A click lands on the row drawn under it.
             let y = shown.lines().position(|line| line.contains(name)).unwrap();
             let y = u16::try_from(y).unwrap();

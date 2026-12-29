@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spidair_proctree::ProcessTree;
+use spidair_proctree::{ProcessTree, output};
 use spidair_types::{
     BoxFuture, CancelToken, ConstrainedSampling, ContentBlock, Job, JobProgress, Result, StrictMode, Tool, ToolContext,
     ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
+use crate::leftover::{Purpose, purpose};
 use crate::platform;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, TruncatedBy, format_size, truncate_tail};
 
@@ -310,30 +311,92 @@ async fn execute(
     if cancel.is_cancelled() {
         return ToolOutput::error("Command aborted");
     }
+    let timeout = args.timeout.map(Duration::from_secs_f64);
+    match run_command(&args.command, cwd, timeout, cancel, updates, progress).await {
+        Ok((out, end)) => finish(&out, end, args.timeout.unwrap_or_default()),
+        Err(why) => ToolOutput::error(why),
+    }
+}
+
+/// Runs `command` in `cwd` until it ends, its time is up or it is cancelled: its output and how it ended, or why it could not
+/// be started.
+async fn run_command(
+    command: &str,
+    cwd: &Path,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+    updates: &ToolUpdates,
+    progress: mpsc::UnboundedSender<JobProgress>,
+) -> std::result::Result<(Output, End), String> {
     if !cwd.is_dir() {
-        return ToolOutput::error(format!(
+        return Err(format!(
             "Working directory does not exist: {}\nCannot execute bash commands.",
             cwd.display()
         ));
     }
     let Some(shell) = platform::find_shell() else {
-        return ToolOutput::error("No bash shell found. Install Git for Windows or add bash to PATH.");
+        return Err("No bash shell found. Install Git for Windows or add bash to PATH.".to_owned());
     };
     updates.send(ToolOutput::default());
-    let timeout = args.timeout.map(Duration::from_secs_f64);
     // The script is removed when this returns, after the command has ended (or been killed).
-    let script = match platform::Script::write(&args.command) {
-        Ok(script) => script,
-        Err(e) => return ToolOutput::error(format!("Could not write the command script: {e}")),
-    };
-    let mut run = Run::new(updates, progress);
-    let end = match run.go(&shell, script.path(), cwd, timeout, cancel).await {
-        Ok(end) => end,
-        Err(e) => return ToolOutput::error(format!("Could not start {}: {e}", shell.display())),
-    };
+    let script = platform::Script::write(command).map_err(|e| format!("Could not write the command script: {e}"))?;
+    let mut run = Run::new(updates, progress, purpose(command));
+    let end = run
+        .go(&shell, script.path(), cwd, timeout, cancel)
+        .await
+        .map_err(|e| format!("Could not start {}: {e}", shell.display()))?;
     run.out.finish();
     run.emit();
-    finish(&run.out, end, args.timeout.unwrap_or_default())
+    Ok((run.out, end))
+}
+
+/// How a command the user typed ended (see [`run_user`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserRun {
+    /// The merged output, or its tail when it is over the tool's limits.
+    pub output: String,
+    /// The shell's exit code; `None` when it has none (the command was stopped, or never started).
+    pub exit_code: Option<i32>,
+    /// The user stopped it.
+    pub cancelled: bool,
+    /// `output` is only the tail.
+    pub truncated: bool,
+    /// Where the whole output of a truncated run is.
+    pub full_output_path: Option<String>,
+    /// Why the whole output of a truncated run could not be saved.
+    pub full_output_error: Option<String>,
+}
+
+/// Runs a command the user typed (`!command` in the prompt) in `cwd`, with the shell, the process group and the output limits
+/// of the `bash` tool. It has no time limit and never moves to the background: `cancel` is what stops it, with everything it
+/// started. `updates` gets the output so far as it grows. The guard and the approval gate are not asked: the command is the
+/// user's own, as one typed into the Jobs tab's shell is.
+///
+/// # Errors
+/// The command could not be started; the text says why.
+pub async fn run_user(
+    command: &str,
+    cwd: &Path,
+    cancel: &CancelToken,
+    updates: &ToolUpdates,
+) -> std::result::Result<UserRun, String> {
+    // Nobody reads the reports of a job here.
+    let (progress, _) = mpsc::unbounded_channel();
+    let (out, end) = run_command(command, cwd, None, cancel, updates, progress).await?;
+    let (_, details) = out.render(None);
+    let text = |key: &str| Some(details.as_ref()?.get(key)?.as_str()?.to_owned());
+    let output = truncate_tail(&out.retained(), Limits::default()).content;
+    Ok(UserRun {
+        output: output.trim_end_matches('\n').to_owned(),
+        exit_code: match end {
+            End::Exited(code) => code,
+            End::TimedOut(_) | End::Aborted => None,
+        },
+        cancelled: end == End::Aborted,
+        truncated: out.is_truncated(),
+        full_output_path: text("fullOutputPath"),
+        full_output_error: text("fullOutputError"),
+    })
 }
 
 /// How the command ended.
@@ -353,6 +416,8 @@ struct Run<'a> {
     updates: &'a ToolUpdates,
     /// The job's reports: the process id once it is started.
     progress: mpsc::UnboundedSender<JobProgress>,
+    /// What the command means with a program it leaves running.
+    purpose: Purpose,
     emit_at: Option<Instant>,
     last_emit: Option<Instant>,
 }
@@ -384,12 +449,13 @@ impl GroupGuard {
         }
     }
 
-    /// The command ended on its own: nothing is killed here, so what it left behind keeps running (as on unix).
-    fn release(&mut self) {
+    /// The command ended on its own: nothing is killed here, so what it left behind keeps running, at least until the engine
+    /// ends.
+    fn release(&mut self, purpose: Purpose) {
         if let Some(pid) = self.pid.take() {
-            platform::group_ended(pid);
+            let tree = std::mem::replace(&mut self.tree, ProcessTree::assign(None));
+            platform::group_ended(pid, tree, purpose);
         }
-        self.tree.release();
     }
 }
 
@@ -402,11 +468,12 @@ impl Drop for GroupGuard {
 }
 
 impl<'a> Run<'a> {
-    fn new(updates: &'a ToolUpdates, progress: mpsc::UnboundedSender<JobProgress>) -> Self {
+    fn new(updates: &'a ToolUpdates, progress: mpsc::UnboundedSender<JobProgress>, purpose: Purpose) -> Self {
         Self {
             out: Output::default(),
             updates,
             progress,
+            purpose,
             emit_at: None,
             last_emit: None,
         }
@@ -474,7 +541,7 @@ impl<'a> Run<'a> {
                 () = sleep_until(self.emit_at.unwrap_or(started)), if self.emit_at.is_some() => self.emit(),
             }
         }
-        guard.release();
+        guard.release(self.purpose);
         for pump in pumps.into_iter().flatten() {
             pump.abort();
         }
@@ -601,6 +668,8 @@ struct Output {
     completed_lines: usize,
     line_bytes: usize,
     file: FullOutput,
+    /// No more output comes.
+    ended: bool,
 }
 
 impl Output {
@@ -668,8 +737,9 @@ impl Output {
         self.file = FullOutput::Failed(e.to_string());
     }
 
-    /// Closes the temp file; a failed flush marks the full output as not saved.
+    /// The output is complete. Closes the temp file; a failed flush marks the full output as not saved.
     fn finish(&mut self) {
+        self.ended = true;
         if let FullOutput::Saved { file, .. } = &mut self.file
             && let Some(Err(e)) = file.take().map(|f| f.sync_all())
         {
@@ -679,14 +749,18 @@ impl Output {
 
     /// The retained tail as text. After a trim its first line counts as cut and is left out, unless that leaves nothing.
     fn retained(&self) -> String {
-        let text = String::from_utf8_lossy(&self.tail);
+        let text = if self.ended {
+            output::decode(&self.tail)
+        } else {
+            output::decode_so_far(&self.tail)
+        };
         if self.total_bytes > self.tail.len()
             && let Some((_, rest)) = text.split_once('\n')
             && !rest.trim().is_empty()
         {
             return rest.to_owned();
         }
-        text.into_owned()
+        text
     }
 
     /// The text to show and the UI details. With `empty` (final result), an empty text becomes `empty` and a
@@ -773,8 +847,9 @@ mod tests {
         let mut out = Output::default();
         out.append(&vec![0x80; 420_000]);
         let (text, details) = out.render(Some("(no output)"));
+        // `U+FFFD`, or what the bytes are in the code page of a Windows.
         assert!(
-            text.starts_with('\u{fffd}'),
+            text.starts_with(|c: char| !c.is_ascii()),
             "{}",
             &text.chars().take(80).collect::<String>()
         );
@@ -782,6 +857,20 @@ mod tests {
         if let FullOutput::Saved { path, .. } = &out.file {
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// A read ends anywhere, also inside a character: the output so far shows the character once it is whole. What is left at
+    /// the end is shown as it is.
+    #[test]
+    fn a_character_split_between_two_reads_is_shown_once_it_is_whole() {
+        let mut out = Output::default();
+        let shown = |out: &Output| out.render(None).0;
+        out.append("10 €".as_bytes().split_last().unwrap().1);
+        assert_eq!(shown(&out), "10 ");
+        out.append(b"\xac\xe2");
+        assert_eq!(shown(&out), "10 €");
+        out.finish();
+        assert_ne!(shown(&out), "10 €", "the lone byte at the end is not hidden");
     }
 
     #[test]

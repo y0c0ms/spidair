@@ -224,7 +224,7 @@ fn alt_digits_select_and_out_of_range_is_not_used() {
     assert_eq!(p.current_id(), Some("a"));
     assert!(!p.handle_key(alt(KeyCode::Char('9'))), "no ninth view");
     assert_eq!(p.current_id(), Some("a"));
-    // Choosing a tab hands it the keys (the Notes tab needs `n`, Files `/`), so a plain digit belongs to the view
+    // Choosing a tab hands it the keys (the Todo tab needs `a`, Files `/`), so a plain digit belongs to the view
     // until Esc gives the keys back.
     assert!(p.focused(), "alt+1 focused the chosen tab");
     assert!(
@@ -1155,7 +1155,7 @@ impl SideView for Modal {
         self.id
     }
     fn icon(&self) -> ViewIcon {
-        ViewIcon::Notes
+        ViewIcon::Todo
     }
     fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {}
     fn on_key(&mut self, key: KeyEvent) -> bool {
@@ -1497,4 +1497,18 @@ fn no_other_text_is_written_over_a_picture() {
     assert!(draw(&mut panel), "and the picture comes back");
     assert!(panel.select("text"));
     assert!(panel.slide.is_none(), "no text slides in over it");
+}
+
+/// A column the user made wider than the cap stays that wide on a tab that asks for a width.
+#[test]
+fn a_wanted_width_never_narrows_the_users() {
+    let mut views = boxed(&["a", "b"]);
+    tweak(&mut views[1], |f| f.wanted = Some(40));
+    let mut p = SidePanel::new(views, true);
+    p.set_width_pct(65);
+    p.select_index(1);
+    assert_eq!(p.width(100, 60), 66);
+    p.set_width_pct(30);
+    assert_eq!(p.width(100, 35), 35, "what the view asks is capped");
+    assert_eq!(p.width(100, 20), 31, "and the cap does not take the user's columns");
 }

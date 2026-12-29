@@ -1,0 +1,432 @@
+{
+  "id": "json-serde",
+  "stack": "rust",
+  "part": {
+    "name": "JSON serialization",
+    "role": "serialize and deserialize Rust structs to and from JSON text"
+  },
+  "expected": [
+    "serde_json"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "serde_json",
+      "url": "https://crates.io/crates/serde_json",
+      "verified": true,
+      "description": "A JSON serialization file format",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-10-11T15:31:46.076577Z",
+      "downloads": 1709451728,
+      "repo": "serde-rs/json",
+      "facts": {
+        "keywords": [
+          "json",
+          "serde",
+          "serialization"
+        ],
+        "categories": [
+          "no-std",
+          "encoding",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Deserializer",
+          "Error",
+          "Map",
+          "Number",
+          "Serializer",
+          "StreamDeserializer",
+          "Value",
+          "json",
+          "from_reader",
+          "from_slice",
+          "from_str",
+          "from_value",
+          "to_string",
+          "to_string_pretty",
+          "to_value",
+          "to_vec",
+          "to_vec_pretty",
+          "to_writer",
+          "to_writer_pretty",
+          "Result"
+        ],
+        "dependentsTotal": 127074,
+        "dependents": [
+          {
+            "name": "bitflags",
+            "categories": [
+              "no-std"
+            ],
+            "keywords": [
+              "bit",
+              "bitflags",
+              "bitmask",
+              "flags"
+            ],
+            "description": "A macro to generate structures which behave like bitflags.",
+            "downloads": 2396152030
+          },
+          {
+            "name": "rand",
+            "categories": [
+              "algorithms",
+              "no-std"
+            ],
+            "keywords": [
+              "random",
+              "rng"
+            ],
+            "description": "Random number generators and other randomness functionality.",
+            "downloads": 2317366804
+          },
+          {
+            "name": "rand_chacha",
+            "categories": [
+              "algorithms",
+              "no-std"
+            ],
+            "keywords": [
+              "chacha",
+              "random",
+              "rng"
+            ],
+            "description": "ChaCha random number generator",
+            "downloads": 1756934688
+          },
+          {
+            "name": "log",
+            "categories": [
+              "development-tools::debugging"
+            ],
+            "keywords": [
+              "logging"
+            ],
+            "description": "A lightweight logging facade for Rust",
+            "downloads": 1619974986
+          },
+          {
+            "name": "http",
+            "categories": [
+              "web-programming"
+            ],
+            "keywords": [
+              "http"
+            ],
+            "description": "A set of types for representing HTTP requests and responses.",
+            "downloads": 1327160934
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "serde",
+      "url": "https://crates.io/crates/serde",
+      "verified": true,
+      "description": "A generic serialization/deserialization framework",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-07-18T23:05:13.266456Z",
+      "downloads": 1801818853,
+      "repo": "serde-rs/serde",
+      "facts": {
+        "keywords": [
+          "no_std",
+          "serde",
+          "serialization"
+        ],
+        "categories": [
+          "no-std",
+          "encoding",
+          "no-std::no-alloc"
+        ],
+        "docItems": [
+          "Deserialize",
+          "Deserializer",
+          "Serialize",
+          "Serializer",
+          "forward_to_deserialize_any"
+        ],
+        "dependentsTotal": 145508,
+        "dependents": [
+          {
+            "name": "hashbrown",
+            "categories": [
+              "data-structures",
+              "no-std"
+            ],
+            "keywords": [
+              "hash",
+              "hashmap",
+              "no_std",
+              "swisstable"
+            ],
+            "description": "A Rust port of Google's SwissTable hash map",
+            "downloads": 3290568484
+          },
+          {
+            "name": "bitflags",
+            "categories": [
+              "no-std"
+            ],
+            "keywords": [
+              "bit",
+              "bitflags",
+              "bitmask",
+              "flags"
+            ],
+            "description": "A macro to generate structures which behave like bitflags.",
+            "downloads": 2396152030
+          },
+          {
+            "name": "rand",
+            "categories": [
+              "algorithms",
+              "no-std"
+            ],
+            "keywords": [
+              "random",
+              "rng"
+            ],
+            "description": "Random number generators and other randomness functionality.",
+            "downloads": 2317366804
+          },
+          {
+            "name": "indexmap",
+            "categories": [
+              "data-structures",
+              "no-std"
+            ],
+            "keywords": [
+              "hashmap",
+              "no_std"
+            ],
+            "description": "A hash table with consistent order and fast iteration.",
+            "downloads": 1991887429
+          },
+          {
+            "name": "rand_chacha",
+            "categories": [
+              "algorithms",
+              "no-std"
+            ],
+            "keywords": [
+              "chacha",
+              "random",
+              "rng"
+            ],
+            "description": "ChaCha random number generator",
+            "downloads": 1756934688
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "simd-json",
+      "url": "https://crates.io/crates/simd-json",
+      "verified": true,
+      "description": "High performance JSON parser based on a port of simdjson",
+      "license": "Apache-2.0 OR MIT",
+      "lastRelease": "2026-10-27T22:19:36.419570Z",
+      "downloads": 26892163,
+      "repo": "simd-lite/simd-json",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Buffers",
+          "Deserializer",
+          "Error",
+          "TryTypeError",
+          "AccessError",
+          "ErrorType",
+          "ExtendedValueType",
+          "Implementation",
+          "StaticNode",
+          "ValueType",
+          "ValueBuilder",
+          "json",
+          "json_typed",
+          "deserialize",
+          "deserialize_with_buffers",
+          "fill_tape",
+          "fill_tape_padded",
+          "to_tape",
+          "to_tape_with_buffers",
+          "ObjectHasher",
+          "Result",
+          "DEFAULT_MAX_DEPTH",
+          "INPUT_PADDING"
+        ],
+        "dependentsTotal": 262,
+        "dependents": [
+          {
+            "name": "polars-io",
+            "categories": [],
+            "keywords": [],
+            "description": "IO related logic for the Polars DataFrame library",
+            "downloads": 18057145
+          },
+          {
+            "name": "serenity",
+            "categories": [],
+            "keywords": [
+              "api",
+              "discord"
+            ],
+            "description": "A Rust library for the Discord API.",
+            "downloads": 10076979
+          },
+          {
+            "name": "oxc_resolver",
+            "categories": [
+              "development-tools"
+            ],
+            "keywords": [
+              "cjs",
+              "enhanced-resolve",
+              "esm",
+              "node",
+              "resolve"
+            ],
+            "description": "ESM / CJS module resolution",
+            "downloads": 7535027
+          },
+          {
+            "name": "jsonb",
+            "categories": [
+              "encoding"
+            ],
+            "keywords": [
+              "json",
+              "jsonb",
+              "jsonpath"
+            ],
+            "description": "JSONB implement in Rust.",
+            "downloads": 5596505
+          },
+          {
+            "name": "typesize",
+            "categories": [
+              "development-tools",
+              "no-std"
+            ],
+            "keywords": [
+              "derive",
+              "memory",
+              "optimisation"
+            ],
+            "description": "A library to fetch an accurate estimate of the total memory usage of a value.",
+            "downloads": 4549029
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "json",
+      "url": "https://crates.io/crates/json",
+      "verified": true,
+      "description": "JSON implementation in Rust",
+      "license": "MIT/Apache-2.0",
+      "lastRelease": "2020-03-18T08:39:23.818803Z",
+      "downloads": 27489464,
+      "repo": "maciejhirsz/json-rust",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Error",
+          "JsonValue",
+          "array",
+          "object",
+          "value",
+          "from",
+          "parse",
+          "stringify",
+          "stringify_pretty",
+          "Array",
+          "Result"
+        ],
+        "dependentsTotal": 546,
+        "dependents": [
+          {
+            "name": "solana-sbpf",
+            "categories": [],
+            "keywords": [
+              "bpf",
+              "ebpf",
+              "filtering",
+              "interpreter",
+              "jit"
+            ],
+            "description": "Virtual machine and JIT compiler for eBPF programs",
+            "downloads": 7856592
+          },
+          {
+            "name": "solana_rbpf",
+            "categories": [],
+            "keywords": [
+              "bpf",
+              "ebpf",
+              "filtering",
+              "interpreter",
+              "jit"
+            ],
+            "description": "Virtual machine and JIT compiler for eBPF programs",
+            "downloads": 5611572
+          },
+          {
+            "name": "private-gemm-x86",
+            "categories": [],
+            "keywords": [],
+            "description": "x86-64 matmul impl",
+            "downloads": 4301461
+          },
+          {
+            "name": "nats",
+            "categories": [
+              "api-bindings",
+              "network-programming"
+            ],
+            "keywords": [
+              "api",
+              "client",
+              "messaging",
+              "nats"
+            ],
+            "description": "A Rust NATS client (deprecated — use async-nats instead)",
+            "downloads": 2910339
+          },
+          {
+            "name": "peroxide",
+            "categories": [
+              "science"
+            ],
+            "keywords": [
+              "dataframe",
+              "linearalgebra",
+              "numeric",
+              "plot",
+              "science"
+            ],
+            "description": "Rust comprehensive scientific computation library contains linear algebra, numerical analysis, statistics and machine learning tools with familiar syntax",
+            "downloads": 1481691
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

@@ -50,7 +50,6 @@ pub mod jobs;
 mod jobs_usage;
 pub mod live_browser;
 mod mouse;
-pub mod notes;
 mod panel_terminal;
 pub mod settings;
 mod slide;
@@ -198,6 +197,8 @@ pub enum Badge {
     /// A red dot: the view holds a failure the operator has not seen (see [`SideView::alert`]). Shown only while unseen
     /// and not current, and before the count.
     Alert,
+    /// A still green dot: something of the view goes on behind its icon (see [`SideView::runs`]).
+    Runs,
 }
 
 /// What a view gets besides its area and buffer while it draws.
@@ -224,23 +225,6 @@ pub enum ViewRequest {
         path: PathBuf,
         /// The line to put the cursor on, `None` for the top of the file.
         line: Option<u32>,
-    },
-    /// The Notes tab gave a note a new title, and so maybe a new file: an edit pane that shows it follows.
-    NoteRenamed {
-        /// The file before.
-        from: PathBuf,
-        /// The file now.
-        to: PathBuf,
-        /// The new title.
-        title: String,
-    },
-    /// Open one of the Notes tab's notes in the edit pane, in File mode and ready to edit, titled `title`. The side
-    /// tab stays on Notes (the note is not a changed file, so the Files tab must not take the column).
-    OpenNote {
-        /// The note's markdown file.
-        path: PathBuf,
-        /// The note's title, shown as the pane's title.
-        title: String,
     },
     /// Open a commit's diff in the main area, in a tab of its own: the graph's `enter` or click on a commit.
     OpenCommit {
@@ -280,16 +264,20 @@ pub enum ViewRequest {
     /// Show the theme `name` on the whole screen without saving it (the Settings tab's Theme row, while the cursor moves
     /// through the choices). Enter saves it; Esc asks for the saved one again.
     PreviewTheme(String),
-    /// Switch the glyph tier of the whole screen to `mode` and save it to `save` (the Glyphs row).
+    /// Save the glyph tier to `save` (the Glyphs row) and draw with it. `None` is `auto`: the set the terminal gets,
+    /// which the host works out and sends back after the save.
     SetGlyphs {
         /// Where the tier is saved (the user's settings file).
         save: crate::settings::SaveKey,
-        /// The tier to draw with.
-        mode: IconMode,
+        /// The tier to draw with and save; `None` saves `auto`.
+        mode: Option<IconMode>,
     },
     /// Run this slash command, without the slash, as if the operator had typed it (the Settings tab's buttons: `model`,
     /// `restart`, `update`).
     RunCommand(String),
+    /// The word typed into a search field that `/` opened names a slash command and the search finds nothing: put
+    /// `/word` in the prompt, when the prompt is empty, and give it the keys.
+    TypeCommand(String),
     /// Copy this text to the clipboard (the notes tab's `y`, the edit pane's).
     CopyText(String),
     /// Copy this text to the clipboard without a notice: a copy in the browser, which says nothing in any browser.
@@ -423,6 +411,10 @@ pub trait SideView: Any {
     fn on_mouse(&mut self, _ev: MouseEvent, _area: Rect, _wheel: Wheel) -> bool {
         false
     }
+    /// A left button is down on the body at `at`, or it moved off or came up (`None`): a view lights the item under the
+    /// button before the click, as the transcript's path links do. The click itself still comes through
+    /// [`SideView::on_mouse`] on release. Does nothing by default.
+    fn press_at(&mut self, _at: Option<Position>) {}
     /// The request this view's last key press left for the app ([`ViewRequest`]), taken once. `None` by default.
     fn take_request(&mut self) -> Option<ViewRequest> {
         None
@@ -454,6 +446,12 @@ pub trait SideView: Any {
     fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Whether the view has a picture (kitty or sixel) on the terminal's screen. The terminal would move it with the text
+    /// when it scrolls rows, so the app scrolls none while this is `true`: every view that draws pictures says so here.
+    /// `false` by default.
+    fn shows_picture(&self) -> bool {
+        false
+    }
     /// Whether a sixel picture of the view moved or was removed, so the whole screen must be repainted once. `false` by
     /// default.
     fn take_full_repaint(&mut self) -> bool {
@@ -474,6 +472,20 @@ pub trait SideView: Any {
     /// `esc back`): the list follows the view's own pane. Empty by default: the overlay then lists the panel's keys.
     fn key_help(&self) -> &'static [KeyHelp] {
         &[]
+    }
+    /// The foot's words while the column has the keys, for a view whose key list is too long for the foot: the `?` list
+    /// still gives [`SideView::key_help`] whole. `None` by default: the foot names the keys of `key_help`.
+    fn foot_hint(&self) -> Option<&'static str> {
+        None
+    }
+    /// The view draws the panel's foot row itself, for buttons in it, and gets the mouse there. False: the panel writes its
+    /// key hint, as for every view by default.
+    fn draw_foot(&mut self, _row: Rect, _buf: &mut Buffer, _theme: &Theme) -> bool {
+        false
+    }
+    /// Whether something of this view goes on while it is not on the screen (a browser): a still dot on its icon says so.
+    fn runs(&self) -> bool {
+        false
     }
     /// Whether the panel's foot draws this view's keys: the column has the focus and no takeover is up. Called before
     /// each draw. A view whose foot does not show them draws one key line of its own, so the keys show once. Nothing by
@@ -523,11 +535,18 @@ pub trait SideView: Any {
     fn grabs_press(&self, _ev: MouseEvent, _area: Rect) -> bool {
         false
     }
-    /// Whether a `/` while the view's list has the keys opens its filter (the Git, Files and Notes tabs). `false` by
+    /// Whether a `/` while the view's list has the keys opens its filter (the Git and Files tabs). `false` by
     /// default: the `/` then goes to the prompt.
     fn slash_filters(&self) -> bool {
         false
     }
+    /// Whether a `/` typed on the view's list goes straight into its search field, which then finds as the word is typed
+    /// (the Settings tab): the app holds nothing back to see whether the word names a command. `false` by default.
+    fn slash_searches(&self) -> bool {
+        false
+    }
+    /// Empties the view's search field and leaves it. Does nothing by default.
+    fn clear_search(&mut self) {}
     /// The box to draw over the whole screen, while the view has one. `None` by default.
     fn overlay(&mut self) -> Option<&mut dyn ViewOverlay> {
         None
@@ -810,6 +829,13 @@ impl SidePanel {
         }
     }
 
+    /// Tells the view on show where the held left button is (see [`SideView::press_at`]).
+    pub(crate) fn press_at(&mut self, at: Option<Position>) {
+        if let Some(view) = self.active_mut() {
+            view.press_at(at);
+        }
+    }
+
     /// The view on show, mutably (see [`SidePanel::active`]).
     fn active_mut(&mut self) -> Option<&mut dyn SideView> {
         match self.hosted_index() {
@@ -970,6 +996,18 @@ impl SidePanel {
         self.after_shape(was);
     }
 
+    /// Expands the column for a view something asked to show. A column only set to "not collapsed" hides again when the
+    /// view on it has nothing to show yet. False on a screen too narrow to hold it beside the chat: nothing changes then,
+    /// the chat is not taken off the screen for a request the operator did not make.
+    pub fn expand_for_view(&mut self) -> bool {
+        if self.shape.narrow && !self.takes_over() {
+            self.set_collapsed(false);
+            return false;
+        }
+        self.expand_on_ask();
+        true
+    }
+
     /// The app says whether the screen is too narrow for the panel: the rail shows even while expanded is chosen,
     /// unless the operator expanded the column (see [`SidePanel::takes_over`]).
     pub fn set_narrow(&mut self, narrow: bool) {
@@ -1034,7 +1072,7 @@ impl SidePanel {
     #[must_use]
     pub fn slash_route(&self) -> SlashRoute {
         match self.active() {
-            Some(v) if v.takes_text() => SlashRoute::View,
+            Some(v) if v.takes_text() || v.slash_searches() => SlashRoute::View,
             Some(v) if v.slash_filters() => SlashRoute::Filter,
             _ => SlashRoute::Prompt,
         }
@@ -1277,6 +1315,9 @@ impl SidePanel {
     /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
     /// [`SideView::key_help`]), else the panel's own. The keys come after `esc back to prompt`, which is the way out.
     fn focused_hint(&self) -> String {
+        if let Some(hint) = self.active().and_then(SideView::foot_hint) {
+            return hint.to_owned();
+        }
         if self.view_takes_esc() {
             return HINT_INNER_ESC.to_owned();
         }
@@ -1357,6 +1398,13 @@ impl SidePanel {
     /// is no view. The app calls this after every key it handed to the panel.
     pub fn take_request(&mut self) -> Option<ViewRequest> {
         self.active_mut()?.take_request()
+    }
+
+    /// Empties the current view's search field (see [`SideView::clear_search`]).
+    pub(crate) fn clear_search(&mut self) {
+        if let Some(view) = self.active_mut() {
+            view.clear_search();
+        }
     }
 
     /// Pasted text, to the current view. Returns whether it took the text. A text field of a view that has no paste of its own
@@ -1455,7 +1503,10 @@ impl SidePanel {
             Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
         };
         if chrome {
-            draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused());
+            let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+            let own = self.active_mut().is_some_and(|view| view.draw_foot(row, buf, theme));
+            let hint = if own { String::new() } else { self.chrome_hint(takeover) };
+            draw_chrome(inner, buf, theme, &hint, self.focused());
         }
 
         let names: Vec<String> = self.views.iter().map(|v| v.title().to_owned()).collect();
@@ -1644,7 +1695,7 @@ impl SidePanel {
 
     /// The width of the panel on a `total`-column screen: [`SidePanel::rail_width`] while the rail shows. Else the
     /// user's width, unless the current view wants more: then
-    /// the larger of the two, capped at `max_pct` percent of the screen.
+    /// what it wants, up to `max_pct` percent of the screen. The cap is the view's: it never narrows the user's width.
     #[must_use]
     pub fn width(&self, total: u16, max_pct: u16) -> u16 {
         if self.shows_rail() {
@@ -1659,7 +1710,7 @@ impl SidePanel {
             None => user,
             Some(w) => {
                 let cap = screen * u32::from(max_pct) / 100;
-                user.max(u32::from(w)).min(cap)
+                user.max(u32::from(w).min(cap))
             }
         };
         u16::try_from(width).unwrap_or(u16::MAX)
@@ -1704,10 +1755,10 @@ impl SidePanel {
             return Badge::Alert;
         }
         match v.badge() {
-            Badge::None | Badge::Count(0) => Badge::None,
-            Badge::Count(n) => Badge::Count(n),
+            Badge::Count(n) if n > 0 => Badge::Count(n),
             Badge::Dot | Badge::Alert if unseen_here => Badge::Dot,
-            Badge::Dot | Badge::Alert => Badge::None,
+            _ if v.runs() && (i != self.current || self.shows_rail()) => Badge::Runs,
+            _ => Badge::None,
         }
     }
 

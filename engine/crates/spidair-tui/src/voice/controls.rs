@@ -10,6 +10,8 @@ use super::Speed;
 pub enum Hit {
     /// The round button at the prompt line's right end: voice on or off.
     Round,
+    /// The microphone by the prompt: hold to speak.
+    Hold,
     /// "Mute mic" in the call row.
     Mute,
     /// "Stop speaking" in the call row.
@@ -117,6 +119,17 @@ impl Controls {
     /// Replaces the hit areas drawn last frame.
     pub fn set_hits(&mut self, hits: Vec<(Rect, Hit)>) {
         self.hits = hits;
+    }
+
+    /// Adds a hit area to this frame's.
+    pub fn add_hit(&mut self, area: Rect, hit: Hit) {
+        self.hits.push((area, hit));
+    }
+
+    /// The hit areas of the last frame.
+    #[must_use]
+    pub fn hits(&self) -> &[(Rect, Hit)] {
+        &self.hits
     }
 
     /// The control under the cell `(x, y)`, from the last frame.

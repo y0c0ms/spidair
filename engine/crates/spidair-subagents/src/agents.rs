@@ -805,6 +805,7 @@ mod tests {
         "get_search_content",
         "gemini_answer",
         "codex_answer",
+        "reuse_scout",
         "todo",
         "subagent",
         "job",
@@ -833,7 +834,7 @@ mod tests {
         ] {
             assert!(tools.iter().any(|t| t == want), "missing {want}: {tools:?}");
         }
-        for gone in ["subagent_supervisor", "bg_wait", "ls", "grep", "find", "reuse_scout"] {
+        for gone in ["subagent_supervisor", "bg_wait", "ls", "grep", "find"] {
             assert!(!tools.iter().any(|t| t == gone), "{gone} kept: {tools:?}");
         }
         assert_eq!(tools.iter().filter(|t| *t == "subagent").count(), 1, "{tools:?}");
@@ -881,7 +882,15 @@ mod tests {
         with_always(&mut defs, &["todo"]);
         for def in &defs {
             let tools = def.tools.as_deref().unwrap_or_default();
-            for want in ["read", "bash", "todo", "web_search", "fetch_content", "gemini_answer"] {
+            for want in [
+                "read",
+                "bash",
+                "todo",
+                "web_search",
+                "fetch_content",
+                "gemini_answer",
+                "reuse_scout",
+            ] {
                 assert!(
                     tools.iter().any(|t| t == want),
                     "{}: missing {want}: {tools:?}",
@@ -889,12 +898,7 @@ mod tests {
                 );
             }
         }
-        assert!(
-            warnings
-                .iter()
-                .all(|w| w.ends_with("tool reuse_scout is not in the Rust engine; dropped")),
-            "{warnings:?}"
-        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -1075,6 +1079,7 @@ mod tests {
             "web_search",
             "fetch_content",
             "get_search_content",
+            "reuse_scout",
         ];
         let (defs, problems) = load_agents(&[dir.path().to_path_buf()], None, false, &available);
         let lead = find(&defs, "lead").unwrap();
@@ -1085,14 +1090,12 @@ mod tests {
                     "read".to_owned(),
                     "subagent".to_owned(),
                     "web_search".to_owned(),
+                    "reuse_scout".to_owned(),
                     "contact_supervisor".to_owned()
                 ][..]
             )
         );
-        assert!(
-            problems.contains(&"agent tools: lead: tool reuse_scout is not in the Rust engine; dropped".to_owned()),
-            "{problems:?}"
-        );
+        assert!(problems.iter().all(|p| !p.contains("reuse_scout")), "{problems:?}");
     }
 
     #[test]

@@ -143,7 +143,7 @@ fn a_question_left_open_is_answered_and_the_alarms_typed_into_it_are_delivered()
     }
     night.term.wait_settled(Duration::from_millis(300));
     let screen = night.term.screen();
-    for part in [QUESTION, "Send as is", "Compact first, then send"] {
+    for part in [QUESTION, "Send now", "Compact first, then send"] {
         assert!(screen.contains(part), "{part:?} is still there:\n{screen}");
     }
     assert!(!screen.contains("No matches"), "{screen}");
@@ -164,13 +164,13 @@ fn the_operator_who_is_there_is_asked_about_a_programs_message() {
     let mut night = Night::new(60.0);
     let first = night.send("idle", "check: the build is done");
     assert!(first.status.success(), "{first:?}");
-    night.term.wait_for("Not now (it goes with my next message)");
+    night.term.wait_for("it goes with your next message");
     let words = night.words();
     assert!(
         words.contains(QUESTION) && words.contains("A program's message waits: [wake,"),
         "{words}"
     );
-    assert!(words.contains("(about $0.30)"), "the cost: {words}");
+    assert!(words.contains("costs about $0.30"), "the cost: {words}");
     // A message that comes meanwhile waits in its file, and the sender is told.
     let second = night.send(PANE, "check: second");
     let out = String::from_utf8_lossy(&second.stdout).into_owned();

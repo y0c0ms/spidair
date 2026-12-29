@@ -93,24 +93,25 @@ async fn definitions_have_schemas() {
     .collect();
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(
-        &names[..5],
+        &names[..6],
         [
             "web_search",
             "fetch_content",
             "get_search_content",
             "codex_answer",
-            "source_check"
+            "source_check",
+            "reuse_scout"
         ]
     );
     // `gemini_answer` is listed only in a build with the `gemini` feature.
     assert_eq!(names.contains(&"gemini_answer"), cfg!(feature = "gemini"), "{names:?}");
-    assert_eq!(names.len(), if cfg!(feature = "gemini") { 6 } else { 5 });
+    assert_eq!(names.len(), if cfg!(feature = "gemini") { 7 } else { 6 });
     assert_eq!(defs[2].parameters["required"], json!(["responseId"]));
     // query or queries: neither is required by the schema, the handler says which one is missing.
     assert_eq!(defs[0].parameters["required"], Value::Null);
     assert_eq!(
         defs[0].parameters["properties"]["mode"]["enum"],
-        json!(["web", "answer", "repos"])
+        json!(["web", "answer"])
     );
     // url or urls: neither is required by the schema, the handler says which one is missing.
     assert_eq!(defs[1].parameters["required"], Value::Null);
@@ -367,48 +368,6 @@ async fn cancelling_the_job_completes_it_as_cancelled() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(out.is_error);
     assert_eq!(text(&out), "web_search \"slow\" cancelled");
-}
-
-#[tokio::test]
-async fn repos_fall_back_to_github_web_hits() {
-    let server = MockServer::start().await;
-    searxng_hits(
-        &server,
-        "site:github.com parse ANSI escape codes in Rust",
-        json!([
-            {"title": "GitHub - alacritty/vte", "url": "https://github.com/alacritty/vte", "content": "Parser for virtual terminal emulators. Used by Alacritty."},
-            {"title": "vte issues", "url": "https://github.com/alacritty/vte/issues/12", "content": "dup"},
-            {"title": "ansi topic", "url": "https://github.com/topics/ansi", "content": "topic page"},
-            {"title": "GitHub - rust-cli/anstyle", "url": "https://github.com/rust-cli/anstyle", "content": ""}
-        ]),
-    )
-    .await;
-    let job = pending(
-        call(
-            &tool(&server, "web_search"),
-            json!({"query": "parse ANSI escape codes in Rust", "mode": "repos"}),
-        )
-        .await,
-    );
-    assert!(job.receipt.contains("(mode repos)"), "{}", job.receipt);
-    let out = job.result.await.unwrap();
-    let body = text(&out);
-    assert!(!out.is_error, "{body}");
-    assert!(
-        body.starts_with("Repositories for \"parse ANSI escape codes in Rust\" (searxng via web search, "),
-        "{body}"
-    );
-    assert!(body.contains("; gemini: "), "{body}");
-    assert!(
-        body.ends_with(
-            "\n- alacritty/vte - https://github.com/alacritty/vte - Parser for virtual terminal emulators.\
-             \n- rust-cli/anstyle - https://github.com/rust-cli/anstyle - GitHub - rust-cli/anstyle"
-        ),
-        "{body}"
-    );
-    let repos = &out.details.unwrap()["repos"];
-    assert_eq!(repos.as_array().unwrap().len(), 2);
-    assert_eq!(repos[0]["name"], "alacritty/vte");
 }
 
 #[tokio::test]

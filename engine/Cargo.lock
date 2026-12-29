@@ -4843,7 +4843,6 @@ dependencies = [
 name = "spidair-agent"
 version = "0.2.12"
 dependencies = [
- "ext-voice",
  "serde_json",
  "shuttle",
  "spidair-hooks",
@@ -5248,6 +5247,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "spidair-http",
  "spidair-proctree",
  "spidair-provider",
@@ -5361,6 +5361,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-types",
+ "tempfile",
  "tokio",
 ]
 
@@ -5369,6 +5370,7 @@ name = "spidair-tools"
 version = "0.2.12"
 dependencies = [
  "base64 0.23.1",
+ "encoding_rs",
  "globset",
  "grep-regex",
  "grep-searcher",
@@ -5378,6 +5380,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "spidair-bash",
  "spidair-image",
  "spidair-proctree",
  "spidair-types",

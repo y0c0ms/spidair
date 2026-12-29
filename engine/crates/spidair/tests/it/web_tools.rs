@@ -36,6 +36,7 @@ fn expected_names() -> Vec<&'static str> {
         "get_search_content",
         "codex_answer",
         "source_check",
+        "reuse_scout",
     ];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer");

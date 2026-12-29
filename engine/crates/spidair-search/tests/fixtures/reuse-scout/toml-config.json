@@ -1,0 +1,470 @@
+{
+  "id": "toml-config",
+  "stack": "rust",
+  "part": {
+    "name": "TOML configuration",
+    "role": "read and write TOML configuration files"
+  },
+  "expected": [
+    "toml",
+    "toml_edit"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "toml",
+      "url": "https://crates.io/crates/toml",
+      "verified": true,
+      "description": "A native Rust encoder and decoder of TOML-formatted files and streams. Provides\nimplementations of the standard Serialize/Deserialize traits for TOML data to\nfacilitate deserializing and serializing Rust structures.\n",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-25T01:44:12.122385Z",
+      "downloads": 1207852979,
+      "repo": "toml-rs/toml",
+      "facts": {
+        "keywords": [
+          "encoding",
+          "no_std",
+          "toml"
+        ],
+        "categories": [
+          "parser-implementations",
+          "encoding",
+          "parsing",
+          "config"
+        ],
+        "docItems": [
+          "Deserializer",
+          "Serializer",
+          "Spanned",
+          "Value",
+          "toml",
+          "from_slice",
+          "from_str",
+          "to_string",
+          "to_string_pretty",
+          "Table"
+        ],
+        "dependentsTotal": 23001,
+        "dependents": [
+          {
+            "name": "icu_collections",
+            "categories": [
+              "internationalization",
+              "localization",
+              "no-std",
+              "embedded"
+            ],
+            "keywords": [
+              "data-structures",
+              "unicode"
+            ],
+            "description": "Collection of API for use in ICU libraries.",
+            "downloads": 825338895
+          },
+          {
+            "name": "proc-macro-error",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "proc-macro",
+              "errors",
+              "error"
+            ],
+            "description": "Almost drop-in replacement to panics in proc-macros",
+            "downloads": 381025455
+          },
+          {
+            "name": "toml_writer",
+            "categories": [
+              "encoding"
+            ],
+            "keywords": [
+              "encoding",
+              "no_std",
+              "toml"
+            ],
+            "description": "A low-level interface for writing out TOML",
+            "downloads": 325767169
+          },
+          {
+            "name": "ed25519-dalek",
+            "categories": [
+              "cryptography",
+              "no-std"
+            ],
+            "keywords": [
+              "cryptography",
+              "curve25519",
+              "ecc",
+              "ed25519",
+              "signature"
+            ],
+            "description": "Fast and efficient ed25519 EdDSA key generations, signing, and verification in pure Rust.",
+            "downloads": 294731597
+          },
+          {
+            "name": "toml_write",
+            "categories": [
+              "encoding"
+            ],
+            "keywords": [
+              "encoding",
+              "toml"
+            ],
+            "description": "A low-level interface for writing out TOML",
+            "downloads": 230479102
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "toml_edit",
+      "url": "https://crates.io/crates/toml_edit",
+      "verified": true,
+      "description": "Yet another format-preserving TOML parser.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-11-25T01:44:12.895367Z",
+      "downloads": 1088684790,
+      "repo": "toml-rs/toml",
+      "facts": {
+        "keywords": [
+          "encoding",
+          "toml"
+        ],
+        "categories": [
+          "parser-implementations",
+          "encoding",
+          "parsing",
+          "config"
+        ],
+        "docItems": [
+          "Array",
+          "ArrayOfTables",
+          "Date",
+          "Datetime",
+          "DatetimeParseError",
+          "Decor",
+          "Document",
+          "DocumentMut",
+          "Formatted",
+          "InlineOccupiedEntry",
+          "InlineTable",
+          "InlineVacantEntry",
+          "Key",
+          "KeyMut",
+          "OccupiedEntry",
+          "RawString",
+          "Repr",
+          "Table",
+          "Time",
+          "TomlError",
+          "VacantEntry",
+          "Entry",
+          "InlineEntry",
+          "Item",
+          "Offset",
+          "Value",
+          "TableLike",
+          "array",
+          "table",
+          "value",
+          "ArrayIntoIter",
+          "ArrayIter",
+          "ArrayIterMut",
+          "ArrayOfTablesIntoIter",
+          "ArrayOfTablesIter",
+          "ArrayOfTablesIterMut",
+          "ImDocument",
+          "InlineTableIntoIter",
+          "InlineTableIter",
+          "InlineTableIterMut",
+          "IntoIter",
+          "Iter",
+          "IterMut"
+        ],
+        "dependentsTotal": 2372,
+        "dependents": [
+          {
+            "name": "proc-macro-crate",
+            "categories": [
+              "development-tools::procedural-macro-helpers"
+            ],
+            "keywords": [
+              "crate",
+              "macro",
+              "macro-rules",
+              "proc-macro"
+            ],
+            "description": "Replacement for crate (macro_rules keyword) in proc-macros",
+            "downloads": 699262752
+          },
+          {
+            "name": "insta",
+            "categories": [
+              "development-tools::testing"
+            ],
+            "keywords": [
+              "approval",
+              "jest",
+              "snapshot",
+              "testing"
+            ],
+            "description": "A snapshot testing library for Rust",
+            "downloads": 137856424
+          },
+          {
+            "name": "bevy_macro_utils",
+            "categories": [],
+            "keywords": [
+              "bevy"
+            ],
+            "description": "A collection of utils for Bevy Engine",
+            "downloads": 11479169
+          },
+          {
+            "name": "nextest-runner",
+            "categories": [
+              "development-tools::testing"
+            ],
+            "keywords": [
+              "nextest",
+              "test-runner"
+            ],
+            "description": "Core runner logic for cargo nextest.",
+            "downloads": 9018472
+          },
+          {
+            "name": "cargo",
+            "categories": [],
+            "keywords": [],
+            "description": "Cargo, a package manager for Rust.",
+            "downloads": 8532318
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "serde_yaml",
+      "url": "https://crates.io/crates/serde_yaml",
+      "verified": true,
+      "description": "YAML data format for Serde",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2024-03-25T00:50:19.759577Z",
+      "downloads": 488072108,
+      "repo": "dtolnay/serde-yaml",
+      "facts": {
+        "keywords": [
+          "yaml",
+          "serde",
+          "serialization"
+        ],
+        "categories": [
+          "encoding",
+          "parser-implementations"
+        ],
+        "docItems": [
+          "Deserializer",
+          "Error",
+          "Location",
+          "Mapping",
+          "Number",
+          "Serializer",
+          "Value",
+          "Index",
+          "from_reader",
+          "from_slice",
+          "from_str",
+          "from_value",
+          "to_string",
+          "to_value",
+          "to_writer",
+          "Result",
+          "Sequence"
+        ],
+        "dependentsTotal": 7783,
+        "dependents": [
+          {
+            "name": "jiff",
+            "categories": [
+              "date-and-time",
+              "no-std"
+            ],
+            "keywords": [
+              "calendar",
+              "date",
+              "duration",
+              "time",
+              "zone"
+            ],
+            "description": "A date-time library that encourages you to jump into the pit of success.\n\nThis library is heavily inspired by the Temporal project.",
+            "downloads": 313423222
+          },
+          {
+            "name": "json-patch",
+            "categories": [],
+            "keywords": [
+              "json",
+              "json-patch"
+            ],
+            "description": "RFC 6902, JavaScript Object Notation (JSON) Patch",
+            "downloads": 142411630
+          },
+          {
+            "name": "plist",
+            "categories": [
+              "encoding",
+              "parser-implementations",
+              "config"
+            ],
+            "keywords": [
+              "parser",
+              "plist"
+            ],
+            "description": "A rusty plist parser. Supports Serde serialization.",
+            "downloads": 108731326
+          },
+          {
+            "name": "figment",
+            "categories": [
+              "config"
+            ],
+            "keywords": [
+              "json",
+              "config",
+              "yaml",
+              "configuration",
+              "toml"
+            ],
+            "description": "A configuration library so con-free, it's unreal.",
+            "downloads": 50484631
+          },
+          {
+            "name": "http-serde",
+            "categories": [
+              "encoding"
+            ],
+            "keywords": [
+              "status",
+              "deserialize",
+              "url",
+              "serde",
+              "http"
+            ],
+            "description": "Serde support for the http crate. (De)serialize HeaderMap, Uri, Method, StatusCode",
+            "downloads": 38182073
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "config",
+      "url": "https://crates.io/crates/config",
+      "verified": true,
+      "description": "Layered configuration system for Rust applications.",
+      "license": "MIT OR Apache-2.0",
+      "lastRelease": "2026-09-30T00:35:54.283138Z",
+      "downloads": 134284979,
+      "repo": "rust-cli/config-rs",
+      "facts": {
+        "keywords": [
+          "config",
+          "configuration",
+          "env",
+          "environment",
+          "settings"
+        ],
+        "categories": [
+          "config"
+        ],
+        "docItems": [
+          "Config",
+          "Environment",
+          "File",
+          "FileSourceFile",
+          "FileSourceString",
+          "Value",
+          "Case",
+          "ConfigError",
+          "FileFormat",
+          "ValueKind",
+          "AsyncSource",
+          "FileSource",
+          "FileStoredFormat",
+          "Format",
+          "Source",
+          "Map"
+        ],
+        "dependentsTotal": 1686,
+        "dependents": [
+          {
+            "name": "deadpool",
+            "categories": [],
+            "keywords": [
+              "async",
+              "database",
+              "pool"
+            ],
+            "description": "Dead simple async pool",
+            "downloads": 182082994
+          },
+          {
+            "name": "deadpool-postgres",
+            "categories": [],
+            "keywords": [
+              "async",
+              "database",
+              "pool",
+              "postgres"
+            ],
+            "description": "Dead simple async pool for tokio-postgres",
+            "downloads": 30934383
+          },
+          {
+            "name": "deadpool-redis",
+            "categories": [],
+            "keywords": [
+              "async",
+              "pool",
+              "redis"
+            ],
+            "description": "Dead simple async pool for redis",
+            "downloads": 16022718
+          },
+          {
+            "name": "nextest-runner",
+            "categories": [
+              "development-tools::testing"
+            ],
+            "keywords": [
+              "nextest",
+              "test-runner"
+            ],
+            "description": "Core runner logic for cargo nextest.",
+            "downloads": 9018472
+          },
+          {
+            "name": "leptos_config",
+            "categories": [],
+            "keywords": [],
+            "description": "Configuration for the Leptos web framework.",
+            "downloads": 6534670
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

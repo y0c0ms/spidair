@@ -330,6 +330,8 @@ pub struct RenderOptions {
     pub border: Style,
     /// Quiet text: the column header, the counts, the detail line under the list.
     pub muted: Style,
+    /// The left pane shows no counts: the groups are single things (a provider to sign in to).
+    pub no_counts: bool,
 }
 
 /// Pads or cuts `text` to exactly `cols` cells; a cut ends in `…`.
@@ -376,6 +378,20 @@ struct Item {
     dim: bool,
 }
 
+/// How many of the columns `widths` fit whole beside a label of `label_width` in `cols` cells. A column that would be cut
+/// says nothing, so it goes; the line under the list has all of them for the highlighted row.
+fn columns_that_fit(label_width: usize, widths: &[usize], cols: usize) -> usize {
+    // The cursor, the mark and the star come before the label, and two blanks before each column.
+    let mut used = 3 + label_width;
+    widths
+        .iter()
+        .take_while(|&&width| {
+            used += 2 + width;
+            used <= cols
+        })
+        .count()
+}
+
 /// The text of a row: cursor, mark, star, label, then the detail or the aligned columns.
 fn row_text<T>(row: &Row<T>, cursor: bool, label_width: usize, widths: &[usize]) -> String {
     let head = format!(
@@ -387,15 +403,13 @@ fn row_text<T>(row: &Row<T>, cursor: bool, label_width: usize, widths: &[usize])
     );
     match &row.columns {
         None => format!("{head}  {}", row.detail),
+        Some(_) if widths.is_empty() => head,
         Some(columns) => {
             let pad = " ".repeat(label_width.saturating_sub(row.label.width()));
             let cells: Vec<String> = columns
                 .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let w = widths.get(i).copied().unwrap_or(0);
-                    format!("{c}{}", " ".repeat(w.saturating_sub(c.width())))
-                })
+                .zip(widths)
+                .map(|(c, &w)| format!("{c}{}", " ".repeat(w.saturating_sub(c.width()))))
                 .collect();
             format!("{head}{pad}  {}", cells.join("  "))
         }
@@ -438,12 +452,12 @@ fn head_text(head: &[String], label_width: usize, widths: &[usize]) -> String {
     let cells: Vec<String> = head
         .iter()
         .skip(1)
-        .enumerate()
-        .map(|(i, c)| {
-            let w = widths.get(i).copied().unwrap_or(0);
-            format!("{c}{}", " ".repeat(w.saturating_sub(c.width())))
-        })
+        .zip(widths)
+        .map(|(c, &w)| format!("{c}{}", " ".repeat(w.saturating_sub(c.width()))))
         .collect();
+    if cells.is_empty() {
+        return format!("   {label}");
+    }
     format!("   {label}{pad}  {}", cells.join("  "))
 }
 
@@ -518,13 +532,20 @@ fn group_span<T>(
 ) -> Span<'static> {
     let cursor = if focused { "›" } else { " " };
     let text = format!("{cursor}{} {}", visible.group.mark, visible.group.label);
-    left_span(
-        &with_count(&text, visible.rows.len(), cols),
-        cols,
-        focused,
-        owner,
-        options,
-    )
+    let text = if options.no_counts {
+        text
+    } else {
+        with_count(&text, visible.rows.len(), cols)
+    };
+    left_span(&text, cols, focused, owner, options)
+}
+
+/// The help of a group in a box of `cols` cells: two blanks before the text and one after it.
+fn wrapped_help(help: &[String], cols: usize) -> Vec<String> {
+    help.iter()
+        .flat_map(|line| crate::text::wrap(&Line::raw(line.clone()), cols.saturating_sub(3)))
+        .map(|line| line.to_string())
+        .collect()
 }
 
 /// The body of the selector (everything under the overlay's title and hint): the two-pane box, the help lines and
@@ -539,13 +560,14 @@ pub fn body_lines<T>(state: &PaneState<T>, width: u16, options: &RenderOptions) 
     let left_cursor = clamp(state.group.cast_signed(), groups.len());
     let current = groups.get(left_cursor);
     let rows: Vec<&Row<T>> = current.map(|g| g.rows.clone()).unwrap_or_default();
-    let help: &[String] = current.map_or(&[], |g| g.group.help.as_slice());
+    let help = wrapped_help(current.map_or(&[][..], |g| g.group.help.as_slice()), box_inner);
     let right_cursor = clamp(state.row.cast_signed(), rows.len());
     let on_right = state.pane == Pane::Right;
 
-    let (label_width, widths) = column_widths(&rows, &state.header);
-    let cursor = (right_cursor < rows.len() && on_right).then_some(right_cursor);
-    let items = right_items(&rows, cursor, help, (label_width, &widths));
+    let (label_width, mut widths) = column_widths(&rows, &state.header);
+    widths.truncate(columns_that_fit(label_width, &widths, box_inner));
+    let cursor = on_right.then_some(right_cursor);
+    let items = right_items(&rows, cursor, &help, (label_width, &widths));
     let footer = rows.get(right_cursor).and_then(|r| r.footer.clone());
     let quiet = options.muted;
 
@@ -621,6 +643,14 @@ mod tests {
     use super::*;
     use ratatui::style::Color;
 
+    #[test]
+    fn a_narrow_list_leaves_out_the_columns_that_do_not_fit() {
+        // 3 cells before the label, the label of 10, then 2 blanks before each column.
+        for (cols, fit) in [(12, 0), (17, 0), (18, 1), (24, 1), (25, 2), (99, 2)] {
+            assert_eq!(columns_that_fit(10, &[3, 5], cols), fit, "{cols}");
+        }
+    }
+
     fn row(label: &str, value: u32) -> Row<u32> {
         Row {
             label: label.into(),
@@ -633,6 +663,15 @@ mod tests {
             search: label.to_lowercase(),
             value,
         }
+    }
+
+    /// Without room for a column a row ends with its name: blanks after it would cut a name that just fits.
+    #[test]
+    fn a_row_without_columns_ends_with_its_name() {
+        let mut gamma = row("gamma", 3);
+        gamma.columns = Some(vec!["200k".into()]);
+        assert_eq!(row_text(&gamma, false, 8, &[]), "   gamma");
+        assert_eq!(row_text(&gamma, true, 8, &[5]), "›  gamma     200k ");
     }
 
     fn group(label: &str, rows: Vec<Row<u32>>) -> Group<u32> {
@@ -681,6 +720,7 @@ mod tests {
             owner: Style::new().fg(Color::Blue),
             border: Style::new().fg(Color::Gray),
             muted: Style::new(),
+            no_counts: false,
         }
     }
 

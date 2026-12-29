@@ -712,8 +712,8 @@ fn the_words_of_a_command_are_named_as_the_paths_they_are() {
         "cd sub (last) = /work/proj/sub",
         "cp cp = /work/proj/sub/cp",
         "cp a.txt = /work/proj/sub/a.txt",
-        "cp --to=/x/y = /work/proj/sub/--to=/x/y",
-        "cp /x/y = /x/y",
+        "cp --to=/xx/y = /work/proj/sub/--to=/xx/y",
+        "cp /xx/y = /xx/y",
         "cp $d/z = ",
         "cp ~bob/w = ",
         "cp  = ",
@@ -721,7 +721,7 @@ fn the_words_of_a_command_are_named_as_the_paths_they_are() {
         "cp out = /work/proj/sub/out",
     ];
     assert_eq!(
-        named("cd sub && cp a.txt --to=/x/y $d/z ~bob/w '' ~/../b > out").unwrap(),
+        named("cd sub && cp a.txt --to=/xx/y $d/z ~bob/w '' ~/../b > out").unwrap(),
         want
     );
     assert_eq!(named("echo 'open"), None, "a command that cannot be read has no words");
@@ -1138,4 +1138,34 @@ fn a_root_or_home_block_names_what_it_would_delete() {
     );
     let reset = check("bash", &json!({ "command": "git reset --hard" }), &cx);
     assert!(matches!(reset, Verdict::Block { target: None, .. }), "{reset:?}");
+}
+
+/// `robocopy empty C:\\folder /MIR` empties the folder (work PC, 28 Dec 2026, #115).
+#[test]
+fn robocopy_that_deletes_is_asked_about() {
+    let deletes = Some("rm.robocopy-delete");
+    table(&[
+        ("robocopy.exe empty 'C:\\path' /MIR", deletes),
+        ("robocopy empty /c/path //mir", deletes),
+        ("ROBOCOPY a b //E //PURGE", deletes),
+        ("/c/Windows/System32/Robocopy.exe a b //MOVE //E", deletes),
+        ("cd x && nohup robocopy a b '/MOV' &", deletes),
+        ("MSYS_NO_PATHCONV=1 robocopy a b /MIR", deletes),
+        ("cmd //c \"robocopy a b /MIR\"", deletes),
+        ("cmd /c 'cd x & robocopy.exe \"a b\" c /pur^ge'", deletes),
+        ("cmd //c robocopy a b //MOVE", deletes),
+        ("powershell -Command \"cd x; robocopy a 'b c' /MIR\"", deletes),
+        (
+            "powershell -Command \"if (1) { & 'C:\\Windows\\System32\\robocopy.exe' a b /MOVE }\"",
+            deletes,
+        ),
+        // It lists what it would do.
+        ("robocopy a b //MIR //L", None),
+        ("cmd //c \"robocopy a b /MIR /L\"", None),
+        ("robocopy a b //E", None),
+        ("robocopy mir move //E //LOG:mir.txt", None),
+        ("echo robocopy a b /MIR", None),
+        ("cmd //c \"robocopy a b /E & echo /MIR\"", None),
+    ]);
+    assert_eq!(rule_class("rm.robocopy-delete"), RuleClass::Destructive);
 }

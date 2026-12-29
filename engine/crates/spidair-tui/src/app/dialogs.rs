@@ -51,14 +51,6 @@ pub(super) enum Reply {
     /// A big paste just pasted, not inserted yet: the answer inserts it (Attach saves it and inserts its reference line,
     /// Send inline inserts it) or, on Esc, nothing (see [`App::answer_paste`]).
     AttachPaste(String),
-    /// The Notes tab's note, asked about because the open file had unsaved edits: a yes opens it (see
-    /// [`App::open_note`](App)).
-    OpenNote {
-        path: PathBuf,
-        title: String,
-        /// The file the question named: the one a yes discards.
-        discard: PathBuf,
-    },
     /// A file asked for while the pane's buffer had unsaved edits ([`App::open_edit_view`](App)): a yes opens it as the
     /// clean path would, anything else keeps the buffer.
     OpenEditView {
@@ -120,7 +112,6 @@ impl Reply {
                 | Self::Ask(_)
                 | Self::Attach(_)
                 | Self::AttachPaste(..)
-                | Self::OpenNote { .. }
                 | Self::OpenEditView { .. }
                 | Self::SwitchEdit { .. }
                 | Self::CloseTab(_)
@@ -143,7 +134,7 @@ impl App {
             .push_back((Dialog::Confirm(confirm), Reply::Confirm(reply)));
     }
 
-    /// Queues an approval. Its 30 s run from the question, not from when it shows, so it goes ahead of a report, which
+    /// Queues an approval. Its 60 s run from the question, not from when it shows, so it goes ahead of a report, which
     /// only waits to be read. The keys typed just then are held as for a question that comes while the user types: an Enter
     /// that was to close the report must not allow the call.
     fn push_approval(&mut self, dialog: Dialog, reply: Reply, now: Instant) {
@@ -356,8 +347,13 @@ impl App {
                 self.push_confirm(Confirm::new_default_no(title, message), reply);
             }
             UiRequest::Ask(request) => self.push_ask(request),
-            UiRequest::Approve { id, request, reply } => {
-                let dialog = Dialog::Approval(ApprovalDialog::new(&request));
+            UiRequest::Approve {
+                id,
+                request,
+                until,
+                reply,
+            } => {
+                let dialog = Dialog::Approval(ApprovalDialog::new(&request).with_deadline(until, now));
                 self.push_approval(dialog, Reply::Approve(id, reply, request.offers_session), now);
             }
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
@@ -388,6 +384,8 @@ impl App {
             UiRequest::SetThinkingLabel(label) => self.transcript.set_thinking_label(label),
             UiRequest::SetBudget(line) => self.footer.set_budget_line(line),
             UiRequest::Voice(event) => self.voice_event(event, now),
+            UiRequest::Hold(report) => self.hold_report(report),
+            UiRequest::HoldReady(ready) => self.set_hold_ready(ready),
             UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),
             UiRequest::SetUpdate(version) => self.set_update(version),
@@ -408,6 +406,7 @@ impl App {
                 };
                 self.editor.set_text(&draft);
             }
+            UiRequest::UserShell(update) => self.user_shell_update(update, now),
             UiRequest::ReturnPrompt(text) => self.put_back(&[text]),
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,

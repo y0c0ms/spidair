@@ -321,7 +321,8 @@ mod display_tests {
             [BrowserRequest::Desk(_), BrowserRequest::Open(_)]
         ));
 
-        f.host.stop().await;
+        f.host.close().await.unwrap();
+        assert!(f.host.close().await.is_ok(), "none runs: nothing to refuse");
         assert!(f.spawner.killed().contains(&PathBuf::from("/usr/bin/env")));
         wait("the display's end", || !desk.is_alive());
     }
@@ -433,8 +434,27 @@ mod display_tests {
             panic!("{shown:?}")
         };
         assert_eq!(same.browser_env()[..2], desk.browser_env()[..2]);
+        let refused = second.close().await.unwrap_err();
+        assert!(refused.contains("another spidair"), "{refused}");
+        assert!(matches!(told(&mut ui)[..], [BrowserRequest::Desk(_)]), "shown again");
         second.stop().await;
         assert!(desk.is_alive(), "it is the first one's");
+    }
+
+    #[tokio::test]
+    async fn the_browser_of_another_spidair_is_not_closed_and_the_screen_says_why() {
+        let Some(f) = fixture() else { return };
+        std::fs::create_dir_all(&f.config.profile).unwrap();
+        let lock = f.config.profile.join("SingletonLock");
+        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), lock).unwrap();
+        let (host, _spawner, _ui) = host(f.config.clone(), f.dir.path());
+        let (tx, mut said) = unbounded_channel();
+        crate::browser_tool::close_for_user(Some(Arc::new(tokio::sync::Mutex::new(host))), tx);
+        let said = tokio::time::timeout(std::time::Duration::from_secs(5), said.recv()).await;
+        assert!(
+            matches!(&said, Ok(Some(UiRequest::Notice { text })) if text.contains("another spidair")),
+            "{said:?}"
+        );
     }
 
     #[expect(clippy::mem_forget, reason = "the agent's tools hold the host at an exit")]

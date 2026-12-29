@@ -346,6 +346,11 @@ const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
     {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
 
 impl Wiring {
+    /// The command guard, for the user's own commands: it hides the secrets in them.
+    pub(crate) fn guard(&self) -> Arc<spidair::guard::GuardHook> {
+        Arc::clone(&self.command)
+    }
+
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
         let slot = Arc::new(OnceLock::new());

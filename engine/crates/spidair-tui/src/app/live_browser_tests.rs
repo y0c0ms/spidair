@@ -21,6 +21,7 @@ use {
     crate::overlay::{ModelPanel, Overlay},
     crate::panel::browser_feed::FeedCommand,
     crate::panel::image::ImageMode,
+    crate::theme::Token,
     crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind},
     std::sync::Arc,
 };
@@ -539,6 +540,135 @@ mod with_a_page {
         assert_eq!(open.program.inputs(), []);
     }
 
+    /// Where `text` stands on the screen.
+    fn place(app: &mut App, text: &str) -> (u16, u16) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = terminal.backend().to_string();
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(text))
+            .unwrap_or_else(|| panic!("{text}: {screen}"));
+        // The backend prints a quote before each row.
+        let column = line.split(text).next().unwrap().chars().count() - 1;
+        (u16::try_from(column).unwrap(), u16::try_from(row).unwrap())
+    }
+
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    fn click(open: &mut Open, (column, row): (u16, u16)) -> Option<AppCommand> {
+        let mut last = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            last = open.handle_terminal(Event::Mouse(event), Instant::now()).or(last);
+        }
+        last
+    }
+
+    /// How many views on the screen have the dot of something that goes on.
+    fn green_dots(app: &mut App) -> usize {
+        let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let green = Theme::default().color(Token::Success);
+        let cells = terminal.backend().buffer().content();
+        cells.iter().filter(|c| c.symbol() == "•" && c.fg == green).count()
+    }
+
+    /// The browser goes on behind another tab and behind the rail: a dot says so, and only then.
+    #[test]
+    fn a_browser_that_is_not_on_the_screen_has_a_green_dot() {
+        let Some(mut open) = open() else { return };
+        assert_eq!(green_dots(&mut open), 0, "its page is there");
+        open.select_view("files");
+        assert_eq!(green_dots(&mut open), 1, "behind the Files tab");
+        open.toggle_side(Instant::now());
+        assert_eq!(green_dots(&mut open), 1, "on the rail");
+        assert!(
+            screen(&mut open).contains("Side panel hidden"),
+            "the Files tab was hidden, not the browser"
+        );
+        open.select_view("browser");
+        open.side.set_collapsed(true);
+        assert_eq!(green_dots(&mut open), 1, "the rail has no page either");
+        open.browser_request(BrowserRequest::Close);
+        assert_eq!(green_dots(&mut open), 0, "closed");
+    }
+
+    #[test]
+    fn hide_leaves_the_browser_running_and_says_so() {
+        let Some(mut open) = open() else { return };
+        let at = place(&mut open, "Hide");
+        assert_eq!(at.1, open.side_area.bottom() - 1, "in the foot of the column");
+        assert!(click(&mut open, at).is_none(), "nothing is closed");
+        assert!(open.side.collapsed() && !open.side.focused());
+        assert!(view(&open).is_running() && open.desk.is_alive());
+        assert!(screen(&mut open).contains("The browser goes on"));
+        assert_eq!(open.program.inputs(), [], "the page got no click");
+
+        // The key does the same, from inside the page too; it is the way back as well.
+        let hide = Event::Key(key(KeyCode::Char('\\'), KeyModifiers::ALT));
+        open.handle_terminal(hide.clone(), Instant::now());
+        assert!(!open.side.collapsed());
+        draw(&mut open);
+        let inside = open.inside();
+        click(&mut open, inside);
+        assert!(view(&open).has_keys());
+        open.program.press();
+        open.program.press();
+        open.handle_terminal(hide, Instant::now());
+        assert!(open.side.collapsed() && !open.side.focused() && !view(&open).has_keys());
+        assert_eq!(open.program.inputs(), []);
+    }
+
+    /// Closes the browser as `way` says: the foot's button, or the key with the keys in the page, the panel or the prompt.
+    fn close_by(open: &mut Open, way: &str) -> Option<AppCommand> {
+        if way == "button" {
+            let at = place(open, "Close browser");
+            return click(open, at);
+        }
+        // The panel is chosen, and the page has no keys yet.
+        open.side.set_focused(way == "panel");
+        if way == "page" {
+            let inside = open.inside();
+            click(open, inside);
+            assert!(view(open).has_keys());
+        }
+        open.handle_terminal(Event::Key(key(KeyCode::F(6), KeyModifiers::SHIFT)), Instant::now())
+    }
+
+    #[test]
+    fn close_ends_the_browser_from_the_button_and_from_anywhere_with_the_key() {
+        let key = Event::Key(key(KeyCode::F(6), KeyModifiers::SHIFT));
+        for way in ["button", "page", "panel", "prompt"] {
+            let Some(mut open) = open() else { return };
+            let command = close_by(&mut open, way);
+            assert!(matches!(command, Some(AppCommand::CloseBrowser)), "{way}: {command:?}");
+            assert!(!view(&open).is_running() && !open.side.focused(), "{way}");
+            let shown = screen(&mut open);
+            // From the prompt the first screen keeps its width: the panel is a rail there.
+            assert!(
+                matches!(way, "prompt" | "panel") || shown.contains("The browser is closed"),
+                "{way}: {shown}"
+            );
+            assert!(!shown.contains("Close browser"), "{way}: {shown}");
+            // Without a browser the key does nothing.
+            assert!(open.handle_terminal(key.clone(), Instant::now()).is_none());
+        }
+    }
+
     #[test]
     fn the_mouse_is_the_pages_only_over_it() {
         let Some(mut open) = open() else { return };
@@ -609,7 +739,8 @@ mod with_a_page {
             open.app.tick(Instant::now());
             terminal.draw(|frame| open.app.draw(frame)).unwrap();
             let screen = terminal.backend().to_string();
-            assert!(screen.contains("ctrl+\\ back to the prompt"), "{width}:\n{screen}");
+            // The foot has the buttons; the prompt's border names the way back.
+            assert!(screen.contains("Close browser"), "{width}:\n{screen}");
             assert!(screen.contains("ctrl+\\ to prompt"), "{width}:\n{screen}");
             assert!(
                 !screen.contains("esc to prompt") && !screen.contains("esc back"),
@@ -630,13 +761,13 @@ mod with_a_page {
     fn a_tab_that_was_only_chosen_still_gives_the_keys_back_with_esc() {
         let Some(mut open) = open() else { return };
         open.side.set_focused(true);
-        for (width, foot) in [(120, "esc back to prompt"), (70, "esc back to chat")] {
+        for width in [120, 70] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
             open.app.tick(Instant::now());
             terminal.draw(|frame| open.app.draw(frame)).unwrap();
             let screen = terminal.backend().to_string();
             assert!(
-                screen.contains(foot) && screen.contains("esc to prompt"),
+                screen.contains("Close browser") && screen.contains("esc to prompt"),
                 "{width}:\n{screen}"
             );
             assert!(!screen.contains("ctrl+\\ to prompt"), "{width}:\n{screen}");

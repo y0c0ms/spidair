@@ -75,6 +75,12 @@ impl Dirs {
         }
     }
 
+    /// The commands of a nested script start where the command that runs it is: whether a `cd` before that one may have failed is
+    /// decided already.
+    pub(super) fn settle(&mut self) {
+        self.stayed.clear();
+    }
+
     /// These folders after a move to `target`.
     pub(super) fn moved(&self, target: &str, home: &Path) -> Self {
         let target = expand_home(target, home);

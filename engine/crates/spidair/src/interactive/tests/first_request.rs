@@ -45,7 +45,10 @@ async fn a_loop_asks_before_its_first_request_rewrites_the_prompt() {
         let looping = controls.clone();
         let command = tokio::spawn(async move { apply(&controls, AppCommand::Loop("say hi".into())).await });
         let (title, reply) = question(&mut ui).await;
-        assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+        assert!(
+            title.contains("reads the conversation again, about 50,000 tokens"),
+            "{title}"
+        );
         assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
         reply.send(choice).unwrap();
         command.await.unwrap();
@@ -91,7 +94,10 @@ async fn an_answer_in_the_todo_tab_asks_before_its_request_rewrites_the_prompt()
         };
         let command = tokio::spawn(async move { apply(&controls, answer).await });
         let (title, reply) = question(&mut ui).await;
-        assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+        assert!(
+            title.contains("reads the conversation again, about 50,000 tokens"),
+            "{title}"
+        );
         assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
         reply.send(choice).unwrap();
         assert!(command.await.unwrap());

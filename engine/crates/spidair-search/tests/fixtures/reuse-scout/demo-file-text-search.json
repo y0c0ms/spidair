@@ -1,0 +1,685 @@
+{
+  "id": "demo-file-text-search",
+  "stack": "rust",
+  "part": {
+    "name": "file text search",
+    "role": "walk a directory and scan files for matches"
+  },
+  "expected": [
+    "grep",
+    "grep-searcher"
+  ],
+  "expectVerdictNot": "BORROW",
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "grep",
+      "url": "https://crates.io/crates/grep",
+      "verified": true,
+      "description": "Fast line oriented regex searching as a library.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-22T23:02:03.605046Z",
+      "downloads": 7094806,
+      "facts": {
+        "keywords": [
+          "egrep",
+          "grep",
+          "pattern",
+          "regex",
+          "search"
+        ],
+        "categories": [],
+        "docItems": [],
+        "dependentsTotal": 87,
+        "dependents": [
+          {
+            "name": "cargo-machete",
+            "categories": [],
+            "keywords": [],
+            "description": "Find unused dependencies with this one weird trick!",
+            "downloads": 3454219
+          },
+          {
+            "name": "ripgrep",
+            "categories": [
+              "command-line-utilities",
+              "text-processing"
+            ],
+            "keywords": [
+              "egrep",
+              "grep",
+              "pattern",
+              "regex",
+              "search"
+            ],
+            "description": "ripgrep is a line-oriented search tool that recursively searches the current\ndirectory for a regex pattern while respecting gitignore rules. ripgrep has\nfirst class support on Windows, macOS and Linux.",
+            "downloads": 1693915
+          },
+          {
+            "name": "safe_network",
+            "categories": [],
+            "keywords": [],
+            "description": "The Safe Network Core. API message definitions, routing and nodes, client core api.",
+            "downloads": 380909
+          },
+          {
+            "name": "web-view",
+            "categories": [
+              "rendering",
+              "gui",
+              "visualization",
+              "api-bindings",
+              "web-programming"
+            ],
+            "keywords": [
+              "webkit",
+              "desktop",
+              "web",
+              "electron",
+              "gui"
+            ],
+            "description": "Rust bindings for webview, a tiny cross-platform library to render web-based GUIs for desktop applications",
+            "downloads": 229628
+          },
+          {
+            "name": "grip-grab",
+            "categories": [
+              "command-line-interface",
+              "command-line-utilities",
+              "concurrency",
+              "development-tools"
+            ],
+            "keywords": [
+              "cli",
+              "grep",
+              "ripgrep",
+              "rust",
+              "search"
+            ],
+            "description": "A faster, more lightweight ripgrep alternative.",
+            "downloads": 43077
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "grep-searcher",
+      "url": "https://crates.io/crates/grep-searcher",
+      "verified": true,
+      "description": "Fast line oriented regex searching as a library.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-22T23:01:02.154737Z",
+      "downloads": 25847453,
+      "facts": {
+        "keywords": [
+          "egrep",
+          "grep",
+          "pattern",
+          "regex",
+          "search"
+        ],
+        "categories": [],
+        "docItems": [
+          "BinaryDetection",
+          "Encoding",
+          "LineIter",
+          "LineStep",
+          "MmapChoice",
+          "Searcher",
+          "SearcherBuilder",
+          "SinkContext",
+          "SinkFinish",
+          "SinkMatch",
+          "ConfigError",
+          "SinkContextKind",
+          "Sink",
+          "SinkError"
+        ],
+        "dependentsTotal": 167,
+        "dependents": [
+          {
+            "name": "grep-printer",
+            "categories": [],
+            "keywords": [
+              "grep",
+              "pattern",
+              "print",
+              "printer",
+              "sink"
+            ],
+            "description": "An implementation of the grep crate's Sink trait that provides standard\nprinting of search results, similar to grep itself.",
+            "downloads": 11170248
+          },
+          {
+            "name": "grep",
+            "categories": [],
+            "keywords": [
+              "egrep",
+              "grep",
+              "pattern",
+              "regex",
+              "search"
+            ],
+            "description": "Fast line oriented regex searching as a library.",
+            "downloads": 7094806
+          },
+          {
+            "name": "tokei",
+            "categories": [
+              "development-tools",
+              "command-line-utilities",
+              "visualization"
+            ],
+            "keywords": [
+              "cli",
+              "cloc",
+              "lines",
+              "statistics",
+              "utility"
+            ],
+            "description": "Count your code, quickly.",
+            "downloads": 1871746
+          },
+          {
+            "name": "cargo-sort-derives",
+            "categories": [
+              "command-line-utilities",
+              "development-tools::cargo-plugins"
+            ],
+            "keywords": [
+              "cargo",
+              "derive",
+              "plugin",
+              "subcommand"
+            ],
+            "description": "Cargo subcommand to sort derive attributes",
+            "downloads": 198868
+          },
+          {
+            "name": "cfn-guard",
+            "categories": [],
+            "keywords": [
+              "cfn-guard",
+              "compliance",
+              "guard",
+              "policy-as-code",
+              "security"
+            ],
+            "description": "AWS CloudFormation Guard is an open-source general-purpose policy-as-code evaluation tool. It provides developers with a simple-to-use, yet powerful and expressive domain-specific language (DSL) to define policies and enables developers to validate JSON- or YAML- formatted structured data with those policies.",
+            "downloads": 126142
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "grep-regex",
+      "url": "https://crates.io/crates/grep-regex",
+      "verified": true,
+      "description": "Use Rust's regex library with the 'grep' crate.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-22T23:00:49.377433Z",
+      "downloads": 24136379,
+      "facts": {
+        "keywords": [
+          "grep",
+          "line",
+          "pattern",
+          "regex",
+          "search"
+        ],
+        "categories": [],
+        "docItems": [
+          "Error",
+          "RegexCaptures",
+          "RegexMatcher",
+          "RegexMatcherBuilder",
+          "ErrorKind"
+        ],
+        "dependentsTotal": 172,
+        "dependents": [
+          {
+            "name": "grep-searcher",
+            "categories": [],
+            "keywords": [
+              "egrep",
+              "grep",
+              "pattern",
+              "regex",
+              "search"
+            ],
+            "description": "Fast line oriented regex searching as a library.",
+            "downloads": 25847453
+          },
+          {
+            "name": "grep-printer",
+            "categories": [],
+            "keywords": [
+              "grep",
+              "pattern",
+              "print",
+              "printer",
+              "sink"
+            ],
+            "description": "An implementation of the grep crate's Sink trait that provides standard\nprinting of search results, similar to grep itself.",
+            "downloads": 11170248
+          },
+          {
+            "name": "grep",
+            "categories": [],
+            "keywords": [
+              "egrep",
+              "grep",
+              "pattern",
+              "regex",
+              "search"
+            ],
+            "description": "Fast line oriented regex searching as a library.",
+            "downloads": 7094806
+          },
+          {
+            "name": "cargo-sort-derives",
+            "categories": [
+              "command-line-utilities",
+              "development-tools::cargo-plugins"
+            ],
+            "keywords": [
+              "cargo",
+              "derive",
+              "plugin",
+              "subcommand"
+            ],
+            "description": "Cargo subcommand to sort derive attributes",
+            "downloads": 198868
+          },
+          {
+            "name": "cfn-guard",
+            "categories": [],
+            "keywords": [
+              "cfn-guard",
+              "compliance",
+              "guard",
+              "policy-as-code",
+              "security"
+            ],
+            "description": "AWS CloudFormation Guard is an open-source general-purpose policy-as-code evaluation tool. It provides developers with a simple-to-use, yet powerful and expressive domain-specific language (DSL) to define policies and enables developers to validate JSON- or YAML- formatted structured data with those policies.",
+            "downloads": 126142
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "ignore",
+      "url": "https://crates.io/crates/ignore",
+      "verified": true,
+      "description": "A fast library for efficiently matching ignore files such as `.gitignore`\nagainst file paths.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-22T23:01:49.294201Z",
+      "downloads": 224959755,
+      "facts": {
+        "keywords": [
+          "file",
+          "gitignore",
+          "glob",
+          "ignore",
+          "pattern"
+        ],
+        "categories": [],
+        "docItems": [
+          "DirEntry",
+          "IncrementalIgnore",
+          "IncrementalMatch",
+          "Walk",
+          "WalkBuilder",
+          "WalkParallel",
+          "Error",
+          "Match",
+          "WalkState",
+          "ParallelVisitor",
+          "ParallelVisitorBuilder"
+        ],
+        "dependentsTotal": 3085,
+        "dependents": [
+          {
+            "name": "globwalk",
+            "categories": [
+              "filesystem"
+            ],
+            "keywords": [
+              "walk",
+              "glob",
+              "regex",
+              "iterator",
+              "pattern"
+            ],
+            "description": "Glob-matched recursive file system walking.",
+            "downloads": 98763496
+          },
+          {
+            "name": "jwalk",
+            "categories": [
+              "concurrency",
+              "filesystem"
+            ],
+            "keywords": [
+              "directory",
+              "iterator",
+              "parallel",
+              "recursive",
+              "walk"
+            ],
+            "description": "Use `dua-core` instead",
+            "downloads": 13878763
+          },
+          {
+            "name": "mdbook",
+            "categories": [],
+            "keywords": [
+              "book",
+              "gitbook",
+              "markdown",
+              "rustbook"
+            ],
+            "description": "Creates a book from markdown files",
+            "downloads": 13219545
+          },
+          {
+            "name": "cargo-util",
+            "categories": [],
+            "keywords": [],
+            "description": "Miscellaneous support code used by Cargo.",
+            "downloads": 11417982
+          },
+          {
+            "name": "cargo",
+            "categories": [],
+            "keywords": [],
+            "description": "Cargo, a package manager for Rust.",
+            "downloads": 8532318
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": false
+    },
+    {
+      "source": "crates",
+      "name": "walkdir",
+      "url": "https://crates.io/crates/walkdir",
+      "verified": true,
+      "description": "Recursively walk a directory.",
+      "license": "Unlicense/MIT",
+      "lastRelease": "2026-11-21T03:06:27.622382Z",
+      "downloads": 819197393,
+      "repo": "BurntSushi/walkdir",
+      "facts": {
+        "keywords": [
+          "directory",
+          "iterator",
+          "recursive",
+          "walk"
+        ],
+        "categories": [
+          "filesystem"
+        ],
+        "docItems": [
+          "DirEntry",
+          "Error",
+          "FilterEntry",
+          "IntoIter",
+          "WalkDir",
+          "DirEntryExt",
+          "Result"
+        ],
+        "dependentsTotal": 7350,
+        "dependents": [
+          {
+            "name": "syn",
+            "categories": [
+              "development-tools::procedural-macro-helpers",
+              "parser-implementations"
+            ],
+            "keywords": [
+              "macros",
+              "syn"
+            ],
+            "description": "Parser for Rust source code",
+            "downloads": 3244819663
+          },
+          {
+            "name": "toml",
+            "categories": [
+              "parser-implementations",
+              "encoding",
+              "parsing",
+              "config"
+            ],
+            "keywords": [
+              "encoding",
+              "no_std",
+              "toml"
+            ],
+            "description": "A native Rust encoder and decoder of TOML-formatted files and streams. Provides\nimplementations of the standard Serialize/Deserialize traits for TOML data to\nfacilitate deserializing and serializing Rust structures.",
+            "downloads": 1207852979
+          },
+          {
+            "name": "toml_edit",
+            "categories": [
+              "parser-implementations",
+              "encoding",
+              "parsing",
+              "config"
+            ],
+            "keywords": [
+              "encoding",
+              "toml"
+            ],
+            "description": "Yet another format-preserving TOML parser.",
+            "downloads": 1088684790
+          },
+          {
+            "name": "h2",
+            "categories": [
+              "network-programming",
+              "asynchronous",
+              "web-programming"
+            ],
+            "keywords": [
+              "async",
+              "http",
+              "non-blocking"
+            ],
+            "description": "An HTTP/2 client and server",
+            "downloads": 1024650803
+          },
+          {
+            "name": "zstd",
+            "categories": [
+              "api-bindings",
+              "compression"
+            ],
+            "keywords": [
+              "compression",
+              "zstandard",
+              "zstd"
+            ],
+            "description": "Binding for the zstd compression library.",
+            "downloads": 509190295
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "ripgrep",
+      "url": "https://crates.io/crates/ripgrep",
+      "verified": true,
+      "description": "ripgrep is a line-oriented search tool that recursively searches the current\ndirectory for a regex pattern while respecting gitignore rules. ripgrep has\nfirst class support on Windows, macOS and Linux.\n",
+      "license": "Unlicense OR MIT",
+      "lastRelease": "2026-11-22T23:02:08.647074Z",
+      "downloads": 1693915,
+      "repo": "BurntSushi/ripgrep",
+      "facts": {
+        "keywords": [
+          "egrep",
+          "grep",
+          "pattern",
+          "regex",
+          "search"
+        ],
+        "categories": [
+          "command-line-utilities",
+          "text-processing"
+        ],
+        "docItems": [],
+        "dependentsTotal": 1,
+        "dependents": [
+          {
+            "name": "ai-ripgrep",
+            "categories": [],
+            "keywords": [
+              "groq",
+              "llm",
+              "openai",
+              "tools"
+            ],
+            "description": "helping users use ripgrep using AI.",
+            "downloads": 1443
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "skim",
+      "url": "https://crates.io/crates/skim",
+      "verified": true,
+      "description": "Fuzzy Finder in rust!",
+      "license": "MIT",
+      "lastRelease": "2026-10-27T20:42:47.518139Z",
+      "downloads": 2209149,
+      "repo": "skim-rs/skim",
+      "facts": {
+        "keywords": [
+          "fuzzy",
+          "menu",
+          "util"
+        ],
+        "categories": [],
+        "docItems": [
+          "BinOptions",
+          "DisplayContext",
+          "MatchResult",
+          "PreviewContext",
+          "PreviewPosition",
+          "Rank",
+          "Skim",
+          "SkimOutput",
+          "CaseMatching",
+          "FuzzyAlgorithm",
+          "ItemPreview",
+          "MatchRange",
+          "Matches",
+          "Typos",
+          "AsAny",
+          "MatchEngine",
+          "MatchEngineFactory",
+          "Selector",
+          "SkimItem",
+          "exhaustive_match",
+          "printf",
+          "SkimItemReceiver",
+          "SkimItemSender",
+          "SKIM_DEFAULT_COMMAND"
+        ],
+        "dependentsTotal": 139,
+        "dependents": [
+          {
+            "name": "rustyline",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "readline"
+            ],
+            "description": "Rustyline, a readline implementation based on Antirez's Linenoise",
+            "downloads": 63101350
+          },
+          {
+            "name": "httm",
+            "categories": [
+              "command-line-utilities",
+              "os"
+            ],
+            "keywords": [
+              "backup",
+              "cli-utility",
+              "restore",
+              "snapshot",
+              "zfs"
+            ],
+            "description": "A CLI tool for viewing snapshot file versions on ZFS and btrfs datasets",
+            "downloads": 254672
+          },
+          {
+            "name": "dependency_runner",
+            "categories": [
+              "command-line-utilities",
+              "development-tools"
+            ],
+            "keywords": [
+              "dll"
+            ],
+            "description": "ldd for Windows - and more!",
+            "downloads": 252737
+          },
+          {
+            "name": "xplr",
+            "categories": [
+              "command-line-interface",
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "explorer",
+              "file",
+              "manager",
+              "terminal",
+              "tui"
+            ],
+            "description": "A hackable, minimal, fast TUI file explorer",
+            "downloads": 190944
+          },
+          {
+            "name": "mds",
+            "categories": [],
+            "keywords": [
+              "cli",
+              "markdown",
+              "note-taking",
+              "pkm",
+              "skim"
+            ],
+            "description": "A skim-based `*.md` explore and surf note-taking tool",
+            "downloads": 77579
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

@@ -281,6 +281,7 @@ impl ModelPanel {
             owner: theme.fg(Token::MdLink),
             border: theme.fg(Token::BorderAccent),
             muted: theme.fg(Token::Muted),
+            no_counts: false,
         }
     }
 }
@@ -310,7 +311,8 @@ impl Component for ModelPanel {
             } else {
                 Token::Muted
             };
-            ratatui::text::Line::styled(text, theme.fg(token))
+            let line = ratatui::text::Line::styled(text, theme.fg(token));
+            crate::text::truncate(&line, usize::from(area.width), "…")
         });
         lines.splice(footer..footer, styled);
         for (y, line) in (area.y..area.bottom()).zip(&lines) {
@@ -446,6 +448,20 @@ mod tests {
             current_model: Some(model("anthropic", "claude-sonnet-4", Some(true))),
             ..CommandData::default()
         }
+    }
+
+    #[test]
+    fn its_box_has_the_colours_of_the_theme() {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        ModelPanel::new(&data(), "").render(area, &mut buf, &theme);
+        let corner = buf
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "╭")
+            .map(|cell| cell.fg);
+        assert_eq!(corner, Some(theme.color(Token::BorderAccent)));
     }
 
     /// The subagent list: only marked models, the rest counted under the list (`1 hidden`) and named in the title. A

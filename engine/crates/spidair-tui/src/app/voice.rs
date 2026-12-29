@@ -32,6 +32,10 @@ pub(super) struct VoiceUi {
     pub(super) configured: bool,
     /// The second and the word of the reply the last frame showed.
     shown: Option<(u64, usize)>,
+    /// Hold to speak: the recording and its sign.
+    pub(super) hold: crate::voice::hold::Hold,
+    /// Hold to speak can work here: its button shows.
+    pub(super) hold_ready: bool,
     /// The command the last key or click asked of the host (taken by the caller at once, see `take_voice_command`).
     pub(super) outbox: Option<VoiceCommand>,
 }
@@ -107,7 +111,10 @@ impl App {
                 glyphs: render::PanelGlyphs::of(self.glyph_tier),
                 now: self.draw_clock.unwrap_or_else(Instant::now),
             };
-            render::panel_rows(view, &self.theme, width, height)
+            // The sign of hold to speak has two rows: the status line's, and one more.
+            render::panel_rows(view, &self.theme, width, height) + u16::from(self.voice.hold.shows())
+        } else if self.voice.hold.shows() {
+            crate::voice::hold_render::ROWS
         } else if self.voice.strip.has_notice() {
             NOTICE_ROWS
         } else {
@@ -240,6 +247,7 @@ impl App {
             return false;
         };
         match hit {
+            Hit::Hold => return false,
             Hit::Round => self.voice_toggle(now),
             Hit::Mute => self.voice_mute(now),
             Hit::Stop => self.voice_stop(now),

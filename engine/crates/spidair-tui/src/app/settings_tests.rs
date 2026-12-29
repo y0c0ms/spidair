@@ -5,14 +5,15 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
 
 use super::{App, AppCommand, UiRequest};
 use crate::commands::CommandData;
+use crate::panel::settings::PanelSettings;
 use crate::panel::side::files::FilesView;
 use crate::settings::{Button, RowKind, SaveKey, SessionKey, SettingRow, Tone, pins};
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 
 fn harness(id: &str, value: Value) -> SettingRow {
     SettingRow {
@@ -69,7 +70,7 @@ fn rows() -> Vec<SettingRow> {
 
 /// An app with the host's rows, and the Settings tab open with its keys.
 fn open_tab(settings: Vec<SettingRow>) -> App {
-    let mut app = App::new(Theme::default());
+    let mut app = App::new(Theme::default()).with_panel_settings(PanelSettings::default().with_low_motion(true));
     let data = CommandData {
         settings,
         ..CommandData::default()
@@ -86,6 +87,35 @@ fn press(app: &mut App, code: KeyCode) {
 /// The commands the last keys queued for the host.
 fn sent(app: &mut App) -> Vec<AppCommand> {
     app.take_outbox()
+}
+
+/// The screen after a draw, for a test that reads the cells' styles.
+fn drawn(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("a test terminal");
+    term.draw(|frame| app.draw(frame)).expect("draw");
+    term.backend().buffer().clone()
+}
+
+/// The cell where `needle` starts on a drawn buffer.
+fn cell_of(buf: &ratatui::buffer::Buffer, needle: &str) -> (u16, u16) {
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+        if let Some((before, _)) = line.split_once(needle) {
+            let x = before.chars().count();
+            return (u16::try_from(x).expect("a column"), y);
+        }
+    }
+    panic!("{needle} is on the screen");
+}
+
+/// A mouse event at a cell, without modifiers.
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
 }
 
 #[test]
@@ -480,7 +510,58 @@ fn a_paste_goes_into_the_settings_filter() {
         .map(|y| (0..160).map(|x| buf[(x, y)].symbol()).chain(["\n"]).collect::<String>())
         .collect();
     assert!(
-        shown.contains("/ bootAnimation"),
+        shown.contains("⌕ [bootAnimation"),
         "the filter holds the paste:\n{shown}"
     );
+}
+
+#[test]
+fn a_press_in_the_body_lights_the_row_and_a_press_beside_the_body_lights_nothing() {
+    let selected = Theme::default().color(Token::SelectedBg);
+    let mut app = open_tab(rows());
+    let buf = drawn(&mut app, 160, 40);
+    let (x, y) = cell_of(&buf, "About tui.bootAnimation");
+    app.handle_terminal(mouse(MouseEventKind::Down(MouseButton::Left), x, y), Instant::now());
+    let lit = drawn(&mut app, 160, 40);
+    assert_eq!(
+        lit[(x, y)].bg,
+        selected,
+        "the row under the held button is lit through the panel's press_at"
+    );
+
+    let mut app = open_tab(rows());
+    let buf = drawn(&mut app, 160, 40);
+    let (x, y) = cell_of(&buf, "About tui.bootAnimation");
+    app.handle_terminal(mouse(MouseEventKind::Down(MouseButton::Left), 5, y), Instant::now());
+    let beside = drawn(&mut app, 160, 40);
+    assert_ne!(
+        beside[(x, y)].bg,
+        selected,
+        "a press beside the side body lights nothing"
+    );
+}
+
+#[test]
+fn a_drag_from_a_button_is_no_click_and_puts_its_light_out() {
+    let theme = Theme::default();
+    let accent = theme.fg(Token::Accent).fg;
+    let text = theme.fg(Token::Text).fg;
+    let mut app = open_tab(vec![action_bar()]);
+    let buf = drawn(&mut app, 160, 40);
+    let (x, y) = cell_of(&buf, "Restart");
+    assert_eq!(Some(buf[(x, y)].fg), accent, "Restart starts unfocused");
+    app.handle_terminal(mouse(MouseEventKind::Down(MouseButton::Left), x, y), Instant::now());
+    let lit = drawn(&mut app, 160, 40);
+    assert_eq!(Some(lit[(x, y)].fg), text, "Restart lights while the button is held");
+    app.handle_terminal(
+        mouse(MouseEventKind::Drag(MouseButton::Left), x + 10, y + 2),
+        Instant::now(),
+    );
+    let dragged = drawn(&mut app, 160, 40);
+    assert_eq!(Some(dragged[(x, y)].fg), accent, "the drag puts the button's light out");
+    app.handle_terminal(
+        mouse(MouseEventKind::Up(MouseButton::Left), x + 10, y + 2),
+        Instant::now(),
+    );
+    assert!(sent(&mut app).is_empty(), "a drag does not press the button");
 }

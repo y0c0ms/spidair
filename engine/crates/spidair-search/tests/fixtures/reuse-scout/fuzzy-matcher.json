@@ -1,0 +1,499 @@
+{
+  "id": "fuzzy-matcher",
+  "stack": "rust",
+  "part": {
+    "name": "fuzzy matcher",
+    "role": "score a query against a line, subsequence and typo tolerant"
+  },
+  "expected": [
+    "nucleo",
+    "nucleo-matcher",
+    "fuzzy-matcher"
+  ],
+  "recordedAt": "2026-11-28T00:00:00.000Z",
+  "pool": [
+    {
+      "source": "crates",
+      "name": "nucleo",
+      "url": "https://crates.io/crates/nucleo",
+      "verified": true,
+      "description": "plug and play high performance fuzzy matcher",
+      "license": "MPL-2.0",
+      "lastRelease": "2024-04-02T00:32:00.247288Z",
+      "downloads": 2011367,
+      "repo": "helix-editor/nucleo",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Config",
+          "Injector",
+          "Item",
+          "Match",
+          "Matcher",
+          "Nucleo",
+          "Snapshot",
+          "Status",
+          "Utf32Str",
+          "Utf32String"
+        ],
+        "dependentsTotal": 121,
+        "dependents": [
+          {
+            "name": "frizbee",
+            "categories": [
+              "algorithms",
+              "text-processing"
+            ],
+            "keywords": [
+              "fuzzy-matching",
+              "fuzzy-search",
+              "simd",
+              "smith-waterman",
+              "string-matching"
+            ],
+            "description": "Fast typo-resistant fuzzy matching via SIMD smith waterman, similar algorithm to FZF",
+            "downloads": 3073476
+          },
+          {
+            "name": "neo_frizbee",
+            "categories": [
+              "algorithms",
+              "text-processing"
+            ],
+            "keywords": [
+              "fuzzy-matching",
+              "fuzzy-search",
+              "simd",
+              "smith-waterman",
+              "string-matching"
+            ],
+            "description": "Fast typo-resistant fuzzy matching via SIMD smith waterman, similar algorithm to FZF",
+            "downloads": 440632
+          },
+          {
+            "name": "dioxus-cli",
+            "categories": [],
+            "keywords": [
+              "cli",
+              "dioxus",
+              "gui",
+              "mobile",
+              "wasm"
+            ],
+            "description": "CLI for building fullstack web, desktop, and mobile apps with a single codebase.",
+            "downloads": 402995
+          },
+          {
+            "name": "termscp",
+            "categories": [
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "ftp",
+              "scp",
+              "sftp",
+              "terminal",
+              "tui"
+            ],
+            "description": "termscp is a feature rich terminal file transfer and explorer with support for SCP/SFTP/FTP/Kube/S3/GCS/SMB/WebDAV",
+            "downloads": 49102
+          },
+          {
+            "name": "fm-tui",
+            "categories": [
+              "command-line-utilities",
+              "filesystem",
+              "os::unix-apis"
+            ],
+            "keywords": [
+              "file",
+              "file-manager",
+              "manager",
+              "tui",
+              "tuikit"
+            ],
+            "description": "FM : a file manager inspired by ranger and dired{n}{n}Config files   ~/.config/fm/{n}Documentation  https://github.com/qkzk/fm{n}",
+            "downloads": 37481
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "nucleo-matcher",
+      "url": "https://crates.io/crates/nucleo-matcher",
+      "verified": true,
+      "description": "plug and play high performance fuzzy matcher",
+      "license": "MPL-2.0",
+      "lastRelease": "2024-02-20T19:19:06.014847Z",
+      "downloads": 8591504,
+      "repo": "helix-editor/nucleo",
+      "facts": {
+        "keywords": [],
+        "categories": [],
+        "docItems": [
+          "Config",
+          "Matcher",
+          "Utf32Str",
+          "Utf32String"
+        ],
+        "dependentsTotal": 319,
+        "dependents": [
+          {
+            "name": "nucleo",
+            "categories": [],
+            "keywords": [],
+            "description": "plug and play high performance fuzzy matcher",
+            "downloads": 2011367
+          },
+          {
+            "name": "re_ui",
+            "categories": [],
+            "keywords": [],
+            "description": "Rerun GUI theme and helpers, built around egui",
+            "downloads": 1545560
+          },
+          {
+            "name": "nu-command",
+            "categories": [],
+            "keywords": [],
+            "description": "Nushell's built-in commands",
+            "downloads": 671986
+          },
+          {
+            "name": "nu-cli",
+            "categories": [],
+            "keywords": [],
+            "description": "CLI-related functionality for Nushell",
+            "downloads": 629838
+          },
+          {
+            "name": "nu-lsp",
+            "categories": [],
+            "keywords": [],
+            "description": "Nushell's integrated LSP server",
+            "downloads": 130448
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "fuzzy-matcher",
+      "url": "https://crates.io/crates/fuzzy-matcher",
+      "verified": true,
+      "description": "Fuzzy Matching Library",
+      "license": "MIT",
+      "lastRelease": "2020-10-04T07:17:33.156012Z",
+      "downloads": 40157836,
+      "repo": "lotabout/fuzzy-matcher",
+      "facts": {
+        "keywords": [
+          "match",
+          "search",
+          "fuzzy",
+          "text"
+        ],
+        "categories": [],
+        "docItems": [
+          "FuzzyMatcher"
+        ],
+        "dependentsTotal": 482,
+        "dependents": [
+          {
+            "name": "dialoguer",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "cli",
+              "menu",
+              "prompt"
+            ],
+            "description": "A command line prompting library.",
+            "downloads": 99334752
+          },
+          {
+            "name": "inquire",
+            "categories": [
+              "command-line-interface",
+              "value-formatting"
+            ],
+            "keywords": [
+              "ask",
+              "cli",
+              "interactive",
+              "prompt",
+              "question"
+            ],
+            "description": "inquire is a library for building interactive prompts on terminals",
+            "downloads": 25752242
+          },
+          {
+            "name": "bevy-inspector-egui",
+            "categories": [
+              "game-development",
+              "gui",
+              "development-tools::procedural-macro-helpers",
+              "visualization"
+            ],
+            "keywords": [
+              "bevy",
+              "editor",
+              "egui",
+              "inspector",
+              "reflect"
+            ],
+            "description": "Inspector plugin for the bevy game engine",
+            "downloads": 1643685
+          },
+          {
+            "name": "demand",
+            "categories": [],
+            "keywords": [
+              "cli",
+              "console",
+              "prompt"
+            ],
+            "description": "A CLI prompt library",
+            "downloads": 808225
+          },
+          {
+            "name": "requestty",
+            "categories": [
+              "command-line-interface",
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "cli",
+              "enquirer",
+              "inquirer",
+              "interactive",
+              "prompt"
+            ],
+            "description": "An easy-to-use collection of interactive cli prompts",
+            "downloads": 460342
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "skim",
+      "url": "https://crates.io/crates/skim",
+      "verified": true,
+      "description": "Fuzzy Finder in rust!",
+      "license": "MIT",
+      "lastRelease": "2026-10-27T20:42:47.518139Z",
+      "downloads": 2209149,
+      "repo": "skim-rs/skim",
+      "facts": {
+        "keywords": [
+          "fuzzy",
+          "menu",
+          "util"
+        ],
+        "categories": [],
+        "docItems": [
+          "BinOptions",
+          "DisplayContext",
+          "MatchResult",
+          "PreviewContext",
+          "PreviewPosition",
+          "Rank",
+          "Skim",
+          "SkimOutput",
+          "CaseMatching",
+          "FuzzyAlgorithm",
+          "ItemPreview",
+          "MatchRange",
+          "Matches",
+          "Typos",
+          "AsAny",
+          "MatchEngine",
+          "MatchEngineFactory",
+          "Selector",
+          "SkimItem",
+          "exhaustive_match",
+          "printf",
+          "SkimItemReceiver",
+          "SkimItemSender",
+          "SKIM_DEFAULT_COMMAND"
+        ],
+        "dependentsTotal": 139,
+        "dependents": [
+          {
+            "name": "rustyline",
+            "categories": [
+              "command-line-interface"
+            ],
+            "keywords": [
+              "readline"
+            ],
+            "description": "Rustyline, a readline implementation based on Antirez's Linenoise",
+            "downloads": 63101350
+          },
+          {
+            "name": "httm",
+            "categories": [
+              "command-line-utilities",
+              "os"
+            ],
+            "keywords": [
+              "backup",
+              "cli-utility",
+              "restore",
+              "snapshot",
+              "zfs"
+            ],
+            "description": "A CLI tool for viewing snapshot file versions on ZFS and btrfs datasets",
+            "downloads": 254672
+          },
+          {
+            "name": "dependency_runner",
+            "categories": [
+              "command-line-utilities",
+              "development-tools"
+            ],
+            "keywords": [
+              "dll"
+            ],
+            "description": "ldd for Windows - and more!",
+            "downloads": 252737
+          },
+          {
+            "name": "xplr",
+            "categories": [
+              "command-line-interface",
+              "command-line-utilities"
+            ],
+            "keywords": [
+              "explorer",
+              "file",
+              "manager",
+              "terminal",
+              "tui"
+            ],
+            "description": "A hackable, minimal, fast TUI file explorer",
+            "downloads": 190944
+          },
+          {
+            "name": "mds",
+            "categories": [],
+            "keywords": [
+              "cli",
+              "markdown",
+              "note-taking",
+              "pkm",
+              "skim"
+            ],
+            "description": "A skim-based `*.md` explore and surf note-taking tool",
+            "downloads": 77579
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    },
+    {
+      "source": "crates",
+      "name": "sublime_fuzzy",
+      "url": "https://crates.io/crates/sublime_fuzzy",
+      "verified": true,
+      "description": "Fuzzy matching algorithm based on Sublime Text's string search.",
+      "license": "non-standard",
+      "lastRelease": "2020-12-19T14:28:54.354783Z",
+      "downloads": 3777693,
+      "repo": "Schlechtwetterfront/fuzzy-rs",
+      "facts": {
+        "keywords": [
+          "search",
+          "fuzzy",
+          "match",
+          "text"
+        ],
+        "categories": [
+          "text-processing",
+          "algorithms"
+        ],
+        "docItems": [
+          "ContinuousMatch",
+          "ContinuousMatches",
+          "FuzzySearch",
+          "Match",
+          "Scoring",
+          "best_match",
+          "format_simple"
+        ],
+        "dependentsTotal": 28,
+        "dependents": [
+          {
+            "name": "tauri-cli",
+            "categories": [
+              "gui",
+              "web-programming"
+            ],
+            "keywords": [],
+            "description": "Command line interface for building Tauri apps",
+            "downloads": 1999547
+          },
+          {
+            "name": "t-rust-less-lib",
+            "categories": [],
+            "keywords": [],
+            "description": "Password manager library",
+            "downloads": 38165
+          },
+          {
+            "name": "fast-ssh",
+            "categories": [
+              "command-line-utilities",
+              "config"
+            ],
+            "keywords": [
+              "ssh-config",
+              "ssh",
+              "tui",
+              "cli"
+            ],
+            "description": "Quicky connect to your servers by navigating through your SSH config.",
+            "downloads": 14792
+          },
+          {
+            "name": "git-heckout",
+            "categories": [
+              "command-line-utilities",
+              "development-tools",
+              "filesystem"
+            ],
+            "keywords": [
+              "git",
+              "cli",
+              "checkout",
+              "tool"
+            ],
+            "description": "Check out your favorite branches without typing them correctly.",
+            "downloads": 12781
+          },
+          {
+            "name": "riiry",
+            "categories": [],
+            "keywords": [],
+            "description": "Riiry, a cross platform fuzzy launcher similar to rofi.",
+            "downloads": 11483
+          }
+        ],
+        "fetchedAt": 1795824000000
+      },
+      "factsFailed": true
+    }
+  ],
+  "missing": []
+}

@@ -26,7 +26,7 @@ pub mod fixture;
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
@@ -178,12 +178,16 @@ impl Panel for Overlay {
     }
 }
 
+/// The columns a panel takes at least, where the screen has them: two panes side by side need them.
+const MIN_WIDTH: i64 = 84;
+
 /// The overlay's placement: centred, 80% of the width and 76% of the height (the mock's `/model` panel; Node's
 /// `overlayOptions` caps the height at 80%).
 pub fn options() -> OverlayOptions {
     OverlayOptions {
         anchor: Anchor::Center,
         width: Some(SizeValue::Percent { digits: 80, scale: 0 }),
+        min_width: Some(MIN_WIDTH),
         max_height: Some(SizeValue::Percent { digits: 76, scale: 0 }),
         ..OverlayOptions::default()
     }
@@ -222,7 +226,8 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         .border_type(BorderType::Rounded)
         .border_style(theme.fg(Token::BorderAccent).patch(bg))
         .style(bg);
-    let inner = block.inner(rect);
+    // One blank column inside the border on each side.
+    let inner = block.inner(rect).inner(Margin::new(1, 0));
     block.render(rect, buf);
     if inner.is_empty() {
         return;
@@ -244,8 +249,12 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
             title.push(Span::styled(glyphs.edge_bar, theme.fg(Token::Accent).patch(bg)));
         }
     }
-    buf.set_line(inner.x, y, &Line::from(title), inner.width);
-    let info = Line::styled(panel.title_right(), quiet);
+    let title = Line::from(title);
+    let title_width = title.width();
+    buf.set_line(inner.x, y, &title, inner.width);
+    // The state gets what the title leaves, and is cut there: it was written over the title on a narrow screen.
+    let room = usize::from(inner.width).saturating_sub(title_width + 2);
+    let info = crate::text::truncate(&Line::styled(panel.title_right(), quiet), room, "…");
     write_right(buf, inner, y, &info);
     y += 1;
     write_row(buf, inner, y, &rule);
@@ -287,16 +296,16 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     buf.set_line(inner.x, rule_y + 1, &Line::styled(hint, quiet), inner.width);
 }
 
-/// The hint as it fits `width` columns. A hint that is too wide keeps its first item (the arrows) and its last
+/// The hint as it fits `width` columns. A hint that is too wide keeps as many of its first items as fit and its last
 /// (`esc close`) with `...` between, so the way out is never lost. Items are the parts split by ` · `.
 fn fit_hint(hint: &str, width: usize) -> String {
     if hint.width() <= width {
         return hint.to_string();
     }
     let items: Vec<&str> = hint.split(" · ").collect();
-    if let (Some(first), Some(last)) = (items.first(), items.last()) {
-        if items.len() > 2 {
-            let short = format!("{first} · ... · {last}");
+    if let Some(last) = items.last() {
+        for keep in (1..items.len().saturating_sub(1)).rev() {
+            let short = format!("{} · ... · {last}", items[..keep].join(" · "));
             if short.width() <= width {
                 return short;
             }
@@ -338,6 +347,31 @@ mod tests {
     use crate::commands::CommandData;
     use crate::prompt_frame::icons::{IconMode, glyphs};
 
+    /// The state on the right gets what the title leaves, two blanks between them, and is cut there.
+    #[test]
+    fn a_long_state_is_cut_beside_the_title() {
+        let stored: Vec<String> = login_list::BASE.iter().map(|entry| entry.label.to_owned()).collect();
+        let mut panel = Overlay::Login(LoginPanel::new(&stored, &[]));
+        let area = Rect::new(0, 0, 84, 30);
+        let mut buf = Buffer::empty(area);
+        draw(
+            &mut panel,
+            area,
+            &mut buf,
+            &Theme::default(),
+            None,
+            glyphs(IconMode::Unicode),
+        );
+        let frame = frame_rect(&panel, area);
+        let row: String = (frame.x + 2..frame.right() - 2)
+            .map(|x| buf[(x, frame.y + 1)].symbol())
+            .collect();
+        assert!(
+            row.starts_with("Log in  stored: Anthropic") && row.ends_with('…'),
+            "{row}"
+        );
+    }
+
     /// A split pane dragged down to a few rows with a panel open: the frame wrote its rule below the screen, which is a
     /// panic, and the session's screen was gone.
     #[test]
@@ -368,5 +402,19 @@ mod tests {
                 let _ = panel.cursor(area);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::fit_hint;
+
+    #[test]
+    fn a_hint_keeps_the_first_items_that_fit_and_the_way_out() {
+        let hint = "↑↓ move · tab pane · enter choose · esc close";
+        assert_eq!(fit_hint(hint, 45), hint);
+        assert_eq!(fit_hint(hint, 44), "↑↓ move · tab pane · ... · esc close");
+        assert_eq!(fit_hint(hint, 36), "↑↓ move · tab pane · ... · esc close");
+        assert_eq!(fit_hint(hint, 35), "↑↓ move · ... · esc close");
     }
 }

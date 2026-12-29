@@ -6,6 +6,10 @@
 //! scrolls that band with DECSTBM and SU, then writes only the cells that still differ. Rows outside the band are
 //! not touched.
 //!
+//! The scroll moves whole rows, and a terminal moves the pictures on them too: a page in the side column went up with the
+//! transcript and stayed there, cut (operator, 2026-12-27). So nothing is scrolled while a picture is on the screen
+//! ([`Pictures`]): the changed cells are written, and no picture is ever moved.
+//!
 //! The sequences are VT100 and xterm: SGR reset (the rows the terminal inserts take the default background), DECSTBM
 //! to the band, SU by the shift, and DECSTBM reset (which also homes the cursor; ratatui moves before each run of cells).
 //! Ghostty, `WezTerm`, xterm and tmux implement them. Terminals without them would show scrolled rows wrong; the
@@ -13,6 +17,8 @@
 
 use std::cell::Cell as Slot;
 use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
@@ -99,6 +105,30 @@ pub(super) struct ScrollBackend<W: Write> {
     /// what `get_cursor_position` answers: asking the terminal (`ESC [6n`) blocked up to 2 s on each clear and ended
     /// the session with "The cursor position could not be read" on a terminal that does not answer.
     cursor: Position,
+    pictures: Pictures,
+}
+
+/// Whether a picture is on the screen, told by who draws the frame while it is drawn. A clone tells the same backend.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Pictures(Arc<Shown>);
+
+#[derive(Debug, Default)]
+struct Shown {
+    now: AtomicBool,
+    before: AtomicBool,
+}
+
+impl Pictures {
+    /// Says whether the frame being drawn has a picture. The one before it counts too: its pictures leave the terminal only
+    /// after the frame is written.
+    pub(super) fn set(&self, shown: bool) {
+        let before = self.0.now.swap(shown, Ordering::Relaxed);
+        self.0.before.store(before, Ordering::Relaxed);
+    }
+
+    fn any(&self) -> bool {
+        self.0.now.load(Ordering::Relaxed) || self.0.before.load(Ordering::Relaxed)
+    }
 }
 
 impl<W: Write> ScrollBackend<W> {
@@ -110,7 +140,13 @@ impl<W: Write> ScrollBackend<W> {
             area: Slot::new(area),
             cursor_visible: false,
             cursor: Position::ORIGIN,
+            pictures: Pictures::default(),
         }
+    }
+
+    /// Where the drawer of a frame says whether it has a picture.
+    pub(super) fn pictures(&self) -> Pictures {
+        self.pictures.clone()
     }
 }
 
@@ -129,7 +165,11 @@ impl<W: Write> Backend for ScrollBackend<W> {
             next[(x, y)] = cell.clone();
         }
         let mut prev = std::mem::replace(&mut self.shown, next);
-        let band = find_band(&prev, &self.shown);
+        let band = if self.pictures.any() {
+            None
+        } else {
+            find_band(&prev, &self.shown)
+        };
         if let Some(band) = band {
             shift_up(&mut prev, band);
             write_scroll(&mut self.inner, band)?;

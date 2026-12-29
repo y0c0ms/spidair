@@ -648,6 +648,10 @@ pub(super) fn names_only(n: &Cmd<'_>) -> bool {
     match n.head {
         "cut" => delim && a.iter().any(|x| x == "-f1"),
         "sed" => a.iter().any(|x| x.starts_with("s/=.*/")),
+        "awk" | "gawk" | "mawk" => {
+            let by_equals = a.iter().any(|x| x == "-F=") || a.windows(2).any(|w| w[0] == "-F" && w[1] == "=");
+            by_equals && a.last().is_some_and(|x| x.replace(' ', "") == "{print$1}")
+        }
         "grep" if short(a, 'v') || long(a, "--invert-match") => secret,
         "grep" if short(a, 'c') || short(a, 'q') => true,
         // The match alone, and the pattern can match no value.

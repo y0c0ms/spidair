@@ -132,9 +132,9 @@ fn a_caught_panic_leaves_the_screen_to_the_app() {
 fn a_panic_of_the_drawing_thread_gives_the_terminal_back_and_says_why() {
     let h = Harness::new(vec![]);
     let mut term = child(&h, "tab");
-    // The tab is before the last one, Settings: alt+9.
+    // The tab is before the last one, Settings: alt+8.
     term.wait_for(MODEL);
-    term.send(b"\x1b9");
+    term.send(b"\x1b8");
     let begun = Instant::now();
     while term.is_running() {
         assert!(begun.elapsed() < WAIT, "the app goes on:\n{}", term.screen());

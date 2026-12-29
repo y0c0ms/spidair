@@ -160,8 +160,9 @@ retries = 1
 slow-timeout = { period = "60s", terminate-after = 60 }
 
 [[profile.default.overrides]]
-filter = 'package(spidair-voice-io) & binary(rig) & test(/^(barge|echo_path|aec|stop|spike|window)::/)'
+filter = 'package(spidair-voice-io) & binary(rig) & test(/^(barge|echo_path|aec|stop|spike|window|quick|speakers|dictate)::/)'
 test-group = 'voice-rig'
+slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The critical-path regression suite (docs/engine/design/critical-suite.md; operator, 2026-12-21): the tests that prove
 # the features the 09:00 Windows build must keep unaffected by a night's merges. Run one command: engine/tools/critical.sh

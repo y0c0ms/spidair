@@ -1,0 +1,40 @@
+{
+  "goal": "PDF text extraction",
+  "stack": "rust",
+  "fixed_now_ms": 1798502400000,
+  "part": {
+    "name": "PDF parser",
+    "role": "read PDF objects, xref and object streams",
+    "candidates": ["lopdf", "invented-crate-xyz"]
+  },
+  "crate": {
+    "crate": {
+      "name": "lopdf",
+      "description": "A Rust library for PDF document manipulation.",
+      "downloads": 33666205,
+      "newest_version": "0.38.0",
+      "repository": "https://github.com/J-F-Liu/lopdf",
+      "keywords": ["editing", "manipulation", "merge", "pdf"],
+      "categories": ["text-processing"]
+    },
+    "versions": [
+      {"num": "0.38.0", "license": "MIT", "created_at": "2026-11-04T02:14:10.293460Z"}
+    ]
+  },
+  "reverse_dependencies": {
+    "meta": {"total": 470},
+    "versions": [{"id": 1, "crate": "pdf-extract"}],
+    "dependencies": [{"version_id": 1}]
+  },
+  "dependent_crate": {
+    "crate": {
+      "name": "pdf-extract",
+      "description": "A library to extract content from pdfs",
+      "downloads": 9128571,
+      "keywords": ["pdf", "pdf2text", "pdf2txt", "text"],
+      "categories": []
+    }
+  },
+  "docs_html": "<a href=\"struct.Document.html\">Document</a><a href=\"struct.Reader.html\">Reader</a><a href=\"enum.Object.html\">Object</a>",
+  "readme": "lopdf is a Rust library for PDF document manipulation. It reads and writes PDF objects, cross-reference tables and object streams."
+}

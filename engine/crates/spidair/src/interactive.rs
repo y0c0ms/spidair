@@ -98,6 +98,7 @@ pub(crate) mod scope;
 mod sessions;
 mod small;
 mod trust;
+pub(crate) mod user_shell;
 mod voice_host;
 pub(crate) mod waiting;
 
@@ -283,6 +284,8 @@ pub(crate) async fn run(
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
     restart.follow_plan(wiring.plan_mode());
+    let shell: Arc<user_shell::UserShell> = Arc::default();
+    restart.follow_shell(Arc::clone(&shell));
     let restarting = Arc::clone(&restart);
     host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
@@ -442,13 +445,19 @@ pub(crate) async fn run(
             patience: cache_notice::unattended_after(&env),
         },
         mail: Arc::default(),
+        shell: Arc::clone(&shell),
+        guard: Some(wiring.guard()),
     };
     controls.mail.follow(&controls);
     controls.refresh_commands();
     for provider in late_providers {
         tokio::spawn(ask_provider(controls.clone(), provider));
     }
-    voice_host::start_with_voice(&controls);
+    controls.restart.follow_voice({
+        let voice = Arc::clone(&controls.voice);
+        move || voice.carried()
+    });
+    voice_host::start_with_voice(&controls, crate::restart::carried_voice(session.as_ref()));
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
     // once the relay is subscribed (below), so no event of the continuation is lost. The messages the old engine's
     // queues held are put back in the agent's queues and sent with that continuation or in a run of their own.
@@ -710,6 +719,7 @@ fn ui_app(
     let restart_draft_file = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV);
     let app = App::new(theme)
         .with_themes_dir(themes)
+        .with_reminders(spidair_todo::RemindersFile::in_dir(config.dir().path()))
         .with_plan_mode(plan, link)
         .with_voice_configured(voice)
         .with_restart_draft(restart_draft)
@@ -917,6 +927,10 @@ pub(crate) struct Controls {
     attendance: Attendance,
     /// The messages of `spidair send`.
     mail: Arc<mail::Mail>,
+    /// The user's own command that runs (`!command`, see [`user_shell`]).
+    shell: Arc<user_shell::UserShell>,
+    /// The guard that hides the secrets of the user's own commands; `None` in tests.
+    guard: Option<Arc<spidair::guard::GuardHook>>,
 }
 
 impl Controls {
@@ -967,6 +981,7 @@ impl Controls {
         if taken {
             return;
         }
+        self.voice.off_note_taken_back();
         let notice = format!("not sent, the engine is stopping for a restart: {text}");
         self.ui.send(UiRequest::Dequeued(vec![text])).ok();
         self.notify(notice, Level::Warning);
@@ -1042,6 +1057,16 @@ impl Controls {
         images::message(text, images)
     }
 
+    /// [`Self::prompt_message`] of what was typed (or the restart's own message): the first one after voice ended tells the
+    /// agent so, in front of the words.
+    fn typed_message(&self, typed: &str, prepare: bool) -> UserMessage {
+        let mut message = self.prompt_message(typed, prepare);
+        if self.voice.off_note_due(&self.agent, typed) {
+            images::put_in_front(&mut message, spidair_types::VOICE_OFF_NOTE);
+        }
+        message
+    }
+
     /// Alt+Up (Node's restore of queued messages): the queued texts leave the queue and go to the app's editor.
     fn dequeue(&self) {
         self.ui.send(UiRequest::Dequeued(self.take_queued())).ok();
@@ -1050,10 +1075,12 @@ impl Controls {
     /// The queued steering and follow-up messages, taken out of the queues: they are not sent by the agent any more.
     fn take_queued(&self) -> Vec<String> {
         let (steering, follow_up) = self.agent.clear_queues();
+        self.voice.off_note_taken_back();
         steering
             .into_iter()
             .chain(follow_up)
             .filter(|text| !text.is_empty())
+            .map(|text| spidair_types::without_voice_note(&text).to_owned())
             .collect()
     }
 
@@ -1258,29 +1285,20 @@ impl Controls {
     }
 
     /// `/thinking`: the chosen level, clamped to the model as the rpc command does, then the footer. A change is recorded
-    /// in the session (`thinking_level_change`), which is what a resume reads back. A change the cached requests cannot
-    /// take is refused and changes nothing. On a model without a cache-safe switch a change that re-reads the cached
-    /// prompt is put to the operator first (see `predicted_bust`): switch now, compact and then switch, or keep the level.
+    /// in the session (`thinking_level_change`), which is what a resume reads back. A change that re-reads the cached
+    /// prompt (another level on a model without a cache-safe switch, thinking off or on) is put to the operator first (see `predicted_bust`): switch now, compact and then switch, or keep the level.
     async fn set_thinking(&self, level: ThinkingLevel) {
-        let target = match spidair_rpc::checked_thinking(&self.agent, level) {
-            Ok(target) => target,
-            Err(refusal) => {
-                self.show_level_in_force();
-                self.notify(refusal, Level::Error);
-                return;
-            }
-        };
-        let before = self.agent.config().thinking;
+        let config = self.agent.config();
+        let (model, before) = (config.model, config.thinking);
+        let target = spidair_rpc::clamp(&model, level);
         let chosen = self.agent.chosen_thinking();
         let mut switch_now = false;
-        if predicted_bust::level_change_asks(
-            &self.agent.config().model,
-            self.agent.request_thinking().is_some(),
-            target != before,
-        ) {
+        let fixed = self.agent.request_thinking();
+        let asks = |effort: &ThinkingLevel| spidair_provider::rereads_the_cache(&model, Some(*effort), before, target);
+        if let Some(effort) = fixed.filter(asks) {
             // Not changed yet: the question is read over the level in force.
             self.show_level_in_force();
-            match predicted_bust::ask_level(self, target.as_str()).await {
+            match predicted_bust::ask_level(self, effort, target).await {
                 // Switch now: the next request sends the level, and re-reads the prompt.
                 Some(0) => switch_now = true,
                 // Compact, then switch: the level rides on the compaction's rewrite.
@@ -1294,24 +1312,22 @@ impl Controls {
         }
         // Not asked, so nothing was fixed a moment ago: a run whose first request went out since then refuses the change, which
         // is asked when the level is chosen again.
-        let set = if switch_now {
-            spidair_rpc::set_thinking
+        let applied = if switch_now {
+            // The next request sends the level as its fixed effort. Its re-read was agreed to: it is no bust to report.
+            let applied = spidair_rpc::set_thinking(&self.agent, target);
+            self.agent.set_request_thinking(Some(applied));
+            self.host.expect_rewrite();
+            applied
         } else {
-            spidair_rpc::set_thinking_unless_fixed
-        };
-        let applied = match set(&self.agent, target) {
-            Ok(applied) => applied,
-            Err(refusal) => {
-                self.show_level_in_force();
-                self.notify(refusal, Level::Error);
-                return;
+            match spidair_rpc::set_thinking_unless_fixed(&self.agent, target) {
+                Ok(applied) => applied,
+                Err(refusal) => {
+                    self.show_level_in_force();
+                    self.notify(refusal, Level::Error);
+                    return;
+                }
             }
         };
-        if switch_now {
-            // The next request sends the level as its fixed effort. The on/off state of the session is kept: it is what the
-            // refusal reads (`Agent::request_thinking`), and a change to or from off was refused before the question.
-            self.agent.set_request_thinking(Some(applied));
-        }
         let recorded = match &self.session {
             Some(session) if applied != chosen => lock(session)
                 .append_thinking_level_change(applied)
@@ -1542,7 +1558,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             // The app sends a prompt when its own running flag says the agent is idle, and that flag can lag the engine
             // (after a restart the continuation run is the engine's). A prompt that meets a run is a steer: a follow-up
             // would wait for the whole run to end, the next tool boundary is where it belongs.
-            let message = controls.prompt_message(&text, true);
+            let message = controls.typed_message(&text, true);
             let taken = if controls.agent.is_idle() {
                 controls.agent.start(message)
             } else {
@@ -1555,13 +1571,13 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             controls.say_if_not_sent(taken, text);
         }
         AppCommand::FollowUp(text) => {
-            let taken = controls.agent.start(controls.prompt_message(&text, true));
+            let taken = controls.agent.start(controls.typed_message(&text, true));
             controls.say_if_not_sent(taken, text);
         }
         // A continuation is the restart's message, not the operator's (away mode and a running command ignore it), but it
         // starts a run the same way.
         AppCommand::Continuation(text) => {
-            controls.agent.start(controls.prompt_message(&text, true));
+            controls.agent.start(controls.typed_message(&text, true));
         }
         // The messages a restart carried are already in the agent's queues; a run with the next batch starts here,
         // unless the continuation's run (or another) is already active.
@@ -1571,7 +1587,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
         // queued to an idle agent would wait for the next event.
         AppCommand::Steer(text) => {
-            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, false));
+            let taken = controls.agent.steer_or_start(controls.typed_message(&text, false));
             controls.say_if_not_sent(taken, text);
         }
         // As a prompt when idle and as a steer during a run, but it is no loop prompt: nobody typed it.
@@ -1580,6 +1596,14 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
             controls.say_if_not_sent(taken, text);
         }
+        AppCommand::Shell { command, hidden } => {
+            let line = format!("{}{command}", if hidden { "!!" } else { "!" });
+            if !user_shell::run(controls, command, hidden) {
+                controls.ui.send(UiRequest::ReturnPrompt(line)).ok();
+                controls.notify(spidair_tui::app::SHELL_BUSY.to_owned(), Level::Warning);
+            }
+        }
+        AppCommand::StopShell => controls.shell.cancel(),
         AppCommand::InterruptTools => controls.agent.interrupt_tools(),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
@@ -1647,6 +1671,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::OpenBrowser(_url) => {
             crate::browser_tool::open_for_user(controls.browser.clone(), controls.ui.clone());
         }
+        AppCommand::CloseBrowser => crate::browser_tool::close_for_user(controls.browser.clone(), controls.ui.clone()),
         AppCommand::NewSession => controls.new_session().await,
         AppCommand::Resume(id) => controls.resume(&id).await,
         AppCommand::ResumeFile(path) => controls.open_session(&path).await,
@@ -1783,6 +1808,8 @@ async fn apply_commands(controls: Controls, commands: UnboundedReceiver<AppComma
             break;
         }
     }
+    // The relay still saves what is said now: what the user's command printed is in the session that is resumed later.
+    controls.shell.stop().await;
     controls.session
 }
 
@@ -1850,6 +1877,7 @@ mod tests {
 
     mod first_request;
     mod switches;
+    mod user_shell;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {
@@ -2410,6 +2438,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         (controls, requests)
     }
@@ -2759,21 +2789,37 @@ mod tests {
         )));
     }
 
-    /// The screen shows a chosen level from the key press on (issue #87), so a refused one has to be taken back.
+    /// Cancels the first question that comes, which is about `about`; what was sent before it.
+    async fn cancel_question(ui: &mut UnboundedReceiver<UiRequest>, about: &str) -> Vec<UiRequest> {
+        let mut sent = Vec::new();
+        while let Some(request) = ui.recv().await {
+            let UiRequest::Select { title, items, reply } = request else {
+                sent.push(request);
+                continue;
+            };
+            assert!(title.contains(about), "{title}");
+            assert_eq!(items.len(), 3);
+            reply.send(None).unwrap();
+            break;
+        }
+        sent
+    }
+
+    /// The screen shows a chosen level from the key press on (issue #87), so one that the operator then does not take has to be
+    /// taken back, before the question and after it.
     #[tokio::test]
-    async fn a_refused_level_sends_the_level_in_force_again() {
+    async fn a_level_that_is_not_taken_sends_the_level_in_force_again() {
         let reasoning = model("p", "r", true);
         let agent = idle_agent(reasoning.clone());
         agent.set_thinking(ThinkingLevel::Medium);
         agent.set_request_thinking(Some(ThinkingLevel::Medium));
         let (controls, mut ui) = controls(agent.clone(), vec![reasoning]);
-        apply(&controls, AppCommand::SetThinking(ThinkingLevel::Off)).await;
-        assert_eq!(
-            agent.config().thinking,
-            ThinkingLevel::Medium,
-            "off is refused mid-session"
+        let (_, sent) = tokio::join!(
+            apply(&controls, AppCommand::SetThinking(ThinkingLevel::Off)),
+            cancel_question(&mut ui, "turning thinking off")
         );
-        let sent = drain(&mut ui);
+        assert_eq!(agent.config().thinking, ThinkingLevel::Medium);
+        assert_eq!(agent.request_thinking(), Some(ThinkingLevel::Medium));
         assert!(sent.iter().any(|r| matches!(
             r,
             UiRequest::SetFooterData(d) if d.thinking_level.as_deref() == Some("medium")
@@ -2782,12 +2828,9 @@ mod tests {
             r,
             UiRequest::SetCommandData(d) if d.thinking.as_deref() == Some("medium")
         )));
-        assert!(sent.iter().any(|r| matches!(
+        assert!(drain(&mut ui).iter().any(|r| matches!(
             r,
-            UiRequest::Notify {
-                level: Level::Error,
-                ..
-            }
+            UiRequest::Notify { text, level: Level::Info } if text == "Thinking level: medium (kept)"
         )));
     }
 
@@ -2982,6 +3025,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -3064,6 +3109,8 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
+            shell: Arc::default(),
+            guard: None,
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -3160,36 +3207,45 @@ mod tests {
         assert_eq!(notices(&sent), [("Resumed session.".to_owned(), Level::Info)]);
     }
 
+    /// The level chosen in the session, the one its last answer was sent at, and what both are after a resume.
     #[tokio::test]
     async fn resume_keeps_the_request_effort_the_session_was_sent_with() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut old = Session::create(dir.path(), dir.path()).unwrap();
-        old.append_thinking_level_change(ThinkingLevel::High).unwrap();
-        old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
-        old.append_message(Message::Assistant(AssistantMessage {
-            content: vec![ContentBlock::text("answer")],
-            provider: "p".into(),
-            model: "a".into(),
-            thinking_level: Some("low".to_owned()),
-            ..AssistantMessage::default()
-        }))
-        .unwrap();
-        let old_id = old.id().to_owned();
-        let (controls, _ui, _tx, _commands) =
-            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+        use ThinkingLevel::{High, Low, Off};
+        for (chosen, sent, level) in [
+            (High, Low, High),
+            // Sent with thinking off, or on: it goes on so, and the level says it. Another one is for the operator to choose.
+            (High, Off, Off),
+            (Off, Low, Low),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut old = Session::create(dir.path(), dir.path()).unwrap();
+            old.append_thinking_level_change(chosen).unwrap();
+            old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
+            old.append_message(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("answer")],
+                provider: "p".into(),
+                model: "a".into(),
+                thinking_level: Some(sent.as_str().to_owned()),
+                ..AssistantMessage::default()
+            }))
+            .unwrap();
+            let old_id = old.id().to_owned();
+            let (controls, _ui, _tx, _commands) =
+                session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
 
-        // The session's model is the current one, so no model switch clears the effort the session was sent with.
-        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
-        assert_eq!(
-            controls.agent.config().thinking,
-            ThinkingLevel::High,
-            "the chosen level comes back"
-        );
-        assert_eq!(
-            controls.agent.request_thinking(),
-            Some(ThinkingLevel::Low),
-            "the restored level is checked against the effort of the restored requests"
-        );
+            // The session's model is the current one, so no model switch clears the effort the session was sent with.
+            assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+            assert_eq!(
+                controls.agent.config().thinking,
+                level,
+                "chosen {chosen:?}, sent {sent:?}"
+            );
+            assert_eq!(
+                controls.agent.request_thinking(),
+                Some(sent),
+                "the restored level is checked against the effort of the restored requests"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5095,7 +5151,10 @@ mod tests {
             tx.send(AppCommand::Continuation("the engine restarted".into()))
                 .unwrap();
             let (title, reply) = question(&mut ui).await;
-            assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+            assert!(
+                title.contains("reads the conversation again, about 50,000 tokens"),
+                "{title}"
+            );
             assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
             reply.send(choice).unwrap();
             drop(tx);

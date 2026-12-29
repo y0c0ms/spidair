@@ -1,4 +1,4 @@
-//! Registers the web search tools (`web_search`, `fetch_content`) from `spidair-search`, with their settings read from
+//! Registers the web search tools (`web_search`, `fetch_content`, `reuse_scout`, ...) from `spidair-search`, with their settings read from
 //! the agent dir that Node spidair writes.
 //!
 //! # Settings

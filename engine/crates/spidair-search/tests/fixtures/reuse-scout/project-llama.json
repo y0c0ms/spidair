@@ -1,0 +1,121 @@
+{
+  "goal": "experts loaded from the disk (SSD expert cache)",
+  "project": "ggml-org/llama.cpp",
+  "running_version": "b7100",
+  "fixed_now_ms": 1798502400000,
+  "repo": {
+    "full_name": "ggml-org/llama.cpp",
+    "html_url": "https://github.com/ggml-org/llama.cpp",
+    "description": "LLM inference in C/C++",
+    "stargazers_count": 89234,
+    "pushed_at": "2026-12-28T08:00:00Z",
+    "archived": false,
+    "fork": false,
+    "license": {
+      "key": "mit",
+      "spdx_id": "MIT"
+    },
+    "default_branch": "master"
+  },
+  "commits": [
+    {
+      "sha": "abc123",
+      "commit": {
+        "committer": {
+          "date": "2026-12-28T08:00:00Z"
+        }
+      }
+    }
+  ],
+  "releases": [
+    {
+      "tag_name": "b7100",
+      "name": "b7100",
+      "body": "Routine fixes and CI updates.",
+      "published_at": "2026-12-20T00:00:00Z",
+      "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b7100",
+      "draft": false
+    },
+    {
+      "tag_name": "b7200",
+      "name": "b7200: SSD expert cache",
+      "body": "Adds an expert cache that loads MoE experts from the disk (#33248). Documentation is in docs/moe-cache.md.",
+      "published_at": "2026-12-28T10:00:00Z",
+      "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b7200",
+      "draft": false
+    }
+  ],
+  "search": {
+    "items": [
+      {
+        "number": 33248,
+        "title": "moe: load experts from the disk with an SSD expert cache",
+        "body": "Implements the disk-backed expert cache for MoE models. The design is written in docs/moe-cache.md.",
+        "html_url": "https://github.com/ggml-org/llama.cpp/pull/33248",
+        "state": "closed",
+        "pull_request": {
+          "url": "https://api.github.com/repos/ggml-org/llama.cpp/pulls/33248",
+          "merged_at": "2026-12-27T12:00:00Z"
+        },
+        "milestone": {
+          "title": "b7200"
+        }
+      },
+      {
+        "number": 33301,
+        "title": "docs: mention MoE expert cache tuning",
+        "body": "Follow-up documentation for experts loaded from disk.",
+        "html_url": "https://github.com/ggml-org/llama.cpp/issues/33301",
+        "state": "open"
+      }
+    ]
+  },
+  "pulls": {
+    "33248": {
+      "number": 33248,
+      "merged": true,
+      "merged_at": "2026-12-27T12:00:00Z",
+      "milestone": {
+        "title": "b7200"
+      }
+    }
+  },
+  "tree": {
+    "tree": [
+      {
+        "path": "src/main.cpp",
+        "type": "blob"
+      },
+      {
+        "path": "docs/moe-cache.md",
+        "type": "blob"
+      },
+      {
+        "path": "docs/build.md",
+        "type": "blob"
+      },
+      {
+        "path": "CHANGELOG.md",
+        "type": "blob"
+      }
+    ]
+  },
+  "docs": {
+    "docs/moe-cache.md": "# MoE expert cache\n\nThe SSD expert cache loads experts from the disk when a Mixture of Experts model runs with limited memory. It keeps an expert cache on an SSD and evicts least-used experts.\n",
+    "docs/build.md": "# Build\n\nHow to build llama.cpp.\n",
+    "CHANGELOG.md": "# Changes\n\nRoutine changes.\n"
+  },
+  "doc_in_release": {
+    "b7200": [
+      "docs/moe-cache.md"
+    ],
+    "b7100": []
+  },
+  "web_hits": [
+    {
+      "title": "MoE expert cache - llama.cpp",
+      "url": "https://github.com/ggml-org/llama.cpp/blob/master/docs/moe-cache.md",
+      "content": "The SSD expert cache loads experts from the disk."
+    }
+  ]
+}
