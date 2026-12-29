@@ -12,6 +12,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - sessions: what belongs to the session you left stays with it after `/new` or `/resume`: a background job's result does not start a turn in the new session (the notice says where it is, or that an unsaved one is gone), a question or milestone of a subagent goes to the inbox of the session that started it, a usage-limit resume is cancelled, a prompt queued behind a compaction is not run, and the pane leaves `working`; the new session gets its own id also without a session file, its own swarm mode, hook session id and auto-verify command, and the welcome's `alt+N` list shows the sessions as they are now (engine/fix-m-target)
 
 ## 2026-12-28
+- tests: recall, the poison corpus, the no-`ask_user_question` child, the kill rounds, the big-session budget and two Windows console tests can now fail for their fault (engine/fix-m-a-etests2)
 - tests: the pty tests ask no real models.dev, every `_pty` file runs in the pty group, and the idle check can see the voice threads, which are now named `voice-*` (engine/fix-m-a-etests1)
 - engine: spidair always has at least two runtime workers, so a machine or container with one CPU no longer stalls the loading screen and the restart status (engine/flaky-one-worker)
 - tests: the editor test of the edit pane quits with the two quit keys and no third one (no user-visible change) (engine/flaky-quit-keys)

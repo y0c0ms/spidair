@@ -303,6 +303,14 @@ fn a_session_switched_in_the_process_is_the_one_recall_checkpoints_and_the_pane_
     // Recall reads the switched file: a recall that still named the bare start's file answers "cannot read".
     bare.type_line("recall the zebra");
     bare.wait_for("recalled");
+    // What recall found, not only that it did not fail: the answer is in the switched file alone.
+    let found = h
+        .mock
+        .requests()
+        .iter()
+        .flat_map(crate::support::mock::tool_results)
+        .any(|r| r.contains("the zebra answer"));
+    assert!(found, "recall found nothing of the switched session");
     assert!(
         !h.mock
             .requests()

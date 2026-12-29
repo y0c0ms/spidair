@@ -657,7 +657,7 @@ fn request_restart(engine: &Engine) {
         .console
         .write_keys(&format!("/restart {}", candidate.display()))
         .unwrap();
-    submit(engine, "/restart");
+    submit_command(engine, "/restart");
 }
 
 /// pt-PT and de-DE symbols typed with `AltGr` (Control and Alt on each symbol), in one write: `@ { [ ] } \ € | ~` are typed
