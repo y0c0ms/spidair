@@ -1,0 +1,6 @@
+id = "herdr"
+name = "Herdr"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Reports the agent state to herdr panes and offers the resume command."
