@@ -852,6 +852,14 @@ impl App {
         }
     }
 
+    /// A left press while a view's box is on the screen (the Git tab's push box): it lies over the chat too, so the press is
+    /// the box's wherever it lands. True when there was a box.
+    pub(super) fn side_box_mouse(&mut self, m: MouseEvent) -> bool {
+        self.side_area.width > 0
+            && m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.side.overlay_click(Position::new(m.column, m.row))
+    }
+
     /// A mouse event on the side column (drawn last frame). [`SideMouse::Ignored`] when the column does not take it:
     /// the transcript and the body's press (a text selection, see [`App::select_press`]). A press outside the column
     /// gives the keys back to the prompt, as Esc does; a click in the body takes them, as a click on the header does.

@@ -252,7 +252,7 @@ fn files_tab(app: &mut App) {
 
 /// Puts the column on the Git tab, whose frame holds no path and no clock: the snapshots stay the same on every
 /// machine. It re-reads its status first, which lands on its own thread: the `CHANGES (n)` group header is drawn only
-/// once that read shows the changed file (the `CHANGES ·` label is drawn before it, so it cannot be waited for).
+/// once that read shows the changed file (the branch line is drawn before it).
 fn git_tab(app: &mut App, width: u16, height: u16) {
     alt(app, '4');
     wait_for(app, width, height, "CHANGES (");
@@ -559,10 +559,10 @@ fn the_git_tab_shows_one_mode_and_one_key_line_in_each() {
     git_tab(&mut app, WIDTH, HEIGHT);
     let changes = screen(&small(&mut app));
     assert!(
-        changes.contains("CHANGES ·"),
-        "the changes mode is labelled:\n{changes}"
+        changes.contains("1 file changed"),
+        "the changes mode says the state:\n{changes}"
     );
-    assert!(changes.contains("staged · "), "with the commit box:\n{changes}");
+    assert!(changes.contains("╭ Commit"), "with the commit box:\n{changes}");
     assert!(!changes.contains("GRAPH all"), "and no graph:\n{changes}");
     assert_eq!(changes.matches("enter open").count(), 1, "one key line:\n{changes}");
 
@@ -570,14 +570,14 @@ fn the_git_tab_shows_one_mode_and_one_key_line_in_each() {
     let graph = screen(&small(&mut app));
     assert!(graph.contains("GRAPH all"), "the graph mode is labelled:\n{graph}");
     assert!(
-        !graph.contains("CHANGES ·") && !graph.contains("staged · "),
+        !graph.contains("1 file changed") && !graph.contains("╭ Commit"),
         "the changes and the commit box are not drawn with the graph:\n{graph}"
     );
     assert_eq!(graph.matches("j k move").count(), 1, "one key line:\n{graph}");
 
     plain(&mut app, KeyCode::Esc);
     let back = screen(&small(&mut app));
-    assert!(back.contains("CHANGES ·"), "esc brings the changes back:\n{back}");
+    assert!(back.contains("1 file changed"), "esc brings the changes back:\n{back}");
 }
 
 /// With the Git tab focused at 100 columns, the panel's foot names the way back to the prompt, then `enter open`: the

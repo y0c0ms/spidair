@@ -45,6 +45,7 @@ mod external_provider_e2e;
 mod find_bar_pty;
 mod finished_run_answer_pty;
 mod footer_context;
+mod git_step_pty;
 mod git_tab_pty;
 mod golden_path;
 mod headless_compaction_e2e;

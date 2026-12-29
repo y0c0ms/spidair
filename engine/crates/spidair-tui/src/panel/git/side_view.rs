@@ -7,7 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
+use super::step::Side;
 use super::{DOUBLE_CLICK, GitView, Row};
+use crate::overlay::git_commit::{Button as BoxButton, Verb as BoxVerb};
 use crate::panel::image::ImageView;
 use crate::panel::side::{KeyHelp, RenderCtx, SideView, ViewIcon, ViewOverlay, ViewRequest};
 use crate::panel::wheel::Wheel;
@@ -21,7 +23,7 @@ const CHANGES_KEYS: &[KeyHelp] = &[
     },
     KeyHelp {
         key: "g",
-        action: "graph",
+        action: "history",
     },
     KeyHelp {
         key: "/",
@@ -48,8 +50,12 @@ const CHANGES_KEYS: &[KeyHelp] = &[
         action: "commit",
     },
     KeyHelp {
+        key: "alt+a",
+        action: "amend the last commit",
+    },
+    KeyHelp {
         key: "P",
-        action: "push",
+        action: "push or publish",
     },
     KeyHelp {
         key: "p",
@@ -310,48 +316,7 @@ impl SideView for GitView {
                 self.follow = false;
                 true
             }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if self.menu.is_some() {
-                    return self.menu_click(at, self.menu_area);
-                }
-                if self.chip.contains(at) {
-                    return self.open_picker();
-                }
-                // A click on the commit box gives it the keys; a click on the rows below gives them back.
-                self.message_focus = self.message_area.contains(at);
-                if self.message_focus {
-                    return true;
-                }
-                let Some((_, row)) = self.hits.iter().find(|(y, _)| *y == ev.row).copied() else {
-                    return false;
-                };
-                self.select(row);
-                // A second click on the same row soon after the first is a double click: a branch checks out, and
-                // any other row does what `enter` does.
-                let now = Instant::now();
-                let double = self
-                    .last_click
-                    .is_some_and(|(last, at)| last == row && now.saturating_duration_since(at) <= DOUBLE_CLICK);
-                if double {
-                    self.last_click = None;
-                    return match row {
-                        Row::Branch(_) => self.switch_branch(),
-                        Row::NewBranch | Row::Pick(_) => self.pick(),
-                        _ => self.enter(),
-                    };
-                }
-                self.last_click = Some((row, now));
-                match row {
-                    Row::Header(_) | Row::Stashes => self.act_on_cursor(),
-                    // A click on a branch row shows it: the graph filters to its history and the compare view opens (a
-                    // double click checks it out).
-                    Row::Branch(index) => self.branch_name(index).is_some_and(|name| self.show_branch(name)),
-                    Row::Remote { remote, index } => self
-                        .remote_branch(remote, index)
-                        .is_some_and(|name| self.show_branch(name)),
-                    _ => true,
-                }
-            }
+            MouseEventKind::Down(MouseButton::Left) => self.press(at),
             MouseEventKind::Down(MouseButton::Right) => {
                 if self.menu.is_some() {
                     self.menu = None;
@@ -456,6 +421,16 @@ impl SideView for GitView {
         }
     }
 
+    fn overlay_click(&mut self, at: Position) {
+        match self.boxed.as_ref().and_then(|boxed| boxed.button_at(at)) {
+            Some(BoxButton::Verb) => {
+                self.submit_transfer();
+            }
+            Some(BoxButton::Cancel) => self.close_box(),
+            None => {}
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -466,6 +441,70 @@ impl SideView for GitView {
 }
 
 impl GitView {
+    /// A left press on the body: the menu, the branch name, the buttons, the commit box, else the row under it.
+    fn press(&mut self, at: Position) -> bool {
+        if self.menu.is_some() {
+            return self.menu_click(at, self.menu_area);
+        }
+        if self.chip.contains(at) {
+            return self.open_picker();
+        }
+        if self.button.contains(at) {
+            self.message_focus = false;
+            self.select(Row::Step);
+            return self.run_step();
+        }
+        match self.message.button_at(at).filter(|_| self.message_area.contains(at)) {
+            Some(BoxButton::Verb) => return self.press_commit(),
+            Some(BoxButton::Cancel) => {
+                self.message_focus = false;
+                return true;
+            }
+            None => {}
+        }
+        // A click on the commit box gives it the keys; a click on the rows below gives them back.
+        self.message_focus = self.message_area.contains(at);
+        if self.message_focus {
+            return true;
+        }
+        let Some((_, row)) = self.hits.iter().find(|(y, _)| *y == at.y).copied() else {
+            return false;
+        };
+        self.select(row);
+        self.leave_labels();
+        // A second click on the same row soon after the first is a double click: a branch checks out, and
+        // any other row does what `enter` does.
+        let now = Instant::now();
+        let double = self
+            .last_click
+            .is_some_and(|(last, at)| last == row && now.saturating_duration_since(at) <= DOUBLE_CLICK);
+        if double {
+            self.last_click = None;
+            return match row {
+                Row::Branch(_) => self.switch_branch(),
+                Row::NewBranch | Row::Pick(_) => self.pick(),
+                _ => self.enter(),
+            };
+        }
+        self.last_click = Some((row, now));
+        match row {
+            Row::Header(_) | Row::Stashes => self.act_on_cursor(),
+            Row::Commit { side, index } => self.open_waiting(side, index),
+            // The heading names the key of its push or pull where it has one.
+            Row::Waiting(side) if self.side_key(side).is_some() => self.open_transfer(match side {
+                Side::Push => BoxVerb::Push,
+                Side::Pull => BoxVerb::Pull,
+            }),
+            // A click on a branch row shows it: the graph filters to its history and the compare view opens (a
+            // double click checks it out).
+            Row::Branch(index) => self.branch_name(index).is_some_and(|name| self.show_branch(name)),
+            Row::Remote { remote, index } => self
+                .remote_branch(remote, index)
+                .is_some_and(|name| self.show_branch(name)),
+            _ => true,
+        }
+    }
+
     /// A key of the shown list. Its keys are its own where they have nothing to do too (see [`GitView::char_key`]).
     fn list_key(&mut self, key: KeyEvent) -> bool {
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT));
@@ -473,6 +512,7 @@ impl GitView {
             KeyCode::Esc => return self.leave(),
             KeyCode::Char(' ') if plain => self.act_on_cursor(),
             KeyCode::Char(c) if plain => return self.char_key(c),
+            KeyCode::Char('a') if key.modifiers == KeyModifiers::ALT && !self.repo_mode() => self.ask_amend(),
             KeyCode::Down => self.move_cursor(true),
             KeyCode::Up => self.move_cursor(false),
             KeyCode::Enter => self.enter(),
@@ -517,5 +557,149 @@ impl GitView {
             .map(|key| format!("{} {}", key.key, key.action))
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::super::Row;
+    use super::super::tests::{render_at, repo, sample_view, screen, view_of, write};
+    use super::super::waiting::{Commit as WCommit, Commits, Head as WHead, Waiting};
+    use super::*;
+    use crate::panel::side::ViewRequest;
+    use std::path::PathBuf;
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click_at(view: &mut GitView, column: u16, row: u16) -> bool {
+        SideView::on_mouse(
+            view,
+            mouse(MouseEventKind::Down(MouseButton::Left), column, row),
+            Rect::new(0, 0, 60, 30),
+            Wheel::default(),
+        )
+    }
+
+    fn find(view: &mut GitView, text: &str) -> (u16, u16) {
+        let shown = screen(&render_at(view, 60, 30));
+        shown
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (before, _) = line.split_once(text)?;
+                Some((u16::try_from(before.chars().count()).ok()?, u16::try_from(y).ok()?))
+            })
+            .unwrap_or_else(|| panic!("no {text:?} in:\n{shown}"))
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_list_down_and_up() {
+        let mut view = sample_view();
+        view.scroll = 0;
+        view.follow = true;
+        let wheel = Wheel { lines: 3, rows: 2 };
+        assert!(SideView::on_mouse(
+            &mut view,
+            mouse(MouseEventKind::ScrollDown, 10, 10),
+            Rect::new(0, 0, 60, 30),
+            wheel,
+        ));
+        assert_eq!((view.scroll, view.follow), (2, false), "down by the wheel");
+        assert!(SideView::on_mouse(
+            &mut view,
+            mouse(MouseEventKind::ScrollUp, 10, 10),
+            Rect::new(0, 0, 60, 30),
+            wheel,
+        ));
+        assert_eq!((view.scroll, view.follow), (0, false), "up again");
+    }
+
+    #[test]
+    fn a_second_click_on_another_row_soon_is_no_double_click() {
+        let dir = repo();
+        write(dir.path(), "a.txt", "changed\n");
+        write(dir.path(), "b.txt", "new\n");
+        let mut view = view_of(dir.path());
+        let (ax, ay) = find(&mut view, "a.txt");
+        let (bx, by) = find(&mut view, "b.txt");
+        assert!(click_at(&mut view, ax, ay));
+        assert!(view.take_request().is_none(), "one click on a file only selects it");
+        assert!(click_at(&mut view, bx, by));
+        assert!(
+            view.take_request().is_none(),
+            "a click on another row is no double click, so it does not open it"
+        );
+    }
+
+    #[test]
+    fn a_heading_without_a_key_does_not_open_the_box() {
+        let mut view = sample_view();
+        {
+            let status = view.status.as_mut().expect("status");
+            status.changed.clear();
+            status.untracked.clear();
+        }
+        view.waiting = Waiting {
+            push: Commits {
+                listed: vec![WCommit {
+                    hash: "a".repeat(40),
+                    short: "aaaaaaa".into(),
+                    when: 1,
+                    subject: "a commit".into(),
+                }],
+                count: 1,
+            },
+            head: WHead::Branch,
+            apart: false,
+            ..Waiting::default()
+        };
+        assert_eq!(view.side_key(Side::Push), None, "the step is the push itself");
+        view.hits = vec![(3, Row::Waiting(Side::Push))];
+        assert!(click_at(&mut view, 2, 3));
+        assert!(
+            view.boxed.is_none(),
+            "the heading has no key, and a click on it opens nothing"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_remote_branch_shows_it() {
+        let mut view = sample_view();
+        view.hits = vec![(4, Row::Remote { remote: 0, index: 2 })];
+        assert!(click_at(&mut view, 2, 4));
+        assert_eq!(
+            view.take_request(),
+            Some(ViewRequest::OpenCompare {
+                repo: PathBuf::from("/repo"),
+                branch: "origin/main".into(),
+                current: "main".into(),
+            }),
+            "the remote branch opens its compare view"
+        );
+    }
+
+    #[test]
+    fn alt_a_amends_only_in_a_repository_and_only_with_alt() {
+        let some = sample_view();
+        assert!(!some.repo_mode());
+        let mut view = some;
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert!(!view.list_key(ctrl_a), "ctrl+a is not the amend key");
+        assert!(!view.message.options().0, "and turns no amend on");
+        let alt_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+        assert!(view.list_key(alt_a), "alt+a in a repository asks to amend");
+        assert!(view.message.options().0);
+        let mut outside = sample_view();
+        outside.outside = Some(PathBuf::from("/elsewhere"));
+        assert!(outside.repo_mode());
+        assert!(!outside.list_key(alt_a), "in the empty state alt+a is not amend");
+        assert!(!outside.message.options().0);
     }
 }

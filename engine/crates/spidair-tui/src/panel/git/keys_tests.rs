@@ -4,6 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::tests::{ch, git, key, render_at, repo, sample_view, screen, settle, view_of, write};
+use super::waiting::Head;
 use super::*;
 use crate::panel::side::SideView;
 use crate::panel::wheel::Wheel;
@@ -230,7 +231,8 @@ fn a_taller_commit_box_shows_more_of_the_message() {
 fn the_commit_box_is_on_screen_while_it_has_the_keys() {
     let mut view = sample_view();
     let shown = screen(&render_at(&mut view, 40, 10));
-    assert!(!shown.contains("Commit"), "no room beside the list:\n{shown}");
+    assert!(!shown.contains("╭ Commit"), "no room beside the list:\n{shown}");
+    assert!(shown.contains("[ Commit all 5  c ]"), "the button is there:\n{shown}");
     view.on_key(ch('c'));
     view.on_key(ch('f'));
     view.on_key(ch('x'));
@@ -265,18 +267,21 @@ fn a_filtered_header_counts_what_its_keys_take() {
 fn a_narrow_column_shows_the_branch_and_cuts_the_folder() {
     let mut view = sample_view();
     view.status.as_mut().expect("status").repo = PathBuf::from("/work/a-folder-with-a-long-name");
-    for (width, chip) in [
-        (21, "main v  ↑2 ↓0"),
-        (27, "a-folder… · main v  ↑2 ↓0"),
-        (60, "a-folder-with-a-long-name · main v  ↑2 ↓0"),
+    for (width, chip, over_the_graph) in [
+        (21, "a-folder-… · main v", "main v  ↑2 ↓0"),
+        (27, "a-folder-with-a… · main v", "a-folder… · main v  ↑2 ↓0"),
+        (
+            60,
+            "a-folder-with-a-long-name · main v",
+            "a-folder-with-a-long-name · main v  ↑2 ↓0",
+        ),
     ] {
-        let shown = screen(&render_at(&mut view, width, 20));
-        let first = shown.lines().next().unwrap_or_default();
-        assert!(first.ends_with(chip), "{width}: {first:?}");
-        assert!(
-            shown.contains("[ Commit ]") && !shown.contains("Cancel["),
-            "{width}:\n{shown}"
-        );
+        for (graph, chip) in [(false, chip), (true, over_the_graph)] {
+            view.graph_focus = graph;
+            let shown = screen(&render_at(&mut view, width, 20));
+            let first = shown.lines().next().unwrap_or_default();
+            assert!(first.ends_with(chip), "{width}: {first:?}");
+        }
     }
 }
 
@@ -313,6 +318,7 @@ fn no_key_list_names_a_key_twice() {
 #[test]
 fn a_branch_too_long_for_the_column_is_cut_and_keeps_its_ahead_and_behind() {
     let mut view = sample_view();
+    view.graph_focus = true;
     view.status.as_mut().expect("status").branch = "feature/a-branch-with-a-long-name".to_owned();
     let shown = screen(&render_at(&mut view, 24, 20));
     let first = shown.lines().next().unwrap_or_default();
@@ -325,12 +331,23 @@ fn a_branch_too_long_for_the_column_is_cut_and_keeps_its_ahead_and_behind() {
 }
 
 #[test]
-fn a_narrow_commit_box_drops_cancel_only_when_both_buttons_do_not_fit() {
+fn a_narrow_commit_box_drops_the_key_and_then_cancel() {
     let mut view = sample_view();
-    let shown = screen(&render_at(&mut view, 23, 30));
-    assert!(shown.contains("[ Commit ]") && !shown.contains("Cancel"), "{shown}");
-    let shown = screen(&render_at(&mut view, 24, 30));
-    assert!(shown.contains("[ Cancel ]") && shown.contains("[ Commit ]"), "{shown}");
+    let shown = screen(&render_at(&mut view, 60, 30));
+    assert!(!shown.contains("Cancel"), "there is nothing to cancel yet:\n{shown}");
+    view.on_key(ch('c'));
+    // 23 cells for `[ Commit all 5  enter ]`, 16 without the key, 10 for `[ Cancel ]`.
+    for (width, button, cancel) in [
+        (37, "[ Commit all 5  enter ]", true),
+        (36, "[ Commit all 5  enter ]", false),
+        (26, "[ Commit all 5  enter ]", false),
+        (25, "[ Commit all 5 ]", false),
+        (18, "[ Commit ]", false),
+    ] {
+        let shown = screen(&render_at(&mut view, width, 30));
+        assert!(shown.contains(button), "{width}:\n{shown}");
+        assert_eq!(shown.contains("[ Cancel ]"), cancel, "{width}:\n{shown}");
+    }
 }
 
 #[test]
@@ -345,6 +362,7 @@ fn the_box_is_drawn_from_the_height_that_leaves_the_list_its_rows() {
 fn a_folder_cut_to_two_columns_is_still_named() {
     let mut view = sample_view();
     view.status.as_mut().expect("status").repo = PathBuf::from("/work/abc");
+    view.graph_focus = true;
     let shown = screen(&render_at(&mut view, 20, 20));
     let first = shown.lines().next().unwrap_or_default();
     assert!(first.ends_with("a… · main v  ↑2 ↓0"), "{first:?}");
@@ -450,4 +468,107 @@ fn backspace_takes_the_last_character_of_the_filter_and_the_search_and_a_chord_t
         view.on_key(KeyEvent::new(KeyCode::Char('x'), held));
     }
     assert_eq!(view.graph_search, "i");
+}
+
+#[test]
+fn space_on_the_step_row_runs_the_step() {
+    let mut view = sample_view();
+    view.status.as_mut().expect("status").changed.clear();
+    view.status.as_mut().expect("status").untracked.clear();
+    assert!(view.rows().contains(&Row::Step), "the push step has its button row");
+    view.select(Row::Step);
+    assert!(view.act_on_cursor(), "space on the button row runs it");
+    assert!(view.boxed.is_some(), "the push box opens");
+}
+
+#[test]
+fn amend_names_the_staged_files_beside_the_last_commit() {
+    let mut view = sample_view();
+    view.status.as_mut().expect("status").staged = vec![status::Entry {
+        letter: 'M',
+        path: "a.txt".into(),
+        from: None,
+        added: Some(1),
+        removed: Some(0),
+    }];
+    assert!(view.ask_amend());
+    assert_eq!(view.commit_button(), ("Amend with 1 file".to_owned(), "enter"));
+    // With nothing staged it amends the last commit's message only.
+    view.status.as_mut().expect("status").staged.clear();
+    assert_eq!(view.commit_button(), ("Amend last commit".to_owned(), "enter"));
+}
+
+#[test]
+fn amend_refuses_with_no_repository_or_no_commit_yet() {
+    let mut unborn = sample_view();
+    unborn.waiting.head = Head::Unborn;
+    assert!(unborn.ask_amend());
+    assert_eq!(unborn.warning.as_deref(), Some("there is no commit to amend yet"));
+    assert!(!unborn.message.options().0, "no amend is turned on");
+    let mut none = sample_view();
+    none.status = None;
+    assert!(none.ask_amend());
+    assert_eq!(
+        none.warning.as_deref(),
+        Some("there is no commit to amend yet"),
+        "no status is nothing to amend"
+    );
+    assert!(!none.message.options().0);
+}
+
+#[test]
+fn a_pull_box_opens_on_a_detached_head_where_only_a_push_is_refused() {
+    use crate::overlay::git_commit::Verb as BoxVerb;
+    let mut view = sample_view();
+    view.waiting.head = Head::Detached;
+    assert!(view.open_transfer(BoxVerb::Pull));
+    assert!(view.boxed.is_some(), "pull needs no branch to push");
+    assert!(view.error.is_none(), "{:?}", view.error);
+    // The same head refuses the push with its reasons, and keeps the pull box that was open.
+    assert!(view.open_transfer(BoxVerb::Push));
+    assert_eq!(
+        view.error.as_deref(),
+        Some("no branch is checked out: there is nothing to push")
+    );
+    assert!(view.boxed_act.is_some(), "the pull box stays");
+    let mut fresh = sample_view();
+    fresh.waiting.head = Head::Detached;
+    assert!(fresh.open_transfer(BoxVerb::Push));
+    assert!(fresh.boxed.is_none());
+    assert_eq!(
+        fresh.error.as_deref(),
+        Some("no branch is checked out: there is nothing to push")
+    );
+}
+
+#[test]
+fn an_unanswered_commit_all_drops_the_push_that_was_to_follow() {
+    let mut view = sample_view();
+    view.confirm = Some(Confirm {
+        question: "commit all 1 (1 new)?".to_owned(),
+        options: vec![Choice {
+            key: 'y',
+            label: "yes",
+            act: act::Act::CommitAll {
+                paths: vec!["a.txt".into()],
+                message: "m".into(),
+                signoff: false,
+            },
+        }],
+    });
+    view.push_after_commit = Some(act::Act::Push);
+    view.drop_commit_all();
+    assert!(view.push_after_commit.is_none(), "the push waits for no commit");
+    // Another question keeps the push that waits.
+    view.confirm = Some(Confirm {
+        question: "discard a.txt?".to_owned(),
+        options: vec![Choice {
+            key: 'y',
+            label: "discard",
+            act: act::Act::Push,
+        }],
+    });
+    view.push_after_commit = Some(act::Act::Push);
+    view.drop_commit_all();
+    assert!(view.push_after_commit.is_some());
 }
