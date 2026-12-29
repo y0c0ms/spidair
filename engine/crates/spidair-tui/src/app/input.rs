@@ -546,11 +546,8 @@ impl App {
             CommandOutcome::Notice(text) if text.contains('\n') => {
                 let mut lines = text.lines();
                 let title = lines.next().unwrap_or_default();
-                let items = lines.map(|line| SelectItem {
-                    label: line.to_owned(),
-                    description: None,
-                });
-                let select = Select::new(title, items);
+                let items = lines.map(SelectItem::from);
+                let select = Select::new(title, items).read_only();
                 self.dialogs
                     .push_back((Dialog::Select(select), Reply::Pick(Vec::new())));
                 None
@@ -568,7 +565,9 @@ impl App {
                     label: item.label.clone(),
                     description: item.detail.clone(),
                 });
-                let select = Select::new(title, choices);
+                // The value in use is where the choice starts.
+                let current = items.iter().position(|item| item.detail.as_deref() == Some("current"));
+                let select = Select::new(title, choices).starting_at(current.unwrap_or(0));
                 let commands = items.into_iter().map(|item| item.command).collect();
                 self.dialogs.push_back((Dialog::Select(select), Reply::Pick(commands)));
                 None

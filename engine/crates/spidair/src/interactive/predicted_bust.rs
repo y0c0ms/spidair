@@ -23,27 +23,31 @@ use super::money_question::{Answer, ask, compact_alone, say};
 use crate::ext_host::log_line;
 
 /// The answers of the thinking-level question, in the order the dialog shows them.
-const LEVEL_CHOICES: [&str; 3] = ["Switch now", "Compact, then switch", "Keep the current level"];
+const LEVEL_CHOICES: [&str; 3] = [
+    "Switch now",
+    "Compact, then switch\tkeeps a summary only",
+    "Keep the current level\tnothing changes",
+];
 
 /// The answers of the resumed-session question, in the order the dialog shows them.
-const RESUME_CHOICES: [&str; 3] = [
-    "Go ahead",
-    "Compact first, then send",
-    "Not now (keep the prompt in the editor)",
+pub(super) const RESUME_CHOICES: [&str; 3] = [
+    "Send now",
+    "Compact first, then send\tsends a summary instead",
+    "Not now\tyour text stays in the prompt",
 ];
 
 /// The answers when a program's message raised it.
-const PROGRAM_CHOICES: [&str; 3] = [
-    "Go ahead",
-    "Compact first, then send",
-    "Not now (it goes with my next message)",
+pub(super) const PROGRAM_CHOICES: [&str; 3] = [
+    "Send now",
+    "Compact first, then send\tsends a summary instead",
+    "Not now\tit goes with your next message",
 ];
 
 /// The answers of the question before a run the engine starts by itself.
 const OWN_RUN_CHOICES: [&str; 3] = [
-    "Go ahead",
-    "Compact first, then go on",
-    "Not now (go on with my next message)",
+    "Go on now",
+    "Compact first, then go on\tkeeps a summary only",
+    "Not now\tit goes on with your next message",
 ];
 
 /// When this process started: an answer from before that was made by another one, maybe of another build.
@@ -112,11 +116,12 @@ pub(crate) fn settings_change(
 fn rewrite_clause(model: &Model, tokens: u64, long_retention: bool) -> String {
     let dollars =
         rewrite_cost(model, tokens, long_retention).map_or(String::new(), |usd| format!(", about {}", format_usd(usd)));
-    format!("about {tokens} tokens{dollars}")
+    format!("about {} tokens{dollars}", grouped(tokens))
 }
 
-/// The question of a thinking-level change that re-reads the cached prompt. `effort` is what the session's requests are sent at.
-/// `tokens` is the cached prefix of the last request (0 when unknown: the question then names no amount).
+/// The question of a thinking-level change that re-reads the cached prompt: what it costs on the first line, why under it.
+/// `effort` is what the session's requests are sent at, `tokens` the cached prefix of the last request (0 when unknown: the
+/// question then names no amount).
 pub(crate) fn level_question(
     model: &Model,
     effort: ThinkingLevel,
@@ -124,34 +129,59 @@ pub(crate) fn level_question(
     tokens: u64,
     long_retention: bool,
 ) -> String {
-    let reread = if tokens == 0 {
-        "the cached prompt".to_owned()
+    let (cost, amount) = if tokens == 0 {
+        (None, String::new())
     } else {
-        rewrite_clause(model, tokens, long_retention)
+        let cost = rewrite_cost(model, tokens, long_retention);
+        (cost, format!(", about {} tokens", grouped(tokens)))
     };
     // Between other levels many of these models switch freely: the question says what it is about.
-    let (what, change) = if !spidair_provider::crosses_off(effort, level) {
+    let (change, what) = if !spidair_provider::crosses_off(effort, level) {
         (
+            format!("Changing the thinking level to {}", level.as_str()),
             "changing the thinking effort",
-            format!("Changing it to {}", level.as_str()),
         )
     } else if level == ThinkingLevel::Off {
-        ("turning thinking off", "Turning it off".to_owned())
+        ("Turning thinking off".to_owned(), "turning thinking off")
     } else {
-        ("turning thinking on", format!("Turning it on ({})", level.as_str()))
+        (
+            format!("Turning thinking on ({})", level.as_str()),
+            "turning thinking on",
+        )
     };
+    let title = cost.map_or_else(
+        || format!("{change} reads the whole conversation again"),
+        |usd| format!("{change} costs about {}", format_usd(usd)),
+    );
     format!(
-        "{} does not support {what} mid-session without re-reading the cached prompt. {change} re-reads {reread}.",
+        "{title}\n{} does not support {what} mid-session without re-reading the cached prompt{amount}.",
         model.provider
     )
 }
 
-/// The question before a resumed session's first request, which re-writes `tokens` of the cached prompt.
+/// The question before a resumed session's first request, which re-writes `tokens` of the cached prompt: what it costs on
+/// the first line, why under it.
 pub(crate) fn resume_question(model: &Model, tokens: u64, long_retention: bool) -> String {
     format!(
-        "This build's fixed request settings differ from this session's last request. The first request re-writes {}.",
-        rewrite_clause(model, tokens, long_retention)
+        "{}\nspidair or its settings changed since this conversation's last message, so {} cannot use what it has cached. \
+         It reads the conversation again, about {} tokens. This happens once.",
+        send_title(rewrite_cost(model, tokens, long_retention)),
+        model.provider,
+        grouped(tokens),
     )
+}
+
+/// The first line of a question before a message whose conversation is read again.
+pub(super) fn send_title(cost: Option<f64>) -> String {
+    cost.map_or_else(
+        || "The next message sends the whole conversation again".to_owned(),
+        |usd| format!("The next message costs about {}", format_usd(usd)),
+    )
+}
+
+/// `n` with a comma between each three digits: `188,400`.
+pub(super) fn grouped(n: u64) -> String {
+    spidair_tui::panel::files::walk::thousands(usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// The thinking-level question for `level`, when the cached prompt is re-read by it: asks, and returns the answer index
@@ -243,6 +273,24 @@ mod tests {
         }
     }
 
+    /// The log line of a question nobody was asked: the tokens, and the dollars where the model has a price.
+    #[test]
+    fn the_logged_cost_has_the_tokens_and_the_dollars_of_a_priced_model() {
+        let priced = model("claude", false);
+        let usd = rewrite_cost(&priced, 188_400, false)
+            .map(format_usd)
+            .unwrap_or_default();
+        assert_eq!(
+            rewrite_clause(&priced, 188_400, false),
+            format!("about 188,400 tokens, about {usd}")
+        );
+        let free = Model {
+            cost: ModelCost::default(),
+            ..priced
+        };
+        assert_eq!(rewrite_clause(&free, 188_400, false), "about 188,400 tokens");
+    }
+
     /// An answer of `model` at `timestamp` whose request read `read` and wrote `write` cached tokens, sent with `settings`.
     fn answer(model: &Model, timestamp: u64, read: u64, write: u64, settings: Option<&str>) -> Message {
         Message::Assistant(AssistantMessage {
@@ -267,20 +315,25 @@ mod tests {
     fn the_level_question_names_the_model_the_level_and_the_reread_cost() {
         use ThinkingLevel::{High, Medium, Off};
         let plain = model("claude-sonnet-4-5", false);
-        for (effort, level, says, change) in [
-            (Medium, High, "changing the thinking effort", "Changing it to high"),
-            (Medium, Off, "turning thinking off", "Turning it off"),
-            (Off, High, "turning thinking on", "Turning it on (high)"),
+        for (effort, level, change, what) in [
+            (
+                Medium,
+                High,
+                "Changing the thinking level to high",
+                "changing the thinking effort",
+            ),
+            (Medium, Off, "Turning thinking off", "turning thinking off"),
+            (Off, High, "Turning thinking on (high)", "turning thinking on"),
         ] {
             assert_eq!(
                 level_question(&plain, effort, level, 50_000, false),
                 format!(
-                    "anthropic does not support {says} mid-session without re-reading the cached prompt. \
-                     {change} re-reads about 50000 tokens, about $0.19."
+                    "{change} costs about $0.19\nanthropic does not support {what} mid-session without re-reading the \
+                     cached prompt, about 50,000 tokens."
                 )
             );
         }
-        assert!(level_question(&plain, Medium, High, 0, false).ends_with("re-reads the cached prompt."));
+        assert!(level_question(&plain, Medium, High, 0, false).ends_with("re-reading the cached prompt."));
     }
 
     #[test]
@@ -406,11 +459,11 @@ mod tests {
         let native = model("claude-haiku-5-5", true);
         let text = resume_question(&native, 50_000, false);
         assert!(
-            text.starts_with("This build's fixed request settings differ from this session's last request."),
+            text.contains("spidair or its settings changed since this conversation's last message"),
             "{text}"
         );
         assert!(
-            text.ends_with("The first request re-writes about 50000 tokens, about $0.19."),
+            text.starts_with("The next message costs about $0.19\n") && text.contains("about 50,000 tokens"),
             "{text}"
         );
     }
@@ -422,7 +475,7 @@ mod tests {
             ..model("claude-sonnet-4-5", false)
         };
         let text = level_question(&free, ThinkingLevel::High, ThinkingLevel::Low, 1_000, false);
-        assert!(text.contains("re-reads about 1000 tokens."));
+        assert!(text.contains("cached prompt, about 1,000 tokens."), "{text}");
     }
 
     /// The tool list comes first in the cached prompt. On 12-21 18:29 a restart into a build with another description read

@@ -54,7 +54,7 @@ pub use cache::{
     BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, format_usd, model_switch_warning, rewrite_cost,
 };
 pub use expiry::{
-    CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_question, should_ask_before_resend,
+    CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_reason, should_ask_before_resend,
 };
 pub use http::MAX_RETRIES;
 pub use level_change::{CacheEffect, crosses_off, level_change, rereads_the_cache};

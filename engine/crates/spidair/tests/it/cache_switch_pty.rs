@@ -194,7 +194,7 @@ fn a_level_change_on_a_model_without_a_cache_safe_switch_asks_with_its_cost_and_
     );
     assert!(text.contains("without re-reading the cached prompt"), "{text}");
     assert!(
-        text.contains("Changing it to low re-reads about 50000 tokens, about $0.30."),
+        text.contains("Changing the thinking level to low costs about $0.30"),
         "{text}"
     );
     assert!(h.mock.requests().is_empty(), "nothing is sent by the question");
@@ -293,8 +293,8 @@ fn thinking_off_and_on_again_asks_with_the_cost_and_switch_now_applies_it() {
     term.wait_for("Switch now");
     let text = flat(&term);
     for part in [
-        "anthropic does not support turning thinking off mid-session without re-reading the cached prompt.",
-        "Turning it off re-reads about 50000 tokens, about $0.30.",
+        "anthropic does not support turning thinking off mid-session without re-reading the cached prompt, about 50,000 tokens.",
+        "Turning thinking off costs about $0.30",
         "Compact, then switch",
         "Keep the current level",
     ] {
@@ -305,7 +305,7 @@ fn thinking_off_and_on_again_asks_with_the_cost_and_switch_now_applies_it() {
     assert!(h.mock.requests().is_empty(), "the switch sends nothing by itself");
     term.type_line("first");
     // The session was written by another build: that question is another one.
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     term.send(ENTER);
     let requests = wait_for_requests(&h.mock, 1);
     assert_eq!(thinking_of(&requests[0]), json!({"type": "disabled"}));
@@ -314,7 +314,7 @@ fn thinking_off_and_on_again_asks_with_the_cost_and_switch_now_applies_it() {
     term.wait_settled(std::time::Duration::from_millis(100));
 
     term.type_line("/thinking high");
-    term.wait_for("Turning it on (high) re-reads");
+    term.wait_for("Turning thinking on (high) costs about");
     h.mock.expect_bust("thinking turned on, agreed to");
     term.send(ENTER);
     term.wait_for("Thinking level: high. It applies from your next request.");
@@ -398,21 +398,24 @@ fn a_resumed_session_whose_settings_changed_asks_before_it_sends_and_not_now_kee
     term.type_line("zebra quokka");
     term.wait_for("Not now");
     let text = flat(&term);
-    assert!(text.contains("This build's fixed request settings differ"), "{text}");
-    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    assert!(text.contains("spidair or its settings changed"), "{text}");
+    assert!(
+        text.contains("costs about $0.30") && text.contains("about 50,000 tokens"),
+        "{text}"
+    );
     term.send(DOWN);
     term.send(DOWN);
     term.send(ENTER);
     term.wait_settled(std::time::Duration::from_millis(400));
     assert!(h.mock.requests().is_empty(), "Not now sends nothing");
     assert!(
-        !term.screen().contains("Go ahead"),
+        !term.screen().contains("Send now"),
         "the question is closed:\n{}",
         term.screen()
     );
     // Enter alone sends what the editor holds.
     term.send(ENTER);
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     term.send(ENTER);
     let requests = wait_for_requests(&h.mock, 1);
     // The last message of the request is the effort marker, not the prompt.
@@ -431,7 +434,7 @@ fn go_ahead_sends_the_resumed_prompt_with_the_settings_of_this_build() {
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for(MODEL);
     term.type_line("hi");
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     term.send(ENTER);
     let requests = wait_for_requests(&h.mock, 1);
     assert_eq!(
@@ -451,7 +454,7 @@ fn go_ahead_sends_the_resumed_prompt_with_the_settings_of_this_build() {
     let requests = wait_for_requests(&h.mock, 2);
     assert_eq!(requests.len(), 2, "the second prompt is sent without a question");
     assert!(
-        !term.screen().contains("Go ahead"),
+        !term.screen().contains("Send now"),
         "no second question:\n{}",
         term.screen()
     );
@@ -702,9 +705,12 @@ fn a_resume_after_a_usage_limit_still_asks_before_it_re_writes_the_prompt() {
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for("an earlier answer");
     term.type_line("hi");
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     let text = flat(&term);
-    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    assert!(
+        text.contains("costs about $0.30") && text.contains("about 50,000 tokens"),
+        "{text}"
+    );
     assert!(h.mock.requests().is_empty(), "nothing is sent before the answer");
 }
 

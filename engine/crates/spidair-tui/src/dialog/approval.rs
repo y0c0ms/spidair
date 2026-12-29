@@ -48,9 +48,11 @@ impl ApprovalDialog {
         } else {
             (vec![once, "Deny".to_owned()], HINTS_ONCE)
         };
+        let mut chrome = Chrome::new(format!("Allow {}?", request.tool), description, hints);
+        chrome.diff = matches!(request.tool.as_str(), "edit" | "write");
         let selected = if request.deny_focused { labels.len() - 1 } else { 0 };
         Self {
-            chrome: Chrome::new(format!("Allow {}?", request.tool), description, hints),
+            chrome,
             labels,
             session: request.offers_session,
             selected,

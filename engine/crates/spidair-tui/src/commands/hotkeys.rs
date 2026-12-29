@@ -26,11 +26,20 @@ fn run(_args: &str, _data: &CommandData) -> CommandOutcome {
     CommandOutcome::Notice(listing())
 }
 
+/// The keys as the list shows them; an action without a key says so (it takes one in `keybindings.json`).
+fn keys_text(keys: &[&str]) -> String {
+    if keys.is_empty() {
+        "no key set".to_owned()
+    } else {
+        keys.join(" / ")
+    }
+}
+
 /// The title and one line per binding: its keys (the defaults, `/`-separated) and its description.
 fn listing() -> String {
     let table = TABLE
         .iter()
-        .map(|row| format!("{:<24}{}", row.keys.join(" / "), row.description));
+        .map(|row| format!("{:<24}{}", keys_text(row.keys), row.description));
     let panel = PANEL.iter().map(|row| {
         let scope = match row.context {
             PanelContext::Column => "side panel shown",
@@ -63,7 +72,7 @@ mod tests {
         let rows: Vec<&str> = lines.collect();
         assert_eq!(rows.len(), TABLE.len() + PANEL.len() + CLASHES.len());
         for (line, row) in rows.iter().zip(TABLE) {
-            assert!(line.starts_with(&format!("{:<24}", row.keys.join(" / "))), "{line}");
+            assert!(line.starts_with(&format!("{:<24}", keys_text(row.keys))), "{line}");
             assert!(line.ends_with(row.description), "{line}");
         }
     }

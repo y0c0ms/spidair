@@ -29,6 +29,6 @@ expression: "screen(&mut app, 100, 30)"
  → claude-sonnet-4-5
    gpt-5
 
- ↑↓ navigate  type filter  enter select  esc cancel
+ ↑↓ navigate  enter select  esc cancel
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
