@@ -1,0 +1,16 @@
+# Dependabot is an alert source only (operator, 2026-12-17; docs/engine/design/dep-updates.md): version-update pull
+# requests are off (open-pull-requests-limit: 0). The updates are made by the weekly run of engine/tools/dep-update,
+# as branches on Forgejo and cards on the Board. Repository settings (not this file) decide whether dependabot still
+# opens security-update pull requests: they are closed with a pointer to the card or the merge (the same design).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+  - package-ecosystem: cargo
+    directory: /engine
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
