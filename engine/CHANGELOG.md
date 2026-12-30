@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-30
+- extensions: a timed-out extension process ends its own-session commands and a failed one no longer waits for a descendant holding stderr; `spidair ext build` replaces a running spidair-ext atomically (engine/fix-m-processes)
+
 ## 2026-12-29
 - a job result or prompt that comes in while a switch holds the agent waits for the switch: it no longer starts a turn in the conversation being left, and a take-over that keeps the same conversation (like `/compact`) sends it after, once (engine/take-over-wish)
 - fixes after the review of ebc4464a6: a background job of an unsaved conversation no longer offers `/resume`; a report of a subagent run cannot reach another session's inbox; a `!command` that panics no longer leaves the shell busy, two commands with the same timestamp show as two cards, and a quoted image path with spaces is attached once; voice turns off with a notice if its threads cannot start, and a restart saves a `!command`'s result before handing the session over; rpc `new_session` without a file gives the hooks the new id (engine/fix-delta-ebc)
