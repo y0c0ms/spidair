@@ -1,0 +1,7 @@
+# Text files check out with LF on every OS, so a Windows clone with core.autocrlf=true does not turn
+# scripts into CRLF. A CRLF shebang line ("#!/bin/sh\r") breaks the shell fixtures and the voice scripts.
+* text=auto eol=lf
+*.sh text eol=lf
+# These fixtures are CRLF on purpose (captured HTTP headers and a CSV export). Git stores them as bytes.
+*.headers -text
+voice/emotion-train/results/efficient_table.csv -text
