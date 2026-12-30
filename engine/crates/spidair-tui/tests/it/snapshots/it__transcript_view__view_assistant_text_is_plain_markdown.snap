@@ -1,0 +1,6 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 60, 6)"
+---
+
+ Done: three files changed, see src/lib.rs.
