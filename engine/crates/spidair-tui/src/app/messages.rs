@@ -562,6 +562,8 @@ pub enum UiRequest {
     ReturnPrompt(String),
     /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
     Dequeued(Vec<String>),
+    /// Open the `/login` list: nothing is connected yet.
+    OpenLogin,
     /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored
     /// before the host shuts the agent down.
     Stop,

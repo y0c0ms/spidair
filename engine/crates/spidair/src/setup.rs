@@ -767,6 +767,7 @@ pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn
             edit_baselines: None,
             notify: None,
             mcp_late: false,
+            first_login: false,
         },
     )
 }
@@ -813,7 +814,15 @@ pub(crate) fn build_with(
     let resumed = read_resume(session.as_ref())?;
     spidair_types::startup_mark("build_context");
     let pattern = model_pattern(args, resumed.as_ref())?;
-    let resolved = config.resolve(pattern.as_deref())?;
+    // The interactive screen starts without credentials too: `/login` is in it.
+    let unconnected = (links.first_login && pattern.is_none())
+        .then(|| config.unconnected())
+        .flatten();
+    let connected = unconnected.is_none();
+    let resolved = match unconnected {
+        Some(resolved) => resolved,
+        None => config.resolve(pattern.as_deref())?,
+    };
     let resumed_thinking = resumed.as_ref().and_then(|c| c.thinking_level.as_deref()?.parse().ok());
     // The levels as the model sends them: `off` on a model that always thinks is its lowest level, and a session that said
     // `off` would refuse every later change as one that turns thinking on.
@@ -831,7 +840,8 @@ pub(crate) fn build_with(
     }
     let session_id = session.as_ref().map_or_else(ids::new_session_id, |s| s.id().to_owned());
     let mut extra = extra;
-    if let Some(s) = session.as_mut() {
+    // Nobody chose the model of a start without credentials: a resume must not find it.
+    if let Some(s) = session.as_mut().filter(|_| connected) {
         record_settings(s, resumed.as_ref(), &resolved, chosen)?;
     }
     spidair_types::startup_mark("settings");

@@ -801,6 +801,27 @@ impl Config {
         })
     }
 
+    /// What an interactive start stands on when no model has credentials: the model a start with all of them would pick,
+    /// without a key, until the first `/login`. `None` when a model has credentials ([`Config::resolve`] picks then) or none
+    /// is known.
+    pub fn unconnected(&self) -> Option<ResolvedModel> {
+        if !self.available().is_empty() {
+            return None;
+        }
+        let known: Vec<&Model> = self.models().iter().collect();
+        let model = resolve::first_choice(&known)?;
+        Some(ResolvedModel {
+            model: model.clone(),
+            auth: None,
+            auth_header: false,
+            thinking: if model.reasoning {
+                self.settings.thinking_level().unwrap_or(DEFAULT_THINKING_LEVEL)
+            } else {
+                ThinkingLevel::Off
+            },
+        })
+    }
+
     /// The credentials of `provider` (`None` for a keyless provider), resolved as [`Config::resolve`] does.
     pub fn auth_for(&self, provider: &str) -> Result<Option<AuthSource>> {
         if self.is_external(provider) {

@@ -732,6 +732,14 @@ fn default_model_like_a_new_node_session() {
     std::fs::remove_file(dir.0.join("models.json")).unwrap();
     let err = dir.config(&[]).resolve(None).unwrap_err().to_string();
     assert!(err.contains("no model has credentials"), "{err}");
+    // The interactive screen stands on the model a start with every key would pick, without a key.
+    let first = dir.config(&[]).unconnected().unwrap();
+    assert_eq!(first.model.provider, "anthropic");
+    assert!(first.auth.is_none());
+    assert!(
+        dir.config(&[("ANTHROPIC_API_KEY", "k")]).unconnected().is_none(),
+        "a key is there: an ordinary start"
+    );
 }
 
 #[test]

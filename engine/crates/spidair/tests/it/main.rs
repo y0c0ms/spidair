@@ -44,6 +44,7 @@ mod ext_user;
 mod external_provider_e2e;
 mod find_bar_pty;
 mod finished_run_answer_pty;
+mod first_login_pty;
 mod footer_context;
 mod git_tab_pty;
 mod golden_path;

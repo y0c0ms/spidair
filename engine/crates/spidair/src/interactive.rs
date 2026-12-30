@@ -78,6 +78,7 @@ mod cache_idle;
 mod capability;
 mod favorites;
 mod feed;
+mod first_login;
 mod folder;
 pub(crate) mod icon_mode;
 mod images;
@@ -275,6 +276,7 @@ pub(crate) async fn run(
                 edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
                 notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
                 mcp_late: !mcp.late.is_empty(),
+                first_login: true,
             },
         )
     })?;
@@ -394,6 +396,11 @@ pub(crate) async fn run(
         scope,
         idle_asked: None,
         app_run: "none",
+        connection: if config.available().is_empty() {
+            first_login::Connection::None { asked: false }
+        } else {
+            first_login::Connection::Connected
+        },
     }));
     let usage = usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?;
     let skills_host = crate::skills_host::SkillsHost::new(
@@ -450,6 +457,7 @@ pub(crate) async fn run(
     };
     controls.mail.follow(&controls);
     controls.refresh_commands();
+    controls.welcome_without_a_provider();
     for provider in late_providers {
         tokio::spawn(ask_provider(controls.clone(), provider));
     }
@@ -869,6 +877,8 @@ struct Shared {
     /// The last run event the app was sent (`AgentStart` or `AgentEnd`; `none` before any): where the app's running flag
     /// stands. A prompt that meets a busy agent logs it (see the `Prompt` arm of `apply`).
     app_run: &'static str,
+    /// Whether a provider is connected (see [`first_login`]).
+    connection: first_login::Connection,
 }
 
 fn lock_state(state: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -1109,17 +1119,17 @@ impl Controls {
         let host = Arc::clone(&self.host);
         let agent = self.agent.clone();
         let commands = self.commands.clone();
+        let (state, config) = (Arc::clone(&self.state), Arc::clone(&self.config));
         Arc::new(move |_provider: &str| {
             if host.reload_credentials().is_err() {
                 return;
             }
-            let model = agent.config().model;
+            let (provider, model_id) = first_login::model_after_login(&state, &config).unwrap_or_else(|| {
+                let model = agent.config().model;
+                (model.provider, model.id)
+            });
             if let Some(tx) = commands.upgrade() {
-                tx.send(AppCommand::SetModel {
-                    provider: model.provider,
-                    model_id: model.id,
-                })
-                .ok();
+                tx.send(AppCommand::SetModel { provider, model_id }).ok();
             }
         })
     }
@@ -1139,6 +1149,7 @@ impl Controls {
         let from = self.agent.config().model;
         match spidair_rpc::switch_model(&self.agent, self.host.as_ref(), provider, model_id) {
             Ok(model) => {
+                lock_state(&self.state).connection = first_login::Connection::Connected;
                 // The session keeps the level the operator chose. A model that lacks it sends another, which the footer
                 // shows (`spidair_rpc::sent_level`): not a choice, so it is not recorded, and a resume works it out again.
                 let thinking = self.agent.config().thinking;
@@ -1549,6 +1560,9 @@ async fn resume_import(controls: &Controls, path: &Path, tool: &str) {
     reason = "one arm per host command; the Inbox tab adds four to the table; the `/thinking` command and the Settings tab's thinking row each await the level question"
 )]
 async fn apply(controls: &Controls, command: AppCommand) -> bool {
+    if controls.kept_until_login(&command) {
+        return true;
+    }
     let _waiting = waiting::reason(&command).map(|reason| waiting::Waiting::start(controls.ui.clone(), reason));
     match command {
         // Agent::start starts a run when idle and queues the message as a follow-up while one is active. Unlike
@@ -2409,6 +2423,7 @@ mod tests {
             scope: None,
             idle_asked: None,
             app_run: "none",
+            connection: first_login::Connection::Connected,
         }));
         let controls = Controls {
             voice: Arc::default(),
@@ -2535,6 +2550,80 @@ mod tests {
             )),
             "the command data follows the model"
         );
+    }
+
+    /// The question on the screen, with its answer to give.
+    fn asked(sent: Vec<UiRequest>) -> Option<oneshot::Sender<Option<usize>>> {
+        sent.into_iter().find_map(|r| match r {
+            UiRequest::Select { title, items, reply } => {
+                assert!(title.starts_with("No provider is connected yet."), "{title}");
+                assert_eq!(items, ["Yes, show the providers", "Not now"]);
+                Some(reply)
+            }
+            _ => None,
+        })
+    }
+
+    /// What the answer of the question brought: whether the list opened, and the notices.
+    async fn after_answer(ui: &mut UnboundedReceiver<UiRequest>) -> (bool, Vec<String>) {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), ui.recv())
+            .await
+            .expect("something follows the answer");
+        let mut sent: Vec<UiRequest> = request.into_iter().collect();
+        sent.extend(drain(ui));
+        let opened = sent.iter().any(|r| matches!(r, UiRequest::OpenLogin));
+        let said = sent.into_iter().filter_map(|r| match r {
+            UiRequest::Notify { text, .. } => Some(text),
+            _ => None,
+        });
+        (opened, said.collect())
+    }
+
+    #[tokio::test]
+    async fn without_a_provider_the_start_asks_and_a_no_names_the_command() {
+        let (controls, mut ui) = controls(idle_agent(Model::default()), vec![model("p", "a", false)]);
+        controls.welcome_without_a_provider();
+        assert!(drain(&mut ui).is_empty(), "somebody is connected: nothing is asked");
+
+        lock_state(&controls.state).connection = first_login::Connection::None { asked: false };
+        controls.welcome_without_a_provider();
+        let sent = drain(&mut ui);
+        assert!(
+            !sent.iter().any(|r| matches!(r, UiRequest::OpenLogin)),
+            "not without a yes"
+        );
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::SetFooterData(d) if d.model.is_none()))
+        );
+        asked(sent).expect("a question").send(Some(1)).unwrap();
+        let (opened, said) = after_answer(&mut ui).await;
+        assert!(!opened && said.len() == 1 && said[0].contains("/login"), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_provider_a_message_goes_back_and_the_question_comes_once() {
+        let (controls, mut ui) = controls(idle_agent(Model::default()), vec![model("p", "a", false)]);
+        lock_state(&controls.state).connection = first_login::Connection::None { asked: false };
+        let mut questions = Vec::new();
+        for command in [
+            AppCommand::Prompt("hi".into()),
+            AppCommand::Steer("hi".into()),
+            AppCommand::FollowUp("hi".into()),
+        ] {
+            assert!(apply(&controls, command).await);
+            let sent = drain(&mut ui);
+            assert!(sent.iter().any(|r| matches!(r, UiRequest::Dequeued(t) if t == &["hi"])));
+            questions.extend(asked(sent));
+        }
+        assert!(controls.agent.messages().is_empty(), "nothing was sent");
+        assert_eq!(questions.len(), 1, "one question at a time");
+        questions.remove(0).send(Some(0)).unwrap();
+        assert!(after_answer(&mut ui).await.0, "a yes opens the list");
+        assert!(apply(&controls, AppCommand::Prompt("hi".into())).await);
+        assert!(asked(drain(&mut ui)).is_some(), "the next message asks again");
+        controls.set_model("p", "a");
+        assert!(!controls.kept_until_login(&AppCommand::Prompt("hi".into())));
     }
 
     #[tokio::test]
@@ -3077,6 +3166,7 @@ mod tests {
                 scope: None,
                 idle_asked: None,
                 app_run: "none",
+                connection: first_login::Connection::Connected,
             })),
             agent_dir: dir.path().to_path_buf(),
             looping: Arc::new(Mutex::new(loop_host::Loop::new(&Value::Null))),
@@ -3162,6 +3252,7 @@ mod tests {
                 scope: None,
                 idle_asked: None,
                 app_run: "none",
+                connection: first_login::Connection::Connected,
             })),
             looping: Arc::new(Mutex::new(loop_host::Loop::new(&Value::Null))),
             restart: Arc::new(crate::restart::Handle::default()),
