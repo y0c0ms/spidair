@@ -219,6 +219,11 @@ impl Block {
         self.cache.as_ref()?.diagrams.iter().find(|d| d.0 == line).map(|d| d.1)
     }
 
+    /// The lines of the last layout (none before the first).
+    pub(super) fn laid(&self) -> &[Line<'static>] {
+        self.cache.as_ref().map_or(&[], |c| &c.lines)
+    }
+
     /// Rows of the cached lines (0 before the first layout).
     pub(super) fn rows(&self) -> usize {
         self.cache.as_ref().map_or(0, |c| c.lines.len())

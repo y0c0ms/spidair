@@ -125,6 +125,7 @@ impl App {
     /// A left press at `m` (not a diagram placeholder, a dialog, the frame's hint or an overlay): starts a selection in
     /// the pane under it. Replaces any selection.
     pub(super) fn select_press(&mut self, m: MouseEvent) {
+        self.press_link(m);
         self.selection = None;
         if !self.dialogs.is_empty() || self.is_pane_divider(m.column) {
             return;
@@ -179,6 +180,7 @@ impl App {
 
     /// A drag: the focus follows the pointer, clamped to the pane the selection started in.
     pub(super) fn select_drag(&mut self, m: MouseEvent) {
+        self.drag_off_link();
         let Some(sel) = self.selection else {
             return;
         };
@@ -236,20 +238,20 @@ impl App {
     }
 
     /// A release: a drag that covered text is copied and its highlight stays until the next press. A click selects
-    /// nothing (in the side panel the view takes the click, see `panel_click`).
-    pub(super) fn select_release(&mut self, now: Instant) {
+    /// nothing (in the side panel the view takes the click, see `panel_click`): true for one.
+    pub(super) fn select_release(&mut self, now: Instant) -> bool {
         let Some(sel) = self.selection else {
-            return;
+            return false;
         };
         if sel.anchor == sel.focus {
             self.selection = None;
-            return;
+            return true;
         }
         let text = self.selected_text(&sel);
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.copy(&text, now);
         }
-        self.copy(&text, now);
+        false
     }
 
     /// Clamps the column of `column` to the pane and makes it relative to the pane's left edge. The prompt's points

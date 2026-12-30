@@ -20,8 +20,8 @@ use spidair_tui::Component;
 use spidair_tui::editor::{Chrome, Editor, EditorFrame, FrameItem, FrameSegment};
 use spidair_tui::prompt_frame::icons::{Glyphs, IconMode, glyphs, parse_icon_mode};
 use spidair_tui::prompt_frame::{
-    Borders, Context, FrameInput, Hint, Latest, ModelState, QUIT_HINT, SCROLL_HINT, StateName, Swarm, Timing, Working,
-    borders,
+    Borders, Context, FrameInput, Hint, LINKS_HINT, Latest, ModelState, QUIT_HINT, SCROLL_HINT, StateName, Swarm,
+    Timing, Working, borders,
 };
 use spidair_tui::theme::{Theme, Token};
 
@@ -445,6 +445,18 @@ fn a_long_model_name_is_shortened_when_only_the_model_is_left() {
         content_width(&b.top) <= 30 - FRAME_COLS,
         "the top border still overflows"
     );
+}
+
+/// While the keys step through the links of the conversation the frame says what Enter and Esc do; another owner keeps the
+/// usual hint.
+#[test]
+fn stepping_through_links_has_its_own_hint() {
+    let g = glyphs(parse_icon_mode("unicode"));
+    let mut input = plain_input("m");
+    input.keys_owner = Some("links 1/3: open src/a.rs".into());
+    assert_eq!(borders(&input, 80, g).hint, Some(LINKS_HINT));
+    input.keys_owner = Some("editor".into());
+    assert_ne!(borders(&input, 80, g).hint, Some(LINKS_HINT));
 }
 
 #[test]

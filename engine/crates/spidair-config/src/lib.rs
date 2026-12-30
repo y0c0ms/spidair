@@ -33,7 +33,7 @@ use spidair_models::llama_swap::{PROBE_TIMEOUT, SavedLlamaSwap, connection_test,
 use spidair_models::models_dev::{self, Origin, Remote};
 use spidair_types::{Error, LONGEST_WAIT_HOURS, Model, Result, ThinkingLevel};
 
-pub use auth::{Access, AuthSource};
+pub use auth::AuthSource;
 pub use compaction::{
     CompactionSettings, PI_RESERVE_TOKENS, auto_threshold, headless_threshold, overflow_retry_allowed, parse_compaction,
 };
@@ -770,15 +770,6 @@ impl Config {
     pub fn has_auth(&self, provider: &str) -> bool {
         self.is_external(provider)
             || auth::configured(provider, &self.auth_file(), self.registry.provider(provider), &self.env)
-    }
-
-    /// How `provider` is reached at `now_ms` (Unix milliseconds); `None` without credentials.
-    pub fn access(&self, provider: &str, now_ms: i64) -> Option<Access> {
-        if self.is_external(provider) {
-            return Some(Access::Open);
-        }
-        self.has_auth(provider)
-            .then(|| auth::access(provider, &self.auth_file(), now_ms))
     }
 
     /// Models whose provider has credentials.

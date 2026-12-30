@@ -434,3 +434,44 @@ fn a_100_kb_paste_is_in_the_editor_within_its_budget() {
         assert!(took < PASTE_BUDGET, "100 KB in {} line(s) took {took:?}", lines.len());
     }
 }
+
+/// Links to a Windows path with spaces and accents, in the three spellings an answer may use (`C:\…`, `C:/…`, and Git Bash's
+/// `/c/…`), each wrapped over two rows: alt+l goes to it and Enter opens it (issue #117). The unix twins, with the clicks, are in
+/// `path_links_pty.rs`.
+#[test]
+fn a_spaced_and_accented_windows_path_is_a_link_in_every_spelling() {
+    let folder = tempfile::Builder::new()
+        .prefix("Os Meus Documentos ")
+        .tempdir()
+        .unwrap();
+    let file = folder
+        .path()
+        .join("relatório final de dezembro com um nome comprido.txt");
+    fs::write(&file, "content line of the report\r\n").unwrap();
+    let native = file.to_string_lossy().into_owned();
+    let slashed = native.replace('\\', "/");
+    let (drive, rest) = slashed.split_once(':').unwrap();
+    let git_bash = format!("/{}{rest}", drive.to_lowercase());
+    for path in [native.clone(), slashed.clone(), git_bash] {
+        let answer = format!("The report you asked for, the last one, is here: `{path}`.\n\nEnd of answer.");
+        let mut engine = Conpty::start(vec![Reply::Text(answer)]);
+        wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
+        engine.write(b"where is it?");
+        wait_until("the question in the editor", &engine, || {
+            engine.screen().contains("where is it?")
+        });
+        thread::sleep(SETTLE);
+        engine.write(b"\r");
+        wait_until("the answer", &engine, || engine.screen().contains("End of answer."));
+        // A link a moment after the answer: its path is looked up behind the screen.
+        thread::sleep(SETTLE);
+        engine.write(b"\x1bl");
+        wait_until("the link has the keys", &engine, || {
+            engine.screen().contains("links 1/1: ")
+        });
+        engine.write(b"\r");
+        wait_until("the file", &engine, || {
+            engine.screen().contains("content line of the report")
+        });
+    }
+}

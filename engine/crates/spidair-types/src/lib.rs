@@ -58,7 +58,7 @@ pub use repair::{
     LOCAL_SUMMARY, NOTE_MARK, REFUSAL_KEY, REFUSED_PROMPT_KEY, Refusal, RepairSpec, block_of, is_content_refusal,
     is_note, note, replace_block,
 };
-pub use replace::{WriteLock, create_like, lock_for_write, open_shared, replace_file, temp_beside, try_lock_for_write};
+pub use replace::{WriteLock, create_like, lock_for_write, open_shared, replace_file, temp_beside};
 pub use startup_notice::{startup_notice, take_startup_notices};
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first, watch as watch_startup_marks};
 pub use stream::{AssistantAccumulator, AssistantEvent};

@@ -1300,24 +1300,3 @@ fn a_reserve_tokens_above_the_javascript_safe_integer_is_ignored() {
     let refused = spidair_config::parse_compaction(Some(&json!({"reserveTokens": 9_007_199_254_740_992u64})));
     assert_eq!(refused.reserve_tokens, None);
 }
-
-#[test]
-fn access_says_how_a_connected_provider_is_reached() {
-    let dir = Dir::new();
-    dir.write(
-        "auth.json",
-        &json!({
-            "anthropic": {"type":"oauth","access":"a","refresh":"r","expires": 1},
-            "google-antigravity": {"type":"oauth","access":"a","refresh":"","expires": 1},
-            "opencode-go": {"type":"api_key","key": KEY}
-        }),
-    );
-    let cfg = dir.config(&[]);
-    assert_eq!(cfg.access("anthropic", 2), Some(spidair_config::Access::Login));
-    assert_eq!(
-        cfg.access("google-antigravity", 2),
-        Some(spidair_config::Access::ExpiredLogin)
-    );
-    assert_eq!(cfg.access("opencode-go", 2), Some(spidair_config::Access::Key));
-    assert_eq!(cfg.access("missing", 2), None, "nothing configured");
-}

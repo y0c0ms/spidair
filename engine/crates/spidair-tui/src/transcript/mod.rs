@@ -19,6 +19,9 @@ mod find;
 mod history;
 #[cfg(test)]
 mod history_tests;
+mod links;
+#[cfg(test)]
+mod links_tests;
 mod place;
 #[cfg(test)]
 mod place_tests;
@@ -34,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::text::slice_or_empty;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use serde_json::{Value, json};
 use spidair_anim::FRAME_CAP;
@@ -48,6 +51,7 @@ pub(crate) use self::block::{image_label, size_text};
 use self::find::Finds;
 use self::history::Older;
 pub use self::history::{OlderHistory, OlderPiece};
+pub(crate) use self::links::PathText;
 use self::place::Place;
 use self::thinking::{ThinkingStyle, next_step_ms};
 use self::tool::{Tool, UserShell};
@@ -89,6 +93,20 @@ struct View {
     height: u16,
     /// Block and line of the top row.
     top: (usize, usize),
+    /// Where its first cell is on the screen.
+    at: Position,
+}
+
+impl View {
+    /// The view of a frame in `area` whose text is `width` columns wide.
+    fn of(area: Rect, width: u16, top: (usize, usize)) -> Self {
+        Self {
+            width,
+            height: area.height,
+            top,
+            at: area.as_position(),
+        }
+    }
 }
 
 /// The lines under the output of the user's own command: where the rest of a long one is, and how it ended.
@@ -1125,7 +1143,7 @@ impl Component for Transcript {
         // News is what the screen does not show. The button gets a row of its own, so it covers no text.
         self.news = self.has_news() && self.fills(top.0, top.1, width, height.saturating_add(1));
         let rows = height - u16::from(self.news && height > 1);
-        self.view = Some(View { width, height, top });
+        self.view = Some(View::of(area, width, top));
         // A search that ran before the view had a width (the first frame after ctrl+f) placed no match: place it now.
         if self.find.as_ref().is_some_and(|finds| finds.at.is_none()) {
             self.locate_current();

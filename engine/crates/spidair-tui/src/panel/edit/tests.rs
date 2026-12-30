@@ -166,6 +166,38 @@ fn a_pipe_and_a_file_too_large_to_open_say_so() {
     }
 }
 
+/// What a link of the conversation asks before it opens a file: the pane's own reasons, and whether it begins as text.
+#[test]
+fn a_file_the_pane_would_not_show_is_known_from_its_first_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("a.bin");
+    let says = |bytes: &[u8]| {
+        fs::write(&path, bytes).expect("write");
+        unshowable(&path)
+    };
+    let binary = Err("a.bin: a binary file, not text".to_owned());
+    assert_eq!(says(b"plain\n"), Ok(()));
+    assert_eq!(says(b""), Ok(()));
+    assert_eq!(says("olá".as_bytes()), Ok(()));
+    assert_eq!(says(b"ab\0cd"), binary);
+    assert_eq!(says(b"ol\xe1 mundo"), binary, "another encoding is not shown either");
+    // A character that the end of the first bytes cuts is whole in the file, and what comes later is not looked at.
+    let head = "x".repeat(8 * 1024 - 1);
+    assert_eq!(says(format!("{head}á").as_bytes()), Ok(()));
+    assert_eq!(says(&[head.as_bytes(), b"x\0"].concat()), Ok(()));
+    assert_eq!(says(&[head.as_bytes(), b"\0"].concat()), binary);
+
+    fs::File::create(&path)
+        .and_then(|file| file.set_len(jobs::MAX_OPEN + 1))
+        .expect("set_len");
+    assert_eq!(
+        unshowable(&path),
+        Err("a.bin: too large to open (256 MiB, limit 256 MiB)".to_owned())
+    );
+    fs::remove_file(&path).expect("remove");
+    assert!(unshowable(&path).is_err_and(|why| why.starts_with("a.bin: ")));
+}
+
 #[test]
 fn typing_marks_the_buffer_dirty_and_ctrl_s_writes_the_file() {
     let dir = tempfile::tempdir().expect("tempdir");

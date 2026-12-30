@@ -195,6 +195,13 @@ pub const STOP_HINT: Hint = Hint {
     warning: true,
     dim: false,
 };
+/// Shown while the keys step through the links of the conversation: Enter opens the one, Esc leaves.
+pub const LINKS_HINT: Hint = Hint {
+    text: " enter opens · esc ",
+    warning: false,
+    dim: false,
+};
+
 /// Shown while the prompt is a plan's feedback box: Enter sends it, Esc goes back to the plan's choice.
 pub const FEEDBACK_HINT: Hint = Hint {
     text: " feedback for the model · enter sends · esc back ",
@@ -279,6 +286,12 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         Some(FEEDBACK_HINT)
     } else if input.stop_armed {
         Some(STOP_HINT)
+    } else if input
+        .keys_owner
+        .as_deref()
+        .is_some_and(|owner| owner.starts_with("links "))
+    {
+        Some(LINKS_HINT)
     } else if input.keys_owner.is_some() && input.in_browser {
         Some(BROWSER_HINT)
     } else if input.keys_owner.is_some() {

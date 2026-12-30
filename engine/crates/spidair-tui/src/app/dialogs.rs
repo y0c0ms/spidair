@@ -411,7 +411,6 @@ impl App {
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),
-            UiRequest::SetActivity(activity) => self.first_frame.set_activity(*activity),
             UiRequest::SetResume(data) => self.set_resume(*data),
             UiRequest::SetSkills(data) => self.set_skills(*data),
             UiRequest::ResumeDeleted { path, result } => self.resume_deleted(&path, result),

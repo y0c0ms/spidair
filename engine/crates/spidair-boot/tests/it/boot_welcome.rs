@@ -7,11 +7,11 @@ use std::cell::Cell;
 use insta::assert_snapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use spidair_boot::glyph::{Depth, GlyphTier};
-use spidair_boot::welcome::{Paint, height_for, height_for_with, render, render_with};
+use spidair_boot::glyph::GlyphTier;
+use spidair_boot::welcome::{height_for, height_for_with, render, render_with};
 use spidair_boot::welcome_data::{
-    Access, Activity, DayUse, Recent, UsageSlot, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession,
-    WelcomeUsage, load, placeholder,
+    Recent, TodoItem, UsageSlot, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession, WelcomeTodo, WelcomeUsage,
+    load, placeholder,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -19,8 +19,8 @@ const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
 const DAY: u64 = 24 * HOUR;
 
-/// Realistic data: three earlier sessions, a 40 percent 5h window, a second provider with only a note, two
-/// without a quota, and five weeks of use with a week off.
+/// Realistic data: three earlier sessions, a todo list with one item in progress, a 40 percent 5h window and a
+/// second provider with only a note.
 fn realistic() -> WelcomeData {
     let info = WelcomeInfo {
         version: "0.1.0".into(),
@@ -40,7 +40,6 @@ fn realistic() -> WelcomeData {
         providers: vec![
             WelcomeProvider {
                 label: "Anthropic".into(),
-                access: Access::SignedIn,
                 slots: [
                     Some(UsageSlot {
                         pct: 40.0,
@@ -58,21 +57,8 @@ fn realistic() -> WelcomeData {
             },
             WelcomeProvider {
                 label: "OpenAI".into(),
-                access: Access::Key,
                 slots: [None, None, None],
                 note: Some("balance $4.20".into()),
-            },
-            WelcomeProvider {
-                label: "OpenRouter".into(),
-                access: Access::Key,
-                slots: [None, None, None],
-                note: None,
-            },
-            WelcomeProvider {
-                label: "Gemini".into(),
-                access: Access::Expired,
-                slots: [None, None, None],
-                note: None,
             },
         ],
     };
@@ -85,37 +71,27 @@ fn realistic() -> WelcomeData {
         extensions: 3,
         context_files: 2,
         usage,
-        activity: Some(five_weeks()),
+        todo: Some(WelcomeTodo {
+            done: 2,
+            total: 5,
+            open: vec![
+                TodoItem {
+                    text: "wire the welcome into the app".into(),
+                    in_progress: true,
+                },
+                TodoItem {
+                    text: "snapshot review".into(),
+                    in_progress: false,
+                },
+                TodoItem {
+                    text: "check the small terminal fallback".into(),
+                    in_progress: false,
+                },
+            ],
+        }),
     };
     load(NOW, info, Some(recent), WelcomeUsage::empty())
 }
-
-/// The day of [`NOW`], a Tuesday (14 November 2023).
-const TODAY: i32 = 19_675;
-
-/// 36 days up to today: 10, 20, 30... answers a day, and a week without use.
-fn five_weeks() -> Activity {
-    let day = |i: u64| {
-        let answers = if (12..19).contains(&i) { 0 } else { (i + 1) * 10 };
-        DayUse {
-            answers,
-            sessions: u64::from(answers > 0),
-            runs: 2,
-            cost_usd: 1.5,
-        }
-    };
-    Activity {
-        first_day: TODAY - 35,
-        today: TODAY,
-        days: (0..36).map(day).collect(),
-        counting: false,
-    }
-}
-
-const PAINT: Paint = Paint {
-    depth: Some(Depth::TrueColor),
-    light: false,
-};
 
 /// The paint of a spider stub: a box of `#` over its area, so the layout shows where the spider goes.
 fn spider_box(buf: &mut Buffer, area: Rect) {
@@ -135,7 +111,7 @@ fn painted(cols: u16, rows: u16, data: &WelcomeData) -> Buffer {
 /// [`painted`] in the glyph tier `tier`.
 fn painted_in(cols: u16, rows: u16, data: &WelcomeData, tier: GlyphTier) -> Buffer {
     let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
-    render_with(&mut buf, Rect::new(0, 0, cols, rows), data, tier, PAINT, &spider_box);
+    render_with(&mut buf, Rect::new(0, 0, cols, rows), data, tier, &spider_box);
     buf
 }
 
@@ -254,7 +230,7 @@ fn only_the_nerd_tier_hands_out_a_spider_area() {
         (GlyphTier::Ascii, 120, 40),
     ] {
         let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
-        render_with(&mut buf, Rect::new(0, 0, w, h), &data, tier, PAINT, &spy);
+        render_with(&mut buf, Rect::new(0, 0, w, h), &data, tier, &spy);
         let area = seen.get();
         if tier == GlyphTier::Nerd {
             assert!(
@@ -295,20 +271,17 @@ fn the_art_column_is_only_in_the_nerd_tier() {
 #[test]
 fn shows_title_version_and_hotkeys() {
     for data in [placeholder(), realistic()] {
-        let s = text(&painted(100, 40, &data));
+        let s = text(&painted(100, 30, &data));
         assert!(s.contains("s p i d a i r"), "title missing:\n{s}");
         assert!(s.contains(&format!("v{}", data.info.version)), "version missing:\n{s}");
         assert!(s.contains("/hotkeys"), "hotkeys missing:\n{s}");
         assert!(s.contains("ctrl+l model"), "ctrl+l hint missing:\n{s}");
-        assert!(
-            s.contains("Type a task and press enter to start."),
-            "the first step is missing:\n{s}"
-        );
+        assert!(s.contains("esc interrupt"), "esc hint missing:\n{s}");
     }
 }
 
 #[test]
-fn realistic_data_shows_sessions_providers_and_days() {
+fn realistic_data_shows_sessions_todo_and_usage() {
     let s = text(&painted(120, 40, &realistic()));
     assert!(s.contains("1 fix the boot scene"), "first session missing:\n{s}");
     assert!(s.contains("3 usage cache refact"), "third session missing:\n{s}");
@@ -316,13 +289,8 @@ fn realistic_data_shows_sessions_providers_and_days() {
         s.contains("alt+1-3 resume"),
         "the hint line names the resume keys:\n{s}"
     );
-    assert!(!s.contains("Todo"), "the todo list left the first screen:\n{s}");
-    assert!(s.contains("29 active days · 17 in a row"), "the totals:\n{s}");
-    assert!(s.contains("OpenRouter key"), "a provider without a quota:\n{s}");
-    assert!(
-        s.contains("Gemini") && s.contains("expired"),
-        "a sign-in that is over:\n{s}"
-    );
+    assert!(s.contains("2/5 done"), "todo count missing:\n{s}");
+    assert!(s.contains("wire the welcome into"), "todo item missing:\n{s}");
     assert!(s.contains("40%"), "usage percentage missing:\n{s}");
     assert!(s.contains("balance $4.20"), "provider note missing:\n{s}");
 }
@@ -332,14 +300,13 @@ fn the_background_read_sets_the_counts_and_the_usage() {
     let mut data = placeholder();
     let s = text(&painted(120, 40, &data));
     assert!(
-        s.contains("0 extensions") && !s.contains("context file"),
+        s.contains("0 extensions  ·  0 context files"),
         "placeholder counts:\n{s}"
     );
     let usage = WelcomeUsage {
         fetched_at_ms: Some(NOW - 4 * MIN),
         providers: vec![WelcomeProvider {
             label: "Anthropic".into(),
-            access: Access::SignedIn,
             slots: [
                 Some(UsageSlot {
                     pct: 73.0,
@@ -354,7 +321,7 @@ fn the_background_read_sets_the_counts_and_the_usage() {
     };
     data.set_recent(Recent {
         sessions: Vec::new(),
-        activity: None,
+        todo: None,
         extensions: 5,
         context_files: 1,
         usage,
@@ -363,94 +330,31 @@ fn the_background_read_sets_the_counts_and_the_usage() {
     data.now_ms = NOW;
     let s = text(&painted(120, 40, &data));
     assert!(s.contains("5 extensions  ·  1 context file"), "the read counts:\n{s}");
-    assert!(s.contains("time to the reset, 4m ago"), "the cache age:\n{s}");
+    assert!(s.contains("cached 4m"), "the cache age:\n{s}");
     assert!(s.contains("2h"), "the reset countdown:\n{s}");
     assert!(s.contains("Anthropic"), "the cached provider:\n{s}");
     assert!(s.contains("73%"), "the cached window:\n{s}");
-    assert!(!s.contains("none connected yet"), "a provider is connected:\n{s}");
+    assert!(
+        !s.contains("no cache"),
+        "the placeholder must go once the cache is read:\n{s}"
+    );
 }
 
 #[test]
-fn a_first_start_says_what_will_stand_where_nothing_is_yet() {
-    let mut data = placeholder();
+fn placeholder_shows_the_empty_states() {
+    let s = text(&painted(120, 40, &placeholder()));
+    assert!(s.contains("no earlier sessions"), "{s}");
+    assert!(s.contains("none open"), "{s}");
+    assert!(s.contains("no cache"), "{s}");
+    assert!(s.contains("no provider connected"), "{s}");
+}
+
+#[test]
+fn loading_sections_are_not_drawn() {
+    let data = load(NOW, placeholder().info, None, WelcomeUsage::empty());
     let s = text(&painted(120, 40, &data));
-    assert!(
-        !s.contains("Resume") && !s.contains("Providers") && !s.contains("Activity"),
-        "not read yet:\n{s}"
-    );
-    let recent = |counting| Recent {
-        sessions: Vec::new(),
-        activity: Some(Activity {
-            counting,
-            ..Activity::default()
-        }),
-        extensions: 0,
-        context_files: 0,
-        usage: WelcomeUsage::empty(),
-    };
-    data.set_recent(recent(true));
-    let s = text(&painted(120, 40, &data));
-    assert!(
-        s.contains("no earlier sessions") && s.contains("none connected yet"),
-        "{s}"
-    );
-    assert!(s.contains("Counting your sessions for the first time."), "{s}");
-    assert!(!s.contains("alt+1-3 resume"), "nothing to resume:\n{s}");
-    data.set_recent(recent(false));
-    let s = text(&painted(120, 40, &data));
-    assert!(s.contains("fills a square here."), "{s}");
-}
-
-/// Where the colour cannot say how much, the sign does; a day without use is not a day without a record.
-#[test]
-fn the_steps_are_told_apart_in_sixteen_colours_and_in_ascii() {
-    let data = realistic();
-    let drawn = |tier, depth| {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 40));
-        let area = buf.area;
-        render_with(&mut buf, area, &data, tier, Paint { depth, light: false }, &spider_box);
-        text(&buf)
-    };
-    let sixteen = drawn(GlyphTier::Unicode, None);
-    assert!(sixteen.contains("less -░▒▓█ more"), "{sixteen}");
-    let ascii = drawn(GlyphTier::Ascii, None);
-    assert!(ascii.contains("less .-+*# more"), "{ascii}");
-    let colour = drawn(GlyphTier::Unicode, Some(Depth::Ansi256));
-    assert!(colour.contains("less ▄▄▄▄▄ more"), "{colour}");
-}
-
-/// The graph is whole or not there: a low screen keeps the providers and the sessions.
-#[test]
-fn a_low_screen_has_no_half_graph() {
-    let s = text(&painted(120, 24, &realistic()));
-    assert!(
-        !s.contains("Activity") && s.contains("Providers") && s.contains("Resume"),
-        "{s}"
-    );
-}
-
-/// 80 by 24 is the size many terminals open with, and the prompt takes some of it: the sessions were below the edge, where
-/// nobody saw them.
-#[test]
-fn a_low_screen_still_shows_the_sessions_and_the_first_step() {
-    let data = realistic();
-    for tier in [GlyphTier::Nerd, GlyphTier::Unicode] {
-        for cols in [60, 80, 100, 140] {
-            for rows in 17..40 {
-                let s = text(&painted_in(cols, rows, &data, tier));
-                assert!(
-                    s.contains("alt+1 fix the boot") && s.contains("alt+3 "),
-                    "{tier:?} {cols}x{rows}: the sessions\n{s}"
-                );
-                assert!(s.contains("Type a task"), "{tier:?} {cols}x{rows}: the first step\n{s}");
-            }
-        }
-    }
-    let s = text(&painted(80, 19, &data));
-    assert!(
-        s.contains("m ago") || s.contains("h ago") || s.contains("claude-"),
-        "{s}"
-    );
+    assert!(!s.contains("Resume"), "a loading section must not be drawn:\n{s}");
+    assert!(!s.contains("Todo"), "a loading section must not be drawn:\n{s}");
 }
 
 /// A Resume title with a variation selector (U+1F39F then U+FE0F), painted at every width from 20 to 160. The cut's
@@ -540,39 +444,5 @@ fn assert_rows_within(buf: &Buffer, w: u16, h: u16, need: u16) {
             row.trim().is_empty(),
             "row {y} past height_for({w}) = {need} is painted: {row:?}"
         );
-    }
-}
-
-/// A figure is never cut: "mo 100%" is not "mo 10".
-#[test]
-fn a_narrow_screen_shows_every_figure_whole() {
-    let mut data = realistic();
-    let slot = |pct| {
-        Some(UsageSlot {
-            pct,
-            resets_at_ms: Some(NOW + HOUR),
-            limited: false,
-        })
-    };
-    for (slots, figures) in [
-        ([slot(0.0), slot(17.0), slot(100.0)], ["5h 0%", "wk 17%", "mo 100%"]),
-        (
-            [slot(100.0), slot(100.0), slot(100.0)],
-            ["5h 100%", "wk 100%", "mo 100%"],
-        ),
-    ] {
-        if let Some(usage) = &mut data.usage {
-            usage.providers[0].slots = slots;
-        }
-        for cols in 56..100 {
-            let s = text(&painted(cols, 60, &data));
-            for figure in figures {
-                let (name, share) = figure.split_once(' ').unwrap_or_default();
-                assert!(
-                    s.contains(figure) || s.contains(name) && s.contains(&format!("{share} 1h")),
-                    "{figure} at {cols}:\n{s}"
-                );
-            }
-        }
     }
 }

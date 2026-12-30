@@ -1,6 +1,6 @@
 //! The welcome's background reads (`spidair::welcome_recent`): the Resume list (newest first, the current session left
 //! out, this folder only, names and models from the session file, the read limits of 64 KB head and 8 MB tail), the
-//! extension and context-file counts, the connected providers with the usage cache, and the days.
+//! Todo list of the newest session, the extension and context-file counts, and the usage cache.
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
 use std::fs::{self, File};
@@ -12,7 +12,7 @@ use spidair::welcome_recent::{
     HEAD_BYTES, Reads, TAIL_BUDGET, context_count, extension_count, read_all, read_recent, spawn, usage,
 };
 use spidair_tui::app::UiRequest;
-use spidair_tui::boot::welcome_data::{Access, WelcomeUsage};
+use spidair_tui::boot::welcome_data::{TodoItem, WelcomeProvider, WelcomeTodo, WelcomeUsage};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -228,6 +228,24 @@ fn the_reads_arrive_on_the_ui_channel_without_blocking_the_caller() {
     }
 }
 
+/// A todo tool result that sets `items` (`[text, status]` pairs, ids counted from 1).
+fn todo_result(id: &str, parent: &str, items: &[(&str, &str)]) -> String {
+    let items: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (text, status))| json!({"id": i + 1, "text": text, "status": status}))
+        .collect();
+    json!({"type":"message","id":id,"parentId":parent,"timestamp":"2026-11-26T00:00:04.000Z",
+        "message":{"role":"toolResult","toolCallId":"c1","toolName":"todo","isError":false,"timestamp":1,
+            "content":[{"type":"text","text":"ok"}],
+            "details":{"state":{"items":items,"nextId":items.len() + 1},"action":"set"}}})
+    .to_string()
+}
+
+fn clear(id: &str, parent: &str) -> String {
+    json!({"type":"custom","id":id,"parentId":parent,"customType":"spidair-todo-clear"}).to_string()
+}
+
 fn reads(dir: &Path, agent: &Path, current: Option<&Path>) -> Reads {
     Reads {
         dir: dir.to_path_buf(),
@@ -235,7 +253,6 @@ fn reads(dir: &Path, agent: &Path, current: Option<&Path>) -> Reads {
         current: current.map(Path::to_path_buf),
         agent_dir: agent.to_path_buf(),
         no_context_files: false,
-        providers: vec![("anthropic".to_owned(), Access::SignedIn)],
         append_system_prompt: false,
     }
 }
@@ -256,6 +273,106 @@ fn sessions_of_other_folders_are_left_out() {
     let got = read_recent(dir.path(), &folder().join("elsewhere"), None);
     let titles: Vec<_> = got.sessions.iter().map(|s| s.title.as_str()).collect();
     assert_eq!(titles, ["other folder"], "the other folder lists its own sessions");
+}
+
+#[test]
+fn the_todo_list_is_the_open_items_of_the_newest_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let todo = todo_result(
+        "t1",
+        "u1",
+        &[
+            ("first", "done"),
+            ("second", "in_progress"),
+            ("third", "pending"),
+            ("fourth", "blocked"),
+        ],
+    );
+    write(
+        dir.path(),
+        "new.jsonl",
+        &[user("u1", "sess", "with a list"), todo],
+        2_000,
+    );
+    write(dir.path(), "old.jsonl", &[user("u1", "sess", "older")], 1_000);
+    let got = read_recent(dir.path(), &folder(), None);
+    assert_eq!(
+        got.todo,
+        Some(WelcomeTodo {
+            done: 1,
+            total: 4,
+            open: vec![
+                TodoItem {
+                    text: "second".into(),
+                    in_progress: true,
+                },
+                TodoItem {
+                    text: "third".into(),
+                    in_progress: false,
+                },
+                TodoItem {
+                    text: "fourth".into(),
+                    in_progress: false,
+                },
+            ],
+        }),
+        "blocked counts as pending, as Node shows it"
+    );
+}
+
+#[test]
+fn a_clear_entry_or_a_finished_list_gives_no_todo() {
+    let dir = tempfile::tempdir().unwrap();
+    let todo = todo_result("t1", "u1", &[("open", "pending")]);
+    write(
+        dir.path(),
+        "cleared.jsonl",
+        &[user("u1", "sess", "cleared"), todo, clear("c1", "t1")],
+        2_000,
+    );
+    assert_eq!(read_recent(dir.path(), &folder(), None).todo, None);
+    let finished = todo_result("t2", "u1", &[("a", "done"), ("b", "done")]);
+    write(
+        dir.path(),
+        "cleared.jsonl",
+        &[user("u1", "sess", "finished"), finished],
+        3_000,
+    );
+    assert_eq!(read_recent(dir.path(), &folder(), None).todo, None);
+}
+
+#[test]
+fn only_the_newest_session_gives_the_todo_list() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "old.jsonl",
+        &[
+            user("u1", "sess", "older"),
+            todo_result("t1", "u1", &[("old item", "pending")]),
+        ],
+        1_000,
+    );
+    write(dir.path(), "new.jsonl", &[user("u1", "sess", "newer")], 2_000);
+    assert_eq!(read_recent(dir.path(), &folder(), None).todo, None);
+}
+
+#[test]
+fn a_todo_mark_in_the_unread_middle_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let filler =
+        |i: usize| json!({"type":"custom","id":format!("f{i}"),"parentId":"sess","data":"z".repeat(4096)}).to_string();
+    let mut lines = vec![
+        user("u1", "sess", "long"),
+        todo_result("t1", "u1", &[("buried", "pending")]),
+    ];
+    lines.extend((0..300).map(filler));
+    let after = usize::try_from((TAIL_BUDGET + (1 << 20)) / 4096 + 1).unwrap();
+    lines.extend((300..300 + after).map(filler));
+    write(dir.path(), "huge.jsonl", &lines, 1_000);
+    let got = read_recent(dir.path(), &folder(), None);
+    assert_eq!(got.sessions.len(), 1);
+    assert_eq!(got.todo, None, "the list may have changed past the tail budget");
 }
 
 #[test]
@@ -327,89 +444,60 @@ fn context_files_are_the_prompt_ones_plus_the_append_file() {
 }
 
 #[test]
-fn the_providers_are_the_connected_ones_with_what_the_cache_knows_of_them() {
+fn usage_is_the_cache_of_the_connected_providers() {
     let agent = tempfile::tempdir().unwrap();
     let env = BTreeMap::new();
-    assert_eq!(usage(agent.path(), &env, &[]), WelcomeUsage::empty(), "none connected");
-    fs::write(
-        agent.path().join("auth.json"),
-        r#"{"anthropic":{"access":"not-a-real-token"},"opencode-go":{"key":"not-a-real-key"}}"#,
-    )
-    .unwrap();
+    assert_eq!(
+        usage(agent.path(), &env),
+        WelcomeUsage::empty(),
+        "no cache: the placeholder"
+    );
     fs::write(
         agent.path().join("usage-cache.json"),
         r#"{"anthropic":{"fetchedAt":1700000000000,"result":{"id":"anthropic","label":"Anthropic","status":"ok",
             "windows":[{"label":"5h window","utilizationPct":73,"resetsAt":"2023-11-14T22:13:20Z"},
-                       {"label":"7d window","utilizationPct":12,"detail":"rate-limited"}]}},
-            "google-antigravity":{"fetchedAt":1800000000000,"result":{"id":"google-antigravity","label":"G","status":"ok"}}}"#,
+                       {"label":"7d window","utilizationPct":12,"detail":"rate-limited"}]}}}"#,
     )
     .unwrap();
-    let reached = [
-        ("anthropic", Access::SignedIn),
-        ("openai", Access::Expired),
-        ("opencode-go", Access::Key),
-        ("mine", Access::Open),
-    ]
-    .map(|(id, access)| (id.to_owned(), access));
-    let got = usage(agent.path(), &env, &reached);
-    let shown: Vec<_> = got.providers.iter().map(|p| (p.label.as_str(), p.access)).collect();
+    let got = usage(agent.path(), &env);
+    assert_eq!(got.fetched_at_ms, Some(1_700_000_000_000));
+    assert_eq!(got.providers.len(), 1, "no auth: the cache's providers");
+    let p: &WelcomeProvider = &got.providers[0];
+    assert_eq!(p.label, "Anthropic");
     assert_eq!(
-        shown,
-        [
-            ("Anthropic", Access::SignedIn),
-            ("OpenCode Go", Access::Key),
-            ("OpenAI", Access::Expired),
-            ("mine", Access::Open)
-        ],
-        "those with a quota first, then the rest by name"
-    );
-    assert_eq!(got.fetched_at_ms, Some(1_700_000_000_000), "only connected ones count");
-    let slots = &got.providers[0].slots;
-    assert_eq!(
-        slots[0].as_ref().map(|s| (s.pct, s.resets_at_ms, s.limited)),
+        p.slots[0].as_ref().map(|s| (s.pct, s.resets_at_ms, s.limited)),
         Some((73.0, Some(1_700_000_000_000), false))
     );
-    assert_eq!(slots[1].as_ref().map(|s| (s.pct, s.limited)), Some((12.0, true)));
-    assert!(slots[2].is_none());
-    assert!(
-        got.providers[1].slots.iter().all(Option::is_none),
-        "nothing is cached for it"
+    assert_eq!(p.slots[1].as_ref().map(|s| (s.pct, s.limited)), Some((12.0, true)));
+    assert!(p.slots[2].is_none());
+    assert_eq!(
+        p.note.as_deref(),
+        Some("5h window 73% · 7d window 12%"),
+        "the note is the window line, as Node"
     );
 }
 
-/// The first start has no count: the graph says that it is being made, and the count follows on the channel.
 #[test]
-fn the_days_are_counted_after_the_reads() {
-    let dir = tempfile::tempdir().unwrap();
+fn a_connected_provider_without_a_cache_entry_says_so() {
     let agent = tempfile::tempdir().unwrap();
-    let answer = json!({"type":"message","id":"a1","parentId":null,"message":{"role":"assistant","content":[],
-        "timestamp": u64::try_from(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).unwrap(),
-        "usage":{"output":5,"totalTokens":50,"cost":{"total":0.5}}}});
-    write(
-        dir.path(),
-        "a.jsonl",
-        &[user("u1", "sess", "hello"), answer.to_string()],
-        1_000,
-    );
-    let (tx, mut rx) = unbounded_channel();
-    spawn(reads(dir.path(), agent.path(), None), tx);
-    let Some(UiRequest::SetRecent(recent)) = rx.blocking_recv() else {
-        panic!("the reads first")
-    };
-    let first = recent.activity.expect("the state of the count");
-    assert!(first.counting && first.days.is_empty(), "{first:?}");
-    let Some(UiRequest::SetActivity(counted)) = rx.blocking_recv() else {
-        panic!("then the days")
-    };
-    assert!(!counted.counting);
-    let today = counted.days.last().unwrap();
+    fs::write(
+        agent.path().join("auth.json"),
+        r#"{"opencode-go":{"key":"not-a-real-key"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent.path().join("usage-cache.json"),
+        r#"{"anthropic":{"fetchedAt":5,"result":{"id":"anthropic","label":"Anthropic","status":"ok"}}}"#,
+    )
+    .unwrap();
+    let env = BTreeMap::new();
+    let got = usage(agent.path(), &env);
+    assert_eq!(got.providers.len(), 1, "the connected provider only");
+    assert_eq!(got.providers[0].note.as_deref(), Some("no data · /usage"));
     assert_eq!(
-        (today.answers, today.sessions, today.runs, today.cost_usd),
-        (1, 1, 0, 0.5)
+        got.fetched_at_ms, None,
+        "the cache entries of unconnected providers are not used"
     );
-    // The next start shows them at once.
-    let next = read_all(&reads(dir.path(), agent.path(), None)).activity.unwrap();
-    assert_eq!((next.counting, next.days), (false, counted.days));
 }
 
 #[test]
