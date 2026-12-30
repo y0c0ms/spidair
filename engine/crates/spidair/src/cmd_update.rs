@@ -186,6 +186,13 @@ fn installed(outcome: &InstallOutcome, layout: &Layout) -> String {
         Some(commit) => format!("spidair {} installed ({commit})\n", outcome.version),
         None => format!("spidair {} installed\n", outcome.version),
     };
+    if outcome.replaced_broken {
+        let _ = writeln!(
+            text,
+            "the copy of spidair {} on disk did not run and was replaced by the download",
+            outcome.version
+        );
+    }
     if let Some(previous) = &outcome.previous {
         let _ = writeln!(text, "spidair {previous} is kept for `spidair update --rollback`");
     }
@@ -265,7 +272,7 @@ async fn run_tui(
                 notify(ui, "Checking for a new version…", Level::Info);
             }
             let found = check(&client, &current).await?;
-            let Check::Available { version, .. } = &found else {
+            let Check::Available { version, notes, .. } = &found else {
                 offer(ui, None);
                 // Short lines: a notice is cut at the panel's edge.
                 let text = match dev {
@@ -302,6 +309,11 @@ async fn run_tui(
             if dev.is_none() {
                 offer(ui, Some(version.to_string()));
             }
+            // `check` only reports (as the command line's `--check` does): the install is the bare `/update`'s job.
+            if action == "check" {
+                report_release(ui, version, notes);
+                return Ok(());
+            }
             show_available(ui, layout, &client, &found).await
         }
         other => {
@@ -312,6 +324,18 @@ async fn run_tui(
             );
             Ok(())
         }
+    }
+}
+
+/// `/update check`: the newer release and its notes as notices. It installs nothing; the bare `/update` does.
+fn report_release(ui: &UnboundedSender<UiRequest>, version: &semver::Version, notes: &str) {
+    notify(
+        ui,
+        &format!("spidair {version} is released; /update installs it"),
+        Level::Info,
+    );
+    for line in notes.lines().filter(|line| !line.trim().is_empty()).take(4) {
+        notify(ui, line, Level::Info);
     }
 }
 
@@ -352,6 +376,16 @@ async fn show_available(
     let trust = ReleaseTrust::embedded()?;
     let outcome = install(client, layout, &trust, None, current).await?;
     offer(ui, None);
+    if outcome.replaced_broken {
+        notify(
+            ui,
+            &format!(
+                "the copy of spidair {} on disk did not run and was downloaded again",
+                outcome.version
+            ),
+            Level::Info,
+        );
+    }
     notify(ui, &format!("spidair {} installed", outcome.version), Level::Info);
     notify(
         ui,
@@ -534,11 +568,30 @@ mod tests {
             previous: Some(Version::new(0, 1, 0)),
             commit: Some("deadbeef".to_owned()),
             restart: false,
+            replaced_broken: false,
         };
         let text = installed(&outcome, &layout);
         assert!(text.contains("0.1.1 installed (deadbeef)"), "{text}");
         assert!(text.contains("0.1.0 is kept"), "{text}");
         assert!(text.contains("restart spidair"), "{text}");
+        assert!(!text.contains("did not run"), "{text}");
+    }
+
+    #[test]
+    fn the_outcome_of_a_broken_copy_replaced_says_so() {
+        let layout = Layout::for_home(Path::new("/home/x"));
+        let outcome = InstallOutcome {
+            version: Version::new(0, 1, 1),
+            previous: None,
+            commit: Some("deadbeef".to_owned()),
+            restart: false,
+            replaced_broken: true,
+        };
+        let text = installed(&outcome, &layout);
+        assert!(
+            text.contains("the copy of spidair 0.1.1 on disk did not run and was replaced by the download"),
+            "{text}"
+        );
     }
 
     /// A Forgejo release listing at the API path, answering `body`.
@@ -646,7 +699,8 @@ mod tests {
             [
                 "Checking for a new version…",
                 "offer Some(\"9.9.9\")",
-                "Install spidair 9.9.9?"
+                "spidair 9.9.9 is released; /update installs it",
+                "- faster"
             ]
         );
 
@@ -694,17 +748,6 @@ mod tests {
                 "spidair 9.9.9 is installed; /restart runs it in this session"
             ]
         );
-    }
-
-    /// The confirm dialog the check asks, answered no; its title and message.
-    async fn confirm_asked(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (String, String) {
-        let (title, message, reply) = loop {
-            if let UiRequest::Confirm { title, message, reply } = rx.recv().await.expect("a confirm dialog") {
-                break (title, message, reply);
-            }
-        };
-        reply.send(false).unwrap();
-        (title, message)
     }
 
     /// `run_inner` on a blocking thread: it builds its own runtime.
@@ -876,6 +919,43 @@ mod tests {
         );
     }
 
+    /// Answers the next Confirm dialog with No, checking it names the release and its notes.
+    async fn answer_the_install_question_with_no(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("asks for confirmation")
+            .expect("a request");
+        let UiRequest::Confirm { title, message, reply } = request else {
+            panic!("expected a Confirm dialog");
+        };
+        assert_eq!(title, "Install spidair 9.9.9?");
+        assert!(message.contains("spidair 1.0.0 -> 9.9.9"), "{message}");
+        assert!(message.contains("- faster"), "{message}");
+        reply.send(false).expect("the answer reaches the flow");
+    }
+
+    /// `show_available` really asks the screen: the Confirm dialog is sent with the new version and notes, and a No
+    /// installs nothing. (An empty body would ask nothing and return Ok.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tui_asks_before_installing_a_release_and_a_no_installs_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client = ReleaseClient::new(source(&server)).expect("client");
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let found = Check::Available {
+            current: Version::new(1, 0, 0),
+            version: Version::new(9, 9, 9),
+            notes: "- faster".into(),
+        };
+        let (out, ()) = tokio::join!(
+            show_available(&ui, &layout, &client, &found),
+            answer_the_install_question_with_no(&mut rx)
+        );
+        assert!(out.is_ok(), "{out:?}");
+        assert!(!home.path().join(".local").exists(), "a No installs nothing");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tui_check_says_when_the_running_version_is_the_newest() {
         let server = wiremock::MockServer::start().await;
@@ -899,25 +979,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_tui_check_asks_before_it_installs_and_a_no_installs_nothing() {
+    async fn the_tui_check_reports_the_release_and_installs_nothing() {
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let layout = Layout::for_home(home.path());
-        let asked = tokio::spawn(async move { confirm_asked(&mut rx).await });
-        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
-        let (title, message) = asked.await.unwrap();
-        assert_eq!(title, "Install spidair 9.9.9?");
-        assert!(
-            message.starts_with(&format!("spidair {} -> 9.9.9", spidair_update::running_version())),
-            "{message}"
+        let seen = screen_of(&server, &layout, "check", None).await;
+        assert_eq!(
+            seen,
+            [
+                "Checking for a new version…",
+                "offer Some(\"9.9.9\")",
+                "spidair 9.9.9 is released; /update installs it",
+                "- faster"
+            ],
+            "reports, asks no dialog"
         );
-        assert!(message.contains("- faster"), "{message}");
-        assert!(
-            !home.path().join(".local").exists(),
-            "no answer yes, so nothing is installed"
-        );
+        assert!(!home.path().join(".local").exists(), "check installs nothing");
     }
 
     #[tokio::test(flavor = "multi_thread")]

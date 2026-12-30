@@ -53,6 +53,8 @@ pub struct InstallOutcome {
     pub commit: Option<String>,
     /// Whether the new binary answered the restart preflight (the `engine/restart` flag).
     pub restart: bool,
+    /// Whether a copy of the version already on disk failed its preflight and was replaced by the verified download.
+    pub replaced_broken: bool,
 }
 
 /// What the candidate binary said when it was run before the swap.
@@ -127,15 +129,30 @@ pub async fn install(
             previous: None,
             commit: None,
             restart: false,
+            replaced_broken: false,
         });
     }
     let (release, version) = choose(&releases, wanted, current, client.config().repo())?;
     let dir = layout.version_dir(&version);
-    if dir.exists() {
-        return Err(UpdateError::Refused(format!(
-            "spidair {version} is already installed in {}",
-            dir.display()
-        )));
+    // On disk already (a rollback, another session's update, a kept version): when its binary passes the preflight it
+    // is made active, with nothing to download. A broken copy (a cut binary, a wrong file) is replaced by the verified
+    // download below instead.
+    let mut replaced_broken = false;
+    if layout.is_installed(&version) {
+        match preflight(&layout.binary(&version), &version).await {
+            Ok(preflight) => {
+                let previous = layout.swap_to(&version)?;
+                layout.prune(crate::layout::KEEP)?;
+                return Ok(InstallOutcome {
+                    version,
+                    previous,
+                    commit: preflight.commit,
+                    restart: preflight.restart,
+                    replaced_broken: false,
+                });
+            }
+            Err(_) => replaced_broken = true,
+        }
     }
     let (asset_name, archive_bytes) = verified_archive(client, trust, release, &version).await?;
 
@@ -153,6 +170,15 @@ pub async fn install(
             return Err(e);
         }
     };
+    if dir.exists() {
+        // Only now, with a verified copy that passed its preflight, is an older or broken directory of the version
+        // replaced. One that cannot be removed (in use on Windows) leaves the active version as it is, and takes the
+        // staging directory away with it.
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+    }
     crate::layout::move_dir(&staging, &dir).await?;
 
     let previous = layout.swap_to(&version)?;
@@ -162,6 +188,7 @@ pub async fn install(
         previous,
         commit: preflight.commit,
         restart: preflight.restart,
+        replaced_broken,
     })
 }
 
