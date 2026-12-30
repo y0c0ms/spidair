@@ -236,7 +236,7 @@ fn build(
     }
     reasoning(req, &c, &mut body);
     let mut body = Value::Object(body);
-    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
+    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model, &req.messages);
     let mut http = request(req, &c, auth, &body)?;
     http.cache = Some(ticket);
     Ok((http, Stream::new(model.id.clone(), c.finish_reason)))

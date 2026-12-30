@@ -105,6 +105,12 @@ impl Controls {
         }
     }
 
+    /// Tells the cache stats the conversation now in place: a move back keeps its cached prefix when its messages are
+    /// still there (`/revert`, `/tree`, `/fork`, `/rewind`, a dropped prompt).
+    pub(crate) fn remember_cache_prefix(&self) {
+        self.host.rewind_cache(&self.agent.messages());
+    }
+
     /// The reset `/new`, `/fork` and `/clone` share: `session` (when there is one) becomes the session the conversation
     /// is saved to and sent with, and `messages` with `events` are the conversation shown.
     pub(super) fn reset_conversation(&self, session: Option<Session>, messages: &[Message], events: Vec<AgentEvent>) {
@@ -122,6 +128,7 @@ impl Controls {
         // The cache lifetime is the session's choice, else the setting: the provider was built with the one before.
         self.apply_retention();
         self.conversation_replaced(cut_from);
+        self.host.rewind_cache(messages);
         self.show_conversation(messages, events);
     }
 
@@ -330,6 +337,7 @@ impl Controls {
         self.session_switched(&context.messages);
         self.replace_conversation(&context);
         self.conversation_replaced(None);
+        self.host.rewind_cache(&[]);
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
         self.show_conversation(&context.messages, Vec::new());
@@ -581,6 +589,7 @@ impl Controls {
         self.replace_conversation(&context);
         let cut_from = (!context.messages.is_empty()).then(|| lock(shared).id().to_owned());
         self.conversation_replaced(cut_from);
+        self.host.rewind_cache(&context.messages);
         self.show_conversation(&context.messages, replay_messages(context.messages.clone()));
         Some(text)
     }

@@ -231,7 +231,7 @@ fn build(
         betas.extend([MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA]);
     }
     let mut body = Value::Object(body);
-    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
+    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model, &req.messages);
     let mut http = request(req, &opts, &betas.join(","), secret, &body)?;
     http.cache = Some(ticket);
     http.origins = origins;

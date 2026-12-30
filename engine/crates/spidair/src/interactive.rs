@@ -5419,6 +5419,45 @@ mod tests {
         assert_eq!(statuses, [("build".to_owned(), Some("ok".to_owned()))]);
     }
 
+    /// A host that records every move back it is told about (`Host::rewind_cache`).
+    struct RecordingHost(Arc<Mutex<Vec<Vec<Message>>>>);
+
+    impl Host for RecordingHost {
+        fn available_models(&self) -> Vec<Model> {
+            Vec::new()
+        }
+
+        fn provider_for(&self, _model: &Model) -> std::result::Result<Arc<dyn Provider>, String> {
+            Err("no provider in the recording host".into())
+        }
+
+        fn rewind_cache(&self, kept: &[Message]) {
+            self.0.lock().unwrap().push(kept.to_vec());
+        }
+    }
+
+    #[test]
+    fn remember_cache_prefix_tells_the_host_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut controls, _ui, _tx, _commands) = session_controls(dir.path(), None);
+        let rewinds = Arc::new(Mutex::new(Vec::new()));
+        controls.host = Arc::new(RecordingHost(Arc::clone(&rewinds)));
+        controls.remember_cache_prefix();
+        assert_eq!(&*rewinds.lock().unwrap(), &[controls.agent.messages()]);
+    }
+
+    #[test]
+    fn a_dropped_prompt_tells_the_host_the_kept_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut controls, _ui, _tx, _commands) = session_controls(dir.path(), None);
+        let rewinds = Arc::new(Mutex::new(Vec::new()));
+        controls.host = Arc::new(RecordingHost(Arc::clone(&rewinds)));
+        let (app_tx, _app_rx) = unbounded_channel::<AgentEvent>();
+        let (mut relay, _usage_rx) = test_relay(&controls, app_tx, dir.path());
+        relay.relay(AgentEvent::SessionDrop { first: 0 });
+        assert_eq!(&*rewinds.lock().unwrap(), &[controls.agent.messages()]);
+    }
+
     /// A host whose models are all served by the mock server.
     struct MockHost(Vec<Model>);
 

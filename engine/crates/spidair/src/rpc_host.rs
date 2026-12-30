@@ -299,6 +299,11 @@ impl spidair_rpc::Host for RpcHost {
         cache.stats.forget_previous();
     }
 
+    fn rewind_cache(&self, kept: &[Message]) {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.stats.rewind_to(kept);
+    }
+
     fn provider_for(&self, model: &Model) -> Result<Arc<dyn Provider>, String> {
         let auth = self.config.auth_for(&model.provider).map_err(|e| e.to_string())?;
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -596,6 +601,41 @@ mod tests {
             Host::available_models(&host),
             newer,
             "the panel is served the newer read's list"
+        );
+    }
+    #[test]
+    fn rewind_cache_tells_the_cache_stats_about_the_kept_conversation() {
+        let base = "http://127.0.0.1:9";
+        let dir = agent_dir(base);
+        let config = config(&dir, &[("SPIDAIR_OAI_KEY", "sk-test-openai")]);
+        let stats = spidair_provider::CacheStats::default();
+        let host = host(&config, dir.path()).with_cache(spidair_provider::CacheOptions {
+            stats: stats.clone(),
+            ..spidair_provider::CacheOptions::default()
+        });
+        let now = spidair_types::ids::now_ms();
+        let kept = vec![
+            spidair_types::UserMessage::new("kept").into(),
+            spidair_types::AssistantMessage {
+                content: vec![spidair_types::ContentBlock::text("ok")],
+                api: "anthropic-messages".into(),
+                provider: "p".into(),
+                model: "m".into(),
+                stop_reason: spidair_types::StopReason::Stop,
+                usage: spidair_types::Usage {
+                    input: 100,
+                    ..spidair_types::Usage::default()
+                },
+                timestamp: now,
+                ..spidair_types::AssistantMessage::default()
+            }
+            .into(),
+        ];
+        assert!(!format!("{stats:?}").contains("rewind: Some("));
+        Host::rewind_cache(&host, &kept);
+        assert!(
+            format!("{stats:?}").contains("rewind: Some("),
+            "RpcHost::rewind_cache must record the kept messages in the shared cache stats"
         );
     }
 }

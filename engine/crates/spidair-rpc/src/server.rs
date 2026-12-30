@@ -72,6 +72,11 @@ pub trait Host: Send + Sync {
     /// The next request re-writes the cached prompt, and the operator agreed to it: it is not reported as a cache bust.
     fn expect_rewrite(&self) {}
 
+    /// The conversation moved back to `kept` (`/revert`, `/tree`, `/fork`, a dropped prompt): the next request that
+    /// starts with these messages unchanged keeps the cached prefix, so the tail after the cache mark is no bust.
+    /// `&[]` clears the record.
+    fn rewind_cache(&self, _kept: &[Message]) {}
+
     /// Re-runs the sources of the model catalogue (`models.json` and the stored catalog, and every discovery
     /// provider's `/models`): the models with credentials and one error per source that failed, as `source: reason`
     /// (`openai: 401`, `omniroute: offline`), under the [`Refresh::generation`] of this read. A host whose catalogue

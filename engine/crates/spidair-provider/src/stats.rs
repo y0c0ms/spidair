@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use sha2::{Digest as _, Sha256};
+use spidair_types::{Message, StopReason, convert_to_llm};
+
 use crate::cache::CacheBust;
 use crate::prefix::Fingerprint;
 
@@ -80,6 +83,40 @@ pub(crate) struct PreviousRequest {
     pub(crate) estimate: u64,
 }
 
+/// How a conversation moved back (`/revert`, `/tree`, `/fork`, a dropped prompt): the kept messages and the cache mark
+/// of the last answered request in them. The next request that starts with the kept messages unchanged is no bust as
+/// long as the mark is within the provider's lifetime and look-back.
+#[derive(Debug, Clone)]
+pub(crate) struct Rewind {
+    /// Count of the kept messages (converted for the model).
+    pub(crate) len: usize,
+    /// SHA-256 of the kept messages as JSON, to see that none of them changed before the next request.
+    pub(crate) digest: [u8; 32],
+    /// Index in the kept messages of the first message after the cache mark (the mark is on the message before it).
+    pub(crate) after_mark: usize,
+    /// When the request that wrote the mark was asked, Unix ms (the answer's timestamp is the request start).
+    pub(crate) marked_at: u64,
+    /// SHA-256 of the leading components of the request that wrote the mark, when it is known.
+    pub(crate) leading: Option<[u8; 32]>,
+    /// The model of the request that wrote the mark.
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) api: String,
+}
+
+/// SHA-256 of the messages as JSON.
+pub(crate) fn digest(messages: &[Message]) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(messages).unwrap_or_default()).into()
+}
+
+#[derive(Debug, Clone)]
+struct SentHeader {
+    /// SHA-256 of the request messages when they were sent.
+    messages: [u8; 32],
+    /// SHA-256 of the leading components (settings, tools, system, thinking) of that request.
+    leading: [u8; 32],
+}
+
 #[derive(Debug, Default)]
 struct Log {
     seq: u64,
@@ -88,6 +125,12 @@ struct Log {
     /// Count of [`CacheStats::forget_previous`] calls.
     forgets: u64,
     previous: Option<PreviousRequest>,
+    /// A move back that the next request checks (see [`CacheStats::rewind_to`]).
+    rewind: Option<Rewind>,
+    /// The digest of each request's messages and of its leading components (settings, tools, system, thinking).
+    headers: Vec<SentHeader>,
+    /// When this process first made the stats (Unix ms); a mark older than this came from a previous process.
+    born_ms: u64,
     /// The previous request that the newest request took out, with the seq of the request that took it: put back when
     /// that request is refused and replaced, so its replacement is compared with the last request sent.
     replaced: Option<(u64, Option<PreviousRequest>)>,
@@ -100,8 +143,20 @@ struct Log {
 /// `/login` or for another model gets a clone of these stats and carries on the same record; with a record of its
 /// own, its first request declared every loaded tool in the `tools` array and busted the whole cached prefix
 /// (2026-12-09: "tool list changed (added subagent, recall)", ~686k tokens, right after a sign-in).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CacheStats(Arc<Mutex<Log>>, Arc<crate::native_tools::ToolChanges>);
+
+impl Default for CacheStats {
+    fn default() -> Self {
+        Self(
+            Arc::new(Mutex::new(Log {
+                born_ms: spidair_types::ids::now_ms(),
+                ..Log::default()
+            })),
+            Arc::default(),
+        )
+    }
+}
 
 impl CacheStats {
     fn lock(&self) -> MutexGuard<'_, Log> {
@@ -140,7 +195,63 @@ impl CacheStats {
         let mut log = self.lock();
         log.forgets += 1;
         log.previous = None;
+        log.rewind = None;
         log.replaced = None;
+    }
+
+    /// Records that the conversation moved back to `kept` (the messages now in place): if the next request starts with
+    /// them unchanged, the diff of its tail is not a bust (`&[]` clears the record). The cache mark is the last answered
+    /// request's in `kept`: the message before its answer.
+    pub fn rewind_to(&self, kept: &[Message]) {
+        let messages = convert_to_llm(kept);
+        let mark = messages.iter().enumerate().rev().find_map(|(i, m)| match m {
+            Message::Assistant(a)
+                if i > 0
+                    && !matches!(a.stop_reason, StopReason::Error | StopReason::Aborted)
+                    && a.usage.context_tokens() > 0
+                    && a.timestamp > 0 =>
+            {
+                Some((i, a))
+            }
+            _ => None,
+        });
+        let mut log = self.lock();
+        let born = log.born_ms;
+        let leading = mark.and_then(|(i, a)| {
+            if a.timestamp < born {
+                // A resumed session's mark was written by an earlier process that kept no header; a header
+                // recorded now for the same messages is not its header.
+                return None;
+            }
+            let written = digest(&messages[..i]);
+            // A request can be built and never sent, changing the header under the same messages; only a
+            // leading digest shared by every matching header is safe to trust for the mark.
+            let mut matching = log.headers.iter().filter(|h| h.messages == written);
+            let first = matching.next()?.leading;
+            matching.all(|h| h.leading == first).then_some(first)
+        });
+        log.rewind = mark.map(|(i, a)| Rewind {
+            len: messages.len(),
+            digest: digest(&messages),
+            after_mark: i,
+            marked_at: a.timestamp,
+            leading,
+            provider: a.provider.clone(),
+            model: a.model.clone(),
+            api: a.api.clone(),
+        });
+    }
+
+    /// Records the messages digest and the leading components digest of a request about to be sent, so a later move
+    /// back can find the settings its cache mark was written under.
+    pub(crate) fn remember_header(&self, messages: [u8; 32], leading: [u8; 32]) {
+        self.lock().headers.push(SentHeader { messages, leading });
+    }
+
+    /// The move back recorded by [`CacheStats::rewind_to`]: the request it applies to checks it. It stays until that
+    /// request is sent (see [`CacheStats::finish`]), so a refused request rebuilt is still compared with the kept prefix.
+    pub(crate) fn rewind(&self) -> Option<Rewind> {
+        self.lock().rewind.clone()
     }
 
     /// Takes the previous request out, for the next request to compare with.
@@ -205,7 +316,9 @@ impl CacheStats {
     }
 
     fn finish(&self, seq: u64, usage: CacheUsage) {
-        if let Some(stat) = self.lock().recent.iter_mut().find(|s| s.seq == seq) {
+        let mut log = self.lock();
+        log.rewind = None;
+        if let Some(stat) = log.recent.iter_mut().find(|s| s.seq == seq) {
             stat.usage = usage;
         }
     }

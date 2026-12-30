@@ -715,6 +715,48 @@ fn a_resume_after_a_usage_limit_still_asks_before_it_re_writes_the_prompt() {
 }
 
 #[test]
+fn a_prompt_after_a_revert_keeps_the_cached_prefix_and_shows_no_warning() {
+    let h = Harness::new(vec![
+        Reply::Text("the first answer".into()),
+        Reply::Text("the second answer".into()),
+        Reply::Text("the third answer".into()),
+    ]);
+    price_models(&h, false);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("the first prompt");
+    term.wait_for("the first answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    term.type_line("the second prompt");
+    term.wait_for("the second answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    let before = h.mock.cache_usage();
+    assert_eq!(before.len(), 2);
+    let kept_prefix = before[0].0 + before[0].1;
+
+    term.type_line("/revert");
+    term.wait_for("Reverted to before your last prompt");
+    term.wait_settled(std::time::Duration::from_millis(200));
+    for _ in 0.."the second prompt".len() {
+        term.send(b"\x7f");
+    }
+    h.mock
+        .expect_bust("the conversation moved back before the second prompt");
+    term.type_line("a new prompt");
+    term.wait_for("the third answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+
+    assert!(
+        !flat(&term).contains("busted"),
+        "no cache warning after a revert: {}",
+        flat(&term)
+    );
+    let after = h.mock.cache_usage();
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[2].0, kept_prefix, "the kept prefix is read from the cache");
+}
+
+#[test]
 fn thinking_off_at_startup_is_refused_on_a_session_sent_with_thinking_on() {
     // Off removes the thinking parameter from every request, which re-reads the cached prompt on any model.
     let h = Harness::new(vec![]);
