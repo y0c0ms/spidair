@@ -142,7 +142,12 @@ async fn from_broker(socket: &Path) -> Vec<Arc<dyn Tool>> {
 /// One bundle per server of the `mcp.json` at `path`. A file that cannot be read gives none, with a startup notice.
 pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBundle> {
     match McpConfig::load(path) {
-        Ok(config) => bundles(&config, cache_dir, auth_dir),
+        Ok(config) => {
+            for problem in &config.problems {
+                spidair_types::startup_notice(problem);
+            }
+            bundles(&config, cache_dir, auth_dir)
+        }
         Err(e) => {
             spidair_types::startup_notice(&e.to_string());
             Vec::new()
@@ -335,5 +340,27 @@ mod tests {
             "no cache is written without servers"
         );
         assert!(!dir.path().join(AUTH_DIR).exists());
+    }
+
+    #[test]
+    fn one_bad_entry_keeps_the_other_servers_and_is_a_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = serde_json::json!({"mcpServers": {
+            "good": {"command": "/nonexistent/never-run"},
+            "bad": {"command": "x", "env": {"PORT": 8080}}
+        }});
+        std::fs::write(dir.path().join(MCP_FILE), text.to_string()).expect("write");
+        let bundles = super::own_bundles(
+            &dir.path().join(MCP_FILE),
+            &dir.path().join(MCP_CACHE_DIR),
+            &dir.path().join(AUTH_DIR),
+        );
+        let names: Vec<&str> = bundles.iter().map(McpBundle::name).collect();
+        assert_eq!(names, ["good"], "the good server is kept");
+        let notices = spidair_types::take_startup_notices();
+        assert!(
+            notices.iter().any(|n| n.contains("server bad:")),
+            "the bad entry is a notice: {notices:?}"
+        );
     }
 }

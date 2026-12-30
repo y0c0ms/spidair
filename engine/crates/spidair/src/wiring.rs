@@ -136,6 +136,8 @@ pub(crate) struct Links {
     /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
     /// `interactive::mcp_late`).
     pub(crate) mcp_late: bool,
+    /// Start without any credentials (interactive): the screen opens `/login`.
+    pub(crate) first_login: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).
@@ -346,6 +348,11 @@ const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
     {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
 
 impl Wiring {
+    /// The command guard, for the user's own commands: it hides the secrets in them.
+    pub(crate) fn guard(&self) -> Arc<spidair::guard::GuardHook> {
+        Arc::clone(&self.command)
+    }
+
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
         let slot = Arc::new(OnceLock::new());
@@ -374,8 +381,15 @@ impl Wiring {
         let approver = parts
             .plan_approver
             .unwrap_or_else(|| Arc::clone(&headless) as Arc<dyn PlanApproval>);
+        // Refusals come first (plan, then role): neither a plan refusal nor a role refusal reaches the approval prompt
+        // in `guard`. The verify hook is last: its `after_batch` runs once the batch's results are in.
+        let mut hooks = vec![Arc::new(PlanGate::new(plan.clone())) as Arc<dyn ToolHook>];
+        hooks.extend(parts.role_gate);
+        hooks.push(parts.guard);
+        // The verify command passes what a bash call of this agent passes: plan mode, the role, the command guard and
+        // the approvals (operator, 30 Dec 2026). The user's hook commands and the extensions see tool calls only.
+        let bash_gate = Arc::new(HookChain::new(hooks.clone()));
         // The verify hook reads its entries and env here, once per run (see `VerifyInputs`).
-        let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
         let command_for_redact = Arc::clone(&parts.command);
         let verify = Arc::new(Verify::new(VerifyInputs {
             headless: parts.verify.headless,
@@ -384,7 +398,7 @@ impl Wiring {
             env_command: std::env::var("SPIDAIR_VERIFY_CMD").ok(),
             env_ladder: std::env::var("SPIDAIR_EFFORT_LADDER").ok(),
             cwd: parts.cwd,
-            home,
+            bash_gate,
             redact: Arc::new(move |text: &str| command_for_redact.redact(text)),
             log: parts
                 .verify
@@ -392,12 +406,7 @@ impl Wiring {
                 .map(|s| Arc::new(SessionEntries(s)) as Arc<dyn SessionLog>),
             exec: Arc::new(Process),
         }));
-        // Refusals come first (plan, then role): neither a plan refusal nor a role refusal reaches the approval prompt
-        // in `guard`. The verify hook is last: its `after_batch` runs once the batch's results are in.
-        let mut hooks = vec![Arc::new(PlanGate::new(plan.clone())) as Arc<dyn ToolHook>];
-        hooks.extend(parts.role_gate);
         hooks.extend([
-            parts.guard,
             Arc::clone(&shell) as Arc<dyn ToolHook>,
             Arc::clone(&verify) as Arc<dyn ToolHook>,
         ]);
@@ -429,6 +438,18 @@ impl Wiring {
         self.command.set_cwd(cwd);
         self.shell.set_cwd(cwd);
         self.verify.set_cwd(cwd);
+    }
+
+    /// The agent's tools are chosen: auto-verify runs only in an agent that has the bash tool.
+    pub(crate) fn tools_chosen(&self, tools: &[Arc<dyn Tool>]) {
+        self.verify
+            .offer_bash(tools.iter().any(|tool| tool.definition().name == "bash"));
+    }
+
+    /// Another session is in place: hook commands get its id, and the verify command is that session's.
+    pub(crate) fn session_changed(&self, id: &str) {
+        self.shell.set_session_id(id);
+        self.verify.session_changed();
     }
 
     /// The plan mode the agent and the TUI share.
@@ -735,6 +756,52 @@ mod tests {
         assert!(!redacted.contains("otherplainsecret"), "{redacted}");
     }
 
+    /// Another session is in place: hook commands hear its id, and the verify command is read from its first prompt.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_change_reaches_the_hook_commands_and_the_verify_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("hook-input.json");
+        let command = format!("cat > '{}'", seen.display());
+        let hooks = json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]});
+        let open = || spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        let shared: SharedSession = Arc::new(Mutex::new(open()));
+        let wiring = Wiring::new(Parts {
+            screen: None,
+            hooks: serde_json::from_value(hooks).unwrap(),
+            cwd: dir.path().to_path_buf(),
+            session_id: "first".into(),
+            plan_on: false,
+            guard: spidair::guard::guard_hook(dir.path()),
+            command: spidair::guard::guard_hook(dir.path()),
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: VerifyParts {
+                session: Some(Arc::clone(&shared)),
+                ..no_verify()
+            },
+        });
+        let prompt = |text: &str| {
+            for hook in &wiring.lifecycle {
+                hook.prompt_submit(text).unwrap();
+            }
+        };
+        let named = || {
+            let entries = lock(&shared).path_named(&[], &[PROMPT_ENTRY], false).unwrap();
+            entries.iter().filter(|e| matches!(e, Entry::Custom(_))).count()
+        };
+        prompt("Check with `pytest -q`");
+        assert_eq!(named(), 1);
+        *lock(&shared) = open();
+        wiring.session_changed("second");
+        prompt("Check with `cargo test`");
+        assert_eq!(named(), 1, "the new session's first prompt names its command");
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+        assert_eq!(input["session_id"], "second");
+    }
+
     #[test]
     fn plan_section_follows_plan_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -775,5 +842,107 @@ mod tests {
         cfg.model.api = "anthropic-messages".into();
         cfg.model.compat = Some(json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true}));
         assert_eq!(on.system_prompt("base", &cfg), listed, "a native model has it declared");
+    }
+
+    /// Answers every approval question with `answer` and counts them.
+    struct Questions {
+        answer: spidair_approve::Answer,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AskBridge for Questions {
+        fn ask(&self, _req: spidair_approve::AskRequest) -> BoxFuture<'_, spidair_approve::Answer> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = self.answer;
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// What auto-verify appended to one successful edit in a run with verify on in `settings.json`, the given plan
+    /// mode, approval mode and approval answer, and whether the agent has bash. The verify command is `cargo test` in an
+    /// empty folder: it fails at once, and its block names it.
+    fn verify_block(
+        plan_on: bool,
+        mode: spidair_approve::Mode,
+        answer: Option<spidair_approve::Answer>,
+        bash: bool,
+    ) -> (String, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = answer.map(|answer| {
+            Arc::new(Questions {
+                answer,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+        });
+        let approver = Arc::new(spidair_approve::Approver::new(dir.path(), mode));
+        let guard = spidair::guard::composed_hook(
+            dir.path(),
+            false,
+            approver,
+            bridge.clone().map(|b| b as Arc<dyn AskBridge>),
+            None,
+            Vec::new(),
+        );
+        let wiring = Wiring::new(Parts {
+            screen: None,
+            hooks: HooksConfig::default(),
+            cwd: dir.path().to_path_buf(),
+            session_id: "s".into(),
+            plan_on,
+            guard: Arc::clone(&guard) as Arc<dyn ToolHook>,
+            command: guard,
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: VerifyParts {
+                headless: true,
+                has_ui: false,
+                settings: VerifySettings {
+                    auto_verify: Some(true),
+                    command: Some("cargo test".into()),
+                    ..VerifySettings::default()
+                },
+                session: None,
+            },
+        });
+        let tools: Vec<Arc<dyn Tool>> = crate::setup::tools()
+            .into_iter()
+            .filter(|tool| bash || tool.definition().name != "bash")
+            .collect();
+        wiring.tools_chosen(&tools);
+        let calls = [spidair_types::ToolCall::new(
+            "c",
+            "edit",
+            json!({"path": "lib.rs", "edits": []}),
+        )];
+        let mut outs = [ToolOutput::text("edited")];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = spidair_types::CancelToken::new();
+        runtime.block_on(wiring.tool_hook.after_batch(&calls, &mut outs, &cancel));
+        let text: Vec<&str> = outs[0].content.iter().filter_map(|b| b.as_text()).collect();
+        let asked = bridge.map_or(0, |b| b.asked.load(std::sync::atomic::Ordering::SeqCst));
+        (text.join("\n"), asked)
+    }
+
+    #[test]
+    fn auto_verify_passes_the_same_gate_as_a_bash_call_of_the_agent() {
+        use spidair_approve::{Answer, Mode};
+        let ran = |(text, _): &(String, usize)| text.contains("[auto-verify] cargo test");
+        // Yolo with bash: it runs (the control case).
+        assert!(ran(&verify_block(false, Mode::Yolo, None, true)));
+        // Write mode asks before a command that changes things: a no means no run, a yes runs it.
+        let declined = verify_block(false, Mode::Write, Some(Answer::Deny), true);
+        assert_eq!((ran(&declined), declined.1), (false, 1), "{declined:?}");
+        let allowed = verify_block(false, Mode::Write, Some(Answer::AllowOnce), true);
+        assert_eq!((ran(&allowed), allowed.1), (true, 1), "{allowed:?}");
+        // Write mode with nobody to ask (print, rpc without a dialog): refused.
+        assert!(!ran(&verify_block(false, Mode::Write, None, true)));
+        // Plan mode refuses it, and an agent without bash never runs it.
+        assert!(!ran(&verify_block(true, Mode::Yolo, None, true)));
+        assert!(!ran(&verify_block(false, Mode::Yolo, None, false)));
     }
 }

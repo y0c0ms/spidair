@@ -51,14 +51,22 @@ pub(super) fn initial<'a>(settings: &Settings, available: &[&'a Model]) -> Resul
     if let Some(m) = saved {
         return Ok((m, None));
     }
+    first_choice(available).map(|m| (m, None)).ok_or_else(|| {
+        Error::Config(
+            "no model has credentials, and spidair needs one to start. Set the API key of a provider and start again, \
+             for example: ANTHROPIC_API_KEY=... spidair. More sign-ins are under /login once it runs"
+                .into(),
+        )
+    })
+}
+
+/// The provider default, or the first of `models`.
+pub(super) fn first_choice<'a>(models: &[&'a Model]) -> Option<&'a Model> {
     DEFAULT_MODEL_PER_PROVIDER
         .iter()
-        .find_map(|(p, id)| available.iter().find(|m| m.provider == *p && m.id == *id))
-        .or_else(|| available.first())
-        .map(|m| (*m, None))
-        .ok_or_else(|| {
-            Error::Config("no model has credentials; start spidair and use /login, or set a provider's API key".into())
-        })
+        .find_map(|(p, id)| models.iter().find(|m| m.provider == *p && m.id == *id))
+        .or_else(|| models.first())
+        .copied()
 }
 
 /// Pi's `resolveModelScopeFromModels`: each pattern adds its matches (all of them when ambiguous).

@@ -103,6 +103,7 @@ impl Dialog {
             Dialog::Approval(d) => &d.chrome,
             Dialog::Confirm(d) => &d.chrome,
             Dialog::Input(d) => &d.chrome,
+            Dialog::Select(d) => d.chrome(),
             _ => return false,
         };
         chrome.window.is_some()
@@ -266,12 +267,27 @@ fn paint(area: Rect, buf: &mut Buffer, lines: &[Line<'_>], flush: &[usize]) {
     }
 }
 
+/// A row of key hints: each key dim, what it does in the text colour.
+fn hints(hints: &[(&'static str, &'static str)], theme: &Theme) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (key, what)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(*key, theme.fg(Token::Dim)));
+        spans.push(Span::styled(format!(" {what}"), theme.fg(Token::Muted)));
+    }
+    Line::from(spans)
+}
+
 /// Everything around a dialog body: rules, title, description, a gap line (blank or a status such as the filter)
 /// and the key hints.
 #[derive(Debug, Clone)]
 struct Chrome {
     title: String,
     description: Option<String>,
+    /// The description holds a unified diff: from its first hunk on, its lines have the colours of a diff.
+    diff: bool,
     hints: &'static [(&'static str, &'static str)],
     /// The first description row of the window, when not all of them fit.
     top: usize,
@@ -286,6 +302,17 @@ struct Chrome {
 struct Row {
     text: String,
     address: bool,
+    token: Token,
+}
+
+/// The colour of `line` of a unified diff.
+fn diff_token(line: &str) -> Token {
+    match line.as_bytes().first() {
+        Some(b'+') => Token::ToolDiffAdded,
+        Some(b'-') => Token::ToolDiffRemoved,
+        Some(b'@') => Token::Dim,
+        _ => Token::ToolDiffContext,
+    }
 }
 
 /// The lines of `text`, each wrapped to a dialog `width` columns wide.
@@ -309,6 +336,7 @@ impl Chrome {
         Self {
             title: title.into(),
             description,
+            diff: false,
             hints,
             top: 0,
             window: None,
@@ -323,7 +351,10 @@ impl Chrome {
             return Vec::new();
         };
         let mut rows = Vec::new();
+        let mut in_diff = false;
         for line in description.lines() {
+            in_diff |= self.diff && line.starts_with("@@ ");
+            let token = if in_diff { diff_token(line) } else { Token::Text };
             // A tab has no width in the terminal's cells.
             let line = line.replace('\t', "    ");
             let address = line.starts_with("http://") || line.starts_with("https://");
@@ -335,7 +366,7 @@ impl Chrome {
                 let wrapped = crate::text::wrap(&Line::raw(line), room);
                 wrapped.iter().map(ToString::to_string).collect()
             };
-            rows.extend(wrapped.into_iter().map(|text| Row { text, address }));
+            rows.extend(wrapped.into_iter().map(|text| Row { text, address, token }));
         }
         rows
     }
@@ -416,10 +447,7 @@ impl Chrome {
                     .filter(|(_, row)| row.address)
                     .map(|(i, _)| first + i),
             );
-            lines.extend(
-                rows.into_iter()
-                    .map(|row| Line::styled(row.text, theme.fg(Token::Text))),
-            );
+            lines.extend(rows.into_iter().map(|row| Line::styled(row.text, theme.fg(row.token))));
             lines.extend(position);
         }
         lines.push(gap);
@@ -430,15 +458,7 @@ impl Chrome {
     }
 
     fn hint_line(&self, theme: &Theme) -> Line<'static> {
-        let mut spans = Vec::new();
-        for (i, (key, what)) in self.hints.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::raw("  "));
-            }
-            spans.push(Span::styled(*key, theme.fg(Token::Dim)));
-            spans.push(Span::styled(format!(" {what}"), theme.fg(Token::Muted)));
-        }
-        Line::from(spans)
+        hints(self.hints, theme)
     }
 }
 
@@ -477,7 +497,7 @@ mod tests {
         let mut dialog = Dialog::Select(Select::new(title, ["Send as is", "Cancel"]));
         let short = Dialog::Select(Select::new("Short", ["Send as is", "Cancel"])).height(40);
         let height = dialog.height(40);
-        assert_eq!(height, short + 3, "three rows and the second line");
+        assert_eq!(height, short + 4, "three rows, a blank one and the second line");
         let area = Rect::new(0, 0, 40, height);
         let mut buf = Buffer::empty(area);
         dialog.render(area, &mut buf, &Theme::default());
@@ -490,7 +510,8 @@ mod tests {
                     .to_owned()
             })
             .collect();
-        assert!(rows.join(" ").contains(&title.replace('\n', " ")), "{rows:#?}");
+        let words = rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains(&title.replace('\n', " ")), "{rows:#?}");
         assert!(
             rows.iter().any(|row| row == "Compact first?"),
             "a line of its own: {rows:#?}"
@@ -499,6 +520,59 @@ mod tests {
             rows[usize::from(height) - 1].starts_with('─'),
             "the last rule is drawn: {rows:#?}"
         );
+    }
+
+    /// The first line is the heading, the rest explains it in the text colour.
+    #[test]
+    fn only_the_first_line_of_a_question_is_its_heading() {
+        let theme = Theme::default();
+        let mut dialog = Select::new("It costs $2\nBecause it is long.", ["Send\tnow", "Not now"]);
+        let area = Rect::new(0, 0, 40, dialog.height(40));
+        let mut buf = Buffer::empty(area);
+        dialog.render(area, &mut buf, &theme);
+        assert_eq!(buf[(1, 2)].fg, theme.color(Token::Accent));
+        assert_eq!((buf[(1, 4)].symbol(), buf[(1, 4)].fg), ("B", theme.color(Token::Text)));
+        let row = |y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(
+            row(6).trim(),
+            "→ Send     now",
+            "what follows a tab is the choice's description"
+        );
+    }
+
+    /// The change an approval asks about is read by its colours; a command that prints `@@` is no diff.
+    #[test]
+    fn the_diff_of_an_edit_has_the_colours_of_a_diff() {
+        let theme = Theme::default();
+        let colour = |tool: &str| {
+            let mut dialog = ApprovalDialog::new(&spidair_approve::AskRequest {
+                tool: tool.into(),
+                pattern: String::new(),
+                summary: String::new(),
+                detail: "a.rs:\n@@ -1 +1 @@\n-old\n+new".into(),
+                offers_session: false,
+                deny_focused: false,
+            });
+            let area = Rect::new(0, 0, 40, dialog.height(40));
+            let mut buf = Buffer::empty(area);
+            dialog.render(area, &mut buf, &theme);
+            [5, 6, 7].map(|y| buf[(1, y)].fg)
+        };
+        let diff = [Token::Dim, Token::ToolDiffRemoved, Token::ToolDiffAdded].map(|token| theme.color(token));
+        assert_eq!(colour("edit"), diff);
+        assert_eq!(colour("bash"), [theme.color(Token::Text); 3]);
+    }
+
+    /// Page Up and Page Down are the question's as soon as its text does not fit.
+    #[test]
+    fn a_question_that_is_cut_says_so() {
+        let text = format!("It costs $2\n{}", "because it is long ".repeat(40));
+        let mut dialog = Dialog::Select(Select::new(text, ["Send now", "Not now"]));
+        for (height, cut) in [(dialog.height(40), false), (12, true)] {
+            let area = Rect::new(0, 0, 40, height);
+            dialog.render(area, &mut Buffer::empty(area), &Theme::default());
+            assert_eq!(dialog.is_cut(), cut, "{height} rows");
+        }
     }
 
     #[test]

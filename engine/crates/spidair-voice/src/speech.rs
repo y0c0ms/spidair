@@ -1,13 +1,14 @@
-//! The speech text pass (design 8.3, rules 1 to 9; VM-34, VM-35).
+//! The speech text pass (design 8.3, rules 1 to 9; VM-34).
 //!
 //! The pass turns a text into words for the ear: code, tables, links, paths, versions, times and numbers become
 //! spoken forms, and what is left is plain letters and sentence marks. The output has no shape that the speech gate
 //! of docs/VOICE.md rejects (the fuzz test checks it).
 
-/// Most sentences spoken for one answer (rule 9). Six since the whole reply is what is spoken (2026-12-22).
-pub const MAX_SENTENCES: usize = 6;
-/// Most characters spoken for one answer, sentence marks and spaces included (rule 9).
-pub const MAX_CHARS: usize = 600;
+/// The most characters given to the speech service at once (rule 9), about 20 s of speech. A longer sentence is given in
+/// pieces: it starts sooner, and a new speed does not wait for its end.
+pub const PIECE_MAX_CHARS: usize = 300;
+/// The fewest characters of a piece that ends at a comma.
+const PIECE_MIN_CHARS: usize = 100;
 
 const FENCE_TEXT: &str = "see the code on screen.";
 const TABLE_TEXT: &str = "a table, see the screen.";
@@ -164,66 +165,33 @@ fn below_hundred(n: u64) -> String {
     }
 }
 
-/// The cut (rule 9): at most [`MAX_SENTENCES`] sentences and [`MAX_CHARS`] characters, cut only on a sentence boundary.
-#[derive(Debug, Default)]
-pub struct Cutter {
-    count: usize,
-    chars: usize,
+/// A sentence in pieces of at most [`PIECE_MAX_CHARS`] (rule 9), each cut after a comma or else between two words. No
+/// word is lost.
+#[must_use]
+pub fn pieces(sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = sentence.trim();
+    while let Some((limit, _)) = rest.char_indices().nth(PIECE_MAX_CHARS) {
+        let window = rest.get(..limit).unwrap_or(rest);
+        let at = window
+            .rfind(", ")
+            .map(|comma| comma + 1)
+            .filter(|at| *at >= PIECE_MIN_CHARS)
+            .or_else(|| window.rfind(' '))
+            .unwrap_or(limit);
+        let (piece, after) = rest.split_at(at);
+        out.push(piece.to_owned());
+        rest = after.trim_start();
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_owned());
+    }
+    out
 }
 
-impl Cutter {
-    /// A cutter with nothing accepted yet.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The rest of a sentence whose start was accepted already: counted as characters, not as a sentence.
-    pub fn more(&mut self, rest: &str) -> bool {
-        let len = rest.chars().count() + 1;
-        let fits = self.chars + len <= MAX_CHARS;
-        if fits {
-            self.chars += len;
-        }
-        fits
-    }
-
-    /// Accepts the next sentence if it fits; a refused sentence ends the spoken text.
-    pub fn accept(&mut self, sentence: &str) -> bool {
-        self.fit(sentence).is_some()
-    }
-
-    /// The sentence to speak, or `None` when the cut ends the spoken text here. A first sentence longer than the limit
-    /// is cut at its last word boundary inside the limit (the only cut inside a sentence; it never splits a word).
-    pub fn fit(&mut self, sentence: &str) -> Option<String> {
-        if self.count >= MAX_SENTENCES {
-            return None;
-        }
-        let len = sentence.chars().count();
-        let sep = usize::from(self.count > 0);
-        if self.chars + sep + len <= MAX_CHARS {
-            self.count += 1;
-            self.chars += sep + len;
-            return Some(sentence.to_owned());
-        }
-        if self.count == 0 {
-            self.count = MAX_SENTENCES;
-            return Some(cut_at_word(sentence, MAX_CHARS));
-        }
-        None
-    }
-}
-
-fn cut_at_word(sentence: &str, max: usize) -> String {
-    let prefix: String = sentence.chars().take(max).collect();
-    match prefix.rfind(char::is_whitespace) {
-        Some(at) => prefix[..at].trim_end().to_owned(),
-        None => prefix,
-    }
-}
-
-/// The fewest characters before the clause mark that ends the first chunk of an answer (faster first audio).
-pub const FIRST_CHUNK_MIN_CHARS: usize = 20;
+/// The fewest characters before the clause mark that ends the first chunk of an answer (faster first audio; as Agent
+/// Hub's bridge cuts it).
+pub const FIRST_CHUNK_MIN_CHARS: usize = 12;
 
 /// The first sentence of an answer, split for speech: at its first comma, semicolon or colon that follows at least
 /// `FIRST_CHUNK_MIN_CHARS` characters and a space, when words follow it. The first part keeps the mark. Any other sentence
@@ -248,20 +216,6 @@ pub fn first_chunks(sentence: &str) -> Vec<String> {
     vec![head, rest.to_owned()]
 }
 
-/// The sentences of `sentences` that the cut keeps, in order.
-#[must_use]
-pub fn cut(sentences: &[String]) -> Vec<String> {
-    let mut cutter = Cutter::new();
-    let mut out = Vec::new();
-    for s in sentences {
-        match cutter.fit(s) {
-            Some(kept) => out.push(kept),
-            None => break,
-        }
-    }
-    out
-}
-
 /// Rule 1 and 2 (fenced code, tables), and the list markers at line starts (rule 8).
 fn block_lines(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
@@ -269,7 +223,7 @@ fn block_lines(text: &str) -> String {
     let mut table = false;
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
+        if is_fence(line) {
             if !fence {
                 out.push(FENCE_TEXT.into());
             }
@@ -295,14 +249,23 @@ fn block_lines(text: &str) -> String {
 
 /// A list item or a heading is read as a sentence of its own: it gets a full stop when it has no mark.
 fn as_sentence(line: &str) -> String {
-    let heading = line.trim_start().starts_with('#');
-    let text = strip_list_marker(line);
-    let listed = heading || text.len() < line.trim_start().len();
-    let mut out = text.trim_end().to_owned();
-    if listed && out.chars().last().is_some_and(char::is_alphanumeric) {
+    let mut out = strip_list_marker(line).trim_end().to_owned();
+    if is_item(line) && out.chars().last().is_some_and(char::is_alphanumeric) {
         out.push('.');
     }
     out
+}
+
+/// Whether a line is a list item or a heading.
+pub(crate) fn is_item(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('#') || strip_list_marker(line).len() < t.len()
+}
+
+/// Whether a line opens or closes a block of code.
+pub(crate) fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
 }
 
 fn strip_list_marker(line: &str) -> &str {
@@ -352,8 +315,11 @@ fn inline(text: &str) -> String {
                 continue;
             }
             '(' if i > 0 && chars.get(i - 1).is_some_and(|p| p.is_alphanumeric() || *p == '_') => {
-                i = skip_parens(&chars, i);
-                continue;
+                if let Some(after) = paren_end(&chars, i) {
+                    i = after;
+                    continue;
+                }
+                out.push(' ');
             }
             // A mark right after a closing bracket stays with the word before it.
             ')' if chars.get(i + 1).is_some_and(|c| matches!(c, '.' | ',' | '!' | '?')) => {}
@@ -405,8 +371,8 @@ fn link_end(chars: &[char], start: usize) -> Option<usize> {
     Some(paren + 1)
 }
 
-/// The index after the parentheses that start at `start` (depth counted), or the end of the text.
-fn skip_parens(chars: &[char], start: usize) -> usize {
+/// The index after the parenthesis that closes the one at `start` (depth counted), if it is closed.
+pub(crate) fn paren_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (j, c) in chars.iter().enumerate().skip(start) {
         match c {
@@ -414,13 +380,13 @@ fn skip_parens(chars: &[char], start: usize) -> usize {
             ')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return j + 1;
+                    return Some(j + 1);
                 }
             }
             _ => {}
         }
     }
-    chars.len()
+    None
 }
 
 /// The words of an inline code span: `module::name(args)` and `obj.method()` read as their last name; other spans as

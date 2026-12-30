@@ -1,10 +1,9 @@
 ---
 source: crates/spidair-tui/src/app/plan.rs
-assertion_line: 419
 expression: "screen_of(&mut app, 100, 30)"
 ---
  A Agent P Plan ×
-revision requested
+ revision requested
 
  Migrate the store
 

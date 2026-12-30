@@ -3,7 +3,8 @@ source: crates/spidair-tui/src/panel/git/tests.rs
 expression: rendered
 ---
 G repo · main v
-CHANGES · 3 files
+1 file ready
+
 STAGED (1)
   M a.txt                                                                                      +1 -1
 CHANGES (1)
@@ -22,13 +23,12 @@ UNTRACKED (1)
 
 
 
-
 ╭ Commit ──────────────────────────────────────────────────────────────────────────────────────────╮
-│                                                                                                  │
+│message                                                                                           │
 │                                                                                                  │
 │[ ] amend (alt+a)   [ ] sign-off (alt+s)                                                          │
-│1 staged · 3 changed · on main ↑0 ↓0                                                              │
-│[ Cancel ]                                                                             [ Commit ] │
+│c writes the message                                                                              │
+│                                                                             [ Commit 1 file  c ] │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 warning: in the working copy of 'a.txt', LF will be replaced by CRLF the next time Git touches it
-enter open · g graph · / filter · space stage · a stage all · u unstage · x discard · c commit · …
+b branches · g history · ? all keys

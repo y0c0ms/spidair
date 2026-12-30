@@ -194,7 +194,11 @@ pub struct RunNode {
     pub subtree_cost_usd: f64,
     /// What the run may spend, its subtree included: reserved from the parent while the run is live (see
     /// [`crate::runner`]). `None`: no allocation on that axis.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_allocation"
+    )]
     pub allocation: Option<Limits>,
     /// The last thing the child did.
     pub activity: String,
@@ -221,6 +225,30 @@ fn is_zero(n: &u64) -> bool {
 )]
 fn is_no_cost(cost: &f64) -> bool {
     *cost <= 0.0
+}
+
+/// Reads a run's stored allocation. A zero axis is allowed: revoking an axis stores what the run has spent, which is
+/// zero for a run that has spent nothing (see `SubagentTool::change_budget`), while [`Limits`] refuses zero for a new
+/// allocation.
+fn read_allocation<'de, D>(deserializer: D) -> std::result::Result<Option<Limits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(default, rename = "maxTurns")]
+        turns: Option<u32>,
+        #[serde(default, rename = "maxTokens")]
+        tokens: Option<u64>,
+        #[serde(default, rename = "maxCost")]
+        cost: Option<f64>,
+    }
+    let raw = Option::<Raw>::deserialize(deserializer)?;
+    Ok(raw.map(|raw| Limits {
+        max_turns: raw.turns,
+        max_tokens: raw.tokens,
+        max_cost_usd: raw.cost,
+    }))
 }
 
 impl RunNode {
@@ -404,6 +432,21 @@ mod tests {
             "nothing names a model: the child resolves this process's own"
         );
         assert_eq!(child_model(Some("a/call"), None, None), Some("a/call"));
+    }
+
+    /// Revoking an axis stores what the run has spent, zero for a run that has spent nothing: that stored allocation
+    /// reads back instead of failing the whole run list and record.
+    #[test]
+    fn a_revoked_zero_allocation_is_read_back() {
+        let mut n = node();
+        n.allocation = Some(Limits {
+            max_turns: None,
+            max_tokens: Some(0),
+            max_cost_usd: Some(0.0),
+        });
+        let text = serde_json::to_string(&n).expect("serializes");
+        let back: RunNode = serde_json::from_str(&text).expect("a stored zero limit reads back");
+        assert_eq!(back.allocation, n.allocation);
     }
 
     fn node() -> RunNode {

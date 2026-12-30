@@ -67,6 +67,14 @@ impl Relay {
         }
     }
 
+    /// A refused prompt was dropped from the conversation (returned to the editor): the next prompt continues the
+    /// conversation before it, whose prefix is still cached.
+    fn after_drop(&self, event: &AgentEvent) {
+        if matches!(event, AgentEvent::SessionDrop { .. }) {
+            self.controls.remember_cache_prefix();
+        }
+    }
+
     /// Tells the command loop when a program sent a message (`spidair send`). A stopped agent is a restart's: the message
     /// waits in its file for the engine that starts next.
     fn look_for_mail(&self) {
@@ -93,6 +101,7 @@ impl Relay {
             }
         }
         self.tag_prompt_turn(&event);
+        self.after_drop(&event);
         // The Inbox tab shows what a saved message changed (a thread opened, a question or progress recorded).
         super::inbox_host::after_event(controls.session.as_ref(), &controls.ui, &event);
         // The turn ends with the run, whichever way it ended (answer, error, abort, quit).

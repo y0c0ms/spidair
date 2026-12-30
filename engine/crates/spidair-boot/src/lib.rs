@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 #![warn(clippy::string_slice)] // a byte slice of text can split a character: see the lint, and fix or justify each site
 
+pub mod activity;
 pub mod first_frame;
 pub mod glyph;
 pub mod kitty;

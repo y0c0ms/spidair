@@ -66,7 +66,7 @@ impl Event {
 pub struct ShellHooks {
     config: HooksConfig,
     cwd: RwLock<PathBuf>,
-    session_id: String,
+    session_id: RwLock<String>,
     notifier: Notifier,
     /// Set by a `continue: false` at a tool event: the run ends before its next request.
     stop: Mutex<Option<String>>,
@@ -90,11 +90,16 @@ impl ShellHooks {
         Self {
             config,
             cwd: RwLock::new(cwd.into()),
-            session_id: session_id.into(),
+            session_id: RwLock::new(session_id.into()),
             notifier,
             stop: Mutex::new(None),
             inputs: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Another session is in place: the hooks' input names it from the next event on.
+    pub fn set_session_id(&self, id: impl Into<String>) {
+        *self.session_id.write().unwrap_or_else(PoisonError::into_inner) = id.into();
     }
 
     /// Moves the hooks to `cwd`: the commands run there from the next event on, and their input names it.
@@ -122,7 +127,8 @@ impl ShellHooks {
     /// the replies in order; an event that can be refused stops at its first refusing reply.
     fn fire(&self, event: Event, tool: Option<&str>, fields: Value) -> Vec<Reply> {
         let mut input = Map::new();
-        input.insert("session_id".to_owned(), json!(self.session_id));
+        let session_id = self.session_id.read().unwrap_or_else(PoisonError::into_inner).clone();
+        input.insert("session_id".to_owned(), json!(session_id));
         input.insert("transcript_path".to_owned(), json!(""));
         input.insert("cwd".to_owned(), json!(self.cwd().display().to_string()));
         input.insert("hook_event_name".to_owned(), json!(event.name()));

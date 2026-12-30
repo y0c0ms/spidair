@@ -243,6 +243,50 @@ fn an_aborted_compaction_starts_no_run() {
     });
 }
 
+/// A compaction that ends only when it is cancelled: what runs beside it surely meets it.
+struct UntilCancelled;
+
+impl Compaction for UntilCancelled {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        None
+    }
+
+    fn compact<'a>(&'a self, _messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async move {
+            while !cancel.is_cancelled() {
+                race::some_time(1).await;
+            }
+            Err(Error::Aborted)
+        })
+    }
+}
+
+/// `new_session` takes the agent over while a compaction runs with a prompt queued behind it: the prompt is not run
+/// first, in the conversation that is being left, with `take_over` waiting for all of it.
+#[test]
+fn a_take_over_during_a_compaction_starts_no_queued_run() {
+    race::explore(|| async {
+        let provider = Answers::done();
+        let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
+        cfg.compaction = Some(Arc::new(UntilCancelled));
+        let agent = Agent::new(cfg);
+        let compacting = agent.clone();
+        let compaction = race::spawn(async move {
+            let _ = compacting.compact().await;
+        });
+        while agent.is_idle() {
+            race::some_time(1).await;
+        }
+        agent.start(UserMessage::new("go on"));
+        let held = agent.take_over().await;
+        assert_eq!(provider.requests.load(Ordering::SeqCst), 0, "the queued prompt ran");
+        agent.clear_queues();
+        drop(held);
+        compaction.await.expect("the compaction");
+        agent.wait_idle().await;
+    });
+}
+
 // Esc while a tool batch ends.
 
 /// Esc comes as the run takes the steers for its next turn. What still waits when Esc has returned goes on waiting: it is
@@ -553,7 +597,190 @@ async fn a_switch_while_a_job_ends<H: 'static>(
 }
 
 fn one_step(agent: &Agent, id: &str, messages: Vec<Message>) {
-    agent.switch_conversation(Some(id.into()), messages);
+    agent.switch_conversation(Some(id.into()), messages, true);
+}
+
+/// Records the session of each request that carries the job's result. `answer`: answer it at once (a run that takes
+/// the result ends); else hold every request open until it is cancelled, so a run stays active until the take-over
+/// cancels it.
+struct Requests {
+    told: Mutex<Vec<Option<String>>>,
+    held: Mutex<Vec<mpsc::Sender<AssistantEvent>>>,
+    answer: bool,
+}
+
+impl Provider for Requests {
+    fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        if format!("{:?}", req.messages).contains(RESULT) {
+            self.told
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req.session_id.clone());
+            if self.answer {
+                return Answers::done().stream(req, cancel);
+            }
+        }
+        let (tx, rx) = mpsc::channel(1);
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
+        rx
+    }
+}
+
+/// A job of the same conversation ends while `take_over` holds the agent, and nothing replaces the conversation: the
+/// result reaches the model in a run of its own accord, once. `with_compaction`: the take-over interrupts a compaction
+/// whose release ends the run.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "the test sets up the job, the run or compaction, and the take-over in one sequence"
+)]
+async fn a_job_in_a_same_session_take_over_reaches_the_model(with_compaction: bool) {
+    let provider = Arc::new(Requests {
+        told: Mutex::default(),
+        held: Mutex::default(),
+        answer: true,
+    });
+    let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
+    cfg.session_id = Some("a".into());
+    if with_compaction {
+        cfg.compaction = Some(Arc::new(UntilCancelled));
+    }
+    let agent = Agent::new(cfg);
+    let (job, tool) = Job::new("a build");
+    jobs::register(&agent, job, &call());
+    let mut completing = None;
+    let compaction = if with_compaction {
+        // The job ends while the compaction is under way, before the take-over releases it: the release finds the
+        // wish already made.
+        let compacting = agent.clone();
+        let task = race::spawn(async move {
+            let _ = compacting.compact().await;
+        });
+        while agent.is_idle() {
+            race::some_time(1).await;
+        }
+        tool.complete(ToolOutput::text(RESULT));
+        while agent.with(|st| st.deliveries.is_empty()) {
+            race::some_time(1).await;
+        }
+        Some(task)
+    } else {
+        completing = Some(race::spawn(async move {
+            race::some_time(20).await;
+            tool.complete(ToolOutput::text(RESULT));
+        }));
+        agent.start(UserMessage::new("first"));
+        None
+    };
+    let taking = agent.clone();
+    let held = race::spawn(async move { taking.take_over().await });
+    let held = held.await.expect("the take-over");
+    // The same conversation stays: nothing is replaced.
+    drop(held);
+    race::quiet().await;
+    agent.wait_idle().await;
+    if let Some(task) = compaction {
+        task.await.expect("the compaction");
+    }
+    if let Some(task) = completing {
+        task.await.expect("the job");
+    }
+    race::quiet().await;
+    agent.wait_idle().await;
+    let told = provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(told.len(), 1, "the result must reach the model once: {told:?}");
+    assert_eq!(told[0].as_deref(), Some("a"));
+}
+
+/// A job result that ends while a take-over of the same conversation holds the agent still starts a run when the
+/// hand-over is dropped: the agent does not stand still waiting for a job it was told of.
+/// A prompt that comes in while a take-over holds the agent; `with_switch`: another conversation takes its place
+/// before the drop. Returns the sessions of the requests that carried the prompt.
+async fn a_prompt_during_a_take_over(with_switch: bool) -> Vec<Option<String>> {
+    let provider = Arc::new(Requests {
+        told: Mutex::default(),
+        held: Mutex::default(),
+        answer: true,
+    });
+    let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
+    cfg.session_id = Some("a".into());
+    let agent = Agent::new(cfg);
+    agent.start(UserMessage::new("first"));
+    let taking = agent.clone();
+    let held = race::spawn(async move { taking.take_over().await });
+    race::some_time(5).await;
+    assert!(agent.steer_or_start(UserMessage::new(RESULT)));
+    let held = held.await.expect("the take-over");
+    if with_switch {
+        agent.switch_conversation(Some("b".into()), Vec::new(), true);
+    }
+    drop(held);
+    race::quiet().await;
+    agent.wait_idle().await;
+    provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// A prompt that comes in while a take-over of the same conversation holds the agent is sent once, after the drop.
+#[test]
+fn a_prompt_during_a_same_session_take_over_is_sent_once() {
+    race::explore(|| async {
+        let told = a_prompt_during_a_take_over(false).await;
+        assert_eq!(told, [Some("a".to_owned())], "the prompt was sent in the session");
+    });
+}
+
+/// A prompt that comes in while a take-over to another conversation holds the agent starts no run: the new
+/// conversation does not get it, and the old one does not run it either.
+#[test]
+fn a_prompt_during_a_take_over_to_another_session_starts_no_run() {
+    race::explore(|| async {
+        let told = a_prompt_during_a_take_over(true).await;
+        assert!(told.is_empty(), "the prompt started a run: {told:?}");
+    });
+}
+
+#[test]
+fn a_job_result_during_a_same_session_take_over_starts_a_run_once() {
+    race::explore(|| a_job_in_a_same_session_take_over_reaches_the_model(false));
+    race::explore(|| a_job_in_a_same_session_take_over_reaches_the_model(true));
+}
+
+/// A job result that ends between a run's end and the take-over starts no run in the conversation being left: the
+/// agent is idle for that moment, and the take-over has already said another conversation is coming.
+#[test]
+fn a_job_result_during_a_take_over_starts_no_run_in_the_left_session() {
+    race::explore(|| async {
+        let provider = Arc::new(Requests {
+            told: Mutex::default(),
+            held: Mutex::default(),
+            answer: false,
+        });
+        let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
+        cfg.session_id = Some("a".into());
+        let agent = Agent::new(cfg);
+        let (job, tool) = Job::new("a build");
+        jobs::register(&agent, job, &call());
+        let waiting = agent.clone();
+        race::spawn(async move {
+            while waiting.with(|st| st.taking) == 0 {
+                race::some_time(1).await;
+            }
+            race::some_time(20).await;
+            tool.complete(ToolOutput::text(RESULT));
+        });
+        agent.start(UserMessage::new("first"));
+        let taking = agent.clone();
+        let held = race::spawn(async move { taking.take_over().await });
+        let held = held.await.expect("the take-over");
+        agent.switch_conversation(Some("b".into()), Vec::new(), true);
+        drop(held);
+        race::quiet().await;
+        agent.wait_idle().await;
+        let told = provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(
+            told.iter().all(|session| session.as_deref() != Some("a")),
+            "a run started in the session being left"
+        );
+    });
 }
 
 #[test]

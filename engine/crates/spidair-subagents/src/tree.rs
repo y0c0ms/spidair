@@ -166,6 +166,22 @@ impl Registry {
         })
     }
 
+    /// The session run `id` belongs to, when that is not the one open now.
+    pub fn elsewhere(&self, id: &str) -> Option<String> {
+        let parent = self.lock().get(id)?.parent_session.clone()?;
+        (self.open_session().as_ref() != Some(&parent)).then_some(parent)
+    }
+
+    /// The session run `id` was launched from; `Some(None)` for a run of no session, `None` when the run is unknown.
+    pub fn run_session(&self, id: &str) -> Option<Option<String>> {
+        self.lock().get(id).map(|entry| entry.parent_session.clone())
+    }
+
+    /// The session open now.
+    pub fn open_session(&self) -> Option<String> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Sets the session the runs started from now on belong to; their results are delivered to that session only.
     pub fn set_session(&self, session: Option<String>) {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
@@ -468,7 +484,9 @@ impl Registry {
             } else {
                 ToolOutput::text(text)
             };
-            let node = record.node;
+            let mut node = record.node;
+            // The record's status can lag behind a crash between the output write and the status write: the output says.
+            node.status = status;
             let mut remote = record.remote;
             stop_runs(&mut remote, now_ms());
             self.lock().insert(
@@ -1807,6 +1825,18 @@ mod tests {
             assert_eq!(spidair_types::blocks_text(&found[0].1.content), "how it ended");
             assert_eq!(found[0].1.is_error, is_error, "{status:?}");
         }
+    }
+
+    /// The record said running (the engine died between the output write and the status write): the delivered node
+    /// carries the status its output ends in.
+    #[test]
+    fn an_undelivered_run_is_listed_with_the_status_of_its_output() {
+        let (dir, r) = reg();
+        let node = finished_undelivered(&r, RunStatus::Done, "the report");
+        r.set_status(&node.id, RunStatus::Running).unwrap();
+        let found = later(&dir).undelivered("sess-a");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.status, RunStatus::Done);
     }
 
     #[cfg(unix)]

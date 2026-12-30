@@ -92,6 +92,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             edit_baselines: None,
             notify: Some(stderr_notifier()),
             mcp_late: false,
+            first_login: false,
         },
     )?;
     subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
@@ -137,9 +138,15 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     // What `/new` moves to the new session on the screen (`Controls::session_switched`), `new_session` moves here.
     let switched = {
         let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
-        move || {
+        let wiring = wiring.clone();
+        move |id: &str| {
             grants.clear_grants();
             subagents::set_runs_session(runner.as_ref(), session.as_ref(), None);
+            if let Some(runner) = &runner {
+                let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
+                runner.swarm_leads().store(leads, std::sync::atomic::Ordering::SeqCst);
+            }
+            wiring.session_changed(id);
             todo.replace(
                 session
                     .as_ref()

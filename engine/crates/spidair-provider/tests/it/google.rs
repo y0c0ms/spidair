@@ -453,3 +453,19 @@ async fn in_stream_error_object_ends_the_stream() {
     assert_eq!(msg.error_message.as_deref(), Some("bad things"));
     assert!(!retryable);
 }
+
+#[tokio::test]
+async fn an_in_stream_error_keeps_its_code_so_a_transient_one_is_retried() {
+    let mock = Mock::start(vec![
+        Reply::Sse(vec![data(
+            &json!({"error": {"code": 502, "message": "Provider returned error"}}),
+        )]),
+        Reply::Sse(vec![chunk(&json!([{"text": "ok"}])), finish("STOP", &usage())]),
+    ])
+    .await;
+    let m = gemini(&mock.url, "gemini-2.5-flash");
+    let events = collect(provider(&m).as_ref(), request(&m)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+    assert_eq!(mock.seen().len(), 2, "the 502 in the chunk was retried");
+}

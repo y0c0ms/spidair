@@ -54,7 +54,7 @@ fn build() -> Result<ExitCode, String> {
         ));
     }
     let dest = installed_path()?;
-    fs::copy(output_binary(&root), &dest).map_err(|e| format!("cannot copy the binary to {}: {e}", dest.display()))?;
+    replace_binary(&output_binary(&root), &dest)?;
     println!("built {}", dest.display());
     println!("list the linked extensions: {} ext list", dest.display());
     Ok(ExitCode::SUCCESS)
@@ -85,6 +85,22 @@ pub(crate) fn prepare(entries: &[Entry], ext_dir: &Path, root: &Path, engine: &P
     }
     write_workspace(root, engine, &exts).map_err(|e| format!("cannot write {}: {e}", root.display()))?;
     Ok(exts)
+}
+
+/// Puts the built binary at `dest`: copied beside it first, then renamed over it, so a reader or a running `spidair-ext`
+/// never sees a partial file (on Unix a running executable can be renamed over; writing it in place fails).
+fn replace_binary(built: &Path, dest: &Path) -> Result<(), String> {
+    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+    let copy = fs::copy(built, &tmp).map_err(|e| format!("cannot copy the binary to {}: {e}", tmp.display()));
+    if let Err(e) = copy {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = spidair_types::replace_file(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {e}", dest.display()));
+    }
+    Ok(())
 }
 
 /// `spidair-ext` next to the running executable (`.exe` on Windows).
@@ -178,5 +194,28 @@ mod tests {
         assert!(lib.contains("ext_hello::extension()"), "{lib}");
         assert!(lib.contains("extension.toml"), "{lib}");
         assert!(root.join("exts/hello/src/lib.rs").is_file());
+    }
+
+    /// A new build replaces a running `spidair-ext` atomically: the destination is the new bytes, never a partial copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_binary_is_replaced_atomically() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("sleep binary");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("spidair-ext");
+        fs::copy(sleep, &dest).expect("copy old binary");
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut running = std::process::Command::new(&dest).arg("30").spawn().expect("run old");
+        let built = tmp.path().join("built");
+        fs::write(&built, "new binary bytes").expect("write new");
+        let result = super::replace_binary(&built, &dest);
+        let _ = running.kill();
+        let _ = running.wait();
+        result.expect("a running binary is replaced by rename");
+        assert_eq!(fs::read_to_string(&dest).expect("read new"), "new binary bytes");
     }
 }

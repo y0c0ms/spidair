@@ -1,8 +1,8 @@
-//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model › main ───╮`.
+//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model | main ───╮`.
 //!
 //! An extension sets it with a `{top, bottom, hideFooter}` payload or removes it with `{clear: true}`
 //! ([`parse_editor_frame`]). Items carry an optional `id` (reported on click), a `rank` (higher ranks are dropped
-//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with ` › `.
+//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with the chrome's separator.
 
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -60,7 +60,7 @@ pub enum Chrome {
     /// `╭─ … ─╮`, `│` sides, ` | ` between items: the console repertoire only.
     #[default]
     Unicode,
-    /// The unicode frame with ` › ` between items, for the nerd set (its terminals draw the symbol).
+    /// The unicode frame with a Nerd Font chevron (`nf-md-chevron_right`) between items, for the nerd set.
     Nerd,
     /// `+- … -+`, `|` sides, ` | ` between items.
     Ascii,
@@ -88,7 +88,8 @@ const UNICODE_MARKS: Marks = Marks {
 };
 
 const NERD_MARKS: Marks = Marks {
-    separator: " › ",
+    // nf-md-chevron_right between the parts, as the prompt frame's nerd tier uses.
+    separator: " \u{F0142} ",
     ..UNICODE_MARKS
 };
 
@@ -157,6 +158,13 @@ impl EditorFrame {
         lay_out(self.items(edge), hint, width, edge, self.chrome)
     }
 
+    /// Keeps `columns` of the top border's rule free on a border `width` cells wide: the items of the lowest rank go.
+    pub(crate) fn keep_free(&mut self, width: u16, columns: u16) {
+        let hint = self.hint.as_ref().map_or(0, |h| text::width(&h.text));
+        let budget = usize::from(width).saturating_sub(CHROME + hint + usize::from(columns));
+        self.top = fit_items(&self.top, budget).into_iter().cloned().collect();
+    }
+
     /// The items of `edge`.
     pub fn items(&self, edge: Edge) -> &[FrameItem] {
         match edge {
@@ -191,6 +199,47 @@ impl EditorFrame {
         hits.into_iter()
             .find(|&(start, end, _)| (start..end).contains(&col))
             .map(|(_, _, item)| item)
+    }
+}
+
+#[cfg(test)]
+mod keep_free_tests {
+    use super::{EditorFrame, FrameItem, FrameSegment};
+
+    fn segment(text: &str) -> FrameSegment {
+        FrameSegment {
+            text: text.into(),
+            token: crate::theme::Token::Text,
+            bold: false,
+        }
+    }
+
+    /// The narrowest frame that keeps both items with `columns` kept free and a hint `hint` wide.
+    fn narrowest(columns: u16, hint: usize) -> u16 {
+        let keeps = |width: &u16| {
+            let item = |text, rank| FrameItem {
+                id: None,
+                segments: vec![segment(text)],
+                rank,
+            };
+            let mut frame = EditorFrame {
+                top: vec![item("model", 0), item("folder", 1)],
+                hint: (hint > 0).then(|| segment(&"h".repeat(hint))),
+                ..EditorFrame::default()
+            };
+            frame.keep_free(*width, columns);
+            frame.top.len() == 2
+        };
+        (10..200).find(keeps).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_columns_are_free_beside_the_items_and_the_hint() {
+        let least = narrowest(0, 0);
+        assert!(least > 14, "both items and what is around them: {least}");
+        assert_eq!(narrowest(5, 0), least + 5);
+        assert_eq!(narrowest(0, 7), least + 7);
+        assert_eq!(narrowest(5, 7), least + 12);
     }
 }
 
@@ -265,7 +314,7 @@ fn parse_item(item: &Value) -> Option<FrameItem> {
     })
 }
 
-/// The items that fit in `budget` cells (joined with ` › `), in their order. Drops the highest rank first, the
+/// The items that fit in `budget` cells (joined with a separator), in their order. Drops the highest rank first, the
 /// later item on ties, and never rank 0 (rank-0 items over the budget are clipped when drawn).
 pub fn fit_items(items: &[FrameItem], budget: usize) -> Vec<&FrameItem> {
     let sep = text::width(SEPARATOR);

@@ -172,4 +172,77 @@ exclude_re = [
     'broker_proto\.rs:.*delete field ok from struct Self expression in Reply::error',  # 1
     # Host::model_sources: the default body is Vec::new().
     'rpc/src/server\.rs:.*replace Host::model_sources -> Vec<String> with vec!\[\]',  # 1
+    # key_body_hits: a turn of the loop with no line left does nothing (`i < len` or `<=`), and a short last line of exactly LINE_MIN
+    # base64 characters cannot be: it would be a full line of the run.
+    'pem\.rs:\d+:13: replace < with <= in key_body_hits',  # 1
+    'pem\.rs:\d+:27: replace < with <= in key_body_hits',  # 1
+    # key_body_hits: going on at the hit's last line finds nothing there that starts another body.
+    'pem\.rs:\d+:18: replace \+ with \* in key_body_hits',  # 1
+    # is_marker: no shape, field value, key body or gitleaks match begins with `[`, so no span is ever a marker; a marker written
+    # over an equal marker would leave the same text.
+    'redact\.rs:.*replace is_marker -> bool with false',  # 1
+    # inside_marker: stepping back to a character boundary instead of forward only adds that one wide character to the look
+    # back, and it holds no part of the ASCII marker.
+    'redact\.rs:\d+:14: replace \+= with -= in inside_marker',  # 1
+    # learned: a rebuild with no new value builds the same set again.
+    'learned\.rs:\d+:16: replace > with >= in LearnedSecrets::learn_files',  # 1
+    'learned\.rs:\d+:16: replace > with >= in LearnedSecrets::learn_from_text',  # 1
+    # value_forms: an empty slice encodes to empty forms, which are dropped a few lines below.
+    'encodings\.rs:\d+:18: replace > with >= in value_forms',  # 1
+    # loads_tools: a run with no result of a loading tool restores nothing, and a step that brings no new name is dropped from
+    # the record. The test is only for speed.
+    'resume_loads\.rs:.*replace loads_tools -> bool with true',  # 1
+    # tool_loads: the compaction's own load is on the last turn of the very conversation it is looked up in.
+    'resume_loads\.rs:\d+:62: replace < with <= in tool_loads',  # 1
+    # is_dev_build: what it answers is fixed when the binary is built, and no test binary is built as a release.
+    'build_identity\.rs:.*replace is_dev_build -> bool with true',  # 1
+    # `|` as `^` where the two sides share no bit: modifier flags, and a value shifted left by a byte before the next byte.
+    'dib\.rs:\d+:60: replace \| with \^ in Header::rgba',  # 1
+    'chord\.rs:.*replace \| with \^ in Chord::of',  # 3
+    'altgr\.rs:.*replace \| with \^ in altgr_text_key',  # 1
+    'editor/keys\.rs:.*replace \| with \^ in Editor::dispatch',  # 2
+    'complete\.rs:.*replace \| with \^ in <impl Component for Completion>::handle_key',  # 1
+    # Header::parse: a height of 0 is refused above, so `< 0` and `<= 0` see the same heights.
+    'dib\.rs:\d+:37: replace < with <= in Header::parse',  # 1
+    # scroll_by: scrolling by no rows is the same up or down.
+    'area\.rs:.*replace < with <= in Area::scroll_by',  # 1
+    # style_ranges: the painted rows cover the window only; one more asked for is the empty one, which adds no range.
+    'area\.rs:.*replace - with \+ in Area::style_ranges',  # 1
+    # fit_text: with a room of 1 the general arm gives no character and the ellipsis, as the arm for 1 does.
+    'fit\.rs:.*delete match arm 1 in fit_text',  # 1
+    # to_fixed: every caller asks for one or three decimals.
+    'format\.rs:.*replace > with >= in to_fixed',  # 1
+    # fmt_tokens: 10 000 reads "10k" from both arms.
+    'format\.rs:67:17: replace < with <= in fmt_tokens',  # 1
+    # Ranking::add: how early the list is cut back changes the time taken, not what is kept.
+    'fuzzy\.rs:.*replace \* with \+ in Ranking::add',  # 1
+    # lay_out: the separator is drawn only where it has room (checked above), so any larger or other limit of at least its
+    # width (PREFIX is as wide) draws the same.
+    'frame\.rs:\d+:74: replace \+ with \* in lay_out',  # 1
+    'frame\.rs:\d+:83: replace - with \+ in lay_out',  # 1
+    'frame\.rs:\d+:83: replace - with / in lay_out',  # 1
+    # lay_out: an item that got no cell has an empty range of columns, which holds no column.
+    'frame\.rs:\d+:16: replace > with >= in lay_out',  # 1
+    # browse: past the oldest prompt `history.get` finds none and nothing changes, with or without the guard.
+    'editor/keys\.rs:.*replace match guard i \+ 1 < self\.history\.len\(\) with true in Editor::browse',  # 1
+    'editor/keys\.rs:\d+:39: replace \+ with \* in Editor::browse',  # 1
+    'editor/keys\.rs:.*replace < with <= in Editor::browse',  # 1
+    # render: scrolling to the row the window starts at changes nothing, and a mark that only touches a row is an empty range
+    # there, which paints nothing.
+    'editor/mod\.rs:\d+:23: replace < with <= in <impl Component for Editor>::render',  # 1
+    'editor/mod\.rs:\d+:60: replace < with <= in <impl Component for Editor>::render',  # 1
+    'editor/mod\.rs:\d+:79: replace > with >= in <impl Component for Editor>::render',  # 1
+    # Query::hits: a query is never empty (Query::new), so a hit ends after it starts and the next search starts at its end.
+    'find/mod\.rs:.*replace \+ with \* in Query::hits',  # 1
+    # name_token: whatever the guard answers, a name that no boundary was found for ends in `None`: with no boundary the slash
+    # check below looks at an empty head and fails.
+    'complete\.rs:\d+:(17|56|69): .*in name_token$',  # 7
+    # Completion::lines: height() counts the line with the position itself and sizes the list by it, so a line added to a list
+    # that fits is cut off.
+    'complete\.rs:\d+:18: replace > with >= in Completion::lines',  # 1
+    'complete\.rs:\d+:29: replace < with <= in Completion::lines',  # 1
+    # score_positions: the names of commands hold no whitespace.
+    'complete\.rs:\d+:43: replace - with / in score_positions',  # 1
+    # joined: the gap matters between two texts only; at either end of the argument `parse` trims it.
+    'inline\.rs:\d+:42: replace \|\| with && in joined',  # 1
 ]

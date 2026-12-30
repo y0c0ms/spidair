@@ -32,6 +32,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use tokio::runtime::{Handle, RuntimeFlavor};
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use spidair_agent::{Agent, JobStatus, ToolHook};
@@ -212,7 +214,20 @@ impl ExtHost {
 
     /// Delivers `name` with `payload` to every extension that handles it, in load order. Answers are returned
     /// with the extension name; the effects are queued for [`ExtHost::apply`].
+    ///
+    /// A handler runs as long as it likes, so it does not run as one of the runtime's workers: held by one, the worker
+    /// kept the tasks only it could wake, and the agent's wait for a slow subscriber did not end after its 2 s but with
+    /// the handler. Not for the one event per token, where the hand-over would cost more than it gives.
     pub fn emit(&self, name: EventName, payload: Value) -> Vec<(String, Value)> {
+        match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+            Ok(RuntimeFlavor::MultiThread) if name != EventName::MessageUpdate => {
+                tokio::task::block_in_place(|| self.dispatch(name, payload))
+            }
+            _ => self.dispatch(name, payload),
+        }
+    }
+
+    fn dispatch(&self, name: EventName, payload: Value) -> Vec<(String, Value)> {
         let event = HostEvent::new(name, payload);
         let todo = self.todo_list();
         let session = lock(&self.session).clone();
@@ -1082,6 +1097,76 @@ pub(crate) mod tests {
             .expect_err("the guard refuses first");
         assert_eq!(reason, "guard refused read");
         assert!(lock(&host.pending).is_empty(), "no extension saw the refused call");
+    }
+
+    /// Its handler for `event` waits up to `wait` for a word that only a timer of the runtime gives, and notes whether
+    /// it came.
+    struct WaitsForATimer {
+        event: EventName,
+        wait: Duration,
+        word: Mutex<std::sync::mpsc::Receiver<()>>,
+        came: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Extension for WaitsForATimer {
+        fn name(&self) -> &'static str {
+            "waits-for-a-timer"
+        }
+
+        fn handles(&self, name: EventName) -> bool {
+            name == self.event
+        }
+
+        fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            let came = lock(&self.word).recv_timeout(self.wait).is_ok();
+            *lock(&self.came) = Some(came);
+            Value::Null
+        }
+    }
+
+    /// One worker of the runtime, an extension whose handler of `event` waits for the timer's word, and whether the word
+    /// came to it while it waited.
+    async fn slow_handler_and_a_timer(event: EventName, wait: Duration) -> Option<bool> {
+        let all: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
+        let host = Arc::new(ExtHost::new(Arc::new(RefuseAll), &all, Vec::new()));
+        let (give, word) = std::sync::mpsc::channel();
+        let came = Arc::new(Mutex::new(None));
+        let mut registry = Registry::new();
+        registry.register(Box::new(WaitsForATimer {
+            event,
+            wait,
+            word: Mutex::new(word),
+            came: Arc::clone(&came),
+        }));
+        lock(&host.slots).push(Slot {
+            name: "waits-for-a-timer".to_owned(),
+            registry,
+        });
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            give.send(()).ok();
+        });
+        let emit = tokio::spawn(async move {
+            host.emit(event, json!({}));
+        });
+        emit.await.unwrap();
+        timer.await.unwrap();
+        *lock(&came)
+    }
+
+    /// One worker, and a handler that holds it: the timers and the other tasks still run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_handler_does_not_hold_the_runtimes_timers() {
+        let came = slow_handler_and_a_timer(EventName::TurnEnd, Duration::from_secs(10)).await;
+        assert_eq!(came, Some(true), "the timer ran while the handler waited for it");
+    }
+
+    /// The event sent for every token stays on the worker: its slow handler holds the only worker, so the timer's word
+    /// does not reach it (unlike a handler of another event, above).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_handler_of_the_per_token_event_holds_the_worker() {
+        let came = slow_handler_and_a_timer(EventName::MessageUpdate, Duration::from_secs(1)).await;
+        assert_eq!(came, Some(false), "the MessageUpdate handler did not let the timer run");
     }
 
     /// An extension that panics on every session start.

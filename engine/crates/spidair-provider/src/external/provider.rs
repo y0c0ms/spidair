@@ -260,7 +260,7 @@ impl ExternalProvider {
             &mut acc,
             &cancel,
             &tx,
-            self.inner.spec.idle_timeout,
+            self.inner.spec.stream_silence,
         )
         .await;
     }
@@ -271,10 +271,10 @@ fn aborted(acc: &AssistantAccumulator) -> AssistantEvent {
 }
 
 /// Passes the events of stream `rid` on until the terminal one; cancellation, a lost program, and a program that
-/// sends nothing for `idle` end it too (the last one as a retryable stall, after a `cancel` to the program).
+/// sends nothing for `silence` end it too (the last one as a retryable stall, after a `cancel` to the program).
 #[expect(
     clippy::too_many_arguments,
-    reason = "the stream's inputs; idle is the one the timeout needs"
+    reason = "the stream's inputs; silence is the one the timeout needs"
 )]
 async fn forward(
     shared: &Shared,
@@ -283,7 +283,7 @@ async fn forward(
     acc: &mut AssistantAccumulator,
     cancel: &CancelToken,
     tx: &mpsc::Sender<AssistantEvent>,
-    idle: Duration,
+    silence: Duration,
 ) {
     let cancel_line = json!({"type": "cancel", "requestId": rid});
     loop {
@@ -293,13 +293,19 @@ async fn forward(
                 let _ = tx.send(aborted(acc)).await;
                 return;
             }
-            raw = tokio::time::timeout(idle, rx.recv()) => raw,
+            // The reader is gone while the program is silent: the program is told to cancel, so it stops generating the
+            // answer nobody reads.
+            () = tx.closed() => {
+                shared.send(&cancel_line);
+                return;
+            }
+            raw = tokio::time::timeout(silence, rx.recv()) => raw,
         };
         let Ok(raw) = raw else {
             shared.send(&cancel_line);
             let text = format!(
                 "Connection stalled: the program sent nothing for {} s",
-                idle.as_secs_f64()
+                silence.as_secs_f64()
             );
             let _ = tx.send(terminal(acc, StopReason::Error, Some(text), true)).await;
             return;

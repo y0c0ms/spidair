@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use spidair_provider::is_context_overflow;
+use spidair_provider::{FailureKind, classify_error_text};
 use spidair_types::{AssistantMessage, StopReason};
 use time::format_description::{parse_borrowed, well_known::Rfc3339};
 use time::{Duration as TimeDuration, OffsetDateTime, PrimitiveDateTime, UtcOffset};
@@ -20,19 +20,6 @@ pub(crate) const PROBE_MIN_MS: i64 = 15 * 60_000;
 pub(crate) const PROBE_MAX_MS: i64 = 60 * 60_000;
 /// A usage window at or above this percentage counts as exhausted.
 pub(crate) const EXHAUSTED_PCT: f64 = 99.0;
-
-/// Error phrases of a rate or usage limit (lowercase). `429` is matched as a whole word.
-const LIMIT_PHRASES: [&str; 9] = [
-    "rate limit",
-    "rate_limit",
-    "rate-limit",
-    "ratelimit",
-    "usage limit",
-    "too many requests",
-    "exceed your account",
-    "hit your limit",
-    "quota",
-];
 
 /// One usage window of a provider (the Claude subscription's 5-hour window is the example).
 #[derive(Debug, Clone, PartialEq)]
@@ -68,23 +55,16 @@ pub(crate) struct ResumePlan {
 }
 
 /// A failed run whose error is a usage or rate limit. Context overflow is never a limit (Pi compacts for that).
-pub(crate) fn is_usage_limit(message: &AssistantMessage, context_window: u64) -> bool {
+pub(crate) fn is_usage_limit(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
     }
     let Some(text) = message.error_message.as_deref().filter(|t| !t.is_empty()) else {
         return false;
     };
-    !is_context_overflow(message, context_window) && is_limit_text(text)
-}
-
-/// True when an error text names a rate or usage limit (`429`, "rate limit", "usage limit", "quota", ...).
-pub(crate) fn is_limit_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let has_429 = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| word == "429");
-    has_429 || LIMIT_PHRASES.iter().any(|p| lower.contains(p))
+    // One rule decides the text (spidair_provider::classify_error_text): a full context is compacted at once and never
+    // waited for, a rate or usage limit is waited for and never compacted.
+    classify_error_text(text) == FailureKind::Limit
 }
 
 /// The latest reset among the exhausted windows that report one, in epoch ms; `None` when none does.
@@ -279,37 +259,20 @@ mod tests {
         }
     }
 
+    /// The provider's table of real error texts, read by the agent's wait too: a full context is never waited for, a
+    /// rate or usage limit is, the rest is neither (the two test sets read the one `spidair_provider::FAILURE_TEXTS`).
     #[test]
     fn a_rate_or_usage_limit_is_a_limit_context_overflow_and_other_errors_are_not() {
-        for text in [
-            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"..."}}"#,
-            "You've hit your limit · resets 3pm",
-            "This request would exceed your account's rate limit. Please try again later.",
-            "Usage limit reached for this subscription",
-            "insufficient quota: monthly quota exceeded",
-        ] {
-            assert!(is_usage_limit(&failed(text), 200_000), "{text}");
-        }
-        for text in [
-            "prompt is too long: 213462 tokens > 200000 maximum",
-            // A limit's status does not make an overflow a limit: waiting would not shorten the prompt.
-            "429 prompt is too long: 213462 tokens > 200000 maximum",
-            "Your input exceeds the context window of this model",
-            "529 overloaded_error: Overloaded",
-            "connection reset",
-        ] {
-            assert!(!is_usage_limit(&failed(text), 200_000), "{text}");
+        for (text, kind) in spidair_provider::FAILURE_TEXTS {
+            assert_eq!(is_usage_limit(&failed(text)), *kind == FailureKind::Limit, "{text}");
         }
         let stopped = AssistantMessage {
             stop_reason: StopReason::Stop,
             error_message: Some("429 rate_limit_error".into()),
             ..AssistantMessage::default()
         };
-        assert!(!is_usage_limit(&stopped, 200_000), "only an error run");
-        assert!(
-            !is_usage_limit(&failed("1429 items"), 200_000),
-            "429 must be a whole word"
-        );
+        assert!(!is_usage_limit(&stopped), "only an error run");
+        assert!(!is_usage_limit(&failed("1429 items")), "429 must be a whole word");
     }
 
     #[test]
@@ -451,10 +414,11 @@ mod tests {
 
     #[test]
     fn a_429_counts_only_as_a_whole_word() {
-        assert!(is_limit_text("HTTP 429"), "a 429 without a phrase");
-        assert!(is_limit_text("status=429; retry later"));
-        assert!(!is_limit_text("status 4290"));
-        assert!(!is_limit_text("code 429x"));
+        let limit = |text: &str| classify_error_text(text) == FailureKind::Limit;
+        assert!(limit("HTTP 429"), "a 429 without a phrase");
+        assert!(limit("status=429; retry later"));
+        assert!(!limit("status 4290"));
+        assert!(!limit("code 429x"));
     }
 
     #[test]

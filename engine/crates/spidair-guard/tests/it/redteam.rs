@@ -3,9 +3,9 @@
 //! the provider's format.
 
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::json;
 use spidair_guard::learned::LearnedSecrets;
-use spidair_guard::{Context, SentMessages, Verdict, check};
+use spidair_guard::{Context, Verdict, check};
 use std::hash::{BuildHasher, Hasher, RandomState};
 
 const ALNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -201,36 +201,4 @@ fn false_positive_negatives_stay_untouched() {
     ] {
         assert_eq!(r.redact(text), text, "{text}");
     }
-}
-
-// A value learned during the session applies to new messages only; a sent message keeps what it was sent with.
-#[test]
-fn a_value_learned_later_leaves_sent_messages_as_sent() {
-    let db = fake("", 22, ALNUM);
-    let mut sent = SentMessages::default();
-    let turn = |text: &str| json!({ "messages": [{ "role": "user", "content": text }] });
-    let send_turn = |sent: &mut SentMessages, learned: &LearnedSecrets, payload: &Value| {
-        sent.scrub_request(
-            payload,
-            |text| learned.redact(text).into_owned(),
-            |text| {
-                if text.contains(&db) {
-                    vec!["DB_PASSWORD".to_owned()]
-                } else {
-                    Vec::new()
-                }
-            },
-        )
-    };
-    let mut learned = LearnedSecrets::new([]);
-    let (first, _) = send_turn(&mut sent, &learned, &turn(&format!("config {db}")));
-    assert!(first.to_string().contains(&db), "sent before the value was known");
-
-    learned.learn("DB_PASSWORD", &db);
-    let (again, exposed) = send_turn(&mut sent, &learned, &turn(&format!("config {db}")));
-    assert!(again.to_string().contains(&db), "the sent message is not rewritten");
-    assert_eq!(exposed, ["DB_PASSWORD"], "the exposed value is named");
-
-    let (new, _) = send_turn(&mut sent, &learned, &turn(&format!("later {db}")));
-    assert!(!new.to_string().contains(&db), "new content is redacted");
 }

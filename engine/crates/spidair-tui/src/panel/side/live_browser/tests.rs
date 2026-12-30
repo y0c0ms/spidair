@@ -246,7 +246,7 @@ fn a_card_stands_in_the_middle_with_its_button_under_the_words() {
     assert_eq!(view.button, Rect::new(start, label.0, 18, 1));
     let rows: Vec<u16> = lines.iter().map(|(y, _)| *y).collect();
     assert_eq!(rows, [4, 6, 7, 9, 10], "a third of the room above it");
-    assert!(lines.last().unwrap().1.contains("enter"));
+    assert!(lines.last().unwrap().1.contains("f6"));
 
     buffer_at(&mut view, Rect { height: 21, ..AREA }, Instant::now());
     assert_eq!(view.button.y, 9, "the lines of the words count for the middle");

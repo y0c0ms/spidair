@@ -25,6 +25,5 @@ spidair-testkit.workspace = true
 spidair-hooks = { path = "../spidair-hooks" }
 tempfile.workspace = true
 shuttle.workspace = true
-ext-voice = { path = "../ext/voice" }
 spidair-voice = { path = "../spidair-voice" }
 tokio = { workspace = true, features = ["test-util", "macros", "net", "rt-multi-thread", "sync"] }

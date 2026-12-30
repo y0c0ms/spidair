@@ -23,14 +23,23 @@ use spidair_guard::learned::LearnedSecrets;
 use spidair_guard::redact::{credential_files, home_dir, referenced_credential_files};
 use spidair_guard::{
     Context, GuardSettings, Mode as SecretMode, RuleClass, Verdict, check_noting, referenced_dirs, rule_class,
+    takes_everything,
 };
 use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
 
-/// The rule that deletes a home folder or the filesystem root: its question says what it deletes, starts on Deny, and
-/// offers no "allow for this session".
-const ROOT_OR_HOME: &str = "rm.recursive-force-root-or-home";
 /// A secret rule refuses the attempts of one call below this count, and asks from it on.
 const SECRET_ASKS_FROM: u32 = 3;
+
+/// Test-only: makes the next [`GuardHook::redact_run`] panic, to see that a user's command that panics does not leave
+/// the shell busy.
+#[cfg(test)]
+static PANIC_ON_NEXT_REDACT_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the next `redact_run` panic (tests of `interactive::user_shell`).
+#[cfg(test)]
+pub(crate) fn panic_on_next_redact_run() {
+    PANIC_ON_NEXT_REDACT_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Files a question nobody can answer (away mode) into the session's inbox (the Todo tab's Needs you). A failure to file is logged; the call is
 /// refused either way.
@@ -134,7 +143,7 @@ impl GuardHook {
             return Err(refused);
         };
         let home = self.cx.read().unwrap_or_else(PoisonError::into_inner).home.clone();
-        let offers_session = !is(RuleClass::Secret) && rules().all(|rule| rule != ROOT_OR_HOME);
+        let offers_session = !is(RuleClass::Secret) && !rules().any(takes_everything);
         let key = Key {
             tool: GRANT_TOOL.to_owned(),
             // The text as written: a line break where the granted command had a space (after a `#`, say) is another command.
@@ -146,8 +155,8 @@ impl GuardHook {
             summary: format!("{tool} `{subject}` ({rule})"),
             detail: question_detail(call, &subject, &home),
             offers_session,
-            // Nothing is known about an unread command: Enter alone must not allow it.
-            deny_focused: is(RuleClass::Unread) || rules().any(|rule| rule == ROOT_OR_HOME),
+            // Nothing is known about an unread command, and a whole home folder does not come back: Enter alone must not allow it.
+            deny_focused: is(RuleClass::Unread) || rules().any(takes_everything),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -219,6 +228,31 @@ impl GuardHook {
             return text.to_owned();
         }
         self.learn_credentials();
+        self.secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redact(text)
+            .into_owned()
+    }
+
+    /// Redacts `text`, the text or the output of a `command` the user runs themselves: as [`Self::redact`], with the values
+    /// of the secret files the command names, as for a command of the agent. The guard's verdict is taken only to learn
+    /// those files: the command is the user's own and is not refused.
+    pub fn redact_run(&self, command: &str, text: &str) -> String {
+        #[cfg(test)]
+        assert!(
+            !PANIC_ON_NEXT_REDACT_RUN.swap(false, std::sync::atomic::Ordering::SeqCst),
+            "injected panic in redact_run"
+        );
+        self.verdict("bash", &serde_json::json!({ "command": command }));
+        self.redact(text)
+    }
+
+    /// Redacts `text` with the secret values known now, without re-reading the credential files (see [`Self::redact`]).
+    pub(crate) fn redact_known(&self, text: &str) -> String {
+        if self.settings().mode == SecretMode::Off {
+            return text.to_owned();
+        }
         self.secrets
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -671,6 +705,39 @@ mod tests {
         assert_eq!(questions.asked(), 1);
     }
 
+    /// What does not come back on another computer is asked about like the home folder here: it says what goes, and one Enter does
+    /// not allow it. A force push there offers the session, as one here does.
+    #[tokio::test]
+    async fn a_remote_delete_of_a_home_folder_is_asked_with_deny_first() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Yolo, None);
+        let command = "ssh node 'rm -rf ~'";
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call(command))
+            .await
+            .expect("allowed");
+        let shown = questions.last();
+        assert!(shown.deny_focused && !shown.offers_session, "{shown:?}");
+        assert!(shown.detail.starts_with(command), "{}", shown.detail);
+        assert!(
+            shown.detail.ends_with("It deletes the home folder there."),
+            "{}",
+            shown.detail
+        );
+        run_call(
+            hook.as_ref(),
+            "call-2",
+            "bash",
+            &bash_call("ssh node 'cd x && git push -f'"),
+        )
+        .await
+        .expect("allowed");
+        let shown = questions.last();
+        assert!(!shown.deny_focused && shown.offers_session, "{shown:?}");
+        run_call(hook.as_ref(), "call-3", "bash", &bash_call("ssh node 'rm -rf ~/build'"))
+            .await
+            .expect("runs");
+        assert_eq!(questions.asked(), 2, "their own clean-up is not asked about");
+    }
+
     /// Deny refuses the call with the guard's refusal text, as the refusal was before the question.
     #[tokio::test]
     async fn deny_returns_the_guards_refusal_as_today() {
@@ -765,6 +832,44 @@ mod tests {
             .await
             .expect("allowed once: the fourth try asks again and gets allowed again");
         assert_eq!(questions.asked(), 2, "the answer is not remembered");
+    }
+
+    /// The two refusals before a question are counted for each command: another command starts its own count.
+    #[tokio::test]
+    async fn another_secret_command_starts_its_own_count_of_tries() {
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, None);
+        for (id, command) in [
+            ("call-1", "cat .env"),
+            ("call-2", "cat .env"),
+            ("call-3", "cat .env.local"),
+        ] {
+            run_call(hook.as_ref(), id, "bash", &bash_call(command))
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(questions.asked(), 0, "the first try of the second command asks nothing");
+    }
+
+    /// What the operator decided about a question is one line in `spidair.log`, without the command.
+    #[tokio::test]
+    async fn a_decision_on_a_question_is_logged_without_the_command() {
+        let log = crate::ext_host::tests::test_log();
+        let (hook, _questions) = questioned(Answer::Deny, Mode::Ask, None);
+        run_call(
+            hook.as_ref(),
+            "call-1",
+            "bash",
+            &bash_call("rm -rf /srv/only-in-this-log-test"),
+        )
+        .await
+        .expect_err("denied");
+        let written = std::fs::read_to_string(log).expect("the log");
+        let lines: Vec<&str> = written
+            .lines()
+            .filter(|line| line.contains("spidair: guard "))
+            .collect();
+        assert!(lines.iter().any(|line| line.contains(": deny (at ")), "{written}");
+        assert!(!written.contains("only-in-this-log-test"), "{written}");
     }
 
     /// A secret the operator denies on the third try is refused, and the question comes again on the next try.
@@ -870,13 +975,15 @@ mod tests {
     #[test]
     fn the_guard_follows_the_session_to_its_new_folder() {
         let (hook, _questions) = questioned(Answer::Deny, Mode::Yolo, None);
-        let old = bash_call("rm -rf /w/build");
-        let new = bash_call("rm -rf /v/build");
+        // Folders of one letter are drives in Git Bash.
+        hook.set_cwd(Path::new("/work"));
+        let old = bash_call("rm -rf /work/build");
+        let new = bash_call("rm -rf /other/build");
         let outside = "Blocked by the command guard (rm.recursive-force-outside-cwd)";
         assert_eq!(hook.before("bash", &old), Ok(()));
         let err = hook.before("bash", &new).expect_err("outside the first folder");
         assert!(err.starts_with(outside), "{err}");
-        hook.set_cwd(Path::new("/v"));
+        hook.set_cwd(Path::new("/other"));
         assert_eq!(hook.before("bash", &new), Ok(()));
         let err = hook.before("bash", &old).expect_err("outside the new folder");
         assert!(err.starts_with(outside), "{err}");
@@ -1135,6 +1242,37 @@ mod leak_tests {
             assert!(!details.contains(secret.as_str()), "details carry {secret}");
         }
         assert!(shown.contains("[REDACTED:"), "{shown}");
+    }
+
+    /// `redact_known` hides a known value with the secrets learned and returns the text as it is when the mode is off.
+    #[test]
+    fn redact_known_hides_known_values_unless_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let hook = build_hook(
+            &repo,
+            &home,
+            false,
+            Arc::new(Approver::new(&repo, Mode::Yolo)),
+            None,
+            None,
+            Vec::new(),
+        );
+        let db = fake("", 20, ALNUM);
+        std::fs::write(repo.join(".env"), format!("DB_PASSWORD={db}\n")).unwrap();
+        let text = format!("found {db}");
+        let _ = hook.redact("");
+        let hidden = hook.redact_known(&text);
+        assert!(!hidden.contains(&db), "{hidden}");
+        assert!(hidden.contains("[REDACTED:"), "{hidden}");
+        hook.use_secret_settings(GuardSettings {
+            mode: SecretMode::Off,
+            ..GuardSettings::default()
+        });
+        assert_eq!(hook.redact_known(&text), text);
     }
 
     // A value in a `.env` that exists only after the hook was built is scrubbed from the next result on.

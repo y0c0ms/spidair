@@ -21,8 +21,11 @@ pub(crate) struct Branch {
     pub(crate) behind: u32,
     /// The remote `git push` would take it to (its own, or `remote.pushDefault`), when it is configured.
     pub(crate) push_remote: Option<String>,
-    /// Whether it has an upstream.
-    pub(crate) tracks: bool,
+    /// The remote of its upstream, `.` when that is a branch of this repository; `None` without an upstream.
+    pub(crate) upstream_remote: Option<String>,
+    /// Whether a plain `git push` has a place for it: not without an upstream, nor (by default) when the upstream has
+    /// another name.
+    pub(crate) pushes: bool,
 }
 
 /// The remote branches of one remote.
@@ -91,7 +94,7 @@ pub(crate) fn read(repo: &Path) -> Result<Branches, String> {
         &[
             "for-each-ref",
             // Not `refname:short`: it says `heads/x` when a tag is called `x` too, a name no branch verb takes.
-            "--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream:track,nobracket)%09%(push:remotename)%09%(upstream:remotename)",
+            "--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream:track,nobracket)%09%(push:remotename)%09%(upstream:remotename)%09%(push)",
             "refs/heads",
         ],
         TIMEOUT,
@@ -108,7 +111,7 @@ pub(crate) fn read(repo: &Path) -> Result<Branches, String> {
     })
 }
 
-/// Parses the name, `HEAD`, track, push remote and upstream remote fields of a `refs/heads` call.
+/// Parses the name, `HEAD`, track, push remote, upstream remote and push ref fields of a `refs/heads` call.
 ///
 /// A `*` in the second field marks the current branch; the third field is git's `ahead 2, behind 0`, `behind 1`,
 /// `gone` or empty (no upstream).
@@ -126,14 +129,16 @@ pub(crate) fn parse_branches(out: &str) -> Vec<Branch> {
             // `.` is a branch of this repository: nothing to push to.
             let remote = |field: Option<&str>| field.map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
             let push_remote = remote(fields.next()).filter(|name| name != ".");
-            let tracks = remote(fields.next()).is_some();
+            let upstream_remote = remote(fields.next());
+            let pushes = remote(fields.next()).is_some();
             Some(Branch {
                 name: name.to_owned(),
                 current: head == "*",
                 ahead,
                 behind,
                 push_remote,
-                tracks,
+                upstream_remote,
+                pushes,
             })
         })
         .collect()

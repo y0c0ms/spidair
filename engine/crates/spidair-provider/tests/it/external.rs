@@ -446,6 +446,105 @@ async fn repeated_crashes_stop_the_restarts() {
     assert!(last.contains("times in 60 s"), "{last}");
 }
 
+/// `idleTimeoutSecs: 0` means the program is stopped as soon as nothing is in flight, never during its own request.
+#[tokio::test]
+async fn an_idle_timeout_of_zero_still_answers_requests() {
+    need_node!();
+    let dir = Scratch::new();
+    let mut spec = fake("fake", &dir);
+    spec.idle_timeout = Duration::ZERO;
+    let p = ExternalProvider::new(spec);
+    let hello = p.hello().await.unwrap();
+    assert_eq!(hello.name, "fake");
+    let events = run(&p, prompt("fake", "back")).await;
+    assert_eq!(done(&events).text(), "echo: back");
+    p.shutdown().await;
+}
+
+/// A stream that sends a little for several seconds is a working stream: the idle timeout (for a program with nothing
+/// in flight) does not cut it.
+#[tokio::test]
+async fn a_slow_stream_is_not_cut_by_the_idle_timeout() {
+    need_node!();
+    let dir = Scratch::new();
+    let mut spec = fake("fake", &dir);
+    // The fake streams 50 deltas, 100 ms apart: every gap is longer than the 50 ms idle timeout.
+    spec.idle_timeout = Duration::from_millis(50);
+    spec.stream_silence = Duration::from_secs(10);
+    let p = ExternalProvider::new(spec);
+    let events = run(&p, prompt("fake", "slow")).await;
+    let msg = done(&events);
+    let text = msg.text();
+    assert!(
+        text.contains("tick 0") && text.contains("tick 49"),
+        "the stream was cut: {}",
+        &text[..text.len().min(120)]
+    );
+    p.shutdown().await;
+}
+
+/// A reader that goes while the program is silent (it sends nothing at all, as a model thinking): the program is told
+/// to cancel, so it stops generating an answer nobody reads.
+#[tokio::test]
+async fn a_dropped_reader_cancels_a_silent_program() {
+    need_node!();
+    let dir = Scratch::new();
+    let log = dir.file("quiet.log");
+    let js = r"
+const fs = require('fs');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+require('readline').createInterface({input: process.stdin}).on('line', (l) => {
+  const m = JSON.parse(l);
+  fs.appendFileSync(process.env.QUIET_LOG, m.type + ' ' + (m.requestId || m.id || '') + '\n');
+  if (m.type === 'hello') send({type:'response',id:m.id,command:'hello',success:true,data:{protocol:1,name:'quiet',capabilities:{}}});
+});
+";
+    let mut spec = ExternalSpec::new("quiet", "node");
+    spec.args = vec!["-e".into(), js.into()];
+    spec.env.insert("QUIET_LOG".into(), log.to_string_lossy().into_owned());
+    spec.log_file = Some(dir.file("stderr.log"));
+    let p = ExternalProvider::new(spec);
+    let mut rx = p.stream(prompt("quiet", "think"), CancelToken::new());
+    while let Some(ev) = rx.recv().await {
+        if matches!(ev, AssistantEvent::Start) {
+            break;
+        }
+    }
+    // Let the program receive the stream request before the reader goes, so the silence is what ends it.
+    wait_until("the stream request", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l.starts_with("stream")))
+    })
+    .await;
+    drop(rx);
+    wait_until("the cancel line", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l.starts_with("cancel")))
+    })
+    .await;
+    p.shutdown().await;
+}
+
+/// A program the idle timeout already stopped is gone: the shutdown waits for nothing (the close is kept even after
+/// the watcher that reads it has gone).
+#[tokio::test]
+async fn shutdown_after_an_idle_stop_returns_at_once() {
+    need_node!();
+    let dir = Scratch::new();
+    let mut spec = fake("fake", &dir);
+    spec.idle_timeout = Duration::from_secs(1);
+    let p = ExternalProvider::new(spec);
+    p.hello().await.unwrap();
+    // The idle stop comes after a second and the program exits; nothing asks `is_running` meanwhile (that would clear the
+    // slot and hide whether the close was recorded).
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let started = std::time::Instant::now();
+    p.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the shutdown of a stopped program waited {:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn idle_program_is_stopped_and_started_again_on_demand() {
     need_node!();
@@ -466,7 +565,8 @@ async fn a_program_silent_after_accepting_a_stream_ends_it_as_a_retryable_stall(
     need_node!();
     let dir = Scratch::new();
     let mut spec = fake("fake", &dir);
-    spec.idle_timeout = Duration::from_millis(500);
+    // The stream's own silence limit, not the idle timeout (which stops a program with nothing in flight).
+    spec.stream_silence = Duration::from_millis(500);
     let p = ExternalProvider::new(spec);
     let events = run(&p, prompt("fake", "silent")).await;
     assert_eq!(terminals(&events), 1, "{events:?}");

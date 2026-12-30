@@ -6,3 +6,6 @@
 # everyone who runs the test benefits from these saved cases.
 cc 0c6e2ab6ab60e864bec2079a59cc7dd320adf1b017825d2c5d8a8b1a7910fe77 # shrinks to events = [VoiceOn, UtteranceEnd { id: 0, text: "a" }, UtteranceEnd { id: 0, text: "a" }, ToolEnd, VoiceOff]
 cc 45140ff020579a0ab3f28f3f50473b90473ecd46d342aa75697c98d850823962 # shrinks to pieces = ["---", "[docs", "SPOKEN:", ".", "SPOKEN:", "1. ", "SPOKEN:", "SPOKEN:", "[a. b](https://x.io)", "[a. b](https://x.io)", "SPOKEN:", "`x. y`", "SPOKEN:", "SPOKEN:"], cuts = [172]
+cc 551f9ddc7219768b1598476ef1046eafc099219a3ca94f6fb1be87b090772bc6 # an item behind an empty line
+cc 53183f62874e6ef8ec14981b0eab8e06514165796ab85f3432346b3a8190928e # code behind the old label
+cc 14b1a64a0d894fa6996acc6477e9aa5abe3ce23d6d4d8c6c40ddc54ce04a53ff # shrinks to pieces = ["https://x.y/z", "src/main.rs", "`", "1. ", "https://x.y/z", "f(a)", "tail."], cuts = [131]

@@ -53,6 +53,8 @@ pub struct InstallOutcome {
     pub commit: Option<String>,
     /// Whether the new binary answered the restart preflight (the `engine/restart` flag).
     pub restart: bool,
+    /// Whether a copy of the version already on disk failed its preflight and was replaced by the verified download.
+    pub replaced_broken: bool,
 }
 
 /// What the candidate binary said when it was run before the swap.
@@ -127,15 +129,30 @@ pub async fn install(
             previous: None,
             commit: None,
             restart: false,
+            replaced_broken: false,
         });
     }
     let (release, version) = choose(&releases, wanted, current, client.config().repo())?;
     let dir = layout.version_dir(&version);
-    if dir.exists() {
-        return Err(UpdateError::Refused(format!(
-            "spidair {version} is already installed in {}",
-            dir.display()
-        )));
+    // On disk already (a rollback, another session's update, a kept version): when its binary passes the preflight it
+    // is made active, with nothing to download. A broken copy (a cut binary, a wrong file) is replaced by the verified
+    // download below instead.
+    let mut replaced_broken = false;
+    if layout.is_installed(&version) {
+        match preflight(&layout.binary(&version), &version).await {
+            Ok(preflight) => {
+                let previous = layout.swap_to(&version)?;
+                layout.prune(crate::layout::KEEP)?;
+                return Ok(InstallOutcome {
+                    version,
+                    previous,
+                    commit: preflight.commit,
+                    restart: preflight.restart,
+                    replaced_broken: false,
+                });
+            }
+            Err(_) => replaced_broken = true,
+        }
     }
     let (asset_name, archive_bytes) = verified_archive(client, trust, release, &version).await?;
 
@@ -153,7 +170,16 @@ pub async fn install(
             return Err(e);
         }
     };
-    std::fs::rename(&staging, &dir)?;
+    if dir.exists() {
+        // Only now, with a verified copy that passed its preflight, is an older or broken directory of the version
+        // replaced. One that cannot be removed (in use on Windows) leaves the active version as it is, and takes the
+        // staging directory away with it.
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+    }
+    crate::layout::move_dir(&staging, &dir).await?;
 
     let previous = layout.swap_to(&version)?;
     layout.prune(crate::layout::KEEP)?;
@@ -162,6 +188,7 @@ pub async fn install(
         previous,
         commit: preflight.commit,
         restart: preflight.restart,
+        replaced_broken,
     })
 }
 
@@ -288,18 +315,13 @@ async fn stage(
 /// TODO(engine/restart): when `--restart-preflight` is on main (`engine/restart-away` has it, with `PREFLIGHT_FLAG`),
 /// this is the one preflight: the minimal `--version` fallback below stays only for binaries older than that flag.
 pub async fn preflight(exe: &std::path::Path, expected: &Version) -> Result<Preflight> {
-    let output = run(exe, "--version", VERSION_TIMEOUT).await?;
-    let version = parse_version(&output.stdout).ok_or_else(|| UpdateError::Preflight {
-        path: exe.to_path_buf(),
-        message: format!("--version did not name a version: {:?}", output.stdout.trim()),
-    })?;
+    let Reported { version, commit, .. } = reported(exe).await?;
     if &version != expected {
         return Err(UpdateError::Preflight {
             path: exe.to_path_buf(),
             message: format!("reports {version}, the release is {expected}"),
         });
     }
-    let commit = parse_commit(&output.stdout);
     let restart = match run(exe, "--restart-preflight", PREFLIGHT_TIMEOUT).await {
         // The flag is not on main yet: the version line above is then the whole preflight.
         Ok(output) if output.unsupported_flag => false,
@@ -321,6 +343,28 @@ pub async fn preflight(exe: &std::path::Path, expected: &Version) -> Result<Pref
         version,
         commit,
         restart,
+    })
+}
+
+/// What a binary's `--version` line says.
+pub(crate) struct Reported {
+    pub(crate) version: Version,
+    pub(crate) commit: Option<String>,
+    /// Whether it is a development build (`spidair 0.2.4 (dev, <commit>, built <date>)`).
+    pub(crate) dev: bool,
+}
+
+/// Runs `exe --version` and reads its answer.
+pub(crate) async fn reported(exe: &std::path::Path) -> Result<Reported> {
+    let output = run(exe, "--version", VERSION_TIMEOUT).await?;
+    let version = parse_version(&output.stdout).ok_or_else(|| UpdateError::Preflight {
+        path: exe.to_path_buf(),
+        message: format!("--version did not name a version: {:?}", output.stdout.trim()),
+    })?;
+    Ok(Reported {
+        version,
+        commit: parse_commit(&output.stdout),
+        dev: output.stdout.contains("(dev"),
     })
 }
 

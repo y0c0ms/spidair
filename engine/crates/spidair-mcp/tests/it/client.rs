@@ -9,6 +9,8 @@ use spidair_mcp::McpError;
 use spidair_mcp::client::McpServer;
 use spidair_mcp::config::{McpConfig, ServerSpec};
 use spidair_types::{CancelToken, ContentBlock};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The fake server: nextest's runtime path first (an archived run happens on another machine, where the build's path
 /// does not exist), else the build's.
@@ -30,6 +32,18 @@ fn fake_spec() -> ServerSpec {
 
 fn fake_server() -> McpServer {
     McpServer::new("fake", fake_spec())
+}
+
+/// A fake server with the extra tools (`structured`, `big`, `audio`, `blob`).
+fn fake_server_with_extra_tools() -> McpServer {
+    McpServer::new(
+        "fake",
+        ServerSpec::Stdio {
+            command: fake(),
+            args: Vec::new(),
+            env: BTreeMap::from([("FAKE_MCP_EXTRA".to_owned(), "1".to_owned())]),
+        },
+    )
 }
 
 async fn call(server: &McpServer, tool: &str, arguments: Value) -> Result<spidair_mcp::client::CallResult, McpError> {
@@ -399,4 +413,112 @@ async fn a_tool_without_parameters_can_be_called_without_arguments() {
     let server = fake_server();
     let result = call(&server, "image", Value::Null).await.expect("called");
     assert!(matches!(result.content.as_slice(), [ContentBlock::Image(_)]));
+}
+
+/// A server whose answer is only in `structuredContent`, with an empty `content`: the JSON is the tool output.
+#[tokio::test]
+async fn structured_content_is_the_result_when_the_content_is_empty() {
+    let server = fake_server_with_extra_tools();
+    let result = call(&server, "structured", json!({})).await.expect("called");
+    assert!(!result.is_error);
+    assert_eq!(first_text(&result.content), r#"{"n":1}"#);
+}
+
+/// A very large text result is cut at the built-in tools' limit, and audio and binary resources are a short line, not
+/// base64 the model has to read.
+#[tokio::test]
+async fn a_large_result_is_cut_and_audio_and_blobs_hold_no_base64() {
+    let server = fake_server_with_extra_tools();
+    let big = call(&server, "big", json!({})).await.expect("called");
+    let text = first_text(&big.content);
+    assert!(text.len() < 60 * 1024, "cut: {} bytes", text.len());
+    assert!(
+        text.contains("[Output cut at 51200 of 1048576 bytes.]"),
+        "{}",
+        &text[text.len() - 80..]
+    );
+    let audio = call(&server, "audio", json!({})).await.expect("called");
+    let said = first_text(&audio.content);
+    assert!(
+        said.starts_with("[Audio omitted: audio/wav audio, 8 bytes of base64 data.]"),
+        "{said}"
+    );
+    assert!(!said.contains("QUJDRA=="), "{said}");
+    let blob = call(&server, "blob", json!({})).await.expect("called");
+    let said = first_text(&blob.content);
+    assert!(said.contains("Binary resource omitted: application/pdf"), "{said}");
+    assert!(!said.contains("QUJDRA=="), "{said}");
+    let resource = call(&server, "resource", json!({})).await.expect("called");
+    assert_eq!(
+        first_text(&resource.content),
+        "the resource text",
+        "a text resource is its text"
+    );
+}
+
+/// A streamable HTTP server whose call `a` answers after a second and call `b` fails at once with HTTP 500.
+struct SlowAndFailing;
+
+impl Respond for SlowAndFailing {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+            return ResponseTemplate::new(400);
+        };
+        let id = body["id"].clone();
+        match body["method"].as_str() {
+            Some("initialize") => {
+                let version = body["params"]["protocolVersion"].clone();
+                let result = json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "0"}
+                });
+                ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            }
+            Some(method) if method.starts_with("notifications/") => ResponseTemplate::new(202),
+            Some("tools/list") => {
+                let tools = json!([
+                    {"name": "a", "inputSchema": {"type": "object"}},
+                    {"name": "b", "inputSchema": {"type": "object"}}
+                ]);
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}))
+            }
+            Some("tools/call") => match body["params"]["name"].as_str() {
+                Some("a") => ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(800))
+                    .set_body_json(json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"content": [{"type": "text", "text": "a done"}]}
+                    })),
+                _ => ResponseTemplate::new(500).set_body_string("boom"),
+            },
+            _ => ResponseTemplate::new(400),
+        }
+    }
+}
+
+/// One HTTP call that fails does not end the session of the other calls running on that server.
+#[tokio::test]
+async fn a_failed_http_call_does_not_end_the_other_call_on_the_same_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(SlowAndFailing)
+        .mount(&server)
+        .await;
+    let spec = ServerSpec::Http {
+        url: format!("{}/mcp", server.uri()),
+        headers: BTreeMap::new(),
+    };
+    let mcp = McpServer::new("web", spec);
+    let cancel = CancelToken::new();
+    let (a, b) = tokio::join!(mcp.call_tool("a", json!({}), &cancel), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        mcp.call_tool("b", json!({}), &cancel).await
+    });
+    assert!(b.is_err(), "the failing call is told it failed");
+    let a = a.expect("the other call on the same server still returns its answer");
+    assert_eq!(first_text(&a.content), "a done");
+    assert!(mcp.connected(), "one failed request does not close the session");
 }

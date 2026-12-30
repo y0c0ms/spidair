@@ -112,7 +112,11 @@ pub(crate) fn term_group(pid: u32) {
 /// Kills the process group led by `pid` (SIGKILL). A group that is already gone is not an error.
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: u32, _tree: &ProcessTree) {
+    // A bash command runs in a session of its own (setsid), so killpg does not reach it: find the descendants by
+    // their parent links while the child still lives, then end the group and every descendant found.
+    let descendants = spidair_proctree::tree_pids(pid);
     signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+    spidair_proctree::kill(&descendants);
 }
 
 #[cfg(unix)]
@@ -202,5 +206,33 @@ mod tests {
         // `wait` closes the child's stdin, which ends it.
         child.wait().unwrap();
         assert_eq!(process_start(child.id()), None);
+    }
+
+    /// A bash command runs in a session of its own, outside the child's process group: `kill_group` ends it too.
+    /// Unix only: `setsid` and the process-group kill it tests do not exist on Windows (the Job Object is used there).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_group_ends_a_descendant_in_its_own_session() {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "setsid sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        assert!(
+            pid_alive(grandchild),
+            "the setsid command is running before the kill: line {line:?}"
+        );
+        let pid = child.id().unwrap();
+        kill_group(pid, &ProcessTree::assign(Some(pid)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pid_alive(grandchild) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!pid_alive(grandchild), "the setsid command {grandchild} is gone");
+        let _ = child.wait().await;
     }
 }

@@ -369,6 +369,25 @@ fn a_window_comes_to_the_front_when_it_asks() {
 }
 
 #[test]
+fn a_program_that_never_draws_its_new_size_is_shown_after_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((desk, program)) = with_program(dir.path()) else {
+        return;
+    };
+    for (step, colour) in (0_i16..).zip([0x00ff_ffff, 0x0020_4060, 0x0060_2040, 0x0040_6020, 0x0011_2233]) {
+        program.draw(colour, (step * 10, step * 10), (300, 200));
+    }
+    wait("a drawn page", || desk.windows().drawn);
+    desk.resize((400, 300));
+    // The program draws nothing more, so nothing else brings the picture.
+    wait("the picture of the new size", || {
+        let mut width = 0;
+        desk.look(&mut |frame, _| width = frame.width());
+        width == 400
+    });
+}
+
+#[test]
 fn the_display_takes_another_size_within_its_limits() {
     let dir = tempfile::tempdir().unwrap();
     let Some((desk, program)) = with_program(dir.path()) else {

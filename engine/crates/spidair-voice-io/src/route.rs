@@ -1,6 +1,7 @@
 //! Where the live session plays and listens (operator, 2026-12-22): the output device decides whether an echo canceller is
 //! needed. Headphones: none, and barge-in is on. Speakers, or a sink that does not say what it is: `PipeWire`'s echo
-//! canceller (`module-echo-cancel`, WebRTC) is loaded between the mic and the sink, so barge-in works there too. With the
+//! canceller (`module-echo-cancel`, WebRTC) is loaded for the mic, so barge-in works there too. What it takes out of the
+//! mic is everything the speakers play, a browser's podcast as well as the reply ([`Canceller::load`]). With the
 //! output setting at the system default the route follows the default; with a named device that goes away the speech waits
 //! for it and never moves to another.
 //!
@@ -9,6 +10,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::process::Stdio;
 
 /// The start of the names of the nodes this helper creates; the process id follows, so a crashed helper's module is
 /// found and unloaded by the next one.
@@ -118,16 +120,28 @@ pub(crate) struct Route {
     pub(crate) kind: Kind,
     /// The mic.
     pub(crate) source: Option<String>,
+    /// The sink the mic may hear: the session's own, or, with speech on headphones, the default one that the other
+    /// programs play on.
+    pub(crate) heard: Option<String>,
 }
 
 impl Route {
-    /// Whether the mic hears what the sink plays, so an echo canceller goes between them.
-    pub(crate) fn needs_canceller(&self, unknown_is_headphones: bool) -> bool {
+    /// The sink whose sound is taken out of the mic. Without `all` that is the session's own or none: only the reply is
+    /// taken out then.
+    pub(crate) fn reference(&self, all: bool) -> Option<&str> {
+        let heard = self.heard.as_deref()?;
+        (all || self.sink.as_deref() == Some(heard)).then_some(heard)
+    }
+
+    /// Whether the mic is taken not to hear the sink with no canceller between them. The setting for headphones
+    /// (`unknown_is_headphones`) speaks only for a sink that does not say what it is: on the operator's line out it had
+    /// the reply interrupt itself (2026-12-27).
+    pub(crate) fn is_out_of_hearing(&self, unknown_is_headphones: bool) -> bool {
         self.sink.is_some()
             && match self.kind {
-                Kind::Speakers => true,
-                Kind::Headphones => false,
-                Kind::Unknown => !unknown_is_headphones,
+                Kind::Speakers => false,
+                Kind::Headphones => true,
+                Kind::Unknown => unknown_is_headphones,
             }
     }
 }
@@ -159,12 +173,20 @@ pub(crate) fn resolve(
         None if ours(&snapshot.default_sink) => previous.and_then(|p| p.sink.as_deref()).unwrap_or_default(),
         None => snapshot.default_sink.as_str(),
     };
-    match snapshot.sinks.iter().find(|s| s.name == wanted) {
+    let sink_of = |name: &str| snapshot.sinks.iter().find(|s| s.name == name);
+    let own = sink_of(wanted);
+    let heard = [own, sink_of(&snapshot.default_sink).filter(|s| !ours(&s.name))]
+        .into_iter()
+        .flatten()
+        .find(|s| s.kind() != Kind::Headphones)
+        .map(|s| s.name.clone());
+    match own {
         Some(sink) => Route {
             sink: Some(sink.name.clone()),
             label: sink.label().to_owned(),
             kind: sink.kind(),
             source,
+            heard,
         },
         None => Route {
             sink: None,
@@ -174,6 +196,7 @@ pub(crate) fn resolve(
                 .map_or_else(|| wanted.to_owned(), |p| p.label.clone()),
             kind: Kind::Unknown,
             source,
+            heard: None,
         },
     }
 }
@@ -203,19 +226,53 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
     })
 }
 
+/// Where a canceller runs.
+#[derive(Debug)]
+enum Loaded {
+    /// In a client of the sound server that this helper started, which ends with it.
+    Client(std::process::Child),
+    /// In the sound server, under this id.
+    Module(String),
+}
+
 /// A loaded echo canceller; dropping it unloads it.
 #[derive(Debug)]
 pub(crate) struct Canceller {
-    module: String,
-    /// The sink to play into: what it gets is the reference.
-    pub(crate) sink: String,
+    loaded: Loaded,
+    /// The sink to play into when what it gets is the reference; `None`: the reference is what the device plays.
+    pub(crate) sink: Option<String>,
     /// The source to record from: the mic without the reference.
     pub(crate) source: String,
 }
 
 impl Canceller {
-    /// Loads the canceller between `mic` and `sink`; `None` when the server cannot.
+    /// Loads the canceller that takes everything `sink` plays out of `mic` (operator, 2026-12-28: a podcast in his browser
+    /// became his prompts). It listens to the sink's monitor, so no stream of another program is moved. `None` when that
+    /// cannot be loaded: it takes `pw-cli`, for the server's own command has no way to ask for it.
     pub(crate) fn load(mic: &str, sink: &str) -> Option<Self> {
+        let source = format!("{EC_SOURCE}{}", std::process::id());
+        let client = crate::child::command("pw-cli")
+            .ok()?
+            .args(["-m", "load-module", "libpipewire-module-echo-cancel"])
+            .arg(monitor_args(mic, sink, &source))
+            .env("LC_ALL", "C")
+            // It runs until its input ends.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let loaded = Self {
+            loaded: Loaded::Client(client),
+            sink: None,
+            source,
+        };
+        loaded.appears().then_some(loaded)
+    }
+
+    /// Loads the canceller between `mic` and `sink`, which takes out only what is played into it: the reply. `None` when
+    /// the server cannot.
+    pub(crate) fn load_for_reply(mic: &str, sink: &str) -> Option<Self> {
         let pid = std::process::id();
         let (ec_sink, ec_source) = (format!("{EC_SINK}{pid}"), format!("{EC_SOURCE}{pid}"));
         let args = [
@@ -232,29 +289,65 @@ impl Canceller {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let module = pactl(&args)?.trim().to_owned();
         let loaded = Self {
-            module,
-            sink: ec_sink,
+            loaded: Loaded::Module(module),
+            sink: Some(ec_sink),
             source: ec_source,
         };
+        loaded.appears().then_some(loaded)
+    }
+
+    /// Waits until the nodes are there.
+    fn appears(&self) -> bool {
         // The nodes appear a moment after the module: capture and playback on a missing name would fall to the default.
         for _ in 0..50 {
             let has = |what: &str, name: &str| {
                 pactl(&["list", "short", what])
                     .is_some_and(|out| out.lines().any(|l| l.split('\t').nth(1) == Some(name)))
             };
-            if has("sinks", &loaded.sink) && has("sources", &loaded.source) {
-                return Some(loaded);
+            if self.sink.as_deref().is_none_or(|sink| has("sinks", sink)) && has("sources", &self.source) {
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        None
+        false
     }
+}
+
+/// The arguments of the canceller module that takes what `sink` plays out of `mic`, and gives the rest as `source`.
+fn monitor_args(mic: &str, sink: &str, source: &str) -> String {
+    let args = serde_json::json!({
+        "library.name": "aec/libspa-aec-webrtc",
+        "monitor.mode": true,
+        // No automatic gain: it raises the noise in a pause until it reads as speech. No noise suppression: behind a
+        // canceller that is at work it takes the user's words for noise (over music, 57 of 78 were right with it and 67
+        // without, 2026-12-28), and the front end has its own.
+        "aec.args": { "webrtc.gain_control": false, "webrtc.noise_suppression": false },
+        "capture.props": { "node.name": format!("{source}_mic"), "target.object": mic, "node.passive": true },
+        "source.props": { "node.name": source, "node.description": "spidair voice" },
+        "sink.props": {
+            "node.name": format!("{source}_reference"),
+            "target.object": sink,
+            "stream.capture.sink": true,
+            "node.passive": true,
+            // When the device goes, the session looks at the route again: the stream is not moved to another one.
+            "node.dont-reconnect": true,
+        },
+    });
+    args.to_string()
 }
 
 impl Drop for Canceller {
     fn drop(&mut self) {
-        // By its own id: unloading by module name would take every canceller of the machine.
-        let _ = pactl(&["unload-module", &self.module]);
+        match &mut self.loaded {
+            Loaded::Client(client) => {
+                let _ = client.kill();
+                let _ = client.wait();
+            }
+            // By its own id: unloading by module name would take every canceller of the machine.
+            Loaded::Module(id) => {
+                let _ = pactl(&["unload-module", id]);
+            }
+        }
     }
 }
 
@@ -345,10 +438,10 @@ mod tests {
         let both = vec![phones, speakers];
         let on = resolve(&snapshot("phones", both.clone()), None, None, None);
         assert_eq!((on.sink.as_deref(), on.kind), (Some("phones"), Kind::Headphones));
-        assert!(!on.needs_canceller(false));
+        assert!(on.heard.is_none() && on.is_out_of_hearing(false));
         let off = resolve(&snapshot("speakers", both), None, None, Some(&on));
         assert_eq!((off.sink.as_deref(), off.kind), (Some("speakers"), Kind::Speakers));
-        assert!(off.needs_canceller(false));
+        assert!(off.heard.is_some() && !off.is_out_of_hearing(true));
         assert_eq!(off.source.as_deref(), Some("mic"));
     }
 
@@ -374,7 +467,10 @@ mod tests {
             (None, "The phones"),
             "no switch to the default, and the device keeps its name in the message"
         );
-        assert!(!gone.needs_canceller(false), "nothing plays: nothing to cancel");
+        assert!(
+            gone.heard.is_none() && !gone.is_out_of_hearing(true),
+            "nothing plays: nothing to cancel"
+        );
         let again = resolve(
             &snapshot("speakers", vec![speakers.clone()]),
             Some("phones"),
@@ -391,6 +487,39 @@ mod tests {
         assert_eq!(back.sink.as_deref(), Some("phones"));
     }
 
+    /// The mic hears the podcast on the speakers, also when the voice speaks on headphones.
+    #[test]
+    fn what_the_mic_hears_is_the_reply_or_else_what_the_others_play() {
+        let phones = named("phones", "headphone");
+        let speakers = named("speakers", "speaker");
+        let tv = named("tv", "tv");
+        let all = vec![phones, speakers, tv];
+        let route = |output, default| resolve(&snapshot(default, all.clone()), output, None, None);
+        let reference = |route: &Route| [true, false].map(|all| route.reference(all).map(str::to_owned));
+        let (speaker, tv) = (Some("speakers".to_owned()), Some("tv".to_owned()));
+        assert_eq!(reference(&route(None, "speakers")), [speaker.clone(), speaker.clone()]);
+        assert_eq!(reference(&route(Some("phones"), "speakers")), [speaker, None]);
+        assert_eq!(reference(&route(Some("tv"), "speakers")), [tv.clone(), tv]);
+        assert_eq!(reference(&route(None, "phones")), [None, None]);
+        assert_eq!(route(Some("phones"), "spidair_voice_ec_sink_1").heard, None);
+        assert_ne!(
+            route(Some("phones"), "speakers"),
+            route(Some("phones"), "tv"),
+            "the default is followed"
+        );
+    }
+
+    #[test]
+    fn the_canceller_listens_to_the_sink_and_takes_no_stream() {
+        let args: serde_json::Value = serde_json::from_str(&super::monitor_args("a \"mic\"", "desk", "ours")).unwrap();
+        assert_eq!(args["monitor.mode"], true);
+        assert_eq!(args["capture.props"]["target.object"], "a \"mic\"");
+        assert_eq!(args["aec.args"]["webrtc.noise_suppression"], false);
+        assert_eq!(args["source.props"]["node.name"], "ours");
+        assert_eq!(args["sink.props"]["target.object"], "desk");
+        assert_eq!(args["sink.props"]["stream.capture.sink"], true);
+    }
+
     #[test]
     fn our_own_nodes_as_the_default_change_nothing() {
         let speakers = named("speakers", "speaker");
@@ -399,6 +528,7 @@ mod tests {
             label: "The speakers".into(),
             kind: Kind::Speakers,
             source: Some("mic".into()),
+            heard: Some("speakers".into()),
         };
         let mut snap = snapshot("spidair_voice_ec_sink_12", vec![speakers]);
         snap.default_source = "spidair_voice_ec_source_12".into();
@@ -406,10 +536,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_sink_is_cancelled_unless_the_setting_says_headphones() {
+    fn an_unknown_sink_is_cancelled_and_the_setting_only_speaks_for_it_without_a_canceller() {
         let route = resolve(&snapshot("v", vec![sink(r#"{"name":"v"}"#)]), None, None, None);
-        assert!(route.needs_canceller(false));
-        assert!(!route.needs_canceller(true));
+        assert!(route.heard.is_some());
+        assert!(!route.is_out_of_hearing(false));
+        assert!(route.is_out_of_hearing(true));
     }
 
     #[test]

@@ -194,7 +194,7 @@ fn a_level_change_on_a_model_without_a_cache_safe_switch_asks_with_its_cost_and_
     );
     assert!(text.contains("without re-reading the cached prompt"), "{text}");
     assert!(
-        text.contains("Changing it to low re-reads about 50000 tokens, about $0.30."),
+        text.contains("Changing the thinking level to low costs about $0.30"),
         "{text}"
     );
     assert!(h.mock.requests().is_empty(), "nothing is sent by the question");
@@ -265,6 +265,90 @@ fn keep_the_current_level_changes_nothing_and_sends_nothing() {
     );
 }
 
+/// The `output_config` markers of a request's messages.
+fn has_markers(body: &Value) -> bool {
+    body["messages"].to_string().contains("output_config")
+}
+
+/// Thinking off and on re-reads the conversation on Anthropic (measured), also on a model that switches between its levels
+/// freely: it is asked, with the cost, and not refused. The agreed re-read is no cache bust to report.
+#[test]
+fn thinking_off_and_on_again_asks_with_the_cost_and_switch_now_applies_it() {
+    let h = Harness::new(
+        ["one-reply", "two-reply", "three-reply"]
+            .map(|t| Reply::Text(t.into()))
+            .into(),
+    );
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "off-and-on", 50_000, 0, None);
+    // Long enough that a change of the requests before it counts as a cache bust.
+    let long = format!("an earlier question {}", "q".repeat(40_000));
+    let text = fs::read_to_string(&session)
+        .unwrap()
+        .replace("an earlier question", &long);
+    fs::write(&session, text).unwrap();
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking off");
+    term.wait_for("Switch now");
+    let text = flat(&term);
+    for part in [
+        "anthropic does not support turning thinking off mid-session without re-reading the cached prompt, about 50,000 tokens.",
+        "Turning thinking off costs about $0.30",
+        "Compact, then switch",
+        "Keep the current level",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    term.send(ENTER);
+    term.wait_for("Thinking level: off. It applies from your next request.");
+    assert!(h.mock.requests().is_empty(), "the switch sends nothing by itself");
+    term.type_line("first");
+    // The session was written by another build: that question is another one.
+    term.wait_for("Send now");
+    term.send(ENTER);
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(thinking_of(&requests[0]), json!({"type": "disabled"}));
+    assert!(!has_markers(&requests[0]));
+    term.wait_for("one-reply");
+    term.wait_settled(std::time::Duration::from_millis(100));
+
+    term.type_line("/thinking high");
+    term.wait_for("Turning thinking on (high) costs about");
+    h.mock.expect_bust("thinking turned on, agreed to");
+    term.send(ENTER);
+    term.wait_for("Thinking level: high. It applies from your next request.");
+    term.type_line("second");
+    let requests = wait_for_requests(&h.mock, 2);
+    assert_eq!(thinking_of(&requests[1])["type"], "adaptive");
+    assert!(has_markers(&requests[1]));
+    term.wait_for("two-reply");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    term.type_line("third");
+    let requests = wait_for_requests(&h.mock, 3);
+    let sent = sent_texts(&requests[2]);
+    assert!(!sent.contains("[engine notice]"), "the operator agreed to it: {sent}");
+    assert!(!term.screen().contains("will be busted"), "{}", term.screen());
+}
+
+#[test]
+fn keep_leaves_thinking_on_when_off_was_chosen() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "keep-on", 50_000, 0, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking off");
+    term.wait_for("Switch now");
+    term.send(DOWN);
+    term.send(DOWN);
+    term.send(ENTER);
+    term.wait_for("Thinking level: medium (kept)");
+    assert!(h.mock.requests().is_empty(), "nothing was sent");
+    let saved = fs::read_to_string(&session).unwrap();
+    assert!(!saved.contains("\"thinkingLevel\":\"off\""), "{saved}");
+}
+
 #[test]
 fn compact_then_switch_compacts_first_and_the_level_rides_on_the_rewrite() {
     let h = Harness::new(vec![Reply::Text("ok".into()), Reply::Text("summary".into())]);
@@ -314,21 +398,24 @@ fn a_resumed_session_whose_settings_changed_asks_before_it_sends_and_not_now_kee
     term.type_line("zebra quokka");
     term.wait_for("Not now");
     let text = flat(&term);
-    assert!(text.contains("This build's fixed request settings differ"), "{text}");
-    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    assert!(text.contains("spidair or its settings changed"), "{text}");
+    assert!(
+        text.contains("costs about $0.30") && text.contains("about 50,000 tokens"),
+        "{text}"
+    );
     term.send(DOWN);
     term.send(DOWN);
     term.send(ENTER);
     term.wait_settled(std::time::Duration::from_millis(400));
     assert!(h.mock.requests().is_empty(), "Not now sends nothing");
     assert!(
-        !term.screen().contains("Go ahead"),
+        !term.screen().contains("Send now"),
         "the question is closed:\n{}",
         term.screen()
     );
     // Enter alone sends what the editor holds.
     term.send(ENTER);
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     term.send(ENTER);
     let requests = wait_for_requests(&h.mock, 1);
     // The last message of the request is the effort marker, not the prompt.
@@ -347,7 +434,7 @@ fn go_ahead_sends_the_resumed_prompt_with_the_settings_of_this_build() {
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for(MODEL);
     term.type_line("hi");
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     term.send(ENTER);
     let requests = wait_for_requests(&h.mock, 1);
     assert_eq!(
@@ -367,7 +454,7 @@ fn go_ahead_sends_the_resumed_prompt_with_the_settings_of_this_build() {
     let requests = wait_for_requests(&h.mock, 2);
     assert_eq!(requests.len(), 2, "the second prompt is sent without a question");
     assert!(
-        !term.screen().contains("Go ahead"),
+        !term.screen().contains("Send now"),
         "no second question:\n{}",
         term.screen()
     );
@@ -618,10 +705,55 @@ fn a_resume_after_a_usage_limit_still_asks_before_it_re_writes_the_prompt() {
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for("an earlier answer");
     term.type_line("hi");
-    term.wait_for("Go ahead");
+    term.wait_for("Send now");
     let text = flat(&term);
-    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    assert!(
+        text.contains("costs about $0.30") && text.contains("about 50,000 tokens"),
+        "{text}"
+    );
     assert!(h.mock.requests().is_empty(), "nothing is sent before the answer");
+}
+
+#[test]
+fn a_prompt_after_a_revert_keeps_the_cached_prefix_and_shows_no_warning() {
+    let h = Harness::new(vec![
+        Reply::Text("the first answer".into()),
+        Reply::Text("the second answer".into()),
+        Reply::Text("the third answer".into()),
+    ]);
+    price_models(&h, false);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("the first prompt");
+    term.wait_for("the first answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    term.type_line("the second prompt");
+    term.wait_for("the second answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+    let before = h.mock.cache_usage();
+    assert_eq!(before.len(), 2);
+    let kept_prefix = before[0].0 + before[0].1;
+
+    term.type_line("/revert");
+    term.wait_for("Reverted to before your last prompt");
+    term.wait_settled(std::time::Duration::from_millis(200));
+    for _ in 0.."the second prompt".len() {
+        term.send(b"\x7f");
+    }
+    h.mock
+        .expect_bust("the conversation moved back before the second prompt");
+    term.type_line("a new prompt");
+    term.wait_for("the third answer");
+    term.wait_settled(std::time::Duration::from_millis(100));
+
+    assert!(
+        !flat(&term).contains("busted"),
+        "no cache warning after a revert: {}",
+        flat(&term)
+    );
+    let after = h.mock.cache_usage();
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[2].0, kept_prefix, "the kept prefix is read from the cache");
 }
 
 #[test]

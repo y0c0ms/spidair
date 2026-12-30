@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use spidair_testkit::mock_anthropic::Reply;
 
-use crate::interactive_pty::{Harness, MODEL, Term};
+use crate::interactive_pty::{Harness, MODEL, Term, WAIT};
 use crate::restart_pty::big_session;
 
 /// The session these starts load: the debug build reads it for a second or more.
@@ -42,6 +42,31 @@ fn longest_still(term: &Term, done: impl Fn(&str) -> bool) -> (Duration, String)
         }
         assert!(begun.elapsed() < START, "the prompt never came:\n{}", last.1);
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits until the screen shows `text`, while a load is under way: the load may take longer than [`WAIT`], and the screen
+/// has to keep changing (progress is shown) with no still stretch of [`WAIT`]. It is bounded by [`START`] altogether, so
+/// a load that hangs with a moving clock still fails.
+fn wait_while_loading(term: &Term, text: &str) -> String {
+    let begun = Instant::now();
+    let mut last = Instant::now();
+    let mut screen = term.screen();
+    loop {
+        if screen.contains(text) {
+            return screen;
+        }
+        assert!(
+            begun.elapsed() < START,
+            "{text:?} not shown within {START:?}:\n{screen}"
+        );
+        assert!(last.elapsed() < WAIT, "{text:?} not shown while loading:\n{screen}");
+        thread::sleep(Duration::from_millis(10));
+        let next = term.screen();
+        if next != screen {
+            screen = next;
+            last = Instant::now();
+        }
     }
 }
 
@@ -81,8 +106,8 @@ fn what_is_typed_while_the_engine_loads_is_in_the_prompt() {
         term.wait_for(" %");
         term.send(b"typed early");
         assert!(!term.screen().contains(MODEL), "it still loads:\n{}", term.screen());
-        term.wait_for("typed early");
-        assert!(term.screen().contains(MODEL), "in the app's prompt:\n{}", term.screen());
+        let shown = wait_while_loading(&term, "typed early");
+        assert!(shown.contains(MODEL), "in the app's prompt:\n{shown}");
         term.quit();
     }
 }

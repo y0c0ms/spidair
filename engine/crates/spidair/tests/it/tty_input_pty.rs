@@ -98,3 +98,61 @@ fn a_paste_split_after_its_first_escape_is_one_paste() {
     );
     assert!(!text.contains("200~"), "the marker is not text: {text:?}");
 }
+
+/// A late kitty graphics reply (an APC sequence) arrives at the prompt: it is consumed by the terminal reader, not typed
+/// into the prompt and not taken for Alt+`_` or Alt+`\\` (the side panel key).
+#[test]
+fn a_late_kitty_graphics_reply_is_not_typed_into_the_prompt() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    let term = h.spawn_sized(&[], &[], 80, 24);
+    term.wait_for("claud");
+    assert!(term.send_within_wait(b"\x1b_Gi=31;OK\x1b\\hi\r"));
+    let requests = wait_for_requests(&h.mock, 1);
+    let text = user_texts(&requests[0]).concat();
+    assert_eq!(text.trim(), "hi", "the graphics reply is not prompt text");
+}
+
+/// Alt+_ is a key, not the start of a kitty graphics reply: with the ESC and `_` sent on their own, the keys after it
+/// still arrive.
+#[test]
+fn alt_underscore_alone_does_not_swallow_the_keys_after_it() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    let mut term = h.spawn_sized(&[], &[], 80, 24);
+    term.wait_for("claud");
+    term.send(b"\x1b_");
+    thread::sleep(Duration::from_millis(100));
+    assert!(term.send_within_wait(b"hi\r"));
+    let requests = wait_for_requests(&h.mock, 1);
+    let text = user_texts(&requests[0]).concat();
+    assert!(text.contains("hi"), "the keys after Alt+_ arrive: {text:?}");
+}
+
+/// ESC _ followed by text that is not `G` is Alt+_ and that text, not an APC that swallows the keys.
+#[test]
+fn alt_underscore_before_text_gives_the_key_and_the_text() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    let term = h.spawn_sized(&[], &[], 80, 24);
+    term.wait_for("claud");
+    assert!(term.send_within_wait(b"\x1b_abc\r"));
+    let requests = wait_for_requests(&h.mock, 1);
+    let text = user_texts(&requests[0]).concat();
+    assert!(text.contains("abc"), "the text after Alt+_ arrives: {text:?}");
+}
+
+/// An APC reply cut across two reads is still consumed whole: the text after it is not typed and not lost.
+#[test]
+fn an_apc_reply_split_across_reads_is_ignored() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    let mut term = h.spawn_sized(&[], &[], 80, 24);
+    term.wait_for("claud");
+    term.send(b"\x1b_Gi=31;O");
+    thread::sleep(Duration::from_millis(30));
+    assert!(term.send_within_wait(b"K\x1b\\hi\r"));
+    let requests = wait_for_requests(&h.mock, 1);
+    let text = user_texts(&requests[0]).concat();
+    assert_eq!(
+        text.trim(),
+        "hi",
+        "the split reply is ignored, the keys after it arrive"
+    );
+}

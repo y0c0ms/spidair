@@ -58,6 +58,9 @@ pub(super) struct Folders {
     look: fn(&Path) -> Option<bool>,
     tx: Sender<(PathBuf, Option<bool>)>,
     rx: Receiver<(PathBuf, Option<bool>)>,
+    /// In tests: answer in `ask` itself, without a thread or the glance, so a busy machine cannot leave a root unanswered.
+    #[cfg(test)]
+    instant: bool,
 }
 
 impl Default for Folders {
@@ -75,12 +78,48 @@ impl Folders {
             look,
             tx,
             rx,
+            #[cfg(test)]
+            instant: false,
         }
+    }
+
+    /// Folders answered at once in `ask`, on the caller's thread; for tests whose roots must not depend on how busy the
+    /// machine is.
+    #[cfg(test)]
+    pub(super) fn instant(look: fn(&Path) -> Option<bool>) -> Self {
+        let mut folders = Self::asking(look);
+        folders.instant = true;
+        folders
+    }
+
+    /// Takes `path`'s answer now, unless a question about it is still out.
+    #[cfg(test)]
+    fn answer_at_once(&mut self, path: &Path) {
+        if self.known.get(path).is_some_and(|known| known.asked.is_some()) {
+            return;
+        }
+        let answer = (self.look)(path);
+        let silent = answer.is_none();
+        self.known.insert(
+            path.to_path_buf(),
+            Known {
+                is_dir: answer,
+                asked: None,
+                silent,
+            },
+        );
     }
 
     /// Asks about every folder of `paths` again and waits [`GLANCE`] for the answers. One that still owes its last answer is
     /// not asked twice.
     pub(super) fn ask<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        #[cfg(test)]
+        if self.instant {
+            for path in paths {
+                self.answer_at_once(path);
+            }
+            return;
+        }
         let now = Instant::now();
         for path in paths {
             let known = self.known.entry(path.to_path_buf()).or_default();

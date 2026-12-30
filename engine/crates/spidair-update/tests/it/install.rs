@@ -149,6 +149,100 @@ async fn installs_a_verified_release_and_rolls_back() {
     assert_eq!(layout.previous().unwrap(), Some(fixture.version));
 }
 
+/// A version that is already on disk (the rollback target, or one another session installed) is made active again
+/// after its preflight, with nothing downloaded: updating forward from a rollback works.
+#[tokio::test]
+async fn an_installed_version_is_activated_again_without_download() {
+    let fixture = Fixture::new("0.1.1", "Release notes for 0.1.1");
+    let server = fixture
+        .serve(&fixture.archive, &fixture.manifest, &fixture.signature)
+        .await;
+    let client = client(&server, None);
+    let trust = fixture.trust();
+    let (_home, layout) = home();
+    let current = Version::new(0, 1, 0);
+    install(&client, &layout, &trust, None, &current).await.unwrap();
+    assert_eq!(rollback(&layout).unwrap(), (fixture.version.clone(), current.clone()));
+    let downloads = |requests: &[wiremock::Request]| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().starts_with("/download/"))
+            .count()
+    };
+    let before = downloads(&server.received_requests().await.unwrap());
+
+    let outcome = install(&client, &layout, &trust, None, &current).await.unwrap();
+    assert_eq!(outcome.version, fixture.version);
+    assert!(!outcome.replaced_broken, "the copy on disk passed its preflight");
+    assert_eq!(layout.current().unwrap(), Some(fixture.version.clone()));
+    assert_eq!(layout.previous().unwrap(), Some(current));
+    let after = downloads(&server.received_requests().await.unwrap());
+    assert_eq!(after, before, "nothing was downloaded: the binary on disk was used");
+}
+
+/// A copy of the version that is on disk broken (a cut binary, a wrong file) fails its preflight: it is replaced by the
+/// verified download and installed.
+#[tokio::test]
+async fn a_broken_copy_on_disk_is_replaced_by_the_download() {
+    let fixture = Fixture::new("0.1.1", "");
+    let server = fixture
+        .serve(&fixture.archive, &fixture.manifest, &fixture.signature)
+        .await;
+    let client = client(&server, None);
+    let (_home, layout) = home();
+    std::fs::create_dir_all(layout.version_dir(&fixture.version)).unwrap();
+    std::fs::write(layout.binary(&fixture.version), "not a binary").unwrap();
+    let outcome = install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
+        .await
+        .unwrap();
+    assert_eq!(outcome.version, fixture.version);
+    assert!(
+        outcome.replaced_broken,
+        "the broken copy on disk was replaced by the download"
+    );
+    assert_eq!(layout.current().unwrap(), Some(fixture.version.clone()));
+    let output = std::process::Command::new(layout.binary(&fixture.version))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+}
+
+/// When the archive of the version that would replace a broken copy is itself bad, nothing is changed: the old
+/// version stays active and the directory on disk is left as it was.
+#[tokio::test]
+async fn a_bad_archive_leaves_a_broken_copy_on_disk_alone() {
+    let fixture = Fixture::new("0.1.1", "");
+    // The archive reports another version, so its preflight fails.
+    let wrong = super::server::engine_script("0.2.0", "deadbeef");
+    let archive = tar_gz("spidair", wrong.as_bytes());
+    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
+    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
+    let server = fixture.serve(&archive, &manifest, &signature).await;
+    let client = client(&server, None);
+    let (_home, layout) = home();
+    std::fs::create_dir_all(layout.version_dir(&fixture.version)).unwrap();
+    std::fs::write(layout.binary(&fixture.version), "not a binary").unwrap();
+    let current = Version::new(0, 1, 0);
+    assert!(
+        install(&client, &layout, &fixture.trust(), None, &current)
+            .await
+            .is_err()
+    );
+    assert_eq!(layout.current().unwrap(), Some(current), "the old version stays active");
+    assert_eq!(
+        std::fs::read_to_string(layout.binary(&fixture.version)).unwrap(),
+        "not a binary",
+        "the directory on disk is left as it was"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(layout.versions())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(leftovers.is_empty(), "no staging left: {leftovers:?}");
+}
+
 #[tokio::test]
 async fn an_archive_with_the_pdf_helper_installs_the_helper_beside_the_engine() {
     let fixture = Fixture::new("0.1.1", "");

@@ -315,7 +315,7 @@ fn a_push_without_a_configured_remote_takes_origin_else_the_first() {
         remotes: vec![remote("fork"), remote("origin")],
     };
     assert_eq!(all.local[0].push_remote, None, "`.` is this repository");
-    assert!(all.local[0].tracks);
+    assert_eq!(all.local[0].upstream_remote.as_deref(), Some("."));
     assert_eq!(all.push_remote("here"), "origin");
     all.remotes.pop();
     assert_eq!(all.push_remote("here"), "fork");

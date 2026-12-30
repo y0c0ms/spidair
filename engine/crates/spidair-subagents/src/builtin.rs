@@ -51,7 +51,7 @@ pub const FILES: &[(&str, &str)] = &[
 const DELEGATE: &str = include_str!("../builtin-agents/delegate.md");
 
 /// Why an agent that runs an external CLI is not offered.
-const NO_EXTERNAL_CLI: &str =
+pub(crate) const NO_EXTERNAL_CLI: &str =
     "runner.type external-cli: the engine has no Claude Code, Codex or Cursor CLI adapter, so the agent cannot run";
 
 /// The engine's own team agents (`config/agents`, the manager, lead and worker of a swarm). A checkout reads them from its

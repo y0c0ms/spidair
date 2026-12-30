@@ -612,6 +612,11 @@ impl SubagentTool {
                 "give a spawn's model as model (a marked model) or as unlisted_model, not both",
             ));
         }
+        if args.budget.is_some() && (args.tasks.is_some() || args.chain.is_some()) {
+            return Err(done_err(
+                "budget is per step with tasks or chain: give each step its own budget, not one at the top level",
+            ));
+        }
         let req = |s: Step| Spawn {
             unlisted: s.model.is_none() && s.unlisted_model.is_some(),
             req: LaunchRequest {
@@ -1006,7 +1011,7 @@ impl Tool for SubagentTool {
             "properties": {
                 "agent": {"type": "string"},
                 "task": {"type": "string", "description": "{previous} is replaced by the previous step's result"},
-                "model": model, "unlisted_model": unlisted, "thinking": thinking
+                "model": model, "unlisted_model": unlisted, "thinking": thinking, "budget": budget_property()
             },
             "required": ["task", "thinking"],
             "anyOf": names_model
@@ -1172,30 +1177,42 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
     out
 }
 
-/// Ends the watch of [`suspend_on`] when the call is over.
-struct Over(CancelToken);
+/// Ends the watch of [`suspend_on`] when a call that nobody cancelled is over. A cancelled call's watch stays: the agent
+/// drops such a call after half a second, maybe before the watch has had its turn.
+struct Over {
+    cancel: CancelToken,
+    done: CancelToken,
+}
 
 impl Drop for Over {
     fn drop(&mut self) {
-        self.0.cancel();
+        if !self.cancel.is_cancelled() {
+            self.done.cancel();
+        }
     }
 }
 
 /// Suspends the runs `launched` and those in `ids` once `cancel` fires, unless the returned guard is dropped before that.
 fn suspend_on(cancel: &CancelToken, runner: &Arc<Runner>, launched: Vec<RunId>, ids: &Arc<Mutex<Vec<RunId>>>) -> Over {
-    let over = CancelToken::new();
-    let (cancel, runner, ids, done) = (cancel.clone(), Arc::clone(runner), Arc::clone(ids), over.clone());
+    let done = CancelToken::new();
+    let over = Over {
+        cancel: cancel.clone(),
+        done: done.clone(),
+    };
+    let (cancel, runner, ids) = (cancel.clone(), Arc::clone(runner), Arc::clone(ids));
     tokio::spawn(async move {
+        // `done` first: the agent cancels a job's token when the job ends, so both are often set by the time this runs
+        // on a busy machine, and a call that ended on its own must leave its paused runs alone.
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {}
             () = done.cancelled() => return,
+            () = cancel.cancelled() => {}
         }
         let mut runs = launched;
         runs.extend(lock(&ids).iter().cloned());
         runner.suspend_all(runs).await;
     });
-    Over(over)
+    over
 }
 
 /// The segment of `id`; when `cancel` fires first, the run is suspended or its turn interrupted (see [`OnAbort`]).
@@ -3052,6 +3069,34 @@ mod tests {
         assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
     }
 
+    /// Cancelling the job of a reply interrupts the turn the reply started, and the child stays for the next reply. Only the
+    /// runs of a spawn are suspended, as at the engine's exit.
+    #[tokio::test]
+    async fn cancelling_the_job_of_a_reply_interrupts_its_turn_and_suspends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = r.registry().snapshot()[0].id.clone();
+        let reply = json!({"action": "reply", "id": id, "message": "slow", "async": true});
+        let ToolOutcome::Pending(job) = call(&tool, reply, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let mut rx = r.registry().subscribe();
+        let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        job.cancel.cancel();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+        assert!(!text(&out).contains("engine exit"), "{}", text(&out));
+        r.stop_all().await;
+    }
+
     /// The turn's cancel does not reach a spawn's job: the run keeps working.
     #[tokio::test]
     async fn an_abort_of_the_call_leaves_its_runs_running() {
@@ -3778,6 +3823,70 @@ mod tests {
         );
     }
 
+    /// The same when the end of the call and the cancel of its ended job both come before the watch has had a turn, as on
+    /// a machine with one CPU. The run was suspended then: its child killed, the question never answered.
+    #[tokio::test]
+    async fn a_cancel_that_overtakes_the_watch_of_an_ended_call_suspends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let launch = LaunchRequest {
+            agent: None,
+            task: "ask".into(),
+            cwd: dir.path().into(),
+            worktree: false,
+            model: None,
+            thinking: None,
+            budget: None,
+        };
+        let id = r.launch(launch).unwrap();
+        let out = next(&r, &id).await;
+        assert_eq!(waiting_id(&out), id);
+        let child = r.registry().get(&id).unwrap().pid;
+        let (cancel, ids) = (CancelToken::new(), Arc::new(Mutex::new(Vec::new())));
+        // No await between the end of the call and the cancel: the watch sees both at its first turn.
+        drop(suspend_on(&cancel, &r, vec![id.clone()], &ids));
+        cancel.cancel();
+        // This runtime has one thread: whatever the cancel started gets its turn here.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        r.reply(&id, "left").await.unwrap();
+        let answered = tokio::time::timeout(LONG, r.wait(&id)).await.unwrap().unwrap();
+        assert_eq!(answered.text, "done: left");
+        assert_eq!(
+            r.registry().get(&id).unwrap().pid,
+            child,
+            "the child that asked got the answer"
+        );
+    }
+
+    /// A call the agent drops after it was cancelled, before the watch had a turn, still has its runs suspended.
+    #[tokio::test]
+    async fn a_cancelled_call_that_is_dropped_before_the_watch_has_a_turn_suspends_its_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let launch = LaunchRequest {
+            agent: None,
+            task: "ask".into(),
+            cwd: dir.path().into(),
+            worktree: false,
+            model: None,
+            thinking: None,
+            budget: None,
+        };
+        let id = r.launch(launch).unwrap();
+        next(&r, &id).await;
+        let (cancel, ids) = (CancelToken::new(), Arc::new(Mutex::new(Vec::new())));
+        let over = suspend_on(&cancel, &r, vec![id.clone()], &ids);
+        cancel.cancel();
+        drop(over);
+        let begun = std::time::Instant::now();
+        while r.registry().get(&id).unwrap().status != RunStatus::Interrupted {
+            assert!(begun.elapsed() < LONG, "the run was not suspended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn next(r: &Runner, id: &str) -> ToolOutput {
         tokio::time::timeout(LONG, next_result(r, id)).await.unwrap()
     }
@@ -3816,3 +3925,7 @@ mod progress_tests;
 #[cfg(test)]
 #[path = "tool/delivery_tests.rs"]
 mod delivery_tests;
+
+#[cfg(test)]
+#[path = "tool/budget_args_tests.rs"]
+mod budget_args_tests;

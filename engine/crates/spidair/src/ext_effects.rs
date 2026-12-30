@@ -13,6 +13,9 @@ use spidair_proctree::ProcessTree;
 
 /// The longest the agent waits for one process, whatever the effect asks for.
 const MAX_WAIT_MS: u64 = 2000;
+/// How long a failed process's stderr is waited for after it exits: a descendant that inherited the pipe must not hold
+/// the error back for ever.
+const STDERR_DRAIN: Duration = Duration::from_millis(500);
 /// How often the child is polled for its exit.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -38,14 +41,16 @@ pub(crate) fn run_process(
     // The child's tree: a timeout ends the processes it started too (on Windows `cmd` leaves its `ping` running, which
     // holds the pipes open).
     let mut tree = ProcessTree::assign(Some(child.id()));
-    // Read on a thread: the pipe must drain while the child runs, or a chatty child would block on a full pipe.
+    // Read on a thread: the pipe must drain while the child runs, or a chatty child would block on a full pipe. The text
+    // comes back on a channel so a descendant holding the pipe cannot make the error wait without limit.
     let stderr = child.stderr.take();
-    let reader = thread::spawn(move || {
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = stderr {
             pipe.read_to_end(&mut bytes).ok();
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        let _ = stderr_tx.send(spidair_proctree::output::decode(&bytes));
     });
     let limit = Duration::from_millis(timeout_ms.min(MAX_WAIT_MS));
     let started = Instant::now();
@@ -57,7 +62,7 @@ pub(crate) fn run_process(
                     return Ok(());
                 }
                 let code = status.code().map_or_else(|| status.to_string(), |c| c.to_string());
-                let stderr = reader.join().unwrap_or_default();
+                let stderr = stderr_rx.recv_timeout(STDERR_DRAIN).unwrap_or_default();
                 let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
                 return Err(if stderr.is_empty() {
                     format!("exit status {code}")
@@ -67,13 +72,11 @@ pub(crate) fn run_process(
             }
             Ok(None) if started.elapsed() < limit => thread::sleep(POLL),
             Ok(None) => {
-                tree.kill();
-                stop(&mut child);
+                end_tree(&mut child, &tree);
                 return Err(format!("timed out after {} ms", limit.as_millis()));
             }
             Err(e) => {
-                tree.kill();
-                stop(&mut child);
+                end_tree(&mut child, &tree);
                 return Err(format!("cannot wait for {program}: {e}"));
             }
         }
@@ -92,6 +95,20 @@ pub(crate) fn failure_log_line(extension: &str, program: &str, args: &[String], 
 fn stop(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Ends the child and the descendants it started, including ones in a session of their own (a bash command uses
+/// `setsid`): the tree is read while the child still lives, then killed as a tree and as a process group.
+fn end_tree(child: &mut std::process::Child, tree: &ProcessTree) {
+    #[cfg(unix)]
+    {
+        let descendants = spidair_proctree::tree_pids(child.id());
+        tree.kill();
+        spidair_proctree::kill(&descendants);
+    }
+    #[cfg(not(unix))]
+    tree.kill();
+    stop(child);
 }
 
 /// Notes that are shown once per process: [`Notes::first`] is true the first time a key is seen.
@@ -407,5 +424,42 @@ mod tests {
             lines.iter().any(|l| l.ends_with("not applied: send_user_message")),
             "{lines:?}"
         );
+    }
+
+    /// A failed child whose background descendant keeps stderr open does not hold the error back: the exit is reported
+    /// within the short drain.
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_holding_stderr_does_not_hold_back_a_failed_exit() {
+        let started = Instant::now();
+        let args = vec!["-c".to_owned(), "sleep 30 & exit 1".to_owned()];
+        let err = run_process("/bin/sh", &args, &BTreeMap::new(), 2000).unwrap_err();
+        assert!(err.starts_with("exit status 1"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// A timeout ends a descendant that started a session of its own (as a bash command does with setsid).
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_ends_a_descendant_in_its_own_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let script = format!("setsid sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let err = run_process("/bin/sh", &["-c".to_owned(), script], &BTreeMap::new(), 300).unwrap_err();
+        assert_eq!(err, "timed out after 300 ms");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("pid written")
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while spidair_proctree::pid_alive(pid) && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        let alive = spidair_proctree::pid_alive(pid);
+        if alive {
+            spidair_proctree::kill(&[pid]);
+        }
+        assert!(!alive, "the setsid descendant {pid} is gone");
     }
 }

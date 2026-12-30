@@ -28,6 +28,9 @@ fn event() -> impl Strategy<Value = Event> {
         }),
         (text(), text()).prop_map(|(event, name)| Event::Device { event, name }),
         (text(), text()).prop_map(|(kind, detail)| Event::Error { kind, detail }),
+        (any::<u8>(), any::<u64>()).prop_map(|(level, ms)| Event::Dictation {
+            event: Box::new(Event::Level { level, ms }),
+        }),
     ]
 }
 
@@ -39,6 +42,9 @@ fn command() -> impl Strategy<Value = Command> {
         any::<bool>().prop_map(|on| Command::Gate { on }),
         any::<bool>().prop_map(|down| Command::Ptt { down }),
         any::<bool>().prop_map(|on| Command::Mute { on }),
+        Just(Command::Discard),
+        any::<bool>().prop_map(|down| Command::Dictate { down }),
+        any::<bool>().prop_map(|on| Command::Hold { on }),
         Just(Command::RigSuspend),
         Just(Command::Close),
         (text(), any::<u32>()).prop_map(|(mode, silence_ms)| Command::Open(Open {
@@ -57,6 +63,8 @@ fn command() -> impl Strategy<Value = Command> {
             tts_url: None,
             barge_in: None,
             barge_in_without_canceller: None,
+            ignore_other_audio: None,
+            phrase_dir: None,
         })),
     ]
 }

@@ -165,10 +165,11 @@ async fn overflow_retry(agent: &Agent, message: &AssistantMessage, cancel: &Canc
     if !is_context_overflow(message, window) {
         return None;
     }
-    if agent.with(|st| std::mem::replace(&mut st.overflow_retried, true)) {
+    if agent.with(|st| st.overflow_retried) {
         return None;
     }
     let replaced = agent.overflow_compact(cancel).await?;
+    agent.with(|st| st.overflow_retried = true);
     Some(Message::Custom(CustomMessage {
         custom_type: OVERFLOW_NOTICE_TYPE.to_owned(),
         content: UserContent::Text(format!("context full: compacted {replaced} entries and retried")),
@@ -287,7 +288,16 @@ fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
 ///
 /// The level is chosen and fixed as one step: a level set while the hooks map the one before is taken instead of it, so a
 /// change that was accepted (see [`Agent::change_thinking`]) is in the request, or is told that it came too late.
+///
+/// Thinking is not turned on or off between the calls of a tool loop: the API refuses a request with thinking whose last
+/// answer has a tool call and no thinking. Such a change waits for the first request after the loop.
 fn request_effort(agent: &Agent) -> ThinkingLevel {
+    let level = fixed_effort(agent);
+    agent.with(|st| effort::loop_effort(&st.cfg.model, &st.messages, level).unwrap_or(level))
+}
+
+/// [`request_effort`] without the tool loop in hand.
+fn fixed_effort(agent: &Agent) -> ThinkingLevel {
     loop {
         let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
             (
@@ -725,8 +735,9 @@ fn refusal(call: &ToolCall, known: bool, truncated: bool, cancel: &CancelToken) 
     }
 }
 
-/// The hook's checks of a call that may run: `gate` (cut short by the run's abort), then `before_call`.
-async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelToken) -> Option<String> {
+/// The hook's checks of a call that may run: `gate` (cut short by the run's abort), then `before_call`. The refusal, or
+/// `None` when the call may run. Auto-verify asks it too, so its command passes exactly what a bash call passes.
+pub async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelToken) -> Option<String> {
     let gated = tokio::select! {
         biased;
         () = cancel.cancelled() => Some("Operation aborted".to_owned()),

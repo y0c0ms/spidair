@@ -45,6 +45,24 @@ pub type ChildHook = Arc<dyn Fn(&AgentDef) -> BoxFuture<'static, ChildSetup> + S
 /// Receives what the runs report to their owner's inbox (see [`Report`]): the run id, its agent's name and the report.
 pub type InboxSink = Arc<dyn Fn(&str, &str, &Report) + Send + Sync>;
 
+/// A report that waits for its session (see `Runner::report`).
+struct HeldReport {
+    session: String,
+    run: String,
+    agent: String,
+    report: Report,
+}
+
+/// The most reports held for one session that is never opened: the oldest of that session go first.
+const HELD_PER_SESSION: usize = 256;
+
+/// Where a run's report goes: the inbox sink, and the session it was set for.
+#[derive(Clone)]
+struct InboxSlot {
+    session: Option<String>,
+    sink: InboxSink,
+}
+
 /// What to run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRequest {
@@ -407,7 +425,9 @@ pub struct Runner {
     /// adopted.
     restarted: bool,
     child_hook: Option<ChildHook>,
-    inbox: Mutex<Option<InboxSink>>,
+    inbox: Mutex<Option<InboxSlot>>,
+    /// Reports of runs whose session is not open, with that session: they go to its inbox when it is opened again.
+    held_reports: Mutex<Vec<HeldReport>>,
     /// In a fixed order: a race test's schedule decides everything else.
     runs: Mutex<BTreeMap<RunId, Arc<Run>>>,
     /// See [`Runner::granting`].
@@ -474,6 +494,7 @@ impl Runner {
             parent,
             child_hook,
             inbox: Mutex::new(None),
+            held_reports: Mutex::new(Vec::new()),
             runs: Mutex::new(BTreeMap::new()),
             grants: Mutex::new(()),
         });
@@ -485,9 +506,33 @@ impl Runner {
         runner
     }
 
-    /// Sets where the runs' reports go (`None`: nowhere). The owner sets it with its session (see `set_runs_session`).
+    /// Sets where the runs' reports go (`None`: nowhere), for the session open now. The owner sets it with its session
+    /// (see `set_runs_session`): what runs of that session reported while another was open goes to it now, and a report
+    /// that comes between [`Runner::set_session`] and this call waits for this sink instead of going to the old one.
     pub fn set_inbox(&self, sink: Option<InboxSink>) {
-        *self.inbox.lock().unwrap_or_else(PoisonError::into_inner) = sink;
+        let open = self.registry.open_session();
+        let slot = sink.clone().map(|sink| InboxSlot {
+            session: open.clone(),
+            sink,
+        });
+        self.inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&slot);
+        let Some(sink) = sink else {
+            return;
+        };
+        let due: Vec<HeldReport> = {
+            let mut held = self.held_reports.lock().unwrap_or_else(PoisonError::into_inner);
+            let (due, later) = std::mem::take(&mut *held)
+                .into_iter()
+                .partition(|held| open.as_ref() == Some(&held.session));
+            *held = later;
+            due
+        };
+        for held in due {
+            sink(&held.run, &held.agent, &held.report);
+        }
     }
 
     /// The run registry.
@@ -924,8 +969,7 @@ impl Runner {
         // A run that never started makes its worktree now, as its first start would (see `start`). The worktree of one that
         // did was unlocked when it ended: it is locked again, so no pruning removes it under the new child.
         let (cwd, wt) = if fresh {
-            self.prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
-                .await?
+            self.fresh_place(id, &node).await?
         } else {
             if let Some(info) = &node.worktree {
                 let _ = worktree::relock(info, id).await;
@@ -944,6 +988,21 @@ impl Runner {
         let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
         spawn(async move { this.pump(&run, &id, round, child, rx).await });
         Ok(true)
+    }
+
+    /// Where a fresh revival works: the worktree the run already made when its folder exists (a run that failed after the
+    /// worktree was made has no session file, so it is fresh too), else a new worktree as its first start would make.
+    async fn fresh_place(&self, id: &str, node: &RunNode) -> Result<(PathBuf, Option<WorktreeInfo>)> {
+        if let Some(info) = node
+            .worktree
+            .clone()
+            .filter(|info| worktree::dir_in(info, &node.cwd).is_dir())
+        {
+            let _ = worktree::relock(&info, id).await;
+            return Ok((worktree::dir_in(&info, &node.cwd), Some(info)));
+        }
+        self.prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
+            .await
     }
 
     /// What a revived run is sent for the reply `text`, and whether that is its first start: a run that never had a child has no
@@ -1125,12 +1184,17 @@ impl Runner {
         let node = self
             .registry
             .get(id)
-            .filter(|n| n.status == RunStatus::Interrupted)
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    RunStatus::Interrupted | RunStatus::Done | RunStatus::Failed | RunStatus::Stopped
+                )
+            })
             .ok_or_else(|| Error::UnknownRun(id.into()))?;
         let def = agents::find(&self.agents, &node.agent)?.clone();
         let end = Segment {
             id: id.to_owned(),
-            status: RunStatus::Interrupted,
+            status: node.status,
             text: node.activity,
         };
         let run = Arc::new(Run::new(def, node.model, node.thinking, Some(end)));
@@ -1274,15 +1338,20 @@ impl Runner {
         child: Arc<Child>,
         mut rx: mpsc::UnboundedReceiver<ChildEvent>,
     ) {
-        let deadline = self.timeout.map(|t| Instant::now() + t);
+        let mut timeout = RunningTimeout::new(self.timeout);
         let mut segment = run.segment.subscribe();
         loop {
+            let paused = self
+                .registry
+                .get(id)
+                .is_some_and(|n| matches!(n.status, RunStatus::Waiting | RunStatus::Interrupted));
+            let deadline = timeout.next_deadline(paused);
             // In this order, so that what a race test finds depends on its schedule only, and no flood of events holds up an end.
             let event = tokio::select! {
                 biased;
                 () = ended(&mut segment) => return,
                 () = expiry(deadline) => {
-                    let minutes = self.timeout.unwrap_or_default().as_secs() / 60;
+                    let minutes = timeout.minutes();
                     return self.halt(run, id, Some(round), &format!("timed out after {minutes} min")).await;
                 }
                 event = rx.recv() => event,
@@ -1318,12 +1387,40 @@ impl Runner {
         }
     }
 
-    /// Hands a child's report to the inbox sink, if one is set.
+    /// Hands a child's report to the inbox sink of the session it belongs to, if that sink is set; else holds it for
+    /// that session. A sink set for another session (between a switch's two calls) is not used for it.
     fn report(&self, id: &str, agent: &str, report: &Report) {
-        let sink = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(sink) = sink {
-            sink(id, agent, report);
-        }
+        // Written now, a question of a session that is not open would show up in another conversation's inbox.
+        let target = self
+            .registry
+            .run_session(id)
+            .flatten()
+            .or_else(|| self.registry.open_session());
+        let slot = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(slot) = slot.filter(|slot| slot.session == target) else {
+            let Some(session) = target else {
+                return;
+            };
+            let held = HeldReport {
+                session,
+                run: id.to_owned(),
+                agent: agent.to_owned(),
+                report: report.clone(),
+            };
+            let mut reports = self.held_reports.lock().unwrap_or_else(PoisonError::into_inner);
+            if reports.iter().filter(|other| other.session == held.session).count() >= HELD_PER_SESSION
+                && let Some(oldest) = reports.iter().position(|other| other.session == held.session)
+            {
+                let dropped = reports.remove(oldest);
+                spidair_types::log_line(&format!(
+                    "subagent report of run {} ({}) dropped for session {}: more than {HELD_PER_SESSION} reports wait for a session that has not been opened (a question may be lost)",
+                    dropped.run, dropped.agent, dropped.session
+                ));
+            }
+            reports.push(held);
+            return;
+        };
+        (slot.sink)(id, agent, report);
     }
 
     /// Ends the segment for an idle child: question, interruption, error or final report.
@@ -1551,6 +1648,48 @@ async fn ended(segment: &mut watch::Receiver<Option<Segment>>) {
         .await;
 }
 
+/// The work timeout of a run's pump: counts the time the child works, not the time the run waits for an answer (Waiting
+/// or Interrupted).
+struct RunningTimeout {
+    total: Option<Duration>,
+    left: Option<Duration>,
+    paused: bool,
+    since: Instant,
+}
+
+impl RunningTimeout {
+    fn new(total: Option<Duration>) -> Self {
+        Self {
+            total,
+            left: total,
+            paused: false,
+            since: Instant::now(),
+        }
+    }
+
+    /// Records the start of one pass of the pump: adds the time since the last pass to what is used while the run was
+    /// not paused, then returns when the timeout runs out (`None` while paused or without a timeout).
+    fn next_deadline(&mut self, paused: bool) -> Option<Instant> {
+        if !self.paused
+            && let Some(left) = self.left.as_mut()
+        {
+            *left = left.saturating_sub(self.since.elapsed());
+        }
+        self.paused = paused;
+        self.since = Instant::now();
+        if paused {
+            None
+        } else {
+            self.left.map(|left| self.since + left)
+        }
+    }
+
+    /// The timeout as whole minutes, for the message of a run timed out.
+    fn minutes(&self) -> u64 {
+        self.total.unwrap_or_default().as_secs() / 60
+    }
+}
+
 /// Sleeps until `deadline`, forever without one.
 async fn expiry(deadline: Option<Instant>) {
     match deadline {
@@ -1567,6 +1706,13 @@ mod race;
 mod ending_tests;
 #[cfg(test)]
 mod held_tests;
+
+#[cfg(test)]
+#[path = "runner/revive_worktree_tests.rs"]
+mod revive_worktree_tests;
+#[cfg(test)]
+#[path = "runner/timeout_tests.rs"]
+mod timeout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1924,6 +2070,79 @@ mod tests {
             ),
         ];
         assert_eq!(seen, want);
+    }
+
+    /// The sink records into the session open now. What a run of another session says waits for that session.
+    #[tokio::test]
+    async fn a_report_of_a_run_of_another_session_waits_until_that_session_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        let (one, two) = (Arc::default(), Arc::default());
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        let id = r.launch(req("report", dir.path())).unwrap();
+        // The operator opens another session before the child has said anything.
+        r.set_session(Some("two"));
+        r.set_inbox(Some(sink(&two)));
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(two.lock().unwrap().is_empty(), "nothing of it in the other session");
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), 3, "two milestones and the question");
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), 3, "told once");
+    }
+
+    /// A report of a run of the session opened now does not reach the inbox of the session before when it comes
+    /// between `set_session` and `set_inbox`.
+    #[tokio::test]
+    async fn a_report_of_the_new_session_does_not_reach_the_old_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        let (one, two) = (Arc::default(), Arc::default());
+        r.set_session(Some("one"));
+        r.set_inbox(Some(sink(&one)));
+        // The session switched; its sink is set a moment later.
+        r.set_session(Some("two"));
+        let id = r.launch(req("report", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(one.lock().unwrap().is_empty(), "a report of two went to one");
+        r.set_inbox(Some(sink(&two)));
+        assert_eq!(two.lock().unwrap().len(), 3, "two milestones and the question");
+    }
+
+    /// Reports held for a session that is never opened are capped: the oldest of that session go first and are
+    /// named in the log.
+    #[tokio::test]
+    async fn held_reports_are_capped_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        r.set_session(Some("one"));
+        for i in 0..=HELD_PER_SESSION {
+            r.report(
+                "run-1",
+                "worker",
+                &Report::Progress {
+                    text: format!("{i}"),
+                    track: None,
+                },
+            );
+        }
+        let one = Arc::default();
+        let sink = |into: &Arc<Mutex<Vec<Report>>>| -> InboxSink {
+            let into = Arc::clone(into);
+            Arc::new(move |_: &str, _: &str, report: &Report| into.lock().unwrap().push(report.clone()))
+        };
+        r.set_inbox(Some(sink(&one)));
+        assert_eq!(one.lock().unwrap().len(), HELD_PER_SESSION);
     }
 
     #[tokio::test]
@@ -3598,5 +3817,26 @@ mod tests {
         r.reply(&id, "again").await.unwrap_err();
         assert_eq!(wait(&r, &id).await.status, RunStatus::Failed, "its old end is back");
         assert!(!any_worktree_locked(&repo));
+    }
+
+    /// A finished run whose result was not delivered before the engine died is delivered by the next process and can be
+    /// replied to there: the reply revives it from its session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_run_delivered_after_a_restart_can_be_replied_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        r.set_session(Some("s1"));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        r.registry().expect_delivery(std::slice::from_ref(&id), "job-1");
+        orphan_all_runs(&dir.path().join("runs"));
+        let later = runner(dir.path(), 4, None);
+        later.set_session(Some("s1"));
+        assert_eq!(later.registry().undelivered("s1").len(), 1, "the result is owed");
+        later.reply(&id, "next").await.unwrap();
+        let seg = wait(&later, &id).await;
+        assert_eq!(seg.status, RunStatus::Done, "{}", seg.text);
+        assert!(seg.text.contains("done: next"), "{}", seg.text);
     }
 }

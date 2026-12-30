@@ -21,8 +21,8 @@ const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 /// How long the shell may take to start and print a line. A PowerShell start on a loaded Windows runner took over 10 s
 /// (see `panel/side/jobs/shell_tests.rs`).
 const SHELL_WAIT: Duration = Duration::from_secs(60);
-/// How long a shell answer may take once the shell has been asked for a line while a job would hold it (the bug's wait:
-/// the job runs 30 s).
+/// How long the next answer may take, counted from the Ctrl+C on a job that runs 30 s: an interrupt that does nothing
+/// takes longer.
 const LINE_WAIT: Duration = Duration::from_secs(20);
 
 /// The line that asks the shell for `a * b` and the answer it prints. The typed line does not contain the answer, so the
@@ -92,9 +92,9 @@ fn wait_for_screen(app: &mut App, needle: &str, within: Duration) {
 /// An app whose Jobs tab is focused with its shell in `dir`, drawn once so the shell pane is on screen (the first
 /// `↑` selects the shell only when the pane is shown).
 fn app_with_shell(dir: &std::path::Path) -> App {
-    // The shell inherits this process's Ctrl+C ignore on Windows (the CI runner's test process has it): clear it first.
+    // The worst start on Windows: spidair ignores Ctrl+C (its starter did), and a child would inherit that.
     #[cfg(windows)]
-    spidair_testkit::console::allow_ctrl_c().expect("clear the inherited Ctrl+C ignore");
+    spidair_testkit::console::ignore_ctrl_c().expect("ignore Ctrl+C");
     let mut app = App::new(Theme::default());
     app.side.select("jobs");
     app.side.set_focused(true);
@@ -127,16 +127,72 @@ fn ctrl_c_reaches_the_focused_shell_and_interrupts_its_job() {
     focus_shell(&mut app);
     wait_for_shell(&mut app, 271, 828);
 
-    run_job_and_interrupt(&mut app);
+    let (line, answer) = product_line(314, 159);
+    interrupt_job(&mut app, JOB_LINE, &line, &answer);
 }
 
-/// A job runs in the focused shell, Ctrl+C interrupts it, and the next line answers well before the job's 30 s end.
-fn run_job_and_interrupt(app: &mut App) {
-    type_line(app, JOB_LINE);
+/// Every shell the Shell setting offers on Windows stops its job on Ctrl+C, a program of Windows (`ping`) as well as the
+/// shell's own `sleep`. PowerShell and cmd are on every Windows; Git Bash is checked where it is installed.
+#[cfg(windows)]
+#[test]
+fn ctrl_c_interrupts_the_job_of_cmd_powershell_and_git_bash() {
+    use crate::panel::side::jobs::shell_detect::{detected, shell_name};
+
+    const PING: &str = "ping -n 30 127.0.0.1";
+    let mut checked = Vec::new();
+    for program in &detected().choices {
+        let name = shell_name(program);
+        let (ready, jobs, next) = match name.as_str() {
+            "cmd" => (
+                "set /a 271*828",
+                vec![format!("set /a 111*3 & {PING} >nul")],
+                "set /a 314*159",
+            ),
+            "Windows PowerShell" | "PowerShell 7" => (
+                "echo (271*828)",
+                vec![JOB_LINE.to_owned(), format!("echo (111*3); {PING} | Out-Null")],
+                "echo (314*159)",
+            ),
+            "Git Bash" => (
+                "echo $((271*828))",
+                vec![
+                    "echo $((111*3)); sleep 30".to_owned(),
+                    format!("echo $((111*3)); {PING} >/dev/null"),
+                ],
+                "echo $((314*159))",
+            ),
+            _ => continue,
+        };
+        for job in jobs {
+            let dir = TempDir::new().expect("temp dir");
+            let mut app = app_with_shell(dir.path());
+            app.side
+                .view_mut::<JobsView>()
+                .expect("the jobs tab")
+                .set_shell_program(program.clone());
+            focus_shell(&mut app);
+            type_line(&mut app, ready);
+            wait_for_screen(&mut app, "224388", SHELL_WAIT);
+            let took = interrupt_job(&mut app, &job, next, "49926");
+            println!("{name}: {job:?} stopped, next answer {took:?} after ctrl+c");
+        }
+        checked.push(name);
+    }
+    for name in ["cmd", "Windows PowerShell"] {
+        assert!(checked.iter().any(|c| c == name), "{name} was not checked: {checked:?}");
+    }
+}
+
+/// `job` prints [`JOB_STARTED`] and then runs 30 s in the focused shell. Ctrl+C interrupts it: `line` typed after it is
+/// answered with `answer` well before the job's end. Returns the time from the Ctrl+C to the answer.
+fn interrupt_job(app: &mut App, job: &str, line: &str, answer: &str) -> Duration {
+    type_line(app, job);
     wait_for_screen(app, JOB_STARTED, SHELL_WAIT);
     // The answer prints before the job starts: a moment lets the job start before the interrupt.
     thread::sleep(Duration::from_millis(300));
     let before = pane_text(&screen(app));
+    // The clock starts at the interrupt: the waits below also end when the job ends by itself.
+    let interrupted = Instant::now();
     assert_eq!(
         press(app, KeyCode::Char('c'), CTRL),
         None,
@@ -144,9 +200,14 @@ fn run_job_and_interrupt(app: &mut App) {
     );
     assert!(!app.quit, "spidair keeps running after the shell's Ctrl+C");
     wait_for_shell_to_settle(app, &before);
-    let (line, answer) = product_line(314, 159);
-    type_line(app, &line);
-    wait_for_screen(app, &answer, LINE_WAIT);
+    type_line(app, line);
+    wait_for_screen(app, answer, SHELL_WAIT);
+    let took = interrupted.elapsed();
+    assert!(
+        took < LINE_WAIT,
+        "{job:?}: the next line was answered {took:?} after ctrl+c: the job was not interrupted"
+    );
+    took
 }
 
 /// The text of the shell pane: the right column of the screen (the pane and the rows under it), trailing blanks trimmed.

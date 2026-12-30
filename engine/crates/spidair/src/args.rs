@@ -175,6 +175,15 @@ pub(crate) enum Command {
     },
     /// Update spidair itself from a signed release (the terminal UI's `/update`), or roll one back.
     Update(UpdateArgs),
+    /// Set up this spidair as the installed one, from the files beside it: no download, no script, no admin rights.
+    ///
+    /// Unpack the release archive, open a terminal in that folder and run `./spidair install` (Windows: `.\spidair.exe
+    /// install`). It copies the programs to `~/.local/lib/spidair`, makes the `spidair` command in `~/.local/bin` and
+    /// keeps the version before for `spidair update --rollback`. Settings, keys and sessions are not touched. From then on
+    /// `spidair update` works. It does not check the files: compare the archive with `SHA384SUMS` of the release before
+    /// you unpack it.
+    #[command(verbatim_doc_comment)]
+    Install,
     /// The choices of a picker command (`/model`, `/thinking`, `/swarm`) as JSON, for a client that shows them instead
     /// of the picker. `--list` names the commands that need a choice when sent bare.
     Choices(ChoicesArgs),

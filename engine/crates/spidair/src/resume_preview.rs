@@ -181,7 +181,9 @@ fn text_of(content: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    collapse(&raw)
+    // The files the engine put behind the first prompt, and the voice note in front of spoken words, are not what was said.
+    let brief_off = spidair_compact::without_brief(&raw);
+    collapse(spidair_types::without_voice_note(&brief_off))
 }
 
 /// What a tool call was called with: its command or path, else the first string argument.
@@ -295,6 +297,12 @@ mod tests {
     }
 
     #[test]
+    fn the_files_sent_with_a_message_are_not_in_its_preview() {
+        let content = serde_json::json!([{"type": "text", "text": "fix the pool\n\n<workspace>\nREADME.md: hello\n</workspace>"}]);
+        assert_eq!(text_of(&content).as_deref(), Some("fix the pool"));
+    }
+
+    #[test]
     fn the_preview_keeps_only_the_newest_messages() {
         let dir = tempfile::tempdir().expect("dir");
         let lines: Vec<String> = (0..60).map(|i| user(&format!("u{i}"), &format!("m{i}"))).collect();
@@ -342,5 +350,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let err = read_session(&dir.path().join("gone.jsonl")).expect_err("missing");
         assert!(err.contains("gone.jsonl"), "{err}");
+    }
+
+    #[test]
+    fn a_spoken_message_shows_its_words_without_the_voice_note() {
+        let note = format!("{}\n\n[voice] check the pods", spidair_types::VOICE_NOTE);
+        let value = serde_json::json!({"message": {"role": "user", "content": [{"type": "text", "text": note}]}});
+        let entries = message_entries(&value, Some("user"));
+        assert_eq!(entries, vec![PreviewEntry::User("[voice] check the pods".to_owned())]);
     }
 }

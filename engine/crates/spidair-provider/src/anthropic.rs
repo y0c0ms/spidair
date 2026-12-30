@@ -231,7 +231,7 @@ fn build(
         betas.extend([MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA]);
     }
     let mut body = Value::Object(body);
-    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
+    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model, &req.messages);
     let mut http = request(req, &opts, &betas.join(","), secret, &body)?;
     http.cache = Some(ticket);
     http.origins = origins;
@@ -414,11 +414,10 @@ fn recorded_effort(req: &StreamRequest, a: &AssistantMessage) -> Option<Thinking
     if a.api != "anthropic-messages" || a.provider != req.model.provider {
         return None;
     }
-    a.thinking_level
-        .as_deref()?
-        .parse::<ThinkingLevel>()
-        .ok()
-        .filter(|level| *level != ThinkingLevel::Off)
+    let level = a.thinking_level.as_deref()?.parse::<ThinkingLevel>().ok()?;
+    // The level actually sent: one the model cannot take was clamped up when the body was built.
+    let level = clamp_level(&req.model, level);
+    (level != ThinkingLevel::Off).then_some(level)
 }
 
 /// The directive-only system turn that sets the effort of the reply after it (Pi's `insertThinkingLevelMessages`).
@@ -1407,6 +1406,42 @@ mod tests {
         assert!(
             !v.to_string().contains("[reasoning effort"),
             "no text directive on this model"
+        );
+    }
+
+    /// The level a reply was made at is the level sent: clamped when the model cannot take the asked one. A reply
+    /// recorded `off` on a model whose lowest level is `low` carries the `low` marker of the request that asked for it.
+    #[test]
+    fn a_reply_made_at_a_clamped_level_keeps_the_marker_of_the_level_sent() {
+        let auth = Auth::ApiKey(Secret("k".into()));
+        let mut model = mid_convo_model();
+        model.thinking_level_map = Some(
+            [("off".to_owned(), None), ("minimal".to_owned(), None)]
+                .into_iter()
+                .collect(),
+        );
+        let mut first = StreamRequest::new(model.clone());
+        first.thinking = ThinkingLevel::Off;
+        first.messages = vec![UserMessage::new("what is 2 + 2?").into()];
+        let (v1, _) = body(&first, &auth);
+        let final_marker = v1["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the effort marker");
+        assert_eq!(
+            final_marker["output_config"],
+            json!({"effort": "low"}),
+            "the clamped level was sent"
+        );
+        let mut second = first;
+        second.messages.push(answer_at(&model, "4", ThinkingLevel::Off));
+        second.messages.push(UserMessage::new("and 4 + 4?").into());
+        let (v2, _) = body(&second, &auth);
+        assert_eq!(
+            v2["messages"][1], final_marker,
+            "the answer made at the clamped level is marked with the level the request sent"
         );
     }
 

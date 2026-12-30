@@ -13,7 +13,11 @@ use filedescriptor::{poll, pollfd, POLLIN};
 
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
-use crate::event::{source::EventSource, sys::unix::parse::parse_event, InternalEvent};
+use crate::event::{
+    source::EventSource,
+    sys::unix::parse::{alt_underscore, parse_event},
+    InternalEvent,
+};
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
 /// Holds a prototypical Waker and a receiver we can wait on when doing select().
@@ -249,6 +253,11 @@ impl Parser {
             let more = idx + 1 < buffer.len() || more;
 
             self.buffer.push(*byte);
+            // `ESC _` followed by anything but `G` is Alt+`_`: keep that byte for the next event.
+            if self.buffer.len() == 3 && &self.buffer[..2] == b"\x1B_" && self.buffer[2] != b'G' {
+                self.internal_events.push_back(alt_underscore());
+                self.buffer.drain(..2);
+            }
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {

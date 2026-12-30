@@ -18,6 +18,9 @@ pub struct McpConfig {
     pub servers: BTreeMap<String, ServerSpec>,
     /// The servers whose entry says `"disabled": true`: they are listed, but no server starts and no tool is offered.
     pub disabled: BTreeSet<String>,
+    /// Entries that could not be read or understood, one message each (server name and reason; never a value). The
+    /// other servers are kept.
+    pub problems: Vec<String>,
 }
 
 /// How to reach one server.
@@ -47,6 +50,7 @@ impl fmt::Debug for McpConfig {
         f.debug_struct("McpConfig")
             .field("servers", &self.servers)
             .field("disabled", &self.disabled)
+            .field("problems", &self.problems)
             .finish()
     }
 }
@@ -133,6 +137,27 @@ fn entry_error(name: &str, err: &serde_json::Error) -> McpError {
     McpError::Config(format!("server {name}: {detail}"))
 }
 
+/// Adds one entry to `config`, or keeps the reason it could not be read in `problems` (the other entries stay).
+fn add_entry(config: &mut McpConfig, name: String, value: Value) {
+    let raw: RawEntry = match serde_json::from_value(value) {
+        Ok(raw) => raw,
+        Err(e) => {
+            config.problems.push(entry_error(&name, &e).to_string());
+            return;
+        }
+    };
+    let disabled = raw.disabled;
+    match ServerSpec::try_from(raw) {
+        Ok(spec) => {
+            if disabled {
+                config.disabled.insert(name.clone());
+            }
+            config.servers.insert(name, spec);
+        }
+        Err(m) => config.problems.push(format!("server {name}: {m}")),
+    }
+}
+
 impl McpConfig {
     /// Parses the text of an `mcp.json` file.
     pub fn parse(text: &str) -> Result<Self, McpError> {
@@ -146,12 +171,7 @@ impl McpConfig {
         };
         let mut config = Self::default();
         for (name, value) in entries {
-            let raw: RawEntry = serde_json::from_value(value).map_err(|e| entry_error(&name, &e))?;
-            if raw.disabled {
-                config.disabled.insert(name.clone());
-            }
-            let spec = ServerSpec::try_from(raw).map_err(|m| McpError::Config(format!("server {name}: {m}")))?;
-            config.servers.insert(name, spec);
+            add_entry(&mut config, name, value);
         }
         Ok(config)
     }
@@ -232,21 +252,31 @@ mod tests {
     }
 
     #[test]
-    fn both_or_neither_is_rejected_with_server_name() {
-        let both = McpConfig::parse(r#"{"mcpServers": {"bad": {"command": "a", "url": "b"}}}"#).unwrap_err();
+    fn both_or_neither_is_reported_with_server_name() {
+        let both = McpConfig::parse(r#"{"mcpServers": {"bad": {"command": "a", "url": "b"}}}"#).expect("parses");
+        assert!(both.servers.is_empty());
         assert!(
-            both.to_string().contains("bad") && both.to_string().contains("not both"),
-            "{both}"
+            both.problems
+                .iter()
+                .any(|p| p.contains("bad") && p.contains("not both")),
+            "{:?}",
+            both.problems
         );
-        let neither = McpConfig::parse(r#"{"mcpServers": {"empty": {}}}"#).unwrap_err();
-        assert!(neither.to_string().contains("empty"), "{neither}");
+        let neither = McpConfig::parse(r#"{"mcpServers": {"empty": {}}}"#).expect("parses");
+        assert!(neither.servers.is_empty());
+        assert!(
+            neither.problems.iter().any(|p| p.contains("empty")),
+            "{:?}",
+            neither.problems
+        );
     }
 
     #[test]
-    fn type_mismatch_is_rejected_without_value() {
-        let err = McpConfig::parse(r#"{"mcpServers": {"s": {"command": "a", "env": {"TOKEN": 12345}}}}"#)
-            .unwrap_err()
-            .to_string();
+    fn type_mismatch_is_reported_without_value() {
+        let cfg =
+            McpConfig::parse(r#"{"mcpServers": {"s": {"command": "a", "env": {"TOKEN": 12345}}}}"#).expect("parses");
+        assert!(cfg.servers.is_empty());
+        let err = cfg.problems.join("; ");
         assert!(err.contains("server s"), "{err}");
         assert!(!err.contains("12345"), "{err}");
     }
@@ -371,16 +401,18 @@ mod tests {
     /// The type and the entry contradict each other: guessing would start a command the user meant as a URL, or the reverse.
     #[test]
     fn a_type_that_contradicts_the_entry_is_refused() {
-        let error = |entry: &str| {
+        let problems = |entry: &str| {
             let text = format!(r#"{{"mcpServers": {{"s": {entry}}}}}"#);
-            McpConfig::parse(&text).unwrap_err().to_string()
+            let cfg = McpConfig::parse(&text).expect("parses");
+            assert!(cfg.servers.is_empty(), "{entry} is not a server");
+            cfg.problems.join("; ")
         };
-        let http = error(r#"{"type": "http", "command": "npx"}"#);
+        let http = problems(r#"{"type": "http", "command": "npx"}"#);
         assert!(
             http.ends_with("server s: type is http but the entry has command, not url"),
             "{http}"
         );
-        let stdio = error(r#"{"type": "stdio", "url": "https://h/mcp"}"#);
+        let stdio = problems(r#"{"type": "stdio", "url": "https://h/mcp"}"#);
         assert!(
             stdio.ends_with("server s: type is stdio but the entry has url, not command"),
             "{stdio}"
@@ -394,5 +426,31 @@ mod tests {
         std::fs::create_dir(&path).expect("mkdir");
         let err = McpConfig::load(&path).unwrap_err().to_string();
         assert!(err.contains("mcp.json"), "{err}");
+    }
+
+    #[test]
+    fn one_bad_entry_is_reported_and_the_good_servers_are_kept() {
+        let cfg = McpConfig::parse(
+            r#"{"mcpServers": {
+                "good": {"command": "npx"},
+                "number-env": {"command": "x", "env": {"PORT": 8080}},
+                "bad-type": {"type": "carrier-pigeon", "command": "x"},
+                "off-and-bad": {"command": "x", "env": {"PORT": 8080}, "disabled": true}
+            }}"#,
+        )
+        .expect("the file is valid JSON");
+        assert_eq!(cfg.servers.keys().map(String::as_str).collect::<Vec<_>>(), ["good"]);
+        assert_eq!(cfg.problems.len(), 3, "{:?}", cfg.problems);
+        for name in ["number-env", "bad-type", "off-and-bad"] {
+            assert!(
+                cfg.problems.iter().any(|problem| problem.contains(name)),
+                "{name}: {:?}",
+                cfg.problems
+            );
+        }
+        for problem in &cfg.problems {
+            assert!(!problem.contains("8080"), "a value is never echoed: {problem}");
+        }
+        assert!(cfg.disabled.is_empty(), "a bad entry is not kept anywhere");
     }
 }

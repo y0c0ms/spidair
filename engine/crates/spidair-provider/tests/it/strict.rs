@@ -6,7 +6,7 @@ use crate::common;
 
 use common::{Mock, Reply, collect, event, last, model};
 use serde_json::{Value, json};
-use spidair_provider::{Auth, CacheOptions, CacheStats, provider_with_cache};
+use spidair_provider::{Auth, BustCause, CacheOptions, CacheStats, provider_with_cache};
 use spidair_types::{
     ConstrainedSampling, ContentBlock, Secret, StopReason, StreamRequest, StrictMode, ToolCall, ToolDef, UserMessage,
 };
@@ -226,4 +226,59 @@ async fn a_rejected_then_resent_tool_call_round_trip_keeps_the_history() {
     let seen = mock.seen();
     assert_eq!(seen[0].body["messages"], seen[1].body["messages"]);
     assert_eq!(seen[0].body["messages"][1]["content"][0]["id"], "t1");
+}
+
+/// A request refused for its strict tools is rebuilt without them. Nothing was cached, so the replacement is compared
+/// with the request sent before it (here none): no bust is recorded, and the user and the agent are not told of one.
+#[tokio::test]
+async fn the_strict_fallback_is_not_a_cache_bust() {
+    let mut tool = prefer_tool("read");
+    tool.description = "x".repeat(20_000);
+    let mock = Mock::start(vec![limit_reply(), text_reply("ok")]).await;
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&told);
+    let options = CacheOptions {
+        notify: Some(std::sync::Arc::new(move |text: &str, _: BustCause| {
+            sink.lock().unwrap().push(text.to_owned());
+        })),
+        ..CacheOptions::default()
+    };
+    let stats = options.stats.clone();
+    let p = provider_with_cache(&model(ANTHROPIC, &mock.url), key(), options).unwrap();
+    let events = collect(p.as_ref(), request(&mock.url, "fallback-bust", vec![tool])).await;
+    assert_eq!(last(&events).0.text(), "ok");
+    assert_eq!(mock.seen().len(), 2);
+    assert_eq!(stats.totals().busts, 0);
+    assert_eq!(stats.totals().requests, 1);
+    assert_eq!(*told.lock().unwrap(), Vec::<String>::new(), "no bust is told");
+}
+
+/// Mid-session: a session whose tools went plain before (a model that cannot sample strictly) has a request saved
+/// to compare with. A later request of the same session on a strict-capable model (same model id and tools) is strict
+/// and refused, then rebuilt plain. The rebuilt request is compared with the plain request sent before it, not with
+/// the refused strict one: no bust.
+#[tokio::test]
+async fn a_strict_fallback_mid_session_is_compared_with_the_request_sent_before_it() {
+    let mut tool = prefer_tool("read");
+    tool.description = "x".repeat(20_000);
+    let mock = Mock::start(vec![text_reply("first"), limit_reply(), text_reply("ok")]).await;
+    let options = CacheOptions::default();
+    let stats = options.stats.clone();
+    let mut plain = model(ANTHROPIC, &mock.url);
+    plain.compat = None;
+    let before = provider_with_cache(&plain, key(), options.clone()).unwrap();
+    let mut plain_req = request(&mock.url, "mid-session", vec![tool.clone()]);
+    plain_req.model = plain.clone();
+    let first = collect(before.as_ref(), plain_req).await;
+    assert_eq!(last(&first).0.text(), "first");
+    assert_eq!(stats.totals().busts, 0);
+    let strict = provider_with_cache(&model(ANTHROPIC, &mock.url), key(), options).unwrap();
+    let events = collect(strict.as_ref(), request(&mock.url, "mid-session", vec![tool])).await;
+    assert_eq!(last(&events).0.text(), "ok");
+    assert_eq!(mock.seen().len(), 3, "one plain, one refused strict, one rebuilt plain");
+    assert_eq!(
+        stats.totals().busts,
+        0,
+        "the rebuilt plain request matches the plain request sent before it"
+    );
 }

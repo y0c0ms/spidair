@@ -19,11 +19,13 @@ use crate::panel::wheel::Wheel;
 use crate::theme::Theme;
 use ratatui::layout::Position;
 
-// A fixture's git call: the local user and the commit signature are set so commits work everywhere, and git's own
-// environment is dropped (a hook that sets GIT_DIR must not point a test at the live repository).
+// A fixture's git call: the local user and the commit signature are set so commits work everywhere, git's own
+// environment is dropped (a hook that sets GIT_DIR must not point a test at the live repository), and the machine's
+// line-end setting is not used: a global `core.autocrlf=true` (the Windows runners) would check a clone out CRLF and
+// then show it modified once the repository pins LF. A fixture that tests the CRLF notice sets it on the repository.
 pub(super) fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
-        .args(["-c", "commit.gpgsign=false"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")
@@ -45,6 +47,7 @@ pub(super) fn repo() -> tempfile::TempDir {
     git(dir.path(), &["init", "-q", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "test"]);
     git(dir.path(), &["config", "user.email", "test@example.com"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
     write(dir.path(), "a.txt", "a\nb\n");
     git(dir.path(), &["add", "-A"]);
     git(dir.path(), &["commit", "-q", "-m", "init"]);
@@ -62,6 +65,7 @@ pub(super) fn cloned_repo() -> (tempfile::TempDir, tempfile::TempDir) {
     git(dir.path(), &["clone", "-q", &from, "."]);
     git(dir.path(), &["config", "user.name", "test"]);
     git(dir.path(), &["config", "user.email", "test@example.com"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
     (origin, dir)
 }
 
@@ -119,7 +123,8 @@ fn branch(name: &str, current: bool, ahead: u32) -> Branch {
         ahead,
         behind: 0,
         push_remote: None,
-        tracks: false,
+        upstream_remote: None,
+        pushes: false,
     }
 }
 
@@ -300,7 +305,8 @@ fn branches_parse_ahead_behind_and_the_collapsed_origin_group() {
                 ahead: 2,
                 behind: 1,
                 push_remote: None,
-                tracks: false,
+                upstream_remote: None,
+                pushes: false,
             },
             branch("feat/edit-view", false, 0),
             branch("fix/keys", false, 0),
@@ -450,6 +456,8 @@ fn a_failing_write_keeps_the_state_and_the_box_open() {
         dir.path(),
         &["remote", "add", "origin", "/nonexistent/spidair-git-test"],
     );
+    view.refresh();
+    settle(&mut view);
     assert!(view.on_key(ch('P')));
     assert!(view.on_key(key(KeyCode::Enter)), "enter pushes");
     settle(&mut view);
@@ -461,7 +469,7 @@ fn a_failing_write_keeps_the_state_and_the_box_open() {
     assert!(!boxed.is_working());
     let shown = screen(&draw_box(&mut view, 100, 30));
     assert!(shown.contains("git push"), "the box keeps the message: {shown}");
-    assert!(shown.contains("enter push · esc cancel"), "and its keys: {shown}");
+    assert!(shown.contains("enter publish · esc cancel"), "and its keys: {shown}");
     assert_eq!(entries(&view, Group::Staged), staged, "the state is unchanged");
     // esc closes the box; the red row stays until the next action.
     assert!(view.on_key(key(KeyCode::Esc)));

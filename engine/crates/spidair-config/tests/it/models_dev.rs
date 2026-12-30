@@ -402,6 +402,30 @@ async fn an_empty_catalogue_at_start_fetches_exactly_once() {
     assert_eq!(row(&models, "opencode", "big-pickle").name, "Big Pickle");
 }
 
+/// A refresh whose fetch fails keeps the cached catalogue and its stale marks: the providers keep their rows.
+#[tokio::test]
+async fn a_failed_refresh_keeps_the_cached_catalogue() {
+    let server = serving(503, "{}".to_owned()).await;
+    let dir = dir_with_keys();
+    let remote = spidair_models::models_dev::parse(
+        &server.uri(),
+        &serde_json::from_str(FIXTURE).unwrap(),
+        spidair_models::models_dev::now_ms(),
+    )
+    .unwrap();
+    spidair_models::models_dev::write_cache(&dir.0, &remote);
+    let mut config = config_for(&dir, &server.uri());
+    config.discover_models().await;
+    let before: Vec<Model> = config.available().into_iter().cloned().collect();
+    assert_eq!(of_provider(&before, "opencode-go").len(), 47);
+
+    let (models, errors) = config.refresh_models(&before).await;
+    assert_eq!(errors, ["models.dev: 503"]);
+    let go = of_provider(&models, "opencode-go");
+    assert_eq!(go.len(), 47, "the cached catalogue is kept");
+    assert_eq!(go.iter().filter(|m| m.stale).count(), 2, "the stale marks stay");
+}
+
 /// The source off (`SPIDAIR_MODELS_DEV_URL=off`) turns the automatic fetch off with it.
 #[tokio::test]
 async fn a_start_with_the_source_off_fetches_nothing() {

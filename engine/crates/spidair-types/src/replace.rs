@@ -6,7 +6,7 @@
 //! refuse the rename. A writer of a file that several processes write takes [`lock_for_write`] around its write and rename,
 //! so two processes never rename onto one target at once.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,6 +104,20 @@ pub fn lock_for_write(path: &Path) -> io::Result<WriteLock> {
         .open(write_lock_path(path))?;
     file.lock()?;
     Ok(WriteLock { _file: file })
+}
+
+/// [`lock_for_write`] without waiting: `None` while another writer holds the lock.
+pub fn try_lock_for_write(path: &Path) -> io::Result<Option<WriteLock>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(write_lock_path(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(WriteLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// The lock file of `path` (see [`lock_for_write`]).
@@ -321,5 +335,17 @@ mod tests {
         replace_file(&tmp, &dst).expect("replaced");
         assert_eq!(fs::read_to_string(&dst).expect("new file"), "new");
         assert!(!tmp.exists());
+    }
+    #[test]
+    fn a_taken_write_lock_is_refused_once_and_free_after() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.bin");
+        let held = lock_for_write(&path).expect("lock");
+        assert!(
+            try_lock_for_write(&path).ok().flatten().is_none(),
+            "another writer holds it"
+        );
+        drop(held);
+        assert!(try_lock_for_write(&path).expect("try").is_some(), "free again");
     }
 }

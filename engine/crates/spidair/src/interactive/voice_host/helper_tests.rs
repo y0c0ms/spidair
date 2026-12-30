@@ -41,11 +41,19 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         talk: Talk::new(Manners {
             acknowledge: false,
             progress_every: Duration::from_secs(30),
+            interrupts: true,
         }),
         speech_end: None,
         note_queued: false,
-        acknowledge: false,
+        config: VoiceConfig {
+            acknowledge: false,
+            ..VoiceConfig::default()
+        },
+        agent_dir: dir.path().to_path_buf(),
+        settings_seen: None,
+        looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
+        hold_id: None,
     };
     (live, shown)
 }
@@ -65,6 +73,26 @@ fn fault(kind: &str) -> Event {
         kind: kind.into(),
         detail: String::new(),
     }
+}
+
+/// What the helper says of the mic and of the phrases decides what counts as an echo and what is said at once.
+#[tokio::test]
+async fn the_notices_of_the_helper_reach_the_conversation() {
+    let (mut live, mut ui) = session();
+    let notice = |kind: &str, detail: &str| Event::Notice {
+        kind: kind.into(),
+        detail: detail.into(),
+    };
+    assert_eq!(live.talk.told(), (false, 0));
+    live.apply(notice("output", "Desk: speakers, echo canceller on"));
+    live.apply(notice("phrase_ready", "Checking."));
+    assert_eq!((live.talk.told(), shown(&mut ui)), ((true, 1), vec![]));
+    live.apply(notice("half_duplex", "the mic is closed"));
+    assert_eq!(live.talk.told(), (false, 1));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Note("the mic is closed".into())]);
+    live.apply(notice("not_spoken", "not spoken"));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Notice("not spoken".into())]);
+    live.close();
 }
 
 #[tokio::test]
@@ -138,6 +166,8 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
         kind: kind.into(),
         text: text.into(),
         voiced_ms,
+        alone_ms: None,
+        faint: false,
     };
     live.apply(transcript("final", "Run the tests again.", Some(3000)));
     let heard = SpeechEvent::Heard("Run the tests again.".into());
@@ -167,6 +197,8 @@ async fn the_panel_follows_the_start_and_the_end_of_a_run() {
         kind: "final".into(),
         text: "Check the pods.".into(),
         voiced_ms: Some(2000),
+        alone_ms: None,
+        faint: false,
     });
     shown(&mut ui);
     live.agent_event(&AgentEvent::AgentStart);
@@ -197,6 +229,8 @@ fn say(live: &mut Live, words: &str) {
         kind: "final".into(),
         text: words.into(),
         voiced_ms: Some(2000),
+        alone_ms: None,
+        faint: false,
     });
 }
 
@@ -287,5 +321,160 @@ async fn words_that_are_no_command_go_to_the_agent_as_a_spoken_prompt() {
         panic!("the words are a prompt");
     };
     assert!(prompt.ends_with("[voice] Check the pods."), "{prompt}");
+    live.close();
+}
+
+/// A helper that does not exit when told to is killed and waited for: no process is left behind, and no zombie.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_does_not_exit_is_killed_and_reaped() {
+    let child = Process::new("sleep").arg("60").spawn().unwrap();
+    let there = PathBuf::from(format!("/proc/{}", child.id()));
+    reap(child, true, None);
+    let begun = Instant::now();
+    while there.exists() {
+        assert!(begun.elapsed() < CLOSE_GRACE + Duration::from_secs(20), "still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A reaper that cannot get a thread of its own still kills and waits for the helper on the calling thread, and only
+/// then gives the microphone hold back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reaper_without_a_thread_still_ends_the_helper() {
+    let child = Process::new("sleep").arg("60").spawn().unwrap();
+    let there = PathBuf::from(format!("/proc/{}", child.id()));
+    FAIL_NEXT_SPAWN.store(true, Ordering::SeqCst);
+    reap(child, true, None);
+    assert!(!there.exists(), "the helper {} is still there", there.display());
+}
+
+/// A voice session whose thread cannot be started turns voice off with a notice instead of staying on without it.
+#[cfg(unix)]
+#[test]
+fn a_voice_session_without_its_thread_turns_off_with_a_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Never;
+    impl spidair_types::Provider for Never {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<AssistantEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("helper.sh");
+    std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ui, mut requests) = unbounded_channel();
+    let voice = Arc::new(Voice {
+        helper: Some(script),
+        ..Voice::default()
+    });
+    let link = Link {
+        ui,
+        agent: Agent::new(spidair_agent::AgentConfig::new(
+            Arc::new(Never),
+            spidair_types::Model::default(),
+        )),
+        commands: unbounded_channel().0.downgrade(),
+    };
+    let config = VoiceConfig {
+        stt_url: Some("https://stt.test".into()),
+        tts_url: Some("https://tts.test".into()),
+        ..VoiceConfig::default()
+    };
+    FAIL_NEXT_SPAWN.store(true, Ordering::SeqCst);
+    voice.start(link, &config, dir.path(), "test".into());
+    assert!(voice.lock().is_none(), "voice stayed on without its threads");
+    let events: Vec<SpeechEvent> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|request| match request {
+            UiRequest::Voice(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        events.iter().any(|event| matches!(event, SpeechEvent::Power(false))),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SpeechEvent::Notice(text) if text == VOICE_NO_THREAD)),
+        "{events:?}"
+    );
+}
+
+/// The microphone hold is released only once the helper has exited, so another session cannot take it while the old
+/// helper still holds the device.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hold_of_a_closed_helper_is_released_after_it_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = Process::new("sleep").arg("60").spawn().unwrap();
+    let hold = Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap());
+    let owner = dir.path().join("voice-owner.json");
+    assert!(owner.exists(), "the hold file is there");
+    reap(child, true, Some(hold));
+    assert!(owner.exists(), "the hold was released while the helper still runs");
+    let begun = Instant::now();
+    while owner.exists() {
+        assert!(
+            begun.elapsed() < CLOSE_GRACE + Duration::from_secs(20),
+            "the hold is not released"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+/// A helper that exits at once does not keep the hold for the grace period.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_exits_at_once_gives_the_hold_back_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = Process::new("true").spawn().unwrap();
+    let hold = Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap());
+    let owner = dir.path().join("voice-owner.json");
+    let begun = Instant::now();
+    reap(child, true, Some(hold));
+    while owner.exists() {
+        assert!(begun.elapsed() < CLOSE_GRACE, "the hold was kept for the grace period");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A helper that does not exit is given the grace period before it is killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reaper_gives_a_helper_the_grace_before_killing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = Process::new("sleep").arg("60").spawn().unwrap();
+    let there = PathBuf::from(format!("/proc/{}", child.id()));
+    reap(child, true, None);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(there.exists(), "the helper was killed before the grace period");
+    let begun = Instant::now();
+    while there.exists() {
+        assert!(begun.elapsed() < CLOSE_GRACE + Duration::from_secs(10), "still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = dir;
+}
+
+/// The operator, 28 December 2026: a podcast in his browser was sent as his prompts.
+#[tokio::test]
+async fn other_audio_is_said_and_never_sent() {
+    let (mut live, mut ui) = session();
+    let (commands, mut sent) = unbounded_channel();
+    live.link.commands = commands.downgrade();
+    live.apply(Event::Notice {
+        kind: "other_audio".into(),
+        detail: "another program played it".into(),
+    });
+    let told = shown(&mut ui);
+    assert!(told.contains(&SpeechEvent::NotWords) && told.contains(&SpeechEvent::Notice(OTHER_AUDIO.to_owned())));
+    assert!(sent.try_recv().is_err());
     live.close();
 }

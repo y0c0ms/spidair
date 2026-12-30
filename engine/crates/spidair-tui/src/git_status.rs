@@ -1,10 +1,11 @@
-//! Git branch and dirty count of the working directory, for the prompt frame.
+//! Git branch and changed-file counts of the working directory, for the prompt frame.
 //!
 //! Mirrors the Node status line (`extensions/status-line`, `refreshGit`): `git rev-parse --abbrev-ref HEAD`, then
 //! `git --no-optional-locks status --porcelain` on success. Each git call has a 2 s timeout; any failure reads as
-//! "no branch, nothing dirty". [`GitWatch`] runs the reads on a background thread, so the UI thread never runs git.
-//! [`RepoStamp`] reads the files a commit or a branch change moves, so the prompt starts git only when one of them
-//! changed (see `app/prompt.rs`).
+//! "no branch, nothing changed". The same `status` output gives the three counts of the prompt frame: changed (`~`,
+//! modified, renamed or conflicted), added (`+`, untracked or staged-new) and deleted (`-`). Each file counts once.
+//! [`GitWatch`] runs the reads on a background thread, so the UI thread never runs git. [`RepoStamp`] reads the files a
+//! commit or a branch change moves, so the prompt starts git only when one of them changed (see `app/prompt.rs`).
 
 use std::fs;
 use std::io::Read;
@@ -43,18 +44,41 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Branch and number of changed paths of a working directory.
+/// Branch and counts of changed, added and deleted paths of a working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitStatus {
     /// Branch name, `HEAD` when detached; `None` outside a repository or when git failed.
     pub branch: Option<String>,
-    /// Number of entries in `git status --porcelain`.
-    pub dirty: usize,
+    /// Files changed against `HEAD` or the index: modified, renamed, copied or conflicted (`~`).
+    pub changed: usize,
+    /// New files: untracked or staged-new (`+`).
+    pub added: usize,
+    /// Files gone from the worktree or the index (`-`).
+    pub deleted: usize,
+}
+
+/// How the entries of `git status --porcelain` split by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitCounts {
+    /// Modified, renamed, copied or conflicted files (`~`).
+    pub changed: usize,
+    /// Untracked or staged-new files (`+`).
+    pub added: usize,
+    /// Deleted files (`-`).
+    pub deleted: usize,
+}
+
+impl GitCounts {
+    /// All entries counted once.
+    #[must_use]
+    pub fn total(self) -> usize {
+        self.changed + self.added + self.deleted
+    }
 }
 
 /// The modification times of the files a read of the status depends on on a repository: `HEAD`, the index, the packed
 /// refs and the file of the branch `HEAD` names. A commit, a branch change, a stage or an unstage moves one of them.
-/// Edits to working files do not move any (the dirty count of such an edit comes at the prompt's fallback read).
+/// Edits to working files do not move any (the changed counts of such an edit come at the prompt's fallback read).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoStamp(Vec<(PathBuf, Option<SystemTime>)>);
 
@@ -154,16 +178,18 @@ pub fn read(cwd: &Path) -> GitStatus {
         return GitStatus::default();
     };
     // --no-optional-locks: a read-only status must not take .git/index.lock.
-    let dirty = run(
+    let counts = run(
         git_program(),
         &["--no-optional-locks", "status", "--porcelain"],
         cwd,
         TIMEOUT,
     )
-    .map_or(0, |out| count_dirty(&out));
+    .map_or_else(GitCounts::default, |out| parse_counts(&out));
     GitStatus {
         branch: parse_branch(&head),
-        dirty,
+        changed: counts.changed,
+        added: counts.added,
+        deleted: counts.deleted,
     }
 }
 
@@ -174,10 +200,63 @@ pub fn parse_branch(stdout: &str) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_owned())
 }
 
-/// Number of non-empty lines of `git status --porcelain` output.
+/// Number of non-empty lines of `git status --porcelain` output (all files, changed, added and deleted together).
 #[must_use]
 pub fn count_dirty(porcelain: &str) -> usize {
-    porcelain.lines().filter(|line| !line.trim().is_empty()).count()
+    parse_counts(porcelain).total()
+}
+
+/// Counts the entries of `git status --porcelain` by kind.
+///
+/// Each non-empty line is one file (`XY path`, a rename on one line), so a file that is both staged and changed again
+/// counts once. `??` is added; a staged-new `A` or copy `C` is added; a staged delete `D` or worktree delete is
+/// deleted; a rename `R` and a merge conflict (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`) count as changed.
+#[must_use]
+pub fn parse_counts(porcelain: &str) -> GitCounts {
+    let mut counts = GitCounts::default();
+    for line in porcelain.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let [x, y, ..] = line.as_bytes() else {
+            continue;
+        };
+        match kind_of(*x, *y) {
+            CountKind::Changed => counts.changed += 1,
+            CountKind::Added => counts.added += 1,
+            CountKind::Deleted => counts.deleted += 1,
+        }
+    }
+    counts
+}
+
+/// The kind a porcelain `XY` pair counts as.
+enum CountKind {
+    Changed,
+    Added,
+    Deleted,
+}
+
+/// Classifies one porcelain `XY` pair. Conflicts count as changed (`~`): the file is not new and not gone, it holds
+/// a conflict to resolve. A rename counts as changed; a delete wins over a staged add that was deleted again (`AD`).
+fn kind_of(x: u8, y: u8) -> CountKind {
+    if x == b'?' && y == b'?' {
+        CountKind::Added
+    } else if is_conflict(x, y) {
+        CountKind::Changed
+    } else if x == b'D' || y == b'D' {
+        CountKind::Deleted
+    } else if x == b'A' || y == b'A' || x == b'C' || y == b'C' {
+        CountKind::Added
+    } else {
+        // Modified and renamed files fall here.
+        CountKind::Changed
+    }
+}
+
+/// An unmerged pair: `U` on either side, both added or both deleted.
+fn is_conflict(x: u8, y: u8) -> bool {
+    x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D')
 }
 
 /// Runs git reads on background threads and hands out the results without blocking.

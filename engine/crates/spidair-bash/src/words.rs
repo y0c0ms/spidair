@@ -17,6 +17,13 @@ impl Walker<'_> {
         let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
         let mut at = node.start_byte();
         for child in children {
+            if child.kind() == "comment" {
+                // In `a | b`, line end, `# c`, line end, `d` the parser takes the last line for more words of `b`.
+                self.between(at..child.start_byte())?;
+                self.comment(child)?;
+                at = child.end_byte();
+                continue;
+            }
             self.word_gap(at..child.start_byte())?;
             match child.kind() {
                 "command_name" => self.name(child)?,

@@ -3,6 +3,7 @@
 //! text, not the audio (design 5.4). Used on a capture's words by the turn, and on a question's text (F20).
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 /// The spoken text the matcher looks back over (VM-56: the last 2 s).
 pub const WINDOW_MS: u64 = 2_000;
@@ -98,4 +99,72 @@ pub fn is_echo(captured: &str, tail: &SpokenTail, opened_ms: u64, playback_end_m
     }
     let (hits, total) = matched(captured, &tail.window(opened_ms));
     total > 0 && hits * 5 >= total * 3
+}
+
+/// This many words in a row that were played too are no coincidence.
+const RUN_MIN: usize = 3;
+/// Two pieces of text are the same words, one of them misheard, from this similarity of their letters on.
+const MISHEARD: f64 = 0.5;
+
+/// What the user said of `heard` while the machine played `played` (the words of a podcast in the same time): the rest,
+/// or an empty text when all of it was played. A piece between two played ones that sounds like what was played there is
+/// the same, misheard; two or more words that do not are his.
+#[must_use]
+pub fn without_played(heard: &str, played: &str) -> String {
+    let (heard_words, played) = (words(heard), words(played));
+    let run_min = RUN_MIN.min(heard_words.len()).max(1);
+    // The words that are his, as ranges.
+    let mut his = Vec::new();
+    let (mut from, mut played_from) = (0, 0);
+    let mut skip = 0;
+    for at in 0..heard_words.len() {
+        if at < skip {
+            continue;
+        }
+        let (length, start) = longest_run(&heard_words[at..], &played);
+        if length < run_min {
+            continue;
+        }
+        let between = played.get(played_from..start).unwrap_or(&[]);
+        // As many words were played there: a word or two of it was misheard.
+        let misheard =
+            from > 0 && at - from <= RUN_MIN && !between.is_empty() && between.len().abs_diff(at - from) <= 1;
+        his.extend(own(&heard_words, from..at, between).filter(|_| !misheard));
+        skip = at + length;
+        (from, played_from) = (skip, start + length);
+    }
+    if from == 0 {
+        return heard.trim().to_owned();
+    }
+    let end = (played_from + heard_words.len() - from).min(played.len());
+    his.extend(own(&heard_words, from..heard_words.len(), &played[played_from..end]));
+    let mut word = 0;
+    let kept = heard.split_whitespace().filter(|token| {
+        let first = word;
+        word += words(token).len();
+        his.iter().any(|range: &Range<usize>| range.contains(&first))
+    });
+    kept.collect::<Vec<_>>().join(" ")
+}
+
+/// The longest run of words `heard` starts with that is somewhere in `played`: its length and where.
+fn longest_run(heard: &[String], played: &[String]) -> (usize, usize) {
+    let run = |start: usize| heard.iter().zip(&played[start..]).take_while(|(a, b)| a == b).count();
+    (0..played.len())
+        .map(|start| (run(start), start))
+        .max_by_key(|(length, start)| (*length, std::cmp::Reverse(*start)))
+        .unwrap_or_default()
+}
+
+/// The words of `range` when they are the user's, and not `played` misheard.
+fn own(heard: &[String], range: Range<usize>, played: &[String]) -> Option<Range<usize>> {
+    let (said, played) = (heard[range.clone()].concat(), played.concat());
+    let longest = said.chars().count().max(played.chars().count());
+    let same = 1.0 - ratio(crate::answer::edit_distance(&said, &played), longest);
+    (range.len() > 1 && same < MISHEARD).then_some(range)
+}
+
+fn ratio(part: usize, whole: usize) -> f64 {
+    let count = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    if whole == 0 { 0.0 } else { count(part) / count(whole) }
 }

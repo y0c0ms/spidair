@@ -23,11 +23,11 @@ pub struct Release {
     /// The git tag, `v<version>` for a release the updater can install.
     #[serde(default)]
     pub tag_name: String,
-    /// The release's display name.
-    #[serde(default)]
+    /// The release's display name (`null` in an older hand-made release reads as empty).
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub name: String,
-    /// The release notes.
-    #[serde(default)]
+    /// The release notes (`null` reads as empty: one release without notes must not break the list).
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub body: String,
     /// A draft is not published and is never installed.
     #[serde(default)]
@@ -121,6 +121,11 @@ pub(crate) fn target() -> Option<&'static str> {
 pub(crate) fn engine_asset_name(version: &Version, target: &str) -> String {
     let extension = if target.contains("windows") { "zip" } else { "tar.gz" };
     format!("spidair-{version}-{target}.{extension}")
+}
+
+/// A string field the API may send as `null`: empty then.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[cfg(test)]

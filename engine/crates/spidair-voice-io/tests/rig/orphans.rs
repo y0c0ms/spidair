@@ -48,7 +48,12 @@ impl Fake {
     /// stays). With `engine`, the helper's input comes from a process of its own.
     fn new(form: &str, engine: bool, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("a temp folder");
-        for (name, script) in [("pactl", PACTL), ("parec", "stay parec\n"), ("paplay", "stay paplay\n")] {
+        for (name, script) in [
+            ("pactl", PACTL),
+            ("pw-cli", "stay pw-cli\n"),
+            ("parec", "stay parec\n"),
+            ("paplay", "stay paplay\n"),
+        ] {
             let path = dir.path().join(name);
             std::fs::write(&path, format!("{STAY}{script}")).expect("write a stand-in");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("make it runnable");
@@ -240,7 +245,17 @@ fn a_killed_engine_leaves_no_helper_and_no_tool() {
 #[test]
 fn a_helper_killed_while_pactl_hangs_leaves_no_tool() {
     let mut fake = Fake::new("speaker", false, &[]);
-    fake.running(&["load-module"]);
+    // The canceller of `pw-cli` never shows up here, so the server's own is asked for.
+    fake.running(&["pw-cli", "load-module"]);
+    fake.signal("KILL");
+    fake.nothing_is_left();
+}
+
+/// The canceller runs in a client of the sound server: it is gone with the helper.
+#[test]
+fn a_killed_helper_takes_its_canceller_with_it() {
+    let mut fake = Fake::new("speaker", false, &[]);
+    fake.running(&["pw-cli"]);
     fake.signal("KILL");
     fake.nothing_is_left();
 }

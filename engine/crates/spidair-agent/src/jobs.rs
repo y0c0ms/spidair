@@ -339,6 +339,7 @@ pub(crate) fn finish(agent: &Agent, st: &mut State, id: &str, out: ToolOutput, c
 /// Tells the user of each result that waits for another session, once.
 pub(crate) fn tell_owed(st: &mut State) {
     let notify = st.cfg.notify.clone();
+    let saved = st.cfg.saved;
     for owed in st.owed.iter_mut().filter(|owed| !owed.told) {
         owed.told = true;
         let Message::Custom(result) = &owed.message else {
@@ -349,9 +350,11 @@ pub(crate) fn tell_owed(st: &mut State) {
             continue;
         };
         // What to do comes first: a notice is one line, and a narrow screen cuts it.
-        notify(&format!(
-            "Another session's job ended: /resume it for the result ({tool}, {id})"
-        ));
+        notify(&if saved {
+            format!("Another session's job ended: /resume it for the result ({tool}, {id})")
+        } else {
+            format!("A job of the unsaved session ended: no model gets it ({tool}, {id})")
+        });
     }
 }
 
@@ -373,6 +376,13 @@ pub(crate) fn belongs_to(message: &Message, messages: &[Message]) -> bool {
     let Message::Custom(result) = message else { return false };
     let call = result.details.as_ref().and_then(|d| d.get("toolCallId")?.as_str());
     call.is_some_and(|id| holds_call(messages, id))
+}
+
+/// Whether `job` still runs and its result would join (or start) a run of the conversation now open: it was started in
+/// this session, or the conversation holds its call.
+pub(crate) fn reports_here(st: &State, job: &JobEntry) -> bool {
+    job.info.status == JobStatus::Running
+        && (job.session == st.cfg.session_id || holds_call(&st.messages, &job.info.tool_call_id))
 }
 
 /// Whether the conversation holds the tool call `id`.

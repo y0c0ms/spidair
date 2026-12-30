@@ -622,4 +622,30 @@ mod socket {
         drop(tools);
         wait_idle(&broker).await;
     }
+
+    /// The broker going away while a child waits for an answer: the waiting call is told the broker closed.
+    #[tokio::test]
+    async fn a_broker_that_goes_away_fails_the_call_its_child_waits_for() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        let socket = endpoint_in(f.dir.path());
+        let broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let tools = broker_tools(&socket).await.expect("child");
+        let mut call = Box::pin(find(&tools, "mcp__fake__slow").execute(
+            "c1".into(),
+            json!({"ms": 60000}),
+            ToolContext::default(),
+        ));
+        tokio::select! {
+            ended = &mut call => panic!("the call ended early: {ended:?}"),
+            () = wait_active(&broker) => {}
+        }
+        drop(broker);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut call)
+            .await
+            .expect("the waiting call is answered when the broker goes")
+            .expect("engine ok");
+        let said = text_of(outcome);
+        assert!(said.contains("connection to the MCP broker closed"), "{said}");
+    }
 }

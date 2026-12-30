@@ -205,11 +205,8 @@ fn assert_edge_strip(rows: u16, t: f64) {
     let n = paint_with(&mut buf, &pose, &theme, &env, GlyphTier::Nerd);
     assert!(n >= 1 && n <= rows, "rows {rows} t {t}: {n} painted");
     let edge = n - 1;
-    // How much of the edge cell the strip covers, in half-rows: a sliver is below what a cell can show.
-    let cover = (f64::from(2 * edge + 2)).min(s + 0.7) - f64::from(2 * edge).max(s);
-    if cover < 1.0 {
-        return;
-    }
+    // The strip lies somewhere in the edge row at every sheet position: the first painted row is the edge row only
+    // once the strip has left the top, and then at least one of its cells shows the paper colour.
     let paper = rgb(Key::Paper);
     let is_strip = |x: u16| buf[(x, edge)].fg == paper || buf[(x, edge)].bg == paper;
     assert!(

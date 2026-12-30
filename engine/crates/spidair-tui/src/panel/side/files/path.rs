@@ -2,7 +2,7 @@
 //! completes the name under the cursor, `Esc` cancels, and a path that is not there keeps the field open with the reason
 //! beside it, so the typing is not lost.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -87,24 +87,65 @@ impl FilesView {
     /// only a name is typed), to the longest common prefix of its matches; a folder that is the only match completes with
     /// its `/`. Names that match the typed case win; without one the case is the disk's (`doc` completes to `Docs/`).
     fn complete(&mut self) {
+        self.tab_waits = None;
+        let Some(folder) = self.folder_typed() else { return };
+        // A folder that does not answer completes nothing: the read would hold the keys. One that has not answered yet (a
+        // network drive, a busy machine) completes when it does.
+        match self.folders.look(&folder) {
+            There::Yes => self.fill_from(&folder),
+            There::Asked => self.tab_waits = Some((self.edit.text.clone(), self.edit.at)),
+            There::No | There::Silent => {}
+        }
+    }
+
+    /// Does the `Tab` that waited for its folder, once that has answered and while the field is as it was. True when the
+    /// field changed.
+    pub(super) fn complete_waiting(&mut self) -> bool {
+        let Some((text, at)) = &self.tab_waits else {
+            return false;
+        };
+        let same = self.focus == Focus::Path && *text == self.edit.text && *at == self.edit.at;
+        let Some(folder) = self.folder_typed().filter(|_| same) else {
+            self.tab_waits = None;
+            return false;
+        };
+        let there = self.folders.is_there(&folder);
+        if there == There::Asked {
+            return false;
+        }
+        self.tab_waits = None;
+        if there != There::Yes {
+            return false;
+        }
+        let before = self.edit.text.clone();
+        self.fill_from(&folder);
+        before != self.edit.text
+    }
+
+    /// The folder the name under the cursor is in; `None` when there is no name there.
+    pub(super) fn folder_typed(&self) -> Option<PathBuf> {
+        let head = slice_or_empty(&self.edit.text, ..self.edit.at);
+        let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
+        if head.get(cut..).is_none_or(str::is_empty) {
+            return None;
+        }
+        let parent = slice_or_empty(head, ..cut);
+        if parent.is_empty() {
+            Some(self.session.clone())
+        } else {
+            self.resolve(parent)
+        }
+    }
+
+    /// Completes the name under the cursor against the names in `folder`.
+    fn fill_from(&mut self, folder: &Path) {
         let head = slice_or_empty(&self.edit.text, ..self.edit.at);
         let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
         let Some(segment) = head.get(cut..) else { return };
         if segment.is_empty() {
             return;
         }
-        let parent = slice_or_empty(head, ..cut);
-        let folder = if parent.is_empty() {
-            self.session.clone()
-        } else {
-            let Some(folder) = self.resolve(parent) else { return };
-            folder
-        };
-        // A folder that does not answer completes nothing: the read would hold the keys.
-        if self.folders.look(&folder) != There::Yes {
-            return;
-        }
-        let Ok(reader) = std::fs::read_dir(&folder) else { return };
+        let Ok(reader) = std::fs::read_dir(folder) else { return };
         let names: Vec<String> = reader
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())

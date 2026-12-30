@@ -7,13 +7,13 @@
 //! (`effort-ladder-switch`). Entries are appended on the agent's thread; a failed append is dropped, so a session that
 //! cannot take entries loses only the resume of the first prompt's command.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use spidair_agent::{LifecycleHook, ToolHook};
-use spidair_guard::{Context, Verdict, check};
+use spidair_agent::{LifecycleHook, ToolHook, gate_then_before};
 use spidair_types::{BoxFuture, CancelToken, ContentBlock, ThinkingLevel, ToolCall, ToolOutput};
 
 use crate::detect::{Runner, parse_runner, pick_runner, runner_from_prompt};
@@ -54,10 +54,11 @@ pub struct VerifyInputs {
     pub env_command: Option<String>,
     /// `SPIDAIR_EFFORT_LADDER`, when set.
     pub env_ladder: Option<String>,
-    /// The working directory: the verify command runs there and the safety check reads it.
+    /// The working directory: the verify command runs there.
     pub cwd: PathBuf,
-    /// The home directory for the safety check.
-    pub home: PathBuf,
+    /// The checks a bash call of this agent goes through before it runs (plan mode, the role, the command guard and the
+    /// approvals): the verify command runs only when they let it run as a bash call.
+    pub bash_gate: Arc<dyn ToolHook>,
     /// Secret redaction of the verify output, called with the text to redact.
     pub redact: Arc<dyn Fn(&str) -> String + Send + Sync>,
     /// The session's entries (`None` for a run without a session).
@@ -78,7 +79,11 @@ pub struct Verify {
     command: Option<String>,
     env_command: Option<String>,
     cwd: Mutex<PathBuf>,
-    home: PathBuf,
+    bash_gate: Arc<dyn ToolHook>,
+    /// Whether the agent has the bash tool (see [`Verify::offer_bash`]); until it is told, it has not.
+    bash_offered: AtomicBool,
+    /// Gives each verify a call id of its own in the gate.
+    runs: AtomicU64,
     redact: Arc<dyn Fn(&str) -> String + Send + Sync>,
     log: Option<Arc<dyn SessionLog>>,
     exec: Arc<dyn Exec>,
@@ -90,24 +95,37 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The reason `command` must not run, or `None` when it may: the bash tool's checks (cc-safety-net and the secret
-/// rules, as `spidair_guard::check` gives them), run on the verify command as a bash call.
-#[must_use]
-pub fn blocked(command: &str, cwd: &Path, home: &Path) -> Option<String> {
-    let cx = Context {
-        cwd: cwd.to_path_buf(),
-        home: home.to_path_buf(),
-        child: false,
-    };
-    match check("bash", &json!({ "command": command }), &cx) {
-        Verdict::Allow => None,
-        Verdict::Block { reason, .. } => Some(reason.into_owned()),
-    }
-}
-
 /// The command of an edit call: its `path` argument, when it has one.
 fn edit_path(call: &ToolCall) -> Option<&str> {
     call.arguments.get("path").and_then(Value::as_str)
+}
+
+/// What the session's entries say: the command its first prompt named, and whether verify was switched on or off.
+fn saved(log: Option<&dyn SessionLog>) -> (Prompt, Option<bool>) {
+    let entries = log.map(SessionLog::custom_entries).unwrap_or_default();
+    let mut prompt = Prompt {
+        scanned: log.is_some_and(SessionLog::user_prompted),
+        runner: None,
+    };
+    let mut enabled = None;
+    for (kind, data) in &entries {
+        match kind.as_str() {
+            PROMPT_ENTRY => {
+                prompt.scanned = true;
+                prompt.runner = data
+                    .as_ref()
+                    .and_then(|d| d.get("command"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_runner);
+            }
+            ENABLED_ENTRY => {
+                let on = data.as_ref().and_then(|d| d.get("enabled")).and_then(Value::as_bool);
+                enabled = on.or(enabled);
+            }
+            _ => {}
+        }
+    }
+    (prompt, enabled)
 }
 
 impl Verify {
@@ -115,34 +133,8 @@ impl Verify {
     /// crate's `verify_enabled` and `ladder_enabled`).
     #[must_use]
     pub fn new(inputs: VerifyInputs) -> Self {
-        let entries = inputs.log.as_ref().map(|log| log.custom_entries()).unwrap_or_default();
-        let mut prompt = Prompt {
-            scanned: inputs.log.as_ref().is_some_and(|log| log.user_prompted()),
-            runner: None,
-        };
-        let mut saved_enabled = None;
-        for (kind, data) in &entries {
-            match kind.as_str() {
-                PROMPT_ENTRY => {
-                    prompt.scanned = true;
-                    prompt.runner = data
-                        .as_ref()
-                        .and_then(|d| d.get("command"))
-                        .and_then(Value::as_str)
-                        .and_then(parse_runner);
-                }
-                ENABLED_ENTRY => {
-                    let on = data.as_ref().and_then(|d| d.get("enabled")).and_then(Value::as_bool);
-                    saved_enabled = on.or(saved_enabled);
-                }
-                _ => {}
-            }
-        }
-        let enabled = verify_enabled(
-            saved_enabled.or(inputs.settings.auto_verify),
-            inputs.headless,
-            inputs.has_ui,
-        );
+        let (prompt, saved_enabled) = saved(inputs.log.as_deref());
+        let enabled = verify_enabled(inputs.settings.auto_verify, saved_enabled);
         let ladder_on = ladder_enabled(
             inputs.settings.ladder,
             inputs.headless,
@@ -155,7 +147,9 @@ impl Verify {
             command: inputs.settings.command,
             env_command: inputs.env_command,
             cwd: Mutex::new(inputs.cwd),
-            home: inputs.home,
+            bash_gate: inputs.bash_gate,
+            bash_offered: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
             redact: inputs.redact,
             log: inputs.log,
             exec: inputs.exec,
@@ -164,10 +158,35 @@ impl Verify {
         }
     }
 
+    /// Another session is in place (the log reads it now): its first prompt names the command, not the one of the
+    /// session before. Whether verify is on stays as the process started it.
+    pub fn session_changed(&self) {
+        *lock(&self.prompt) = saved(self.log.as_deref()).0;
+    }
+
     /// Whether auto-verify runs for this agent.
     #[must_use]
     pub fn verify_on(&self) -> bool {
         self.enabled
+    }
+
+    /// Tells the hook whether the agent has the bash tool. An agent that may edit but not run commands gets no verify run
+    /// (and no ladder, which only a verify moves).
+    pub fn offer_bash(&self, offered: bool) {
+        self.bash_offered.store(offered, Ordering::Relaxed);
+    }
+
+    /// Whether verify can run at all: it is on, the agent has bash, and a command applies.
+    fn can_run(&self) -> bool {
+        self.enabled && self.bash_offered.load(Ordering::Relaxed) && self.runner().is_some()
+    }
+
+    /// The refusal of the bash gate for `command`, or `None` when it may run: the checks a bash call of the model goes
+    /// through, as the agent runs them (`gate`, then `before_call`), under a call id of its own.
+    async fn refused(&self, command: &str, cancel: &CancelToken) -> Option<String> {
+        let id = format!("auto-verify-{}", self.runs.fetch_add(1, Ordering::Relaxed));
+        let call = ToolCall::new(id, "bash", json!({ "command": command }));
+        gate_then_before(self.bash_gate.as_ref(), &call, cancel).await
     }
 
     /// Whether the effort ladder is on for this agent.
@@ -198,13 +217,14 @@ impl Verify {
     }
 
     /// Runs the verify command after an edit and returns the block to append to the edit's result, or `None` when no
-    /// command applies or the safety check refuses it (then nothing is appended, as in Node).
+    /// command applies or the bash gate refuses it (then nothing is appended, as in Node, and the ladder does not move:
+    /// a run that did not happen is no failure).
     async fn verify(&self, cancel: &CancelToken) -> Option<String> {
         let runner = self.runner()?;
-        let cwd = self.cwd();
-        if blocked(&runner.command, &cwd, &self.home).is_some() {
+        if self.refused(&runner.command, cancel).await.is_some() {
             return None;
         }
+        let cwd = self.cwd();
         let raw = self
             .exec
             .run(
@@ -256,6 +276,9 @@ impl Verify {
             return;
         }
         Self::shape_bash(calls, outs);
+        if !self.bash_offered.load(Ordering::Relaxed) {
+            return;
+        }
         let edits: Vec<usize> = calls
             .iter()
             .enumerate()
@@ -316,7 +339,7 @@ impl LifecycleHook for Verify {
     }
 
     fn request_thinking(&self, base: ThinkingLevel) -> ThinkingLevel {
-        if !self.enabled || self.runner().is_none() {
+        if !self.can_run() {
             return base;
         }
         lock(&self.ladder).thinking(base).min(base)
@@ -325,7 +348,10 @@ impl LifecycleHook for Verify {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
+
+    use spidair_agent::HookChain;
 
     use super::*;
     use crate::report::PASS_LINE;
@@ -406,11 +432,18 @@ mod tests {
             env_command: None,
             env_ladder: None,
             cwd: PathBuf::from("/w"),
-            home: PathBuf::from("/h"),
+            bash_gate: Arc::new(HookChain::default()),
             redact: Arc::new(|text: &str| text.to_owned()),
             log: None,
             exec: Arc::clone(exec) as Arc<dyn Exec>,
         }
+    }
+
+    /// The hook of `inputs` in an agent that has the bash tool.
+    fn offered(inputs: VerifyInputs) -> Verify {
+        let hook = Verify::new(inputs);
+        hook.offer_bash(true);
+        hook
     }
 
     fn edit(id: &str, path: &str) -> ToolCall {
@@ -455,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn a_successful_edit_runs_the_command_once_and_the_block_goes_on_the_last_edit() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "2 passed in 0.01s");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("pytest -q"), None)));
         assert!(hook.verify_on());
         let calls = [edit("c1", "robot.py"), edit("c2", "util.py")];
         let mut outs = [ok(), ok()];
@@ -479,7 +512,7 @@ mod tests {
     #[tokio::test]
     async fn a_test_file_or_a_failed_edit_or_no_edit_starts_no_run() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("pytest -q"), None)));
         let mut outs = [ok()];
         batch(&hook, &[edit("c1", "tests/test_robot.py")], &mut outs).await;
         assert_eq!(text_of(&outs[0]), "edited");
@@ -495,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_edit_after_a_successful_sibling_still_verifies() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("pytest -q"), None)));
         let calls = [edit("c1", "a.py"), edit("c2", "b.py")];
         let mut outs = [ok(), failed()];
         batch(&hook, &calls, &mut outs).await;
@@ -504,22 +537,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_defaults_follow_the_profile_and_the_ui() {
+    async fn verify_is_off_in_every_mode_unless_the_settings_turn_it_on() {
         let cases = [
-            // (headless, has_ui, saved, expected)
-            (true, true, None, true),
+            // (headless, has_ui, saved, expected): print and the headless profile no longer turn it on by themselves.
+            (true, true, None, false),
             (false, true, None, false),
-            (false, false, None, true),
+            (false, false, None, false),
             (true, true, Some(false), false),
             (false, false, Some(false), false),
             (false, true, Some(true), true),
+            (true, false, Some(true), true),
         ];
         for (headless, has_ui, saved, want) in cases {
             let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
             let mut inp = inputs(&exec, settings(saved, Some("pytest -q"), None));
             inp.headless = headless;
             inp.has_ui = has_ui;
-            let hook = Verify::new(inp);
+            let hook = offered(inp);
             assert_eq!(
                 hook.verify_on(),
                 want,
@@ -534,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn a_configured_command_that_does_not_parse_runs_nothing_even_with_a_prompt_runner() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("rm -rf ."), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("rm -rf ."), None)));
         hook.prompt_submit("Check with `pytest -q`").unwrap();
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
@@ -545,18 +579,18 @@ mod tests {
     #[tokio::test]
     async fn the_setting_beats_the_environment_and_the_environment_beats_the_prompt() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, Some("go test ./..."), None));
+        let mut inp = inputs(&exec, settings(Some(true), Some("go test ./..."), None));
         inp.env_command = Some("npm test".into());
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         hook.prompt_submit("Check with `pytest -q`").unwrap();
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         assert_eq!(exec.runs.lock().unwrap()[0].0, "go");
 
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.env_command = Some("npm test".into());
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         hook.prompt_submit("Check with `pytest -q`").unwrap();
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
@@ -567,9 +601,9 @@ mod tests {
     async fn the_first_prompt_names_the_command_and_is_recorded_once() {
         let log = Arc::new(MemLog::default());
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         hook.prompt_submit("Fix it. Check with `cargo test -p x`.").unwrap();
         hook.prompt_submit("Also run `pytest`").unwrap();
         let appended = log.appended.lock().unwrap().clone();
@@ -590,14 +624,37 @@ mod tests {
             ..MemLog::default()
         });
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         hook.prompt_submit("Check with `pytest -q`").unwrap();
         assert!(log.appended.lock().unwrap().is_empty(), "nothing is recorded again");
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         assert_eq!(exec.count(), 0, "the resumed session named no command");
+    }
+
+    /// Another session takes the place of the one the hook read at its start: its first prompt names the command.
+    #[tokio::test]
+    async fn after_a_session_switch_the_command_is_the_new_sessions() {
+        let log = Arc::new(MemLog::default());
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
+        inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
+        let hook = offered(inp);
+        hook.prompt_submit("Check with `pytest -q`").unwrap();
+        hook.session_changed();
+        hook.prompt_submit("Check with `cargo test`").unwrap();
+        let mut outs = [ok()];
+        batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
+        let ran: Vec<_> = exec
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(program, args, _)| format!("{program} {}", args.join(" ")))
+            .collect();
+        assert_eq!(ran, ["cargo test"]);
     }
 
     /// A session that has a user message and no entries (a first prompt that named no command).
@@ -625,9 +682,9 @@ mod tests {
             appended: Mutex::new(0),
         });
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         hook.prompt_submit("Check with `pytest -q`").unwrap();
         assert_eq!(*log.appended.lock().unwrap(), 0, "the prompt was read before: no entry");
         let mut outs = [ok()];
@@ -644,7 +701,7 @@ mod tests {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
         let mut inp = inputs(&exec, settings(Some(true), Some("pytest -q"), None));
         inp.log = Some(log as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         assert!(!hook.verify_on());
     }
 
@@ -655,9 +712,9 @@ mod tests {
             RunStatus::Exit(Some(1)),
             "FAILED tests/test_a.py::test_x - boom\n=== 1 failed in 0.1s ===",
         );
-        let mut inp = inputs(&exec, settings(None, Some("pytest -q"), None));
+        let mut inp = inputs(&exec, settings(Some(true), Some("pytest -q"), None));
         inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         assert!(hook.ladder_on(), "headless profile: the ladder is on");
         assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
         let mut outs = [ok()];
@@ -685,16 +742,16 @@ mod tests {
     #[tokio::test]
     async fn a_passing_verify_keeps_the_ladder_at_low_and_an_off_ladder_never_changes() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("pytest -q"), None)));
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
 
         // Interactive, nothing saved: the ladder is off, and so is verify.
         let exec = Fake::new(RunStatus::Exit(Some(1)), "boom");
-        let mut inp = inputs(&exec, settings(None, Some("pytest -q"), None));
+        let mut inp = inputs(&exec, settings(Some(true), Some("pytest -q"), None));
         inp.headless = false;
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         assert!(!hook.ladder_on());
         assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::High);
     }
@@ -702,19 +759,19 @@ mod tests {
     #[tokio::test]
     async fn the_ladder_env_and_the_saved_value_follow_the_rule() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, Some(true)));
+        let mut inp = inputs(&exec, settings(Some(true), None, Some(true)));
         inp.headless = false;
         inp.env_ladder = Some("1".into());
-        assert!(Verify::new(inp).ladder_on());
-        let mut inp = inputs(&exec, settings(None, None, None));
+        assert!(offered(inp).ladder_on());
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.env_ladder = Some("0".into());
-        assert!(!Verify::new(inp).ladder_on());
+        assert!(!offered(inp).ladder_on());
     }
 
     #[tokio::test]
     async fn a_timeout_is_a_failed_verify_that_did_not_finish() {
         let exec = Fake::new(RunStatus::Timeout, "");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("npm test"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("npm test"), None)));
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.js")], &mut outs).await;
         assert!(last_block(&outs[0]).starts_with("Tests did not finish after this edit (killed after 60 s)."));
@@ -724,9 +781,9 @@ mod tests {
     #[tokio::test]
     async fn the_verify_output_is_redacted_before_it_reaches_the_model() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "token=hunter2-secret 2 passed");
-        let mut inp = inputs(&exec, settings(None, Some("pytest -q"), None));
+        let mut inp = inputs(&exec, settings(Some(true), Some("pytest -q"), None));
         inp.redact = Arc::new(|text: &str| text.replace("hunter2-secret", "[REDACTED:API_TOKEN]"));
-        let hook = Verify::new(inp);
+        let hook = offered(inp);
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         let block = last_block(&outs[0]);
@@ -737,9 +794,9 @@ mod tests {
     #[test]
     fn redact_masks_with_the_hooks_secrets_and_keeps_the_rest() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
+        let mut inp = inputs(&exec, settings(Some(true), None, None));
         inp.redact = Arc::new(|text: &str| text.replace("hunter2-secret", "[REDACTED]"));
-        assert_eq!(Verify::new(inp).redact("key hunter2-secret end"), "key [REDACTED] end");
+        assert_eq!(offered(inp).redact("key hunter2-secret end"), "key [REDACTED] end");
     }
 
     #[tokio::test]
@@ -749,7 +806,7 @@ mod tests {
             "=== FAILURES ===\n___ test_case ___\nE       assert 1 == 2\n".repeat(40)
         );
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, None, None)));
+        let hook = offered(inputs(&exec, settings(Some(true), None, None)));
         let calls = [bash("b1", "pytest -q"), bash("b2", "make test")];
         let mut outs = [ToolOutput::text(long.clone()), ToolOutput::text(long.clone())];
         batch(&hook, &calls, &mut outs).await;
@@ -761,12 +818,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interactive_run_shapes_nothing() {
+    async fn a_run_with_verify_off_shapes_nothing() {
         let long = "x\n".repeat(5000);
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
-        inp.headless = false;
-        let hook = Verify::new(inp);
+        let inp = inputs(&exec, settings(None, None, None));
+        let hook = offered(inp);
         let mut outs = [ToolOutput::text(long.clone())];
         batch(&hook, &[bash("b", "pytest -q")], &mut outs).await;
         assert_eq!(text_of(&outs[0]), long);
@@ -775,12 +831,12 @@ mod tests {
     #[tokio::test]
     async fn the_ladder_only_applies_when_verify_can_run_and_never_raises_the_level() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, None, None)));
+        let hook = offered(inputs(&exec, settings(Some(true), None, None)));
         assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::High);
         assert_eq!(hook.request_thinking(ThinkingLevel::Minimal), ThinkingLevel::Minimal);
 
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("pytest -q"), None)));
         assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
         assert_eq!(hook.request_thinking(ThinkingLevel::Minimal), ThinkingLevel::Minimal);
     }
@@ -791,7 +847,7 @@ mod tests {
             RunStatus::Exit(Some(0)),
             "test result: ok. 0 passed; 0 failed; 0 ignored",
         );
-        let hook = Verify::new(inputs(&exec, settings(None, Some("cargo test"), None)));
+        let hook = offered(inputs(&exec, settings(Some(true), Some("cargo test"), None)));
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.rs")], &mut outs).await;
         assert!(text_of(&outs[0]).contains("no tests ran"));
@@ -805,7 +861,7 @@ mod tests {
             "=== FAILURES ===\n___ test_case ___\nE       assert 1 == 2\n".repeat(40)
         );
         let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let hook = Verify::new(inputs(&exec, settings(None, None, None)));
+        let hook = offered(inputs(&exec, settings(Some(true), None, None)));
         for status in ["Command timed out after 100 seconds", "Command aborted"] {
             let original = format!("{long}\n\n{status}");
             let mut outs = [ToolOutput::text(original.clone())];
@@ -814,11 +870,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_safety_check_refuses_destructive_commands_and_passes_a_test_run() {
-        assert!(blocked("rm -rf /", Path::new("/w"), Path::new("/h")).is_some());
-        assert!(blocked("git reset --hard", Path::new("/w"), Path::new("/h")).is_some());
-        assert!(blocked("pytest -q", Path::new("/w"), Path::new("/h")).is_none());
-        assert!(blocked("npm test", Path::new("/w"), Path::new("/h")).is_none());
+    /// A bash gate that records the commands it is asked about, and refuses them in `gate` (`refuse_gate`, as plan
+    /// mode, the role or a declined approval do) or in `before_call` (`refuse_before`, as the command guard does).
+    #[derive(Default)]
+    struct BashGate {
+        refuse_gate: bool,
+        refuse_before: bool,
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ToolHook for BashGate {
+        fn gate(&self, _id: &str, tool: &str, args: &Value) -> BoxFuture<'_, Result<(), String>> {
+            let command = args["command"].as_str().unwrap_or_default().to_owned();
+            self.asked.lock().unwrap().push((tool.to_owned(), command));
+            let verdict = if self.refuse_gate {
+                Err("declined".to_owned())
+            } else {
+                Ok(())
+            };
+            Box::pin(async move { verdict })
+        }
+
+        fn before(&self, _tool: &str, _args: &Value) -> Result<(), String> {
+            if self.refuse_before {
+                Err("blocked".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+            out
+        }
+    }
+
+    /// A hook with verify on, a failing test command and `gate` as the agent's bash gate.
+    fn gated(exec: &Arc<Fake>, gate: &Arc<BashGate>) -> Verify {
+        let mut inp = inputs(exec, settings(Some(true), Some("npm test"), None));
+        inp.bash_gate = Arc::clone(gate) as Arc<dyn ToolHook>;
+        offered(inp)
+    }
+
+    #[tokio::test]
+    async fn the_verify_command_asks_the_bash_gate_as_a_bash_call_and_runs_when_it_passes() {
+        let exec = Fake::new(RunStatus::Exit(Some(1)), "1 failing");
+        let gate = Arc::new(BashGate::default());
+        let hook = gated(&exec, &gate);
+        let mut outs = [ok()];
+        batch(&hook, &[edit("c", "package.json")], &mut outs).await;
+        assert_eq!(
+            *gate.asked.lock().unwrap(),
+            [("bash".to_owned(), "npm test".to_owned())]
+        );
+        assert_eq!(exec.count(), 1);
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Medium);
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_declined_verify_runs_nothing_and_does_not_move_the_ladder() {
+        for (refuse_gate, refuse_before) in [(true, false), (false, true)] {
+            let exec = Fake::new(RunStatus::Exit(Some(1)), "1 failing");
+            let gate = Arc::new(BashGate {
+                refuse_gate,
+                refuse_before,
+                ..BashGate::default()
+            });
+            let hook = gated(&exec, &gate);
+            let mut outs = [ok()];
+            batch(&hook, &[edit("c", "package.json")], &mut outs).await;
+            assert_eq!(exec.count(), 0, "gate {refuse_gate}, before {refuse_before}");
+            assert_eq!(text_of(&outs[0]), "edited");
+            assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_bash_gets_no_verify_and_no_ladder() {
+        let exec = Fake::new(RunStatus::Exit(Some(1)), "1 failing");
+        let gate = Arc::new(BashGate::default());
+        let mut inp = inputs(&exec, settings(Some(true), Some("npm test"), None));
+        inp.bash_gate = Arc::clone(&gate) as Arc<dyn ToolHook>;
+        let hook = Verify::new(inp);
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::High);
+        let mut outs = [ok()];
+        batch(&hook, &[edit("c", "package.json")], &mut outs).await;
+        assert_eq!(exec.count(), 0);
+        assert!(gate.asked.lock().unwrap().is_empty());
+        hook.offer_bash(true);
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
+    }
+
+    #[tokio::test]
+    async fn an_abort_while_the_gate_waits_runs_nothing() {
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let hook = gated(&exec, &Arc::new(BashGate::default()));
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut outs = [ok()];
+        hook.after_batch(&[edit("c", "robot.py")], &mut outs, &cancel).await;
+        assert_eq!(exec.count(), 0);
     }
 }

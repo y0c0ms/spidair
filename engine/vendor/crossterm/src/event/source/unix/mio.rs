@@ -6,7 +6,7 @@ use signal_hook_mio::v1_0::Signals;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent, KeyCode,
+    source::EventSource, sys::unix::parse::{alt_underscore, parse_event}, timeout::PollTimeout, Event, InternalEvent, KeyCode,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -204,17 +204,23 @@ impl Default for Parser {
 }
 
 impl Parser {
-    /// Whether the input so far ends in an ESC byte that starts nothing yet: the Esc key, or a sequence cut there.
+    /// Whether the input so far ends in an ESC byte that starts nothing yet (the Esc key, or a sequence cut there), or
+    /// in `ESC _` (Alt+`_` or the start of an APC).
     fn ends_in_escape(&self) -> bool {
-        self.buffer == b"\x1B"
+        self.buffer == b"\x1B" || self.buffer == b"\x1B_"
     }
 
-    /// Nothing followed the ESC byte the input ended in: it is the Esc key.
+    /// Nothing followed the ESC byte (or `ESC _`) the input ended in: it is the Esc key or Alt+`_`.
     fn finish_escape(&mut self) {
-        if self.ends_in_escape() {
-            self.push_escape();
-            self.buffer.clear();
+        if !self.ends_in_escape() {
+            return;
         }
+        if self.buffer == b"\x1B_" {
+            self.internal_events.push_back(alt_underscore());
+        } else {
+            self.push_escape();
+        }
+        self.buffer.clear();
     }
 
     fn push_escape(&mut self) {
@@ -225,6 +231,11 @@ impl Parser {
     fn advance(&mut self, buffer: &[u8]) {
         for byte in buffer {
             self.buffer.push(*byte);
+            // `ESC _` followed by anything but `G` is Alt+`_`: keep that byte for the next event.
+            if self.buffer.len() == 3 && &self.buffer[..2] == b"\x1B_" && self.buffer[2] != b'G' {
+                self.internal_events.push_back(alt_underscore());
+                self.buffer.drain(..2);
+            }
 
             // Two ESC bytes: the first is the Esc key, the second may start a sequence (or be the key again). parse_event
             // makes one key of the pair and drops the second byte.

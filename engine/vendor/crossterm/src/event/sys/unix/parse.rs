@@ -74,6 +74,7 @@ pub(crate) fn parse_event(
                         }
                     }
                     b'[' => parse_csi(buffer),
+                    b'_' => parse_apc(buffer, input_available),
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
                         event_option.map(|event| {
@@ -132,6 +133,41 @@ fn char_code_to_event(code: KeyCode) -> KeyEvent {
         _ => KeyModifiers::empty(),
     };
     KeyEvent::new(code, modifiers)
+}
+
+/// APC (`ESC _ G` ... `ESC \\`): the kitty graphics protocol's replies. Only a sequence that starts `ESC _ G` is an APC;
+/// `ESC _` with anything else (or with nothing after it) is Alt+`_`, and the caller's parser keeps the bytes after it.
+/// Consumed whole and ignored (`InternalEvent::Ignored`), up to [`APC_LIMIT`] bytes: a reply that never ends is dropped at
+/// the bound so a broken reply cannot swallow the keyboard for ever.
+fn parse_apc(buffer: &[u8], input_available: bool) -> io::Result<Option<InternalEvent>> {
+    match buffer.get(2) {
+        None => {
+            if input_available {
+                Ok(None)
+            } else {
+                Ok(Some(alt_underscore()))
+            }
+        }
+        Some(b'G') => {
+            if buffer.windows(2).skip(2).any(|w| w == b"\x1B\\") || buffer.len() > APC_LIMIT {
+                Ok(Some(InternalEvent::Ignored))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(_) => Ok(Some(alt_underscore())),
+    }
+}
+
+/// Longest APC sequence kept while its `ESC \\` end is waited for.
+const APC_LIMIT: usize = 4 * 1024;
+
+/// The Alt+`_` key: `ESC _` that is not the start of an APC sequence.
+pub(crate) fn alt_underscore() -> InternalEvent {
+    InternalEvent::Event(Event::Key(KeyEvent::new(
+        KeyCode::Char('_'),
+        KeyModifiers::ALT,
+    )))
 }
 
 pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
@@ -866,6 +902,23 @@ mod tests {
     use crate::event::{KeyEventState, KeyModifiers, MouseButton, MouseEvent};
 
     use super::*;
+
+    #[test]
+    fn test_apc_reply_is_consumed_and_alt_underscore_is_a_key() {
+        assert_eq!(
+            parse_event(b"\x1B_Gi=31;OK\x1B\\", false).unwrap(),
+            Some(InternalEvent::Ignored)
+        );
+        assert_eq!(parse_event(b"\x1B_Gi=31", false).unwrap(), None, "incomplete: wait for ST");
+        assert_eq!(
+            parse_event(b"\x1B_", false).unwrap(),
+            Some(alt_underscore())
+        );
+        assert_eq!(parse_event(b"\x1B_", true).unwrap(), None, "wait for a following G");
+        assert_eq!(parse_event(b"\x1B_x", false).unwrap(), Some(alt_underscore()));
+        let long = [b"\x1B_G".as_slice(), &vec![b'x'; 4 * 1024 + 1]].concat();
+        assert_eq!(parse_event(&long, false).unwrap(), Some(InternalEvent::Ignored), "bound drops an endless reply");
+    }
 
     #[test]
     fn test_esc_key() {

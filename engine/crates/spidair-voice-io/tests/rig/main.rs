@@ -9,6 +9,7 @@
 
 mod aec;
 mod barge;
+mod dictate;
 mod down;
 mod echo_path;
 mod fixtures;
@@ -19,9 +20,11 @@ mod null_sink;
 mod orphans;
 mod p3;
 mod p3_measure;
+mod quick;
 mod race;
 mod services;
 mod shut;
+mod speakers;
 mod spike;
 mod stdin;
 mod stop;

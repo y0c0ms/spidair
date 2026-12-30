@@ -210,7 +210,7 @@ pub(crate) fn after_refusal(
     let repairs = is_content_refusal(&message)
         && !cancel.is_cancelled()
         && !is_context_overflow(&message, window)
-        && !is_usage_limit(&message, window)
+        && !is_usage_limit(&message)
         && !is_about_the_request(&message);
     if !repairs {
         // The caller settles what this response means for repairs made before it.

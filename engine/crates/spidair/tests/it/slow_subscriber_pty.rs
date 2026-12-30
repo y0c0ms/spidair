@@ -6,6 +6,7 @@
 //! while the handler sleeps. Unix only (pseudo-terminals).
 
 #![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -84,18 +85,41 @@ fn fail_step(term: &mut Term, log: &Path, step: &str) -> ! {
 /// The timeout is in `spidair.log`, the screen holds none of its text, and the run goes on to its answer.
 #[test]
 fn a_slow_subscriber_is_logged_and_draws_nothing_on_the_screen() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    a_slow_handler_does_not_hold_the_run(&exe, &[]);
+}
+
+/// The same for an engine that has one CPU, as in a container: it had one worker thread then, the handler held it, and
+/// neither the wait nor anything else went on until the handler was done.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_one_cpu_a_slow_subscriber_still_does_not_hold_the_run() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    a_slow_handler_does_not_hold_the_run("taskset", &["--cpu-list", &first_cpu(), &exe]);
+}
+
+/// The first CPU this process may run on.
+#[cfg(target_os = "linux")]
+fn first_cpu() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .unwrap();
+    allowed.trim().split([',', '-']).next().unwrap().to_owned()
+}
+
+/// Runs the app with the slow extension as `program` with `before` ahead of the test binary's own arguments.
+fn a_slow_handler_does_not_hold_the_run(program: &str, before: &[&str]) {
     let h = Harness::new(vec![Reply::Text(ANSWER.into())]);
-    let exe = std::env::current_exe().unwrap();
-    let mut term = h.spawn_program(
-        exe.to_str().unwrap(),
-        &[
-            "--exact",
-            "slow_subscriber_pty::child_run",
-            "--nocapture",
-            "--test-threads=1",
-        ],
-        &[(CHILD_VAR, "1")],
-    );
+    let mut args = before.to_vec();
+    args.extend([
+        "--exact",
+        "slow_subscriber_pty::child_run",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let mut term = h.spawn_program(program, &args, &[(CHILD_VAR, "1")]);
     let log = h.agent.join("spidair.log");
     term.wait_for(MODEL);
     term.type_line("hello");

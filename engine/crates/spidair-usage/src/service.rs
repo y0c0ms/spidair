@@ -72,7 +72,7 @@ impl UsageService {
         let auth = load_auth(&self.auth_path);
         let env = match &self.env {
             Some(env) => env.clone(),
-            None => std::env::vars().collect(),
+            None => spidair_types::utf8_env(),
         };
         self.usage.fetch_all(&auth, &env, self.cache_path.as_deref()).await
     }

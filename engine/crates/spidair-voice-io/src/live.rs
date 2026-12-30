@@ -71,11 +71,39 @@ impl Tool {
 ///
 /// # Errors
 /// When the capture tool cannot be started (not installed, or no source).
+pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(device, tx, Msg::Frame, |status| {
+        Some(Msg::MicFault(format!("parec stopped: {status}")))
+    })
+}
+
+/// Listens to what `sink` plays, of every program. Frames arrive as `Msg::Room`; its end is no fault: when the device
+/// went, the route is looked at again.
+///
+/// # Errors
+/// When the capture tool cannot be started.
+pub(crate) fn listen(sink: &str, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(Some(&format!("{sink}.monitor")), tx, Msg::Room, |_| None)
+}
+
+/// Records `source` beside the capture, as it is before the echo canceller. Frames arrive as `Msg::Plain`.
+///
+/// # Errors
+/// When the capture tool cannot be started.
+pub(crate) fn beside(source: &str, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(Some(source), tx, Msg::Plain, |_| None)
+}
+
 #[expect(
     clippy::excessive_nesting,
     reason = "a worker loop: the nesting is the loop, the receive and the failure branch"
 )]
-pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, String> {
+fn record(
+    device: Option<&str>,
+    tx: Sender<Msg>,
+    frame_of: fn(Vec<i16>) -> Msg,
+    ended: fn(String) -> Option<Msg>,
+) -> Result<Tool, String> {
     let mut child = spawn(
         "parec",
         &raw_args(device, CAPTURE_LATENCY_MS),
@@ -93,26 +121,42 @@ pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, Str
                 Ok(0) | Err(_) => break,
                 Ok(n) => pending.extend_from_slice(&chunk[..n]),
             }
-            while pending.len() >= FRAME * 2 {
-                let frame: Vec<i16> = pending[..FRAME * 2]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                    .collect();
-                pending.drain(..FRAME * 2);
-                if tx.send(Msg::Frame(frame)).is_err() {
+            while let Some(frame) = take_frame(&mut pending) {
+                if tx.send(frame_of(frame)).is_err() {
                     thread_tool.stop();
                     return;
                 }
             }
         }
         // The tool's output ended: its exit status is the reason, so the log says why the microphone stopped.
-        if !thread_tool.stopped() {
-            let _ = tx.send(Msg::MicFault(format!("parec stopped: {}", thread_tool.status())));
+        if let Some(fault) = end_fault(&thread_tool, ended) {
+            let _ = tx.send(fault);
         }
     });
     Ok(tool)
+}
+
+/// One frame of raw s16le mono from the front of `pending`, if a whole one is there.
+fn take_frame(pending: &mut Vec<u8>) -> Option<Vec<i16>> {
+    if pending.len() < FRAME * 2 {
+        return None;
+    }
+    let frame = pending[..FRAME * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    pending.drain(..FRAME * 2);
+    Some(frame)
+}
+
+/// The event of a tool that ended by itself; none when the session stopped it.
+fn end_fault(tool: &Tool, ended: fn(String) -> Option<Msg>) -> Option<Msg> {
+    if tool.stopped() {
+        return None;
+    }
+    ended(tool.status())
 }
 
 /// The playback side: the samples the session takes go to `paplay` in order.
@@ -232,4 +276,42 @@ pub(crate) fn watch(tx: Sender<Msg>) -> Option<Tool> {
         }
     });
     Some(tool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FRAME, Msg, Tool, end_fault, take_frame};
+    use std::process::{Command, Stdio};
+
+    /// Two whole frames and a piece of the third: every byte once, in order.
+    #[test]
+    fn frames_are_taken_whole_and_the_piece_waits() {
+        let mut bytes: Vec<u8> = (0..FRAME * 2 + 4).map(|i| u8::try_from(i % 256).unwrap()).collect();
+        let first = take_frame(&mut bytes).expect("a whole frame");
+        assert_eq!(first.len(), FRAME);
+        assert_eq!(first[0], i16::from_le_bytes([0, 1]));
+        assert_eq!(bytes.len(), 4, "only the second frame's first two samples");
+        let mut short = vec![0u8; FRAME * 2 - 1];
+        assert!(take_frame(&mut short).is_none(), "one byte short is no frame");
+        assert!(take_frame(&mut bytes).is_none(), "no whole frame is not a frame");
+        bytes.extend_from_slice(&[0; FRAME * 2 - 4]);
+        let second = take_frame(&mut bytes).expect("the rest completes the frame");
+        assert_eq!(second.len(), FRAME);
+        assert_eq!(bytes, Vec::<u8>::new());
+    }
+
+    /// A tool the session stopped is no fault; one that ended is its status.
+    #[test]
+    fn a_stopped_tool_is_no_fault_and_one_that_ended_says_why() {
+        let ended = |status: String| Some(Msg::MicFault(status));
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).spawn().unwrap();
+        let tool = Tool::new(child);
+        assert!(
+            end_fault(&tool, ended).is_some(),
+            "a tool that ends by itself is a fault"
+        );
+        tool.stop();
+        assert!(end_fault(&tool, ended).is_none(), "a stopped tool is no fault");
+        let _ = child;
+    }
 }

@@ -22,7 +22,8 @@ pub struct BudgetHook {
     /// The run limits checked before each request: set at construction, changed while running by [`Self::set_run`].
     run: Mutex<Limits>,
     session: Limits,
-    price: Option<ModelCost>,
+    /// The model's prices, read again when the model of the session changes (see [`LifecycleHook::model_changed`]).
+    price: Mutex<Option<ModelCost>>,
     notifier: Notifier,
     commitments: Commitments,
 }
@@ -35,7 +36,7 @@ impl BudgetHook {
             budget: Mutex::new(Budget::new()),
             run: Mutex::new(run),
             session,
-            price,
+            price: Mutex::new(price),
             notifier,
             commitments: Commitments::default(),
         }
@@ -53,6 +54,12 @@ impl BudgetHook {
     /// takes the new limits at once, not at its next start.
     pub fn set_run(&self, run: Limits) {
         *self.run.lock().unwrap_or_else(PoisonError::into_inner) = run;
+    }
+
+    /// Replaces the model prices with `price` from the next response on: a model switch from a free or unpriced model
+    /// to a priced one makes the cost limit work from then on.
+    pub fn set_price(&self, price: Option<ModelCost>) {
+        *self.price.lock().unwrap_or_else(PoisonError::into_inner) = price;
     }
 
     /// The run limits the next check uses.
@@ -93,11 +100,62 @@ impl LifecycleHook for BudgetHook {
             .before_turn_with(&run, &self.session, &self.commitments.get())
     }
 
+    fn model_changed(&self, model: &spidair_types::Model) {
+        self.set_price(known_price(&model.cost));
+    }
+
     fn after_response(&self, _turn: u32, usage: &Usage) {
         let run = self.run_limits();
-        let notices = self.lock().on_turn(usage, self.price.as_ref(), &run, &self.session);
+        let price = self.price.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let notices = self.lock().on_turn(usage, price.as_ref(), &run, &self.session);
         for notice in notices {
             (self.notifier)(notice.message);
+        }
+    }
+}
+
+/// The model's prices as the budget needs them: `None` when no rate and no tier is set, as the engine's wiring reads them.
+fn known_price(cost: &ModelCost) -> Option<ModelCost> {
+    let unset = cost.input == 0.0
+        && cost.output == 0.0
+        && cost.cache_read == 0.0
+        && cost.cache_write == 0.0
+        && cost.tiers.as_ref().is_none_or(Vec::is_empty);
+    (!unset).then(|| cost.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spidair_types::{CostTier, ModelCost};
+
+    #[test]
+    fn known_price_is_none_only_when_no_rate_and_no_tier_is_set() {
+        let none = ModelCost::default();
+        assert_eq!(known_price(&none), None);
+        for cost in [
+            ModelCost {
+                input: 1.0,
+                ..ModelCost::default()
+            },
+            ModelCost {
+                output: 1.0,
+                ..ModelCost::default()
+            },
+            ModelCost {
+                cache_read: 1.0,
+                ..ModelCost::default()
+            },
+            ModelCost {
+                cache_write: 1.0,
+                ..ModelCost::default()
+            },
+            ModelCost {
+                tiers: Some(vec![CostTier::default()]),
+                ..ModelCost::default()
+            },
+        ] {
+            assert!(known_price(&cost).is_some(), "{cost:?}");
         }
     }
 }

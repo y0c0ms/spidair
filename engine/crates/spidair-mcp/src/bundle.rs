@@ -114,7 +114,10 @@ impl McpBundle {
             fingerprint: self.fingerprint.clone(),
             tools: listed.iter().map(CachedTool::from).collect(),
         };
-        write(path, &file)?;
+        if let Err(e) = write(path, &file) {
+            // The tools are in hand: a cache that cannot be written only costs the next start another listing.
+            spidair_types::log_line(&format!("mcp server {}: the tool cache is not written: {e}", self.name));
+        }
         Ok(listed)
     }
 
@@ -192,6 +195,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = McpConfig {
             disabled: std::collections::BTreeSet::new(),
+            problems: Vec::new(),
             servers: BTreeMap::from([(
                 "../escape".to_owned(),
                 ServerSpec::Stdio {

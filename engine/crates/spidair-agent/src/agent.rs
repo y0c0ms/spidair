@@ -72,8 +72,13 @@ pub(crate) struct State {
     /// The notices of sessions left behind, each with its session: they join that session's next request once it is in place
     /// again (see [`Agent::set_session_id`]).
     left_riders: Vec<(Option<String>, Message)>,
+    /// What the user's own commands (`!command`) gave while a run was active: they go in front of the user's next message, or
+    /// join the conversation when the run ends (see [`Agent::tell_with_next`]).
+    beside: Vec<Message>,
     /// Finished job results waiting for the next batch boundary.
     pub(crate) deliveries: Vec<Message>,
+    /// How many callers wait in [`Agent::take_over`]: a run that ends then starts no next one.
+    taking: u32,
     /// Results of jobs that another session started (see [`Agent::deliver_owed`]).
     pub(crate) owed: Vec<Owed>,
     /// Cancel token of the running run; `None` when idle.
@@ -180,11 +185,29 @@ impl State {
         }
     }
 
+    /// Writes what waited for the user's next message into the conversation: the run is over and no message took it.
+    fn write_beside(&mut self) {
+        for message in std::mem::take(&mut self.beside) {
+            self.add_message(message);
+        }
+    }
+
+    /// `next`, with what waits for the user's next message in front when `next` holds one.
+    fn with_beside(&mut self, next: Vec<Message>) -> Vec<Message> {
+        if !next.iter().any(|m| matches!(m, Message::User(_))) {
+            return next;
+        }
+        let mut all = std::mem::take(&mut self.beside);
+        all.extend(next);
+        all
+    }
+
     /// Steering messages and job results to add before the next request.
     pub(crate) fn take_steering(&mut self) -> Vec<Message> {
         let queued = !self.steering.is_empty();
         let steering = self.steering.drain(..).collect();
-        let mut next = lazy::announced(&self.cfg, steering);
+        let steering = lazy::announced(&self.cfg, steering);
+        let mut next = self.with_beside(steering);
         if queued {
             self.emit_queues();
         }
@@ -253,19 +276,76 @@ pub(crate) struct Inner {
 /// What a run awaits before its first model request (see [`Agent::set_request_barrier`]).
 pub type RequestBarrier = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Counts one caller of [`Agent::take_over`] while it waits, also when its future is dropped.
+struct Taking<'a>(&'a Agent);
+
+impl<'a> Taking<'a> {
+    fn new(agent: &'a Agent) -> Self {
+        agent.lock().taking += 1;
+        Self(agent)
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().taking -= 1;
+    }
+}
+
 /// The agent, kept idle while its conversation is replaced (see [`Agent::take_over`]). Dropped, it goes on: with the results
 /// the conversation now in place is owed, and with what asked for a run meanwhile.
 #[must_use = "the agent is only kept idle while this is held"]
-pub struct Held(Agent);
+pub struct Held(Option<Agent>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let agent = &self.0;
-        agent.with(|st| {
-            agent.deliver_owed_in(st);
-            crate::jobs::tell_owed(st);
-            agent.release(st);
+        if let Some(agent) = self.0.take() {
+            agent.with(|st| Self::let_go(&agent, st));
+        }
+    }
+}
+
+impl Held {
+    /// Compacts the conversation from a take-over without letting the agent go in between: the compaction keeps the
+    /// agent busy, a message queued or a job result that comes in keeps its wish, and the agent is released when the
+    /// compaction ends, as dropping the `Held` would, so the wish starts a run after it.
+    pub async fn compact(mut self) -> Result<CompactOutcome> {
+        let Some(agent) = self.0.as_ref() else {
+            return Err(Error::Session("the agent is no longer held".to_owned()));
+        };
+        let agent = agent.clone();
+        let taken = agent.with(|st| {
+            let compaction = st
+                .cfg
+                .compaction
+                .clone()
+                .ok_or_else(|| Error::Config("compaction is not configured".to_owned()));
+            match compaction {
+                Ok(compaction) => {
+                    // The held agent is busy; the compaction's run token is the one `abort` cancels.
+                    let cancel = CancelToken::new();
+                    st.run = Some(cancel.clone());
+                    agent.inner.busy.send_replace(true);
+                    Ok((compaction, cancel))
+                }
+                Err(e) => Err(e),
+            }
         });
+        let result = match taken {
+            Ok((compaction, cancel)) => agent.run_compaction(compaction.as_ref(), cancel).await,
+            Err(refused) => Err(refused),
+        };
+        if let Some(agent) = self.0.take() {
+            agent.with(|st| Self::let_go(&agent, st));
+        }
+        result
+    }
+
+    /// Releases what the `Held` kept: reports owed to this conversation, notices, and the run asked for meanwhile.
+    fn let_go(agent: &Agent, st: &mut State) {
+        agent.deliver_owed_in(st);
+        crate::jobs::tell_owed(st);
+        agent.release(st);
     }
 }
 
@@ -293,11 +373,13 @@ impl Agent {
             messages: Vec::new(),
             steering: VecDeque::new(),
             riders: Vec::new(),
+            beside: Vec::new(),
             left_riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
             input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
             deliveries: Vec::new(),
+            taking: 0,
             owed: Vec::new(),
             run: None,
             tool_batch: None,
@@ -364,9 +446,15 @@ impl Agent {
 
     /// Waits until every live subscriber has pulled the events emitted so far. The barriers are queued under the
     /// lock, so they follow exactly the events emitted before this call; the lock is released before the wait.
-    /// Subscribers dropped meanwhile are skipped.
-    pub(crate) async fn flush_subscribers(&self) {
+    /// Subscribers dropped meanwhile are skipped. A host that saves its session through a subscriber calls this
+    /// before it hands the session file over.
+    pub async fn flush_subscribers(&self) {
         self.flush_where(|_| true).await;
+    }
+
+    /// Waits at most `wait` for [`Agent::flush_subscribers`]; true when every live subscriber pulled the events in time.
+    pub async fn flush_subscribers_within(&self, wait: Duration) -> bool {
+        tokio::time::timeout(wait, self.flush_subscribers()).await.is_ok()
     }
 
     /// [`Agent::flush_subscribers`] for the subscribers `wanted` selects; the others are left alone.
@@ -483,12 +571,13 @@ impl Agent {
     pub fn start_checked(&self, message: impl Into<Message>, accepted: impl FnOnce(bool)) -> bool {
         let message = message.into();
         let mut st = self.lock();
-        accepted(st.run.is_none());
+        let held = st.taking > 0;
+        accepted(st.run.is_none() && !held);
         if st.stopped() {
             return false;
         }
         usage_wait::on_input(&mut st);
-        if st.run.is_some() {
+        if st.run.is_some() || held {
             st.follow_up.push_back(message);
             st.run_wanted = true;
             log_queues("follow-up queued", st.steering.len(), st.follow_up.len());
@@ -528,7 +617,7 @@ impl Agent {
         if st.stopped() {
             return false;
         }
-        if st.run.is_some() {
+        if st.run.is_some() || st.taking > 0 {
             st.run_wanted = true;
             st.queue_steer(message);
             true
@@ -559,6 +648,20 @@ impl Agent {
         }
     }
 
+    /// Adds `message` to the conversation for the user's next message to go with, and never starts or lengthens a run: what a
+    /// command the user ran themselves gave (`!command`). Idle, it joins now, as [`Agent::tell`] does. While a run is active it
+    /// waits, so the model does not read it in the middle of its work: it goes in front of the next message the user sends
+    /// into that run, else it joins when the run ends (Pi's `_flushPendingBashMessages`). Only ever at the end of the
+    /// conversation, so the cached prefix stays.
+    pub fn tell_with_next(&self, message: impl Into<Message>) {
+        let mut st = self.lock();
+        if st.run.is_some() {
+            st.beside.push(message.into());
+        } else {
+            st.add_message(message.into());
+        }
+    }
+
     /// Queues `message` for when the agent would stop (Pi's `followUp`). Only queues: it never starts a run. A
     /// queued follow-up waits for the next run when the agent is idle.
     pub fn follow_up(&self, message: impl Into<Message>) {
@@ -578,7 +681,7 @@ impl Agent {
     pub(crate) fn start_or_deliver(&self, st: &mut State, message: Message) {
         if st.shut_down() {
             st.add_message(message);
-        } else if st.run.is_some() || st.stopped() {
+        } else if st.run.is_some() || st.stopped() || st.taking > 0 {
             st.run_wanted = true;
             st.deliveries.push(message);
         } else {
@@ -634,10 +737,13 @@ impl Agent {
     /// other. What comes in meanwhile waits, and a prompt or a job's result starts a run then. Must not be called, nor
     /// [`Agent::compact`] or [`Agent::wait_idle`], by who holds it.
     pub async fn take_over(&self) -> Held {
+        // Counted while this waits: what is queued, or a job that ends meanwhile, would else start a run in the
+        // conversation that is about to be left, and be waited for to its end.
+        let _waits = Taking::new(self);
         while !self.take_or_cancel() {
             self.wait_idle().await;
         }
-        Held(self.clone())
+        Held(Some(self.clone()))
     }
 
     /// Makes the idle agent busy and says so; a run that is active is cancelled instead.
@@ -648,7 +754,6 @@ impl Agent {
             return false;
         }
         st.run = Some(CancelToken::new());
-        st.run_wanted = false;
         self.inner.busy.send_replace(true);
         true
     }
@@ -701,7 +806,8 @@ impl Agent {
             st.emit_queues();
             log_queues("follow-up delivered at run end", st.steering.len(), st.follow_up.len());
             st.run_start();
-            next = lazy::announced(&st.cfg, vec![message]);
+            let message = lazy::announced(&st.cfg, vec![message]);
+            next = st.with_beside(message);
         } else if steering_waiting > 0 && !next.is_empty() {
             log_queues("steer delivered at run end", st.steering.len(), st.follow_up.len());
         }
@@ -760,7 +866,7 @@ impl Agent {
     /// the agent ends. [`Agent::abort`] takes the wish back.
     pub fn want_run(&self) {
         let mut st = self.lock();
-        if st.run.is_some() {
+        if st.run.is_some() || st.taking > 0 {
             st.run_wanted = true;
         } else {
             self.start_queued_in(&mut st);
@@ -777,7 +883,7 @@ impl Agent {
 
     /// [`Agent::start_queued`] under the state lock, for the turn loop's error end.
     pub(crate) fn start_queued_in(&self, st: &mut State) -> bool {
-        if st.run.is_some() || st.stopped() {
+        if st.run.is_some() || st.stopped() || st.taking > 0 {
             return false;
         }
         let Some(initial) = Self::take_next_batch(st) else {
@@ -791,11 +897,15 @@ impl Agent {
     /// subscriber that receives `agent_end` finds [`Agent::is_idle`] true, and nothing starts between the two events.
     pub(crate) fn end_run(&self, st: &mut State, added: &[Message]) {
         st.run = None;
-        st.run_wanted = false;
+        // A wish that came in while a take-over holds the agent waits for the drop of its [`Held`].
+        if st.taking == 0 {
+            st.run_wanted = false;
+        }
         // Asked of this run only: a run that failed or was aborted would leave it to stop the next task half-way.
         if st.stop_after_turn == StopAfterTurn::Asked {
             st.stop_after_turn = StopAfterTurn::No;
         }
+        st.write_beside();
         self.inner.busy.send_replace(false);
         st.emit(&AgentEvent::AgentEnd {
             messages: added.to_vec(),
@@ -926,7 +1036,9 @@ impl Agent {
     /// operator.
     pub fn work_pending(&self) -> bool {
         let st = self.lock();
-        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(|j| j.info.status == JobStatus::Running)
+        // A job of another session starts nothing here: its result waits for that session.
+        let brings_a_run = |job| crate::jobs::reports_here(&st, job);
+        st.run.is_some() || st.usage.resume_expected() || st.jobs.iter().any(brings_a_run)
     }
 
     /// Esc: aborts the run and, once it has ended, sends the queued messages (steering, then follow-ups) as the message of
@@ -995,6 +1107,11 @@ impl Agent {
     /// The conversation so far.
     pub fn messages(&self) -> Vec<Message> {
         self.lock().messages.clone()
+    }
+
+    /// What `read` makes of the conversation so far, read under the lock: for a question that needs no copy of it.
+    pub fn read_messages<R>(&self, read: impl FnOnce(&[Message]) -> R) -> R {
+        read(&self.lock().messages)
     }
 
     /// The `details` of the newest tool result of `tool`, with the id of the call that produced it: read and cloned
@@ -1083,8 +1200,9 @@ impl Agent {
     /// Makes the agent idle after a compaction or a [`Held`], and starts the run that was asked for meanwhile.
     fn release(&self, st: &mut State) {
         st.run = None;
+        st.write_beside();
         self.inner.busy.send_replace(false);
-        if std::mem::take(&mut st.run_wanted) {
+        if st.taking == 0 && std::mem::take(&mut st.run_wanted) {
             self.start_queued_in(st);
         }
     }
@@ -1217,10 +1335,14 @@ impl Agent {
         }
         st.cfg.provider = provider;
         st.cfg.model = model;
+        // Under the lock, as the hooks must be fast and must not call the agent back (see `LifecycleHook`).
+        for hook in &st.cfg.lifecycle_hooks {
+            hook.model_changed(&st.cfg.model);
+        }
     }
 
     /// Sets the chosen thinking level. It does not change the request effort: a model that cannot change its effort
-    /// mid-session refuses the change or asks first (see `spidair_rpc::fixed_effort_refusal`), and the effort changes at
+    /// mid-session refuses the change or asks first (see `spidair_rpc::level_refusal`), and the effort changes at
     /// the next compaction (see [`Agent::request_thinking`]).
     pub fn set_thinking(&self, thinking: ThinkingLevel) {
         self.set_thinking_as(thinking, thinking);
@@ -1244,9 +1366,12 @@ impl Agent {
         }
         st.cfg.thinking = level;
         st.chosen_thinking = None;
-        if level != before
-            && st.request_thinking.is_some()
-            && spidair_provider::keeps_cache_on_level_change(&st.cfg.model)
+        // The markers of a model that takes them carry the level: only thinking on or off is fixed there.
+        let model = &st.cfg.model;
+        let follows = st.request_thinking.is_some_and(|effort| {
+            spidair_provider::crosses_off(effort, level) || !spidair_provider::takes_mid_convo_effort(model)
+        });
+        if level != before && follows && !spidair_provider::rereads_the_cache(model, st.request_thinking, before, level)
         {
             st.request_thinking = Some(level);
         }
@@ -1282,9 +1407,14 @@ impl Agent {
 
     /// [`Agent::set_session_id`] and [`Agent::replace_messages`] as one step, for a switch to another session: a job that
     /// ends between two steps finds the old conversation under the new id, or the new one under the old id, and its result
-    /// reaches the wrong session.
-    pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>) {
+    /// reaches the wrong session. `saved` says whether the conversation now in place has a session file: a conversation
+    /// without one cannot be resumed, and its job notices do not offer `/resume`.
+    pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>, saved: bool) {
         let mut st = self.lock();
+        st.cfg.saved = saved;
+        // A run asked for in the conversation left behind does not start in this one. A take-over that replaces
+        // nothing keeps the wish for its [`Held`]'s drop.
+        st.run_wanted = false;
         Self::rename_session(&mut st, id);
         Self::set_messages(&mut st, messages);
     }
@@ -1294,13 +1424,16 @@ impl Agent {
             return;
         }
         let before = std::mem::replace(&mut st.cfg.session_id, id);
+        // A resume waiting for a usage limit belongs to the conversation that hit it, not to the one that takes its place.
+        usage_wait::on_input(st);
         let waiting = std::mem::take(&mut st.deliveries);
         st.owed.extend(waiting.into_iter().map(|message| Owed {
             session: before.clone(),
             message,
             told: false,
         }));
-        let riders = std::mem::take(&mut st.riders);
+        let mut riders = std::mem::take(&mut st.riders);
+        riders.append(&mut st.beside);
         let mut left = std::mem::take(&mut st.left_riders);
         left.extend(riders.into_iter().map(|message| (before.clone(), message)));
         let (back, left) = left
@@ -1419,6 +1552,94 @@ mod tests {
             assert_eq!(told_at_a_stop(&agent, halt).await, ["run-1"], "halt: {halt}");
             assert_eq!(agent.messages().len(), 1, "halt: {halt}");
         }
+    }
+
+    /// The prompt that starts a run is told it starts it; one during a run or a take-over is queued instead.
+    #[tokio::test]
+    async fn start_checked_tells_whether_a_run_starts() {
+        let agent = agent_with(Vec::new());
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("idle"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(true), "an idle agent starts the message's run");
+
+        let agent = agent_with(Vec::new());
+        agent.lock().run = Some(CancelToken::new());
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("busy"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(false), "a message behind the run is queued");
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("held"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(false), "a message during a take-over is queued");
+        let st = agent.lock();
+        assert!(st.run.is_none(), "the take-over keeps the agent idle");
+        assert_eq!(st.follow_up.len(), 1);
+        assert!(st.run_wanted, "the queued message asks for the run after the take-over");
+    }
+
+    /// A steer while a run or a take-over holds the agent joins the steering queue, not the follow-ups and starts no run.
+    #[tokio::test]
+    async fn steer_or_start_steers_when_a_run_or_take_over_holds_the_agent() {
+        let agent = agent_with(Vec::new());
+        agent.start(UserMessage::new("first"));
+        assert!(agent.steer_or_start(UserMessage::new("while-run")));
+        {
+            let st = agent.lock();
+            assert_eq!(st.steering.len(), 1, "queued as a steer behind the run");
+            assert!(st.follow_up.is_empty());
+            assert!(st.run_wanted);
+        }
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        assert!(agent.steer_or_start(UserMessage::new("while-held")));
+        let st = agent.lock();
+        assert!(st.run.is_none(), "no run starts during a take-over");
+        assert_eq!(st.steering.len(), 1, "queued as a steer for after the take-over");
+        assert!(st.follow_up.is_empty());
+    }
+
+    /// A wish for a run stays a wish while a run or a take-over holds the agent.
+    #[test]
+    fn want_run_keeps_the_wish_for_after_the_run_or_take_over() {
+        let agent = agent_with(Vec::new());
+        agent.lock().run = Some(CancelToken::new());
+        agent.want_run();
+        assert!(agent.lock().run_wanted);
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        agent.want_run();
+        let st = agent.lock();
+        assert!(st.run.is_none());
+        assert!(st.run_wanted);
+    }
+
+    /// No queued message starts a run while a run, a stop or a take-over holds the agent; an idle agent starts one.
+    #[tokio::test]
+    async fn start_queued_starts_only_when_the_agent_is_idle() {
+        let busy = agent_with(Vec::new());
+        busy.lock().run = Some(CancelToken::new());
+        busy.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!busy.start_queued(), "a run holds the agent");
+
+        let stopped = agent_with(Vec::new());
+        stopped.lock().stop = Stop::Done;
+        stopped.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!stopped.start_queued(), "a stopped agent takes no run");
+
+        let held = agent_with(Vec::new());
+        held.lock().taking = 1;
+        held.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!held.start_queued(), "a take-over holds the agent");
+        assert!(held.lock().run.is_none());
+
+        let idle = agent_with(Vec::new());
+        idle.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(idle.start_queued(), "an idle agent starts the queued message");
+        assert!(idle.lock().run.is_some());
     }
 
     #[test]

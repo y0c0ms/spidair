@@ -75,8 +75,10 @@ pub(crate) async fn run(ui: &UnboundedSender<UiRequest>, rewind: Option<&Rewind>
 /// `/rewind` from the UI: the answer in progress ends first (as `/tree` does), then the dialogs run in a task of their own.
 pub(crate) fn spawn_rewind(controls: Controls) {
     tokio::spawn(async move {
-        drop(controls.settle().await);
+        // Kept while the dialogs run: a prompt queued behind the answer waits until the rewind is done.
+        let _held = controls.settle().await;
         run(&controls.ui, controls.rewind.as_deref()).await;
+        controls.remember_cache_prefix();
     });
 }
 

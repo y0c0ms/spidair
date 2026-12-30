@@ -1162,3 +1162,26 @@ fn a_is_left_to_the_prompt_when_no_done_card_is_old() {
     assert!(!board.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
     assert!(!draw_at(&mut board, 120, 30).join("\n").contains("older"));
 }
+
+/// The wheel over an open card reads on in the card; the rows under it stay where they were.
+#[test]
+fn the_wheel_over_an_open_card_scrolls_the_card_and_not_the_rows() {
+    let history: Vec<String> = (0..40).map(|i| format!("- line {i:02}")).collect();
+    let history = history.join("\n");
+    let text = format!("# A card\n\nstatus: backlog\nsummary: s\n\n## History\n{history}");
+    let dir = repo(&[("2026-12-20-long.md", text)]);
+    let mut board = shown(dir.path(), Instant::now());
+    let rows = lines(&mut board);
+    assert!(board.on_key(key(KeyCode::Enter)));
+    let opened = lines(&mut board);
+    mouse(&mut board, MouseEventKind::ScrollDown, 10, 5, KeyModifiers::NONE);
+    let down = lines(&mut board);
+    assert_ne!(down, opened, "the card moved");
+    mouse(&mut board, MouseEventKind::ScrollLeft, 10, 5, KeyModifiers::NONE);
+    assert_eq!(lines(&mut board), down, "a sideways wheel moves nothing");
+    mouse(&mut board, MouseEventKind::ScrollUp, 10, 5, KeyModifiers::NONE);
+    assert_eq!(lines(&mut board), opened, "and back");
+    mouse(&mut board, MouseEventKind::ScrollDown, 10, 5, KeyModifiers::NONE);
+    assert!(board.on_key(key(KeyCode::Esc)));
+    assert_eq!(lines(&mut board), rows, "the rows did not move");
+}

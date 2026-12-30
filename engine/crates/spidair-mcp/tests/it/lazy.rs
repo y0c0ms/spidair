@@ -249,3 +249,18 @@ async fn a_tool_of_a_loaded_bundle_starts_the_server_on_first_call_only() {
     assert_eq!(text_of(second), "two");
     assert_eq!(starts(&marker), before + 1, "the second call reuses the connection");
 }
+
+/// A cache file that cannot be written (a full disk, a read-only directory) still leaves the listed tools to the
+/// session; only the next start lists again.
+#[tokio::test]
+async fn a_cache_that_cannot_be_written_keeps_the_listed_tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join("mcp-cache");
+    std::fs::write(&cache, "a plain file where the cache directory should be").expect("write");
+    let cfg = fake_config(&json!({}));
+    let bundle = bundles_at(&cfg, &cache).pop().expect("one bundle");
+    let tools = bundle.load(false).await.expect("the tools are listed");
+    let mut got: Vec<String> = tools.iter().map(|t| t.definition().name).collect();
+    got.sort();
+    assert_eq!(got, fake_names());
+}
