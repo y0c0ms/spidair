@@ -1,0 +1,20 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: "t.frame(4, 8)"
+---
+|    |
+:tttt:
+|    |
+:tttt:
+|    |
+:tttt:
+|─ Ag|
+:daaa:
+|Todo|
+:aaaa:
+|  · |
+:dddt:
+|    |
+:tttt:
+|tab…|
+:dddd:
