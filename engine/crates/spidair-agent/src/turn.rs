@@ -734,8 +734,9 @@ fn refusal(call: &ToolCall, known: bool, truncated: bool, cancel: &CancelToken) 
     }
 }
 
-/// The hook's checks of a call that may run: `gate` (cut short by the run's abort), then `before_call`.
-async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelToken) -> Option<String> {
+/// The hook's checks of a call that may run: `gate` (cut short by the run's abort), then `before_call`. The refusal, or
+/// `None` when the call may run. Auto-verify asks it too, so its command passes exactly what a bash call passes.
+pub async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelToken) -> Option<String> {
     let gated = tokio::select! {
         biased;
         () = cancel.cancelled() => Some("Operation aborted".to_owned()),

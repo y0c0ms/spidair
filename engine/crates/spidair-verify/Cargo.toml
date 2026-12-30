@@ -11,7 +11,6 @@ publish.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 spidair-agent.workspace = true
-spidair-guard.workspace = true
 spidair-proctree.workspace = true
 spidair-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }

@@ -262,13 +262,14 @@ mod tests {
 
     #[test]
     fn verify_enabled_matrix() {
-        // headless profile on, interactive off, no UI (print) on, RPC (has UI, not headless) off
-        assert!(verify_enabled(None, true, true));
-        assert!(!verify_enabled(None, false, true));
-        assert!(verify_enabled(None, false, false));
-        // a saved value wins both ways
-        assert!(!verify_enabled(Some(false), true, true));
-        assert!(verify_enabled(Some(true), false, true));
+        // Off unless settings.json turns it on, whatever the mode (operator, 30 Dec 2026).
+        assert!(!verify_enabled(None, None));
+        assert!(!verify_enabled(Some(false), None));
+        assert!(verify_enabled(Some(true), None));
+        // A saved session entry can turn it off, never on.
+        assert!(!verify_enabled(Some(true), Some(false)));
+        assert!(!verify_enabled(None, Some(true)));
+        assert!(verify_enabled(Some(true), Some(true)));
     }
 
     #[test]

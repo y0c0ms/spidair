@@ -980,6 +980,7 @@ pub(crate) fn build_with(
     let base_prompt = base.text(cwd);
     cfg.lazy_tools.clone_from(&lazy);
     cfg.system_prompt = wiring.system_prompt(&base_prompt, &cfg);
+    wiring.tools_chosen(&tools);
     cfg.tools = tools;
     cfg.job_tool = job_tool;
     // A job that ends this soon (a search whose backends all refuse at once, a short browser script) is answered

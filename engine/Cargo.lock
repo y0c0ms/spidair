@@ -5520,7 +5520,6 @@ dependencies = [
  "regex",
  "serde_json",
  "spidair-agent",
- "spidair-guard",
  "spidair-proctree",
  "spidair-types",
  "tempfile",

@@ -51,5 +51,6 @@ pub use events::{AgentEvents, TryRecvError};
 pub use hook::{HookChain, LifecycleHook, ToolHook};
 pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, job_tool, recovered_result};
 pub use lazy::{LAZY_TOOLS_TYPE, declares_mid_conversation};
+pub use turn::gate_then_before;
 pub use usage_limit::{ResumeSource, UsageWindow};
 pub use usage_wait::{PendingResume, UsageSource};
