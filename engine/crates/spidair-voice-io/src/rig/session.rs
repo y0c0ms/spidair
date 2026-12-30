@@ -1102,6 +1102,7 @@ impl Session {
             return;
         }
         self.tts_voice = Some((voice.to_owned(), speed));
+        self.speech.sounds(voice, speed);
         for text in texts {
             let request = Request {
                 generation: None,

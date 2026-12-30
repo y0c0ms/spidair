@@ -396,7 +396,8 @@ impl Voice {
             hold: Arc::clone(&hold),
             hold_id: None,
         };
-        live.prepare_phrases();
+        let acts = live.speak_at(config.speed.get(), false);
+        live.run(acts);
         self.put_in_place(live, muted);
         self.keep(id, &hold);
         let voice = Arc::clone(self);
@@ -535,9 +536,13 @@ impl Voice {
             VoiceCommand::Mute(on) => live.helper.send(&Command::Mute { on }),
             VoiceCommand::Stop => live.stop_speech(),
             VoiceCommand::Speed(speed) => {
-                live.speed = f64::from(speed.hundredths()) / 100.0;
-                live.prepare_phrases();
+                let acts = live.speak_at(f64::from(speed.hundredths()) / 100.0, false);
+                live.run(acts);
             }
+        }
+        // The mic key ends a reply that is read out (operator, 2026-12-28), as Esc does.
+        if matches!(command, VoiceCommand::Mute(_)) && live.talk.is_reading() {
+            live.stop_speech();
         }
     }
 
@@ -695,9 +700,21 @@ impl Live {
         if open != was {
             self.helper.send(&Command::Configure(open));
         }
-        if sounds_new || speaks_now {
+        if sounds_new {
+            let acts = self.speak_at(self.speed, true);
+            self.run(acts);
+        } else if speaks_now {
             self.prepare_phrases();
         }
+    }
+
+    /// Speaks at `speed` from the next sentence on, and with `anew` in another voice.
+    fn speak_at(&mut self, speed: f64, anew: bool) -> Vec<Act> {
+        self.speed = speed;
+        self.prepare_phrases();
+        let mut acts = Vec::new();
+        self.talk.sounds(speed, anew, Instant::now(), &mut acts);
+        acts
     }
 
     /// Carries out what [`Talk`] asks.
@@ -828,11 +845,11 @@ impl Live {
                 ControlAct::AbortRun => self.link.command(AppCommand::Abort),
                 // A question on screen is answered through its own path; the phrases never see one.
                 ControlAct::DenyQuestion => {}
-                ControlAct::Say(line) => self.talk.say_line(line, now, &mut acts),
+                ControlAct::Say(line) => self.talk.say_line(&line, now, &mut acts),
                 ControlAct::Notice(text) => self.link.notice(&text),
                 // The panel's speed chip says it, and the next sentence is heard at it.
                 ControlAct::SetSpeed(quarters) => {
-                    self.speed = f64::from(quarters) / 4.0;
+                    acts.extend(self.speak_at(f64::from(quarters) / 4.0, false));
                     self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
                 }
                 ControlAct::SetProgress(every) => {
@@ -841,7 +858,7 @@ impl Live {
                         || "All right, no progress words.".to_owned(),
                         |every| format!("All right, progress every {every} seconds."),
                     );
-                    self.talk.say_line(said, now, &mut acts);
+                    self.talk.say_line(&said, now, &mut acts);
                 }
             }
         }
@@ -958,9 +975,7 @@ impl Live {
         match answer.stop_reason {
             // What was said of it so far, and its half sentence, are no answer any more.
             StopReason::Aborted => self.talk.stop_speech(now, acts),
-            // The request may be sent again, and the text comes once more, as a new reply: the half sentence at the end of
-            // this one is never spoken.
-            StopReason::Error => {}
+            StopReason::Error => self.talk.reply_broke(acts),
             _ => self.talk.reply_end(&whole, now, acts),
         }
     }
@@ -1801,6 +1816,66 @@ mod tests {
             assert!(told.len() == 2 && told[1].starts_with("stop"), "{told:?}");
         }
         assert_eq!(told_of_an_answer(Some(StopReason::Error)), [first]);
+    }
+
+    /// Operator, 28 December 2026: a reply that is read for minutes stops at the mic key. A mute while the agent still works
+    /// is no stop: the answer is read when it comes.
+    #[tokio::test]
+    async fn the_mic_key_ends_a_reply_that_is_read_out() {
+        let mute = |voice: &Voice| voice.command(VoiceCommand::Mute(true));
+        let unmute = |voice: &Voice| voice.command(VoiceCommand::Mute(false));
+        let ends = |voice: &Voice| ends(voice, StopReason::Stop);
+        assert_eq!(told_of(&[&half_an_answer, &mute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&half_an_answer, &unmute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&mute, &half_an_answer, &ends]), ["mute", "speak", "speak"]);
+    }
+
+    /// The commands the helper got while `steps` were done, by name.
+    fn told_of(steps: &[&dyn Fn(&Voice)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        for step in steps {
+            step(&voice);
+        }
+        voice.stop();
+        closed(&got);
+        let names = commands(&got, 1).into_iter().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+            line["cmd"].as_str().unwrap().to_owned()
+        });
+        names.filter(|name| name != "open" && name != "close").collect()
+    }
+
+    /// The panel's speed is used for what waits, too: the sentences are asked for again.
+    #[tokio::test]
+    async fn a_speed_picked_while_a_reply_is_read_is_used_for_what_was_not_heard_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        half_an_answer(&voice);
+        voice.command(VoiceCommand::Speed(spidair_tui::voice::Speed::spoken(150)));
+        voice.stop();
+        closed(&got);
+        let told: Vec<String> = commands(&got, 5)
+            .iter()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                format!("{} {} {}", line["cmd"].as_str().unwrap(), line["gen"], line["speed"])
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "open null null",
+                "speak 1 1.0",
+                "stop 1 null",
+                "speak 2 1.5",
+                "close null null"
+            ]
+        );
     }
 
     /// The hold is renewed: a session that listens for longer than the 20 s of a heartbeat keeps the microphone.

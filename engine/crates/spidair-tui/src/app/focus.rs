@@ -43,6 +43,10 @@ impl App {
             self.last_escape = None;
             return Some(AppCommand::StopShell);
         }
+        // Esc while a reply is read out ends the reading and does nothing else (operator, 2026-12-28).
+        if let Some(command) = self.end_reading(now) {
+            return Some(command);
+        }
         if self.running && self.prompt.waiting() {
             self.last_escape = None;
             self.prompt.clear_stop();
