@@ -1,0 +1,15 @@
+---
+source: crates/spidair-tui/src/panel/side/collapsed.rs
+expression: "snapshot(IconMode::Nerd, 8)"
+---
+│󰄽 
+│󰚩2
+│󱁉•
+│󰖟 
+│󰉖+
+│󰄵 
+│  
+│  
+--
+   
+ ^^
