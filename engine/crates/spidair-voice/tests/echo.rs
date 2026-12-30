@@ -2,7 +2,7 @@
 //! the user's: a capture is echo when at least 60% of its words are in the last 2 s of spoken text and it opened within 2 s
 //! of playback ending.
 
-use spidair_voice::echo::{OPEN_AFTER_END_MS, SHARE_MIN, SpokenTail, WINDOW_MS, is_echo, share, words};
+use spidair_voice::echo::{OPEN_AFTER_END_MS, SHARE_MIN, SpokenTail, WINDOW_MS, is_echo, share, without_played, words};
 
 #[test]
 fn vm56_words_are_lower_case_and_without_punctuation() {
@@ -118,4 +118,36 @@ fn f6_the_matcher_is_not_fooled_by_the_user_saying_other_words() {
         !is_echo("no wait stop that one", &tail, 5_300, Some(5_000)),
         "the user's correction shares no words with the reply: an utterance, not echo"
     );
+}
+
+/// A talk that played on the speakers on 28 December 2026, as the recogniser heard it.
+const TALK: &str = "I was reading yesterday a poem called The Light of Asia, and I read in that how a Buddha, seeing a \
+tigress perishing of thirst, with her mouth upon the dry stone of a stream, offered himself.";
+
+#[test]
+fn what_another_program_played_is_not_the_users() {
+    for heard in [
+        TALK,
+        "a poem called the light of Asia and I read",
+        // Misheard behind the canceller, at the edges and in the middle.
+        "Yesterday a poem cold The Light of Asia, and I read in that how a Buddha seeing the tigers perishing of thirst.",
+        "the dry stone",
+    ] {
+        assert_eq!(without_played(heard, TALK), "", "{heard}");
+    }
+}
+
+#[test]
+fn the_users_words_over_it_are_kept() {
+    let his = "Please check whether the backup of last night has finished.";
+    assert_eq!(without_played(his, TALK), his);
+    assert_eq!(without_played(his, ""), his);
+    assert_eq!(without_played("Yes.", TALK), "Yes.");
+    let mixed = format!("I was reading yesterday a poem. {his} And I read in that how a Buddha");
+    assert_eq!(without_played(&mixed, TALK), his);
+    let behind = format!("the light of Asia, and I read {his}");
+    assert_eq!(without_played(&behind, TALK), his);
+    let before = format!("{his} with her mouth upon the dry stone of a stream");
+    assert_eq!(without_played(&before, TALK), his);
+    assert_eq!(without_played("  ", TALK), "");
 }

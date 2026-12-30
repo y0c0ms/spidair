@@ -71,11 +71,39 @@ impl Tool {
 ///
 /// # Errors
 /// When the capture tool cannot be started (not installed, or no source).
+pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(device, tx, Msg::Frame, |status| {
+        Some(Msg::MicFault(format!("parec stopped: {status}")))
+    })
+}
+
+/// Listens to what `sink` plays, of every program. Frames arrive as `Msg::Room`; its end is no fault: when the device
+/// went, the route is looked at again.
+///
+/// # Errors
+/// When the capture tool cannot be started.
+pub(crate) fn listen(sink: &str, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(Some(&format!("{sink}.monitor")), tx, Msg::Room, |_| None)
+}
+
+/// Records `source` beside the capture, as it is before the echo canceller. Frames arrive as `Msg::Plain`.
+///
+/// # Errors
+/// When the capture tool cannot be started.
+pub(crate) fn beside(source: &str, tx: Sender<Msg>) -> Result<Tool, String> {
+    record(Some(source), tx, Msg::Plain, |_| None)
+}
+
 #[expect(
     clippy::excessive_nesting,
     reason = "a worker loop: the nesting is the loop, the receive and the failure branch"
 )]
-pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, String> {
+fn record(
+    device: Option<&str>,
+    tx: Sender<Msg>,
+    frame_of: fn(Vec<i16>) -> Msg,
+    ended: fn(String) -> Option<Msg>,
+) -> Result<Tool, String> {
     let mut child = spawn(
         "parec",
         &raw_args(device, CAPTURE_LATENCY_MS),
@@ -101,15 +129,17 @@ pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, Str
                     .map(|b| i16::from_le_bytes([b[0], b[1]]))
                     .collect();
                 pending.drain(..FRAME * 2);
-                if tx.send(Msg::Frame(frame)).is_err() {
+                if tx.send(frame_of(frame)).is_err() {
                     thread_tool.stop();
                     return;
                 }
             }
         }
         // The tool's output ended: its exit status is the reason, so the log says why the microphone stopped.
-        if !thread_tool.stopped() {
-            let _ = tx.send(Msg::MicFault(format!("parec stopped: {}", thread_tool.status())));
+        if !thread_tool.stopped()
+            && let Some(fault) = ended(thread_tool.status())
+        {
+            let _ = tx.send(fault);
         }
     });
     Ok(tool)

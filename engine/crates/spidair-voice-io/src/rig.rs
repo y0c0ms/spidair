@@ -35,6 +35,10 @@ pub(crate) enum Msg {
     StdinError,
     /// One capture frame of 512 samples (from the mic clip, or silence once the clip ended).
     Frame(Vec<i16>),
+    /// 512 samples of what the speakers play.
+    Room(Vec<i16>),
+    /// 512 samples of the mic before the echo canceller.
+    Plain(Vec<i16>),
     /// A speech-to-text request answered (from its own thread).
     Stt(crate::transcribe::Done),
     /// A speech-to-text request of a dictation answered (from its own thread).
@@ -214,6 +218,17 @@ impl Helper {
         self.exit_code
     }
 
+    /// A frame recorded beside the mic: what the speakers play, or the mic before the echo canceller.
+    fn heard(&mut self, frame: &[i16], played: bool) {
+        if let Some(session) = self.session.as_mut() {
+            if played {
+                session.room_frame(frame);
+            } else {
+                session.plain_frame(frame);
+            }
+        }
+    }
+
     fn handle(&mut self, msg: Msg) -> Flow {
         match msg {
             Msg::Cmd(command) => return self.command(command),
@@ -227,6 +242,8 @@ impl Helper {
                     dictation.frame(&frame, self.last_frame);
                 }
             }
+            Msg::Room(frame) => self.heard(&frame, true),
+            Msg::Plain(frame) => self.heard(&frame, false),
             Msg::Stt(done) => {
                 if let Some(session) = self.session.as_mut() {
                     session.stt_done(done);

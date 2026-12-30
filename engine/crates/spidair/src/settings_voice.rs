@@ -224,6 +224,13 @@ fn listening_speech_and_service_rows(
             |c| c.barge_in_without_canceller,
             "Headphones and speakers are told apart by themselves, and speakers always get the echo canceller. On: an output that does not say what it is counts as headphones when no canceller can be loaded for it.",
         ),
+        toggle_row(
+            saved,
+            "voice.ignoreOtherAudio",
+            "Ignore other audio",
+            |c| c.ignore_other_audio,
+            "What other programs play on the speakers, a podcast or music, is not taken for your words.",
+        ),
         // Speech (VM-37, VM-30, VM-96, VM-142, VM-64).
         speed_row(saved),
         toggle_row(
@@ -905,12 +912,13 @@ pub(crate) fn delete_voice_logs(agent_dir: &Path) -> io::Result<usize> {
 // ---- The voice route (VM-197): the phrases a voice command maps to a row. ----
 
 /// The spoken names of the rows: the name a voice phrase uses for each row id (VM-197). Every Voice row has one.
-pub(crate) const SPOKEN: [(&str, &str); 27] = [
+pub(crate) const SPOKEN: [(&str, &str); 28] = [
     ("start with voice", "voice.startWithVoice"),
     ("listening mode", "voice.mode"),
     ("silence window", "voice.silenceMs"),
     ("barge-in", "voice.bargeIn"),
     ("barge-in without canceller", "voice.bargeInWithoutCanceller"),
+    ("ignore other audio", "voice.ignoreOtherAudio"),
     ("speed", "voice.speed"),
     ("acknowledgements", "voice.acknowledge"),
     ("spoken progress", "voice.spokenProgressSec"),

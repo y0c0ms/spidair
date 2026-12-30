@@ -135,6 +135,13 @@ fn stt_fallback_remote_host_needs_the_allow_like_the_main_url() {
 }
 
 #[test]
+fn other_audio_is_ignored_unless_the_setting_says_no() {
+    assert!(VoiceConfig::default().ignore_other_audio);
+    let off = VoiceConfig::from_map(&map(&json!({"voice.ignoreOtherAudio": false}))).expect("a flag");
+    assert!(!off.ignore_other_audio);
+}
+
+#[test]
 fn barge_in_without_canceller_is_off_by_default_and_read_as_a_flag() {
     assert!(!VoiceConfig::default().barge_in_without_canceller);
     let on = VoiceConfig::from_map(&map(&json!({"voice.bargeInWithoutCanceller": true}))).expect("a flag");

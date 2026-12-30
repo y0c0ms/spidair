@@ -390,13 +390,15 @@ fn settings(line: &str) -> crate::protocol::Open {
 /// the devices opened again. Here no tool can be started, so that shows as an error.
 #[test]
 fn the_devices_are_opened_again_only_when_a_setting_of_theirs_changed() {
-    let settings = |device: Option<&str>, headphones: bool| {
+    let settings_of = |device: Option<&str>, headphones: bool, ignores: Option<bool>| {
         let mut open =
             settings(r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700}"#);
         open.device_out = device.map(str::to_owned);
         open.barge_in_without_canceller = Some(headphones);
+        open.ignore_other_audio = ignores;
         open
     };
+    let settings = |device, headphones| settings_of(device, headphones, None);
     let mut session = session();
     let mut reopens = |open| {
         let _ = emitted();
@@ -414,6 +416,32 @@ fn the_devices_are_opened_again_only_when_a_setting_of_theirs_changed() {
     assert_eq!(reopens(settings(Some("phones"), false)), (true, false));
     assert_eq!(reopens(settings(Some("phones"), true)), (true, true));
     assert_eq!(reopens(settings(Some("phones"), true)), (false, true));
+    assert_eq!(reopens(settings_of(Some("phones"), true, Some(false))), (true, true));
+    assert_eq!(reopens(settings_of(Some("phones"), true, Some(false))), (false, true));
+}
+
+/// The reply is on the speakers too: its words are told from the user's by rules of their own. And the plain mic is as
+/// closed as the other one.
+#[test]
+fn beside_the_mic_the_reply_is_left_out_and_a_closed_mic_keeps_nothing() {
+    let mut session = session();
+    session.aec = super::Aec::Ok;
+    session.turn.start(0, 0);
+    session.room_frame(&[7; FRAME]);
+    session.plain_frame(&[8; FRAME]);
+    session.queue.enqueue(1, vec![0.2; FRAME]);
+    session.frame(&[0; FRAME]);
+    session.room_frame(&[7; FRAME]);
+    for _ in 0..12 {
+        session.frame(&[0; FRAME]);
+    }
+    session.room_frame(&[7; FRAME]);
+    session.command(crate::protocol::Command::Mute { on: true });
+    session.frame(&[0; FRAME]);
+    session.plain_frame(&[9; FRAME]);
+    let (room, plain) = session.turn.beside();
+    assert_eq!(room, [[7; FRAME], [0; FRAME], [7; FRAME]].concat());
+    assert_eq!(plain, [8; FRAME]);
 }
 
 /// The room sounds of a reply for 300 ms after its last sample. What is heard then may still be the reply.

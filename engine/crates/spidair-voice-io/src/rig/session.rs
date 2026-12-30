@@ -8,6 +8,7 @@ use crate::canceller::{Canceller, SoftNlms};
 use crate::capture::{FrontEnd, LATENCY};
 use crate::clients::{Endpoint, Stt, synthesize_timed, tts_event};
 use crate::dsp::{FRAME, db, resample_tts_to_capture, s16_le_to_f32, samples_of_ms, tone};
+use crate::ear::Ear;
 use crate::echo_path::EchoPath;
 use crate::endpoint::{answer_sent_to_stt, sent_to_stt};
 use crate::gate::HalfDuplex;
@@ -20,7 +21,7 @@ use crate::rig::Synth;
 use crate::route;
 use crate::silero::{self, Detector};
 use crate::speak_queue::{Audio, Next, Request, SpeakQueue, WARM_UP};
-use crate::transcribe::{Done, Turn, asleep};
+use crate::transcribe::{Done, Turn, asleep, is_loud};
 use crate::vad::{Decision, Segmenter, ms_of};
 use spidair_voice::AecState;
 use spidair_voice::barge::{Action, Barge};
@@ -150,6 +151,8 @@ pub(crate) struct Session {
     output: Option<live::Output>,
     /// The capture tool of the live session, stopped when the session closes.
     capture: Option<live::Tool>,
+    /// What is recorded beside it: what the speakers play, and the mic before the echo canceller.
+    beside: Vec<live::Tool>,
     /// The devices the settings name (`None` is the system default).
     named_input: Option<String>,
     named_output: Option<String>,
@@ -169,6 +172,8 @@ pub(crate) struct Session {
     /// `voice.bargeInWithoutCanceller`: an output that does not say what it is, and for which no canceller can be loaded,
     /// counts as headphones.
     unknown_is_headphones: bool,
+    /// `voice.ignoreOtherAudio`: what other programs play is taken out of the mic too.
+    ignores_others: bool,
     /// Samples of reply a canceller just loaded still gets with the mic closed.
     converging: u64,
     /// The user spoke over the reply: the playback waits until it is known whether it was meant.
@@ -204,6 +209,8 @@ pub(crate) struct Session {
     front: FrontEnd,
     /// The voice detector (Silero v5, VM-11); None when the model does not load (a fault is reported at open).
     detector: Option<Detector>,
+    /// Whether the user speaks over the music of another program.
+    ear: Ear,
     /// The speech-to-text side: utterance audio, partials, finals, the vocabulary check (VM-15, VM-20 to VM-22).
     turn: Turn,
     switches: Switches,
@@ -255,6 +262,7 @@ impl Session {
             live: open.mic_file.is_none(),
             output: None,
             capture: None,
+            beside: Vec::new(),
             named_input: open.device_in.clone(),
             named_output: open.device_out.clone(),
             route: None,
@@ -265,6 +273,7 @@ impl Session {
             shut: 0,
             barge_allowed: open.barge_in.unwrap_or(true),
             unknown_is_headphones: setting,
+            ignores_others: open.ignore_other_audio.unwrap_or(true),
             converging: 0,
             held: false,
             sounds_until: 0,
@@ -297,6 +306,7 @@ impl Session {
             segmenter: Segmenter::new(open.silence_ms),
             front: FrontEnd::new(),
             detector: None,
+            ear: Ear::default(),
             turn: Turn::new(stt, tx.clone()),
             switches: Switches::default(),
             mic_live: false,
@@ -322,7 +332,10 @@ impl Session {
     fn start(&mut self, open: &Open, tx: Sender<Msg>) {
         self.barge.voice_on(0);
         match Detector::new() {
-            Ok(detector) => self.detector = Some(detector),
+            Ok(detector) => {
+                self.ear = Ear::new(&detector);
+                self.detector = Some(detector);
+            }
             Err(detail) => emit(&Event::Error {
                 kind: "vad_unavailable".into(),
                 detail,
@@ -351,9 +364,11 @@ impl Session {
         self.segmenter.set_silence(open.silence_ms);
         self.barge_allowed = open.barge_in.unwrap_or(true);
         let setting = open.barge_in_without_canceller == Some(true);
-        let moved = (&self.named_input, &self.named_output, self.unknown_is_headphones)
-            != (&open.device_in, &open.device_out, setting);
+        let ignores_others = open.ignore_other_audio.unwrap_or(true);
+        let moved = (&self.named_input, &self.named_output) != (&open.device_in, &open.device_out)
+            || (self.unknown_is_headphones, self.ignores_others) != (setting, ignores_others);
         self.unknown_is_headphones = setting;
+        self.ignores_others = ignores_others;
         self.named_input.clone_from(&open.device_in);
         self.named_output.clone_from(&open.device_out);
         if self.live && moved {
@@ -517,16 +532,23 @@ impl Session {
         self.repair.no_speaker = false;
         let was_lost = self.route.as_ref().is_some_and(|r| r.sink.is_none());
         self.close_devices();
-        let cancelled = match (&next.source, &next.sink) {
-            (Some(source), Some(sink)) if next.needs_canceller() => route::Canceller::load(source, sink),
-            _ => None,
-        };
+        let cancelled = next.source.as_deref().and_then(|source| self.cancel(&next, source));
         let source = cancelled
             .as_ref()
             .map(|c| c.source.clone())
             .or_else(|| next.source.clone());
-        let sink = cancelled.as_ref().map(|c| c.sink.clone()).or_else(|| next.sink.clone());
+        let sink = cancelled
+            .as_ref()
+            .and_then(|c| c.sink.clone())
+            .or_else(|| next.sink.clone());
         self.open_capture(source.as_deref());
+        if let Some(heard) = next.reference(true).filter(|_| self.ignores_others) {
+            let room = live::listen(heard, self.tx.clone());
+            let plain = next.source.as_deref().filter(|_| cancelled.is_some());
+            let plain = plain.map(|source| live::beside(source, self.tx.clone()));
+            self.beside
+                .extend(room.ok().into_iter().chain(plain.and_then(Result::ok)));
+        }
         if let Some(sink) = sink.as_deref() {
             self.open_output(Some(sink));
         }
@@ -559,11 +581,20 @@ impl Session {
         true
     }
 
+    /// The echo canceller for `next`, whose mic is `source`: for all the speakers play, or for the reply alone.
+    fn cancel(&self, next: &route::Route, source: &str) -> Option<route::Canceller> {
+        let all = next
+            .reference(true)
+            .filter(|_| self.ignores_others)
+            .and_then(|sink| route::Canceller::load(source, sink));
+        all.or_else(|| route::Canceller::load_for_reply(source, next.reference(false)?))
+    }
+
     /// The canceller and barge-in state for a new route.
     fn apply_route(&mut self, next: &route::Route, cancelled: bool) {
-        self.headphones = !cancelled && next.is_out_of_hearing(self.unknown_is_headphones);
+        self.headphones = next.is_out_of_hearing(!cancelled && self.unknown_is_headphones);
         self.aec = if cancelled { Aec::Ok } else { Aec::Missing };
-        self.converging = if cancelled { CONVERGE } else { 0 };
+        self.converging = if cancelled && !self.headphones { CONVERGE } else { 0 };
         self.arm_barge();
         if next.sink.is_some() {
             self.apply_mode();
@@ -607,8 +638,8 @@ impl Session {
 
     /// Stops capture and playback, then unloads the canceller.
     fn close_devices(&mut self) {
-        if let Some(capture) = self.capture.take() {
-            capture.stop();
+        for tool in self.capture.take().into_iter().chain(self.beside.drain(..)) {
+            tool.stop();
         }
         if let Some(output) = self.output.take() {
             output.tool().stop();
@@ -788,11 +819,33 @@ impl Session {
         }
         let shut = self.shut();
         let forwarded = !gated && !shut;
-        let voiced = forwarded && self.detect(&fe);
+        // Over a reply the mic before the canceller hears the reply.
+        let over_music = start >= self.sounds_until && self.ear.hears();
+        let voiced = forwarded && (self.detect(&fe) || over_music);
         self.barge_frame(start, voiced);
         self.hear(&fe, start, forwarded, voiced);
         self.timeline = base + FRAME as u64;
         self.finish_probe();
+    }
+
+    /// What the speakers play. The reply is in it too: what sounds of that is told from the user's words by its own rules.
+    pub(crate) fn room_frame(&mut self, frame: &[i16]) {
+        if self.timeline < self.sounds_until {
+            self.turn.push_room(&vec![0; frame.len()]);
+        } else {
+            self.turn.push_room(frame);
+            self.ear.played(frame, is_loud(frame));
+        }
+    }
+
+    /// The mic before the canceller. What the user said while it was closed is kept nowhere.
+    pub(crate) fn plain_frame(&mut self, frame: &[i16]) {
+        if self.shut == 0 && !self.gate_closed {
+            self.turn.push_plain(frame);
+            self.ear.mic(frame);
+        } else {
+            self.ear.close();
+        }
     }
 
     /// Whether the mic may be open over a reply: it does not hear the output, or the canceller takes the output away.
@@ -1356,6 +1409,7 @@ impl Session {
             live: false,
             output: None,
             capture: None,
+            beside: Vec::new(),
             named_input: None,
             named_output: None,
             route: None,
@@ -1366,6 +1420,7 @@ impl Session {
             shut: 0,
             barge_allowed: true,
             unknown_is_headphones: false,
+            ignores_others: true,
             converging: 0,
             held: false,
             sounds_until: 0,
@@ -1388,6 +1443,7 @@ impl Session {
             segmenter: Segmenter::new(1000),
             front: FrontEnd::new(),
             detector: None,
+            ear: Ear::default(),
             turn: Turn::new(None, std::sync::mpsc::channel().0),
             switches: Switches::default(),
             mic_live: false,

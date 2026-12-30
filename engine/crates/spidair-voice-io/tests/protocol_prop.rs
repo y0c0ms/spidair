@@ -63,6 +63,7 @@ fn command() -> impl Strategy<Value = Command> {
             tts_url: None,
             barge_in: None,
             barge_in_without_canceller: None,
+            ignore_other_audio: None,
             phrase_dir: None,
         })),
     ]
