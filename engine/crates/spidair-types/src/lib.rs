@@ -8,6 +8,7 @@
 
 mod canonical;
 mod content;
+mod env_vars;
 mod error;
 mod event;
 mod exe;
@@ -37,6 +38,7 @@ mod wait;
 
 pub use canonical::canonical_path;
 pub use content::{ContentBlock, ImageContent, TextContent, ThinkingContent, ToolCall, blocks_text, without_nulls};
+pub use env_vars::utf8_env;
 pub use error::{Error, Result};
 pub use event::{AgentEvent, run_aborted};
 pub use exe::self_exe;

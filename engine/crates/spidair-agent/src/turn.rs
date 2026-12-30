@@ -165,10 +165,11 @@ async fn overflow_retry(agent: &Agent, message: &AssistantMessage, cancel: &Canc
     if !is_context_overflow(message, window) {
         return None;
     }
-    if agent.with(|st| std::mem::replace(&mut st.overflow_retried, true)) {
+    if agent.with(|st| st.overflow_retried) {
         return None;
     }
     let replaced = agent.overflow_compact(cancel).await?;
+    agent.with(|st| st.overflow_retried = true);
     Some(Message::Custom(CustomMessage {
         custom_type: OVERFLOW_NOTICE_TYPE.to_owned(),
         content: UserContent::Text(format!("context full: compacted {replaced} entries and retried")),

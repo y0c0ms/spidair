@@ -19,6 +19,8 @@ const NOTICE: &str = "context full: compacted 2 entries and retried";
 struct Summary {
     calls: AtomicUsize,
     fail: bool,
+    /// The first this many compactions fail (0: none); later ones succeed.
+    fail_first: usize,
     opt_out: bool,
 }
 
@@ -33,8 +35,8 @@ impl Compaction for Summary {
 
     fn compact<'a>(&'a self, messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
         Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail || call <= self.fail_first {
                 return Err(Error::Session("disk full".to_owned()));
             }
             Ok(CompactOutcome {
@@ -193,6 +195,29 @@ async fn a_failing_compaction_ends_the_run_with_the_overflow_error() {
     assert_eq!(compaction.calls.load(Ordering::SeqCst), 1);
     assert_eq!(mock.count(), 1, "no retry without a compacted context");
     assert_eq!(last_error(&agent).as_deref(), Some(OVERFLOW));
+}
+
+/// A compaction that failed once does not switch recovery off for the next prompt: the next overflow is compacted and
+/// retried again.
+#[tokio::test]
+async fn a_failing_compaction_does_not_disable_recovery_for_the_next_prompt() {
+    let mock = Mock::new(vec![
+        Reply::Fail(OVERFLOW.into()),
+        Reply::Fail(OVERFLOW.into()),
+        text("recovered"),
+    ]);
+    let compaction = Arc::new(Summary {
+        fail_first: 1,
+        ..Summary::default()
+    });
+    let agent = agent(&mock, Some(compaction.clone()));
+    agent.prompt(user("one")).await;
+    assert_eq!(compaction.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_error(&agent).as_deref(), Some(OVERFLOW));
+    agent.prompt(user("two")).await;
+    assert_eq!(compaction.calls.load(Ordering::SeqCst), 2, "the next prompt retries");
+    assert_eq!(mock.count(), 3, "overflow, overflow again, then the retry");
+    assert!(last_error(&agent).is_none(), "{:?}", last_error(&agent));
 }
 
 #[tokio::test]

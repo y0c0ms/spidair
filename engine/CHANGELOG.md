@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-30
+- agent/anim: failed overflow compaction no longer disables recovery for the next prompt, a non-UTF-8 env variable no longer panics usage/welcome, and private/colon SGR sequences render correctly (engine/fix-m-agent)
 - subagents: YAML tool lists in agent files are read and block text is refused with a message, external-CLI agent files are not started as children, killing a child ends its own-session commands, a stored zero allocation reads back, a failed worktree run can be revived, and a job printing progress no longer holds its report for ever (engine/fix-m-subagents1)
 - tests: the thinking-guard and away replays no longer read the developer's own config file (engine/fix-m-loopguard)
 - sessions: the voice note is gone from /tree, /rewind and the /resume preview, recall keeps its #N refs after a half-emoji line, and a session that failed to read once is tried again (engine/fix-m-sessions)

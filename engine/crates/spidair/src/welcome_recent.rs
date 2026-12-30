@@ -197,7 +197,7 @@ pub fn read_all(reads: &Reads) -> Recent {
         reads.no_context_files,
         reads.append_system_prompt,
     );
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env = spidair_types::utf8_env();
     recent.usage = usage(&reads.agent_dir, &env, &reads.providers);
     let days = activity::read_days(&activity_file(&reads.agent_dir));
     recent.activity = Some(filled(days.as_deref().unwrap_or_default(), days.is_none()));

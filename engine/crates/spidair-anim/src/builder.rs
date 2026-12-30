@@ -191,9 +191,9 @@ impl vte::Perform for LineSink {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
-        if action == 'm' {
-            self.pen.sgr(&sgr_params(params));
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, action: char) {
+        if action == 'm' && intermediates.is_empty() {
+            self.pen.sgr(params);
         }
     }
 }
@@ -220,24 +220,70 @@ impl State {
 }
 
 impl Pen {
-    fn sgr(&mut self, params: &[u16]) {
+    fn sgr(&mut self, params: &vte::Params) {
         if params.is_empty() {
             self.reset();
         }
-        let mut it = params.iter().copied();
-        while let Some(p) = it.next() {
-            match p {
-                0 => self.reset(),
-                30..=37 => self.fg = ANSI[usize::from(p - 30)],
-                90..=97 => self.fg = ANSI[usize::from(p - 82)],
-                40..=47 => self.bg = ANSI[usize::from(p - 40)],
-                100..=107 => self.bg = ANSI[usize::from(p - 92)],
-                39 => self.fg = Color::Reset,
-                49 => self.bg = Color::Reset,
-                38 => self.fg = extended(&mut it).unwrap_or(self.fg),
-                48 => self.bg = extended(&mut it).unwrap_or(self.bg),
-                _ => self.flag(p),
+        let groups: Vec<&[u16]> = params.into_iter().collect();
+        let mut i = 0;
+        while i < groups.len() {
+            let group = groups[i];
+            i += 1;
+            if group.len() > 1 {
+                self.sgr_colon(group);
+            } else if let Some(&p) = group.first() {
+                i += self.sgr_one(p, &groups[i..]);
             }
+        }
+    }
+
+    /// Applies one semicolon SGR code `p`; `rest` are the groups after it. Returns how many of them the code took.
+    fn sgr_one(&mut self, p: u16, rest: &[&[u16]]) -> usize {
+        match p {
+            0 => self.reset(),
+            30..=37 => self.fg = ANSI[usize::from(p - 30)],
+            90..=97 => self.fg = ANSI[usize::from(p - 82)],
+            40..=47 => self.bg = ANSI[usize::from(p - 40)],
+            100..=107 => self.bg = ANSI[usize::from(p - 92)],
+            39 => self.fg = Color::Reset,
+            49 => self.bg = Color::Reset,
+            38 => {
+                let (color, used) = extended(rest);
+                if let Some(color) = color {
+                    self.fg = color;
+                }
+                return used;
+            }
+            48 => {
+                let (color, used) = extended(rest);
+                if let Some(color) = color {
+                    self.bg = color;
+                }
+                return used;
+            }
+            _ => self.flag(p),
+        }
+        0
+    }
+
+    fn sgr_colon(&mut self, group: &[u16]) {
+        match group {
+            [4, sub] => match *sub {
+                0 => self.flags.remove(CellFlags::UNDERLINE),
+                1..=5 => self.flags.insert(CellFlags::UNDERLINE),
+                _ => {}
+            },
+            [38, rest @ ..] => {
+                if let Some(color) = colon_color(rest) {
+                    self.fg = color;
+                }
+            }
+            [48, rest @ ..] => {
+                if let Some(color) = colon_color(rest) {
+                    self.bg = color;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -254,26 +300,45 @@ impl Pen {
     }
 }
 
-/// The SGR parameters of a CSI sequence, flattened; the colon form with a color space id (`38:2:<id>:r:g:b`)
-/// loses the id.
-fn sgr_params(params: &vte::Params) -> Vec<u16> {
-    let mut flat = Vec::with_capacity(8);
-    for group in params {
-        match group {
-            [kind @ (38 | 48), 2, _, r, g, b] => flat.extend([*kind, 2, *r, *g, *b]),
-            _ => flat.extend_from_slice(group),
+/// A colon-form colour after SGR 38/48: `5:n` (256 colours) or `2:r:g:b` / `2::r:g:b` (24-bit; an empty colour space
+/// slot is skipped).
+fn colon_color(rest: &[u16]) -> Option<Color> {
+    let byte = |v: u16| u8::try_from(v).ok();
+    match rest.first().copied()? {
+        5 => Some(Color::Indexed(byte(*rest.get(1)?)?)),
+        2 => {
+            let values: Vec<u16> = rest.iter().copied().skip(1).collect();
+            let rgb: &[u16] = if values.len() == 4 { &values[1..] } else { &values };
+            let [r, g, b] = rgb else { return None };
+            Some(Color::Rgb(byte(*r)?, byte(*g)?, byte(*b)?))
         }
+        _ => None,
     }
-    flat
 }
 
-/// The color after SGR 38/48: `5;n` (256 colors) or `2;r;g;b` (24-bit).
-fn extended(it: &mut impl Iterator<Item = u16>) -> Option<Color> {
-    let mut byte = || it.next().and_then(|v| u8::try_from(v).ok());
-    match byte()? {
-        5 => Some(Color::Indexed(byte()?)),
-        2 => Some(Color::Rgb(byte()?, byte()?, byte()?)),
-        _ => None,
+/// The colour after semicolon-form SGR 38/48: `5;n` (256 colours) or `2;r;g;b` (24-bit), and how many following
+/// parameters it took (`1` for an unknown selector, so `38;7` does not leave `7` as a second SGR code). The arguments
+/// are consumed whatever their value: a bad channel does not turn the numbers after it into SGR codes.
+fn extended(groups: &[&[u16]]) -> (Option<Color>, usize) {
+    let at = |i: usize| groups.get(i).and_then(|g| g.first()).copied();
+    let byte = |v: u16| u8::try_from(v).ok();
+    match at(0) {
+        Some(5) => {
+            let color = at(1).and_then(byte).map(Color::Indexed);
+            (color, 2.min(groups.len()))
+        }
+        Some(2) => {
+            let color = match (at(1), at(2), at(3)) {
+                (Some(r), Some(g), Some(b)) => match (byte(r), byte(g), byte(b)) {
+                    (Some(r), Some(g), Some(b)) => Some(Color::Rgb(r, g, b)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            (color, 4.min(groups.len()))
+        }
+        Some(_) => (None, 1.min(groups.len())),
+        None => (None, 0),
     }
 }
 
@@ -315,9 +380,9 @@ impl vte::Perform for State {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
-        if action == 'm' {
-            self.pen.sgr(&sgr_params(params));
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, action: char) {
+        if action == 'm' && intermediates.is_empty() {
+            self.pen.sgr(params);
         }
     }
 }
@@ -374,6 +439,50 @@ mod tests {
             "out of range keeps the color"
         );
         assert_eq!(cell(&f, 0, 3).fg(), Color::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn private_csi_markers_are_not_sgr() {
+        let f = build(10, "\x1b[>4;2ma\x1b[?4mb");
+        assert_eq!(cell(&f, 0, 0).fg(), Color::Reset);
+        assert_eq!(cell(&f, 0, 0).flags(), CellFlags::empty());
+        assert_eq!(cell(&f, 0, 1).flags(), CellFlags::empty());
+        let line = FrameBuilder::line("\x1b[>4;2mx");
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].style, Style::new());
+    }
+
+    #[test]
+    fn colon_subparameters_are_one_sgr_code_and_bad_colors_are_consumed() {
+        let f = build(
+            12,
+            "\x1b[4:3ma\x1b[4:0mb\x1b[4;3mc\x1b[4:0m\x1b[23m\x1b[38;2;300;1;1md\x1b[58:2::1:2:3me",
+        );
+        assert_eq!(cell(&f, 0, 0).flags(), CellFlags::UNDERLINE);
+        assert_eq!(cell(&f, 0, 1).flags(), CellFlags::empty());
+        assert_eq!(
+            cell(&f, 0, 2).flags(),
+            CellFlags::UNDERLINE | CellFlags::ITALIC,
+            "semicolon 4;3 is two codes, colon 4:3 only underline"
+        );
+        assert_eq!(
+            cell(&f, 0, 3).flags(),
+            CellFlags::empty(),
+            "the bad 38;2 channels are consumed, not taken as bold"
+        );
+        assert_eq!(cell(&f, 0, 3).fg(), Color::Reset);
+        assert_eq!(
+            cell(&f, 0, 4).flags(),
+            CellFlags::empty(),
+            "underline colour 58 changes no text style"
+        );
+    }
+
+    #[test]
+    fn colon_foreground_and_background_colors_apply() {
+        let f = build(10, "\x1b[38:5:208ma\x1b[48:2::1:2:3mb");
+        assert_eq!(cell(&f, 0, 0).fg(), Color::Indexed(208));
+        assert_eq!(cell(&f, 0, 1).bg(), Color::Rgb(1, 2, 3));
     }
 
     #[test]
