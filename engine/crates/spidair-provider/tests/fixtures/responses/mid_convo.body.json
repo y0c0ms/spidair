@@ -1,0 +1,29 @@
+{
+  "include": ["reasoning.encrypted_content"],
+  "input": [
+    {"content": "Be brief.", "role": "developer"},
+    {"content": [{"text": "list the files", "type": "input_text"}], "role": "user"},
+    {"reasoning": {"effort": "medium"}, "type": "configuration_update"},
+    {"encrypted_content": "enc_1", "id": "rs_1", "summary": [{"text": "Plan the listing.", "type": "summary_text"}], "type": "reasoning"},
+    {"content": [{"annotations": [], "text": "Running ls.", "type": "output_text"}], "id": "msg_1", "role": "assistant", "status": "completed", "type": "message"},
+    {"arguments": "{\"command\":\"ls\"}", "call_id": "call_1", "id": "fc_1", "name": "bash", "status": "completed", "type": "function_call"},
+    {"call_id": "call_1", "output": "a.txt", "type": "function_call_output"},
+    {"content": [{"text": "now count them", "type": "input_text"}], "role": "user"},
+    {"reasoning": {"effort": "high"}, "type": "configuration_update"}
+  ],
+  "max_output_tokens": 128000,
+  "model": "gpt-6-luna",
+  "prompt_cache_key": "sess-1",
+  "prompt_cache_retention": "24h",
+  "reasoning": {"effort": "medium", "summary": "auto"},
+  "store": false,
+  "stream": true,
+  "tools": [
+    {
+      "description": "Run a command.",
+      "name": "bash",
+      "parameters": {"properties": {"command": {"type": "string"}}, "required": ["command"], "type": "object"},
+      "type": "function"
+    }
+  ]
+}
