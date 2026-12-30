@@ -79,12 +79,9 @@ fn an_empty_commit_says_there_is_nothing_to_commit() {
     let dir = repo();
     write(dir.path(), "new.txt", "n\n");
     let mut view = view_of(dir.path());
-    // The tab asks before it takes all files; this is a commit whose files were unstaged by another git meanwhile.
-    view.start(Some(act::Act::Commit {
-        message: "nothing is staged".to_owned(),
-        amend: false,
-        signoff: false,
-    }));
+    view.on_key(ch('c'));
+    view.message.on_paste("nothing is staged");
+    view.on_key(key(KeyCode::Enter));
     settle(&mut view);
     let shown = words(&mut view, 60);
     assert!(
@@ -116,16 +113,12 @@ fn a_failed_read_is_forgotten_once_a_read_works() {
 #[test]
 fn the_reason_a_commit_was_refused_goes_when_a_message_is_typed() {
     let dir = repo();
-    write(dir.path(), "a.txt", "changed\n");
     let mut view = view_of(dir.path());
     view.on_key(ch('c'));
     view.on_key(key(KeyCode::Enter));
     let shown = words(&mut view, 60);
     assert!(shown.contains("a commit needs a message"), "{shown}");
-    assert!(
-        shown.contains("[ Commit 1 file enter ]"),
-        "the buttons keep their row: {shown}"
-    );
+    assert!(shown.contains("[ Commit ]"), "the buttons keep their row: {shown}");
     view.on_key(ch('f'));
     let shown = words(&mut view, 60);
     assert!(!shown.contains("a commit needs a message"), "{shown}");

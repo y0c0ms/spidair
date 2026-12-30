@@ -58,7 +58,7 @@ const TABS: [Tab; 8] = [
         digit: b'4',
         icon: ViewIcon::Git,
         title: "Git",
-        content: "1 file changed",
+        content: "CHANGES",
     },
     Tab {
         digit: b'5',

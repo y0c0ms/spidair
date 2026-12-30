@@ -107,15 +107,10 @@ async fn a_recording_has_a_helper_of_its_own_that_is_gone_with_its_words() {
     assert!(got[1].contains("close"), "{got:?}");
     assert!(voice.dictation().is_none() && voice.lock().is_none());
     assert!(shown.try_recv().is_err(), "nothing after the words");
-    let owner = dir.path().join("voice-owner.json");
-    let begun = Instant::now();
-    while owner.exists() {
-        assert!(
-            begun.elapsed() < Duration::from_secs(10),
-            "the microphone is given back"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(
+        !dir.path().join("voice-owner.json").exists(),
+        "the microphone is given back"
+    );
 }
 
 #[tokio::test]

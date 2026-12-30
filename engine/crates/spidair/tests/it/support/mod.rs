@@ -65,7 +65,7 @@ mod tests {
     use std::ffi::OsString;
     use std::process::Command;
 
-    use super::{IsolateState, MODELS_DEV, cut, inherited_among, portable_own};
+    use super::{IsolateState, MODELS_DEV, cut, inherited_among};
 
     fn set<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
         command
@@ -92,17 +92,6 @@ mod tests {
             cut(inherited, |key| key == "SPIDAIR_AGENT_DIR"),
             [OsString::from("PI_X")]
         );
-    }
-
-    /// A portable-pty builder starts with the process's environment: a value the test set is known by the builder's
-    /// own extra variables, even when it equals the process's value.
-    #[test]
-    fn a_portable_pty_variable_the_test_set_itself_is_not_cut_off() {
-        let mut builder = portable_pty::CommandBuilder::new("true");
-        let inherited = ["SPIDAIR_AGENT_DIR"].map(OsString::from).to_vec();
-        builder.env("SPIDAIR_AGENT_DIR", "same-as-inherited");
-        let own = |key: &std::ffi::OsStr| portable_own(&builder, key);
-        assert_eq!(cut(inherited, own), Vec::<OsString>::new());
     }
 
     #[test]
@@ -154,22 +143,18 @@ impl IsolateState for tokio::process::Command {
     }
 }
 
-/// Whether `key` is one the test set on a portable-pty builder itself (not one of the process environment it started
-/// with). The builder keeps the caller's variables apart from the base environment; a value that equals the process's
-/// spelling is still the test's own.
-fn portable_own(command: &portable_pty::CommandBuilder, key: &std::ffi::OsStr) -> bool {
-    let Some(key) = key.to_str() else {
-        return false;
-    };
-    command.iter_extra_env_as_str().any(|(name, _)| name == key)
-}
-
 impl IsolateState for portable_pty::CommandBuilder {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        for key in cut(inherited_var_names(), |key| portable_own(self, key)) {
+        // The builder starts with the test process's environment: a value that differs from it is the test's own.
+        let own = |command: &Self, key: &std::ffi::OsStr| {
+            command
+                .get_env(key)
+                .is_some_and(|value| Some(value) != std::env::var_os(key).as_deref())
+        };
+        for key in cut(inherited_var_names(), |key| own(self, key)) {
             self.env_remove(key);
         }
-        if !portable_own(self, MODELS_DEV.as_ref()) {
+        if !own(self, MODELS_DEV.as_ref()) {
             self.env(MODELS_DEV, "off");
         }
         let (state, runtime) = scratch_state_dirs(scratch);

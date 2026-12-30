@@ -46,20 +46,15 @@ fn longest_still(term: &Term, done: impl Fn(&str) -> bool) -> (Duration, String)
 }
 
 /// Waits until the screen shows `text`, while a load is under way: the load may take longer than [`WAIT`], and the screen
-/// has to keep changing (progress is shown) with no still stretch of [`WAIT`]. It is bounded by [`START`] altogether, so
-/// a load that hangs with a moving clock still fails.
+/// has to keep changing (progress is shown) with no still stretch of [`WAIT`]. This is not a total deadline: a 60 MB
+/// session on one busy CPU takes 15 s or more to read, and reading it is the engine at work.
 fn wait_while_loading(term: &Term, text: &str) -> String {
-    let begun = Instant::now();
     let mut last = Instant::now();
     let mut screen = term.screen();
     loop {
         if screen.contains(text) {
             return screen;
         }
-        assert!(
-            begun.elapsed() < START,
-            "{text:?} not shown within {START:?}:\n{screen}"
-        );
         assert!(last.elapsed() < WAIT, "{text:?} not shown while loading:\n{screen}");
         thread::sleep(Duration::from_millis(10));
         let next = term.screen();

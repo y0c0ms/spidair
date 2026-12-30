@@ -1,5 +1,7 @@
 //! The TTS request and the runtime sanity check (design 6.2; VM-37, VM-38, VM-43; F3).
 
+use std::time::Duration;
+
 use crate::types::{Pcm, Speed};
 
 /// The default voice (VM-38, operator's choice D6).
@@ -18,6 +20,13 @@ pub const MIN_SECONDS_PER_CHAR: f64 = 0.04;
 pub const MAX_SECONDS_PER_CHAR: f64 = 0.12;
 /// The fixed allowance on the upper duration bound, for the padding the service adds to a short sentence.
 pub const MAX_PADDING_SECONDS: f64 = 1.5;
+/// The characters a second [`DEFAULT_VOICE`] says at speed 1.0 (787 characters in 50.6 s, measured 2026-12-28).
+pub const CHARS_PER_SECOND: f64 = 15.5;
+/// A reply is read out for this long at the most (operator, 2026-12-28: no limit but for a reply that runs away): then the
+/// sentence is finished and the rest stays on screen (VM-35).
+pub const LONGEST_SECONDS: f64 = 600.0;
+/// A sentence that goes on for this long after [`LONGEST_SECONDS`] is not waited for.
+pub const FINISH_SECONDS: f64 = 30.0;
 /// The notice shown when a sentence is not played (VM-43).
 pub const NOT_SPOKEN: &str = "not spoken: voice check failed";
 
@@ -68,6 +77,40 @@ pub fn duration_ok_at(chars: usize, samples: usize, rate: u32, speed: f64) -> bo
 
 fn as_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// How fast the voice in use speaks: [`CHARS_PER_SECOND`] to begin with, and more and more what its sentences took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pace {
+    chars: f64,
+    /// The seconds they took, at speed 1.0.
+    seconds: f64,
+}
+
+impl Pace {
+    /// What the measured pace counts for against the sentences heard: as much as this many seconds of them.
+    const TRUST_SECONDS: f64 = 30.0;
+
+    /// A sentence of `chars` characters took `ms` milliseconds at `speed`.
+    pub fn heard(&mut self, chars: usize, ms: u64, speed: f64) {
+        self.chars += as_f64(chars);
+        self.seconds += Duration::from_millis(ms).as_secs_f64() * speed;
+    }
+
+    /// How many seconds `chars` characters take at `speed`.
+    #[must_use]
+    pub fn seconds(&self, chars: usize, speed: f64) -> f64 {
+        as_f64(chars) * self.seconds / self.chars / speed
+    }
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            chars: CHARS_PER_SECOND * Self::TRUST_SECONDS,
+            seconds: Self::TRUST_SECONDS,
+        }
+    }
 }
 
 /// The verdict for one synthesised sentence: `Ok(())` to play, or the notice text.
@@ -165,6 +208,18 @@ mod speed_tests {
             "a runaway for three characters is still refused"
         );
         assert!(!duration_ok(60, samples(0.5), rate), "too short is still refused");
+    }
+
+    #[test]
+    fn the_pace_is_the_measured_one_and_follows_what_is_heard() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let mut pace = Pace::default();
+        assert!(close(pace.seconds(155, 1.0), 10.0), "{pace:?}");
+        assert!(close(pace.seconds(155, 2.0), 5.0));
+        // As much again of a voice that says 7.75 characters a second: 60 s for its 465 at speed 1.0.
+        pace.heard(465, 30_000, 2.0);
+        assert!(close(pace.seconds(930, 1.0), 90.0), "{pace:?}");
+        assert!(close(pace.seconds(930, 0.5), 180.0));
     }
 
     #[test]

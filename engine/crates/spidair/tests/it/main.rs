@@ -45,7 +45,6 @@ mod external_provider_e2e;
 mod find_bar_pty;
 mod finished_run_answer_pty;
 mod footer_context;
-mod git_step_pty;
 mod git_tab_pty;
 mod golden_path;
 mod headless_compaction_e2e;
@@ -120,6 +119,7 @@ mod scenario_restart_pty;
 mod scenario_signals_pty;
 mod scenario_tabs_pty;
 mod scenario_views_pty;
+#[cfg(unix)]
 mod secret_guard_settings_e2e;
 mod session_by_id_pty;
 mod session_damage_pty;

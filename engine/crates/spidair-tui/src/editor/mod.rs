@@ -309,15 +309,6 @@ impl Editor {
         if self.text_only || !text.starts_with('!') {
             return false;
         }
-        // Most prompts hold no multi-line paste: no copy of the text is needed to see it.
-        if !self
-            .live_pastes
-            .iter()
-            .chain(&self.kept_inline)
-            .any(|paste| paste.trim().contains('\n'))
-        {
-            return true;
-        }
         let text = self.text();
         let text = text.trim_start();
         let begins = |paste: &String| paste.trim().contains('\n') && text.starts_with(paste.trim());

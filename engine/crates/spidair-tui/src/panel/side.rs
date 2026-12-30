@@ -551,9 +551,6 @@ pub trait SideView: Any {
     fn overlay(&mut self) -> Option<&mut dyn ViewOverlay> {
         None
     }
-    /// A left press at `at` while the view's box ([`SideView::overlay`]) is on the screen: its buttons are the view's to run.
-    /// Nothing by default.
-    fn overlay_click(&mut self, _at: Position) {}
     /// The view as [`Any`], for [`SidePanel::view`].
     fn as_any(&self) -> &dyn Any;
     /// The view as mutable [`Any`], for [`SidePanel::view_mut`].
@@ -1451,19 +1448,6 @@ impl SidePanel {
             return None;
         }
         self.active_mut()?.overlay()
-    }
-
-    /// A left press while the current view's box is on the screen: the box takes it, wherever it is, and keeps the keys.
-    /// False when there is no box.
-    pub fn overlay_click(&mut self, at: Position) -> bool {
-        if self.overlay().is_none() {
-            return false;
-        }
-        self.set_focused(true);
-        if let Some(view) = self.active_mut() {
-            view.overlay_click(at);
-        }
-        true
     }
 
     /// Whether a takeover has the body, and tells the current view whether the foot draws its keys: the column has the

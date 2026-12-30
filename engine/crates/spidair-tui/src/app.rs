@@ -824,11 +824,10 @@ impl App {
     }
 
     /// A mouse event, in this order: the overlay panel over the chat takes all of it; a dialog in front takes what it
-    /// uses (a click on its row, the wheel over its list); a side view's box takes a press; one on the frame's hint
-    /// jumps to the end; the main area's tab strip takes a click on a tab; the browser view takes what is in its
-    /// picture; the side panel takes what is on its column (its divider, header and body); the edit pane takes the
-    /// wheel and its title's chips; otherwise a left click opens a diagram or starts a text selection, and the wheel
-    /// scrolls the transcript.
+    /// uses (a click on its row, the wheel over its list); a press on the frame's hint jumps to the end; the main area's
+    /// tab strip takes a click on a tab; the browser view takes what is in its picture; the side panel takes what is on
+    /// its column (its divider, header and body); the edit pane takes the wheel and its title's chips; otherwise a left
+    /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -855,7 +854,7 @@ impl App {
             self.dirty = true;
             return self.take_voice_command().map(AppCommand::Voice);
         }
-        if self.side_box_mouse(m) || self.hint_click(m) {
+        if self.hint_click(m) {
             self.dirty = true;
             return None;
         }

@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use super::Controls;
 
 /// The exit code a shell gives for a command it cannot run: what a command that did not start is recorded with.
-const CANNOT_RUN: i32 = 126;
+const CANNOT_RUN: i64 = 126;
 
 /// The user's command that runs now, if one does.
 #[derive(Default)]
@@ -87,11 +87,6 @@ pub(super) fn run(controls: &Controls, command: String, hidden: bool) -> bool {
     };
     let cwd = controls.cwd();
     tokio::spawn(async move {
-        // Clears the running command on every way out of this task, a panic included.
-        let _running = RunningGuard {
-            shell: Arc::clone(&shell),
-            _finished: finished,
-        };
         let id = ids::now_ms();
         let shown = run.hide_all(&command, &command);
         run.show(ShellUpdate::Started {
@@ -114,28 +109,17 @@ pub(super) fn run(controls: &Controls, command: String, hidden: bool) -> bool {
         };
         let ran = ran.unwrap_or_else(|why| UserRun {
             output: why,
-            exit_code: Some(CANNOT_RUN),
+            exit_code: i32::try_from(CANNOT_RUN).ok(),
             ..UserRun::default()
         });
         let output = run.hide_all(&command, &ran.output);
         let message = shell_message(shown, output, ran, id, hidden);
         run.show(ShellUpdate::Ended(Box::new(message.clone())));
         run.agent.tell_with_next(spidair_types::Message::BashExecution(message));
+        *shell.lock() = None;
+        drop(finished);
     });
     true
-}
-
-/// Marks the user's command as no longer running when the task that runs it ends, also by a panic. The watch sender it
-/// holds drops after the lock is cleared, which ends `stop`.
-struct RunningGuard {
-    shell: Arc<UserShell>,
-    _finished: watch::Sender<()>,
-}
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        *self.shell.lock() = None;
-    }
 }
 
 /// What one command needs of the host while it runs.
@@ -158,11 +142,10 @@ impl Run {
         }
     }
 
-    /// `text` with the secrets known by now hidden, without reading the credential files again (the start of the command
-    /// learned them, and its end reads them again).
+    /// `text` with the secrets known by now hidden.
     fn hide(&self, text: &str) -> String {
         match &self.guard {
-            Some(guard) => guard.redact_known(text),
+            Some(guard) => guard.redact(text),
             None => text.to_owned(),
         }
     }

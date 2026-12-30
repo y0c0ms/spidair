@@ -72,7 +72,6 @@ const NO_ENDPOINTS: &str = "Voice needs voice.sttUrl and voice.ttsUrl in setting
 const NO_HELPER: &str = "The voice helper spidair-voice-io is not next to spidair";
 const SPEECH_DOWN: &str = "Speech is off: the speech service did not answer; text answers continue";
 const NO_MIC: &str = "No microphone found: voice is off";
-const VOICE_NO_THREAD: &str = "Voice is off: its threads could not be started";
 const NO_SPEAKER: &str = "No speaker found: answers stay as text";
 const DEVICE_LOST: &str = "The audio device was lost: the default is used";
 const HELPER_ERROR: &str = "The voice helper reported an error";
@@ -83,18 +82,12 @@ const OFF_SINCE_RESTART: &str = "Voice is off since the restart: alt+v turns it 
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
 
 /// Starts a thread of the voice host, named `voice-*`: with voice off the engine has none (VM-190), and the name is
-/// how that is checked. The error is the caller's to report: a voice session without its thread does not work.
-fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_NEXT_SPAWN.swap(false, Ordering::SeqCst) {
-        return Err(std::io::Error::other("injected thread failure"));
+/// how that is checked.
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new().name(name.to_owned()).spawn(run) {
+        log(&format!("no thread {name}: {error}"));
     }
-    std::thread::Builder::new().name(name.to_owned()).spawn(run).map(|_| ())
 }
-
-/// Test-only: makes the next [`spawn`] fail, to see what the caller does without a thread.
-#[cfg(test)]
-static FAIL_NEXT_SPAWN: AtomicBool = AtomicBool::new(false);
 
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
 fn log(line: &str) {
@@ -299,7 +292,7 @@ pub(crate) struct Voice {
 impl Voice {
     /// Renews the hold on the microphone while voice session `id` runs. A machine that slept may have lost it to another
     /// session: this one then stops listening.
-    fn keep(self: &Arc<Self>, id: u64, hold: &Arc<Hold>) -> std::io::Result<()> {
+    fn keep(self: &Arc<Self>, id: u64, hold: &Arc<Hold>) {
         let (voice, hold) = (Arc::downgrade(self), Arc::downgrade(hold));
         spawn("voice-hold", move || {
             // `None` once the session is over and its hold is gone.
@@ -311,7 +304,7 @@ impl Voice {
             if let (Some(Some(Err(notice))), Some(voice)) = (ended, voice.upgrade()) {
                 voice.end(id, &notice);
             }
-        })
+        });
     }
 
     /// Ends voice session `id`, if it is still the one in place, and says why.
@@ -403,22 +396,18 @@ impl Voice {
             hold: Arc::clone(&hold),
             hold_id: None,
         };
-        live.prepare_phrases();
+        let acts = live.speak_at(config.speed.get(), false);
+        live.run(acts);
         self.put_in_place(live, muted);
-        if let Err(error) = self.spawn_session_threads(id, &hold, stdout) {
-            log(&format!("voice threads could not start: {error}"));
-            self.end(id, VOICE_NO_THREAD);
-        }
-    }
-
-    /// Starts the threads a voice session `id` runs with: its microphone hold, its helper's events and its clock. A
-    /// failure is reported to the caller, which closes the session.
-    fn spawn_session_threads(self: &Arc<Self>, id: u64, hold: &Arc<Hold>, stdout: ChildStdout) -> std::io::Result<()> {
-        self.keep(id, hold)?;
+        self.keep(id, &hold);
         let voice = Arc::clone(self);
-        spawn("voice-events", move || read_events(stdout, id, &voice))?;
+        spawn("voice-events", move || read_events(stdout, id, &voice));
         let voice = Arc::clone(self);
-        spawn("voice-clock", move || run_clock(&voice, id))
+        spawn("voice-clock", move || {
+            while voice.tick(id) {
+                std::thread::sleep(TICK);
+            }
+        });
     }
 
     /// Puts the clock to the session `id`; false once it is gone.
@@ -547,9 +536,13 @@ impl Voice {
             VoiceCommand::Mute(on) => live.helper.send(&Command::Mute { on }),
             VoiceCommand::Stop => live.stop_speech(),
             VoiceCommand::Speed(speed) => {
-                live.speed = f64::from(speed.hundredths()) / 100.0;
-                live.prepare_phrases();
+                let acts = live.speak_at(f64::from(speed.hundredths()) / 100.0, false);
+                live.run(acts);
             }
+        }
+        // The mic key ends a reply that is read out (operator, 2026-12-28), as Esc does.
+        if matches!(command, VoiceCommand::Mute(_)) && live.talk.is_reading() {
+            live.stop_speech();
         }
     }
 
@@ -596,7 +589,7 @@ impl Voice {
             live.link.notice(HELPER_STOPPED);
             let mut live = live;
             live.dictation_ends();
-            reap(live.helper.child, false, Some(live.hold));
+            reap(live.helper.child, false);
         }
     }
 }
@@ -621,13 +614,6 @@ fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String, agent_dir: &P
         barge_in: Some(config.barge_in),
         barge_in_without_canceller: Some(config.barge_in_without_canceller),
         phrase_dir: Some(agent_dir.join(PHRASE_DIR).display().to_string()),
-    }
-}
-
-/// Advances voice session `id` a tick at a time until it ends.
-fn run_clock(voice: &Voice, id: u64) {
-    while voice.tick(id) {
-        std::thread::sleep(TICK);
     }
 }
 
@@ -656,7 +642,7 @@ impl Helper {
         std::os::unix::process::CommandExt::process_group(&mut process, 0);
         let mut child = process.spawn().ok()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            reap(child, false, None);
+            reap(child, false);
             return None;
         };
         Some((Self { child, stdin }, stdout))
@@ -714,9 +700,21 @@ impl Live {
         if open != was {
             self.helper.send(&Command::Configure(open));
         }
-        if sounds_new || speaks_now {
+        if sounds_new {
+            let acts = self.speak_at(self.speed, true);
+            self.run(acts);
+        } else if speaks_now {
             self.prepare_phrases();
         }
+    }
+
+    /// Speaks at `speed` from the next sentence on, and with `anew` in another voice.
+    fn speak_at(&mut self, speed: f64, anew: bool) -> Vec<Act> {
+        self.speed = speed;
+        self.prepare_phrases();
+        let mut acts = Vec::new();
+        self.talk.sounds(speed, anew, Instant::now(), &mut acts);
+        acts
     }
 
     /// Carries out what [`Talk`] asks.
@@ -847,11 +845,11 @@ impl Live {
                 ControlAct::AbortRun => self.link.command(AppCommand::Abort),
                 // A question on screen is answered through its own path; the phrases never see one.
                 ControlAct::DenyQuestion => {}
-                ControlAct::Say(line) => self.talk.say_line(line, now, &mut acts),
+                ControlAct::Say(line) => self.talk.say_line(&line, now, &mut acts),
                 ControlAct::Notice(text) => self.link.notice(&text),
                 // The panel's speed chip says it, and the next sentence is heard at it.
                 ControlAct::SetSpeed(quarters) => {
-                    self.speed = f64::from(quarters) / 4.0;
+                    acts.extend(self.speak_at(f64::from(quarters) / 4.0, false));
                     self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
                 }
                 ControlAct::SetProgress(every) => {
@@ -860,7 +858,7 @@ impl Live {
                         || "All right, no progress words.".to_owned(),
                         |every| format!("All right, progress every {every} seconds."),
                     );
-                    self.talk.say_line(said, now, &mut acts);
+                    self.talk.say_line(&said, now, &mut acts);
                 }
             }
         }
@@ -977,9 +975,7 @@ impl Live {
         match answer.stop_reason {
             // What was said of it so far, and its half sentence, are no answer any more.
             StopReason::Aborted => self.talk.stop_speech(now, acts),
-            // The request may be sent again, and the text comes once more, as a new reply: the half sentence at the end of
-            // this one is never spoken.
-            StopReason::Error => {}
+            StopReason::Error => self.talk.reply_broke(acts),
             _ => self.talk.reply_end(&whole, now, acts),
         }
     }
@@ -997,8 +993,8 @@ impl Live {
         let Self { mut helper, hold, .. } = self;
         helper.send(&Command::Close);
         drop(helper.stdin);
-        // The hold is released once the helper has exited and given the device back.
-        reap(helper.child, true, Some(hold));
+        reap(helper.child, true);
+        drop(hold);
     }
 }
 
@@ -1015,42 +1011,15 @@ fn failed(messages: &[Message]) -> bool {
 }
 
 /// Waits for a helper process to exit on a thread of its own (so no zombie is left), killing it first when `kill_after` is
-/// set and it has not exited within the grace period. `hold` is released only after the wait. A thread that cannot be
-/// started does the same work on this thread, so the child is neither left running nor a zombie.
-fn reap(child: Child, kill_after: bool, hold: Option<Arc<Hold>>) {
-    let work = Arc::new(Mutex::new(Some((child, hold))));
-    let worker = Arc::clone(&work);
-    if let Err(error) = spawn("voice-reaper", move || {
-        let Some((child, hold)) = worker.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-            return;
-        };
-        finish_child(child, kill_after);
-        drop(hold);
-    }) {
-        log(&format!("no thread voice-reaper: {error}"));
-        if let Some((child, hold)) = work.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            finish_child(child, kill_after);
-            drop(hold);
+/// set and it has not exited within the grace period.
+fn reap(mut child: Child, kill_after: bool) {
+    spawn("voice-reaper", move || {
+        if kill_after {
+            std::thread::sleep(CLOSE_GRACE);
+            let _ = child.kill();
         }
-    }
-}
-
-/// How long the reaper waits for a helper to exit before it kills it: [`CLOSE_GRACE`] in steps.
-const REAP_STEP: Duration = Duration::from_millis(20);
-const REAP_STEPS: u128 = CLOSE_GRACE.as_millis() / REAP_STEP.as_millis();
-
-/// Waits for `child` to exit, killing it after the grace period when `kill_after` is set.
-fn finish_child(mut child: Child, kill_after: bool) {
-    if kill_after {
-        for _ in 0..REAP_STEPS {
-            if child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(REAP_STEP);
-        }
-        let _ = child.kill();
-    }
-    let _ = child.wait();
+        let _ = child.wait();
+    });
 }
 
 /// The host's voice command (the panel's `AppCommand::Voice`).
@@ -1361,38 +1330,6 @@ mod tests {
         assert!(is_due(t, t + LOOK_AT_SETTINGS));
     }
 
-    /// The clock thread looks at the settings file while voice is on and follows a changed setting.
-    #[tokio::test]
-    async fn the_clock_thread_follows_a_changed_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let got = dir.path().join("got");
-        let save = |barge: bool| {
-            let settings = serde_json::json!({
-                "voice": {
-                    "sttUrl": "http://127.0.0.1:1",
-                    "ttsUrl": "http://127.0.0.1:1",
-                    "bargeInWithoutCanceller": barge,
-                }
-            });
-            std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
-        };
-        save(true);
-        let voice = fake_helper(dir.path(), &got);
-        let config = read_config(dir.path()).unwrap();
-        let (link, _shown) = test_link();
-        voice.start(link, &config, dir.path(), "a".into());
-        assert!(commands(&got, 1)[0].contains(r#""barge_in_without_canceller":true"#));
-        save(false);
-        let sent = commands(&got, 2);
-        assert!(
-            sent.len() >= 2
-                && sent[1].contains("configure")
-                && sent[1].contains(r#""barge_in_without_canceller":false"#),
-            "{sent:?}"
-        );
-        voice.stop();
-    }
-
     /// The phrases are rendered anew when they would sound different, or are wanted at last, and only then.
     #[tokio::test]
     async fn the_phrases_are_rendered_again_when_they_would_sound_different() {
@@ -1639,22 +1576,9 @@ mod tests {
         voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
         assert_eq!(owner.holder().unwrap().unwrap().name, "a");
         voice.stop();
-        wait_owner_free(&owner);
         assert_eq!(owner.holder().unwrap(), None, "voice off gives it back");
         other.kill().unwrap();
         other.wait().unwrap();
-    }
-
-    /// Waits until the microphone hold is given back: the close releases it after the helper has exited.
-    fn wait_owner_free(owner: &OwnerFile) {
-        let begun = Instant::now();
-        while owner.holder().unwrap().is_some() {
-            assert!(
-                begun.elapsed() < Duration::from_secs(10),
-                "the microphone hold is not released"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     /// Another process of this machine that has voice too: the holder it is in the owner file, and its process.
@@ -1894,6 +1818,66 @@ mod tests {
         assert_eq!(told_of_an_answer(Some(StopReason::Error)), [first]);
     }
 
+    /// Operator, 28 December 2026: a reply that is read for minutes stops at the mic key. A mute while the agent still works
+    /// is no stop: the answer is read when it comes.
+    #[tokio::test]
+    async fn the_mic_key_ends_a_reply_that_is_read_out() {
+        let mute = |voice: &Voice| voice.command(VoiceCommand::Mute(true));
+        let unmute = |voice: &Voice| voice.command(VoiceCommand::Mute(false));
+        let ends = |voice: &Voice| ends(voice, StopReason::Stop);
+        assert_eq!(told_of(&[&half_an_answer, &mute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&half_an_answer, &unmute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&mute, &half_an_answer, &ends]), ["mute", "speak", "speak"]);
+    }
+
+    /// The commands the helper got while `steps` were done, by name.
+    fn told_of(steps: &[&dyn Fn(&Voice)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        for step in steps {
+            step(&voice);
+        }
+        voice.stop();
+        closed(&got);
+        let names = commands(&got, 1).into_iter().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+            line["cmd"].as_str().unwrap().to_owned()
+        });
+        names.filter(|name| name != "open" && name != "close").collect()
+    }
+
+    /// The panel's speed is used for what waits, too: the sentences are asked for again.
+    #[tokio::test]
+    async fn a_speed_picked_while_a_reply_is_read_is_used_for_what_was_not_heard_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        half_an_answer(&voice);
+        voice.command(VoiceCommand::Speed(spidair_tui::voice::Speed::spoken(150)));
+        voice.stop();
+        closed(&got);
+        let told: Vec<String> = commands(&got, 5)
+            .iter()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                format!("{} {} {}", line["cmd"].as_str().unwrap(), line["gen"], line["speed"])
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "open null null",
+                "speak 1 1.0",
+                "stop 1 null",
+                "speak 2 1.5",
+                "close null null"
+            ]
+        );
+    }
+
     /// The hold is renewed: a session that listens for longer than the 20 s of a heartbeat keeps the microphone.
     #[tokio::test]
     async fn a_session_that_listens_keeps_the_others_out() {
@@ -1976,7 +1960,6 @@ mod tests {
             voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
             assert_eq!(owner.holder().unwrap().unwrap().name, "a");
             voice.stop();
-            wait_owner_free(&owner);
         }
     }
 }

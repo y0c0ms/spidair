@@ -220,28 +220,3 @@ async fn a_long_output_is_marked_cut_and_points_at_the_whole_of_it() {
     );
     let _ = std::fs::remove_file(path);
 }
-
-/// A panic while the command's output is prepared ends the command cleanly: the shell is free for the next one.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_panic_in_a_command_does_not_leave_the_shell_busy() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut controls, _ui, _tx, _commands) = session_controls(dir.path(), None);
-    controls.guard = Some(spidair::guard::guard_hook(dir.path()));
-    spidair::guard::panic_on_next_redact_run();
-    apply(&controls, shell("echo gone")).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !controls.shell.is_free() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the shell stays busy after a panic");
-    assert!(ran(&controls).is_empty(), "the panicked command left a message");
-    apply(&controls, shell("echo after")).await;
-    over(&controls).await;
-    let [one] = &ran(&controls)[..] else {
-        panic!("one command ran after the panic")
-    };
-    assert_eq!(one.output.as_str(), "after");
-}

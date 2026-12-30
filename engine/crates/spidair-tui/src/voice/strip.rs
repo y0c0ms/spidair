@@ -39,6 +39,8 @@ pub enum SpeechEvent {
     AgentIdle,
     /// Agent text that will be read aloud, appended dim.
     Produced(String),
+    /// The last so many words that were [produced](Self::Produced) will not be read aloud: they go.
+    Unsaid(usize),
     /// The answer's speech starts.
     Speaking,
     /// The next word is played: it fills to normal white.
@@ -326,6 +328,10 @@ impl VoiceStrip {
                 self.answer.open = true;
                 self.answer.words.extend(text.split_whitespace().map(str::to_owned));
             }
+            SpeechEvent::Unsaid(words) => {
+                let left = self.answer.words.len().saturating_sub(words);
+                self.answer.words.truncate(left);
+            }
             SpeechEvent::SentenceStart { words, ms, ends } => {
                 if !self.answer.interrupted && ms > 0 {
                     self.answer.pace = Some(Pace {
@@ -519,6 +525,13 @@ impl VoiceStrip {
             }
         }
         a.spoken.max(pace.from + done)
+    }
+
+    /// Whether a reply is being read out: a sentence of it plays, or waits for what the user says over it.
+    #[must_use]
+    pub fn is_reading(&self) -> bool {
+        let speaking = self.phase == Some(VoiceState::Speaking) && self.filler.is_none();
+        self.on && !self.answer.interrupted && (speaking || self.answer.pace.is_some())
     }
 
     /// Whether a sentence is playing with a known pace: the panel then wakes up often to move the highlight.

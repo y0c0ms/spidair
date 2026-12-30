@@ -4,7 +4,7 @@
 
 use ext_voice::{Control, PhraseRegistry, Route, RunState, SPEED_MAX, SPEED_MIN, route};
 use spidair_tui::app::view_names::VIEW_NAMES;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use spidair_tui::voice::strip::SpeechEvent;
@@ -12,9 +12,10 @@ use spidair_types::{VOICE_TAG, is_spoken};
 use spidair_voice::ack::{
     FAILED_PHRASE, HELD_UP_PHRASE, PROGRESS_PHRASES, SLOW_ANSWER_MS, SLOW_PHRASES, TOOL_PHRASES, WAITING_PHRASE, rotate,
 };
-use spidair_voice::answer::ReplyParser;
+use spidair_voice::answer::{REST_ON_SCREEN, ReplyParser};
 use spidair_voice::echo::{share, words};
 use spidair_voice::transcript::{Finish, Over, drop_reason, finish_of, join, over};
+use spidair_voice::tts::{FINISH_SECONDS, LONGEST_SECONDS, Pace};
 
 /// How long an unfinished sentence waits for the user to go on, after the silence that ended it.
 const HOLD: Duration = Duration::from_secs(4);
@@ -50,6 +51,15 @@ const TYPED_KEPT: usize = 16;
 /// The voiced audio under which nothing is recognised, not even a "yes". For longer ones the helper says whether words
 /// will come.
 const NO_WORDS_MS: u64 = 200;
+/// The helper has the sentence that plays and this many more, whatever they last: no gap after a short one.
+const AHEAD_SENTENCES: usize = 2;
+/// The helper has this many seconds of speech, or more. The rest of a long reply waits here: a stop drops it, a new speed
+/// holds for it, and its audio is not kept in memory for minutes.
+const AHEAD_SECONDS: f64 = 20.0;
+/// The fastest speech there is (`voice.speed`).
+const SPEED_LIMIT: f64 = 2.0;
+/// This many sentences of a reply in a row that could not be played, and the rest of it is not tried.
+const MISSES: usize = 3;
 /// The tool that waits for the user on screen.
 const ASK_TOOL: &str = "ask_user_question";
 
@@ -76,20 +86,64 @@ pub(super) enum Act {
     Log(String),
 }
 
+/// Something to say.
+#[derive(Debug, Clone)]
+struct Line {
+    text: String,
+    /// The reply it is of; `None` for the engine's own words (an acknowledgement).
+    reply: Option<u64>,
+}
+
+impl Line {
+    fn own(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            reply: None,
+        }
+    }
+
+    fn words(&self) -> usize {
+        self.text.split_whitespace().count()
+    }
+
+    fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+}
+
 /// A sentence sent to speech and not yet played out.
 #[derive(Debug)]
 struct Sentence {
     generation: u64,
-    words: usize,
-    text: String,
+    line: Line,
     sent: Instant,
-    /// The engine's own words (an acknowledgement), not the reply's.
-    filler: bool,
+    /// How long it lasts, about.
+    seconds: f64,
+    speed: f64,
+    /// It is being heard.
+    started: bool,
+}
+
+/// How much of the reply being read out was given to speech.
+#[derive(Debug, Default)]
+struct Reading {
+    reply: u64,
+    seconds: f64,
+    /// The last of it was the end of a sentence.
+    ended: bool,
+}
+
+impl Reading {
+    /// Whether it was read out for as long as a reply is (VM-35).
+    fn is_over(&self) -> bool {
+        self.seconds >= LONGEST_SECONDS + if self.ended { 0.0 } else { FINISH_SECONDS }
+    }
 }
 
 /// The reply being spoken from one assistant message.
 #[derive(Debug, Default)]
 struct Reply {
+    id: u64,
     parser: ReplyParser,
     /// Its text came as deltas (a provider that sends the whole text at the end is read from the message).
     streamed: bool,
@@ -227,7 +281,18 @@ pub(super) struct Talk {
     talking: bool,
     /// When the utterance being recognised began.
     heard_from: Option<Instant>,
+    /// What the helper has. It is only empty when nothing waits either.
     pending: Vec<Sentence>,
+    /// What is to be said after that.
+    waiting: VecDeque<Line>,
+    replies: u64,
+    reading: Reading,
+    /// The reply whose rest stays on screen.
+    cut: Option<u64>,
+    /// The sentences in a row that could not be played.
+    misses: usize,
+    pace: Pace,
+    speed: f64,
     played: Vec<Played>,
     /// The mic is open while a reply plays (the echo canceller is on, or it plays on headphones), so it may hear it.
     open_mic: bool,
@@ -259,6 +324,13 @@ impl Talk {
             talking: false,
             heard_from: None,
             pending: Vec::new(),
+            waiting: VecDeque::new(),
+            replies: 0,
+            reading: Reading::default(),
+            cut: None,
+            misses: 0,
+            pace: Pace::default(),
+            speed: 1.0,
             played: Vec::new(),
             open_mic: false,
             paused: None,
@@ -301,6 +373,8 @@ impl Talk {
 
     /// Every sentence that plays or waits is dropped, and a reply that was held is over.
     fn drop_pending(&mut self, out: &mut Vec<Act>) {
+        let cut = self.is_reading() || self.paused.is_some();
+        self.waiting.clear();
         for sentence in self.pending.drain(..) {
             out.push(Act::Stop {
                 generation: sentence.generation,
@@ -308,7 +382,88 @@ impl Talk {
         }
         if self.paused.take().is_some() {
             out.push(Act::Hold(false));
+        }
+        if cut {
             out.push(Act::Show(SpeechEvent::Interrupted));
+        }
+    }
+
+    /// Whether a reply is being read out.
+    pub(super) fn is_reading(&self) -> bool {
+        let given = self.pending.iter().map(|sentence| &sentence.line);
+        given.chain(&self.waiting).any(|line| line.reply.is_some())
+    }
+
+    /// The speed, or with `anew` the voice too, is another from now on. What is not being heard yet is made again: the
+    /// next sentence is heard with it (VM-37).
+    pub(super) fn sounds(&mut self, speed: f64, anew: bool, now: Instant, out: &mut Vec<Act>) {
+        self.speed = speed;
+        if anew {
+            self.pace = Pace::default();
+        }
+        // The helper refuses every generation up to the last one stopped, so all of them are taken back.
+        let (heard, unheard): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|sentence| sentence.started);
+        self.pending = heard;
+        for sentence in unheard.into_iter().rev() {
+            out.push(Act::Stop {
+                generation: sentence.generation,
+            });
+            if sentence.line.reply == Some(self.reading.reply) {
+                self.reading.seconds -= sentence.seconds;
+            }
+            self.waiting.push_front(sentence.line);
+        }
+        self.hand_over(now, out);
+    }
+
+    /// Gives the helper what it is to have ahead of the playback.
+    fn hand_over(&mut self, now: Instant, out: &mut Vec<Act>) {
+        while self.pending.len() <= AHEAD_SENTENCES
+            || self.pending.iter().map(|sentence| sentence.seconds).sum::<f64>() < AHEAD_SECONDS
+        {
+            let Some(line) = self.waiting.pop_front() else { return };
+            if self.is_read(&line) {
+                self.queue(line, false, now, out);
+                continue;
+            }
+            out.push(Act::Log(
+                "the reply is too long to read out: the rest stays on screen".to_owned(),
+            ));
+            self.cut = line.reply;
+            self.waiting.push_front(line);
+            let cut = self.cut;
+            self.leave(|line| line.reply == cut, out);
+            self.queue(Line::own(REST_ON_SCREEN), false, now, out);
+        }
+    }
+
+    /// Whether `line` is still said: not when its reply was read out for as long as one is. It is counted when it is.
+    fn is_read(&mut self, line: &Line) -> bool {
+        let Some(reply) = line.reply else { return true };
+        if self.reading.reply != reply {
+            self.reading = Reading {
+                reply,
+                ..Reading::default()
+            };
+        }
+        if self.reading.is_over() {
+            return false;
+        }
+        self.reading.seconds += self.pace.seconds(line.chars(), self.speed);
+        self.reading.ended = line.text.ends_with(['.', '!', '?']);
+        true
+    }
+
+    /// What waits and is `left` is not said: it leaves the panel, whose words are those that are read out.
+    fn leave(&mut self, left: impl Fn(&Line) -> bool, out: &mut Vec<Act>) {
+        let of_replies = |waiting: &VecDeque<Line>| -> Vec<Line> {
+            waiting.iter().filter(|line| line.reply.is_some()).cloned().collect()
+        };
+        let words = of_replies(&self.waiting).iter().map(Line::words).sum();
+        self.waiting.retain(|line| !left(line));
+        out.push(Act::Show(SpeechEvent::Unsaid(words)));
+        for line in of_replies(&self.waiting) {
+            out.push(Act::Show(SpeechEvent::Produced(line.text)));
         }
     }
 
@@ -352,8 +507,8 @@ impl Talk {
     }
 
     /// A sentence the voice mode says about itself.
-    pub(super) fn say_line(&mut self, line: String, now: Instant, out: &mut Vec<Act>) {
-        self.queue(line, true, now, out);
+    pub(super) fn say_line(&mut self, line: &str, now: Instant, out: &mut Vec<Act>) {
+        self.queue(Line::own(line), false, now, out);
     }
 
     /// Spoken progress every `every` seconds, or none.
@@ -415,20 +570,24 @@ impl Talk {
 
     pub(super) fn reply_start(&mut self) {
         let quiet = self.turn.as_ref().is_some_and(|t| t.quiet);
-        self.reply = (self.spoken_turn && !quiet).then(Reply::default);
+        self.replies += 1;
+        self.reply = (self.spoken_turn && !quiet).then(|| Reply {
+            id: self.replies,
+            ..Reply::default()
+        });
     }
 
     pub(super) fn reply_delta(&mut self, delta: &str, now: Instant, out: &mut Vec<Act>) {
         let Some(reply) = self.reply.as_mut() else { return };
         reply.streamed = true;
-        let ready = reply.parser.push(delta);
+        let (id, ready) = (reply.id, reply.parser.push(delta));
         if let Some(turn) = self.turn.as_mut()
             && !turn.shown
             && !delta.trim().is_empty()
         {
             turn.text_at.get_or_insert(now);
         }
-        self.say(ready, now, out);
+        self.say(id, ready, now, out);
     }
 
     pub(super) fn reply_end(&mut self, whole: &str, now: Instant, out: &mut Vec<Act>) {
@@ -438,7 +597,15 @@ impl Talk {
             ready.extend(reply.parser.push(whole));
         }
         ready.extend(reply.parser.finish());
-        self.say(ready, now, out);
+        self.say(reply.id, ready, now, out);
+    }
+
+    /// The message broke off. The request may be sent again, and its text then comes once more as a new reply: what is
+    /// left of this one is not read, nor the half sentence at its end.
+    pub(super) fn reply_broke(&mut self, out: &mut Vec<Act>) {
+        if let Some(reply) = self.reply.take() {
+            self.leave(|line| line.reply == Some(reply.id), out);
+        }
     }
 
     /// A tool starts: the user hears that the agent is on it, when nothing was said yet; a question on screen is named.
@@ -667,7 +834,8 @@ impl Talk {
     /// What the user has to know: said in its turn, whatever waits before it.
     fn tell(&mut self, phrase: &str, now: Instant, out: &mut Vec<Act>) {
         if self.manners.acknowledge {
-            self.queue(phrase.to_owned(), true, now, out);
+            self.waiting.push_back(Line::own(phrase));
+            self.hand_over(now, out);
         }
     }
 
@@ -686,15 +854,18 @@ impl Talk {
         }
         self.fillers += 1;
         let phrase = ready.unwrap_or_else(|| rotate(set, seq));
-        self.queue_as(phrase.to_owned(), true, ready.is_some(), now, out);
+        self.queue(Line::own(phrase), ready.is_some(), now, out);
     }
 
     /// The reply's next sentences.
-    fn say(&mut self, sentences: Vec<String>, now: Instant, out: &mut Vec<Act>) {
+    fn say(&mut self, reply: u64, sentences: Vec<String>, now: Instant, out: &mut Vec<Act>) {
         if self.turn.as_ref().is_some_and(|t| t.quiet) {
             return;
         }
         for sentence in sentences {
+            if self.cut == Some(reply) {
+                return;
+            }
             // The previous reply stays on the panel until this one has something to say.
             if let Some(turn) = self.turn.as_mut()
                 && !turn.shown
@@ -703,15 +874,25 @@ impl Talk {
                 out.push(Act::Show(SpeechEvent::NewAnswer));
             }
             out.push(Act::Show(SpeechEvent::Produced(sentence.clone())));
-            self.queue(sentence, false, now, out);
+            self.waiting.push_back(Line {
+                text: sentence,
+                reply: Some(reply),
+            });
+            self.hand_over(now, out);
+        }
+        // More than can be read out at any speed: a reply that runs away is not kept.
+        if self
+            .pace
+            .seconds(self.waiting.iter().map(Line::chars).sum(), SPEED_LIMIT)
+            > LONGEST_SECONDS * 2.0
+        {
+            self.reply = None;
         }
     }
 
-    fn queue(&mut self, text: String, filler: bool, now: Instant, out: &mut Vec<Act>) {
-        self.queue_as(text, filler, false, now, out);
-    }
-
-    fn queue_as(&mut self, text: String, filler: bool, ahead: bool, now: Instant, out: &mut Vec<Act>) {
+    /// Gives `line` to the helper; `ahead` of the sentences that still wait for their audio.
+    fn queue(&mut self, line: Line, ahead: bool, now: Instant, out: &mut Vec<Act>) {
+        let filler = line.reply.is_none();
         let generation = self.next_generation;
         self.next_generation += 1;
         if let Some(turn) = self.turn.as_mut() {
@@ -721,15 +902,17 @@ impl Talk {
         }
         out.push(Act::Log(format!(
             "tts request: sentence {generation}, {} chars{}",
-            text.chars().count(),
+            line.chars(),
             if filler { " (acknowledgement)" } else { "" }
         )));
+        let text = line.text.clone();
         self.pending.push(Sentence {
             generation,
-            words: text.split_whitespace().count(),
-            text: text.clone(),
+            seconds: self.pace.seconds(line.chars(), self.speed),
+            line,
             sent: now,
-            filler,
+            speed: self.speed,
+            started: false,
         });
         out.push(Act::Speak {
             generation,
@@ -747,9 +930,10 @@ impl Talk {
         now: Instant,
         out: &mut Vec<Act>,
     ) {
-        let Some(sentence) = self.pending.iter().find(|s| s.generation == generation) else {
+        let Some(sentence) = self.pending.iter_mut().find(|s| s.generation == generation) else {
             return;
         };
+        sentence.started = true;
         if let Some(turn) = self.turn.as_mut() {
             turn.sounded = true;
         }
@@ -758,7 +942,13 @@ impl Talk {
             now.saturating_duration_since(sentence.sent).as_millis()
         )));
         if let Some(ms) = audio_ms {
-            let said = words(&sentence.text);
+            self.pace.heard(sentence.line.chars(), ms, sentence.speed);
+            let seconds = Duration::from_millis(ms).as_secs_f64();
+            if sentence.line.reply == Some(self.reading.reply) {
+                self.reading.seconds += seconds - sentence.seconds;
+            }
+            sentence.seconds = seconds;
+            let said = words(&sentence.line.text);
             // The service's word ends are for the words as the screen counts them.
             let ends = ends.clone().filter(|ends| ends.len() == said.len());
             self.played.push(Played {
@@ -768,8 +958,8 @@ impl Talk {
                 end: None,
             });
         }
-        if sentence.filler {
-            out.push(Act::Show(SpeechEvent::Filler(sentence.text.clone())));
+        if sentence.line.reply.is_none() {
+            out.push(Act::Show(SpeechEvent::Filler(sentence.line.text.clone())));
             return;
         }
         if let Some(text_at) = self.turn.as_mut().and_then(|t| t.text_at.take()) {
@@ -780,7 +970,7 @@ impl Talk {
         }
         if let Some(ms) = audio_ms {
             out.push(Act::Show(SpeechEvent::SentenceStart {
-                words: sentence.words,
+                words: sentence.line.words(),
                 ms,
                 ends,
             }));
@@ -802,9 +992,17 @@ impl Talk {
         if let Some(turn) = self.turn.as_mut() {
             turn.last_sound = now;
         }
-        if reason == "done" && !sentence.filler {
-            out.extend((0..sentence.words).map(|_| Act::Show(SpeechEvent::WordSpoken)));
+        if sentence.line.reply.is_some() {
+            // Also of one that could not be played: the words after it are marked as they are said.
+            out.extend((0..sentence.line.words()).map(|_| Act::Show(SpeechEvent::WordSpoken)));
+            self.misses = if reason == "done" { 0 } else { self.misses + 1 };
+            if self.misses == MISSES {
+                out.push(Act::Log("the reply cannot be played: the rest is not tried".to_owned()));
+                self.reply = None;
+                self.leave(|line| line.reply.is_some(), out);
+            }
         }
+        self.hand_over(now, out);
         if self.pending.is_empty() {
             out.push(Act::Show(SpeechEvent::SpeechDone));
             if self.turn.as_ref().is_some_and(|t| t.running) {

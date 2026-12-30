@@ -116,10 +116,10 @@ impl App {
             Some((dialog, _)) if !dialog.uses_editor() => dialog.height(width),
             _ => self.editor.height(prompt_width),
         });
-        // The command list stays out of the way of a dialog. One of the two at most: a `/name` and an `@` token are not
-        // the same word, and if both were open they would share these rows.
+        // The command list stays out of the way of a dialog.
         let completion_want = if self.dialogs.is_empty() {
-            self.completion.height(width).max(self.mentions.height(width))
+            // One of the two at most: a `/name` and an `@` token are not the same word.
+            self.completion.height(width) + self.mentions.height(width)
         } else {
             0
         };
@@ -174,11 +174,8 @@ impl App {
         self.panel_text.capture(buf, side_column);
         self.paint_selection(buf);
         self.widgets.render_above(above, buf, theme);
-        if self.completion.is_open() {
-            self.completion.render(completion, buf, theme);
-        } else {
-            self.mentions.render(completion, buf, theme);
-        }
+        self.completion.render(completion, buf, theme);
+        self.mentions.render(completion, buf, theme);
         self.widgets.render_below(below, buf, theme);
         self.footer.render(footer, buf, theme);
         self.input_area = input;

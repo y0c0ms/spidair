@@ -30,17 +30,6 @@ use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
 /// A secret rule refuses the attempts of one call below this count, and asks from it on.
 const SECRET_ASKS_FROM: u32 = 3;
 
-/// Test-only: makes the next [`GuardHook::redact_run`] panic, to see that a user's command that panics does not leave
-/// the shell busy.
-#[cfg(test)]
-static PANIC_ON_NEXT_REDACT_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Makes the next `redact_run` panic (tests of `interactive::user_shell`).
-#[cfg(test)]
-pub(crate) fn panic_on_next_redact_run() {
-    PANIC_ON_NEXT_REDACT_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Files a question nobody can answer (away mode) into the session's inbox (the Todo tab's Needs you). A failure to file is logged; the call is
 /// refused either way.
 pub type InboxSink = Arc<dyn Fn(String) -> spidair_types::Result<()> + Send + Sync>;
@@ -236,28 +225,10 @@ impl GuardHook {
     }
 
     /// Redacts `text`, the text or the output of a `command` the user runs themselves: as [`Self::redact`], with the values
-    /// of the secret files the command names, as for a command of the agent. The guard's verdict is taken only to learn
-    /// those files: the command is the user's own and is not refused.
+    /// of the secret files the command names, as for a command of the agent. The command is not judged.
     pub fn redact_run(&self, command: &str, text: &str) -> String {
-        #[cfg(test)]
-        assert!(
-            !PANIC_ON_NEXT_REDACT_RUN.swap(false, std::sync::atomic::Ordering::SeqCst),
-            "injected panic in redact_run"
-        );
         self.verdict("bash", &serde_json::json!({ "command": command }));
         self.redact(text)
-    }
-
-    /// Redacts `text` with the secret values known now, without re-reading the credential files (see [`Self::redact`]).
-    pub(crate) fn redact_known(&self, text: &str) -> String {
-        if self.settings().mode == SecretMode::Off {
-            return text.to_owned();
-        }
-        self.secrets
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .redact(text)
-            .into_owned()
     }
 
     /// Learns the values of the credential files in the working directory and home as they are now.
@@ -1242,37 +1213,6 @@ mod leak_tests {
             assert!(!details.contains(secret.as_str()), "details carry {secret}");
         }
         assert!(shown.contains("[REDACTED:"), "{shown}");
-    }
-
-    /// `redact_known` hides a known value with the secrets learned and returns the text as it is when the mode is off.
-    #[test]
-    fn redact_known_hides_known_values_unless_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let hook = build_hook(
-            &repo,
-            &home,
-            false,
-            Arc::new(Approver::new(&repo, Mode::Yolo)),
-            None,
-            None,
-            Vec::new(),
-        );
-        let db = fake("", 20, ALNUM);
-        std::fs::write(repo.join(".env"), format!("DB_PASSWORD={db}\n")).unwrap();
-        let text = format!("found {db}");
-        let _ = hook.redact("");
-        let hidden = hook.redact_known(&text);
-        assert!(!hidden.contains(&db), "{hidden}");
-        assert!(hidden.contains("[REDACTED:"), "{hidden}");
-        hook.use_secret_settings(GuardSettings {
-            mode: SecretMode::Off,
-            ..GuardSettings::default()
-        });
-        assert_eq!(hook.redact_known(&text), text);
     }
 
     // A value in a `.env` that exists only after the hook was built is scrubbed from the next result on.

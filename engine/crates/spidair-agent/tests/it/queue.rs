@@ -847,10 +847,10 @@ async fn a_command_that_ends_while_the_agent_is_held_stays_with_its_session() {
 
     let held = agent.take_over().await;
     agent.tell_with_next(ran("pwd"));
-    agent.switch_conversation(Some("b".into()), Vec::new(), true);
+    agent.switch_conversation(Some("b".into()), Vec::new());
     drop(held);
     assert_eq!(agent.messages(), [], "nothing of it is in another session");
-    agent.switch_conversation(Some("a".into()), Vec::new(), true);
+    agent.switch_conversation(Some("a".into()), Vec::new());
     agent.prompt(UserMessage::new("back")).await;
     assert!(
         user_texts(&mock.request(0)).iter().any(|t| t.contains("out of pwd")),

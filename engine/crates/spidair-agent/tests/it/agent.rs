@@ -1512,28 +1512,7 @@ async fn a_result_delivered_to_a_session_waits_until_that_session_is_open() {
     assert!(agent.is_idle(), "taken once");
 }
 
-/// `flush_subscribers_within` says true when every live subscriber pulled, and false when one never does.
-#[tokio::test]
-async fn flush_subscribers_within_reports_whether_they_pulled() {
-    let mock = Mock::new(Vec::new());
-    let agent = Agent::new(AgentConfig::new(mock, common::model()));
-    assert!(
-        agent
-            .flush_subscribers_within(std::time::Duration::from_millis(50))
-            .await,
-        "no subscriber: nothing waits"
-    );
-    let _never_pulls = agent.subscribe();
-    assert!(
-        !agent
-            .flush_subscribers_within(std::time::Duration::from_millis(50))
-            .await,
-        "a subscriber that never pulls is not waited for past the limit"
-    );
-}
-
-/// A run without a session file has nothing to `/resume`: the notice must not send the user there, and the switch
-/// records that the new conversation has no file.
+/// A run without a session file has nothing to `/resume`: the notice must not send the user there.
 #[tokio::test(start_paused = true)]
 async fn a_job_of_an_unsaved_conversation_is_not_offered_to_resume() {
     let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 100}))]), text("ok")]);
@@ -1541,11 +1520,12 @@ async fn a_job_of_an_unsaved_conversation_is_not_offered_to_resume() {
     let mut cfg = AgentConfig::new(mock.clone(), common::model());
     cfg.tools = vec![Arc::new(common::Bg)];
     cfg.session_id = Some("a".into());
+    cfg.saved = false;
     let sink = Arc::clone(&told);
     cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
     let agent = Agent::new(cfg);
     agent.prompt(user("go")).await;
-    agent.switch_conversation(Some("b".into()), Vec::new(), false);
+    agent.switch_conversation(Some("b".into()), Vec::new());
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let told = told.lock().unwrap().clone();
     assert_eq!(told.len(), 1, "{told:?}");
@@ -1886,7 +1866,7 @@ fn assert_work_pending_rows(agent: &Agent, one: &[Message], done: bool) {
         ("two", true, !done),
         ("two", false, false),
     ] {
-        agent.switch_conversation(Some(session.into()), sources[usize::from(held)].clone(), true);
+        agent.switch_conversation(Some(session.into()), sources[usize::from(held)].clone());
         assert_eq!(
             agent.work_pending(),
             want,

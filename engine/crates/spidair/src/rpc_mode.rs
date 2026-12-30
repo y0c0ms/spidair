@@ -138,14 +138,16 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let switched = {
         let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
         let wiring = wiring.clone();
-        move |id: &str| {
+        move || {
             grants.clear_grants();
             subagents::set_runs_session(runner.as_ref(), session.as_ref(), None);
             if let Some(runner) = &runner {
                 let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
                 runner.swarm_leads().store(leads, std::sync::atomic::Ordering::SeqCst);
             }
-            wiring.session_changed(id);
+            if let Some((id, _)) = session_facts(session.as_ref()) {
+                wiring.session_changed(&id);
+            }
             todo.replace(
                 session
                     .as_ref()

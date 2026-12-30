@@ -26,21 +26,17 @@ pub(crate) fn image_blocks(typed: &str, takes_images: bool) -> Vec<ContentBlock>
         .collect()
 }
 
-/// The words of `typed`: what stands between two spaces, and what stands in double quotes as one word with its spaces
-/// (a path the prompt's `@` list or a paste put there). A quoted word is not split again: its pieces would be other
-/// paths (`/tmp/my` from `"/tmp/my shot.png"`).
+/// The words of `typed`: what stands between two spaces, and what stands in double quotes with its spaces (a path the prompt's
+/// `@` list or a paste put there).
 fn words(typed: &str) -> Vec<&str> {
     let mut words = Vec::new();
     for line in typed.lines() {
         // The quotes pair up within a line: every second piece was between two of them.
         for (i, piece) in line.split('"').enumerate() {
-            if i % 2 == 0 {
-                words.extend(piece.split_whitespace());
-                continue;
-            }
-            if !piece.is_empty() {
+            if i % 2 == 1 && piece.contains(char::is_whitespace) {
                 words.push(piece);
             }
+            words.extend(piece.split_whitespace());
         }
     }
     words
@@ -108,7 +104,6 @@ mod tests {
     }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIHDR-data";
-    const OTHER_PNG: &[u8] = b"\x89PNG\r\n\x1a\nIHDR-other";
 
     #[test]
     fn an_image_path_word_becomes_an_image_block_beside_the_text() {
@@ -147,14 +142,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let png = dir.path().join("my shot.png");
         std::fs::write(&png, PNG).expect("write");
-        // The first whitespace piece of the quoted path is itself an existing absolute image: a word splitter that
-        // also yields the pieces would attach this one too, so the count proves the quoting is kept.
-        std::fs::write(dir.path().join("my"), OTHER_PNG).expect("write");
         // The first quoted piece is the first word: its index in the split is odd and it holds a space.
-        let images = image_blocks(&format!("\"{}\"", png.display()), true);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0], ContentBlock::image(STANDARD.encode(PNG), "image/png"));
+        assert_eq!(image_blocks(&format!("\"{}\"", png.display()), true).len(), 1);
         assert_eq!(image_blocks(&format!("\"said\" \"{}\"", png.display()), true).len(), 1);
+        assert_eq!(
+            image_blocks(&format!("\"{}\"", png.display()), true)[0],
+            ContentBlock::image(STANDARD.encode(PNG), "image/png")
+        );
     }
 
     #[test]

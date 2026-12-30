@@ -1,16 +1,14 @@
-//! The Git tab of the side panel, top to bottom: the branch, then one of two exclusive modes. The changes mode says what
-//! the repository waits for and offers the one button that does it (the next step, see [`step`]), over the list: the
-//! staged, changed and untracked files (`enter` opens a file's changes in the main view), then the commits to push and to
-//! pull (`enter` or a click opens a commit's diff). The commit message box is under the list only while there is something
-//! to commit or an amend was asked for; `+`/`-` size it and a drag of its top rule does the same with the mouse. The graph mode (`g`) is the commit graph, which
+//! The Git tab of the side panel, top to bottom: the branch and its ahead/behind, then one of two exclusive modes. The
+//! changes mode is the changes (the staged, changed and untracked files; `enter` opens a file's changes in the main
+//! view) with the commit message box under them, labelled `CHANGES`; `+`/`-` size the box and a drag of its top rule does
+//! the same with the mouse. The graph mode (`g`) is the commit graph, which
 //! takes the whole body, labelled `GRAPH`. The branch list and the stashes are an overlay on `b`, in place of the
 //! changes. The push and pull preview is the one box drawn over the screen. Reads go through [`status`] and [`branches`], writes only
 //! ever come from the operator's own keypresses ([`act`]); the agent keeps reading through `panel/changes`.
 //!
 //! Git's two letters are read XY: the index letter is what STAGED lists, the worktree letter what CHANGES lists, so a
 //! file staged and modified again is in both, each with its own counts, and an untracked file sits only under
-//! UNTRACKED. While a file is changed the STAGED header keeps its row (`STAGED (0) nothing staged`), so the list does
-//! not jump.
+//! UNTRACKED. A group header always keeps its row (`STAGED (0) nothing staged`), so the list does not jump.
 //!
 //! The branch line is never blank: before the first status lands it reads `reading…`, a failed read reads
 //! `git failed: <error>` (red), and outside a repository the tab names the folder instead. A read thread that panics
@@ -27,9 +25,8 @@
 //! Keys: `j k ↑ ↓ home end` move, `space` stages or unstages the row (on a group header, the whole group), `a`/`u`
 //! stage and unstage everything, `x` discards the file, the group or the untracked files after a confirm box (`y` or
 //! `enter` runs it, `n` or `esc` drops it), `c` focuses the commit box (`enter` commits, `alt+enter` a new line,
-//! `ctrl+enter` commit and push, `alt+a` amend, `alt+s` sign-off, `esc` leaves it; `+`/`-` size the box), `alt+a` in the
-//! list amends the last commit, `P` the push box (or the publish box of a branch no remote has) and `p` the pull box
-//! (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor, `b` opens the branch overlay (`l`
+//! `ctrl+enter` commit and push, `alt+a` amend, `alt+s` sign-off, `esc` leaves it; `+`/`-` size the box), `P` the push box and `p` the pull
+//! box (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor, `b` opens the branch overlay (`l`
 //! expands the remote, `esc` closes it), `g` opens the graph mode (`g` or `esc` goes back to the changes),
 //! `enter` or `o` on a file row opens the whole file in the main view with its changes marked (a double click too), `r`
 //! refreshes, `/` filters and `esc` goes back and then unfocuses. `tab` moves the focus between this tab and the main
@@ -70,17 +67,12 @@ mod pane_tests;
 #[cfg(test)]
 mod repo_tests;
 pub(crate) mod repos;
-mod said;
 mod side_view;
 pub(crate) mod stash;
 pub(crate) mod status;
-mod step;
-#[cfg(test)]
-mod step_tests;
 #[cfg(test)]
 mod tests;
 mod view;
-mod waiting;
 pub(crate) use view::wrap_words;
 #[cfg(test)]
 mod error_tests;
@@ -179,25 +171,12 @@ enum Row {
     Blank,
     /// A row of the repository list: a repository below the active folder, by index.
     Repo(usize),
-    /// The heading of the commits that wait on one side (`TO PUSH (2)`): a label.
-    Waiting(step::Side),
-    /// A commit that waits: `enter` opens its diff.
-    Commit {
-        /// To push, or to pull.
-        side: step::Side,
-        /// The commit's index on that side.
-        index: usize,
-    },
-    /// `… 12 more`, under a side with more commits than it lists.
-    More(step::Side),
-    /// The button of the next step, under the list. The last row, when there is one.
-    Step,
 }
 
 impl Row {
     /// Whether the cursor may stand on this row.
     fn selectable(self) -> bool {
-        !matches!(self, Self::Branches | Self::Blank | Self::Waiting(_) | Self::More(_))
+        !matches!(self, Self::Branches | Self::Blank)
     }
 
     /// Whether this row belongs to the branch tree.
@@ -213,8 +192,6 @@ struct Read {
     branches: branches::Branches,
     /// The stash list, newest first.
     stashes: Vec<stash::Stash>,
-    /// The commits that wait for a push or a pull.
-    waiting: waiting::Waiting,
     /// The last commit of the branch, for the line under the header.
     last: Option<status::Commit>,
     /// The graph's page, newest first.
@@ -295,18 +272,10 @@ pub struct GitView {
     warning: Option<String>,
     /// The commit that just landed (`✓ committed a1b2c3d subject`), until the next action.
     commit: Option<status::Commit>,
-    /// What the last action did.
-    news: said::News,
     /// Set when a commit write lands: the next read fills [`GitView::commit`] in.
     pending_commit: bool,
-    /// The commits that wait for a push or a pull, as last read.
-    waiting: waiting::Waiting,
     /// The stash list as last read.
     stashes: Vec<stash::Stash>,
-    /// The button of the next step at the last render, for the mouse; empty when it was not drawn.
-    button: Rect,
-    /// What the open push or pull box runs.
-    boxed_act: Option<act::Act>,
     /// The open push or pull box.
     boxed: Option<GitBox>,
     /// The commit message box, drawn inside the tab under the changes.
@@ -331,8 +300,8 @@ pub struct GitView {
     prompt: Option<branch_ops::Prompt>,
     /// The header's branch chip at the last render, for the mouse.
     chip: Rect,
-    /// The commit box was confirmed with `ctrl+enter`: the push that follows its commit.
-    push_after_commit: Option<act::Act>,
+    /// The commit box was confirmed with `ctrl+enter`: its commit is followed by a push.
+    push_after_commit: bool,
     /// The filter text, matched against the paths and the branch names.
     filter: String,
     /// The filter row has the keys (`/`), so typing goes there.
@@ -436,12 +405,8 @@ impl GitView {
             read_error: None,
             warning: None,
             commit: None,
-            news: said::News::default(),
             pending_commit: false,
-            waiting: waiting::Waiting::default(),
             stashes: Vec::new(),
-            button: Rect::default(),
-            boxed_act: None,
             boxed: None,
             message: GitBox::commit(),
             message_focus: false,
@@ -454,7 +419,7 @@ impl GitView {
             picker: None,
             prompt: None,
             chip: Rect::default(),
-            push_after_commit: None,
+            push_after_commit: false,
             filter: String::new(),
             typing: false,
             cursor: 0,
@@ -646,7 +611,6 @@ impl GitView {
             && self.status.as_ref() == Some(&read.status)
             && self.branches.as_ref() == Some(&read.branches)
             && self.stashes == read.stashes
-            && self.waiting == read.waiting
             && (!self.pending_commit || self.commit == read.last)
             && read.repos.is_none()
             && !self.graph_loading
@@ -662,12 +626,6 @@ impl GitView {
     /// starts its cursor, graph and scroll afresh. True when the tab must be drawn again.
     fn apply_read(&mut self, read: Read) -> bool {
         let changed = !self.shows(&read);
-        // What was said about the last action is old news once something else moves the repository.
-        if !std::mem::take(&mut self.news.fresh) && !self.pending_commit && self.status.as_ref() != Some(&read.status) {
-            self.commit = None;
-            self.news.note = None;
-        }
-        let last = read.last.as_ref().map(|commit| commit.hash.clone());
         if self.pending_commit {
             self.commit = read.last;
             self.pending_commit = false;
@@ -686,15 +644,11 @@ impl GitView {
             self.graph_scroll = 0;
             self.drop_questions();
             self.commit = None;
-            self.news = said::News::default();
         }
         self.status = Some(read.status);
-        self.waiting = read.waiting;
         self.branches = Some(read.branches);
         self.stashes = read.stashes;
-        self.name_arrival(last.as_deref());
         self.restore_cursor(anchor);
-        self.leave_labels();
         // A branch that was deleted or renamed lights nothing.
         if let (Some(lit), Some(all)) = (&self.graph_lit, &self.branches)
             && !all.local.iter().any(|branch| &branch.name == lit)
@@ -718,24 +672,6 @@ impl GitView {
         changed
     }
 
-    /// After a switch: says which branch the tab is on now and what waits there. `last` is the commit `HEAD` is on.
-    fn name_arrival(&mut self, last: Option<&str>) {
-        let Some(stashed) = self.news.arrived.take() else {
-            return;
-        };
-        let on = match (&self.status, self.waiting.head) {
-            (_, waiting::Head::Detached) => last.unwrap_or("a commit").to_owned(),
-            (Some(status), _) => status.branch.clone(),
-            (None, _) => return,
-        };
-        let stashed = if stashed {
-            " · your changes are in the stash"
-        } else {
-            ""
-        };
-        self.news.note = Some(format!("On {on}{stashed} · {}", self.state_text()));
-    }
-
     /// Applies a read that found no repository: the empty state names `dir` and lists `repos`. True when the tab must
     /// be drawn again (the empty state was not shown already).
     fn apply_outside(&mut self, dir: PathBuf, repos: Option<Scan>) -> bool {
@@ -745,7 +681,6 @@ impl GitView {
             || self.branches.is_some()
             || !self.stashes.is_empty()
             || self.commit.is_some()
-            || self.news.note.is_some()
             || self.pending_commit
             || !self.graph_commits.is_empty()
             || self.graph_more
@@ -760,9 +695,7 @@ impl GitView {
         self.status = None;
         self.branches = None;
         self.stashes.clear();
-        self.waiting = waiting::Waiting::default();
         self.commit = None;
-        self.news = said::News::default();
         self.pending_commit = false;
         self.graph_commits.clear();
         self.graph.clear();
@@ -787,7 +720,6 @@ impl GitView {
     /// Closes what was asked about the repository shown until now: its answer would run in another one (`y` to
     /// `discard the changes to a.txt` discards the `a.txt` of the repository shown when it is pressed).
     fn drop_questions(&mut self) {
-        self.drop_commit_all();
         self.confirm = None;
         self.menu = None;
         self.picker = None;
@@ -849,22 +781,15 @@ impl GitView {
                 self.boxed = None;
             }
             self.warning = (!done.warnings.is_empty()).then_some(done.warnings);
-            self.write_landed(&done.repo, &done.act, done.said);
+            self.write_landed(&done.repo, &done.act);
         }
         redraw
     }
 
-    /// A write in `repo` succeeded and `said` what it did: the commit box empties after a commit, the next read shows the
-    /// new state and the commit that landed, or the branch the tab is on now.
-    fn write_landed(&mut self, repo: &Path, act: &act::Act, said: Option<String>) {
-        // The tab can show another repository by now: what was done is not said about that one.
-        let here = self.status.as_ref().is_none_or(|status| status.repo == repo);
-        self.news.fresh = true;
-        if here {
-            self.news.note = said;
-            self.news.arrived = said::moves(act).then_some(matches!(act, act::Act::StashSwitch(_)));
-        }
-        let (act::Act::Commit { message, .. } | act::Act::CommitAll { message, .. }) = act else {
+    /// A write in `repo` succeeded: the commit box empties after a commit, the next read shows the new state and the
+    /// commit that landed.
+    fn write_landed(&mut self, repo: &Path, act: &act::Act) {
+        let act::Act::Commit { message, .. } = act else {
             return;
         };
         if self.message.committed(message) {
@@ -872,9 +797,9 @@ impl GitView {
         }
         // The tab can show another repository by now: its last commit is not the one that landed.
         self.pending_commit = self.status.as_ref().is_some_and(|status| status.repo == repo);
-        if let Some(push) = self.push_after_commit.take() {
+        if std::mem::take(&mut self.push_after_commit) {
             // Where the commit landed, not where the tab is now.
-            self.start_in(repo.to_path_buf(), push);
+            self.start_in(repo.to_path_buf(), act::Act::Push);
         }
     }
 
@@ -883,8 +808,8 @@ impl GitView {
     fn write_failed(&mut self, act: &act::Act, message: &str, from_box: bool) {
         let text = format!("`git {}` failed: {}", act.name(), reason(message));
         self.error = Some(text.clone());
-        self.push_after_commit = None;
-        if matches!(act, act::Act::Commit { .. } | act::Act::CommitAll { .. }) {
+        self.push_after_commit = false;
+        if matches!(act, act::Act::Commit { .. }) {
             self.message.set_error(text);
         } else if let Some(boxed) = &mut self.boxed
             && from_box
@@ -967,7 +892,6 @@ fn read_all(
     };
     let status = status::read(&repo)?;
     let branches = branches::read(&status.repo).unwrap_or_default();
-    let waiting = waiting::read(&status, &branches);
     let stashes = stash::read(&status.repo).unwrap_or_default();
     let last = status::last_commit(&status.repo);
     let remotes: Vec<String> = branches.remotes.iter().map(|remote| remote.name.clone()).collect();
@@ -977,7 +901,6 @@ fn read_all(
     Ok(Landed::Repo(Box::new(Read {
         status,
         branches,
-        waiting,
         stashes,
         last,
         graph: page,
@@ -1026,64 +949,4 @@ impl Default for GitView {
 /// The repositories below the session's folder, as a scan of it.
 fn scan_of(sources: &repos::Sources) -> Scan {
     (sources.session.clone(), repos::child_repos(&sources.session))
-}
-
-#[cfg(test)]
-mod shows_tests {
-    use super::tests::{repo, view_of};
-    use super::*;
-
-    fn read_of(view: &GitView) -> Read {
-        Read {
-            status: view.status.clone().expect("status"),
-            branches: view.branches.clone().expect("branches"),
-            stashes: view.stashes.clone(),
-            waiting: view.waiting.clone(),
-            last: view.commit.clone(),
-            graph: view.graph_commits.clone(),
-            graph_from: 0,
-            graph_more: view.graph_more,
-            repos: None,
-        }
-    }
-
-    #[test]
-    fn a_read_that_differs_in_status_or_waiting_is_not_the_same_screen() {
-        let dir = repo();
-        let mut view = view_of(dir.path());
-        let base = read_of(&view);
-        assert!(view.shows(&base), "the same read is not drawn again");
-        let mut waiting = base;
-        waiting.waiting.push.count = 1;
-        assert!(!view.shows(&waiting), "different commits waiting are a new screen");
-        let before = read_of(&view);
-        assert!(view.shows(&before));
-        view.status.as_mut().expect("status").branch = "other".into();
-        assert!(
-            !view.shows(&before),
-            "a different status is a new screen even with the same commits waiting"
-        );
-    }
-
-    #[test]
-    fn a_news_note_alone_makes_the_empty_state_change() {
-        let dir = repo();
-        let mut view = view_of(dir.path());
-        let at = dir.path().to_path_buf();
-        view.status = None;
-        view.branches = None;
-        view.stashes.clear();
-        view.commit = None;
-        view.pending_commit = false;
-        view.graph_commits.clear();
-        view.graph_more = false;
-        view.graph_loading = false;
-        view.outside = Some(at.clone());
-        view.news.note = Some("Pulled 1 commit from origin/main".into());
-        assert!(
-            view.apply_outside(at, None),
-            "the note is cleared, so the empty state is drawn again"
-        );
-        assert!(view.news.note.is_none());
-    }
 }

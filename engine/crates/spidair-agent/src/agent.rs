@@ -405,15 +405,9 @@ impl Agent {
 
     /// Waits until every live subscriber has pulled the events emitted so far. The barriers are queued under the
     /// lock, so they follow exactly the events emitted before this call; the lock is released before the wait.
-    /// Subscribers dropped meanwhile are skipped. A host that saves its session through a subscriber calls this
-    /// before it hands the session file over.
-    pub async fn flush_subscribers(&self) {
+    /// Subscribers dropped meanwhile are skipped.
+    pub(crate) async fn flush_subscribers(&self) {
         self.flush_where(|_| true).await;
-    }
-
-    /// Waits at most `wait` for [`Agent::flush_subscribers`]; true when every live subscriber pulled the events in time.
-    pub async fn flush_subscribers_within(&self, wait: Duration) -> bool {
-        tokio::time::timeout(wait, self.flush_subscribers()).await.is_ok()
     }
 
     /// [`Agent::flush_subscribers`] for the subscribers `wanted` selects; the others are left alone.
@@ -1359,11 +1353,9 @@ impl Agent {
 
     /// [`Agent::set_session_id`] and [`Agent::replace_messages`] as one step, for a switch to another session: a job that
     /// ends between two steps finds the old conversation under the new id, or the new one under the old id, and its result
-    /// reaches the wrong session. `saved` says whether the conversation now in place has a session file: a conversation
-    /// without one cannot be resumed, and its job notices do not offer `/resume`.
-    pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>, saved: bool) {
+    /// reaches the wrong session.
+    pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>) {
         let mut st = self.lock();
-        st.cfg.saved = saved;
         Self::rename_session(&mut st, id);
         Self::set_messages(&mut st, messages);
     }

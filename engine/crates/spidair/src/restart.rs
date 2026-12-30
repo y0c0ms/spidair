@@ -81,8 +81,6 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the old engine waits, before the hand-over, for the jobs and the run it cancels to stop (see [`hand_over`]).
 /// Each wait is bounded: a job that does not stop in time does not hold the restart, the hand-over goes on.
 const HALT_GRACE: Duration = Duration::from_secs(5);
-/// How long the hand-over waits for the agent's event subscribers to pull the events emitted so far.
-const FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// The prefix of the variables a hand-over sets for its candidate: `SPIDAIR_RESTARTED` and the `SPIDAIR_RESTART_*` ones.
 const RESTART_ENV_PREFIX: &str = "SPIDAIR_RESTART";
 /// The binary this process was started from, remembered once at startup (see [`remember_exe`]).
@@ -814,14 +812,6 @@ pub(crate) fn hand_over(
     tokio::spawn(async move {
         if let Some(shell) = shell {
             shell.stop().await;
-        }
-        // The command's result went into the agent's events: let the subscriber that saves the session write it
-        // before the session file is handed over. A subscriber that never pulls (a slow extension, a hung screen)
-        // does not hold the restart: after the wait it is left behind, and what may be missing is logged.
-        if !agent.flush_subscribers_within(FLUSH_WAIT).await {
-            log_hand_over(
-                "hand-over: an agent event subscriber did not pull within 5 s; the session file is handed over without waiting: an event not yet written, such as a user command's result, may be missing from the new engine's conversation",
-            );
         }
         stop_for_hand_over(&agent, session.as_ref()).await;
         // The stop takes seconds when a turn or a job is ending: a rebuild or an install in place may have replaced the

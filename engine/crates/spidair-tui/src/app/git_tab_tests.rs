@@ -9,7 +9,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -44,9 +44,6 @@ pub(super) fn clean_repo(dir: &Path) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "init"]);
 }
-
-/// What the tab says of [`clean_repo`], which has no remote.
-const CLEAN: &str = "branch is only on this PC";
 
 /// A conversation is open, so `alt+1`..`alt+4` are the side tabs' keys (as the operator has them).
 pub(super) fn leave_welcome(app: &mut App) {
@@ -90,14 +87,14 @@ fn show_git_until(app: &mut App, text: &str) -> String {
 }
 
 #[test]
-fn alt_four_in_a_clean_session_repository_shows_the_branch_and_its_state() {
+fn alt_four_in_a_clean_session_repository_shows_the_branch_and_the_group_headers() {
     let dir = tempfile::tempdir().expect("tempdir");
     clean_repo(dir.path());
     let mut app = App::new(Theme::default()).with_session_cwd(dir.path().to_path_buf());
     let shown = show_git_until(&mut app, "· main");
     assert!(shown.contains("main"), "the branch line names main:\n{shown}");
-    assert!(shown.contains(CLEAN), "the state in words:\n{shown}");
-    assert!(!shown.contains("STAGED"), "nothing is there to stage:\n{shown}");
+    assert!(shown.contains("STAGED (0)"), "the STAGED header:\n{shown}");
+    assert!(shown.contains("CHANGES"), "the CHANGES header:\n{shown}");
 }
 
 #[test]
@@ -222,7 +219,7 @@ fn esc_closes_the_repository_list_the_branch_overlay_and_the_picker() {
     let repo = tempfile::tempdir().expect("tempdir");
     clean_repo(repo.path());
     let mut app = App::new(Theme::default()).with_session_cwd(repo.path().to_path_buf());
-    show_git_until(&mut app, CLEAN);
+    show_git_until(&mut app, "STAGED (0)");
     for (open, shows) in [
         ('R', "no repository below here"),
         ('b', "STASHES"),
@@ -232,10 +229,8 @@ fn esc_closes_the_repository_list_the_branch_overlay_and_the_picker() {
         let shown = tick_until(&mut app, |shown| shown.contains(shows));
         assert!(shown.contains(shows), "{open} opens it:\n{shown}");
         press(&mut app, KeyCode::Esc);
-        // The words above the list stay while the branches are open: the line of the ways on does not.
-        let back = |shown: &str| shown.contains("b branches · g history") && !shown.contains(shows);
-        let shown = tick_until(&mut app, back);
-        assert!(back(&shown), "esc closes what {open} opened:\n{shown}");
+        let shown = tick_until(&mut app, |shown| shown.contains("STAGED (0)"));
+        assert!(shown.contains("STAGED (0)"), "esc closes what {open} opened:\n{shown}");
         assert!(app.side.focused(), "and the tab keeps the keys");
     }
 }
@@ -244,8 +239,6 @@ fn esc_closes_the_repository_list_the_branch_overlay_and_the_picker() {
 fn a_paste_goes_to_the_commit_box_the_filter_and_the_branch_name_and_not_to_the_prompt() {
     let repo = tempfile::tempdir().expect("tempdir");
     clean_repo(repo.path());
-    // The commit box opens only where there is something to commit.
-    std::fs::write(repo.path().join("a.txt"), "changed\n").expect("write");
     let mut app = App::new(Theme::default()).with_session_cwd(repo.path().to_path_buf());
     // The branch line, not the header: the header is drawn before the status is read, and `c` needs it.
     show_git_until(&mut app, "· main");
@@ -267,86 +260,4 @@ fn a_paste_goes_to_the_commit_box_the_filter_and_the_branch_name_and_not_to_the_
     app.side.set_focused(false);
     app.handle_terminal(Event::Paste("for-the-agent".to_owned()), Instant::now());
     assert_eq!(app.editor.text(), "for-the-agent");
-}
-
-/// Presses and releases the left button on the first cell of `text`.
-fn click(app: &mut App, text: &str) {
-    let shown = screen(app, 120, 40);
-    let (column, row) = shown
-        .lines()
-        .enumerate()
-        .find_map(|(y, line)| line.split_once(text).map(|(before, _)| (before.chars().count(), y)))
-        .unwrap_or_else(|| panic!("no {text:?} on the screen:\n{shown}"));
-    click_at(
-        app,
-        u16::try_from(column).expect("a column"),
-        u16::try_from(row).expect("a row"),
-    );
-}
-
-fn click_at(app: &mut App, column: u16, row: u16) {
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        let event = MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        app.handle_terminal(Event::Mouse(event), Instant::now());
-    }
-}
-
-/// The push box lies over the chat, outside the side column: its buttons take the click there, a click beside them does
-/// nothing, and without a box a click on the chat is the chat's again.
-#[test]
-fn the_buttons_of_the_push_box_take_a_click_over_the_chat() {
-    let origin = tempfile::tempdir().expect("tempdir");
-    git(origin.path(), &["init", "-q", "--bare"]);
-    let repo = tempfile::tempdir().expect("tempdir");
-    clean_repo(repo.path());
-    git(
-        repo.path(),
-        &["remote", "add", "origin", &origin.path().to_string_lossy()],
-    );
-    git(repo.path(), &["push", "-q", "-u", "origin", "main"]);
-    git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "second"]);
-    let mut app = App::new(Theme::default()).with_session_cwd(repo.path().to_path_buf());
-    show_git_until(&mut app, "[ Push 1 commit  P ]");
-
-    click(&mut app, "[ Push 1 commit");
-    let open = |shown: &str| shown.contains("enter push · esc cancel");
-    let shown = tick_until(&mut app, open);
-    assert!(open(&shown), "the button opens the box:\n{shown}");
-    // The first row of the chat: beside the box.
-    click_at(&mut app, 1, 1);
-    assert!(app.side.focused(), "the box keeps the keys");
-    assert!(open(&screen(&mut app, 120, 40)), "and stays");
-    // A column that is not drawn has no box to click.
-    let area = std::mem::take(&mut app.side_area);
-    let press = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert!(!app.side_box_mouse(press));
-    app.side_area = area;
-    // Only the press is the box's: a wheel is not.
-    assert!(!app.side_box_mouse(MouseEvent {
-        kind: MouseEventKind::ScrollUp,
-        ..press
-    }));
-
-    click(&mut app, "[ Cancel ]");
-    assert!(!open(&screen(&mut app, 120, 40)), "Cancel closes it");
-    click(&mut app, "[ Push 1 commit");
-    tick_until(&mut app, open);
-    click(&mut app, "[ Push ]");
-    let shown = tick_until(&mut app, |shown| shown.contains("✓ Pushed 1 commit"));
-    assert!(shown.contains("✓ Pushed 1 commit"), "{shown}");
-    click_at(&mut app, 1, 1);
-    assert!(!app.side.focused(), "a click on the chat gives the prompt the keys");
 }

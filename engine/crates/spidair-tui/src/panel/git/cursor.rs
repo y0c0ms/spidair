@@ -18,8 +18,6 @@ enum Name {
     Origin(String),
     Stash(String),
     Repo(PathBuf),
-    /// A commit that waits for a push or a pull, by its hash.
-    Commit(String),
     /// A row there is one of (the stashes' header, the picker's new-branch row).
     Single(Row),
 }
@@ -34,8 +32,7 @@ impl Name {
             | (Self::Remote(_), Self::Remote(_))
             | (Self::Origin(_), Self::Origin(_))
             | (Self::Stash(_), Self::Stash(_))
-            | (Self::Repo(_), Self::Repo(_))
-            | (Self::Commit(_), Self::Commit(_)) => true,
+            | (Self::Repo(_), Self::Repo(_)) => true,
             _ => false,
         }
     }
@@ -78,16 +75,7 @@ impl GitView {
                     .unwrap_or_default(),
             ),
             Row::Repo(index) => Name::Repo(self.repos.get(index).cloned().unwrap_or_default()),
-            Row::Commit { side, index } => Name::Commit(
-                self.side(side)
-                    .listed
-                    .get(index)
-                    .map(|commit| commit.hash.clone())
-                    .unwrap_or_default(),
-            ),
-            Row::Branches | Row::Stashes | Row::NewBranch | Row::Blank | Row::Waiting(_) | Row::More(_) | Row::Step => {
-                Name::Single(row)
-            }
+            Row::Branches | Row::Stashes | Row::NewBranch | Row::Blank => Name::Single(row),
         }
     }
 
@@ -158,21 +146,6 @@ impl GitView {
         self.graph_cursor = found.unwrap_or(self.graph_cursor).min(shown.len().saturating_sub(1));
     }
 
-    /// Takes the cursor off a row it may not stand on (a heading, a blank row, past the end): the next one it may, else the
-    /// last one before.
-    pub(super) fn leave_labels(&mut self) {
-        let rows = self.rows();
-        let allowed = |index: &usize| rows.get(*index).is_some_and(|row| self.target(row));
-        if allowed(&self.cursor) {
-            return;
-        }
-        let next = (self.cursor..rows.len()).find(allowed);
-        if let Some(index) = next.or_else(|| (0..rows.len()).rev().find(allowed)) {
-            self.cursor = index;
-            self.follow = true;
-        }
-    }
-
     /// Remembers the cursor of the changes before the branch overlay or the picker takes the list.
     pub(super) fn keep_rows_cursor(&mut self) {
         if self.picker.is_none() && !self.branches_focus {
@@ -184,6 +157,5 @@ impl GitView {
     pub(super) fn back_to_rows(&mut self) {
         self.cursor = self.rows_cursor.min(self.rows().len().saturating_sub(1));
         self.follow = true;
-        self.leave_labels();
     }
 }
