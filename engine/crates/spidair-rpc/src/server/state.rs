@@ -19,7 +19,7 @@ pub(crate) fn get_state(cx: &Context, id: Option<&str>) {
         "steeringMode": "all",
         "followUpMode": "one-at-a-time",
         "sessionId": info.session_id,
-        "autoCompactionEnabled": cfg.compaction.as_ref().is_some_and(|c| c.threshold(&cfg.model).is_some()),
+        "autoCompactionEnabled": false,
         "messageCount": cx.agent.messages().len(),
         "pendingMessageCount": 0,
     });
@@ -38,12 +38,10 @@ pub(crate) fn get_messages(cx: &Context, id: Option<&str>) {
     cx.ok(id, "get_messages", Some(json!({"messages": to_json(&messages)})));
 }
 
-/// `get_session_stats` (Pi's `SessionStats`). Counts and token totals come from the messages of the session (of the
-/// conversation, when the host keeps no session); `cost` is the sum of the assistant (and tool result) costs.
-/// `contextUsage` is omitted: the engine has no context estimate.
-pub(crate) async fn session_stats(cx: &Context, id: Option<&str>) {
-    let history = cx.host.session_history().await;
-    let stats = stats_of(&history.unwrap_or_else(|| cx.agent.messages()));
+/// `get_session_stats` (Pi's `SessionStats`). Counts and token totals come from the messages; `cost` is the sum of
+/// the assistant (and tool result) costs. `contextUsage` is omitted: the engine has no context estimate.
+pub(crate) fn session_stats(cx: &Context, id: Option<&str>) {
+    let stats = stats_of(&cx.agent.messages());
     let mut data = json!({
         "sessionId": cx.info().session_id,
         "userMessages": stats.user,
@@ -148,9 +146,7 @@ fn stats_of(messages: &[Message]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidair_types::{
-        AssistantMessage, BashExecutionMessage, TextContent, ToolCall, ToolResultMessage, UserMessage,
-    };
+    use spidair_types::{AssistantMessage, TextContent};
 
     fn assistant(stop: StopReason, blocks: Vec<ContentBlock>) -> Message {
         Message::Assistant(AssistantMessage {
@@ -186,46 +182,5 @@ mod tests {
     fn last_text_is_none_when_empty() {
         assert_eq!(last_text(&[]), None);
         assert_eq!(last_text(&[assistant(StopReason::Stop, vec![text("  ")])]), None);
-    }
-
-    #[test]
-    fn last_text_takes_what_an_aborted_reply_had_said() {
-        let m = [
-            assistant(StopReason::Stop, vec![text("before")]),
-            assistant(StopReason::Aborted, vec![text("half an answ")]),
-        ];
-        assert_eq!(last_text(&m).as_deref(), Some("half an answ"));
-    }
-
-    #[test]
-    fn stats_count_the_messages_and_add_up_what_replies_and_tools_cost() {
-        let call = |id: &str| ContentBlock::ToolCall(ToolCall::new(id, "bash", json!({})));
-        let used = |input: u64| Usage {
-            input,
-            ..Usage::default()
-        };
-        let reply = |blocks: Vec<ContentBlock>, input: u64| {
-            Message::Assistant(AssistantMessage {
-                content: blocks,
-                usage: used(input),
-                ..Default::default()
-            })
-        };
-        // A tool that asked a model itself reports what that cost.
-        let mut paid = ToolResultMessage::default();
-        paid.extra.insert("usage".into(), json!(used(5)));
-        let stats = stats_of(&[
-            Message::User(UserMessage::new("go")),
-            reply(vec![call("a"), call("b")], 100),
-            Message::ToolResult(paid),
-            Message::ToolResult(ToolResultMessage::default()),
-            Message::BashExecution(BashExecutionMessage::default()),
-            reply(vec![call("c")], 20),
-            Message::ToolResult(ToolResultMessage::default()),
-        ]);
-        assert_eq!((stats.user, stats.assistant), (1, 2));
-        assert_eq!((stats.tool_calls, stats.tool_results), (3, 3));
-        assert_eq!(stats.total, 7);
-        assert_eq!(stats.usage.input, 125);
     }
 }

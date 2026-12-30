@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(finish(handle), "dismissed");
         assert!(mode.enabled());
         let shown = screen(&mut app);
-        assert!(shown.lines().any(|l| l.trim() == "dismissed"), "{shown}");
+        assert!(shown.lines().any(|l| l == "dismissed"), "{shown}");
     }
 
     #[test]
@@ -279,8 +279,6 @@ mod tests {
         let (mut app, approver, mut rx) = attached(&mode);
         type_text(&mut app, "half a draft");
         let handle = proposed(&mut app, &approver, &mode, &mut rx, "a plan");
-        // The typing has paused (see `App::typed_ahead`): the key is the plan's answer.
-        app.last_typed = None;
         press(&mut app, KeyCode::Char('c'));
         let feedback = screen(&mut app);
         assert!(feedback.contains("feedback for the model"), "{feedback}");
@@ -383,9 +381,7 @@ mod tests {
         let bottom = screen(&mut app);
         assert!(bottom.contains("line 60") && !bottom.contains("line 1\n"), "{bottom}");
         press(&mut app, KeyCode::Char('g'));
-        // With the space: "line 10" to "line 19" are not the top.
-        let back = screen(&mut app);
-        assert!(back.contains("line 1 "), "g goes to the top:\n{back}");
+        assert!(screen(&mut app).contains("line 1"), "g goes to the top");
         press(&mut app, KeyCode::Char('d'));
         finish(handle);
     }

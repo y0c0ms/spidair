@@ -52,7 +52,6 @@ pub fn classify(tool: &str, args: &Value) -> Risk {
 /// The directory of an edited file, relative to `cwd` (`.` for the working directory itself). A file outside `cwd`
 /// keeps its absolute directory, so a grant never covers a place the user did not see.
 pub(crate) fn edit_dir(cwd: &Path, path: &str) -> String {
-    let path = spidair_types::path::expand(path, &std::env::home_dir().unwrap_or_default());
     let full = normalize(&cwd.join(path));
     let dir = full.parent().map(Path::to_path_buf).unwrap_or_default();
     match dir.strip_prefix(normalize(cwd)) {
@@ -74,7 +73,7 @@ pub(crate) fn key_path(path: &Path) -> String {
 }
 
 /// `path` with `.` and `..` resolved lexically (no file system access).
-pub(crate) fn normalize(path: &Path) -> PathBuf {
+fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -132,15 +131,6 @@ mod tests {
         assert_eq!(edit_dir(cwd, "/work/proj/x/y.txt"), "x");
         assert_eq!(edit_dir(cwd, "/etc/hosts"), "/etc");
         assert_eq!(edit_dir(cwd, "../other/z"), "/work/other");
-    }
-
-    /// A project in the temp folder, and a file of it by the name the shell has for the folder.
-    #[test]
-    fn a_file_in_tmp_is_inside_a_project_that_is_there() {
-        let cwd = PathBuf::from(spidair_types::path::shell_path("/tmp")).join("proj");
-        assert_eq!(edit_dir(&cwd, "/tmp/proj/src/a.rs"), "src");
-        let outside = edit_dir(&cwd, "/tmp/other/a.rs");
-        assert_eq!(outside, key_path(&cwd.with_file_name("other")));
     }
 
     /// The key of a Windows path is the same as the user's `/` pattern: no backslash in the key on any OS.

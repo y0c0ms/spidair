@@ -8,24 +8,29 @@
 )]
 
 use std::cell::RefCell;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use image::{ImageFormat, Rgb, RgbImage};
 use insta::assert_snapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use spidair_subagents::{RunNode, RunStatus};
-use spidair_todo::RemindersFile;
 use spidair_tui::Theme;
 use spidair_tui::app::{App, UiRequest};
 use spidair_tui::keys::Keymap;
+use spidair_tui::panel::browser::{Frame, ViewEvent};
+use spidair_tui::panel::browser_feed::{BrowserFeed, FeedCommand};
 use spidair_tui::panel::settings::PanelSettings;
 use spidair_tui::panel::side::icons::{self as side_icons, ViewIcon};
 use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const SIZES: [(u16, u16); 2] = [(120, 40), (200, 50)];
 
@@ -225,14 +230,15 @@ fn alt_backslash_toggles_from_the_prompt() {
     assert!(!app.side().collapsed());
 }
 
-/// Jobs is the sixth tab (the Browser tab is opt-in): no key of the tabs collapses the panel, `alt+\` does.
+/// Jobs is the seventh tab (the Browser tab is opt-in), and alt+8 is Inbox: no key of the tabs collapses the panel,
+/// `alt+\` does.
 #[test]
-fn alt_six_is_the_jobs_tab_and_alt_backslash_collapses() {
+fn alt_seven_is_the_jobs_tab_and_alt_backslash_collapses() {
     let mut app = with_runs();
     buffer(&mut app, 120, 40);
-    alt(&mut app, '6');
-    assert_eq!(app.side().current_id(), Some("jobs"), "alt+6 selects the sixth tab");
-    assert!(!app.side().collapsed(), "alt+6 does not collapse");
+    alt(&mut app, '7');
+    assert_eq!(app.side().current_id(), Some("jobs"), "alt+7 selects the seventh tab");
+    assert!(!app.side().collapsed(), "alt+7 does not collapse");
     alt(&mut app, '\\');
     assert!(app.side().collapsed(), "alt+\\ collapses");
 }
@@ -248,6 +254,148 @@ fn alt_backslash_toggles_with_the_panel_focused() {
     assert!(!app.side().focused(), "collapsing takes the focus away");
     toggle(&mut app);
     assert!(!app.side().collapsed());
+}
+
+fn jpeg() -> Vec<u8> {
+    let img = RgbImage::from_pixel(32, 32, Rgb([10, 200, 120]));
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .expect("encode test frame");
+    out.into_inner()
+}
+
+struct Browser {
+    app: App,
+    commands: UnboundedReceiver<FeedCommand>,
+    _events: Sender<ViewEvent>,
+}
+
+/// An app whose Browser tab is shown with a frame and the view focused (a click on the picture).
+fn focused_browser() -> Browser {
+    let (events, rx) = mpsc::channel();
+    let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+    let settings = PanelSettings::default().with_low_motion(true).with_browser_tab(true);
+    let mut app = quiet()
+        .with_panel_settings(settings)
+        .with_browser_feed(BrowserFeed::from_channels(rx, cmd_tx));
+    events
+        .send(ViewEvent::Hello {
+            protocol: 2,
+            driving: true,
+            tab_id: Some(7),
+            reason: None,
+        })
+        .expect("feed open");
+    events
+        .send(ViewEvent::Frame(Frame {
+            seq: 1,
+            tab_id: 7,
+            url: "https://example.test/".to_owned(),
+            title: "T".to_owned(),
+            ts: 1_001,
+            width: 32,
+            height: 32,
+            css_width: None,
+            css_height: None,
+            jpeg: jpeg(),
+        }))
+        .expect("feed open");
+    app.tick(Instant::now());
+    buffer(&mut app, 120, 30);
+    let x = column_x(&app, 120);
+    click(&mut app, x + 1, 3);
+    Browser {
+        app,
+        commands,
+        _events: events,
+    }
+}
+
+fn non_viewport(b: &mut Browser) -> Vec<FeedCommand> {
+    let mut out = Vec::new();
+    while let Ok(command) = b.commands.try_recv() {
+        if !matches!(command, FeedCommand::Viewport { .. }) {
+            out.push(command);
+        }
+    }
+    out
+}
+
+#[test]
+fn alt_backslash_with_the_browser_view_focused_collapses_and_is_not_forwarded() {
+    let mut b = focused_browser();
+    assert_eq!(b.app.side().current_id(), Some("browser"));
+    non_viewport(&mut b);
+    toggle(&mut b.app);
+    assert!(b.app.side().collapsed());
+    assert!(non_viewport(&mut b).is_empty(), "the page never sees the key");
+    buffer(&mut b.app, 120, 30);
+    assert!(
+        !b.app
+            .browser()
+            .is_some_and(spidair_tui::panel::browser::BrowserView::shown)
+            || b.app.side().shows_rail(),
+        "the rail does not draw the stream"
+    );
+    toggle(&mut b.app);
+    assert!(!b.app.side().collapsed());
+    assert_eq!(b.app.side().current_id(), Some("browser"));
+}
+
+#[test]
+fn alt_backslash_toggles_with_the_url_field_focused() {
+    use spidair_tui::panel::browser::Focus;
+    fn url_text(b: &Browser) -> String {
+        match b.app.browser().expect("browser view").focus() {
+            Focus::Url(line) => line.text(),
+            other => panic!("not the URL line: {other:?}"),
+        }
+    }
+    let mut b = focused_browser();
+    non_viewport(&mut b);
+    key(&mut b.app, KeyCode::F(6), KeyModifiers::NONE);
+    key(&mut b.app, KeyCode::Char('x'), KeyModifiers::NONE);
+    key(&mut b.app, KeyCode::Char('y'), KeyModifiers::NONE);
+    let before = url_text(&b);
+    assert!(before.ends_with("xy"), "the field has the typed text: {before}");
+    non_viewport(&mut b);
+    toggle(&mut b.app);
+    assert!(b.app.side().collapsed());
+    assert!(non_viewport(&mut b).is_empty(), "nothing was sent on the feed");
+    assert_eq!(url_text(&b), before, "no backslash became text");
+    toggle(&mut b.app);
+    assert!(!b.app.side().collapsed());
+    assert_eq!(url_text(&b), before);
+}
+
+/// Collapsed while the Browser tab was current, every rail icon still answers its click. The browser used to keep the
+/// picture rectangle of its last frame and take the clicks inside it, which lies over the rail: only the icons above
+/// the picture (the Agents one) worked until the column was expanded again.
+#[test]
+fn collapsed_on_the_browser_tab_every_rail_icon_answers() {
+    let (width, height) = (120, 30);
+    let tabs = {
+        let mut b = focused_browser();
+        toggle(&mut b.app);
+        buffer(&mut b.app, width, height);
+        b.app.side().view_ids().len()
+    };
+    for i in 0..u16::try_from(tabs).expect("a few tabs") {
+        let mut b = focused_browser();
+        assert_eq!(b.app.side().current_id(), Some("browser"));
+        non_viewport(&mut b);
+        toggle(&mut b.app);
+        assert!(b.app.side().collapsed());
+        buffer(&mut b.app, width, height);
+        let want = b.app.side().view_ids()[usize::from(i)];
+        let (x, y) = icon_at(&b.app, width, i);
+        click(&mut b.app, x, y);
+        assert!(!b.app.side().collapsed(), "icon {i} ({want}) expands the column");
+        assert_eq!(b.app.side().current_id(), Some(want), "icon {i} opens its own tab");
+        let sent = non_viewport(&mut b);
+        assert!(sent.is_empty(), "icon {i}: the page got no click: {sent:?}");
+    }
 }
 
 #[test]
@@ -369,12 +517,7 @@ fn collapsed_is_sticky_with_an_incoming_diagram() {
     assert!(!app.side().collapsed());
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams").count(), 1);
-    let screen = screen(&mut app, w, h);
-    let header = screen.lines().next().unwrap_or("");
-    assert!(
-        header.contains("Diagra") || header.contains("100%"),
-        "the Diagrams tab is drawn in the header: {header:?}"
-    );
+    assert!(screen(&mut app, w, h).lines().next().unwrap_or("").contains("Diagra"));
 }
 
 #[test]
@@ -497,7 +640,7 @@ fn a_tab_key_below_eighty_columns_takes_the_body_over() {
     assert!(!taken.contains(CHAT), "the chat is taken over:\n{taken}");
     assert!(taken.contains("Agents"), "the view is drawn in its place:\n{taken}");
     assert!(
-        !taken.contains('┃'),
+        !taken.contains('║'),
         "a takeover has the whole width, no divider: {taken}"
     );
     assert!(!taken.contains("needs 80 columns"), "no reason is said any more");
@@ -520,18 +663,11 @@ fn narrow_screens_show_the_rail_the_takeover_and_the_chat_back() {
         assert!(taken.contains("Diagrams"), "{w}x{h} the view is drawn:\n{taken}");
         assert_snapshot!(format!("narrow_{w}x{h}_taken"), taken);
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(
-            app.side().takes_over() && !app.side().focused(),
-            "{w}x{h}: Esc gives the keys back only"
-        );
-        toggle(&mut app);
         assert!(app.side().collapsed() && !app.side().takes_over());
         let back = screen(&mut app, w, h);
         assert!(back.contains(CHAT), "{w}x{h} back to the chat");
-        assert!(
-            back.contains("Side panel hidden"),
-            "{w}x{h}: alt+\\ hides the column with its notice"
-        );
+        assert_eq!(back, rail, "{w}x{h}: Esc leaves the screen as the rail had it");
+        assert_snapshot!(format!("narrow_{w}x{h}_back"), back);
     }
 }
 
@@ -556,22 +692,15 @@ fn alt_backslash_takes_the_body_over_and_gives_it_back() {
     assert!(app.side().takes_over());
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(
-        app.side().takes_over() && !app.side().focused(),
-        "Esc gives the keys back and the takeover stays"
-    );
-    assert!(!screen(&mut app, 48, 30).contains(CHAT));
-    toggle(&mut app);
-    assert!(
         app.side().collapsed() && !app.side().takes_over(),
-        "alt+\\ gives the chat back"
+        "Esc gives the chat back"
     );
     assert!(screen(&mut app, 48, 30).contains(CHAT));
 }
 
 #[test]
 fn a_taken_over_view_has_the_keys_and_the_keys_reach_it() {
-    let folder = tempfile::tempdir().expect("tempdir");
-    let mut app = with_runs().with_reminders(RemindersFile::in_dir(folder.path()));
+    let mut app = with_runs();
     app.handle_ui(a_message(CHAT), Instant::now());
     let _ = screen(&mut app, 48, 30);
     alt(&mut app, '2');
@@ -587,13 +716,6 @@ fn a_taken_over_view_has_the_keys_and_the_keys_reach_it() {
     assert_eq!(app.side().current_id(), Some("agents"));
     assert!(app.side().takes_over());
     assert!(!screen(&mut app, 48, 30).contains(CHAT));
-    // A key the view does use has its effect: `n` on Todo opens the row for a new reminder.
-    alt(&mut app, '5');
-    assert_eq!(app.side().current_id(), Some("todo"));
-    assert!(!screen(&mut app, 48, 30).contains("enter save"));
-    key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
-    let taken = screen(&mut app, 48, 30);
-    assert!(taken.contains("enter save"), "{taken}");
 }
 
 #[test]
@@ -626,6 +748,23 @@ fn a_rail_icon_tap_at_48_columns_takes_the_body_over() {
     assert!(
         app.side().takes_over() && app.side().focused(),
         "the tap takes the body over"
+    );
+    buffer(&mut app, w, h);
+    assert!(!screen(&mut app, w, h).contains(CHAT));
+}
+
+#[test]
+fn a_rail_icon_click_at_sixty_columns_takes_the_body_over() {
+    let (w, h) = (60, 20);
+    let mut app = with_runs();
+    app.handle_ui(a_message(CHAT), Instant::now());
+    buffer(&mut app, w, h);
+    assert!(app.side().shows_rail());
+    let (x, y) = icon_at(&app, w, 0);
+    click(&mut app, x, y);
+    assert!(
+        app.side().takes_over() && app.side().focused(),
+        "the icon takes the body over"
     );
     buffer(&mut app, w, h);
     assert!(!screen(&mut app, w, h).contains(CHAT));
@@ -729,7 +868,7 @@ fn the_toggle_says_what_it_did_and_how_to_undo_it() {
     toggle(&mut app);
     let said = screen(&mut app, 120, 30);
     assert!(
-        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Todo · 6 Jobs · 7 Board"),
+        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Notes · 6 Todo · 7 Jobs · 8 Inbox"),
         "the tab order is said once: {said}"
     );
     // Said once: a second collapse and expand queues no second copy of it (the first is still on screen).
@@ -781,14 +920,14 @@ fn another_glyph_while_open_switches_and_the_column_stays() {
     leave_welcome(&mut app);
     buffer(&mut app, w, h);
     alt(&mut app, '3');
-    let (x, y) = header_icon_at(&mut app, w, h, ViewIcon::Todo);
+    let (x, y) = header_icon_at(&mut app, w, h, ViewIcon::Notes);
     click(&mut app, x, y);
     assert!(
         !app.side().collapsed(),
         "a click on another tab does not close the column"
     );
-    assert_eq!(app.side().current_id(), Some("todo"), "it switches to that tab");
-    assert!(app.side().focused(), "and hands it the keys, as alt+5 does");
+    assert_eq!(app.side().current_id(), Some("notes"), "it switches to that tab");
+    assert!(app.side().focused(), "and hands it the keys, as alt+6 does");
 }
 
 #[test]
@@ -886,7 +1025,7 @@ fn the_rail_takeover_and_tabs_at(animated: bool, w: u16, h: u16) {
     let _ = screen(&mut app, w, h);
     alt(&mut app, '\\');
     let _ = screen(&mut app, w, h);
-    for digit in ['1', '2', '3', '4', '5', '6', '7'] {
+    for digit in ['1', '2', '3', '4', '5', '6', '7', '8'] {
         alt(&mut app, digit);
         let _ = screen(&mut app, w, h);
     }

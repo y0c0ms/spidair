@@ -73,8 +73,6 @@ export function installCalls(C) {
     const name = m.name.text;
     const base = valueOf(m.expression, scope, depth + 1);
     if (base && base.kind === "struct") return C.fieldValue(base, name);
-    // JavaScript's length of a string or an array: serde_json gives Null for a member of either, so a check on it never held.
-    if (name === "length" && base && base.kind === "value") return { code: `js_length(&${base.code})`, kind: "value" };
     if (base && base.kind === "value") return { code: `${recv(base.code)}[${rsStr(name)}]`, kind: "value", place: true };
     if (name === "length" && base && base.kind === "str") {
       return { code: `(${recv(base.code)}.encode_utf16().count() as f64)`, kind: "num" };

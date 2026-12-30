@@ -1,0 +1,43 @@
+{
+  "name": "spidair",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Pi-based terminal coding harness with lean prompt, cache control, node guards and herdr integration",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "spidair": "bin/spidair.mjs"
+  },
+  "scripts": {
+    "test": "node --test --experimental-strip-types --test-timeout=180000 extensions/_shared/*.test.ts extensions/status-line/*.test.ts extensions/model-panels/*.test.ts extensions/cache-control/*.test.ts extensions/herdr/*.test.ts extensions/subagents-bridge/*.test.ts extensions/image-labels/*.test.ts extensions/node-guard/*.test.ts extensions/thinking-guard/*.test.ts extensions/view-mode/*.test.ts extensions/secret-guard/*.test.ts extensions/compaction-guard/*.test.ts extensions/workspace-brief/*.test.ts extensions/lean-prompt/*.test.ts extensions/effort-ladder/*.test.ts extensions/auto-verify/*.test.ts extensions/lazy-tools/*.test.ts extensions/skill-inject/*.test.ts extensions/packages/*.test.ts extensions/voice/*.test.ts extensions/todo/*.test.ts extensions/away/*.test.ts extensions/usage-wait/*.test.ts extensions/bg-jobs/*.test.ts extensions/voice/emotion/*.test.ts lib/secrets/*.test.mjs lib/subagents/*.test.mjs lib/packages/*.test.mjs lib/browser-search/*.test.mjs lib/browser-search/engines/*.test.mjs lib/browser-search/gemini/*.test.mjs lib/import-providers/*.test.mjs lib/profiles.test.mjs lib/atomic.test.mjs lib/models-local.test.mjs lib/session-hint.test.mjs lib/update.test.mjs bin/spidair-secret.test.mjs bin/agent-settings.test.mjs extensions/discover/*.test.ts extensions/discover/skills/*.test.ts extensions/discover/mcp/*.test.ts extensions/discover/install/*.test.ts bin/spidair.test.mjs bin/subagents-headless.test.mjs bin/subagent-children-guards.test.mjs tools/patch-pi.test.mjs tools/bless-patched-packages.test.mjs tools/bench-stats.test.mjs tools/bench/tabulate-scenarios.test.mjs tools/cache-audit.test.mjs tools/compare-harness.test.mjs tools/term-shot.test.mjs lib/terminal.test.mjs extensions/gemini-direct/*.test.ts extensions/gemini-search/*.test.ts extensions/reuse-scout/*.test.ts extensions/reuse-scout/sources/*.test.ts extensions/model-discovery/*.test.ts extensions/mouse-keepalive/*.test.ts extensions/rich-markdown/*.test.ts extensions/subagents-tree/*.test.ts extensions/usage/*.test.ts assets/mascot/*.test.ts lib/discovery/*.test.mjs bin/subagent-child-question.test.mjs tools/patch-pi/*.test.mjs tools/find-session.test.mjs tools/run-tests.test.mjs extensions/control-chars/*.test.ts extensions/boot/*.test.ts extensions/paste-file/*.test.ts extensions/feedback/*.test.ts lib/terminal-matrix.test.mjs tools/session-fixtures.test.mjs extensions/auto-compact/*.test.ts lib/auto-compact.test.mjs tools/suite.test.mjs tools/overhead.test.mjs tools/suite-run.test.mjs tools/suite-report.test.mjs tools/suite-report.test.mjs tools/perf-sessions.test.mjs extensions/test-scope-guard/*.test.ts extensions/loop-guard/*.test.ts extensions/role-bash/*.test.ts lib/subagents/long-tests.test.mjs extensions/swarm-watch/*.test.ts extensions/web-search/*.test.ts",
+    "preflight": "node tools/preflight.mjs",
+    "postinstall": "node tools/patch-pi.mjs",
+    "test:quick": "node tools/run-tests.mjs --quick",
+    "test:time": "node tools/run-tests.mjs --time"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@getpipher/vision": "0.5.3",
+    "@gotgenes/pi-permission-system": "42.2.0",
+    "@juicesharp/rpiv-ask-user-question": "2.15.0",
+    "@juicesharp/rpiv-voice": "2.15.0",
+    "@spences10/pi-redact": "0.1.0",
+    "@sting8k/pi-vcc": "0.12.0",
+    "beautiful-mermaid": "^1.1.3",
+    "cc-safety-net": "2.8.2",
+    "pi-lens": "4.5.2",
+    "pi-mcp-adapter": "7.0.1",
+    "pi-subagents": "0.89.2",
+    "pi-tuck": "1.3.4",
+    "pi-web-access": "0.48.0",
+    "puppeteer-core": "25.19.0",
+    "yaml": "2.9.0"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@lydell/node-pty": "1.2.0-beta.18",
+    "@xterm/headless": "6.0.0"
+  }
+}

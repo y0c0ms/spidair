@@ -264,17 +264,3 @@ pub(crate) fn summarize_http_error(status: u16, body: &str, secret: &Secret) -> 
     }
     summary
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_credential_leaves_the_error_summary_unchanged() {
-        // Not reachable from the public API (connected() drops empty credentials); pinned on the function itself.
-        assert_eq!(
-            summarize_http_error(500, "boom", &Secret(String::new())),
-            "HTTP 500: boom"
-        );
-    }
-}

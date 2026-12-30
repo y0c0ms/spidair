@@ -349,14 +349,13 @@ pub(crate) async fn fresh_login(
         if !login.expires_soon() {
             return Ok(login);
         }
-        oauth::check_writable(&path, &map)?;
         lock.keep_fresh()?;
         let tokens = handle
             .block_on(refresh(&client, &ep, &google, &login.tokens.refresh))
             .map_err(|e| Error::Config(format!("{PROVIDER} login refresh failed ({e}); run /login")))?;
         let new = GoogleLogin { tokens, ..login };
         map.insert(PROVIDER.to_owned(), new.to_json());
-        oauth::keep_refreshed(&path, &map, PROVIDER);
+        oauth::write_store(&path, &map)?;
         Ok(new)
     })
     .await
@@ -382,7 +381,7 @@ pub(crate) fn spawn_refresher(token: BearerToken, path: PathBuf, ep: Endpoints, 
     let client = match spidair_http::client() {
         Ok(client) => client,
         Err(e) => {
-            spidair_types::startup_notice(&format!("Google token refresh is off: {e}"));
+            eprintln!("spidair: Google token refresh is off: {e}");
             return;
         }
     };

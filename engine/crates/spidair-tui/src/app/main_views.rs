@@ -58,11 +58,6 @@ impl App {
         }
         if self.main_view() != &view {
             self.close_find();
-            // Its rows are another view's now: the highlight would cover, and a release copy, the wrong text.
-            self.selection = None;
-        }
-        if matches!(view, Current::File(_) | Current::Run(_)) {
-            self.side.step_aside();
         }
         self.tabs.set_current(view);
         self.dirty = true;
@@ -146,11 +141,8 @@ impl App {
     /// A click on the tab strip (drawn last frame): the tab under it is shown, its `×` (or a middle click on the tab)
     /// closes it. True when the press was the strip's, so nothing else takes it.
     pub(super) fn tabs_mouse(&mut self, m: MouseEvent) -> bool {
-        // A drag that began elsewhere keeps its moves and its release when it crosses the strip: swallowed here, the
-        // scrollbar or a divider stayed grabbed.
-        let dragging = matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
         let pos = Position::new(m.column, m.row);
-        if dragging || self.tabs_area.width == 0 || !self.tabs_area.contains(pos) {
+        if self.tabs_area.width == 0 || !self.tabs_area.contains(pos) {
             return false;
         }
         let Some(hit) = self.tabs.hit(pos) else {
@@ -314,7 +306,7 @@ mod tests {
         );
         // Back to the file with the unsaved text: it is still there, and its tab says so.
         let row = strip(&mut app);
-        assert!(row.contains("a.txt •"), "the dirty mark: {row:?}");
+        assert!(row.contains("a.txt ●"), "the dirty mark: {row:?}");
         open_with(&mut app, &a);
         assert!(app.edit.dirty(), "the other tab kept its text");
     }
@@ -457,7 +449,7 @@ mod tests {
         app.open_run_view("run-a".into(), "map the panel crate".into());
         let strip = |app: &mut App| screen(app).first().cloned().unwrap_or_default();
         let row = strip(&mut app);
-        assert!(row.contains("run map the panel crate •"), "running has a dot: {row:?}");
+        assert!(row.contains("run map the panel crate ●"), "running has a dot: {row:?}");
         let queued = RunNode {
             cost_usd: 0.0,
             subtree_tokens: 0,
@@ -468,7 +460,7 @@ mod tests {
             ..run("run-a", "design")
         };
         app.handle_ui(UiRequest::SetRuns(vec![queued]), Instant::now());
-        assert!(!strip(&mut app).contains('•'), "a queued run has no dot");
+        assert!(!strip(&mut app).contains('●'), "a queued run has no dot");
     }
 
     fn run(id: &str, agent: &str) -> RunNode {
@@ -529,10 +521,10 @@ mod tests {
             run("run-b", "build"),
         ];
         app.handle_ui(UiRequest::SetRuns(runs), Instant::now());
-        // The column shows once a frame drew it; alt+1 then shows the Agents tab and hands it the keys (alt+0 is the
-        // Settings tab's key). (On the welcome screen alt+1 resumes a session instead, see `welcome_tests`.)
+        // The column shows once a frame drew it; alt+0 then hands it the keys. (On the welcome screen alt+1 resumes a
+        // session instead, see `welcome_tests`.)
         screen(&mut app);
-        key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        key(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
         screen(&mut app);
         assert_eq!(app.side().current_id(), Some("agents"));
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -623,21 +615,8 @@ mod tests {
         key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
         let rows = screen(&mut app);
         assert_eq!(app.side().main_icon_hits().len(), 2, "the Agent and a.txt");
-        let file = app
-            .side()
-            .main_icon_hits()
-            .iter()
-            .find(|(i, _)| *i == 1)
-            .map(|(_, rect)| *rect)
-            .expect("a.txt's icon on the rail");
-        // The rail's own cells: the main area's tab strip marks the dirty file too.
-        let icon: String = rows[usize::from(file.y)]
-            .chars()
-            .skip(usize::from(file.x))
-            .take(usize::from(file.width))
-            .collect();
         assert!(
-            icon.contains('•'),
+            rows.iter().any(|row| row.contains('●')),
             "the dirty file's badge on the rail:\n{}",
             rows.join("\n")
         );
@@ -656,49 +635,5 @@ mod tests {
             "{}",
             rows.join("\n")
         );
-    }
-
-    /// From the prompt Tab is the prompt's: it completes the command, whatever file is open above.
-    #[test]
-    fn tab_in_the_prompt_completes_a_command_with_a_file_open() {
-        let (_dir, a, _b, mut app) = two_files();
-        open_with(&mut app, &a);
-        while app.edit.is_focused() {
-            key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        }
-        assert!(app.edit.is_open(), "a file is on show");
-        assert!(!app.side.focused(), "the prompt has the keys");
-        type_text(&mut app, "/qui");
-        screen(&mut app);
-        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert!(app.editor.text().starts_with("/quit"), "{:?}", app.editor.text());
-        assert!(!app.edit.is_focused(), "the pane did not take the keys");
-    }
-
-    /// A release over the tab strip ends the drag it belongs to, and a new press ends one whose release never came.
-    #[test]
-    fn a_release_over_the_tab_strip_lets_go_of_the_scrollbar() {
-        let (_dir, a, b, mut app) = two_files();
-        open_with(&mut app, &a);
-        open_with(&mut app, &b);
-        let shown = strip(&mut app);
-        assert!(
-            shown.contains("a.") && app.tabs_area.width > 0,
-            "the strip is up: {shown}"
-        );
-        let at = |kind| {
-            Event::Mouse(MouseEvent {
-                kind,
-                column: 3,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            })
-        };
-        app.bar_grab = Some(0);
-        app.handle_terminal(at(MouseEventKind::Up(MouseButton::Left)), Instant::now());
-        assert_eq!(app.bar_grab, None, "released");
-        app.bar_grab = Some(0);
-        app.handle_terminal(at(MouseEventKind::Down(MouseButton::Left)), Instant::now());
-        assert_eq!(app.bar_grab, None, "a new press");
     }
 }

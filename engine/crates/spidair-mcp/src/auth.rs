@@ -4,47 +4,21 @@
 //! 401 retry (its `AuthClient`). This module supplies the token file ([`TokenStore`], a rmcp `CredentialStore`) and the
 //! two steps of `spidair mcp auth` ([`Login`]). Error text names files and states, never token or code values.
 
+use std::fs::File;
 use std::future::Future;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
 
 use oauth2::TokenResponse;
 use reqwest::Url;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialRefreshGuard,
-    CredentialStore, StoredCredentials,
+    AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
 };
-
-use spidair_types::settings_file::{FileKind, write_whole};
 
 use crate::McpError;
 use crate::platform;
 use crate::tool::valid_tool_name;
-
-/// How long one HTTP call of a login (discovery, client registration, token exchange) may take before it fails. A call
-/// that never answers must not hold the login.
-pub const LOGIN_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Runs one HTTP step of a login under [`LOGIN_HTTP_TIMEOUT`] and logs its name, outcome and time. The log never holds
-/// the step's values (tokens, codes, the redirect).
-async fn login_step<T>(
-    server: &str,
-    name: &str,
-    call: impl Future<Output = Result<T, McpError>>,
-) -> Result<T, McpError> {
-    let began = Instant::now();
-    let result = tokio::time::timeout(LOGIN_HTTP_TIMEOUT, call)
-        .await
-        .unwrap_or_else(|_| Err(McpError::Auth(format!("{name} did not answer within 15 s"))));
-    let outcome = if result.is_ok() { "ok" } else { "failed" };
-    spidair_types::log_line(&format!(
-        "mcp login {server}: {name} {outcome} in {}ms",
-        began.elapsed().as_millis()
-    ));
-    result
-}
 
 /// The directory under the agent dir that holds one token file per HTTP server.
 pub const AUTH_DIR: &str = "mcp-auth";
@@ -85,7 +59,7 @@ impl TokenStore {
 
     /// Reads the file. Refuses a file that other users can read: its tokens would be exposed.
     fn read(&self) -> Result<Option<StoredCredentials>, McpError> {
-        let mut file = match spidair_types::open_shared(&self.path) {
+        let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(McpError::Auth(format!("open {}: {e}", self.path.display()))),
@@ -109,15 +83,20 @@ impl TokenStore {
         })
     }
 
-    /// Replaces the file by `creds` in one rename, the owner's alone. The write lock of the file is held across it.
+    /// Writes the file atomically: a private temp file, then a rename over the old one.
     fn write(&self, creds: &StoredCredentials) -> Result<(), McpError> {
-        let failed = |e: std::io::Error| McpError::Auth(format!("write {}: {e}", self.path.display()));
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| McpError::Auth(format!("create {}: {e}", dir.display())))?;
         let text = serde_json::to_string(creds).map_err(|_| McpError::Auth("cannot encode the token file".into()))?;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(failed)?;
-        }
-        let _lock = spidair_types::lock_for_write(&self.path).map_err(failed)?;
-        write_whole(&self.path, &text, FileKind::Secret).map_err(failed)
+        let tmp = self.path.with_extension("json.tmp");
+        // An old temp file may have another mode; the new one must be 0600.
+        let _ = std::fs::remove_file(&tmp);
+        let mut file =
+            platform::create_private(&tmp).map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| McpError::Auth(format!("replace {}: {e}", self.path.display())))
     }
 }
 
@@ -129,36 +108,7 @@ fn store_error(e: &McpError) -> AuthError {
 /// needs no async-trait dependency (the workspace dependency budget counts it).
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// [`spidair_types::lock_for_write`], with the folder made first: nothing may be saved there yet.
-fn lock_in_its_folder(path: &Path) -> std::io::Result<spidair_types::WriteLock> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    spidair_types::lock_for_write(path)
-}
-
 impl CredentialStore for TokenStore {
-    /// One refresh of this token at a time, in every spidair of the machine: a provider that rotates its refresh tokens
-    /// answers the second of two requests with `invalid_grant`. rmcp reads the file again once it has the guard, so the
-    /// second one refreshes with the token the first one got. The lock file is not the one `save` takes.
-    fn acquire_refresh_guard<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> BoxFuture<'async_trait, Result<Option<CredentialRefreshGuard>, AuthError>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        let path = self.path.with_extension("refresh");
-        Box::pin(async move {
-            let locked = tokio::task::spawn_blocking(move || lock_in_its_folder(&path));
-            match locked.await {
-                Ok(Ok(lock)) => Ok(Some(CredentialRefreshGuard::new(lock))),
-                // A file system without locks: as one spidair.
-                _ => Ok(None),
-            }
-        })
-    }
-
     fn load<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, Result<Option<StoredCredentials>, AuthError>>
     where
         'life0: 'async_trait,
@@ -245,18 +195,6 @@ pub fn verify_state(auth_url: &str, state: &str) -> Result<(), McpError> {
     }
 }
 
-/// The URL as it may be shown, logged or told to the model: no query, no fragment, and no user or password.
-pub(crate) fn shown(url: &str) -> String {
-    let url = without_query(url);
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(host_end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
-}
-
 /// The URL without its query and fragment: discovery is by host and path, and errors that print the URL must not show
 /// a credential that may sit in the query.
 pub(crate) fn without_query(url: &str) -> &str {
@@ -272,36 +210,22 @@ fn auth_error(e: &AuthError) -> McpError {
 pub struct Login {
     session: AuthorizationSession,
     store: TokenStore,
-    /// The server URL without its query, for the step log.
-    server: String,
 }
 
 impl Login {
     /// Starts a login for the MCP server at `server_url`. `redirect_uri` is the local address the browser returns to.
     pub async fn start(server_url: &str, store: TokenStore, redirect_uri: &str) -> Result<Self, McpError> {
-        let server = without_query(server_url);
-        let mut manager = login_step(server, "manager", async {
-            AuthorizationManager::new(server).await.map_err(|e| auth_error(&e))
-        })
-        .await?;
+        let mut manager = AuthorizationManager::new(without_query(server_url))
+            .await
+            .map_err(|e| auth_error(&e))?;
         manager.set_credential_store(store.clone());
-        let resolution = login_step(server, "discovery", async {
-            manager.resolve_metadata().await.map_err(|e| auth_error(&e))
-        })
-        .await?;
+        let resolution = manager.resolve_metadata().await.map_err(|e| auth_error(&e))?;
         manager.set_metadata(resolution.metadata);
         let request = AuthorizationRequest::new(redirect_uri).with_client_name("spidair");
-        let session = login_step(server, "registration", async {
-            AuthorizationSession::new(manager, request)
-                .await
-                .map_err(|(_, e)| auth_error(&e))
-        })
-        .await?;
-        Ok(Self {
-            session,
-            store,
-            server: shown(server),
-        })
+        let session = AuthorizationSession::new(manager, request)
+            .await
+            .map_err(|(_, e)| auth_error(&e))?;
+        Ok(Self { session, store })
     }
 
     /// The URL the operator opens in a browser.
@@ -314,22 +238,16 @@ impl Login {
     pub async fn finish(self, query: &str) -> Result<Option<u64>, McpError> {
         let callback = parse_callback(query)?;
         verify_state(self.authorization_url(), &callback.state)?;
-        let server = self.server.clone();
-        login_step(&server, "token exchange", async {
-            self.session
-                .handle_callback_with_issuer(&callback.code, &callback.state, callback.issuer.as_deref())
-                .await
-                .map_err(|e| auth_error(&e))
-        })
-        .await?;
+        self.session
+            .handle_callback_with_issuer(&callback.code, &callback.state, callback.issuer.as_deref())
+            .await
+            .map_err(|e| auth_error(&e))?;
         self.store.expires_at()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rmcp::transport::auth::StoredCredentials;
-
     use super::{TokenStore, parse_callback, verify_state};
     use crate::McpError;
 
@@ -375,51 +293,5 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = TokenStore::new(dir.path(), "web").expect("store");
         assert_eq!(store.expires_at().expect("reads"), None);
-    }
-
-    #[test]
-    fn concurrent_token_writes_all_land() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = TokenStore::new(dir.path(), "srv").unwrap();
-        let creds: StoredCredentials =
-            serde_json::from_value(serde_json::json!({"client_id": "c", "token_response": null})).unwrap();
-        // There is a file from the start and a write replaces it whole, so every read finds a token file.
-        store.write(&creds).expect("the first write");
-        let write = |_: usize, _: usize| {
-            store.write(&creds).expect("a concurrent write");
-        };
-        let read = || {
-            let back = store.read().expect("a whole token file").expect("never absent");
-            assert_eq!(back.client_id, "c");
-        };
-        std::thread::scope(|s| {
-            let write = &write;
-            let read = &read;
-            s.spawn(move || (0..400).for_each(|_| read()));
-            for t in 0..8 {
-                s.spawn(move || (0..50).for_each(|i| write(t, i)));
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod refresh_guard_tests {
-    use super::*;
-
-    /// Two processes are two stores of one file: the second waits until the first has saved what it refreshed.
-    #[tokio::test]
-    async fn only_one_refresh_of_a_token_runs_at_a_time() {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = || TokenStore::new(&dir.path().join("auth"), "web").expect("store");
-        let (first, second) = (store(), store());
-        let held = first.acquire_refresh_guard().await.expect("first");
-        assert!(held.is_some());
-        let waiting = tokio::spawn(async move { second.acquire_refresh_guard().await.map(|g| g.is_some()) });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiting.is_finished(), "the second refresh waits");
-        drop(held);
-        let got = tokio::time::timeout(Duration::from_secs(5), waiting).await;
-        assert!(got.expect("in time").expect("joined").expect("no error"));
     }
 }

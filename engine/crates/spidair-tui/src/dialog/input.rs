@@ -24,7 +24,7 @@ const MASK: &str = "•";
 /// start/end); Enter submits, Esc cancels.
 #[derive(Debug, Clone)]
 pub struct Input {
-    pub(super) chrome: Chrome,
+    chrome: Chrome,
     placeholder: String,
     masked: bool,
     text: String,
@@ -181,8 +181,8 @@ impl Input {
 }
 
 impl Component for Input {
-    fn height(&mut self, width: u16) -> u16 {
-        self.chrome.height(1, width)
+    fn height(&mut self, _width: u16) -> u16 {
+        self.chrome.height(1)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -197,9 +197,6 @@ impl Component for Input {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
-        if self.chrome.page(key.code) {
-            return Handled::Consumed;
-        }
         match key.code {
             KeyCode::Enter => self.outcome = Some(DialogOutcome::Submitted(self.text.clone())),
             KeyCode::Esc => self.outcome = Some(DialogOutcome::Cancelled),
@@ -220,7 +217,7 @@ impl Component for Input {
             .x
             .saturating_add(LEFT)
             .saturating_add(u16::try_from(col).unwrap_or(u16::MAX));
-        let y = area.y + self.chrome.body_row(area.width);
+        let y = area.y + self.chrome.body_row();
         (x < area.right() && y < area.bottom()).then_some(Position::new(x, y))
     }
 }

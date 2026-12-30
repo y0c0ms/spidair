@@ -1,0 +1,23 @@
+---
+source: crates/spidair-tui/src/panel/side/files.rs
+expression: "screen(&render(&mut v, 44, 19))"
+---
+ p  /work/spidair-dev
+ name  search                     sort: name
+────────────────────────────────────────────
+  ..
+▸ 󰉋 docs
+▾ 󰝰 src
+     app.ts
+    󰜈 button.jsx
+     lib.go
+     main.rs
+     script.py
+~ 󱁻 Cargo.toml                             M
+   config.yaml
+   Dockerfile
+  󰈤 LICENSE
+  󰈟 photo.png
+   schema.sql
+enter open · p path · / search · s sort
+h up · . session · r reload · space fold

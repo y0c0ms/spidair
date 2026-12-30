@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::estimate_tokens;
-use crate::extract::{BRIEF_TOKENS, Sections, settle};
-use crate::{ASK_RECEIPT, SUMMARY_MAX_TOKENS, normalize::clip};
+use crate::extract::{BRIEF_TOKENS, Sections};
+use crate::{SUMMARY_MAX_TOKENS, normalize::clip};
 
 const INSTRUCTION_TOKENS: usize = 3000;
 const PINNED_TOKENS: usize = 1000;
@@ -28,8 +28,6 @@ const MOVED: &str = "(moved to [Standing Instructions])";
 const RECALL_NOTE: &str = "Before re-reading files or re-running lookups, call the `recall` tool (a query, or `expand: [N]` \
                            for a `#N` ref) to get the details; do not redo completed work.";
 const SEPARATOR: &str = "---";
-/// The section that keeps what other summaries wrote, line by line.
-const EARLIER: &str = "Earlier Summary";
 
 /// A `[Title Case]` line.
 fn is_bracket(line: &str) -> bool {
@@ -176,7 +174,7 @@ fn fold_repeats(list: &[String]) -> Vec<String> {
     let mut kept: Vec<Rule> = Vec::new();
     for rule in list.iter().rev().map(|item| Rule::new(item)) {
         match kept.iter_mut().find(|k| k.same(&rule)) {
-            Some(newest) => newest.entry.count = newest.entry.count.saturating_add(rule.entry.count),
+            Some(newest) => newest.entry.count += rule.entry.count,
             None => kept.push(rule),
         }
     }
@@ -285,9 +283,7 @@ pub(crate) fn parse(text: &str) -> Sections {
     let mut heading = String::new();
     let mut body: Vec<String> = Vec::new();
     for line in head {
-        // Inside an item (its lines are indented) a fence is text: the item may have been cut before the other one.
-        let item = line.starts_with("  ") && is_bracket(&heading) && title(&heading) != EARLIER;
-        fenced ^= !item && line.trim_start().starts_with("```");
+        fenced ^= line.trim_start().starts_with("```");
         if !fenced && (is_bracket(line) || is_markdown(line)) {
             absorb(&mut s, &heading, std::mem::take(&mut body));
             line.clone_into(&mut heading);
@@ -329,8 +325,6 @@ fn absorb(s: &mut Sections, heading: &str, lines: Vec<String>) {
             for item in items(&lines) {
                 match item.strip_prefix(PIN) {
                     Some(rule) => s.pinned.push(rule.to_owned()),
-                    // Older summaries kept the receipt of a question as its answer.
-                    None if item.starts_with(ASK_START) && item.contains(&format!(") A: {ASK_RECEIPT}")) => {}
                     None => s.instructions.push(Entry::of(&item).render()),
                 }
             }
@@ -347,7 +341,7 @@ fn absorb(s: &mut Sections, heading: &str, lines: Vec<String>) {
                 s.user.reverse(); // pi-vcc lists them oldest first
             }
         }
-        (true, EARLIER) => {
+        (true, "Earlier Summary") => {
             let kept: Vec<String> = lines.into_iter().filter(|l| !l.trim().is_empty()).collect();
             if !kept.is_empty() {
                 s.earlier.push((String::new(), kept));
@@ -388,11 +382,6 @@ fn tokens(item: &str) -> usize {
 /// Rendered size of a list.
 fn sum(list: &[String]) -> usize {
     list.iter().map(|i| tokens(i)).sum()
-}
-
-/// The tokens of an earlier block's lines: they are rendered as they are, each with its newline (no `- `, see [`sum`]).
-fn earlier_size(lines: &[String]) -> usize {
-    lines.iter().map(|l| estimate_tokens(l) + 1).sum()
 }
 
 /// The longest prefix of `list` within `budget` tokens.
@@ -453,11 +442,7 @@ pub(crate) fn summary(prev: Sections, fresh: Sections) -> String {
         else {
             return text;
         };
-        let earlier = s
-            .earlier
-            .iter()
-            .map(|(h, l)| estimate_tokens(h) + 1 + earlier_size(l))
-            .sum();
+        let earlier = s.earlier.iter().map(|(h, l)| estimate_tokens(h) + 1 + sum(l)).sum();
         let used = [sum(&s.brief), sum(&s.user), earlier, sum(&s.instructions)];
         let budgets = [&mut b.brief, &mut b.user, &mut b.earlier, &mut b.instructions];
         for (budget, used) in budgets.into_iter().zip(used) {
@@ -470,12 +455,7 @@ pub(crate) fn summary(prev: Sections, fresh: Sections) -> String {
 }
 
 /// Previous and fresh sections combined (fresh first where a section is newest first).
-fn merge(mut prev: Sections, fresh: Sections) -> Sections {
-    // A summary of an earlier build kept voice mode's note with the message.
-    for item in prev.instructions.iter_mut().chain(&mut prev.user) {
-        *item = spidair_types::without_voice_notes(item);
-    }
-    settle(&mut prev.commands, &fresh.ended);
+fn merge(prev: Sections, fresh: Sections) -> Sections {
     let newest_first = |f: Vec<String>, p: Vec<String>| dedupe([f, p].concat(), key);
     let oldest_first = |p: Vec<String>, f: Vec<String>, k: fn(&str) -> String| {
         let mut all = dedupe([p, f].concat().into_iter().rev().collect(), k);
@@ -494,7 +474,6 @@ fn merge(mut prev: Sections, fresh: Sections) -> Sections {
         decisions: newest_first(fresh.decisions, prev.decisions),
         working: dedupe([fresh.working, prev.working].concat(), card_path),
         commands: oldest_first(prev.commands, fresh.commands, command_key),
-        ended: Vec::new(),
         commits: oldest_first(prev.commits, fresh.commits, key),
         user: newest_first(fresh.user, prev.user),
         earlier: [prev.earlier, fresh.earlier].concat(),
@@ -512,7 +491,6 @@ fn cap(s: Sections, b: Budgets) -> Sections {
         decisions: head_within(s.decisions, DECISION_TOKENS),
         working: s.working.into_iter().take(WORKING_CARDS).collect(),
         commands: skip(s.commands, COMMANDS),
-        ended: Vec::new(),
         commits: skip(s.commits, COMMITS),
         user: head_within(s.user, b.user),
         earlier: trim_earlier(s.earlier, b.earlier),
@@ -531,7 +509,7 @@ fn trim_earlier(blocks: Vec<(String, Vec<String>)>, budget: usize) -> Vec<(Strin
                 .filter(|l| *l != SEPARATOR)
                 .map(|l| clip(l, EARLIER_LINE_CHARS))
                 .collect();
-            let size = earlier_size(&lines);
+            let size = lines.iter().map(|l| estimate_tokens(l) + 1).sum();
             (h, lines, size)
         })
         .collect();
@@ -605,50 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_code_block_in_an_item_does_not_hide_the_next_sections() {
-        let text = "[Standing Instructions]\n- never write\n  ```\n  foo (#0)\n\n[Working Set]\n- a.rs W\n\n[User Messages]\n\
-                    - look\n  ```\n  let x = 1; … [cut; recall expand #3] (#3)\n\n[Earlier Summary]\n## Goal\nship the heron\n\n\
-                    ---\n\n[user] look (#3)\n\n---\n\nuse recall";
-        let s = parse(text);
-        assert_eq!(s.instructions, ["never write\n```\nfoo (#0)"]);
-        assert_eq!(s.working, ["a.rs W"]);
-        assert_eq!(s.user, ["look\n```\nlet x = 1; … [cut; recall expand #3] (#3)"]);
-        assert_eq!(s.earlier, [("## Goal".to_owned(), vec!["ship the heron".to_owned()])]);
-    }
-
-    #[test]
-    fn a_count_at_the_limit_does_not_overflow() {
-        let rule = "always run the linter first [x18446744073709551615] (#1)".to_owned();
-        let folded = fold_repeats(&[rule.clone(), "always run the linter first (#2)".to_owned(), rule]);
-        assert_eq!(folded, ["always run the linter first [x18446744073709551615] (#1)"]);
-    }
-
-    /// A summary carried "Reply with only a line starting `SPOKEN:`" on after voice had ended (27 December).
-    #[test]
-    fn a_voice_note_does_not_outlive_its_message() {
-        let old = "[Voice mode. Messages tagged [voice], this one included, are speech the user said. Never add more. \
-                   Reply with only a line starting `SPOKEN:`.]\n\n[voice] never push to main";
-        let kept = render(&Sections {
-            instructions: vec![format!("{old} (#1)")],
-            user: vec![format!("{old} (#1)")],
-            ..Sections::default()
-        });
-        assert!(kept.contains("SPOKEN:"), "{kept}");
-        let phone = format!(
-            "[voice] always run the tests [Voice mode. Never {}]",
-            "begin without `SPOKEN:`."
-        );
-        let fresh = crate::extract::sections(&crate::normalize::items(&[crate::Source {
-            message: &spidair_types::Message::User(spidair_types::UserMessage::new(phone.as_str())),
-            n: Some(9),
-        }]));
-        let text = summary(parse(&kept), fresh);
-        assert!(!text.contains("SPOKEN") && !text.contains("Voice mode"), "{text}");
-        assert!(text.contains("[voice] never push to main (#1)"), "{text}");
-        assert!(text.contains("[voice] always run the tests (#9)"), "{text}");
-    }
-
-    #[test]
     fn own_summary_round_trips() {
         let s = Sections {
             pinned: vec!["model is Haiku".into()],
@@ -657,7 +591,6 @@ mod tests {
             decisions: vec!["chose b (#3)\n- why".into()],
             working: vec!["src/a b.rs RW 3L".into()],
             commands: vec!["ls -> exit 0: x (#1)".into()],
-            ended: Vec::new(),
             commits: vec!["abc1234: c".into()],
             user: vec!["hi (#0)".into()],
             earlier: vec![(String::new(), lines("loose")), ("## Goal".into(), lines("- g\n---"))],
@@ -670,40 +603,6 @@ mod tests {
         assert_eq!(summary(parse(&text), Sections::default()), text);
         assert_eq!(card_path("src/a b.rs RW 3L"), "src/a b.rs");
         assert_eq!(summary(Sections::default(), Sections::default()), "");
-    }
-
-    /// An item is cut at a number of characters, so the fence that closes its code can be gone.
-    #[test]
-    fn a_fence_that_an_item_lost_hides_no_section() {
-        let s = Sections {
-            instructions: vec!["always run\n```sh\ncargo test (#4)".into()],
-            decisions: vec!["chose b (#3)".into()],
-            user: vec!["look\n```\nfn a() (#9)".into(), "hi (#0)".into()],
-            earlier: vec![("## Goal".into(), lines("```\n# no heading\n  ```\nport it"))],
-            ..Default::default()
-        };
-        let text = summary(Sections::default(), s.clone());
-        assert_eq!(parse(&text), s);
-        // A fence at the start of a line is one, also under a heading of ours, and an indented one of another summary, too.
-        let foreign = parse("[Todo]\n- a\n```\n[Decisions]\n```\n[Commits]\n- c");
-        assert_eq!((foreign.decisions.len(), foreign.commits), (0, vec!["c".to_owned()]));
-        let list = parse("## Steps\n- one\n  ```\n# a comment\n  ```\n## Next\n- ship");
-        assert_eq!(list.earlier.len(), 2);
-    }
-
-    #[test]
-    fn an_older_summary_loses_the_receipts_it_kept_as_answers() {
-        let text = format!(
-            "[Standing Instructions]\n- (Q: Push now?) A: {ASK_RECEIPT} without waiting for an answer. (#7)\n- (Q: Tag?) A: Yes (#8)\n\
-             - {ASK_RECEIPT}: never say so (#9)"
-        );
-        assert_eq!(
-            parse(&text).instructions,
-            [
-                "(Q: Tag?) A: Yes (#8)".to_owned(),
-                format!("{ASK_RECEIPT}: never say so (#9)")
-            ]
-        );
     }
 
     #[test]
@@ -886,7 +785,7 @@ mod tests {
             "Never run the full test suite on this machine (#2)",
         ));
         // Rules under [`NEAR_MIN_WORDS`] words merge only when their keys are equal.
-        assert!(!same("dont push", "dont, push"));
+        assert!(!same("use eb", "use eb for cargo"));
         // An ask/answer entry: the answer is the content, so a different answer is a different entry.
         assert!(!same(
             "(Q: Want me to run it?) A: hi (#1)",
@@ -945,7 +844,6 @@ mod tests {
         let text = crate::compact(&crate::CompactInput {
             dropped: &sources(&msgs, 30_122),
             previous_summary: None,
-            todo: None,
         });
         let kept = parse(&text).instructions;
         assert_eq!(kept.len(), 3, "{text}");
@@ -1023,30 +921,6 @@ mod tests {
             },
         );
         assert!(text.contains("MARKER-HERE"), "len {}", text.len());
-        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS, "len {}", text.len());
-    }
-
-    /// Many short earlier lines were budgeted as larger than they are, so none was dropped, and the final clip cut the end off.
-    #[test]
-    fn many_short_earlier_lines_make_room_so_that_the_recall_note_stays() {
-        let lines: Vec<String> = (0..900).map(|n| format!("line {n}")).collect();
-        let text = summary(
-            Sections {
-                earlier: vec![("[Earlier]".into(), lines)],
-                ..Default::default()
-            },
-            Sections {
-                working: vec![format!("src/a.rs R {}", "x".repeat(26_000))],
-                ..Default::default()
-            },
-        );
-        assert!(
-            text.contains("Before re-reading files"),
-            "{}",
-            &text[text.len() - 200..]
-        );
-        assert!(text.contains("line 0"), "the oldest lines stay, the last ones go");
-        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS);
     }
 
     #[test]
@@ -1070,55 +944,17 @@ mod tests {
     }
 
     #[test]
-    fn sections_at_their_own_caps_shrink_to_fit_the_total_cap() {
-        // Each section is just under its own cap (100 tokens an item); together they are over the total cap, by more
-        // than the brief holds.
-        let list = |tag: &str, n: usize| -> Vec<String> {
-            (0..n).map(|i| format!("{tag}{i:02} {}", "x".repeat(393))).collect()
-        };
+    fn a_long_instruction_with_an_earlier_summary_still_fits_the_cap() {
         let fresh = Sections {
-            instructions: list("rule", 29),
-            user: list("user", 19),
-            brief: list("brief", 9),
-            decisions: list("done", 6),
+            instructions: vec![format!("{}end", "rule ".repeat(30_000))],
             ..Default::default()
         };
         let prev = Sections {
-            earlier: vec![(String::new(), list("line", 29))],
+            earlier: vec![(String::new(), vec!["line".to_owned(); 10])],
             ..Default::default()
         };
         let text = summary(prev, fresh);
         let tokens = estimate_tokens(&text);
         assert!(tokens <= SUMMARY_MAX_TOKENS, "{tokens}");
-        assert_eq!(text.matches("brief0").count(), 0, "the brief goes first");
-        let users = text.matches("- user").count();
-        assert!((1..19).contains(&users), "then some user messages: {users}");
-        assert_eq!(text.matches("- rule").count(), 29);
-        assert_eq!(text.lines().filter(|l| l.starts_with("line")).count(), 29);
-    }
-
-    #[test]
-    fn an_oversized_summary_drops_only_as_many_earlier_lines_as_it_has_to_and_keeps_the_recall_note() {
-        // 22 earlier lines of 100 tokens each, and many headings with nothing under them.
-        let mut earlier = vec![("## Notes".to_owned(), vec!["l".repeat(399); 22])];
-        earlier.extend(vec![("## s".to_owned(), Vec::new()); 101]);
-        let summary_with_card = |len: usize| {
-            let prev = Sections {
-                earlier: earlier.clone(),
-                ..Default::default()
-            };
-            let fresh = Sections {
-                working: vec!["p".repeat(len)],
-                ..Default::default()
-            };
-            summary(prev, fresh)
-        };
-        // A long working-set card brings the summary to 33,000 characters: 250 tokens over the 8,000 cap.
-        let without_card = summary_with_card(1).chars().count() - 1;
-        let text = summary_with_card(33_000 - without_card);
-        let kept = text.lines().filter(|l| l.starts_with("lll")).count();
-        assert_eq!(kept, 19, "three lines of 100 tokens cover the excess");
-        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS);
-        assert!(text.ends_with(RECALL_NOTE));
     }
 }

@@ -5,7 +5,7 @@
 use crate::common::temp_dir;
 
 use serde_json::{Value, json};
-use spidair_session::{Entry, InboxItem, ItemKind, RunRef, Session, Speaker, save_event};
+use spidair_session::{Entry, InboxItem, ItemKind, Session, Speaker, save_event};
 use spidair_types::{
     AgentEvent, AssistantMessage, ContentBlock, Extra, Message, StopReason, ToolCall, ToolResultMessage, UserContent,
     UserMessage,
@@ -240,20 +240,18 @@ fn an_answer_has_a_thread_only_while_one_is_open() {
 #[test]
 fn the_answer_tool_names_its_thread_by_id_or_takes_the_latest_open_one() {
     let (mut s, _) = fresh("inbox-answer-target");
-    // One thread per run: the older one and the newer one, both open.
-    for (first, busy) in [("first", "older question"), ("second", "newer question")] {
-        let mut events = vec![
-            run_start(),
-            user(first, 1),
-            assistant("", vec![]),
-            user(busy, 2),
-            assistant("", vec![]),
-        ];
-        events.extend(run_end());
-        feed(&mut s, &events);
-    }
+    let mut events = vec![
+        run_start(),
+        user("first question", 1),
+        assistant("", vec![]),
+        user("second question", 2),
+        assistant("", vec![]),
+    ];
+    events.extend(run_end());
+    feed(&mut s, &events);
     let all = threads(&s);
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 1, "both busy messages of one run share a thread");
+    let thread_id = all[0].id.clone();
     let message_id = all[0].items[0].source.clone().unwrap();
     // Answer by the message id of the first line.
     let answer = vec![
@@ -269,19 +267,9 @@ fn the_answer_tool_names_its_thread_by_id_or_takes_the_latest_open_one() {
         tool_result("x", "answer", "sent", None, false),
     ];
     feed(&mut s, &answer);
-    let t = threads(&s);
-    assert_eq!(t[0].items.last().unwrap().text, "by message");
-    assert_eq!(t[1].items.last().unwrap().text, "newer question");
-    // With no id it is the latest open thread.
-    let answer = vec![
-        run_start(),
-        assistant("", vec![call("y", "answer", json!({"text": "to the latest"}))]),
-        tool_result("y", "answer", "sent", None, false),
-    ];
-    feed(&mut s, &answer);
-    let t = threads(&s);
-    assert_eq!(t[0].items.last().unwrap().text, "by message");
-    assert_eq!(t[1].items.last().unwrap().text, "to the latest");
+    let t = threads(&s).remove(0);
+    assert_eq!(t.items.last().unwrap().text, "by message");
+    assert_eq!(t.id, thread_id);
 }
 
 #[test]
@@ -350,99 +338,6 @@ fn ask_does_not_block_and_its_default_is_taken_when_the_run_settles() {
         0,
         "answered by default: not unread"
     );
-}
-
-fn questions_of(session: &Session) -> Vec<spidair_session::Question> {
-    session
-        .inbox_items(Some(ItemKind::Question))
-        .unwrap()
-        .into_iter()
-        .filter_map(|i| match i {
-            InboxItem::Question(q) => Some(q),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The subagent run `worker` asked "Should the new file be named alpha or beta?" (the question the Inbox shows from it).
-fn worker_question(session: &mut Session) -> String {
-    session
-        .record_run_question(
-            RunRef {
-                id: "run-1".to_owned(),
-                agent: "worker".to_owned(),
-            },
-            "Should the new file be named alpha or beta?".to_owned(),
-            vec!["alpha".to_owned(), "beta".to_owned()],
-            None,
-            None,
-        )
-        .unwrap();
-    questions_of(session)[0].id.clone()
-}
-
-#[test]
-fn an_ask_repeating_a_run_question_links_to_it_instead_of_adding_one() {
-    let (mut s, _) = fresh("inbox-run-ask-linked");
-    let asked_by_run = worker_question(&mut s);
-    // The parent wakes when the run ends and asks the same question again, its text only differently spaced and cased.
-    let ask_args = json!({"question": "  should the new file be named  alpha OR beta ", "options": ["alpha", "beta"]});
-    let mut events = vec![
-        run_start(),
-        user("name it", 1),
-        assistant("", vec![call("q1", "ask", ask_args)]),
-        tool_result("q1", "ask", "Question recorded", None, false),
-        assistant("waiting for the name", vec![]),
-    ];
-    events.extend(run_end());
-    feed(&mut s, &events);
-    let questions = questions_of(&s);
-    assert_eq!(questions.len(), 1, "one item for both sources: {questions:?}");
-    let q = &questions[0];
-    assert_eq!(q.id, asked_by_run);
-    assert_eq!(
-        q.run.as_ref().map(|r| r.agent.as_str()),
-        Some("worker"),
-        "the run stays the source"
-    );
-    assert!(q.also_asked, "the agent's own ask is shown with it");
-    assert_eq!(s.inbox_counts().unwrap().questions, 1, "still one unread question");
-    let text = s.answer_question(&q.id, "alpha").unwrap();
-    assert!(text.contains("alpha"), "{text}");
-    assert_eq!(
-        s.question_run(&q.id).unwrap().map(|r| r.id),
-        Some("run-1".to_owned()),
-        "the answer replies to the run"
-    );
-}
-
-#[test]
-fn an_ask_of_another_question_is_its_own_item_and_an_answered_run_question_is_not_linked() {
-    let (mut s, _) = fresh("inbox-run-ask-other");
-    let first = worker_question(&mut s);
-    let other = json!({"question": "Should the file be in src or lib?"});
-    let mut events = vec![
-        run_start(),
-        user("where", 1),
-        assistant("", vec![call("q1", "ask", other)]),
-        tool_result("q1", "ask", "Question recorded", None, false),
-    ];
-    events.extend(run_end());
-    feed(&mut s, &events);
-    let questions = questions_of(&s);
-    assert_eq!(questions.len(), 2, "a different question is listed on its own");
-    assert!(questions.iter().all(|q| !q.also_asked), "{questions:?}");
-    s.answer_question(&first, "beta").unwrap();
-    let again = json!({"question": "Should the new file be named alpha or beta?"});
-    let mut events = vec![
-        run_start(),
-        user("again", 2),
-        assistant("", vec![call("q2", "ask", again)]),
-        tool_result("q2", "ask", "Question recorded", None, false),
-    ];
-    events.extend(run_end());
-    feed(&mut s, &events);
-    assert_eq!(questions_of(&s).len(), 3, "an answered run question is not linked to");
 }
 
 #[test]
@@ -541,43 +436,6 @@ fn progress_is_recorded_and_unread_until_seen() {
     s.mark_seen(&p.id.clone()).unwrap();
     assert_eq!(s.inbox_counts().unwrap().progress, 0);
     assert!(s.mark_done(&p.id.clone()).is_err(), "progress is seen, not done");
-}
-
-#[test]
-fn a_milestone_a_subagent_run_reports_is_recorded_with_its_run() {
-    let (mut s, _) = fresh("inbox-run-progress");
-    let run = RunRef {
-        id: "run-1".to_owned(),
-        agent: "worker".to_owned(),
-    };
-    s.record_run_progress(
-        run.clone(),
-        "half of the files are done".to_owned(),
-        Some("files".to_owned()),
-    )
-    .unwrap();
-    let progress = s.inbox_items(Some(ItemKind::Progress)).unwrap();
-    let [InboxItem::Progress(p)] = progress.as_slice() else {
-        panic!("one milestone: {progress:?}")
-    };
-    assert_eq!(p.text, "half of the files are done");
-    assert_eq!((p.track.as_deref(), p.run.as_ref()), (Some("files"), Some(&run)));
-    assert_eq!(s.inbox_counts().unwrap().progress, 1, "unread until it is seen");
-}
-
-/// A question the guard could not put to the operator is an unanswered Question of the session's own agent, with no run.
-#[test]
-fn a_guard_question_in_away_mode_is_an_unanswered_question() {
-    let (mut s, _) = fresh("inbox-guard-question");
-    s.record_question("The command guard blocked `dd if=x of=/dev/sda` (dd.device-write). Nobody could answer.".into())
-        .unwrap();
-    let questions = s.inbox_items(Some(ItemKind::Question)).unwrap();
-    let [InboxItem::Question(q)] = questions.as_slice() else {
-        panic!("one question: {questions:?}")
-    };
-    assert!(q.text.contains("dd.device-write"), "{}", q.text);
-    assert!(q.run.is_none() && q.answer.is_none() && !q.done);
-    assert_eq!(s.inbox_counts().unwrap().questions, 1);
 }
 
 #[test]

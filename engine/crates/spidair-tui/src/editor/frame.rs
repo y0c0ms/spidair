@@ -1,8 +1,8 @@
-//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model | main ───╮`.
+//! The editor frame: status items drawn on the editor's top and bottom border, `╭─ model › main ───╮`.
 //!
 //! An extension sets it with a `{top, bottom, hideFooter}` payload or removes it with `{clear: true}`
 //! ([`parse_editor_frame`]). Items carry an optional `id` (reported on click), a `rank` (higher ranks are dropped
-//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with the chrome's separator.
+//! first when the border is too narrow, rank 0 never) and styled segments. Items are joined with ` › `.
 
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -57,11 +57,9 @@ impl FrameItem {
 /// The glyph set of the borders: Unicode box drawing, or plain ASCII for terminals without the symbols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Chrome {
-    /// `╭─ … ─╮`, `│` sides, ` | ` between items: the console repertoire only.
+    /// `╭─ … ─╮`, `│` sides, ` › ` between items.
     #[default]
     Unicode,
-    /// The unicode frame with a Nerd Font chevron (`nf-md-chevron_right`) between items, for the nerd set.
-    Nerd,
     /// `+- … -+`, `|` sides, ` | ` between items.
     Ascii,
 }
@@ -84,13 +82,7 @@ const UNICODE_MARKS: Marks = Marks {
     bottom_end: "╯",
     fill: "─",
     side: "│",
-    separator: " | ",
-};
-
-const NERD_MARKS: Marks = Marks {
-    // nf-md-chevron_right between the parts, as the prompt frame's nerd tier uses.
-    separator: " \u{F0142} ",
-    ..UNICODE_MARKS
+    separator: " › ",
 };
 
 const ASCII_MARKS: Marks = Marks {
@@ -107,7 +99,6 @@ impl Chrome {
     fn marks(self) -> &'static Marks {
         match self {
             Self::Unicode => &UNICODE_MARKS,
-            Self::Nerd => &NERD_MARKS,
             Self::Ascii => &ASCII_MARKS,
         }
     }
@@ -158,13 +149,6 @@ impl EditorFrame {
         lay_out(self.items(edge), hint, width, edge, self.chrome)
     }
 
-    /// Keeps `columns` of the top border's rule free on a border `width` cells wide: the items of the lowest rank go.
-    pub(crate) fn keep_free(&mut self, width: u16, columns: u16) {
-        let hint = self.hint.as_ref().map_or(0, |h| text::width(&h.text));
-        let budget = usize::from(width).saturating_sub(CHROME + hint + usize::from(columns));
-        self.top = fit_items(&self.top, budget).into_iter().cloned().collect();
-    }
-
     /// The items of `edge`.
     pub fn items(&self, edge: Edge) -> &[FrameItem] {
         match edge {
@@ -173,8 +157,8 @@ impl EditorFrame {
         }
     }
 
-    /// True when column `col` of the top border, `width` cells wide, shows the hint (Node: a click on the "scrolled up ·
-    /// ctrl+end" hint jumps to the end of the transcript).
+    /// True when column `col` of the top border, `width` cells wide, shows the hint (Node: a click on the "↓ new
+    /// below · ctrl+end" hint jumps to the end of the transcript).
     pub fn hint_at(&self, width: u16, col: u16) -> bool {
         let (Some(hint), Some((runs, _))) = (self.hint.as_ref(), self.layout(Edge::Top, width)) else {
             return false;
@@ -199,47 +183,6 @@ impl EditorFrame {
         hits.into_iter()
             .find(|&(start, end, _)| (start..end).contains(&col))
             .map(|(_, _, item)| item)
-    }
-}
-
-#[cfg(test)]
-mod keep_free_tests {
-    use super::{EditorFrame, FrameItem, FrameSegment};
-
-    fn segment(text: &str) -> FrameSegment {
-        FrameSegment {
-            text: text.into(),
-            token: crate::theme::Token::Text,
-            bold: false,
-        }
-    }
-
-    /// The narrowest frame that keeps both items with `columns` kept free and a hint `hint` wide.
-    fn narrowest(columns: u16, hint: usize) -> u16 {
-        let keeps = |width: &u16| {
-            let item = |text, rank| FrameItem {
-                id: None,
-                segments: vec![segment(text)],
-                rank,
-            };
-            let mut frame = EditorFrame {
-                top: vec![item("model", 0), item("folder", 1)],
-                hint: (hint > 0).then(|| segment(&"h".repeat(hint))),
-                ..EditorFrame::default()
-            };
-            frame.keep_free(*width, columns);
-            frame.top.len() == 2
-        };
-        (10..200).find(keeps).unwrap_or_default()
-    }
-
-    #[test]
-    fn the_columns_are_free_beside_the_items_and_the_hint() {
-        let least = narrowest(0, 0);
-        assert!(least > 14, "both items and what is around them: {least}");
-        assert_eq!(narrowest(5, 0), least + 5);
-        assert_eq!(narrowest(0, 7), least + 7);
-        assert_eq!(narrowest(5, 7), least + 12);
     }
 }
 
@@ -314,7 +257,7 @@ fn parse_item(item: &Value) -> Option<FrameItem> {
     })
 }
 
-/// The items that fit in `budget` cells (joined with a separator), in their order. Drops the highest rank first, the
+/// The items that fit in `budget` cells (joined with ` › `), in their order. Drops the highest rank first, the
 /// later item on ties, and never rank 0 (rank-0 items over the budget are clipped when drawn).
 pub fn fit_items(items: &[FrameItem], budget: usize) -> Vec<&FrameItem> {
     let sep = text::width(SEPARATOR);

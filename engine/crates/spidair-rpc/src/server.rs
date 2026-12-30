@@ -22,9 +22,7 @@ mod sessions;
 mod state;
 mod usage;
 
-pub use models::{
-    clamp, level_refusal, sent_level, set_thinking, set_thinking_unless_fixed, supported_thinking_levels, switch_model,
-};
+pub use models::{set_thinking, supported_thinking_levels, switch_model};
 
 use std::io;
 use std::path::PathBuf;
@@ -62,15 +60,6 @@ pub struct Refresh {
 pub trait Host: Send + Sync {
     /// The models the user can select (Pi's `get_available_models`).
     fn available_models(&self) -> Vec<Model>;
-
-    /// Sets the prompt-cache lifetime (`true` is 1 h) of the providers this host builds from now on, and returns whether
-    /// it changed. A host that builds no providers with a cache lifetime keeps the default: nothing changed.
-    fn set_long_retention(&self, _long: bool) -> bool {
-        false
-    }
-
-    /// The next request re-writes the cached prompt, and the operator agreed to it: it is not reported as a cache bust.
-    fn expect_rewrite(&self) {}
 
     /// Re-runs the sources of the model catalogue (`models.json` and the stored catalog, and every discovery
     /// provider's `/models`): the models with credentials and one error per source that failed, as `source: reason`
@@ -139,13 +128,6 @@ pub trait Host: Send + Sync {
     /// sessions, so it fails.
     fn new_session(&self) -> BoxFuture<'_, Result<ServeInfo, String>> {
         Box::pin(async { Err("this host keeps no sessions".to_owned()) })
-    }
-
-    /// Every message the session holds on its current branch, the ones a compaction took out of the conversation
-    /// included: what the session's totals are counted from. `None` (the default): the host keeps no session, and the
-    /// conversation is all there is.
-    fn session_history(&self) -> BoxFuture<'_, Option<Vec<Message>>> {
-        Box::pin(async { None })
     }
 
     /// Records a model switch in the session, with the thinking level when it changed (Pi's `setModel`). The default
@@ -299,13 +281,8 @@ async fn read_commands<R>(cx: &Context, input: R) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
 {
-    let (mut input, mut bytes) = (input, Vec::new());
-    while input.read_until(b'\n', &mut bytes).await? > 0 {
-        // A byte that is not UTF-8 makes this one line a bad command, not the end of the server.
-        let line = String::from_utf8_lossy(&bytes)
-            .trim_end_matches(['\n', '\r'])
-            .to_owned();
-        bytes.clear();
+    let mut lines = input.lines();
+    while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
@@ -397,6 +374,7 @@ async fn join<T>(handle: JoinHandle<T>) -> io::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::Notify;
 
     use super::*;
@@ -446,37 +424,34 @@ mod tests {
         assert_eq!(line["type"], "agent_end");
     }
 
-    /// A host with one model that implements only what it must.
-    struct Plain;
-
-    impl Host for Plain {
-        fn available_models(&self) -> Vec<Model> {
-            vec![Model {
-                provider: "p".into(),
-                id: "only".into(),
-                ..Model::default()
-            }]
+    #[test]
+    fn each_run_settles_once_in_order_even_when_a_follow_up_starts_after_it() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        // Run one ends and settles; its settle handler starts run two, which ends aborted. The pump maps the events as
+        // they come: the first settle is not lost to the second run's start.
+        let events = [
+            AgentEvent::AgentEnd { messages: Vec::new() },
+            AgentEvent::AgentSettled { aborted: false },
+            AgentEvent::AgentStart,
+            AgentEvent::AgentEnd { messages: Vec::new() },
+            AgentEvent::AgentSettled { aborted: true },
+        ];
+        for event in &events {
+            forward(&out_tx, event);
         }
-
-        fn provider_for(&self, _model: &Model) -> Result<Arc<dyn Provider>, String> {
-            Err("no provider in this test".to_owned())
-        }
-    }
-
-    /// What the panels show for such a host: the models it has whatever is refreshed, and no source, no changed cache
-    /// lifetime and no limit it did not take.
-    #[tokio::test]
-    async fn a_host_that_only_has_models_keeps_them_and_claims_nothing_else() {
-        let ids = |models: Vec<Model>| -> Vec<String> { models.into_iter().map(|m| m.id).collect() };
-        let refreshed = Plain.refresh_models().await;
-        assert_eq!((refreshed.generation, refreshed.errors.len()), (0, 0));
-        assert_eq!(ids(refreshed.models), ["only"]);
-        assert_eq!(ids(Plain.reread_models().unwrap()), ["only"]);
-        assert_eq!(Plain.model_sources(), Vec::<String>::new());
-        assert!(!Plain.set_long_retention(true), "nothing changed");
+        let lines: Vec<Value> = std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+        let types: Vec<&str> = lines.iter().filter_map(|v| v["type"].as_str()).collect();
         assert_eq!(
-            Plain.set_run_limits(Limits::NONE).unwrap_err(),
-            "budget is not supported by this host"
+            types,
+            [
+                "agent_end",
+                "agent_settled",
+                "agent_start",
+                "agent_end",
+                "agent_settled"
+            ]
         );
+        assert_eq!(lines[1], json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(lines[4], json!({"type": "agent_settled", "aborted": true}));
     }
 }

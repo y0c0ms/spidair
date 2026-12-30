@@ -1,0 +1,291 @@
+{
+  "lifecycleArtifactVersion": 3,
+  "runId": "957efa17-a260-471a-aac4-ba415df91c19",
+  "toolCallId": "39adbb34-4110-4fd4-a166-5aa030c76237",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session.jsonl",
+  "completionOwnerId": "056ffa72-19ed-4033-bcdd-2c166b3637bb",
+  "completionOwnerProcess": {
+    "pid": 3123920,
+    "pidNamespaceScope": "pid:[4026531836]",
+    "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012"
+  },
+  "mode": "single",
+  "state": "running",
+  "steering": {
+    "requested": 0,
+    "scheduled": 0,
+    "pending": 0,
+    "delivered": 0,
+    "failed": 0,
+    "recovered": 0,
+    "recent": []
+  },
+  "lastActivityAt": 1795907306210,
+  "startedAt": 1795906468919,
+  "lastUpdate": 1795907306210,
+  "timeoutMs": 2147483647,
+  "deadlineAt": 1798053951288,
+  "pid": 4186457,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "cwd": "/home/user/projects/demo-repo",
+  "currentStep": 0,
+  "chainStepCount": 1,
+  "parallelGroups": [],
+  "launchContractDigest": "884a92922af05b5061420d34e483b455d792feb0084de25e7d4a318b9964cb8e",
+  "runFanoutBudget": {
+    "used": 38,
+    "limit": 1000,
+    "remaining": 962
+  },
+  "parentWorkflowRunId": "a0bb5ec9-959c-46c6-b2a0-7bf5aee1f3ab",
+  "workflowKey": "task-1",
+  "processTerminal": {
+    "version": 1,
+    "state": "pending",
+    "runId": "957efa17-a260-471a-aac4-ba415df91c19",
+    "runnerProcessInstanceId": "b13555f7-f50c-4276-bfed-091771fd9590"
+  },
+  "steps": [
+    {
+      "agent": "spidair-worker",
+      "sessionName": "spidair-worker: worker for area demo-area (cd ~/src/dev/demo-area-w1, branch demo-area-w1)",
+      "description": "[prompt redacted]",
+      "context": "fresh",
+      "launchContractDigest": "884a92922af05b5061420d34e483b455d792feb0084de25e7d4a318b9964cb8e",
+      "status": "running",
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session/957efa17-a260-471a-aac4-ba415df91c19/run-0/session.jsonl",
+      "transcriptPath": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/subagent-artifacts/957efa17-a260-471a-aac4-ba415df91c19_spidair-worker_transcript.jsonl",
+      "skills": [],
+      "model": "anthropic/claude-haiku-5-5",
+      "contextLimit": 1000000,
+      "thinking": "medium",
+      "requestedModel": "anthropic/claude-haiku-5-5",
+      "recentTools": [
+        {
+          "tool": "bash",
+          "args": "date; cat ~/projects/demo-repo/docs/engine/SWARM-BRIEF....",
+          "endMs": 1795906473448
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && sed -n 150,400p ...",
+          "endMs": 1795906476383
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906479072
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906481466
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates && sed -n 12...",
+          "endMs": 1795906496641
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates && sed -n 10...",
+          "endMs": 1795906501192
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates && grep -n \"...",
+          "endMs": 1795906503572
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && grep -n \"rust-ve...",
+          "endMs": 1795906588612
+        },
+        {
+          "tool": "write",
+          "args": "/home/user/src/dev/demo-area-broker/engine/crates/spid...",
+          "endMs": 1795906601714
+        },
+        {
+          "tool": "write",
+          "args": "/home/user/src/dev/demo-area-broker/engine/crates/spid...",
+          "endMs": 1795906675538
+        },
+        {
+          "tool": "write",
+          "args": "/home/user/src/dev/demo-area-broker/engine/crates/spid...",
+          "endMs": 1795906698121
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906713743
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && date && timeout ...",
+          "endMs": 1795906817374
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906845080
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906904020
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && sed -i 's/read_l...",
+          "endMs": 1795906918136
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795906950945
+        },
+        {
+          "tool": "write",
+          "args": "/home/user/src/dev/demo-area-broker/engine/crates/spid...",
+          "endMs": 1795906973470
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine/crates/spidair-mcp ...",
+          "endMs": 1795907019790
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && timeout 1500 eb ...",
+          "endMs": 1795907032821
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && eb cargo fmt -p ...",
+          "endMs": 1795907046769
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && cat > /tmp/cnt_b...",
+          "endMs": 1795907053487
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && python3 - <<'EOF...",
+          "endMs": 1795907058801
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && python3 - <<'EOF...",
+          "endMs": 1795907105777
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && python3 - <<'EOF...",
+          "endMs": 1795907108557
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker/engine && date && timeout ...",
+          "endMs": 1795907296754
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/src/dev/demo-area-broker && git config core.hooksPa...",
+          "endMs": 1795907303258
+        }
+      ],
+      "recentOutput": [
+        "lib.rs",
+        "platform.rs",
+        "tool.rs",
+        "830",
+        "1550",
+        "/home/user/src/dev/demo-area-broker",
+        "Baseline matches (830), so the broker adds 720 production lines, total 1550. I'm raising the crate budget to 1600 with the required commit line. Lines are counted the same way the gate counts them, and no file is near the 800-line cap.",
+        "24:spidair-mcp = 1600          # raised 850 -> 1600: broker (parent-owned MCP connections for child sessions; broker*.rs, 1550 lines)",
+        " engine/crates/spidair-mcp/Cargo.toml    | 2 +-",
+        " engine/crates/spidair-mcp/src/bundle.rs | 8 +++++++-",
+        " engine/crates/spidair-mcp/src/lib.rs    | 5 +++++",
+        " engine/tools/budgets.toml               | 3 ++-",
+        " 4 files changed, 15 insertions(+), 3 deletions(-)",
+        "Sat Nov 28 11:04:18 PM WET 2026",
+        "Budget is in place. One doc fix before the gate: `bind` also re-sets the mode on an existing directory, so the doc comment should say that.",
+        "170:/// The socket's directory is created, or set, to mode 0700 (the broker owns it: pass a directory of its own), and the",
+        "171-/// socket is 0600. A socket path that a live broker",
+        "172-/// answers on is refused; a stale socket file (no listener) is replaced. Unix only.",
+        "173-pub async fn bind(socket: &Path, bundles: Vec<McpBundle>, allow: Allow) -> Result<BrokerHandle, McpError> {",
+        "FMT_OK",
+        "Sat Nov 28 11:05:05 PM WET 2026",
+        "165-}",
+        "166-",
+        "167-/// Binds the broker to `socket` and starts serving. `bundles` are the parent's bundles; the same bundles (clones",
+        "168-/// share one server connection) may back several brokers with different `allow` lists.",
+        "169-///",
+        "170-/// The socket's directory is created, or set, to mode 0700 (the broker owns it: pass a directory of its own), and the",
+        "171-/// socket is 0600. A socket path that a live broker answers on is refused; a stale socket file (no listener) is",
+        "172-/// replaced. Unix only.",
+        "173:pub async fn bind(socket: &Path, bundles: Vec<McpBundle>, allow: Allow) -> Result<BrokerHandle, McpError> {",
+        "Formatting is clean. Running the one `gate.sh fast` run now, with the time recorded:",
+        "Sat Nov 28 11:05:12 PM WET 2026",
+        "fmt          ok (1s)",
+        "clippy       ok (71s)",
+        "typos        ok (0s)",
+        "budgets      ok (0s)",
+        "git-env      ok (0s)",
+        "test         ok (103s)",
+        "GATE EXIT 0",
+        "Sat Nov 28 11:08:16 PM WET 2026",
+        "Gate passed (`fmt`, `clippy`, `typos`, `budgets`, `git-env`, `test`). Before committing, checking whether a pre-commit hook would trigger another gate run:",
+        "echo \"pre-commit: engine/ or config/agents/ files staged, running gate.sh fast\" >&2",
+        "if ! \"$eb\" \"$gate\" fast >&2; then",
+        "  echo \"pre-commit: gate.sh fast failed (step above); commit blocked\" >&2",
+        "  exit 1",
+        "fi",
+        "t",
+        "@t",
+        "t",
+        "Merge engine/mcp-oauth and engine/mcp-lazy into engine/mcp"
+      ],
+      "processTerminal": {
+        "version": 1,
+        "state": "pending",
+        "runId": "957efa17-a260-471a-aac4-ba415df91c19",
+        "runnerProcessInstanceId": "b13555f7-f50c-4276-bfed-091771fd9590"
+      },
+      "startedAt": 1795906468929,
+      "lastActivityAt": 1795907306210,
+      "turnCount": 27,
+      "launchModel": "anthropic/claude-haiku-5-5:medium",
+      "resolvedModel": {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5"
+      },
+      "tokens": {
+        "input": 56,
+        "output": 80693,
+        "total": 80749,
+        "window": 125863,
+        "windowPeak": 125863
+      },
+      "toolCount": 27,
+      "activityState": "active_long_running"
+    }
+  ],
+  "artifactsDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/subagent-artifacts",
+  "sessionDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session/957efa17-a260-471a-aac4-ba415df91c19/async-957efa17-a260-471a-aac4-ba415df91c19",
+  "outputFile": "/home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/957efa17-a260-471a-aac4-ba415df91c19/output-0.log",
+  "totalTokens": {
+    "input": 56,
+    "output": 80693,
+    "total": 80749,
+    "window": 125863,
+    "windowPeak": 125863
+  },
+  "turnCount": 27,
+  "toolCount": 27,
+  "activityState": "active_long_running"
+}

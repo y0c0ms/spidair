@@ -53,56 +53,36 @@ impl UpdateConfig {
     }
 
     /// The `update` block of `settings.json` on top of [`UpdateConfig::github`]: `baseUrl`, `repo` and `token` when
-    /// they are strings. A `baseUrl` or `repo` that is not usable is an error: left out, the request and the token would
-    /// go to GitHub without a word. The token is only for the server the block names, so it needs a `baseUrl`.
-    pub fn from_settings(update: &serde_json::Value) -> Result<Self, String> {
+    /// they are strings. A malformed block keeps the defaults.
+    pub fn from_settings(update: &serde_json::Value) -> Self {
         let field = |key: &str| update.get(key).and_then(serde_json::Value::as_str);
         let mut config = Self::github();
-        if let Some(url) = field("baseUrl") {
+        if let Some(url) = field("baseUrl").filter(|url| usable_url(url)) {
             url.trim_end_matches('/').clone_into(&mut config.base_url);
-            refuse_unless(usable_url(url), "update.baseUrl", url, "an http(s) address")?;
         }
-        if let Some(repo) = field("repo") {
+        if let Some(repo) = field("repo").filter(|repo| usable_repo(repo)) {
             repo.trim().clone_into(&mut config.repo);
-            refuse_unless(usable_repo(repo), "update.repo", repo, "owner/name")?;
         }
         config.token = field("token")
             .map(str::to_owned)
             .filter(|token| !token.trim().is_empty());
-        if config.token.is_some() && field("baseUrl").is_none() {
-            return Err(
-                "update.token is set without update.baseUrl: a token is only sent to the server it is for".into(),
-            );
-        }
-        Ok(config)
+        config
     }
 
     /// [`UpdateConfig::from_settings`] with the process environment on top: `SPIDAIR_UPDATE_URL`,
-    /// `SPIDAIR_UPDATE_REPO`, then `SPIDAIR_UPDATE_TOKEN`. A settings token is not sent to another server that the
-    /// environment names.
-    pub fn from_process(update: &serde_json::Value) -> Result<Self, String> {
-        Self::with_env(update, |name| std::env::var(name).ok())
-    }
-
-    /// [`UpdateConfig::from_process`] with the environment injected.
-    fn with_env(update: &serde_json::Value, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let mut config = Self::from_settings(update)?;
-        if let Some(url) = var(URL_VAR).filter(|url| !url.is_empty()) {
-            refuse_unless(usable_url(&url), URL_VAR, &url, "an http(s) address")?;
-            let url = url.trim_end_matches('/');
-            if url != config.base_url {
-                config.token = None;
-                url.clone_into(&mut config.base_url);
-            }
+    /// `SPIDAIR_UPDATE_REPO`, then `SPIDAIR_UPDATE_TOKEN`.
+    pub fn from_process(update: &serde_json::Value) -> Self {
+        let mut config = Self::from_settings(update);
+        if let Some(url) = std::env::var(URL_VAR).ok().filter(|url| usable_url(url)) {
+            url.trim_end_matches('/').clone_into(&mut config.base_url);
         }
-        if let Some(repo) = var(REPO_VAR).filter(|repo| !repo.is_empty()) {
-            refuse_unless(usable_repo(&repo), REPO_VAR, &repo, "owner/name")?;
+        if let Some(repo) = std::env::var(REPO_VAR).ok().filter(|repo| usable_repo(repo)) {
             repo.trim().clone_into(&mut config.repo);
         }
-        if let Some(token) = var(TOKEN_VAR).filter(|token| !token.trim().is_empty()) {
+        if let Some(token) = std::env::var(TOKEN_VAR).ok().filter(|token| !token.trim().is_empty()) {
             config.token = Some(token);
         }
-        Ok(config)
+        config
     }
 
     /// The base URL, without a trailing slash.
@@ -155,19 +135,6 @@ impl UpdateConfig {
             self.base_url, self.repo
         )
     }
-
-    /// The page a person downloads a release from (GitHub and Forgejo have it at the same path).
-    pub fn releases_page(&self) -> String {
-        format!("{}/{}/releases", self.base_url, self.repo)
-    }
-}
-
-/// An error that names the bad value of `key`, unless `ok`.
-fn refuse_unless(ok: bool, key: &str, value: &str, wanted: &str) -> Result<(), String> {
-    if ok {
-        return Ok(());
-    }
-    Err(format!("{key} \"{value}\" is not {wanted}; no server was asked"))
 }
 
 /// What makes a configured URL usable: an http(s) URL, so a typo cannot point the updater at a local file.
@@ -200,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_public_github_releases_are_the_default() {
-        let config = UpdateConfig::from_settings(&json!({})).expect("defaults");
+        let config = UpdateConfig::from_settings(&json!({}));
         assert_eq!(config.base_url(), "https://github.com");
         assert_eq!(config.repo(), "y0c0ms/spidair");
         assert_eq!(config.token(), None);
@@ -213,8 +180,7 @@ mod tests {
     #[test]
     fn a_forgejo_source_is_read_through_its_own_api() {
         let config =
-            UpdateConfig::from_settings(&json!({"baseUrl": "http://forge.example.test:3000", "repo": "me/spidair"}))
-                .expect("settings");
+            UpdateConfig::from_settings(&json!({"baseUrl": "http://forge.example.test:3000", "repo": "me/spidair"}));
         assert_eq!(config.repo(), "me/spidair");
         assert_eq!(
             config.releases_url(),
@@ -228,7 +194,10 @@ mod tests {
         assert!(!usable_repo("o"));
         assert!(!usable_repo("o/r/x"));
         assert!(!usable_repo("/r"));
-        assert!(UpdateConfig::from_settings(&json!({"repo": "nope"})).is_err());
+        assert_eq!(
+            UpdateConfig::from_settings(&json!({"repo": "nope"})).repo(),
+            DEFAULT_REPO
+        );
     }
 
     #[test]
@@ -240,41 +209,16 @@ mod tests {
             .get("update")
             .cloned()
             .unwrap_or_default(),
-        )
-        .expect("settings");
+        );
         assert_eq!(config.base_url(), "https://forge.example.test");
         assert_eq!(config.token(), Some("abc"));
     }
 
-    /// A token must not reach a server it is not for: a `baseUrl` that is not usable is said, not replaced by GitHub.
     #[test]
-    fn a_bad_address_is_an_error_and_a_token_goes_only_where_it_was_set_for() {
-        for bad in [
-            json!({"baseUrl": "forge.lan:3000", "token": "t"}),
-            json!({"baseUrl": "file:///etc/passwd"}),
-            json!({"repo": "nope"}),
-            json!({"token": "t"}),
-        ] {
-            assert!(UpdateConfig::from_settings(&bad).is_err(), "{bad}");
-        }
-        assert_eq!(
-            UpdateConfig::from_settings(&json!({"token": ""})).map(|c| c.token),
-            Ok(None)
-        );
-        let set = json!({"baseUrl": "http://forge.example.test:3000/", "token": "t"});
-        let with = |pairs: &[(&str, &str)]| {
-            let env = |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned());
-            UpdateConfig::with_env(&set, env)
-        };
-        assert_eq!(with(&[]).expect("settings").token(), Some("t"));
-        let same = with(&[(URL_VAR, "http://forge.example.test:3000")]).expect("same server");
-        assert_eq!(same.token(), Some("t"));
-        let other = with(&[(URL_VAR, "https://other.example.test")]).expect("another server");
-        assert_eq!((other.base_url(), other.token()), ("https://other.example.test", None));
-        let own = with(&[(URL_VAR, "https://other.example.test"), (TOKEN_VAR, "e")]).expect("its own token");
-        assert_eq!(own.token(), Some("e"));
-        assert!(with(&[(URL_VAR, "forge.lan:3000")]).is_err());
-        assert!(with(&[(REPO_VAR, "nope")]).is_err());
+    fn a_malformed_block_keeps_the_defaults() {
+        let config = UpdateConfig::from_settings(&json!({"baseUrl": "file:///etc/passwd", "token": ""}));
+        assert_eq!(config.base_url(), DEFAULT_BASE_URL);
+        assert_eq!(config.token(), None);
     }
 
     #[test]
@@ -315,47 +259,8 @@ mod tests {
     }
 
     #[test]
-    fn the_releases_page_is_the_configured_servers() {
-        assert_eq!(
-            UpdateConfig::github().releases_page(),
-            "https://github.com/y0c0ms/spidair/releases"
-        );
-        let forgejo = UpdateConfig::new("http://192.0.2.10:30080/", "y0c0ms/spidair", None);
-        assert_eq!(
-            forgejo.releases_page(),
-            "http://192.0.2.10:30080/y0c0ms/spidair/releases"
-        );
-    }
-
-    #[test]
     fn a_trailing_slash_does_not_double() {
         let config = UpdateConfig::new("http://h:1/", "o/r", None);
         assert_eq!(config.releases_url(), "http://h:1/api/v1/repos/o/r/releases?limit=50");
-    }
-
-    /// The environment belongs to the whole process, so each case is this test again in a process of its own.
-    #[test]
-    fn a_token_in_the_environment_replaces_the_saved_one_and_a_blank_one_does_not() {
-        const EXPECTED: &str = "SPIDAIR_TEST_EXPECTED_TOKEN";
-        if let Ok(expected) = std::env::var(EXPECTED) {
-            let settings = json!({"baseUrl": "https://forge.example.test", "token": "saved"});
-            let config = UpdateConfig::from_process(&settings).expect("settings");
-            assert_eq!(config.token(), Some(expected.as_str()));
-            return;
-        }
-        for (set, expected) in [("fresh", "fresh"), (" ", "saved")] {
-            let name = "config::tests::a_token_in_the_environment_replaces_the_saved_one_and_a_blank_one_does_not";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .env(TOKEN_VAR, set)
-                .env(EXPECTED, expected)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{set:?}: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
     }
 }

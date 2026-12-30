@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use spidair_types::log_line;
 
 use crate::settings::Settings;
 
@@ -33,7 +32,7 @@ pub fn locate(env_config: Option<&str>, exe: Option<&Path>) -> Option<PathBuf> {
 pub fn settings(env_config: Option<&str>, exe: Option<&Path>) -> Settings {
     let (settings, searched) = settings_found(env_config, exe);
     if let Some(path) = searched {
-        log_line(&format!("subagent settings from {}", path.display()));
+        eprintln!("spidair: subagent settings from {}", path.display());
     }
     settings
 }
@@ -50,16 +49,12 @@ pub fn settings_found(env_config: Option<&str>, exe: Option<&Path>) -> (Settings
 }
 
 fn settings_in(path: &Path) -> Settings {
-    namespace(path).map_or_else(Settings::default, |ns| Settings::from_json(&ns))
-}
-
-/// The `subagents` namespace of the JSON file at `path`; `None` when it cannot be read or has none.
-pub fn namespace(path: &Path) -> Option<Value> {
-    std::fs::read_to_string(path)
+    let namespace = std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(Value::is_object)
-        .and_then(|config| config.get("subagents").cloned())
+        .and_then(|config| config.get("subagents").cloned());
+    namespace.map_or_else(Settings::default, |ns| Settings::from_json(&ns))
 }
 
 #[cfg(test)]
@@ -163,14 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_config_file_saved_with_a_byte_order_mark_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("spidair.config.json");
-        std::fs::write(&file, "\u{feff}{\"subagents\": {\"maxActiveRuns\": 2}}").unwrap();
-        assert_eq!(settings_in(&file).max_active_runs, 2);
-    }
-
-    #[test]
     fn missing_bad_or_non_object_config_gives_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("none.json");
@@ -206,21 +193,5 @@ mod tests {
         .unwrap();
         let exe = dir.path().join("bin/spidair");
         assert_eq!(settings(None, Some(&exe)).depth_limit(), 3);
-    }
-
-    /// The host says which file the settings came from, but only when the user did not name it and it changed something.
-    #[test]
-    fn a_searched_file_is_named_only_when_its_settings_differ_from_the_defaults() {
-        let dir = scratch();
-        let exe = layout(dir.path(), true);
-        let file = dir.path().join(CONFIG_FILE);
-        assert_eq!(settings_found(None, Some(&exe)), (Settings::default(), None));
-        std::fs::write(&file, r#"{"subagents": {"mode": "lead"}}"#).unwrap();
-        let (settings, searched) = settings_found(None, Some(&exe));
-        assert_eq!(settings.depth_limit(), 3);
-        assert_eq!(searched, Some(file.clone()));
-        let (settings, searched) = settings_found(file.to_str(), Some(&exe));
-        assert_eq!(settings.depth_limit(), 3);
-        assert_eq!(searched, None, "SPIDAIR_CONFIG named it");
     }
 }

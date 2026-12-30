@@ -14,11 +14,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-use crate::git_child;
 
 /// Upper bound for one read.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,8 +32,6 @@ pub(crate) struct Entry {
     pub(crate) letter: char,
     /// The repo-relative path, as `git status` prints it.
     pub(crate) path: String,
-    /// The path the file had before, for a rename: a write on the row takes both, or half of the rename stays behind.
-    pub(crate) from: Option<String>,
     /// Lines added against the other side; `None` for binary files and for untracked files.
     pub(crate) added: Option<u32>,
     /// Lines removed against the other side; `None` for binary files and for untracked files.
@@ -120,33 +116,10 @@ fn no_repo(cwd: &Path, err: &str) -> String {
     }
 }
 
-/// The top directory of the repository `dir` sits in; `None` outside any repository.
-///
-/// # Errors
-///
-/// git's own message for everything else (another user's repository, a timeout, no git at all): none of those means
-/// "not a repository", and offering `git init` for them would be wrong.
-pub(crate) fn toplevel(dir: &Path) -> Result<Option<PathBuf>, String> {
-    // In English whatever the operator's language is: the words below are matched.
-    match run_git(
-        dir,
-        &["rev-parse", "--show-toplevel"],
-        None,
-        &[("LC_ALL", "C")],
-        TIMEOUT,
-    ) {
-        Ok(output) => {
-            let top = String::from_utf8_lossy(&output.stdout);
-            Ok(Some(PathBuf::from(top.trim_end_matches(['\n', '\r']))))
-        }
-        Err(error) if outside_work_tree(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Whether git says the folder has no working tree: outside every repository, or inside a `.git` folder or a bare one.
-fn outside_work_tree(error: &str) -> bool {
-    error.contains("not a git repository") || error.contains("must be run in a work tree")
+/// The top directory of the repository `dir` sits in; `None` outside any repository (or when git cannot run).
+pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"], TIMEOUT).ok()?;
+    Some(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
 }
 
 /// Reads the status of the repository `cwd` sits in.
@@ -158,15 +131,8 @@ fn outside_work_tree(error: &str) -> bool {
 pub(crate) fn read(cwd: &Path) -> Result<Status, String> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"], TIMEOUT).map_err(|err| no_repo(cwd, &err))?;
     let repo = PathBuf::from(top.trim_end_matches(['\n', '\r']).to_owned());
-    // The full name, shortened here: `--abbrev-ref` answers `heads/x` when a tag is called `x` too. `symbolic-ref` knows
-    // the name of a branch without a commit, where `rev-parse` fails; a detached HEAD has none.
-    let branch = git(&repo, &["symbolic-ref", "-q", "HEAD"], TIMEOUT).map_or_else(
-        |_| "HEAD".to_owned(),
-        |out| {
-            let name = out.trim();
-            name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()
-        },
-    );
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"], TIMEOUT)
+        .map_or_else(|_| "HEAD".to_owned(), |out| out.trim().to_owned());
     let upstream = upstream(&repo);
     let porcelain = git(
         &repo,
@@ -267,7 +233,7 @@ pub(crate) struct Porcelain {
 /// Parses `git status --porcelain=v1 -z` into the three groups.
 ///
 /// Each record is `XY path`, NUL-terminated; a rename or a copy is followed by a record holding the original path,
-/// which the row keeps for a rename. `XY` with a `?` is an untracked file (shown with the letter `U` under UNTRACKED only), an
+/// which is skipped. `XY` with a `?` is an untracked file (shown with the letter `U` under UNTRACKED only), an
 /// unmerged pair is one conflict row under CHANGES, and every other record yields an index row when `X` is set and a
 /// worktree row when `Y` is set — so a file staged and modified again is in both groups, with its own counts.
 pub(crate) fn parse_porcelain(out: &str) -> Porcelain {
@@ -277,29 +243,20 @@ pub(crate) fn parse_porcelain(out: &str) -> Porcelain {
         let Some((x, y, path)) = record_pair(record) else {
             continue;
         };
-        // The record after a rename or a copy is the name the file had before. A copy's source is a file of its own.
-        let before = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            fields.next()
-        } else {
-            None
-        };
-        let from = |letter: char| before.filter(|_| letter == 'R').map(str::to_owned);
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            // The next record is the name the file had before the rename.
+            fields.next();
+        }
         if x == '?' || y == '?' {
             groups.untracked.push(entry('U', path));
         } else if is_conflict(x, y) {
             groups.changed.push(entry('U', path));
         } else {
             if x != ' ' {
-                groups.staged.push(Entry {
-                    from: from(x),
-                    ..entry(x, path)
-                });
+                groups.staged.push(entry(x, path.to_owned()));
             }
             if y != ' ' {
-                groups.changed.push(Entry {
-                    from: from(y),
-                    ..entry(y, path)
-                });
+                groups.changed.push(entry(y, path.to_owned()));
             }
         }
     }
@@ -327,7 +284,6 @@ fn entry(letter: char, path: impl Into<String>) -> Entry {
     Entry {
         letter,
         path: path.into(),
-        from: None,
         added: None,
         removed: None,
     }
@@ -374,13 +330,10 @@ pub(crate) fn summary(repo: &Path, toward: Toward, upstream: Option<&str>) -> Re
     let Some(upstream) = upstream.filter(|name| !name.is_empty()) else {
         return Err("this branch has no upstream to push to or pull from".to_owned());
     };
-    let (from, to) = match toward {
-        Toward::Push => (upstream, "HEAD"),
-        Toward::Pull => ("HEAD", upstream),
+    let range = match toward {
+        Toward::Push => format!("{upstream}..HEAD"),
+        Toward::Pull => format!("HEAD..{upstream}"),
     };
-    let range = format!("{from}..{to}");
-    // From where the two parted: the other side's own commits are not part of what moves.
-    let changes = format!("{from}...{to}");
     let count = git(repo, &["rev-list", "--count", &range], TIMEOUT)?;
     let commits = count.trim().parse().unwrap_or(0);
     let subjects = git(
@@ -392,7 +345,7 @@ pub(crate) fn summary(repo: &Path, toward: Toward, upstream: Option<&str>) -> Re
     .unwrap_or_default();
     let (files, added, removed) = git(
         repo,
-        &["diff", "--numstat", "-z", "--no-renames", "--no-color", &changes],
+        &["diff", "--numstat", "-z", "--no-renames", "--no-color", &range],
         TIMEOUT,
     )
     .map_or((0, 0, 0), |out| totals(&out));
@@ -418,63 +371,15 @@ fn totals(out: &str) -> (usize, u32, u32) {
 /// On a non-zero exit the error is git's own message (stderr, else stdout); on a timeout the child is killed and
 /// waited for, and no other process is touched.
 pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    git_output(dir, args, timeout).map(|output| output.stdout)
-}
-
-/// [`git`] that returns stdout as git wrote it: a patch must reach `git apply` with the file's own bytes.
-///
-/// # Errors
-///
-/// The same as [`git`].
-pub(crate) fn git_bytes(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
-    run_git(dir, args, None, &[], timeout).map(|output| output.stdout)
-}
-
-/// What a git call that exited 0 printed: its stdout, and its stderr as warnings (a CRLF notice from `git add` is one).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Output {
-    /// git's stdout.
-    pub(crate) stdout: String,
-    /// git's stderr, trimmed; empty when git printed nothing there.
-    pub(crate) warnings: String,
-}
-
-/// [`git`] that keeps the warnings of a successful call: a non-zero exit is still the error, a zero exit never is.
-///
-/// # Errors
-///
-/// The same as [`git`].
-pub(crate) fn git_output(dir: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
-    run_git(dir, args, None, &[], timeout).map(Raw::text)
+    run_git(dir, args, None, timeout)
 }
 
 /// [`git`] with `input` on its stdin: what `git apply` reads a patch from.
-pub(crate) fn git_input(dir: &Path, args: &[&str], input: &[u8], timeout: Duration) -> Result<String, String> {
-    run_git(dir, args, Some(input), &[], timeout).map(|output| output.text().stdout)
+pub(crate) fn git_input(dir: &Path, args: &[&str], input: &str, timeout: Duration) -> Result<String, String> {
+    run_git(dir, args, Some(input), timeout)
 }
 
-/// What a git call that exited 0 printed, before its stdout is read as text.
-struct Raw {
-    stdout: Vec<u8>,
-    warnings: String,
-}
-
-impl Raw {
-    fn text(self) -> Output {
-        Output {
-            stdout: String::from_utf8_lossy(&self.stdout).into_owned(),
-            warnings: self.warnings,
-        }
-    }
-}
-
-fn run_git(
-    dir: &Path,
-    args: &[&str],
-    input: Option<&[u8]>,
-    env: &[(&str, &str)],
-    timeout: Duration,
-) -> Result<Raw, String> {
+fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -483,110 +388,62 @@ fn run_git(
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        // git asks for a password on the terminal the app is drawn on, and would take the operator's keys.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(env.iter().copied())
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .args(args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if args.contains(&"--") {
-        // The names after `--` are paths git or the disk listed, not patterns: `[id].tsx` is also `i.tsx` as one, and a
-        // discard of the first took the changes of the second with it.
-        command.env("GIT_LITERAL_PATHSPECS", "1");
-    }
-    // A read ends with the app; a write is left to finish (see `git_child`).
-    let started = if git_child::is_read(&verb(args)) {
-        git_child::spawn(&mut command)
-    } else {
-        command.spawn().map(|child| Arc::new(Mutex::new(child)))
-    };
-    let child = started.map_err(|err| format!("cannot run git: {err}"))?;
-    let stdin = git_child::lock(&child).stdin.take();
-    if let (Some(bytes), Some(mut stdin)) = (input, stdin) {
+    let mut child = command.spawn().map_err(|err| format!("cannot run git: {err}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         // A write that fails here means git stopped reading: its exit status reports the failure.
-        let _ = stdin.write_all(bytes);
+        let _ = stdin.write_all(text.as_bytes());
     }
-    let stdout = Drain::of(git_child::lock(&child).stdout.take());
-    let stderr = Drain::of(git_child::lock(&child).stderr.take());
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    drain(child.stdout.take(), out_tx);
+    drain(child.stderr.take(), err_tx);
     let deadline = Instant::now() + timeout;
     loop {
-        let looked = git_child::lock(&child).try_wait();
-        match looked {
+        match child.try_wait() {
             Ok(Some(status)) => {
-                return finish(status.success(), stdout.rest(deadline), &stderr.rest(deadline), args);
+                let grace = deadline.saturating_duration_since(Instant::now()).max(DRAIN);
+                let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
+                let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+                return finish(status.success(), &stdout, &stderr, args);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             _ => {
-                git_child::end_tree(&child);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("`git {}` timed out after {} s", verb(args), timeout.as_secs()));
             }
         }
     }
 }
 
-/// A child's stream, read on its own thread as it comes, so a large output cannot fill the pipe and stall the child.
-struct Drain {
-    /// What was read so far.
-    read: Arc<Mutex<Vec<u8>>>,
-    /// Closed when the stream ended.
-    ended: mpsc::Receiver<()>,
+/// Reads a child's stream to the end on its own thread, so a large output cannot fill the pipe and stall the child.
+fn drain<R: Read + Send + 'static>(stream: Option<R>, tx: mpsc::Sender<Vec<u8>>) {
+    let Some(mut stream) = stream else {
+        return;
+    };
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
 }
 
-impl Drain {
-    fn of<R: Read + Send + 'static>(stream: Option<R>) -> Self {
-        let read = Arc::new(Mutex::new(Vec::new()));
-        let (open, ended) = mpsc::channel::<()>();
-        if let Some(mut stream) = stream {
-            let into = Arc::clone(&read);
-            thread::spawn(move || {
-                pump(&mut stream, &into);
-                drop(open);
-            });
-        }
-        Self { read, ended }
-    }
-
-    /// The output of a child that exited. A process a hook left running holds the stream open for as long as it lives:
-    /// once nothing has come for [`DRAIN`], or `deadline` has passed, what was read is the output.
-    fn rest(&self, deadline: Instant) -> Vec<u8> {
-        let mut seen = 0;
-        while self.ended.recv_timeout(DRAIN) == Err(mpsc::RecvTimeoutError::Timeout) {
-            let count = self.read.lock().unwrap_or_else(PoisonError::into_inner).len();
-            if count == seen || Instant::now() >= deadline {
-                break;
-            }
-            seen = count;
-        }
-        std::mem::take(&mut *self.read.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-}
-
-/// Reads `stream` to its end into `into`, chunk by chunk.
-fn pump(stream: &mut impl Read, into: &Mutex<Vec<u8>>) {
-    let mut chunk = [0; 16_384];
-    while let Ok(count @ 1..) = stream.read(&mut chunk) {
-        into.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(chunk.iter().take(count));
-    }
-}
-
-/// The result of a finished child: its stdout and warnings when it exited 0, else git's message as the error.
-fn finish(ok: bool, stdout: Vec<u8>, stderr: &[u8], args: &[&str]) -> Result<Raw, String> {
+/// The result of a finished child: its stdout, or git's message as the error.
+fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<String, String> {
     if ok {
-        return Ok(Raw {
-            stdout,
-            warnings: String::from_utf8_lossy(stderr).trim().to_owned(),
-        });
+        return Ok(String::from_utf8_lossy(stdout).into_owned());
     }
     let error = String::from_utf8_lossy(stderr);
     let message = error.trim();
     if !message.is_empty() {
         return Err(message.to_owned());
     }
-    let out = String::from_utf8_lossy(&stdout);
+    let out = String::from_utf8_lossy(stdout);
     let out = out.trim();
     Err(if out.is_empty() {
         format!("`git {}` failed", verb(args))
@@ -618,45 +475,5 @@ pub(crate) fn age_label(when: i64, now: i64) -> String {
         3600..=86_399 => format!("{}h", secs / 3600),
         86_400..=604_799 => format!("{}d", secs / 86_400),
         _ => format!("{}w", secs / 604_800),
-    }
-}
-
-#[cfg(test)]
-mod drain_tests {
-    use std::io::Read;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use super::Drain;
-
-    /// A stream that gives each chunk after its pause and then stays open, as the pipe a hook's child holds does.
-    struct Held(Vec<(u64, &'static str)>);
-
-    impl Read for Held {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.is_empty() {
-                thread::sleep(Duration::from_secs(20));
-                return Ok(0);
-            }
-            let (pause, chunk) = self.0.remove(0);
-            thread::sleep(Duration::from_millis(pause));
-            buf[..chunk.len()].copy_from_slice(chunk.as_bytes());
-            Ok(chunk.len())
-        }
-    }
-
-    #[test]
-    fn a_held_stream_is_read_until_nothing_new_comes() {
-        let drain = Drain::of(Some(Held(vec![(0, "a"), (700, "b")])));
-        assert_eq!(drain.rest(Instant::now() + Duration::from_secs(10)), b"ab");
-    }
-
-    #[test]
-    fn a_stream_that_never_stops_is_cut_at_the_deadline() {
-        let drain = Drain::of(Some(Held(vec![(100, "x"); 100])));
-        let started = Instant::now();
-        let read = drain.rest(started + Duration::from_secs(1));
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
-        assert!(read.contains(&b'x'), "what came is kept");
     }
 }

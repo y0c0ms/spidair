@@ -208,25 +208,14 @@ fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
 }
 
-/// Ticks the app until git has answered the Files tab's scan, which runs on a thread.
-fn git_answers(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while app.side().view::<FilesView>().is_some_and(FilesView::is_scanning) {
-        assert!(Instant::now() < deadline, "git answered in time");
-        thread::sleep(Duration::from_millis(2));
-        app.tick(Instant::now());
-    }
-}
-
-/// Shows the Files tab: Alt+3 selects it (and refreshes it) and gives it the keys.
+/// Shows the Files tab: Alt+4 selects it (and refreshes it) and Alt+0 focuses the panel.
 fn files_tab(app: &mut App) {
     draw(app);
     key(app, KeyCode::Char('3'), KeyModifiers::ALT);
-    git_answers(app);
+    key(app, KeyCode::Char('0'), KeyModifiers::ALT);
 }
 
-/// The transcript reports one call of `tool` with `args` starting and ending (`is_error` false), and the scan it asked for
-/// has landed.
+/// The transcript reports one call of `tool` with `args` starting and ending (`is_error` false).
 fn tool_call(app: &mut App, id: &str, tool: &str, args: serde_json::Value) {
     let now = Instant::now();
     app.handle_agent(
@@ -250,7 +239,6 @@ fn tool_call(app: &mut App, id: &str, tool: &str, args: serde_json::Value) {
         },
         now,
     );
-    git_answers(app);
 }
 
 #[test]
@@ -282,10 +270,6 @@ fn a_write_with_an_absolute_path_marks_the_same_row() {
     let repo = Repo::new();
     let mut app = app_in(&repo);
     let absolute = repo.path().join("a.txt");
-    // The tab is shown while the repository is clean: only the write call's end can mark the row afterwards.
-    files_tab(&mut app);
-    assert!(wait_for(&mut app, "a.txt"), "{:?}", rows(&draw(&mut app)));
-    assert_eq!(counts(&app, "a.txt"), None, "nothing changed yet");
     repo.write("a.txt", "two\n");
     tool_call(
         &mut app,
@@ -293,6 +277,7 @@ fn a_write_with_an_absolute_path_marks_the_same_row() {
         "write",
         json!({"path": absolute.to_str().expect("utf8 path"), "content": "two\n"}),
     );
+    files_tab(&mut app);
     assert!(
         wait_for(&mut app, &row_text("~", "a.txt")),
         "an absolute path names the row too: {:?}",
@@ -330,8 +315,7 @@ fn a_call_to_another_tool_leaves_the_marks_as_they_were() {
     tool_call(&mut app, "c1", "edit", json!({"path": "a.txt", "edits": []}));
     files_tab(&mut app);
     assert!(wait_for(&mut app, &row_text("~", "a.txt")));
-    // Two lines for one: a rescan now would count (2, 1).
-    repo.write("a.txt", "x\ny\n");
+    repo.write("a.txt", "silent\n");
     tool_call(&mut app, "r1", "read", json!({"path": "a.txt"}));
     assert!(shows(&mut app, &row_text("~", "a.txt")), "a read is not an edit");
     assert_eq!(
@@ -357,12 +341,6 @@ fn an_edit_with_no_change_to_the_repository_keeps_the_row_marked() {
         wait_for_counts(&mut app, "a.txt", (1, 1)),
         "with the counts of the edit"
     );
-
-    // A second edit that writes nothing new.
-    tool_call(&mut app, "c2", "edit", json!({"path": "a.txt", "edits": []}));
-    assert_eq!(app.side().view::<FilesView>().map(FilesView::count), Some(1));
-    assert_eq!(counts(&app, "a.txt"), Some((1, 1)));
-    assert!(shows(&mut app, &row_text("~", "a.txt")), "{:?}", rows(&draw(&mut app)));
 }
 
 #[test]
@@ -437,9 +415,9 @@ fn a_file_created_outside_any_tool_call_shows_when_the_tab_is_shown_again() {
     files_tab(&mut app);
     assert!(wait_for(&mut app, "b.txt"), "the folder as it is");
 
-    // No tool call wrote c.txt: only showing the tab again (which reads the folder again) finds it. Esc gives the keys
-    // back first, as the operator does before a tab key.
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    // No tool call wrote c.txt: only showing the tab again (which reads the folder again) finds it. The panel has to
+    // be unfocused for alt+digit to switch tabs.
+    key(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
     key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
     repo.write("c.txt", "new\n");
     key(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
@@ -448,19 +426,6 @@ fn a_file_created_outside_any_tool_call_shows_when_the_tab_is_shown_again() {
         "showing the tab again reads the folder: {:?}",
         rows(&draw(&mut app))
     );
-}
-
-#[test]
-fn a_file_created_while_the_panel_was_hidden_shows_when_it_comes_back() {
-    let repo = Repo::new();
-    let mut app = app_in(&repo);
-    files_tab(&mut app);
-    assert!(wait_for(&mut app, "b.txt"), "the folder as it is");
-    key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
-    assert!(!shows(&mut app, "b.txt"), "hidden");
-    repo.write("c.txt", "new\n");
-    key(&mut app, KeyCode::Char('\\'), KeyModifiers::ALT);
-    assert!(wait_for(&mut app, "c.txt"), "{:?}", rows(&draw(&mut app)));
 }
 
 /// A conversation is open: the welcome screen's alt+1 to alt+3 are the side tabs' keys again (they resume sessions on

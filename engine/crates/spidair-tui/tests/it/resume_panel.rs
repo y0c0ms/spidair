@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use insta::assert_snapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -213,12 +213,8 @@ fn the_sesync_tab_is_hidden_when_sesync_is_absent() {
     let text = screen(&mut app);
     assert!(text.contains("all spidair"), "{text}");
     assert!(!text.contains("sesync"), "{text}");
-    let before = app.overlay_resume_tab();
     press_with(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
-    assert_eq!(app.overlay_resume_tab(), before, "there is no third tab to go to");
-    let text = screen(&mut app);
-    assert!(!text.contains("sesync"), "{text}");
-    assert!(text.contains("fix the parser"), "the rows stay listed:\n{text}");
+    assert!(!screen(&mut app).contains("sesync"));
 }
 
 #[test]
@@ -280,14 +276,6 @@ fn typing_filters_on_title_folder_and_id_and_says_n_of_m() {
     assert!(screen(&mut app).contains("probe the sesync state"));
     press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
     assert!(screen(&mut app).contains("5 of 5"), "ctrl+u clears the filter");
-    // A word that only one title has.
-    for c in "parser".chars() {
-        press(&mut app, KeyCode::Char(c));
-    }
-    let text = screen(&mut app);
-    assert!(text.contains("fix the parser"), "{text}");
-    assert!(!text.contains("write the docs"), "{text}");
-    assert!(text.contains("1 of 5"), "the filtered count:\n{text}");
 }
 
 #[test]
@@ -296,20 +284,20 @@ fn j_k_g_and_capital_g_move_until_a_filter_is_typed() {
     press(&mut app, KeyCode::Char('j'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
+        Some(AppCommand::Resume("01a2b3c5-proj".into()))
     );
     let mut app = self::app(data(), "");
     press(&mut app, KeyCode::Char('G'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c6-proj", "/work/proj")))
+        Some(AppCommand::Resume("01a2b3c6-proj".into()))
     );
     let mut app = self::app(data(), "");
     press(&mut app, KeyCode::Char('G'));
     press(&mut app, KeyCode::Char('g'));
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
+        Some(AppCommand::Resume("01a2b3c4-proj".into()))
     );
     // Once a filter is typed, `j` is one of its letters.
     let mut app = self::app(data(), "");
@@ -328,25 +316,7 @@ fn the_wheel_moves_the_selection() {
     }
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c7-docs", "/work/other")))
-    );
-}
-
-/// The wheel goes both ways.
-#[test]
-fn the_wheel_moves_the_selection_back_up() {
-    let mut app = app(data(), "");
-    wheel(&mut app, 2);
-    let up = MouseEvent {
-        kind: MouseEventKind::ScrollUp,
-        column: 2,
-        row: 2,
-        modifiers: NONE,
-    };
-    app.handle_terminal(Event::Mouse(up), Instant::now());
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
+        Some(AppCommand::Resume("01a2b3c7-docs".into()))
     );
 }
 
@@ -359,14 +329,6 @@ fn esc_clears_then_closes_and_enter_opens() {
     assert!(!screen(&mut app).contains("⌕ p"));
     assert_eq!(press(&mut app, KeyCode::Esc), None);
     assert!(!app.overlay_open());
-
-    let mut app = self::app(data(), "");
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(
-            "/agent/sessions/-work-proj--/2026-11-20T10-00-00-000Z_01a2b3c4-proj.jsonl".into()
-        ))
-    );
 }
 
 #[test]
@@ -440,7 +402,7 @@ fn ctrl_d_asks_once_and_then_deletes_the_fixture() {
 fn a_session_that_cannot_be_deleted_says_why() {
     let mut app = app(data(), "");
     press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Enter);
     app.handle_ui(
         UiRequest::ResumeDeleted {
             path: path_of("01a2b3c4-proj", "/work/proj"),
@@ -463,7 +425,7 @@ fn ctrl_d_on_the_sesync_tab_asks_and_deletes_the_tools_file() {
     assert!(text.contains("recover the history"), "the question names it:\n{text}");
     let path: std::path::PathBuf = "/sesync/c-omp.jsonl".into();
     assert_eq!(
-        press(&mut app, KeyCode::Char('Y')),
+        press(&mut app, KeyCode::Enter),
         Some(AppCommand::DeleteSesyncSession { path: path.clone() })
     );
     app.handle_ui(UiRequest::ResumeDeleted { path, result: Ok(()) }, Instant::now());
@@ -517,7 +479,7 @@ fn esc_cancels_the_rename_and_changes_nothing() {
     assert!(app.overlay_open(), "esc ends the edit, not the panel");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
+        Some(AppCommand::Resume("01a2b3c4-proj".into()))
     );
 }
 
@@ -542,7 +504,7 @@ fn a_rename_the_host_refuses_says_why_and_keeps_the_title() {
     app.handle_ui(
         UiRequest::ResumeRenamed {
             path: path_of("01a2b3c4-proj", "/work/proj"),
-            name: "other name".into(),
+            name: "fix the parser".into(),
             result: Err("the session file is in use".into()),
         },
         Instant::now(),
@@ -550,7 +512,6 @@ fn a_rename_the_host_refuses_says_why_and_keeps_the_title() {
     let text = screen(&mut app);
     assert!(text.contains("Not renamed: the session file is in use"), "{text}");
     assert!(text.contains("fix the parser"), "{text}");
-    assert!(!text.contains("other name"), "the refused name is not shown:\n{text}");
 }
 
 #[test]
@@ -619,25 +580,6 @@ fn the_preview_sits_beside_the_list_at_200_columns() {
     let mut app = unread_app(data(), "");
     answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), preview_body());
     assert_snapshot!("resume_preview_200x50", screen_of(&mut app, 200, 50));
-}
-
-#[test]
-fn a_long_message_in_the_preview_stays_inside_the_frame() {
-    let mut app = unread_app(data(), "");
-    let mut body = preview_body();
-    body.lines[0] = PreviewEntry::User("word ".repeat(80));
-    answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), body);
-    let screen = screen_of(&mut app, 120, 40);
-    let rows: Vec<&str> = screen.lines().filter(|row| row.contains("word word")).collect();
-    assert!(!rows.is_empty(), "{screen}");
-    let edge = screen
-        .lines()
-        .find_map(|row| row.chars().position(|c| c == '╮'))
-        .unwrap();
-    for row in rows {
-        let end: String = row.chars().skip(edge - 1).take(2).collect();
-        assert_eq!(end, " │", "text over the frame:\n{screen}");
-    }
 }
 
 #[test]
@@ -710,124 +652,4 @@ fn a_narrow_panel_has_no_preview() {
     answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), preview_body());
     let text = screen_of(&mut app, 80, 30);
     assert!(!text.contains("you › fix the parser"), "{text}");
-}
-
-/// A click selects the row under the pointer, wherever the panel is on screen; a click beside the list selects nothing.
-#[test]
-fn a_click_selects_the_row_under_the_pointer() {
-    let mut app = app(data(), "");
-    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    term.draw(|f| app.draw(f)).unwrap();
-    let buf = term.backend().buffer().clone();
-    let at = |needle: &str| {
-        (0..40)
-            .find_map(|y| {
-                let row: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
-                row.find(needle).map(|byte| {
-                    let column = u16::try_from(row[..byte].chars().count()).unwrap();
-                    (column, y)
-                })
-            })
-            .unwrap_or_else(|| panic!("no {needle}"))
-    };
-    let click = |app: &mut App, column, row, button| {
-        let event = MouseEvent {
-            kind: MouseEventKind::Down(button),
-            column,
-            row,
-            modifiers: NONE,
-        };
-        app.handle_terminal(Event::Mouse(event), Instant::now());
-    };
-    let (column, row) = at("add the");
-    click(&mut app, column, row, MouseButton::Left);
-    // Another button, and a click right of the list, leave the choice.
-    let (first_column, first_row) = at("fix the");
-    click(&mut app, first_column, first_row, MouseButton::Right);
-    click(&mut app, 110, first_row, MouseButton::Left);
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c5-proj", "/work/proj")))
-    );
-}
-
-/// The delete question names its row: the mouse leaves the cursor on it.
-#[test]
-fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
-    let mut app = app(data(), "");
-    screen(&mut app);
-    press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-    wheel(&mut app, 2);
-    press(&mut app, KeyCode::Char('n'));
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(path_of("01a2b3c4-proj", "/work/proj")))
-    );
-}
-
-/// Esc clears the filter and keeps the highlighted session, so Enter opens that one.
-#[test]
-fn esc_on_a_filter_keeps_the_highlighted_session() {
-    let mut app = app(data(), "");
-    let data = data();
-    let second = data
-        .sessions
-        .iter()
-        .filter(|s| s.cwd == data.folder)
-        .nth(1)
-        .expect("two sessions here");
-    for c in second.title.chars() {
-        press(&mut app, KeyCode::Char(c));
-    }
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(second.path.clone()))
-    );
-}
-
-/// The question says `y/N`: Enter is its No. Ctrl+Y is the editor's key, not a yes.
-#[test]
-fn enter_or_a_chord_on_the_delete_question_deletes_nothing() {
-    for tab in ['1', '3'] {
-        for (code, mods) in [
-            (KeyCode::Enter, KeyModifiers::NONE),
-            (KeyCode::Char('y'), KeyModifiers::CONTROL),
-            (KeyCode::Char('y'), KeyModifiers::ALT),
-        ] {
-            let mut app = app(data(), "");
-            press_with(&mut app, KeyCode::Char(tab), KeyModifiers::ALT);
-            press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-            assert!(screen(&mut app).contains("y/N"), "tab {tab}");
-            assert_eq!(press_with(&mut app, code, mods), None, "tab {tab} {code:?} {mods:?}");
-            assert!(!screen(&mut app).contains("y/N"), "the question is gone: {code:?}");
-        }
-    }
-}
-
-/// The All tab lists each folder once, under one header, whatever order its sessions were used in.
-#[test]
-fn the_all_tab_lists_each_folder_once() {
-    let mut data = without_sesync();
-    let first = data.sessions[0].clone();
-    let mut other = first.clone();
-    (other.id, other.cwd, other.title) = ("other".into(), "/work/elsewhere".into(), "a talk".into());
-    let mut third = first.clone();
-    (third.id, third.title) = ("third".into(), "third".into());
-    data.sessions = vec![first, other, third];
-    let mut app = app(data, "");
-    press(&mut app, KeyCode::Tab);
-    let shown = screen(&mut app);
-    let headers = |folder: &str| {
-        shown
-            .lines()
-            .filter(|line| line.trim_start_matches(['│', ' ']).starts_with(&format!("{folder} ")))
-            .count()
-    };
-    assert_eq!(headers("/work/proj"), 1, "{shown}");
-    assert_eq!(headers("/work/elsewhere"), 1, "{shown}");
-    assert!(
-        shown.find("third").unwrap() < shown.find("/work/elsewhere").unwrap(),
-        "{shown}"
-    );
 }

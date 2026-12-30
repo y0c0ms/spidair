@@ -61,13 +61,9 @@ impl Cadence {
 /// The Jobs tab's usage readings: the targets it wants read, and the latest readings the thread sent back.
 #[derive(Default)]
 pub(super) struct UsageWatch {
-    /// The targets the rows need, last set by [`UsageWatch::set_targets`].
+    /// The targets last set, so an unchanged set is not sent again.
     set: Vec<Target>,
-    /// Whether the Jobs tab is on screen. The thread reads only while it is: hidden, the sampler is given no targets.
-    active: bool,
-    /// The targets last given to the thread, so an unchanged set is not sent again.
-    sent: Vec<Target>,
-    /// The thread's inbox of target sets; `None` until the first target is sent (and on other platforms).
+    /// The thread's inbox of target sets; `None` until the first running row has a process (and on other platforms).
     targets: Option<Sender<Vec<Target>>>,
     /// The thread's outbox of readings.
     readings: Option<Receiver<Vec<(String, Usage)>>>,
@@ -76,36 +72,20 @@ pub(super) struct UsageWatch {
 }
 
 impl UsageWatch {
-    /// Sets the rows to read: each row's id and root process id.
+    /// Sets the rows to read: each row's id and root process id. An unchanged set is not sent again.
     pub(super) fn set_targets(&mut self, mut targets: Vec<Target>) {
         targets.sort();
-        self.set = targets;
-        self.send();
-    }
-
-    /// Turns the reading on (the Jobs tab is shown) or off (it is hidden): hidden, the thread is given no targets and
-    /// takes no reading. The readings already taken stay in [`UsageWatch::usage`].
-    pub(super) fn set_active(&mut self, active: bool) {
-        if self.active != active {
-            self.active = active;
-            self.send();
-        }
-    }
-
-    /// Gives the thread the targets it should read now: the rows when active, none when not. An unchanged set is not sent.
-    fn send(&mut self) {
-        let wanted = if self.active { self.set.clone() } else { Vec::new() };
-        if wanted == self.sent {
+        if targets == self.set {
             return;
         }
-        if self.targets.is_none() && !wanted.is_empty() {
+        if self.targets.is_none() && !targets.is_empty() {
             self.start();
         }
         if let Some(inbox) = &self.targets {
             // A thread that ended (its readings were dropped) leaves the readings empty: nothing shows.
-            let _ = inbox.send(wanted.clone());
+            let _ = inbox.send(targets.clone());
         }
-        self.sent = wanted;
+        self.set = targets;
     }
 
     /// Takes the readings the thread sent since the last call. Returns true when there were any.
@@ -122,14 +102,6 @@ impl UsageWatch {
         };
         self.record(readings);
         true
-    }
-
-    /// Hands `readings` over as the sampling thread would, for the next [`UsageWatch::poll`].
-    #[cfg(test)]
-    pub(super) fn deliver(&mut self, readings: Vec<(String, Usage)>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(readings);
-        self.readings = Some(rx);
     }
 
     /// Replaces the latest readings with `readings` (one per row that has a usage now).
@@ -303,27 +275,12 @@ mod tests {
     #[test]
     fn set_targets_sends_a_change_and_an_unchanged_set_is_not_sent_again() {
         let mut watch = UsageWatch::default();
-        // The test is the sampler's inbox, so no thread starts and every set sent is seen.
-        let (inbox, sent) = std::sync::mpsc::channel();
-        watch.targets = Some(inbox);
-        watch.set_active(true);
-        let job = ("job-a".to_owned(), u32::MAX - 2);
-        watch.set_targets(vec![job.clone()]);
-        watch.set_targets(vec![job.clone()]);
-        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [vec![job]], "sent once");
+        watch.set_targets(vec![("job-a".to_owned(), u32::MAX - 2)]);
+        let first = watch.set.clone();
+        watch.set_targets(vec![("job-a".to_owned(), u32::MAX - 2)]);
+        assert_eq!(watch.set, first);
         watch.set_targets(Vec::new());
-        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Vec::new()], "a change is sent");
-    }
-
-    #[test]
-    fn a_hidden_tab_gives_the_sampler_no_targets_and_showing_it_gives_them_back() {
-        let mut watch = UsageWatch::default();
-        watch.set_targets(vec![("job-a".to_owned(), 7)]);
-        assert!(watch.sent.is_empty(), "hidden: nothing is read");
-        watch.set_active(true);
-        assert_eq!(watch.sent, [("job-a".to_owned(), 7)]);
-        watch.set_active(false);
-        assert!(watch.sent.is_empty(), "hidden again: the sampler stops");
+        assert_eq!(watch.set, []);
     }
 
     #[test]

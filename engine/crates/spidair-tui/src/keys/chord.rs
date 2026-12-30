@@ -54,7 +54,6 @@ impl Chord {
             .collect();
         let base = match self.code {
             KeyCode::Char(c) => c.to_string(),
-            KeyCode::F(n) => format!("f{n}"),
             code => NAMED.iter().find(|(_, named)| *named == code)?.0.to_owned(),
         };
         parts.push(&base);
@@ -119,13 +118,6 @@ mod tests {
 
     fn chord(code: KeyCode, mods: KeyModifiers) -> Chord {
         Chord { code, mods }
-    }
-
-    #[test]
-    fn a_function_key_has_its_id() {
-        for id in ["f8", "ctrl+f12"] {
-            assert_eq!(Chord::parse(id).and_then(Chord::id).as_deref(), Some(id));
-        }
     }
 
     #[test]
@@ -196,15 +188,6 @@ mod tests {
         assert_eq!(
             event(KeyCode::BackTab, KeyModifiers::SHIFT),
             Chord::parse("shift+tab").unwrap()
-        );
-        assert_eq!(
-            event(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
-            Chord::parse("ctrl+shift+tab").unwrap()
-        );
-        assert_eq!(
-            event(KeyCode::BackTab, KeyModifiers::NONE),
-            Chord::parse("shift+tab").unwrap(),
-            "a terminal that leaves the Shift flag out"
         );
         assert_ne!(
             event(KeyCode::Char('c'), KeyModifiers::NONE),

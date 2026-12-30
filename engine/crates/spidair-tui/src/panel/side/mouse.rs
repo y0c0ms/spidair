@@ -3,8 +3,8 @@
 //! state and keys are in [`super`].
 
 use super::{
-    DIVIDER_COLS, KeyModifiers, Layout, MouseButton, MouseEvent, MouseEventKind, MouseOutcome, Position, Rect,
-    SidePanel, WIDTH_MAX_PCT, divider_at,
+    DIVIDER_COLS, Layout, MouseButton, MouseEvent, MouseEventKind, MouseOutcome, Position, Rect, SidePanel,
+    WIDTH_MAX_PCT, divider_at,
 };
 
 impl SidePanel {
@@ -57,16 +57,8 @@ impl SidePanel {
                 self.header_click(pos);
                 MouseOutcome::Consumed
             }
-            _ if l.body.contains(pos) => {
-                // Ctrl+wheel zooms the Diagrams tab only while the column has the keys. Without them it is still the column's
-                // (the transcript does not scroll), and it does nothing.
-                let ctrl_wheel = ev.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(ev.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
-                if ctrl_wheel && !self.focused() {
-                    return MouseOutcome::Consumed;
-                }
-                let wheel = self.wheel;
-                let used = self.active_mut().is_some_and(|view| view.on_mouse(ev, l.body, wheel));
+            _ if l.body.contains(pos) && self.current < self.views.len() => {
+                let used = self.views[self.current].on_mouse(ev, l.body, self.wheel);
                 if used {
                     MouseOutcome::Consumed
                 } else {
@@ -85,7 +77,7 @@ impl SidePanel {
         let Some(i) = self.hits.iter().find(|(_, r)| r.contains(pos)).map(|&(i, _)| i) else {
             return;
         };
-        self.keys.take(super::KeyOwner::Side);
+        self.focused = true;
         self.ask();
         self.select_index(i);
     }
@@ -105,13 +97,13 @@ impl SidePanel {
                     // The tab chosen is the one shown: a column that takes keys must be drawn (a view with nothing to
                     // show yet is no reason to drop the click). On a narrow screen that is the takeover.
                     self.expand_on_ask();
-                    self.keys.take(super::KeyOwner::Side);
+                    self.focused = true;
                     self.select_index(i);
                 } else if l.button.contains(pos) {
                     // Expand from the rail gives the column back with its keys, so the tab it was on is on screen even
                     // when it has nothing to show yet (the button looked dead when the column was then not drawn).
                     self.expand_on_ask();
-                    self.keys.take(super::KeyOwner::Side);
+                    self.focused = true;
                 }
                 MouseOutcome::Consumed
             }

@@ -6,13 +6,10 @@
 //! for each extension whether it is active, validated, disabled or refused. It is a library: the host calls it at
 //! startup. It runs no extension code; the compiled-in set is passed in by the caller.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod config;
 mod diagnose;
 mod discover;
 mod manifest;
-mod rows;
 mod schema;
 mod state;
 
@@ -20,6 +17,5 @@ pub use config::ExtConfig;
 pub use diagnose::{Finding, Level, diagnose};
 pub use discover::{Loaded, Scanned, builtin_manifests, discover_user};
 pub use manifest::{Manifest, check_api};
-pub use rows::{DeclaredKind, DeclaredRow, declared_rows};
 pub use schema::validate_settings;
 pub use state::{Entry, ExtState, Origin, resolve};

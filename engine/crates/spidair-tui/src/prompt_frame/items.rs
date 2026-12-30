@@ -85,11 +85,8 @@ pub(super) fn model_item(input: &FrameInput, g: &Glyphs, name_max: Option<usize>
     )];
     if let Some(level) = &input.thinking {
         let i = LEVELS.iter().position(|l| l == level).unwrap_or(0);
-        // A tier with no level glyph (unicode) prints the level's name alone.
-        if !g.thinking_level[i].is_empty() {
-            segs.push(seg(" ", Token::Text, false));
-            segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
-        }
+        segs.push(seg(" ", Token::Text, false));
+        segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
         segs.push(seg(format!(" {level}"), Token::Dim, false));
     }
     item(0, segs)
@@ -128,9 +125,6 @@ fn folder_item(input: &FrameInput, g: &Glyphs) -> FrameItem {
     )
 }
 
-/// The branch, then its counts by kind in the order `~ + -`: changed, added, deleted. A count of 0 is left out, so a
-/// clean tree shows only the branch. All counts stay in this one item (they are dropped together when narrow):
-/// `~` in the change colour, `+` in the added colour, `-` in the removed colour.
 fn branch_items(input: &FrameInput, g: &Glyphs) -> Vec<FrameItem> {
     let Some(branch) = input.branch.as_deref().filter(|b| !b.is_empty()) else {
         return Vec::new();
@@ -140,14 +134,12 @@ fn branch_items(input: &FrameInput, g: &Glyphs) -> Vec<FrameItem> {
         seg(" ", Token::Text, false),
         seg(branch, Token::Text, false),
     ];
-    for (sign, count, token) in [
-        ('~', input.changed, Token::Warning),
-        ('+', input.added, Token::ToolDiffAdded),
-        ('-', input.deleted, Token::ToolDiffRemoved),
-    ] {
-        if count > 0 {
-            segs.push(seg(format!(" {sign}{count}"), token, false));
-        }
+    if input.dirty > 0 {
+        segs.push(seg(
+            format!(" {}{}", g.dirty_prefix, input.dirty),
+            Token::Warning,
+            false,
+        ));
     }
     vec![item(3, segs)]
 }
@@ -167,14 +159,6 @@ fn wait_note_item(input: &FrameInput) -> Option<FrameItem> {
     Some(item(1, vec![seg(note, Token::Warning, false)]))
 }
 
-/// Whether `items` still hold the wait note of `input`.
-pub(super) fn shows_wait_note(items: &[FrameItem], input: &FrameInput) -> bool {
-    items
-        .iter()
-        .flat_map(|item| &item.segments)
-        .any(|segment| Some(segment.text.as_str()) == input.wait_note.as_deref())
-}
-
 pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>) -> Vec<FrameItem> {
     // The key owner leads the border and is never dropped (rank 0): the operator must see whose keys these are.
     let mut items: Vec<FrameItem> = input
@@ -183,10 +167,6 @@ pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>)
         .map(|owner| item(0, vec![seg(format!("keys: {owner}"), Token::Accent, true)]))
         .into_iter()
         .collect();
-    // Never dropped either: whoever looks away from the notice must still learn that the conversation is not kept.
-    if input.not_saved {
-        items.push(item(0, vec![seg("NOT SAVED", Token::Error, true)]));
-    }
     items.push(model_item(input, g, name_max));
     items.extend(state_items(input, g));
     items.extend(wait_note_item(input));

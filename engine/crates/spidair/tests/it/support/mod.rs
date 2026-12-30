@@ -6,7 +6,6 @@ pub(crate) mod external_provider;
 pub(crate) mod mock;
 pub(crate) mod pi;
 pub(crate) mod resume;
-pub(crate) mod session;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -50,8 +49,8 @@ fn inherited_var_names() -> Vec<std::ffi::OsString> {
 }
 
 /// The keys among `keys` that [`inherited_var_names`] takes (a prefix match: `SPIDAIR_` but not `SPIDAIRX`). The one
-/// `SPIDAIR_*` kept is `SPIDAIR_GLYPHS`: `.config/nextest.toml` pins it for every test (`pin-glyphs`), so a child keeps the
-/// glyph set the logo tests expect, not the one its terminal would pick.
+/// `SPIDAIR_*` kept is `SPIDAIR_GLYPHS`: `.config/nextest.toml` pins it for every test (`pin-glyphs`), so a child keeps
+/// the glyph set the logo tests expect, not the one its terminal would pick.
 fn inherited_among(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     keys.filter(|key| {
         let key = key.to_string_lossy();
@@ -63,36 +62,8 @@ fn inherited_among(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::f
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::process::Command;
 
-    use super::{IsolateState, MODELS_DEV, cut, inherited_among};
-
-    fn set<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
-        command
-            .get_envs()
-            .find(|(key, _)| *key == name)
-            .and_then(|(_, value)| value)
-    }
-
-    #[test]
-    fn a_child_asks_no_real_models_dev_and_keeps_the_address_the_test_set() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut plain = Command::new("true");
-        plain.isolate_state(scratch.path());
-        assert_eq!(set(&plain, MODELS_DEV), Some("off".as_ref()));
-        let mut own = Command::new("true");
-        own.env(MODELS_DEV, "http://127.0.0.1:1").isolate_state(scratch.path());
-        assert_eq!(set(&own, MODELS_DEV), Some("http://127.0.0.1:1".as_ref()));
-    }
-
-    #[test]
-    fn a_variable_the_test_set_itself_is_not_cut_off() {
-        let inherited = ["SPIDAIR_AGENT_DIR", "PI_X"].map(OsString::from).to_vec();
-        assert_eq!(
-            cut(inherited, |key| key == "SPIDAIR_AGENT_DIR"),
-            [OsString::from("PI_X")]
-        );
-    }
+    use super::inherited_among;
 
     #[test]
     fn a_child_is_cut_off_from_the_engine_and_herdr_variables_of_the_test_process() {
@@ -113,23 +84,10 @@ mod tests {
     }
 }
 
-/// Where the engine asks for the model list. Unset it is the real models.dev, so a child of a test gets `off`.
-const MODELS_DEV: &str = "SPIDAIR_MODELS_DEV_URL";
-
-/// The inherited variables a child does not get: all of [`inherited_var_names`], but not one the test set on the command
-/// itself (`own`), which a removal would take away again.
-fn cut(inherited: Vec<std::ffi::OsString>, own: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<std::ffi::OsString> {
-    inherited.into_iter().filter(|key| !own(key)).collect()
-}
-
 impl IsolateState for Command {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        let own = |command: &Self, key: &std::ffi::OsStr| command.get_envs().any(|(k, v)| k == key && v.is_some());
-        for key in cut(inherited_var_names(), |key| own(self, key)) {
+        for key in inherited_var_names() {
             self.env_remove(key);
-        }
-        if !own(self, MODELS_DEV.as_ref()) {
-            self.env(MODELS_DEV, "off");
         }
         let (state, runtime) = scratch_state_dirs(scratch);
         self.env("XDG_STATE_HOME", state).env("XDG_RUNTIME_DIR", runtime)
@@ -138,24 +96,18 @@ impl IsolateState for Command {
 
 impl IsolateState for tokio::process::Command {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        self.as_std_mut().isolate_state(scratch);
-        self
+        for key in inherited_var_names() {
+            self.env_remove(key);
+        }
+        let (state, runtime) = scratch_state_dirs(scratch);
+        self.env("XDG_STATE_HOME", state).env("XDG_RUNTIME_DIR", runtime)
     }
 }
 
 impl IsolateState for portable_pty::CommandBuilder {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        // The builder starts with the test process's environment: a value that differs from it is the test's own.
-        let own = |command: &Self, key: &std::ffi::OsStr| {
-            command
-                .get_env(key)
-                .is_some_and(|value| Some(value) != std::env::var_os(key).as_deref())
-        };
-        for key in cut(inherited_var_names(), |key| own(self, key)) {
+        for key in inherited_var_names() {
             self.env_remove(key);
-        }
-        if !own(self, MODELS_DEV.as_ref()) {
-            self.env(MODELS_DEV, "off");
         }
         let (state, runtime) = scratch_state_dirs(scratch);
         self.env("XDG_STATE_HOME", state);
@@ -379,18 +331,9 @@ impl Env {
 /// `agent_settled` event of an rpc run.
 fn collect_protocol_lines(out: impl Read, seen: &AtomicBool) -> String {
     let mut lines = String::new();
-    // A settle with a job still open (a `subagent` call returns at once) is not the end: its result starts another run.
-    let mut open_jobs = 0_u32;
     for line in BufReader::new(out).lines().map_while(Result::ok) {
-        match serde_json::from_str::<Value>(&line)
-            .ok()
-            .as_ref()
-            .and_then(|v| v["type"].as_str())
-        {
-            Some("job_started") => open_jobs += 1,
-            Some("job_finished") => open_jobs = open_jobs.saturating_sub(1),
-            Some("agent_settled") if open_jobs == 0 => seen.store(true, Ordering::SeqCst),
-            _ => {}
+        if line.contains("\"agent_settled\"") {
+            seen.store(true, Ordering::SeqCst);
         }
         lines.push_str(&line);
         lines.push('\n');
@@ -402,20 +345,6 @@ fn read_all(r: &mut impl Read) -> String {
     let mut s = String::new();
     let _ = r.read_to_string(&mut s);
     s
-}
-
-/// Sets a browser for `gemini_answer` in `agent_dir`. A gemini build offers that tool only when the browser it drives is there, so a
-/// test declares one and does not depend on Chrome being on the machine (a box without it, node00win, failed the web bundle
-/// test on 2026-12-08).
-#[expect(clippy::unwrap_used, reason = "test setup: a failure should fail the test loudly")]
-pub(crate) fn declare_browser(agent_dir: &Path) {
-    let browser = agent_dir.join("chromium-for-tests");
-    std::fs::write(&browser, "").unwrap();
-    std::fs::write(
-        agent_dir.join("spidair-local.json"),
-        json!({"browser": browser}).to_string(),
-    )
-    .unwrap();
 }
 
 /// The canonical absolute form of `path`, as Node reads a script path. On Windows `canonicalize` returns a verbatim
@@ -532,24 +461,17 @@ fn collect_named(dir: &Path, name: &str, found: &mut Vec<PathBuf>) {
 /// the top-level process printed, children included (each node is the JSON `RunNode`).
 fn tree_nodes(json_stream: &str) -> BTreeMap<String, Value> {
     let mut nodes = BTreeMap::new();
-    collect_nodes(&last_tree(json_stream), &mut nodes);
-    nodes
-}
-
-/// The run tree of the last subagent result in a `--mode json` stream: a spawn's receipt has none, its job's result
-/// carries it (`job_finished`), and an action (stop, budget) carries it in its tool result.
-fn last_tree(json_stream: &str) -> Value {
     let mut last = Value::Null;
     for line in json_stream.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let call_ended = event["type"] == "tool_execution_end" && event["toolName"] == "subagent";
-        if (call_ended || event["type"] == "job_finished") && !event["result"]["details"]["runs"].is_null() {
+        if event["type"] == "tool_execution_end" && event["toolName"] == "subagent" {
             last = event["result"]["details"]["runs"].clone();
         }
     }
-    last
+    collect_nodes(&last, &mut nodes);
+    nodes
 }
 
 fn collect_nodes(runs: &Value, nodes: &mut BTreeMap<String, Value>) {
@@ -580,7 +502,15 @@ pub(crate) fn statuses(json_stream: &str) -> BTreeMap<String, String> {
 /// The run tree of a `--mode json` stream as `RunNode`s: the `details.runs` of the last `subagent` tool result.
 #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 pub(crate) fn run_tree(json_stream: &str) -> Vec<RunNode> {
-    let last = last_tree(json_stream);
+    let mut last = Value::Null;
+    for line in json_stream.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if event["type"] == "tool_execution_end" && event["toolName"] == "subagent" {
+            last = event["result"]["details"]["runs"].clone();
+        }
+    }
     serde_json::from_value(if last.is_null() { json!([]) } else { last }).unwrap()
 }
 

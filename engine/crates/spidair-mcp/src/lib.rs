@@ -5,8 +5,6 @@
 //! The protocol and the stdio and streamable HTTP transports come from the `rmcp` SDK; this crate owns the config
 //! reader, the cache, the bundles, the OAuth token store and login, and the tool wrapper.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 pub mod auth;
 pub mod broker;
 pub mod broker_client;
@@ -15,7 +13,6 @@ pub mod bundle;
 mod cache;
 pub mod client;
 pub mod config;
-mod connection;
 pub mod error;
 mod platform;
 pub mod tool;

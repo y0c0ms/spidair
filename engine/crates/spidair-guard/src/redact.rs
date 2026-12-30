@@ -11,13 +11,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::encodings::{url_decoded, value_forms};
-use crate::gitleaks::{self, assigned_value};
-use crate::pem;
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex::{Captures, Regex};
 
@@ -28,8 +24,6 @@ const FILE_MAX: u64 = 1024 * 1024;
 /// How far back a known-value match looks for an open `[REDACTED:` marker.
 const MARKER_WINDOW: usize = 256;
 const MARKER: &str = "[REDACTED:";
-/// Dotenv templates hold placeholders, not credentials.
-const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
 
 /// Credential shapes: (label, regex). The first eight are secret-guard's, the rest come from pi-redact.
 /// A group named `v` marks the part to hide; without it the whole match is hidden.
@@ -67,12 +61,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("Firecrawl API Key", r"\bfc-[a-f0-9]{32}\b"),
     ("DigitalOcean Token", r"\bdop_v1_[a-f0-9]{64}\b"),
     ("Supabase Token", r"\bsbp_[a-f0-9]{40}\b"),
-    // Gitleaks has discord rules only for a keyword next to a hex, numeric or 32-character secret; a bot token (three
-    // dot-separated base64 parts) is not in its set, so it is a shape here.
-    (
-        "Discord Bot Token",
-        r"\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27}",
-    ),
     (
         "Connection String with Password",
         r"(?i)\b[a-z][a-z0-9+.-]*://[^:\s/?#@]*:[^@\s/?#]+@",
@@ -90,17 +78,8 @@ const SHAPES: &[(&str, &str)] = &[
 
 /// `Authorization: <scheme> <value>`; the value may already be a marker.
 const AUTH: &str = r#"(?i:(?:proxy-)?authorization)["']?[ \t]*:[ \t]*["']?(?P<scheme>(?i:basic|bearer|token|apikey))[ \t]+(?P<av>\[REDACTED:[^\[\]\r\n]+\]|[^\s"'`\\]+)"#;
-/// `<key ending in a secret word> = or : <value>`; quoted, a marker (plus tail), or a bare word. In JSON that is a string of other
-/// JSON the quotes are escaped: only the opening `\"` is matched, [`escaped_end`] finds the other one.
-const FIELD: &str = r#"(?P<fk>\b[A-Za-z0-9_-]*(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|passphrase|(?-i:[A-Z0-9]_(?:PASS|PWD))))\\*["']?[ \t]*[:=][ \t]*(?P<fv>\\+["']|"(?:[^"\\\r\n]|\\.)*"|"[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED:[^\[\]\r\n]+\][^\s"'`]*|[^\s"'`]+)"#;
-
-/// The labels of the values that are known by what stands before them.
-const FIELD_LABELS: [&str; 4] = [
-    "Authorization Credential",
-    "Bearer Token",
-    "Generic Password Field",
-    "AWS Secret Key",
-];
+/// `<key ending in a secret word> = or : <value>`; quoted, a marker (plus tail), or a bare word.
+const FIELD: &str = r#"(?P<fk>\b[A-Za-z0-9_-]*(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))["']?[ \t]*[:=][ \t]*(?P<fv>"[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED:[^\[\]\r\n]+\][^\s"'`]*|[^\s"'`]+)"#;
 
 /// The combined pattern and, per shape, the index of its whole-match group and of its `v` group; the shapes
 /// anchored at the start (to extend a field value that begins a longer credential); code-like values.
@@ -109,7 +88,6 @@ struct Rules {
     shapes: Vec<(usize, Option<usize>)>,
     shape_at: Regex,
     code: Regex,
-    code_word: Regex,
 }
 
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
@@ -129,19 +107,15 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         .map(|i| (group(format!("s{i}")).unwrap_or(0), group(format!("v{i}"))))
         .collect();
     #[expect(clippy::expect_used, reason = "constant patterns covered by the tests")]
-    let (shape_at, code, code_word) = (
+    let (shape_at, code) = (
         Regex::new(&shape_at).expect("shape patterns compile"),
-        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_]|::|[\[(<])|[a-z_]+![\[(])")
-            .expect("code pattern compiles"),
-        Regex::new(r"^(?:&(?:mut\s)?[A-Za-z_]+|[a-z]+(?:_[a-z]+)*)[,;)][,;)\]}]*$")
-            .expect("code word pattern compiles"),
+        Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_]|::|[\[(<])").expect("code pattern compiles"),
     );
     Rules {
         re,
         shapes,
         shape_at,
         code,
-        code_word,
     }
 });
 
@@ -189,15 +163,27 @@ impl Redactor {
     /// string leaves under a secret-named key. Missing, unreadable or oversized files are skipped.
     pub fn from_sources(env: impl IntoIterator<Item = (String, String)>, files: &[PathBuf]) -> Self {
         let mut known: Vec<(String, String)> = env.into_iter().filter(|(k, _)| secret_name(k)).collect();
-        known.extend(file_secrets(files));
+        for file in files {
+            file_entries(file, &mut known);
+        }
         Self::new(known)
     }
 
-    /// [`Redactor::from_sources`] with this process's environment and the credential files of the current directory and
-    /// of `$HOME` (see [`credential_files`]).
+    /// [`Redactor::from_sources`] with this process's environment and the files Node spidair reads:
+    /// `~/.omp/agent/.env`, `~/.npmrc`, `./.env`, `~/.config/spidair/agent/{auth,models}.json`.
     pub fn from_env() -> Self {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        Self::from_sources(env_pairs(), &credential_files(&cwd, &home_dir()))
+        let mut files = vec![PathBuf::from(".env")];
+        if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let rel = [
+                ".omp/agent/.env",
+                ".npmrc",
+                ".config/spidair/agent/auth.json",
+                ".config/spidair/agent/models.json",
+            ];
+            files.extend(rel.map(|r| Path::new(&h).join(r)));
+        }
+        let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        Self::from_sources(env, &files)
     }
 
     /// The text with every secret replaced by a `[REDACTED:<label>]` marker. Borrowed when nothing changed.
@@ -214,7 +200,7 @@ impl Redactor {
         };
         let (mut out, mut last) = (String::new(), 0);
         for m in ac.find_iter(text) {
-            if inside_marker(text, m.range(), names) {
+            if inside_marker(text, m.start()) {
                 continue;
             }
             out.push_str(&text[last..m.start()]);
@@ -229,11 +215,6 @@ impl Redactor {
 fn shapes_and_fields(text: &str) -> Cow<'_, str> {
     let (mut out, mut last) = (String::new(), 0);
     for (start, end, label) in hits(text) {
-        // `hits` are apart; a panic here would lose the whole tool result, so an overlap only loses its label.
-        if end <= last {
-            continue;
-        }
-        let start = start.max(last);
         if !is_marker(&text[start..end], label) {
             out.push_str(&text[last..start]);
             push_marker(&mut out, label);
@@ -263,34 +244,12 @@ fn hits(text: &str) -> Vec<(usize, usize, &'static str)> {
         match classify(rules, text, &c) {
             Ok(hit) => {
                 found.push(hit);
-                // A field hit may reach past its match (a longer credential begins at the value): what it covers is done.
-                pos = m.end().max(hit.1);
+                pos = m.end();
             }
             Err(resume) => pos = resume,
         }
     }
-    let with_bodies = combine(found, pem::key_body_hits(text));
-    let gitleaks = gitleaks::Gitleaks::get().hits(text);
-    let gitleaks = gitleaks
-        .into_iter()
-        .filter(|&(start, end, _)| !filler(assigned_value(&text[start..end])));
-    combine(with_bodies, gitleaks.collect())
-}
-
-/// `taken` (sorted, non-overlapping) plus each `extra` span that overlaps none of them. Earlier kinds win: the
-/// shapes and field rules keep their labels, then key bodies, then gitleaks rules. Sorted by start.
-fn combine(
-    mut taken: Vec<(usize, usize, &'static str)>,
-    mut extra: Vec<(usize, usize, &'static str)>,
-) -> Vec<(usize, usize, &'static str)> {
-    extra.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
-    for hit in extra {
-        if taken.iter().all(|&(s, e, _)| hit.1 <= s || hit.0 >= e) {
-            taken.push(hit);
-        }
-    }
-    taken.sort_by_key(|&(start, _, _)| start);
-    taken
+    found
 }
 
 /// A span that is already a marker with this label.
@@ -306,14 +265,6 @@ fn classify(rules: &Rules, text: &str, c: &Captures<'_>) -> Result<(usize, usize
             if placeholder(m.as_str()) {
                 return Err(m.start());
             }
-            // `postgres://{user}:{password}@{host}` is a template; what stands in it is looked at once more.
-            if let Some(url) = m.as_str().strip_suffix('@')
-                && let Some(host) = url.find("//")
-                && let Some((_, password)) = url[host..].split_once(':')
-                && (filler(password) || format_slot(password))
-            {
-                return Err(m.start() + host);
-            }
             return Ok((m.start(), m.end(), SHAPES[i].0));
         }
     }
@@ -327,29 +278,16 @@ fn classify(rules: &Rules, text: &str, c: &Captures<'_>) -> Result<(usize, usize
     let (Some(key), Some(v)) = (c.name("fk"), c.name("fv")) else {
         return Err(c.get(0).map_or(0, |m| m.end()));
     };
-    let escaped = v.as_str().starts_with('\\') && v.as_str().ends_with(['"', '\'']);
-    let quoted = escaped || (v.len() >= 2 && v.as_str().starts_with(['"', '\'']));
-    let (start, end) = if escaped {
-        (v.end(), v.end() + escaped_end(&text[v.end()..], v.as_str()))
-    } else {
-        (v.start() + usize::from(quoted), v.end() - usize::from(quoted))
-    };
+    let quoted = usize::from(v.len() >= 2 && v.as_str().starts_with(['"', '\'']));
+    let (start, end) = (v.start() + quoted, v.end() - quoted);
     let value = &text[start..end];
-    // A marker, a shell reference or a placeholder is not a value: leave the text as written. Nor is what follows a path
-    // separator (`Token::new()`): 77 % of all markers were Rust paths.
-    let path = value.starts_with(':') && text[..start].ends_with(':');
-    if placeholder(value) || format_slot(value) || path || not_a_secret_key(key.as_str()) {
+    // A marker, a shell reference or a placeholder is not a value: leave the text as written.
+    if placeholder(value) {
         return Err(v.start());
     }
     // A credential that starts here and runs past the value (a PEM block, `SG.x.y`) is hidden whole.
     let shape_end = rules.shape_at.find(&text[start..]).map(|m| start + m.end());
-    // What stands in quotes is a text, however much it looks like code: `"Summer.Holiday2024"` is no method call.
-    let code = if quoted {
-        own_name(key.as_str(), value)
-    } else {
-        rules.code.is_match(value) || code_word(rules, key.as_str(), value)
-    };
-    let literal = shape_end.is_some() || (value.len() >= MIN_VALUE_LENGTH && !code);
+    let literal = shape_end.is_some() || (value.len() >= MIN_VALUE_LENGTH && !rules.code.is_match(value));
     if !literal {
         return Err(v.start());
     }
@@ -369,91 +307,6 @@ fn classify(rules: &Rules, text: &str, c: &Captures<'_>) -> Result<(usize, usize
     Ok((start, end, label))
 }
 
-/// A key that ends in a secret word and names no secret: a rate (`KV_BYTES_PER_TOKEN`), sudo's `NOPASSWD:` tag.
-fn not_a_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    key.ends_with("PER_TOKEN") || key == "NOPASSWD"
-}
-
-/// A value that is a word of source code, by its closing punctuation: a reference (`token: &Secret)`), or a plain name that
-/// is made of words (`token = next_token;`) or repeats the key's (`password=password,`). Without that punctuation, or with a
-/// digit, it may be a password: it is hidden.
-fn code_word(rules: &Rules, key: &str, value: &str) -> bool {
-    let word = value.trim_end_matches([',', ';', ')', ']', '}']);
-    let named = word.starts_with('&') || word.contains('_') || key.to_ascii_lowercase().ends_with(word);
-    named && rules.code_word.is_match(value)
-}
-
-/// The name of a field and not its value: `"access_token": "response.access_token"`. Only words, and the last one is the key.
-fn own_name(key: &str, value: &str) -> bool {
-    let words = value
-        .bytes()
-        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'.' | b'_'));
-    words
-        && value
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| !last.is_empty() && key.to_ascii_lowercase().ends_with(&last.to_ascii_lowercase()))
-}
-
-/// A slot of a format string or a template: `{password}`, `{}`, `{{token}}`, `{token:?}`. A digit or a capital may be a password.
-fn format_slot(value: &str) -> bool {
-    let value = value.trim_end_matches([',', ';', ')', ']']);
-    value
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .is_some_and(|name| {
-            name.bytes()
-                .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b':' | b'?' | b'#' | b'{' | b'}'))
-        })
-}
-
-/// Where the value behind the escaped quote `open` (`\"`, `\\\"`) ends: before the first quote with as many backslashes, or
-/// with one more (the end of the string around it); a quote inside the value has at least two more. Else at the end of the line.
-fn escaped_end(rest: &str, open: &str) -> usize {
-    let mut slashes = 0;
-    for (at, c) in rest.char_indices() {
-        match c {
-            '\\' => slashes += 1,
-            '\r' | '\n' => return at,
-            c if open.ends_with(c) && slashes <= open.len() => return at - slashes,
-            _ => slashes = 0,
-        }
-    }
-    rest.len()
-}
-
-/// A gitleaks match whose value is only a shell reference or a run of filler (`$TOKEN`, `${TOKEN}`, `${TOKEN:-x}`, `$(cmd)`,
-/// `xxxxxxxx`, `********`). The whole value must be the reference: a `$` that starts a secret (`$rd~...`, a bcrypt hash
-/// `$2a$10$...`) is a value. Narrower than [`placeholder`]: a value that starts with `%`, `<` or a backtick may be a real
-/// secret, and gitleaks' own allowlists already drop the templates.
-fn filler(value: &str) -> bool {
-    shell_reference(value)
-        || (value.len() >= 3 && (value.bytes().all(|b| b == b'x') || value.bytes().all(|b| b == b'*')))
-}
-
-/// `$NAME`, `${NAME}`, `${NAME:-...}` or `$(...)`, with nothing else after the `$`.
-fn shell_reference(value: &str) -> bool {
-    if let Some(inner) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        let name_len = inner
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        let (name, rest) = inner.split_at(name_len);
-        return is_name(name) && (rest.is_empty() || rest.starts_with(":-"));
-    }
-    if let Some(command) = value.strip_prefix("$(") {
-        return command.ends_with(')');
-    }
-    value.strip_prefix('$').is_some_and(is_name)
-}
-
-/// A shell variable name: `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_name(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 /// `$NAME`, `${...}` and `$(...)` stand for a value; so does any other shell reference or obvious placeholder:
 /// `` `cmd` ``, `<token>`, `%NAME%`, a run of `x` or `*`, and a marker this pass already wrote. None of them is a
 /// secret, and redacting one would rewrite the command that holds it (`Bearer $(secret get NAME)` would lose `$(`).
@@ -467,30 +320,13 @@ fn placeholder(value: &str) -> bool {
         || (value.len() >= 3 && (value.bytes().all(|b| b == b'x') || value.bytes().all(|b| b == b'*')))
 }
 
-/// Whether the match at `at` is a part of a marker's label. Only of a label that this redactor writes: any other text between
-/// `[REDACTED:` and `]` may have been put there to show the value.
-fn inside_marker(text: &str, at: Range<usize>, names: &[String]) -> bool {
-    let mut from = at.start.saturating_sub(MARKER_WINDOW);
+fn inside_marker(text: &str, at: usize) -> bool {
+    let mut from = at.saturating_sub(MARKER_WINDOW);
     while !text.is_char_boundary(from) {
         from += 1;
     }
-    let Some(open) = text[from..at.start].rfind(MARKER) else {
-        return false;
-    };
-    let label = from + open + MARKER.len();
-    let close = text.as_bytes()[label..]
-        .iter()
-        .take(MARKER_WINDOW)
-        .position(|&b| b == b']');
-    close.is_some_and(|close| at.end <= label + close && is_label(&text[label..label + close], names))
-}
-
-/// A label that a marker of this redactor can have.
-fn is_label(label: &str, names: &[String]) -> bool {
-    names.iter().any(|name| name == label)
-        || SHAPES.iter().any(|(shape, _)| *shape == label)
-        || FIELD_LABELS.contains(&label)
-        || gitleaks::Gitleaks::get().has_rule(label)
+    let before = &text[from..at];
+    before.rfind(MARKER).is_some_and(|i| !before[i..].contains(']'))
 }
 
 fn push_marker(out: &mut String, label: &str) {
@@ -508,153 +344,34 @@ fn finish(text: &str, mut out: String, last: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// The value as written, in base64 (standard and URL-safe), URL-encoded and JSON-escaped.
+fn value_forms(value: &str) -> Vec<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let mut forms = vec![value.to_owned(), STANDARD.encode(value), URL_SAFE_NO_PAD.encode(value)];
+    let mut url = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            let hex = |n: u8| char::from(b"0123456789ABCDEF"[usize::from(n)]);
+            url.extend(['%', hex(b >> 4), hex(b & 15)]);
+        }
+    }
+    forms.push(url);
+    if let Ok(json) = serde_json::to_string(value) {
+        forms.push(json[1..json.len() - 1].to_owned());
+    }
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
 fn secret_name(name: &str) -> bool {
-    // An author is not an authorization (`GIT_AUTHOR_NAME`, `XAUTHORITY`).
-    let up = name
-        .to_ascii_uppercase()
-        .replace("AUTHORIZATION", "AUTH")
-        .replace("AUTHOR", "");
-    // `DB_PASS`, `MYSQL_PWD`: only as the last part, so not `BYPASS`, `COMPASS_HOME` or the shell's own `PWD`, `OLDPWD`.
-    let last = up.rsplit(['_', '-', '.']).next().unwrap_or_default();
-    if last == "PASS" || (last == "PWD" && up.len() > last.len()) {
-        return true;
-    }
-    [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "PASSPHRASE",
-        "CREDENTIAL",
-        "AUTH",
-    ]
-    .iter()
-    .any(|w| up.contains(w))
-}
-
-/// The process's environment as `(name, value)`, the entries that are not valid Unicode left out.
-pub fn env_pairs() -> Vec<(String, String)> {
-    std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect()
-}
-
-/// The secret environment entries (see [`secret_name`]) as `(name, value)`.
-pub fn env_secrets() -> Vec<(String, String)> {
-    env_pairs().into_iter().filter(|(k, _)| secret_name(k)).collect()
-}
-
-/// `$HOME` (or `%USERPROFILE%`); empty when neither is set.
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(PathBuf::new, PathBuf::from)
-}
-
-/// The secret `(name, value)` entries of every file in `files`; see [`file_entries`].
-pub fn file_secrets(files: &[PathBuf]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for file in files {
-        file_entries(file, &mut out);
-    }
-    out
-}
-
-/// The credential files of a session in `cwd` under `home`: `.env*` files in `cwd` and in its parents up to the repo
-/// root (the first directory holding `.git`; only `cwd` when there is none), minus templates (`.env.example`), then the
-/// files the Node spidair reads from `home` (none when `home` is empty). Missing files are skipped when read.
-pub fn credential_files(cwd: &Path, home: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for dir in cwd.ancestors() {
-        dirs.push(dir);
-        if dir.join(".git").exists() {
-            break;
-        }
-    }
-    if !dirs.last().is_some_and(|d| d.join(".git").exists()) {
-        dirs = vec![cwd];
-    }
-    let mut files = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(".env") && !TEMPLATES.contains(&name.as_ref()) {
-                files.push(entry.path());
-            }
-        }
-    }
-    files.sort();
-    if !home.as_os_str().is_empty() {
-        files.extend(
-            [
-                ".omp/agent/.env",
-                ".npmrc",
-                ".config/spidair/agent/auth.json",
-                ".config/spidair/agent/models.json",
-            ]
-            .map(|r| home.join(r)),
-        );
-    }
-    files
-}
-
-/// The credential file names of a referenced directory, besides its `.env*` files (see [`referenced_credential_files`]).
-const CREDENTIAL_NAMES: [&str; 6] = [
-    ".npmrc",
-    ".pypirc",
-    ".netrc",
-    ".git-credentials",
-    "credentials",
-    "credentials.json",
-];
-
-/// The credential files of the directories a tool call names (see `referenced_dirs`): the `.env*` files, minus
-/// templates, and the [`CREDENTIAL_NAMES`] files of each directory and of its parents up to the nearest repo root (a
-/// directory with `.git`) or `home`, both included. A directory with neither above it is read alone. Missing files are
-/// skipped when read.
-pub fn referenced_credential_files(dirs: &[PathBuf], home: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = dirs
+    let up = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"]
         .iter()
-        .flat_map(|dir| scope(dir, home))
-        .flat_map(credential_names_in)
-        .collect();
-    files.sort();
-    files.dedup();
-    files
-}
-
-/// `dir`, then its parents up to and including the nearest repo root or `home`. Without one, only `dir`.
-fn scope<'a>(dir: &'a Path, home: &Path) -> Vec<&'a Path> {
-    let mut up = Vec::new();
-    for ancestor in dir.ancestors() {
-        up.push(ancestor);
-        if ancestor.join(".git").exists() || (!home.as_os_str().is_empty() && ancestor == home) {
-            return up;
-        }
-    }
-    vec![dir]
-}
-
-/// The `.env*` files (minus templates) and the [`CREDENTIAL_NAMES`] files directly in `dir`.
-fn credential_names_in(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name.starts_with(".env") && !TEMPLATES.contains(&name.as_ref()))
-                || CREDENTIAL_NAMES.contains(&name.as_ref())
-        })
-        .map(|entry| entry.path())
-        .collect()
+        .any(|w| up.contains(w))
 }
 
 /// Secret entries of one dotenv-style or JSON file, appended to `out`.
@@ -669,80 +386,22 @@ fn file_entries(file: &Path, out: &mut Vec<(String, String)>) {
         let base = file.file_name().unwrap_or_default().to_string_lossy();
         return json_entries(&json, &format!("{base}:"), false, out);
     }
-    match file.file_name().and_then(|name| name.to_str()) {
-        Some(".netrc") => return netrc_entries(&text, out),
-        Some(".git-credentials") => return git_credential_entries(&text, out),
-        _ => {}
-    }
     for line in text.lines() {
         let line = line.trim();
         let line = line.strip_prefix("export ").map_or(line, str::trim_start);
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        if key.starts_with(['#', ';']) || !secret_name(key) {
-            continue;
-        }
-        for value in assigned_values(value.trim()) {
-            if value.len() >= MIN_VALUE_LENGTH {
-                out.push((key.to_owned(), value.to_owned()));
+        let (key, mut value) = (key.trim(), value.trim());
+        for q in ['"', '\''] {
+            if value.len() >= 2 && value.starts_with(q) && value.ends_with(q) {
+                value = &value[1..value.len() - 1];
             }
         }
-    }
-}
-
-/// `machine <host> login <user> password <password>`, on one line or on several.
-fn netrc_entries(text: &str, out: &mut Vec<(String, String)>) {
-    let mut words = text.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "password"
-            && let Some(value) = words.next()
-            && value.len() >= MIN_VALUE_LENGTH
-        {
-            out.push((".netrc:password".to_owned(), value.trim_matches('"').to_owned()));
+        if !key.starts_with(['#', ';']) && secret_name(key) && value.len() >= MIN_VALUE_LENGTH {
+            out.push((key.to_owned(), value.to_owned()));
         }
     }
-}
-
-/// `https://<user>:<password>@<host>`, one on a line, with what is special in a URL as `%40`: the value is known both ways.
-/// GitHub also takes the token as the user.
-fn git_credential_entries(text: &str, out: &mut Vec<(String, String)>) {
-    for line in text.lines() {
-        let login = line
-            .split_once("://")
-            .and_then(|(_, rest)| rest.rsplit_once('@'))
-            .and_then(|(login, _)| login.split_once(':'));
-        let Some((user, password)) = login else {
-            continue;
-        };
-        let value = if password == "x-oauth-basic" { user } else { password };
-        for value in [value.to_owned(), url_decoded(value)] {
-            if value.len() >= MIN_VALUE_LENGTH && !out.iter().any(|(_, known)| *known == value) {
-                out.push((".git-credentials:password".to_owned(), value));
-            }
-        }
-    }
-}
-
-/// What a program may read from the right side of a dotenv line: the value without its quotes and without a comment after
-/// it. The programs do not agree about ` #` inside a value, so the whole text is one of the answers too.
-fn assigned_values(text: &str) -> Vec<&str> {
-    let quote = text.chars().next().filter(|q| matches!(q, '"' | '\''));
-    let whole = quote.and_then(|q| text[1..].strip_suffix(q)).unwrap_or(text);
-    let cut = match quote {
-        Some(q) => text[1..]
-            .match_indices(q)
-            .find(|&(at, _)| !text[1..][..at].ends_with('\\'))
-            .map(|(at, _)| &text[1..][..at]),
-        None => text
-            .match_indices('#')
-            .find(|&(at, _)| text[..at].ends_with([' ', '\t']))
-            .map(|(at, _)| text[..at].trim_end()),
-    };
-    let mut values = vec![whole];
-    values.extend(cut.filter(|&cut| cut != whole));
-    values
 }
 
 /// String leaves under a secret-named key. Env-var references (`OPENAI_API_KEY`) and `!command` resolvers are
@@ -765,11 +424,8 @@ fn json_entries(value: &serde_json::Value, path: &str, secret: bool, out: &mut V
             }
         }
         serde_json::Value::Object(map) => {
-            // An OAuth login: `{"type": "oauth", "access": "...", "refresh": "...", "expires": n}`.
-            let oauth = map.contains_key("refresh") || map.get("type").is_some_and(|t| t == "oauth");
             for (k, v) in map {
-                let token = oauth && matches!(k.as_str(), "access" | "refresh");
-                json_entries(v, &format!("{path}{sep}{k}"), secret || token || secret_name(k), out);
+                json_entries(v, &format!("{path}{sep}{k}"), secret || secret_name(k), out);
             }
         }
         _ => {}
@@ -1051,8 +707,11 @@ mod tests {
         assert!(matches!(r.redact("abc"), Cow::Borrowed(_)));
         let forms = value_forms(&quoted);
         assert!(forms.contains(&"cGEic3MvdzByZCt4".to_owned()), "base64");
-        assert!(forms.contains(&"pa%22ss%2Fw0rd%2Bx".to_owned()), "url-encoded");
-        assert!(forms.contains(&"pa\\\"ss/w0rd+x".to_owned()), "json-escaped");
+        assert_eq!(
+            forms.len(),
+            4,
+            "raw, base64 (std = url-safe here), url-encoded, json-escaped"
+        );
         for form in forms {
             assert_eq!(r.redact(&format!("<{form}>")), "<[REDACTED:QUOTED]>", "{form}");
         }
@@ -1118,7 +777,7 @@ mod tests {
         let file = dir.path().join("auth.json");
         std::fs::write(
             &file,
-            r#"{"password":"PCUNOK1BDCTPC","api_key":"OPENAI_API_KEY","token":"lower_case_suffix_KEY"}"#, // gitleaks:allow (fake test values: a credential file the guard learns from)
+            r#"{"password":"PCUNOK1BDCTPC","api_key":"OPENAI_API_KEY","token":"lower_case_suffix_KEY"}"#,
         )
         .unwrap();
         let r = Redactor::from_sources([], &[file]);
@@ -1213,63 +872,6 @@ mod tests {
         );
     }
 
-    // A `$` starts a secret unless the whole value is a shell reference. These values are hidden by the gitleaks layer
-    // alone: the field rule does not match the `<add key=... value=...>` form.
-    #[test]
-    fn dollar_prefixed_secret_after_a_key_is_hidden() {
-        let r = Redactor::new([]);
-        let secret = "$rd~hk1hQ7zPq2LmX9vB";
-        let text = format!("<add key=\"password\" value=\"{secret}\"/>");
-        assert!(!r.redact(&text).contains(secret), "{text}");
-    }
-
-    #[test]
-    fn bcrypt_hash_after_a_key_is_hidden() {
-        let r = Redactor::new([]);
-        let hash = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
-        for text in [
-            format!("password={hash}"),
-            format!("<add key=\"password\" value=\"{hash}\"/>"),
-        ] {
-            assert!(!r.redact(&text).contains(hash), "{text}");
-        }
-    }
-
-    #[test]
-    fn filler_is_a_whole_shell_reference_or_a_run() {
-        for value in [
-            "$TOKEN",
-            "${TOKEN}",
-            "${TOKEN:-x}",
-            "$(pass show x)",
-            "$_x1",
-            "xxxxxxxx",
-            "********",
-        ] {
-            assert!(filler(value), "{value}");
-        }
-        for value in [
-            "$rd~hk1hQ7zPq2LmX9vB",
-            "$2a$10$N9qo8uLOick",
-            "$1abc",
-            "${TOKEN",
-            "${TOKEN}x",
-            "$(pass show x",
-            "$",
-            "${}",
-        ] {
-            assert!(!filler(value), "{value}");
-        }
-    }
-
-    #[test]
-    fn shell_references_stay_as_written() {
-        let r = Redactor::new([]);
-        for text in ["password=$DB_PASS", "password=${TOKEN}"] {
-            assert!(matches!(r.redact(text), Cow::Borrowed(_)), "{text}");
-        }
-    }
-
     #[test]
     fn url_and_json_forms_of_a_known_value_are_redacted() {
         let r = Redactor::new([
@@ -1291,368 +893,10 @@ mod tests {
 
     #[test]
     fn from_env_builds_and_leaves_clean_text_borrowed() {
-        // The environment and the current directory belong to the process, so the check runs in a child of this binary.
-        if std::env::var_os("SPIDAIR_FROM_ENV_CHILD").is_some() {
-            let r = Redactor::from_env();
-            assert!(matches!(r.redact("nothing to hide here"), Cow::Borrowed(_)));
-            assert_eq!(
-                r.redact("got fake-env-value-123 and fake-file-value-456"),
-                "got [REDACTED:FAKE_SERVICE_API_KEY] and [REDACTED:FAKE_FILE_API_KEY]"
-            );
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let entry = ["FAKE_FILE_API_KEY", "fake-file-value-456"].join("=");
-        std::fs::write(dir.path().join(".env"), entry).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "redact::tests::from_env_builds_and_leaves_clean_text_borrowed",
-            ])
-            .env("SPIDAIR_FROM_ENV_CHILD", "1")
-            .env("FAKE_SERVICE_API_KEY", "fake-env-value-123")
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && text.contains("1 passed"), "{text}");
-    }
-
-    /// 77 % of the markers in the operator's sessions were Rust paths, and 16 edits wrote a marker into a file.
-    #[test]
-    fn source_code_is_not_redacted() {
-        let r = Redactor::from_sources([("GIT_AUTHOR_NAME".to_owned(), "Ada Example Lovelace".to_owned())], &[]);
-        let key = |head: &str, tail: &str| format!("{head}{tail}");
-        for text in [
-            key("out.push(Line::styled(\"x\", theme.fg(Tok", "en::LeftParen)));"),
-            key("let seen = secr", "et::Seen::default();"),
-            key("tok", "en = next_token;"),
-            key("connect(pass", "word=password, host=x)"),
-            key("api_", "key: &str,"),
-            key("format!(\"API_TOK", "EN={}\", value)"),
-            key("fn set_bearer(req: &mut HttpRequest, tok", "en: &Secret) -> bool {"),
-            key("CancelTok", "en::new()).await;"),
-            key("KV_BYTES_PER_TOK", "EN = 123456789.5"),
-            key("%wheel ALL=(ALL) NOPASS", "WD: /usr/bin/systemctl"),
-            key("let tok", "en = format!(\"{a}{b}\");"),
-            key("let tok", "en = vec![one, two];"),
-            key("format!(\"pass", "word={password}\")"),
-            key("api_tok", "en: {{ api_token }}"),
-            key("tok", "en=\"{access_token}\""),
-            key("format!(\"postgres://{user}:", "{password}@{host}/x\")"),
-            key("psql postgres://app:", "$DB_LOGIN@db/x"),
-            key("\"access_tok", "en\": \"response.access_token\","),
-            "Copyright Ada Example Lovelace".to_owned(),
-        ] {
-            assert_eq!(r.redact(&text), text);
-        }
-    }
-
-    /// The other side of `source_code_is_not_redacted`: what may be a password is still hidden.
-    #[test]
-    fn a_word_that_may_be_a_password_is_still_hidden() {
-        let r = Redactor::new([]);
-        let pass = |rest: &str| format!("pass{}{rest}", "word");
-        for text in [
-            pass(": correcthorse"),
-            pass(":correct-horse9"),
-            pass("=:correct-horse9"),
-            pass(": correcthorse, user: x"),
-            pass("=correct_horse"),
-            pass("=correct-horse9;"),
-            pass(" = summer_2026;"),
-            pass("=\"correct_horse\","),
-        ] {
-            assert!(r.redact(&text).contains("[REDACTED:Generic"), "{text}");
-        }
-    }
-
-    #[test]
-    fn a_token_beside_the_slot_of_a_connection_string_is_hidden() {
-        let r = Redactor::new([]);
-        let url = |user: &str| format!("x https://{user}:{{password}}@git.example/x");
-        assert_eq!(
-            r.redact(&url(&fill("ghp_", 36, ALNUM))),
-            url("[REDACTED:github-token-pattern]")
-        );
-        assert_eq!(r.redact(&url("me")), url("me"));
-    }
-
-    #[test]
-    fn a_quoted_password_that_looks_like_code_is_hidden() {
-        let r = Redactor::new([]);
-        for (value, tail) in [
-            ("correct.horse-battery", ","),
-            ("Summer.Holiday2024", ""),
-            ("hunter(2)hunter2", ";"),
-            ("correct.horse", ""),
-            ("std::horse", ""),
-            ("{Hunter22}", ""),
-        ] {
-            for quote in ['"', '\''] {
-                let line = |shown: &str| format!("pass{}: {quote}{shown}{quote}{tail}", "word");
-                assert_eq!(
-                    r.redact(&line(value)),
-                    line("[REDACTED:Generic Password Field]"),
-                    "{value}"
-                );
-            }
-        }
-        // A quote inside the value does not end it.
-        let line = format!("{{\"pass{}\": \"ab\\\"cdefgh\", \"n\": 1}}", "word");
-        let hidden = format!(
-            "{{\"pass{}\": \"[REDACTED:Generic Password Field]\", \"n\": 1}}",
-            "word"
-        );
-        assert_eq!(r.redact(&line), hidden);
-        // What follows a path in single quotes is no part of it.
-        let path = format!("tok{}='C:\\new\\' other=\"x\"", "en");
-        assert!(r.redact(&path).ends_with("' other=\"x\""), "{}", r.redact(&path));
-    }
-
-    /// API logs, `docker inspect` and session files hold JSON as a string of other JSON, up to two levels deep here.
-    #[test]
-    fn a_field_inside_escaped_json_is_hidden() {
-        let r = Redactor::new([]);
-        let value = fill("v", 11, ALNUM);
-        let marker = "[REDACTED:Generic Password Field]";
-        for open in ["\\\"", "\\\\\\\""] {
-            for (head, sep) in [("pass", ": "), ("pass", ":"), ("pass", "=")] {
-                let line =
-                    |shown: &str| format!("\"{{{open}{head}word{open}{sep}{open}{shown}{open}, {open}n{open}: 1}}\"");
-                assert_eq!(r.redact(&line(&value)), line(marker));
-            }
-        }
-        // A quote inside the value has more backslashes, and a value that is cut off is hidden to the end of its line.
-        let line = |shown: &str| format!("{{\\\"pass{}\\\": \\\"{shown}\\\"}}", "word");
-        assert_eq!(r.redact(&line("abcd\\\\\\\"efgh-1")), line(marker));
-        let cut = format!("pass{}=\\\"{value}\nnext line", "word");
-        assert_eq!(r.redact(&cut), format!("pass{}=\\\"{marker}\nnext line", "word"));
-        // Cut off by the end of the string around it: what follows that is shown.
-        let outer = |shown: &str| format!("\"pass{}=\\\"{shown}\\\\\" and more", "word");
-        assert_eq!(r.redact(&outer(&value)), outer(marker));
-        // The other quote does not end it either, and an empty value is none.
-        assert_eq!(r.redact(&line("it's-a-secret")), line(marker));
-        for text in [line(""), line("$TOKEN"), line("short")] {
-            assert_eq!(r.redact(&text), text);
-        }
-    }
-
-    /// Text that prints `[REDACTED:` around a secret does not show it.
-    #[test]
-    fn only_a_marker_of_ours_keeps_a_known_value() {
-        let known = [
-            ("DEPLOY".to_owned(), SECRET.to_owned()),
-            ("PW".to_owned(), "Password".to_owned()),
-        ];
-        let r = Redactor::new(known);
-        for text in [
-            format!("[REDACTED: \n{SECRET}"),
-            format!("[REDACTED:{SECRET}]"),
-            format!("[REDACTED:DEPLOY {SECRET}]"),
-            format!("[REDACTED:DEPLOY{SECRET}"),
-            format!("[REDACTED:DEPLOY]{SECRET}]"),
-        ] {
-            let shown = r.redact(&text);
-            assert!(
-                !shown.contains(SECRET) && shown.contains("[REDACTED:DEPLOY]"),
-                "{text}: {shown}"
-            );
-        }
-        // A known value that is a word of a label leaves the label whole.
-        for label in ["Generic Password Field", "Connection String with Password"] {
-            let marker = format!("x [REDACTED:{label}] y");
-            assert_eq!(r.redact(&marker), marker);
-        }
-        assert_eq!(
-            r.redact("Password [REDACTED:Generic Password Field]"),
-            "[REDACTED:PW] [REDACTED:Generic Password Field]"
-        );
-        let rule = Redactor::new([("KEY".to_owned(), "generic-api".to_owned())]);
-        assert_eq!(rule.redact("[REDACTED:generic-api-key]"), "[REDACTED:generic-api-key]");
-        let named = Redactor::new([("MY_DEPLOYMENT".to_owned(), "DEPLOYMENT".to_owned())]);
-        assert_eq!(
-            named.redact("DEPLOYMENT [REDACTED:MY_DEPLOYMENT]"),
-            "[REDACTED:MY_DEPLOYMENT] [REDACTED:MY_DEPLOYMENT]"
-        );
-    }
-
-    #[test]
-    fn the_logins_of_netrc_and_git_credentials_are_known() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = |name: &str, text: String| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            file_secrets(&[path])
-        };
-        let entry = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-        let (one, two) = (fill("n1-", 9, ALNUM), fill("n2-", 9, ALNUM));
-        assert_eq!(
-            file(
-                ".netrc",
-                format!(
-                    "machine a login me password {one}\nmachine b\n  login you\n  password \"{two}\"\nmachine c password short\n"
-                )
-            ),
-            [entry(".netrc:password", &one), entry(".netrc:password", &two)]
-        );
-        let token = fill("t-", 12, ALNUM);
-        let url = |login: String| format!("https://{login}@git.example\n");
-        assert_eq!(
-            file(
-                ".git-credentials",
-                [
-                    url(format!("me:{one}")),
-                    url("me:p%40ss%2Fword%".to_owned()),
-                    url(format!("{token}:x-oauth-basic")),
-                    url("only-a-user".to_owned())
-                ]
-                .concat()
-            ),
-            [&one, "p%40ss%2Fword%", "p@ss/word%", &token].map(|value| entry(".git-credentials:password", value))
-        );
-    }
-
-    /// A field value that stops at a space can begin a longer credential; the scan then went on inside the hit, and the
-    /// second hit made `redact` slice backwards: the tool result was lost, and a background job never ended.
-    #[test]
-    fn a_second_credential_inside_a_hit_does_not_panic() {
-        let r = Redactor::new([]);
-        let header = |value: &str| format!("X-Auth-Tok{}: {} {value}", "en", "Bearer");
-        let marked = format!("X-Auth-Tok{}: [REDACTED:Generic Password Field]", "en");
-        assert_eq!(r.redact(&header(&jwt())), marked);
-        assert_eq!(r.redact(&header(&fill("ghp_", 36, ALNUM))), marked);
-        let open = pem().replace("\n-----END RSA PRIVATE KEY-----", "");
-        let listing = format!("private_{}: {open}\nNAME_TOK{}={}", "key", "EN", fill("v", 20, ALNUM));
-        assert!(!r.redact(&listing).contains("MIIfake"));
-    }
-
-    /// Every pair of credential shapes, the first after each kind of field: the hits never overlap.
-    #[test]
-    fn hits_are_apart_and_in_order() {
-        let samples = shape_samples();
-        for key in [
-            "",
-            "X-Auth-Token: ",
-            "X-Auth-Token: Bearer ",
-            "private_key: ",
-            "Authorization: Bearer ",
-        ] {
-            let pairs = samples
-                .iter()
-                .flat_map(|first| samples.iter().map(move |second| (first, second)));
-            for ((first_label, first), (second_label, second)) in pairs {
-                let found = hits(&format!("{key}{first} {second}\n"));
-                let apart = found.windows(2).all(|pair| pair[0].1 <= pair[1].0);
-                assert!(apart, "{key}{first_label}, {second_label}");
-            }
-        }
-    }
-
-    #[test]
-    fn oauth_tokens_of_a_login_are_known_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let auth = dir.path().join("auth.json");
-        let (access, refresh) = (fill("ya", 30, "xyzw"), fill("1//0", 30, "pqrs"));
-        let json = serde_json::json!({
-            "google-antigravity": {"type": "oauth", "access": access, "refresh": refresh, "expires": 1},
-            "notes": {"access": "public-read-only"},
-        });
-        std::fs::write(&auth, json.to_string()).unwrap();
-        let r = Redactor::from_sources([], &[auth]);
-        assert_eq!(
-            r.redact(&format!("{access} {refresh} public-read-only")),
-            "[REDACTED:auth.json:google-antigravity.access] [REDACTED:auth.json:google-antigravity.refresh] public-read-only"
-        );
-    }
-
-    /// A login is told by its type or by its refresh entry: some programs write only one of them.
-    #[test]
-    fn a_login_is_known_by_its_type_or_its_refresh_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let auth = dir.path().join("auth.json");
-        let value = |n: usize| fill("ya", 30, ["abcd", "efgh", "ijkm", "nopq"][n - 1]);
-        let json = serde_json::json!({
-            "a": {"type": "oauth", "access": value(1)},
-            "b": {"refresh": value(2), "access": value(3)},
-            "c": {"type": "api_key", "access": value(4)},
-        });
-        std::fs::write(&auth, json.to_string()).unwrap();
-        let r = Redactor::from_sources([], &[auth]);
-        for n in 1..=3 {
-            assert!(
-                r.redact(&format!("- {} -", value(n))).contains("[REDACTED:auth.json:"),
-                "{n}"
-            );
-        }
-        let open = format!("- {} -", value(4));
-        assert_eq!(r.redact(&open), open, "no login");
-    }
-
-    #[test]
-    fn a_dotenv_value_is_known_without_its_comment() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".env");
-        let lines = [
-            ("A", "summer-holiday-1 # prod"),
-            ("B", "\"winter-holiday-2\" # \"prod\""),
-            ("C", "'autumn-holiday-3'\t# prod"),
-            ("D", "spring#holiday-4"),
-            ("E", "\"es\\\"caped-5\" # x"),
-            ("F", "with-a #hash-6"),
-        ];
-        let (mut text, name) = (String::new(), PW.to_uppercase());
-        for (k, v) in lines {
-            writeln!(text, "{k}_{name}={v}").unwrap();
-        }
-        std::fs::write(&file, text).unwrap();
-        let r = Redactor::from_sources([], &[file]);
-        for bare in [
-            "summer-holiday-1",
-            "winter-holiday-2",
-            "autumn-holiday-3",
-            "spring#holiday-4",
-            "es\\\"caped-5",
-            "with-a #hash-6",
-        ] {
-            assert!(r.redact(&format!("pw {bare}")).starts_with("pw [REDACTED:"), "{bare}");
-        }
-    }
-
-    #[test]
-    fn short_password_names_are_secret_names() {
-        for name in [
-            "DB_PASS",
-            "SMTP_PASS",
-            "MYSQL_PWD",
-            "PASS",
-            "SSH_PASSPHRASE",
-            "db_pass",
-            "PROXY_AUTHORIZATION",
-        ] {
-            assert!(secret_name(name), "{name}");
-        }
-        for name in [
-            "PWD",
-            "OLDPWD",
-            "BYPASS",
-            "COMPASS_HOME",
-            "GIT_AUTHOR_NAME",
-            "XAUTHORITY",
-            "PATH",
-        ] {
-            assert!(!secret_name(name), "{name}");
-        }
-        let r = Redactor::new([]);
-        let value = fill("v", 11, ALNUM);
-        for (head, tail) in [("DB_", "PASS="), ("MYSQL_", "PWD="), ("pass", "phrase: ")] {
-            assert_eq!(
-                r.redact(&format!("{head}{tail}{value}")),
-                format!("{head}{tail}[REDACTED:Generic Password Field]")
-            );
-        }
+        assert!(matches!(
+            Redactor::from_env().redact("nothing to hide here"),
+            Cow::Borrowed(_)
+        ));
     }
 
     /// `cargo nextest run -p spidair-guard --run-ignored only --no-capture redact_10mb`
@@ -1681,8 +925,6 @@ mod tests {
                 text.len() / 1_000_000,
                 t.elapsed()
             );
-            assert_eq!(changed, name == "mixed");
-            assert!(!out.contains("fake-known-value-") && !out.contains("ghp_"), "{name}");
         }
     }
 }

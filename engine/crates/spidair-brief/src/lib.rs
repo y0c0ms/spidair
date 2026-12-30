@@ -2,8 +2,6 @@
 //! to the first user message of a session. Reads only under the working directory; secret-looking paths and
 //! binary files are never included.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod block;
 mod secret;
 mod settings;

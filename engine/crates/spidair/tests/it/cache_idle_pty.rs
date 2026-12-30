@@ -25,7 +25,7 @@ fn two_hours_ago() -> u64 {
 }
 
 /// Points models.json at the mock with a priced model (the cache question is for a billed model only).
-pub(crate) fn price_the_model(h: &Harness) {
+fn price_the_model(h: &Harness) {
     let models = json!({"providers": {"anthropic": {
         "baseUrl": h.mock.base_url(),
         "apiKey": "test-key",
@@ -39,7 +39,7 @@ pub(crate) fn price_the_model(h: &Harness) {
 
 /// A session file of eight earlier exchanges of 8,000 characters each (the compaction keeps a tail of 22k estimated
 /// tokens and summarises the rest), the last answered two hours ago with a usage of 50k tokens. Returns its path.
-pub(crate) fn idle_session(h: &Harness) -> PathBuf {
+fn idle_session(h: &Harness) -> PathBuf {
     let old = two_hours_ago();
     let header = json!({"type": "session", "version": 3, "id": "idle", "timestamp": "2026-11-26T00:00:00.000Z",
         "cwd": h.cwd.to_str().unwrap()});
@@ -78,14 +78,18 @@ fn prompt_after_idle(h: &Harness) -> crate::interactive_pty::Term {
     term.send(ENTER);
     term.wait_for("The provider cache expired");
     let screen = term.screen();
-    for answer in ["Send now", "Compact first, then send", "your text stays in the prompt"] {
+    for answer in [
+        "Send as is",
+        "Compact first, then send",
+        "Cancel (keep the prompt in the editor)",
+    ] {
         assert!(screen.contains(answer), "the answer {answer:?} is shown:\n{screen}");
     }
-    assert!(screen.contains("was 2.0 h ago"), "the idle time:\n{screen}");
+    assert!(screen.contains("idle 2.0 h"), "the idle time:\n{screen}");
     let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("costs about $0.30"),
-        "the re-write of 50k tokens at the 1 h write price, $6/M (2x the $3 input):\n{screen}"
+        flat.contains("(about $0.15)"),
+        "the re-read cost of 50k tokens at $3/M:\n{screen}"
     );
     term
 }

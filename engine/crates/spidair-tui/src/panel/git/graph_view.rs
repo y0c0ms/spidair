@@ -1,9 +1,8 @@
-//! The commit graph view of the Git tab. In graph mode the graph takes the whole body below the top block; the changes and
-//! their commit box are not drawn meanwhile (the two modes are exclusive). It has the rule, the header with the filter, the
-//! lanes with the commits, and what the keys and the mouse do in it. `g` opens it, `g` or `esc` goes back to the changes,
-//! `j`/`k` move, `enter` opens the commit's diff in the main view, `m` opens its menu, `F` cycles the filter (all, current,
-//! mine), `/` searches the loaded commits. The commits are read a page at a time on the read thread: scrolling to the last
-//! loaded row asks for the next one.
+//! The commit graph pane at the foot of the Git tab: the split rule, the filter header, the lanes with the commits, and what
+//! the keys and the mouse do in it. `g` focuses the pane (its cursor moves with `j`/`k`, `enter` opens the commit's diff in
+//! the main view, `m` opens its menu), `F` cycles the filter (all, current, mine), `/` searches the loaded commits, `+` and
+//! `-` make the pane taller or shorter (the size is kept for the session), and a drag of the rule does the same with the
+//! mouse. The commits are read a page at a time on the read thread: scrolling to the last loaded row asks for the next one.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -25,6 +24,10 @@ use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
 use crate::theme::{Theme, Token};
 
+/// The smallest block the pane takes (its rule, its header and three commit rows).
+const MIN_ROWS: u16 = 5;
+/// The rows the rest of the tab keeps when the pane is sized: the header block, the list and the foot.
+const RESERVED: u16 = 9;
 /// Columns one lane takes in the graph column.
 const LANE_WIDTH: usize = 2;
 /// The most lanes the graph column draws; a wider history is cut at this many.
@@ -73,24 +76,24 @@ impl GitView {
             .collect()
     }
 
-    /// `g`: the graph takes the body (the changes and their commit box leave it).
-    pub(super) fn focus_graph(&mut self) -> bool {
-        self.set_graph_focus(true);
-        self.graph_cursor = self.graph_cursor.min(self.graph_shown().len().saturating_sub(1));
-        true
+    /// The height of the graph block (its rule included) in a middle of `total` rows: 0 when there is no room for it.
+    pub(super) fn graph_height(&self, total: u16) -> u16 {
+        if total < MIN_ROWS + RESERVED {
+            return 0;
+        }
+        let wanted = if self.graph_rows == 0 {
+            total * 2 / 5
+        } else {
+            self.graph_rows
+        };
+        wanted.clamp(MIN_ROWS, total - RESERVED)
     }
 
-    /// Switches the body between the changes and the graph. A note from the last write belongs to the mode it was shown
-    /// in, so a switch clears it. The graph takes the keys from the message box and the branch tree.
-    pub(super) fn set_graph_focus(&mut self, on: bool) {
-        if self.graph_focus != on {
-            self.warning = None;
-        }
-        self.graph_focus = on;
-        if on {
-            self.message_focus = false;
-            self.branches_focus = false;
-        }
+    /// `g`: the graph pane takes the keys.
+    pub(super) fn focus_graph(&mut self) -> bool {
+        self.graph_focus = true;
+        self.graph_cursor = self.graph_cursor.min(self.graph_shown().len().saturating_sub(1));
+        true
     }
 
     /// The graph's own keys, while it has the focus or its search row does: `Some` when it took the key.
@@ -101,40 +104,26 @@ impl GitView {
         if !self.graph_focus {
             return None;
         }
-        // A chord is not the letter.
-        if matches!(key.code, KeyCode::Char(_))
-            && key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT))
-        {
-            return None;
-        }
-        // The graph's keys are its own where they have nothing to do too: a `j` at its end is not typed into the prompt.
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('g') => self.set_graph_focus(false),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.graph_move(true);
+        Some(match key.code {
+            KeyCode::Esc => {
+                self.graph_focus = false;
+                true
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.graph_move(false);
+            KeyCode::Down | KeyCode::Char('j') => self.graph_move(true),
+            KeyCode::Up | KeyCode::Char('k') => self.graph_move(false),
+            KeyCode::Home => self.jump_graph(true),
+            KeyCode::End => self.jump_graph(false),
+            KeyCode::Enter => self.open_graph_commit(self.graph_cursor),
+            KeyCode::Char('m') => self.open_graph_menu(self.graph_cursor, self.graph_menu_at()),
+            KeyCode::Char('F') => self.cycle_filter(),
+            KeyCode::Char('/') => {
+                self.graph_typing = true;
+                true
             }
-            KeyCode::Home => {
-                self.jump_graph(true);
-            }
-            KeyCode::End => {
-                self.jump_graph(false);
-            }
-            KeyCode::Enter => {
-                self.open_graph_commit(self.graph_cursor);
-            }
-            KeyCode::Char('m') => {
-                self.open_graph_menu(self.graph_cursor, self.graph_menu_at());
-            }
-            KeyCode::Char('F') => {
-                self.cycle_filter();
-            }
-            KeyCode::Char('/') => self.graph_typing = true,
+            KeyCode::Char('+') => self.resize_graph(1),
+            KeyCode::Char('-') => self.resize_graph(-1),
             _ => return None,
-        }
-        Some(true)
+        })
     }
 
     /// A key while the search row has the keys: typing searches, `enter` keeps the text, `esc` drops it.
@@ -150,7 +139,7 @@ impl GitView {
                 self.graph_search.pop();
                 self.graph_cursor = 0;
             }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL.union(KeyModifiers::ALT)) => {
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 self.graph_search.push(c);
                 self.graph_cursor = 0;
             }
@@ -215,11 +204,7 @@ impl GitView {
         let Some(node) = shown.get(index).and_then(|&at| self.graph.get(at)) else {
             return false;
         };
-        let Some(repo) = self.status.as_ref().map(|status| status.repo.clone()) else {
-            return false;
-        };
         self.request = Some(ViewRequest::OpenCommit {
-            repo,
             hash: node.commit.hash.clone(),
             subject: node.commit.subject.clone(),
         });
@@ -261,8 +246,15 @@ impl GitView {
         self.refresh();
     }
 
-    /// The mouse over the graph: its wheel, a click on a commit row (not while a menu is open, whose click the tab
-    /// takes) and a right click. `None` when the event is not the graph's.
+    /// `+` and `-` (and a drag of the rule): the pane's height moves by `delta` rows, within its bounds.
+    pub(super) fn resize_graph(&mut self, delta: i32) -> bool {
+        let current = i32::from(self.graph_rows.max(MIN_ROWS));
+        self.graph_rows = u16::try_from((current + delta).max(i32::from(MIN_ROWS))).unwrap_or(u16::MAX);
+        true
+    }
+
+    /// The mouse over the graph pane: its wheel, the drag of the rule, a click on a commit row (not while a menu is open,
+    /// whose click the tab takes) and a right click. `None` when the event is not the pane's.
     pub(super) fn graph_mouse(&mut self, ev: MouseEvent, wheel: Wheel) -> Option<bool> {
         let at = Position::new(ev.column, ev.row);
         match ev.kind {
@@ -270,7 +262,20 @@ impl GitView {
                 let down = matches!(ev.kind, MouseEventKind::ScrollDown);
                 Some((0..wheel.rows).fold(false, |moved, _| self.graph_move(down) || moved))
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                // The rule follows the pointer: the pane's height is the distance from the pointer to its bottom.
+                self.graph_rows = self.graph_area.bottom().saturating_sub(ev.row).max(1);
+                Some(true)
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                Some(true)
+            }
             MouseEventKind::Down(MouseButton::Left) if self.graph_area.contains(at) && self.menu.is_none() => {
+                if ev.row == self.graph_area.y {
+                    self.dragging = true;
+                    return Some(true);
+                }
                 let Some(index) = self.graph_index_at(ev.row) else {
                     return Some(true);
                 };
@@ -338,7 +343,6 @@ impl GitView {
             theme.fg(Token::Dim),
         );
         if area.height < 2 {
-            self.hide_graph_image();
             return;
         }
         let header = self.graph_header();
@@ -392,9 +396,7 @@ impl GitView {
         let Some(view) = self.graph_image.as_mut() else {
             return;
         };
-        // A search that matches nothing leaves no picture behind.
         if drawn.is_empty() {
-            view.hide();
             return;
         }
         let rows: Vec<&Node> = drawn.iter().filter_map(|&at| self.graph.get(at)).collect();
@@ -486,8 +488,7 @@ enum Lanes {
     Image(usize),
 }
 
-/// One commit row: its lanes, then the columns of [`columns`]: the hash, the ref badges, the subject, the author and the
-/// age. Each cell is cut with `…` to its column, so no two cells touch.
+/// One commit row: its lanes, the hash, the ref badges, the subject, and the author and age at the right edge.
 fn draw_node(node: &Node, lanes: Lanes, glyphs: &Glyphs, rect: Rect, selected: bool, canvas: &mut Canvas<'_>) {
     let theme = canvas.theme;
     let base = if selected {
@@ -517,130 +518,37 @@ fn draw_node(node: &Node, lanes: Lanes, glyphs: &Glyphs, rect: Rect, selected: b
         canvas.buf.set_stringn(x, rect.y, glyph, 1, base.patch(theme.fg(token)));
         x = x.saturating_add(u16::try_from(LANE_WIDTH).unwrap_or(2));
     }
-    let end = rect.right();
-    let total = usize::from(end.saturating_sub(x));
-    let badges: Vec<(String, Token)> = node
-        .commit
-        .refs
-        .iter()
-        .map(|reference| match reference {
+    let right = format!(
+        "{}  {}",
+        node.commit.author,
+        status::age_label(node.commit.when, status::now_secs())
+    );
+    let right_width = right.width();
+    let right_x = rect.right().saturating_sub(u16::try_from(right_width + 1).unwrap_or(0));
+    let left = |text: &str, style: Style, canvas: &mut Canvas<'_>, x: &mut u16| {
+        let room = usize::from(right_x.saturating_sub(*x));
+        if room == 0 {
+            return;
+        }
+        canvas.buf.set_stringn(*x, rect.y, text, room, style);
+        *x = x.saturating_add(u16::try_from(text.width()).unwrap_or(0));
+    };
+    left(&node.commit.short, base.patch(theme.fg(Token::Muted)), canvas, &mut x);
+    left(" ", base, canvas, &mut x);
+    for reference in &node.commit.refs {
+        let (text, token) = match reference {
             Ref::Head => (" HEAD ".to_owned(), Token::Accent),
             Ref::Local(name) => (format!(" {name} "), Token::MdLink),
             Ref::Remote(name) => (format!(" {name} "), Token::Dim),
             Ref::Tag(name) => (format!(" {name} "), Token::Success),
-        })
-        .collect();
-    let refs_wanted: usize = badges.iter().map(|(text, _)| text.width() + GAP).sum();
-    let cols = columns(total, refs_wanted);
-    let age = status::age_label(node.commit.when, status::now_secs());
-    let hash = cut(&node.commit.short, cols.hash);
-    let subject = cut(&node.commit.subject, cols.subject);
-    let author = cut(&node.commit.author, cols.author);
-    let age = cut(&age, cols.age);
-    let mut at = usize::from(x);
-    draw_cell(canvas.buf, at, rect.y, end, &hash, base.patch(theme.fg(Token::Muted)));
-    at += cols.hash + GAP;
-    draw_badges(canvas.buf, at, rect.y, end, cols.refs, &badges, base, theme);
-    at += cols.refs + GAP;
-    draw_cell(canvas.buf, at, rect.y, end, &subject, base.patch(theme.fg(Token::Text)));
-    at += cols.subject + GAP;
-    draw_cell(canvas.buf, at, rect.y, end, &author, base.patch(theme.fg(Token::Dim)));
-    at += cols.author + GAP;
-    // The age sits at the right of its column.
-    let age_at = at + cols.age.saturating_sub(age.width());
-    draw_cell(canvas.buf, age_at, rect.y, end, &age, base.patch(theme.fg(Token::Dim)));
-}
-
-/// The widths of a commit row's columns after its lanes: the hash, the refs, the subject, the author and the age. Each
-/// column is followed by one gap, so no two cells ever touch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Columns {
-    /// The short hash.
-    pub(super) hash: usize,
-    /// The ref badges.
-    pub(super) refs: usize,
-    /// The subject.
-    pub(super) subject: usize,
-    /// The author.
-    pub(super) author: usize,
-    /// The age.
-    pub(super) age: usize,
-}
-
-/// The columns of a row `total` cells wide after its lanes, with `refs_wanted` cells of ref badges. The hash and the age
-/// keep their width; the author takes a quarter of what the flexible columns leave, at most [`AUTHOR_MAX`]; the refs take
-/// up to two fifths of what is left and at most what they want; the subject takes the rest.
-pub(super) fn columns(total: usize, refs_wanted: usize) -> Columns {
-    let fixed = HASH_WIDTH + AGE_WIDTH + 4 * GAP;
-    let rest = total.saturating_sub(fixed);
-    let author = AUTHOR_MAX.min(rest / 4);
-    let rest = rest - author;
-    let refs = refs_wanted.min(rest * 2 / 5);
-    Columns {
-        hash: HASH_WIDTH,
-        refs,
-        subject: rest - refs,
-        author,
-        age: AGE_WIDTH,
+        };
+        left(&text, base.patch(theme.fg(token)), canvas, &mut x);
+        left(" ", base, canvas, &mut x);
     }
-}
-
-/// The width of the short hash column.
-const HASH_WIDTH: usize = 7;
-/// The width of the age column (`now`, `12m`, `3h`, `2d`, `5w`).
-const AGE_WIDTH: usize = 4;
-/// The most cells the author column takes.
-const AUTHOR_MAX: usize = 16;
-/// The cells between two columns.
-const GAP: usize = 1;
-
-/// `text` cut with `…` to at most `width` cells.
-fn cut(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    format!("{}…", crate::text::prefix_within(text, width - 1))
-}
-
-/// Draws `text` at column `at` of row `y`, clipped at `end`.
-fn draw_cell(buf: &mut Buffer, at: usize, y: u16, end: u16, text: &str, style: Style) {
-    let x = u16::try_from(at).unwrap_or(u16::MAX);
-    if x >= end {
-        return;
-    }
-    buf.set_stringn(x, y, text, usize::from(end - x), style);
-}
-
-/// The ref badges of a row, one after another within `width` cells: a badge that does not fit is replaced by `…`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a cell's position, its clip and its style are one draw call"
-)]
-fn draw_badges(
-    buf: &mut Buffer,
-    at: usize,
-    y: u16,
-    end: u16,
-    width: usize,
-    badges: &[(String, Token)],
-    base: Style,
-    theme: &Theme,
-) {
-    let mut used = 0;
-    for (text, token) in badges {
-        let badge = text.width();
-        if used + badge > width {
-            if used < width {
-                draw_cell(buf, at + used, y, end, "…", base.patch(theme.fg(Token::Dim)));
-            }
-            break;
-        }
-        draw_cell(buf, at + used, y, end, text, base.patch(theme.fg(*token)));
-        used += badge + GAP;
-    }
+    left(&node.commit.subject, base.patch(theme.fg(Token::Text)), canvas, &mut x);
+    canvas
+        .buf
+        .set_stringn(right_x, rect.y, &right, right_width, base.patch(theme.fg(Token::Dim)));
 }
 
 /// The marks of the graph in one icon set: the commit's dot, the line that runs past it, and the rule.

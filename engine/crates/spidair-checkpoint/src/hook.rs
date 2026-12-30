@@ -31,10 +31,8 @@ impl ToolHook for CheckpointHook {
             .shared
             .lock()
             .map_err(|_| "Blocked: the checkpoint store is unavailable.".to_owned())?;
-        // The file the tool will write: `@src/x` and `~/x` are not files of the folder.
-        let file = spidair_types::path::expand(path, &std::env::home_dir().unwrap_or_default());
         store
-            .snapshot(&file)
+            .snapshot(std::path::Path::new(path))
             .map_err(|e| format!("Blocked: could not checkpoint {path} before the edit ({e}). Nothing was changed."))
     }
 

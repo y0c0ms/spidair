@@ -18,8 +18,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
 
 /// How long a test waits for one thing (a slow machine under load must not fail it).
 pub(crate) const WAIT: Duration = Duration::from_mins(1);
@@ -140,37 +138,20 @@ impl Provider {
         missing
     }
 
-    /// The variables of the declaration; `log` is the path the program's request log goes to.
-    fn declared_vars(&self, log: Option<&Path>) -> BTreeMap<String, String> {
-        let mut vars = self.vars.clone();
-        if let (Some(var), Some(log)) = (&self.expect.log_var, log) {
-            vars.insert(var.clone(), log.to_str().unwrap().to_owned());
-        }
-        vars
-    }
-
-    /// The `trust.json` key of the approval, as `external_trust::key_of` names it: a declaration with variables has a
-    /// hash of them after the command line.
-    pub(crate) fn trust_key(&self, log: Option<&Path>) -> String {
+    /// The `trust.json` key of the approval, as `external_trust::key` names it.
+    pub(crate) fn trust_key(&self) -> String {
         let mut line = vec![self.command.clone()];
         line.extend(self.args.iter().cloned());
-        let key = format!("external-provider:{}:{}", self.name, json!(line));
-        let vars = self.declared_vars(log);
-        if vars.is_empty() {
-            return key;
-        }
-        let rest = serde_json::to_string(&(None::<String>, vars)).unwrap();
-        let hash = Sha256::digest(rest).iter().fold(String::new(), |mut hex, b| {
-            write!(hex, "{b:02x}").unwrap();
-            hex
-        });
-        format!("{key}:{hash}")
+        format!("external-provider:{}:{}", self.name, json!(line))
     }
 
     /// Writes `<name>.json` into `dir`; `log` is the path the program's request log goes to.
     pub(crate) fn declare(&self, dir: &Path, log: Option<&Path>) {
         std::fs::create_dir_all(dir).unwrap();
-        let vars = self.declared_vars(log);
+        let mut vars = self.vars.clone();
+        if let (Some(var), Some(log)) = (&self.expect.log_var, log) {
+            vars.insert(var.clone(), log.to_str().unwrap().to_owned());
+        }
         let mut body = json!({"name": self.name, "command": self.command, "args": self.args, "env": vars});
         if let Some(models) = &self.models {
             body["models"] = json!(models);
@@ -179,10 +160,10 @@ impl Provider {
     }
 
     /// Writes the approval of the program into `agent_dir/trust.json`.
-    pub(crate) fn approve(&self, agent_dir: &Path, log: Option<&Path>) {
+    pub(crate) fn approve(&self, agent_dir: &Path) {
         std::fs::write(
             agent_dir.join("trust.json"),
-            json!({self.trust_key(log): true}).to_string(),
+            json!({self.trust_key(): true}).to_string(),
         )
         .unwrap();
     }
@@ -238,7 +219,7 @@ impl Env {
 
     /// Approves the declared program.
     pub(crate) fn approve(&self) {
-        self.provider.approve(&self.agent(), Some(&self.provider_log()));
+        self.provider.approve(&self.agent());
     }
 
     fn command(&self, args: &[&str]) -> Command {

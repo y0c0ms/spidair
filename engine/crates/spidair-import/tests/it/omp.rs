@@ -10,10 +10,9 @@ const OLD_KEY: &str = "FAKE-KEY-OMP-OLD-0001";
 const NEW_KEY: &str = "FAKE-KEY-OMP-NEW-0002";
 const DISABLED_KEY: &str = "FAKE-KEY-OMP-DISABLED-0003";
 const MCP_KEY: &str = "FAKE-KEY-OMP-MCP-0004";
-const LIVE_KEY: &str = "FAKE-KEY-OMP-LIVE-0005";
 const REFRESH: &str = "FAKE-REFRESH-0001";
 const ACCESS: &str = "FAKE-ACCESS-0001";
-const SECRETS: [&str; 7] = [OLD_KEY, NEW_KEY, DISABLED_KEY, MCP_KEY, LIVE_KEY, REFRESH, ACCESS];
+const SECRETS: [&str; 6] = [OLD_KEY, NEW_KEY, DISABLED_KEY, MCP_KEY, REFRESH, ACCESS];
 
 fn paths(home: &Path) -> Paths {
     let home = home.display().to_string();
@@ -101,33 +100,6 @@ fn missing_dir_is_not_installed() {
     assert_eq!(oauth_grant(&paths(t.path()), "google-antigravity").unwrap(), None);
 }
 
-/// A running omp holds `agent.db` open in WAL mode: its newest rows sit in the `-wal` file until a checkpoint. The reader
-/// sees them while the writer is open. The profile folder has a space and a non-ASCII letter, as a Windows one may; on
-/// the Windows CI job the paths are real drive paths (`native`), so this is the SQLite URI check on Windows too.
-#[test]
-fn reads_the_rows_of_a_live_wal_database_in_a_profile_with_a_non_ascii_name() {
-    let t = tempfile::tempdir().unwrap();
-    let home = t.path().join("Jo\u{e3}o Silva");
-    let db_file = agent(&home).join("agent.db");
-    let writer = make_db(&db_file);
-    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-    writer
-        .execute(
-            "INSERT INTO auth_credentials (provider, credential_type, data, updated_at) VALUES (?1, 'api_key', ?2, 500)",
-            rusqlite::params!["anthropic", format!(r#"{{"key":"{LIVE_KEY}"}}"#)],
-        )
-        .unwrap();
-    assert!(
-        db_file.with_file_name("agent.db-wal").is_file(),
-        "the new row is in the WAL"
-    );
-    let native = Paths::from_env(&|k| (k == "HOME").then(|| home.display().to_string()), cfg!(windows));
-    let h = omp(&native);
-    let row = h.rows.iter().find(|r| r.id == "anthropic").expect("the anthropic row");
-    assert_eq!(row.key, Some(Secret(LIVE_KEY.into())));
-    drop(writer);
-}
-
 #[test]
 fn reads_keys_oauth_endpoints_and_dropped() {
     let t = tempfile::tempdir().unwrap();
@@ -211,45 +183,18 @@ fn db_without_the_table_is_an_error() {
 }
 
 #[test]
-fn read_leaves_a_wal_database_untouched() {
+fn read_leaves_the_db_untouched() {
     let t = tempfile::tempdir().unwrap();
-    let source_home = t.path().join("source");
-    let db_file = agent(&source_home).join("agent.db");
-    let writer = make_db(&db_file);
-    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-    writer
-        .execute(
-            "INSERT INTO auth_credentials (provider, credential_type, data, updated_at) VALUES (?1, 'api_key', ?2, 600)",
-            rusqlite::params!["anthropic", format!(r#"{{"key":"{LIVE_KEY}"}}"#)],
-        )
-        .unwrap();
-    // Copy the database and its WAL to a second home while the writer is still open: a read-only open must not
-    // checkpoint the WAL into the main file or delete it.
-    let home = t.path().join("copy");
-    let d = agent(&home);
-    fs::copy(&db_file, d.join("agent.db")).unwrap();
-    fs::copy(db_file.with_file_name("agent.db-wal"), d.join("agent.db-wal")).unwrap();
+    let d = fixture(t.path());
     let file = d.join("agent.db");
-    let wal = d.join("agent.db-wal");
     let (bytes, mtime) = (
         fs::read(&file).unwrap(),
         fs::metadata(&file).unwrap().modified().unwrap(),
     );
-    let found = omp(&paths(&home));
-    assert!(
-        found
-            .rows
-            .iter()
-            .any(|r| r.id == "anthropic" && r.key == Some(Secret(LIVE_KEY.into()))),
-        "the row in the WAL is read"
-    );
-    oauth_grant(&paths(&home), "google-antigravity")
-        .unwrap()
-        .expect("the grant is read");
-    assert_eq!(fs::read(&file).unwrap(), bytes, "the main file is not rewritten");
+    omp(&paths(t.path()));
+    oauth_grant(&paths(t.path()), "google-antigravity").unwrap();
+    assert_eq!(fs::read(&file).unwrap(), bytes);
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
-    assert!(wal.is_file(), "the WAL is left beside the database");
-    drop(writer);
 }
 
 #[test]

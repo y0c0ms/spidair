@@ -1,19 +1,9 @@
 //! Models and thinking levels: `set_model`, `get_available_models`, `set_thinking_level`,
 //! `get_available_thinking_levels`, `cycle_thinking_level`.
 
-use std::sync::Arc;
-
 use serde_json::json;
 
-use spidair_agent::{Agent, AgentConfig};
-use spidair_rpc::Host;
-use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
-use spidair_types::{BoxFuture, Model, Provider, ThinkingLevel, UserMessage};
-
-use super::harness::{
-    MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig, real_provider, start, start_model,
-    start_with_host,
-};
+use super::harness::{MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig};
 
 #[tokio::test]
 async fn set_model_switches_to_a_model_of_the_same_provider() {
@@ -103,126 +93,6 @@ async fn set_thinking_level_shows_in_get_state() {
 }
 
 #[tokio::test]
-async fn set_thinking_level_is_refused_once_a_request_has_fixed_the_effort() {
-    let (mut rig, _mock) = mock_rig(vec![Reply::Text("hello".into())]).await;
-    rig.client
-        .call(r#"{"type":"set_thinking_level","level":"medium"}"#)
-        .await;
-    rig.client
-        .call_until_settled(r#"{"id":"p1","type":"prompt","message":"say hi"}"#)
-        .await;
-    let reply = rig
-        .client
-        .call(r#"{"id":"t","type":"set_thinking_level","level":"high"}"#)
-        .await;
-    assert_eq!(reply["success"], false, "{reply}");
-    assert!(
-        reply["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("cannot change the thinking level mid-session")),
-        "{reply}"
-    );
-    let state = rig.client.call(r#"{"type":"get_state"}"#).await;
-    assert_eq!(
-        state["data"]["thinkingLevel"], "medium",
-        "a refused change changes nothing"
-    );
-}
-
-/// A host whose session takes its time to record a level: with `prompts`, a whole prompt runs meanwhile. `fails`: then it
-/// cannot record it.
-struct SlowRecord {
-    agent: Agent,
-    prompts: bool,
-    fails: bool,
-}
-
-impl Host for SlowRecord {
-    fn available_models(&self) -> Vec<Model> {
-        Vec::new()
-    }
-
-    fn provider_for(&self, _model: &Model) -> Result<Arc<dyn Provider>, String> {
-        Err("not asked here".into())
-    }
-
-    fn record_thinking(&self, _level: ThinkingLevel) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async {
-            if self.prompts {
-                self.agent.start(UserMessage::new("sent just before"));
-                wait_for_a_request(&self.agent).await;
-            }
-            if self.fails {
-                Err("the disk is full".into())
-            } else {
-                Ok(())
-            }
-        })
-    }
-}
-
-/// Long enough for a run that just started to reach its request, which must not go out while the level is being saved.
-async fn wait_for_a_request(agent: &Agent) {
-    for _ in 0..50 {
-        if agent.request_thinking().is_some() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-}
-
-/// The answer to `set_thinking_level high` with a [`SlowRecord`] host, the level in force and the effort of the session's
-/// requests afterwards.
-async fn high_on_a_slow_record(
-    prompts: bool,
-    fails: bool,
-) -> (serde_json::Value, ThinkingLevel, Option<ThinkingLevel>) {
-    let mock = MockAnthropic::start(vec![Reply::Text("hello".into())]).await;
-    let model = start_model(&mock.base_url());
-    let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
-    agent.set_thinking(ThinkingLevel::Medium);
-    let host = SlowRecord {
-        agent: agent.clone(),
-        prompts,
-        fails,
-    };
-    let mut rig = start_with_host(agent.clone(), Arc::new(host), None);
-    rig.client
-        .send(r#"{"id":"t","type":"set_thinking_level","level":"high"}"#)
-        .await;
-    let lines = rig.client.read_until(|v| v["command"] == "set_thinking_level").await;
-    let reply = lines.last().cloned().unwrap_or_default();
-    agent.wait_idle().await;
-    (reply, agent.config().thinking, agent.request_thinking())
-}
-
-#[tokio::test]
-async fn a_level_set_while_a_prompt_starts_is_the_level_its_request_sends() {
-    let (reply, level, sent) = high_on_a_slow_record(true, false).await;
-    assert_eq!(reply["success"], true, "{reply}");
-    assert_eq!((level, sent), (ThinkingLevel::High, Some(ThinkingLevel::High)));
-}
-
-#[tokio::test]
-async fn a_level_that_cannot_be_recorded_is_not_sent_and_the_old_one_is_back() {
-    let (reply, level, sent) = high_on_a_slow_record(true, true).await;
-    assert_eq!(reply["success"], false, "{reply}");
-    assert_eq!(reply["error"], "the disk is full", "{reply}");
-    // The prompt's request waited for the record: it went out at the old level.
-    assert_eq!((level, sent), (ThinkingLevel::Medium, Some(ThinkingLevel::Medium)));
-}
-
-#[tokio::test]
-async fn a_level_that_cannot_be_recorded_is_taken_back() {
-    let (reply, level, sent) = high_on_a_slow_record(false, true).await;
-    assert_eq!(
-        (&reply["success"], &reply["error"]),
-        (&json!(false), &json!("the disk is full"))
-    );
-    assert_eq!((level, sent), (ThinkingLevel::Medium, None));
-}
-
-#[tokio::test]
 async fn set_thinking_level_is_clamped_to_the_model() {
     let (mut rig, _mock) = mock_rig(Vec::new()).await;
     rig.client
@@ -293,31 +163,4 @@ async fn cycle_thinking_level_is_null_when_there_is_no_choice() {
         reply,
         json!({"id": "c", "type": "response", "command": "cycle_thinking_level", "success": true, "data": null})
     );
-}
-
-/// The operator's rule (#53): where turning thinking on or off changes the request, rpc refuses it mid-session, and the
-/// level stays.
-#[tokio::test]
-async fn thinking_cannot_be_turned_off_or_on_after_a_request_over_rpc() {
-    for (first, then, word) in [("off", "high", "turned on"), ("medium", "off", "turned off")] {
-        let mock = MockAnthropic::start(vec![Reply::Text("hello".into())]).await;
-        let mut model = start_model(&mock.base_url());
-        model.compat = Some(json!({"supportsMidConvoEffort": true}));
-        let agent = Agent::new(AgentConfig::new(real_provider(&model), model));
-        let mut rig = start(agent, &mock.base_url(), None);
-        rig.client
-            .call(&format!(r#"{{"type":"set_thinking_level","level":"{first}"}}"#))
-            .await;
-        rig.client
-            .call_until_settled(r#"{"id":"p1","type":"prompt","message":"say hi"}"#)
-            .await;
-        let reply = rig
-            .client
-            .call(&format!(r#"{{"id":"t","type":"set_thinking_level","level":"{then}"}}"#))
-            .await;
-        assert_eq!(reply["success"], false, "{reply}");
-        assert!(reply["error"].as_str().is_some_and(|e| e.contains(word)), "{reply}");
-        let state = rig.client.call(r#"{"type":"get_state"}"#).await;
-        assert_eq!(state["data"]["thinkingLevel"], first);
-    }
 }

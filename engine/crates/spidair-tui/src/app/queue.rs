@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 use ratatui::text::{Line, Span};
-use spidair_types::without_voice_note;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -20,37 +19,34 @@ const QUEUE_WIDGET: &str = "spidair-queue";
 /// Most lines one queued message takes; the rest is cut with an ellipsis.
 const MAX_MESSAGE_LINES: usize = 3;
 
-/// The queued messages as the agent reported them, and the width, stop state and wait their lines were laid out for
-/// (`None`: not yet, or the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
+/// The queued messages as the agent reported them, and the width their lines were laid out for (`None`: not yet, or
+/// the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
 #[derive(Default)]
 pub(super) struct QueueView {
     steering: Vec<String>,
     follow_up: Vec<String>,
-    laid_out_for: Option<(u16, bool, bool)>,
+    laid_out_for: Option<u16>,
 }
 
 impl App {
     /// Takes the queue the agent reported: a dim line per queued message (`Steering:` or `Follow-up:`) and the hint
     /// above the editor, laid out at the next draw ([`App::sync_queue`]). An empty queue removes them.
     pub(super) fn show_queue(&mut self, steering: &[String], follow_up: &[String]) {
-        // The voice note in front of a message is for the model, not for the screen.
-        let shown = |texts: &[String]| texts.iter().map(|t| without_voice_note(t).to_owned()).collect();
         self.queue = QueueView {
-            steering: shown(steering),
-            follow_up: shown(follow_up),
+            steering: steering.to_vec(),
+            follow_up: follow_up.to_vec(),
             laid_out_for: None,
         };
         self.dirty = true;
     }
 
-    /// Lays the queue out for `width` columns, the transcript's (the band above the editor is that wide), and for the
-    /// stop state and a waiting request (its hint changes with them). Redone only when one of them or the queue changed.
-    pub(super) fn sync_queue(&mut self, width: u16, stop_armed: bool) {
-        let state = (width, stop_armed, self.prompt.waiting());
-        if self.queue.laid_out_for == Some(state) {
+    /// Lays the queue out for `width` columns, the transcript's (the band above the editor is that wide). Redone only
+    /// when the queue or the width changed.
+    pub(super) fn sync_queue(&mut self, width: u16) {
+        if self.queue.laid_out_for == Some(width) {
             return;
         }
-        self.queue.laid_out_for = Some(state);
+        self.queue.laid_out_for = Some(width);
         let lines = if self.queue.steering.is_empty() && self.queue.follow_up.is_empty() {
             None
         } else {
@@ -66,7 +62,7 @@ impl App {
             let wrapped = messages.flat_map(|text| wrap_message(&text.replace('\n', " "), text_width));
             let mut lines: Vec<Line<'static>> = wrapped.map(|line| Line::from(Span::styled(line, dim))).collect();
             lines.push(Line::from(Span::styled(
-                fit_with_ellipsis(&self.queue_hint(stop_armed), text_width),
+                fit_with_ellipsis(&self.queue_hint(), text_width),
                 dim,
             )));
             Some(lines)
@@ -75,38 +71,12 @@ impl App {
             .set_uncapped_widget(QUEUE_WIDGET, lines, Placement::AboveEditor);
     }
 
-    /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now. Once
-    /// one esc press has armed the stop, the esc part says `esc again to stop`.
-    /// While the run's request waits, the messages are sent when the wait ends, and esc gives them back.
-    fn queue_hint(&self, stop_armed: bool) -> String {
-        if self.prompt.waiting() {
-            let edit = self
-                .keymap
-                .label(Action::Dequeue)
-                .map(|key| format!(" · {key} to edit"))
-                .unwrap_or_default();
-            return format!("↳ sent when the wait ends · esc stops waiting{edit}");
-        }
-        let esc = if stop_armed {
-            "esc again to stop"
-        } else {
-            "esc esc to interrupt the agent and send now"
-        };
+    /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now.
+    fn queue_hint(&self) -> String {
         match self.keymap.label(Action::Dequeue) {
-            Some(key) => format!("↳ {key} to edit all queued messages · {esc}"),
-            None => format!("↳ {esc}"),
+            Some(key) => format!("↳ {key} to edit all queued messages · esc to interrupt the agent and send now"),
+            None => "↳ esc to interrupt the agent and send now".to_owned(),
         }
-    }
-
-    /// Puts `texts` into the editor, before what it holds.
-    pub(super) fn put_back(&mut self, texts: &[String]) {
-        let current = self.editor.text();
-        let text = std::iter::once(texts.join("\n\n"))
-            .chain(std::iter::once(current))
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        self.editor.set_text(&text);
     }
 
     /// The texts the host took back from the queue (Alt+Up): they go into the editor ahead of what it holds, as Node
@@ -117,7 +87,13 @@ impl App {
             return;
         }
         let count = texts.len();
-        self.put_back(texts);
+        let current = self.editor.text();
+        let text = std::iter::once(texts.join("\n\n"))
+            .chain(std::iter::once(current))
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.editor.set_text(&text);
         let plural = if count > 1 { "s" } else { "" };
         self.widgets.notify(
             format!("Restored {count} queued message{plural} to editor"),

@@ -15,11 +15,6 @@ use crate::usage::{StopReason, Usage};
 /// Fields a struct does not model, kept for round-trips.
 pub type Extra = Map<String, Value>;
 
-/// The `extra` key an assistant message carries when sesync brought it over from another tool's session; its value is
-/// that tool (`claude`, `omp`, ...). Such a message's thinking and provider signatures were made for another conversation
-/// (a different system prompt and tool list), so the provider never replays them ([`AssistantMessage::is_imported`]).
-pub const IMPORTED_FROM: &str = "importedFrom";
-
 /// Prefix of the user message a compaction summary becomes (Pi's `COMPACTION_SUMMARY_PREFIX`).
 pub const COMPACTION_SUMMARY_PREFIX: &str =
     "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -155,11 +150,6 @@ pub struct AssistantMessage {
     /// Thinking level of the request (`off` ... `max`), as a string so new levels never fail parsing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    /// The version of the fixed request settings the request was sent with (the effort and thinking settings that do not
-    /// change between requests of a session). A resumed session whose last request has another version, or none, gets
-    /// one different request (see `spidair_provider::request_settings`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_settings: Option<String>,
     /// Unix time in ms.
     pub timestamp: u64,
     /// How long the response took.
@@ -179,11 +169,6 @@ impl AssistantMessage {
     /// The text of the response (text blocks joined with newlines).
     pub fn text(&self) -> String {
         blocks_text(&self.content)
-    }
-
-    /// Whether sesync brought the message over from another tool's session (see [`IMPORTED_FROM`]).
-    pub fn is_imported(&self) -> bool {
-        self.extra.contains_key(IMPORTED_FROM)
     }
 }
 

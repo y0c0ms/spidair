@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use spidair_compact::ASK_RECEIPT;
 use spidair_session::{ANSWER_TOOL, ASK_TOOL, PROGRESS_TOOL};
 use spidair_types::{BoxFuture, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 
@@ -89,9 +88,9 @@ impl Tool for AskTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: ASK_TOOL.into(),
-            description: "Ask the operator about something that does not block your next step; the run keeps going. \
-                          default (one of options) is taken if they do not answer by the end of the run. If you need \
-                          the answer to continue, use ask_user_question."
+            description: "Put a question to the operator in their inbox and keep working: the run does not wait. Give \
+                          default (one of options) to take if they do not answer by the end of the run. For a decision \
+                          you must have before you continue, use ask_user_question."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -141,9 +140,9 @@ fn ask_output(args: &Value) -> ToolOutput {
     }
     match text("default") {
         Some(default) => ToolOutput::text(format!(
-            "{ASK_RECEIPT}. If the operator does not answer by the end of this run, \"{default}\" is taken."
+            "Question recorded; the run continues. If the operator does not answer by the end of this run, \"{default}\" is taken."
         )),
-        None => ToolOutput::text(format!("{ASK_RECEIPT} without waiting for an answer.")),
+        None => ToolOutput::text("Question recorded; the run continues without waiting for an answer."),
     }
 }
 
@@ -155,8 +154,8 @@ impl Tool for ProgressTool {
         ToolDef {
             name: PROGRESS_TOOL.into(),
             description:
-                "Log a milestone the operator would want to see: a finished step or a passing check, on the path to the \
-                          goal. Not for routine steps or reads."
+                "Record a real milestone for the operator's progress log: a finished step or a passing check. \
+                          Not for routine steps."
                     .into(),
             parameters: json!({
                 "type": "object",
@@ -224,9 +223,7 @@ mod tests {
     async fn answer_needs_text_and_an_open_thread() {
         let (_dir, session) = shared_session();
         let tool = AnswerTool { session };
-        let blank = run(&tool, json!({"text": "  "})).await;
-        assert!(blank.is_error);
-        assert_eq!(text_of(&blank), "answer needs a non-empty text");
+        assert!(run(&tool, json!({"text": "  "})).await.is_error);
         let out = run(&tool, json!({"text": "use the cache"})).await;
         assert!(out.is_error, "nothing is open, so nothing is sent");
         assert!(text_of(&out).starts_with("no open thread"), "{}", text_of(&out));

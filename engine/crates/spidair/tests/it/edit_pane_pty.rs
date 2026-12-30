@@ -96,13 +96,26 @@ fn e_runs_the_editor_and_the_quit_keys_work_after_it() {
         assert!(Instant::now() < ran_by, "the editor did not run:\n{}", term.screen());
         sleep(Duration::from_millis(20));
     }
-    // The pane is back on the screen: the app has the terminal again.
     term.wait_settled(Duration::from_millis(500));
-    term.wait_for("first line");
 
-    // One pair, and no key after it: once the app has the second Ctrl+C it gives the terminal back and closes, and a
-    // further one is a SIGINT that ends it in the middle of that (a busy machine took longer than 100 ms to close).
-    term.quit();
+    let deadline = Instant::now() + WAIT;
+    while term.is_running() {
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+C did not quit after the editor returned:\n{}",
+            term.screen()
+        );
+        term.send(b"\x03");
+        sleep(Duration::from_millis(100));
+        term.send(b"\x03");
+        sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        term.exit_code(),
+        Some(0),
+        "the app exits cleanly after the quit keys (its last screen, where an error is printed):\n{}",
+        term.screen()
+    );
 }
 
 #[test]
@@ -133,23 +146,14 @@ fn an_empty_diff_draws_no_changes_instead_of_a_blank_body() {
     let h = Harness::new(vec![]);
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
-    // Written after spawn, so the session's baseline does not know it: it is a change of the session, and an empty one at
-    // that, whose diff has no lines, so the body must say "(no changes)". The baseline is captured beside the first frame: on
-    // a busy machine it can still take in the first file, and then the next one is the change.
-    for i in 0..10 {
-        let name = format!("empty{i}.txt");
-        std::fs::write(h.cwd.join(&name), "").unwrap();
-        edit(&mut term, &name);
-        // The title is drawn with the first frame; the body note lands when the diff job is drained a tick later.
-        term.wait_for(&name);
-        term.wait_settled(Duration::from_millis(500));
-        if term.screen().contains("(no changes)") {
-            break;
-        }
-        // Back to the prompt.
-        term.send(b"\x1b");
-        term.wait_settled(Duration::from_millis(500));
-    }
+    // Written after spawn, so the session's baseline (captured at start) does not know it: it is a change of the
+    // session, and an empty one at that — its diff has no lines, so the body must say "(no changes)".
+    std::fs::write(h.cwd.join("empty.txt"), "").unwrap();
+
+    edit(&mut term, "empty.txt");
+    // The title is drawn with the first frame; the body note lands when the diff job is drained a tick later.
+    term.wait_for("empty.txt");
+    term.wait_for("(no changes)");
 
     let screen = term.screen();
     assert!(
@@ -157,7 +161,7 @@ fn an_empty_diff_draws_no_changes_instead_of_a_blank_body() {
         "an empty diff says so instead of a blank body:\n{screen}"
     );
     assert!(
-        screen.contains("empty"),
+        screen.contains("empty.txt"),
         "the pane's title still names the file:\n{screen}"
     );
     term.quit();

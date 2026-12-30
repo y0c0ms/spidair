@@ -1,8 +1,8 @@
 //! `spidair update` and the terminal UI's `/update`: the release install under `~/.local/lib/spidair`.
 //!
-//! Only the layout under `~/.local/lib/spidair` is updated. A spidair that runs from anywhere else (a checkout's build, a
-//! program copied by hand) is told why, and that `spidair install` sets the layout up (`cmd_install`). [`spidair_update`]
-//! does the work; this module is the command line's and the terminal's wording.
+//! The engine never updates itself from a checkout: a development build (`target/release/spidair`) is told to run
+//! `engine/tools/install.sh` first, and only a binary under `~/.local/lib/spidair` is replaced. [`spidair_update`] does
+//! the work; this module is the command line's and the terminal's wording.
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
@@ -23,14 +23,14 @@ use crate::args::UpdateArgs;
 /// `spidair update [--check] [--channel stable] [--rollback] [--to <version>] [--yes]`.
 pub(crate) fn run(args: &UpdateArgs) -> ExitCode {
     let result = settings_update().and_then(|update| {
-        let config = UpdateConfig::from_process(&update).map_err(UpdateError::Refused)?;
+        let config = UpdateConfig::from_process(&update);
         let layout = Layout::locate()?;
         run_inner(args, config, &layout)
     });
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("spidair update: {}", explain(&error));
+            eprintln!("spidair update: {error}");
             ExitCode::FAILURE
         }
     }
@@ -44,15 +44,15 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
     let current = spidair_update::running_version();
     println!("spidair {}", crate::build_identity::version_string());
     if args.rollback {
-        require_managed(layout, &config)?;
+        require_managed(layout)?;
         let (from, to) = rollback(layout)?;
         println!("rolled back from spidair {from} to {to}");
         println!("restart spidair to run {to}");
         return Ok(ExitCode::SUCCESS);
     }
-    // A spidair outside the layout is told how to install itself before any network request.
+    // A checkout's binary is told how to get a release install before any network request.
     if !args.check {
-        require_managed(layout, &config)?;
+        require_managed(layout)?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -94,69 +94,40 @@ fn settings_update() -> Result<serde_json::Value, UpdateError> {
     Ok(settings.update)
 }
 
-/// Why this spidair cannot be updated or rolled back, or `None` when it can.
-fn refusal(layout: &Layout, config: &UpdateConfig) -> Result<Option<String>, UpdateError> {
+/// A checkout's binary is not a release install: it says how to get one instead of replacing itself.
+fn require_managed(layout: &Layout) -> Result<(), UpdateError> {
     let exe = std::env::current_exe().map_err(UpdateError::Io)?;
-    refusal_of(&exe, layout, config)
+    if layout.is_managed(&exe) {
+        return Ok(());
+    }
+    Err(UpdateError::Refused(format!(
+        "this spidair is a development build ({}), and /update only replaces a release install under {}.\n\
+         Run {} once, then use the installed spidair.",
+        exe.display(),
+        layout.root().display(),
+        install_script()
+    )))
 }
 
-/// [`refusal`] for the program `exe`: it has to run from the layout, and nothing else may lie where the `current` link
-/// belongs. A link that is only missing is no reason: the update makes it.
-fn refusal_of(exe: &Path, layout: &Layout, config: &UpdateConfig) -> Result<Option<String>, UpdateError> {
-    let link_can_be_made = || Ok::<_, UpdateError>(layout.current()?.is_some() || !layout.current_link().exists());
-    if layout.is_managed(exe) && link_can_be_made()? {
-        return Ok(None);
-    }
-    let dev = crate::build_identity::is_dev_build();
-    Ok(Some(refusal_text(exe, layout, config, dev)))
+/// `engine/tools/install.sh` of the checkout this binary was built from (a dev build is the only path that asks).
+fn install_script() -> String {
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    normalize(&engine.join("tools").join("install.sh"))
+        .display()
+        .to_string()
 }
 
-fn require_managed(layout: &Layout, config: &UpdateConfig) -> Result<(), UpdateError> {
-    refusal(layout, config)?.map_or(Ok(()), |text| Err(UpdateError::Refused(text)))
-}
-
-/// The refusal: what is wrong, and the command that puts it right, on a line of its own. The command is for the program's
-/// own folder, so it is the same in cmd and PowerShell, with or without a space in the path. Short: `/update` shows it in
-/// a dialog of ten rows.
-fn refusal_text(exe: &Path, layout: &Layout, config: &UpdateConfig, dev: bool) -> String {
-    let folder = exe.parent().unwrap_or(exe).display();
-    let install = crate::cmd_install::COMMAND;
-    if layout.is_managed(exe) {
-        return format!(
-            "Nothing was changed: something else is in the place of the link to the active version.\n  its place: \
-             {}\nTo put that right, run this in a terminal in {folder}:\n  {install}",
-            layout.current_link().display()
-        );
+fn normalize(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
     }
-    if dev {
-        return format!(
-            "Nothing was changed: this spidair is a development build, which no release updates.\n  it runs from: \
-             {folder}\nTo get a release, download its archive from {}, unpack it, and run this in a terminal in its \
-             folder:\n  {install}",
-            config.releases_page()
-        );
-    }
-    format!(
-        "Nothing was changed: this spidair was put in its folder by hand, so there is no install to update.\n  it runs \
-         from: {folder}\nTo make an install of the files you have (no download, no admin rights), run this in a terminal \
-         in that folder:\n  {install}\nSettings, keys and sessions stay as they are."
-    )
-}
-
-/// The error in words, with a way on when the network refuses the download.
-fn explain(error: &UpdateError) -> String {
-    match error {
-        UpdateError::Http {
-            status: 403 | 407 | 451,
-            ..
-        } => format!(
-            "{error}\nThe server, or a filter of this network, refuses this download; nothing was changed. On a company \
-             network, ask IT to allow it. A release archive that you may download is installed with `{}` in its unpacked \
-             folder.",
-            crate::cmd_install::COMMAND
-        ),
-        _ => error.to_string(),
-    }
+    out
 }
 
 /// The release and its notes: `latest` is the newest stable one; `target` is the version `--to` named (which can be
@@ -220,17 +191,13 @@ fn confirm(question: &str) -> Result<bool, UpdateError> {
 pub(crate) fn spawn_tui(ui: UnboundedSender<UiRequest>, agent_dir: &Path, args: &str) {
     let settings = spidair_config::Settings::load(&agent_dir.join("settings.json")).unwrap_or_default();
     let action = args.trim().to_owned();
-    let dev = crate::build_identity::is_dev_build().then(crate::build_identity::version_string);
     tokio::spawn(async move {
         let outcome = match Layout::locate() {
-            Ok(layout) => match UpdateConfig::from_process(&settings.update) {
-                Ok(config) => run_tui(&ui, config, &layout, &action, dev.as_deref()).await,
-                Err(why) => Err(UpdateError::Refused(why)),
-            },
+            Ok(layout) => run_tui(&ui, UpdateConfig::from_process(&settings.update), &layout, &action).await,
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
-            tell_failure(&ui, &explain(&error));
+            notify(&ui, &format!("update: {error}"), Level::Error);
         }
     });
 }
@@ -240,13 +207,12 @@ async fn run_tui(
     config: UpdateConfig,
     layout: &Layout,
     action: &str,
-    dev: Option<&str>,
 ) -> Result<(), UpdateError> {
     let current = spidair_update::running_version();
     let client = ReleaseClient::new(config)?;
     match action {
         "rollback" => {
-            if !managed_here(ui, layout, client.config())? {
+            if !managed_here(ui, layout)? {
                 return Ok(());
             }
             let (from, to) = rollback(layout)?;
@@ -258,51 +224,15 @@ async fn run_tui(
             Ok(())
         }
         "" | "check" => {
-            if action.is_empty() && !managed_here(ui, layout, client.config())? {
+            if action.is_empty() && !managed_here(ui, layout)? {
                 return Ok(());
-            }
-            if action == "check" {
-                notify(ui, "Checking for a new version…", Level::Info);
             }
             let found = check(&client, &current).await?;
-            let Check::Available { version, .. } = &found else {
-                offer(ui, None);
-                // Short lines: a notice is cut at the panel's edge.
-                let text = match dev {
-                    Some(_) => format!("no release is newer than this dev build ({current})"),
-                    None => format!("spidair {current} is up to date"),
-                };
-                notify(ui, &text, Level::Info);
-                return Ok(());
-            };
-            // A development build is not a release, so a check never calls one an update; a bare /update in a release
-            // install still asks to install it.
-            if dev.is_some() && action == "check" {
-                offer(ui, None);
-                notify(
-                    ui,
-                    &format!("{version} is released; not offered to a dev build"),
-                    Level::Info,
-                );
-                if layout.is_managed(&std::env::current_exe().map_err(UpdateError::Io)?) {
-                    notify(ui, "/update installs it over this dev build", Level::Info);
-                }
-                return Ok(());
+            match &found {
+                Check::UpToDate { current } => notify(ui, &format!("spidair {current} is up to date"), Level::Info),
+                Check::Available { .. } => show_available(ui, layout, &client, &found).await?,
             }
-            // Installed by an earlier /update and not restarted into: there is nothing left to install.
-            if layout.current()?.as_ref() == Some(version) {
-                offer(ui, None);
-                notify(
-                    ui,
-                    &format!("spidair {version} is installed; /restart runs it in this session"),
-                    Level::Info,
-                );
-                return Ok(());
-            }
-            if dev.is_none() {
-                offer(ui, Some(version.to_string()));
-            }
-            show_available(ui, layout, &client, &found).await
+            Ok(())
         }
         other => {
             notify(
@@ -351,7 +281,6 @@ async fn show_available(
     }
     let trust = ReleaseTrust::embedded()?;
     let outcome = install(client, layout, &trust, None, current).await?;
-    offer(ui, None);
     notify(ui, &format!("spidair {} installed", outcome.version), Level::Info);
     notify(
         ui,
@@ -364,32 +293,21 @@ async fn show_available(
     Ok(())
 }
 
-/// Whether this binary can be updated; one that cannot is told why and how to change that, and the command stops there.
-fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout, config: &UpdateConfig) -> Result<bool, UpdateError> {
-    let refused = refusal(layout, config)?;
-    if let Some(text) = &refused {
-        tell_failure(ui, text);
+/// Whether this binary is a release install; a checkout's binary is told how to get one and the command stops there.
+fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout) -> Result<bool, UpdateError> {
+    if layout.is_managed(&std::env::current_exe().map_err(UpdateError::Io)?) {
+        return Ok(true);
     }
-    Ok(refused.is_none())
+    notify(ui, &dev_build_message(layout), Level::Error);
+    Ok(false)
 }
 
-/// Why an update did not happen: one line is a notice; a text with steps to take is a dialog, because a notice joins the
-/// lines, is cut after a few of them and fades.
-fn tell_failure(ui: &UnboundedSender<UiRequest>, text: &str) {
-    if text.contains('\n') {
-        ui.send(UiRequest::Report {
-            title: "spidair was not updated".to_owned(),
-            lines: text.lines().map(str::to_owned).collect(),
-        })
-        .ok();
-    } else {
-        notify(ui, &format!("update: {text}"), Level::Error);
-    }
-}
-
-/// Tells the Settings tab which newer release its button installs (`None`: the button checks again).
-fn offer(ui: &UnboundedSender<UiRequest>, version: Option<String>) {
-    ui.send(UiRequest::SetUpdate(version)).ok();
+fn dev_build_message(layout: &Layout) -> String {
+    format!(
+        "this spidair is a development build; /update replaces a release install under {}. Run {} once, then use the installed spidair",
+        layout.root().display(),
+        install_script()
+    )
 }
 
 fn notify(ui: &UnboundedSender<UiRequest>, text: &str, level: Level) {
@@ -407,88 +325,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_refusal_says_why_and_names_the_install_command() {
-        let layout = Layout::for_home(Path::new("/home/user"));
-        let exe = Path::new("/opt/my tools/spidair");
-        let hand = refusal_text(exe, &layout, &UpdateConfig::github(), false);
-        for part in [
-            "Nothing was changed",
-            "by hand",
-            "it runs from: /opt/my tools\n",
-            &format!("\n  {}\n", crate::cmd_install::COMMAND),
-            "Settings, keys and sessions stay",
-        ] {
-            assert!(hand.contains(part), "{part:?} in {hand}");
-        }
+    fn the_install_script_of_a_checkout_is_named_without_dot_dots() {
+        let script = install_script();
         assert!(
-            !hand.contains("development build") && !hand.contains("install.sh"),
-            "{hand}"
+            Path::new(&script).ends_with(Path::new("engine/tools/install.sh")),
+            "{script}"
         );
-        // A checkout's build is no release: it is sent to one, not told to install itself.
-        let dev = refusal_text(exe, &layout, &UpdateConfig::github(), true);
-        assert!(
-            dev.contains("development build") && dev.contains("https://github.com/y0c0ms/spidair/releases"),
-            "{dev}"
-        );
-        assert!(dev.contains(crate::cmd_install::COMMAND), "{dev}");
-        // In the layout, but with a folder in the place of `current`.
-        let inside = layout.binary(&Version::new(0, 2, 13));
-        let broken = refusal_text(&inside, &layout, &UpdateConfig::github(), true);
-        let link = layout.current_link().display().to_string();
-        assert!(broken.contains(&link) && broken.contains("something else"), "{broken}");
-        assert!(broken.contains(crate::cmd_install::COMMAND), "{broken}");
-        // The path of the machine that built this binary is never named (CI's workspace, on a release build).
-        assert!(!dev.contains(env!("CARGO_MANIFEST_DIR")), "{dev}");
-    }
-
-    #[test]
-    fn only_an_install_that_an_update_can_replace_is_not_refused() {
-        let home = tempfile::tempdir().unwrap();
-        let layout = Layout::for_home(home.path());
-        let version = Version::new(0, 1, 0);
-        let exe = layout.binary(&version);
-        std::fs::create_dir_all(layout.version_dir(&version)).unwrap();
-        std::fs::write(&exe, "x").unwrap();
-        let refused = |exe: &Path| refusal_of(exe, &layout, &UpdateConfig::github()).unwrap().is_some();
-        // A crash in the middle of a swap leaves no link: the update makes it again.
-        assert!(!refused(&exe), "a missing link");
-        layout.swap_to(&version).unwrap();
-        assert!(!refused(&exe), "a whole install");
-        assert!(
-            refused(&home.path().join("Downloads/spidair")),
-            "a program put there by hand"
-        );
-        // An install laid out by hand: a real folder in the place of the link.
-        let other = tempfile::tempdir().unwrap();
-        let layout = Layout::for_home(other.path());
-        std::fs::create_dir_all(layout.current_link()).unwrap();
-        let inside = layout.current_link().join("spidair");
-        assert!(refusal_of(&inside, &layout, &UpdateConfig::github()).unwrap().is_some());
-    }
-
-    #[test]
-    fn a_failure_of_one_line_is_a_notice() {
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        tell_failure(&ui, "network: no route");
-        let Some(UiRequest::Notify { text, level }) = rx.try_recv().ok() else {
-            panic!("a notice")
-        };
-        assert_eq!((text.as_str(), level), ("update: network: no route", Level::Error));
-    }
-
-    #[test]
-    fn a_download_that_a_filter_refuses_is_explained_and_other_errors_are_not() {
-        let refused = |status| UpdateError::Http {
-            status,
-            url: "https://github.com/x".to_owned(),
-        };
-        let text = explain(&refused(403));
-        assert!(text.starts_with("http 403 from https://github.com/x\n"), "{text}");
-        assert!(
-            text.contains("ask IT") && text.contains(crate::cmd_install::COMMAND),
-            "{text}"
-        );
-        assert_eq!(explain(&refused(500)), "http 500 from https://github.com/x");
+        assert!(!script.contains(".."), "{script}");
     }
 
     #[test]
@@ -551,14 +394,7 @@ mod tests {
     }
 
     fn newer_release() -> serde_json::Value {
-        let asset = |name: &str| json!({"name": name, "browser_download_url": format!("/d/{name}"), "size": 1});
-        let archive = if cfg!(windows) {
-            "spidair-9.9.9-x86_64-pc-windows-gnu.zip"
-        } else {
-            "spidair-9.9.9-x86_64-unknown-linux-gnu.tar.gz"
-        };
-        json!([{"tag_name": "v9.9.9", "body": "- faster", "draft": false, "prerelease": false,
-            "assets": [asset(archive), asset("SHA384SUMS"), asset("SHA384SUMS.mldsa")]}])
+        json!([{"tag_name": "v9.9.9", "body": "- faster", "draft": false, "prerelease": false, "assets": []}])
     }
 
     fn source(server: &wiremock::MockServer) -> UpdateConfig {
@@ -582,126 +418,10 @@ mod tests {
         (text, level)
     }
 
-    /// The dialog of a refusal, in which the command can be read whole.
-    async fn report_of(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (String, Vec<String>) {
-        let Some(UiRequest::Report { title, lines }) = rx.recv().await else {
-            panic!("a dialog")
-        };
-        (title, lines)
-    }
-
-    fn seen_as(request: UiRequest) -> String {
-        match request {
-            UiRequest::SetUpdate(version) => format!("offer {version:?}"),
-            UiRequest::Notify { text, .. } => text,
-            UiRequest::Confirm { title, reply, .. } => {
-                reply.send(false).unwrap();
-                title
-            }
-            _ => panic!("an unexpected request"),
-        }
-    }
-
-    /// What a run sent to the screen: the offers on the Settings button, the notices, and the titles of the dialogs
-    /// (answered no).
-    async fn screen_of(server: &wiremock::MockServer, layout: &Layout, action: &str, dev: Option<&str>) -> Vec<String> {
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let seen = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            while let Some(request) = rx.recv().await {
-                seen.push(seen_as(request));
-            }
-            seen
-        });
-        run_tui(&ui, source(server), layout, action, dev).await.unwrap();
-        drop(ui);
-        seen.await.unwrap()
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_command_reads_the_source_of_the_settings_file_and_answers_on_the_screen() {
-        let server = wiremock::MockServer::start().await;
-        releases_at(&server, newer_release()).await;
-        let agent = tempfile::tempdir().unwrap();
-        let settings = json!({"update": {"baseUrl": server.uri(), "repo": "y0c0ms/spidair"}});
-        std::fs::write(agent.path().join("settings.json"), settings.to_string()).unwrap();
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        spawn_tui(ui, agent.path(), " check ");
-        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await;
-        let Ok(Some(UiRequest::Notify { text, .. })) = first else {
-            panic!("a notice")
-        };
-        assert_eq!(text, "Checking for a new version…");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_check_offers_only_a_newer_release_on_the_settings_button() {
-        let home = tempfile::tempdir().unwrap();
-        let layout = Layout::for_home(home.path());
-        let server = wiremock::MockServer::start().await;
-        releases_at(&server, newer_release()).await;
-        let seen = screen_of(&server, &layout, "check", None).await;
-        assert_eq!(
-            seen,
-            [
-                "Checking for a new version…",
-                "offer Some(\"9.9.9\")",
-                "Install spidair 9.9.9?"
-            ]
-        );
-
-        let older = wiremock::MockServer::start().await;
-        releases_at(&older, json!([{"tag_name": "v0.0.1"}])).await;
-        let seen = screen_of(&older, &layout, "check", None).await;
-        assert_eq!(seen[1], "offer None");
-        assert!(seen[2].ends_with("is up to date"), "{seen:?}");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_development_build_is_never_offered_an_update() {
-        let home = tempfile::tempdir().unwrap();
-        let layout = Layout::for_home(home.path());
-        let server = wiremock::MockServer::start().await;
-        releases_at(&server, newer_release()).await;
-        let build = "0.2.11 (dev, abc123, built 2026-12-24)";
-        let current = spidair_update::running_version();
-        let seen = screen_of(&server, &layout, "check", Some(build)).await;
-        assert_eq!(seen[1], "offer None", "{seen:?}");
-        assert_eq!(seen[2], "9.9.9 is released; not offered to a dev build");
-        assert_eq!(seen.len(), 3, "no dialog: {seen:?}");
-
-        let older = wiremock::MockServer::start().await;
-        releases_at(&older, json!([])).await;
-        let seen = screen_of(&older, &layout, "check", Some(build)).await;
-        assert_eq!(seen[2], format!("no release is newer than this dev build ({current})"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_release_already_installed_asks_for_a_restart_and_is_not_offered_again() {
-        let home = tempfile::tempdir().unwrap();
-        let layout = Layout::for_home(home.path());
-        let installed = Version::new(9, 9, 9);
-        std::fs::create_dir_all(layout.version_dir(&installed)).unwrap();
-        std::fs::write(layout.binary(&installed), "x").unwrap();
-        layout.swap_to(&installed).unwrap();
-        let server = wiremock::MockServer::start().await;
-        releases_at(&server, newer_release()).await;
-        let seen = screen_of(&server, &layout, "check", None).await;
-        assert_eq!(
-            seen[1..],
-            [
-                "offer None",
-                "spidair 9.9.9 is installed; /restart runs it in this session"
-            ]
-        );
-    }
-
     /// The confirm dialog the check asks, answered no; its title and message.
     async fn confirm_asked(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (String, String) {
-        let (title, message, reply) = loop {
-            if let UiRequest::Confirm { title, message, reply } = rx.recv().await.expect("a confirm dialog") {
-                break (title, message, reply);
-            }
+        let Some(UiRequest::Confirm { title, message, reply }) = rx.recv().await else {
+            panic!("a confirm dialog")
         };
         reply.send(false).unwrap();
         (title, message)
@@ -714,58 +434,18 @@ mod tests {
             .expect("the update task")
     }
 
-    /// The source a child of [`printed_by_check`] checks; unset in the parent.
-    const CHECK_SOURCE_VAR: &str = "SPIDAIR_TEST_CHECK_SOURCE";
-
-    /// What `--check` (with `--to`) prints against `server`. A test cannot read its own `println!`, so the test `test`
-    /// runs again in a child process, where [`ran_as_check_child`] runs the command, and its output is read here.
-    async fn printed_by_check(test: &str, server: &wiremock::MockServer) -> String {
-        let module = module_path!().split_once("::").map_or("", |(_, module)| module);
-        let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
-        child
-            .arg(format!("{module}::{test}"))
-            .args(["--exact", "--nocapture", "--test-threads=1"])
-            .env(CHECK_SOURCE_VAR, server.uri());
-        let out = tokio::task::spawn_blocking(move || child.output())
-            .await
-            .expect("the wait")
-            .expect("the child runs");
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).expect("text")
-    }
-
-    /// In the child of [`printed_by_check`], runs the check of `to` and returns true.
-    async fn ran_as_check_child(to: Option<Version>) -> bool {
-        let Ok(uri) = std::env::var(CHECK_SOURCE_VAR) else {
-            return false;
-        };
-        let home = tempfile::tempdir().unwrap();
-        let config = UpdateConfig::new(uri, "y0c0ms/spidair", None);
-        let out = run_on_thread(update_args(true, to), config, Layout::for_home(home.path())).await;
-        assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
-        true
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_names_the_newer_release_and_writes_nothing() {
-        if ran_as_check_child(None).await {
-            return;
-        }
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
         assert!(!home.path().join(".local").exists(), "a check installs nothing");
-        let printed = printed_by_check("a_check_names_the_newer_release_and_writes_nothing", &server).await;
-        assert!(printed.contains("latest:  9.9.9"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_check_of_the_running_version_or_an_older_release_is_up_to_date() {
-        if ran_as_check_child(None).await {
-            return;
-        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -775,16 +455,6 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let out = run_on_thread(update_args(true, None), source(&server), Layout::for_home(home.path())).await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
-        let printed = printed_by_check(
-            "a_check_of_the_running_version_or_an_older_release_is_up_to_date",
-            &server,
-        )
-        .await;
-        let current = spidair_update::running_version();
-        assert!(
-            printed.contains(&format!("spidair {current} is up to date")),
-            "{printed}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -806,9 +476,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_version_that_is_a_release_is_the_target_of_the_check() {
-        if ran_as_check_child(Some(Version::new(0, 0, 5))).await {
-            return;
-        }
         let server = wiremock::MockServer::start().await;
         releases_at(
             &server,
@@ -823,8 +490,6 @@ mod tests {
         )
         .await;
         assert!(matches!(out, Ok(code) if code == ExitCode::SUCCESS), "{out:?}");
-        let printed = printed_by_check("a_named_version_that_is_a_release_is_the_target_of_the_check", &server).await;
-        assert!(printed.contains("target:  0.0.5"), "{printed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -854,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_checkout_refuses_to_install_or_roll_back_and_names_the_install_command() {
+    async fn a_checkout_refuses_to_install_or_roll_back_and_names_the_installer() {
         let server = wiremock::MockServer::start().await;
         releases_at(&server, newer_release()).await;
         let home = tempfile::tempdir().unwrap();
@@ -863,7 +528,7 @@ mod tests {
             panic!("a refusal: {install:?}")
         };
         assert!(
-            message.contains("development build") && message.contains(crate::cmd_install::COMMAND),
+            message.contains("development build") && message.contains("install.sh"),
             "{message}"
         );
 
@@ -887,10 +552,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let layout = Layout::for_home(home.path());
-        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
-        assert_eq!(notice_of(&mut rx).await.0, "Checking for a new version…");
-        assert!(matches!(rx.recv().await, Some(UiRequest::SetUpdate(None))));
-        let (text, level) = notice_of(&mut rx).await;
+        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
+        let Some(UiRequest::Notify { text, level, .. }) = rx.recv().await else {
+            panic!("a notice")
+        };
         assert_eq!(level, Level::Info);
         assert_eq!(
             text,
@@ -906,7 +571,7 @@ mod tests {
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let layout = Layout::for_home(home.path());
         let asked = tokio::spawn(async move { confirm_asked(&mut rx).await });
-        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
+        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
         let (title, message) = asked.await.unwrap();
         assert_eq!(title, "Install spidair 9.9.9?");
         assert!(
@@ -928,7 +593,7 @@ mod tests {
         let (ui, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let layout = Layout::for_home(home.path());
-        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
+        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -938,14 +603,12 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for action in ["rollback", ""] {
-            run_tui(&ui, source(&server), &layout, action, None).await.unwrap();
-            let (title, lines) = report_of(&mut rx).await;
-            assert_eq!(title, "spidair was not updated");
-            assert!(lines[0].contains("development build"), "{action}: {lines:?}");
-            let command = format!("  {}", crate::cmd_install::COMMAND);
-            assert!(lines.contains(&command), "on a line of its own: {lines:?}");
+            run_tui(&ui, source(&server), &layout, action).await.unwrap();
+            let (text, level) = notice_of(&mut rx).await;
+            assert_eq!(level, Level::Error);
+            assert!(text.contains("development build"), "{action}: {text}");
         }
-        run_tui(&ui, source(&server), &layout, "bogus", None).await.unwrap();
+        run_tui(&ui, source(&server), &layout, "bogus").await.unwrap();
         let (text, level) = notice_of(&mut rx).await;
         assert_eq!(level, Level::Error);
         assert!(text.contains("unknown argument \"bogus\""), "{text}");

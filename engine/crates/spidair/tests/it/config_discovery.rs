@@ -142,9 +142,9 @@ fn lead() -> Value {
 
 #[tokio::test]
 async fn lead_mode_in_the_repo_config_applies_without_env() {
-    // Depth 2 is inside the lead limit (3) but at the flat limit (2): `subagent` is offered only in lead mode.
+    // Depth 1 is inside the lead limit (3) but at the flat limit (1): `subagent` is offered only in lead mode.
     let repo = Repo::new(Some(&lead())).await;
-    let tools = repo.tools_at_depth("2", &[]).await;
+    let tools = repo.tools_at_depth("1", &[]).await;
     assert!(tools.contains(&"subagent".to_owned()), "{tools:?}");
 }
 

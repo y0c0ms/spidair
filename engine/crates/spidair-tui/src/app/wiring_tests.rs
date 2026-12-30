@@ -1,6 +1,6 @@
 //! The edit pane's wiring into the app shell: the toggle keys, the keys and pastes the pane takes while it has them, Esc
 //! back to the prompt, `/edit`'s path resolution, the `OpenEditView` command that never leaves for the host, and the
-//! side strip's new tabs (Git `alt+4`, Todo `alt+5`, Jobs `alt+6`).
+//! side strip's new tabs (Git `alt+4`, Notes `alt+5`, Todo `alt+6`).
 //!
 //! Everything goes through [`App::handle_terminal`], as the UI loop does, on an explicit clock and a `TestBackend`
 //! screen, so the assertions are the ones the operator would see.
@@ -15,8 +15,7 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
 use super::{App, AppCommand};
-use crate::panel::changes::{Change, ChangeKind};
-use crate::panel::side::files::FilesView;
+use crate::commands::CommandOutcome;
 use crate::theme::Theme;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -146,14 +145,29 @@ fn edit_resolves_a_relative_path_against_the_session_folder() {
 }
 
 #[test]
-fn alt_four_five_and_six_are_git_todo_and_jobs() {
+fn the_open_edit_view_command_never_leaves_for_the_host() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("a.rs");
+    fs::write(&file, "fn main() {}\n").expect("write");
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    let outcome = CommandOutcome::Send(AppCommand::OpenEditView {
+        path: Some(file),
+        line: Some(1),
+    });
+    assert_eq!(app.run_outcome(outcome, now), None);
+    assert!(app.edit.is_open(), "the app ran it itself");
+}
+
+#[test]
+fn alt_four_five_and_six_are_git_notes_and_todo() {
     let (_dir, file, mut app, now) = file_in_a_folder("alpha\n");
     // The pane shows, which puts the side column on screen (Files first); the keys need a drawn column.
     open_with_edit(&mut app, &file, now);
     screen_with(&mut app, "alpha");
     assert_eq!(app.side.current_id(), Some("files"), "entering selects Files");
 
-    for (digit, id) in [('4', "git"), ('5', "todo"), ('6', "jobs")] {
+    for (digit, id) in [('4', "git"), ('5', "notes"), ('6', "todo")] {
         assert_eq!(press(&mut app, KeyCode::Char(digit), ALT, now), None);
         assert_eq!(app.side.current_id(), Some(id), "alt+{digit}");
     }
@@ -293,56 +307,4 @@ fn a_second_ctrl_c_after_the_window_is_a_first_one() {
         press(&mut app, KeyCode::Char('c'), CTRL, t0 + Duration::from_secs(3)),
         None
     );
-}
-
-/// `AltGr` on Windows arrives as Ctrl+Alt: the characters it types go into the prompt, not to the shortcut that drops
-/// them. The rule is `keys::altgr_text_key`; the bound Ctrl+Alt+E keeps its action (the test above).
-#[cfg(windows)]
-#[test]
-fn an_altgr_character_is_typed_into_the_prompt_on_windows() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    for c in "@{[]}\\~€".chars() {
-        assert_eq!(press(&mut app, KeyCode::Char(c), CTRL | ALT, now), None, "AltGr+{c}");
-    }
-    assert_eq!(app.editor.text(), "@{[]}\\~€");
-}
-
-/// Off Windows `AltGr` is the plain character already, so a Ctrl+Alt character stays a chord the prompt does not type.
-#[cfg(not(windows))]
-#[test]
-fn a_ctrl_alt_character_is_not_typed_off_windows() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    assert_eq!(press(&mut app, KeyCode::Char('@'), CTRL | ALT, now), None);
-    assert_eq!(app.editor.text(), "");
-}
-
-/// Ctrl+Enter is a newline in the prompt, as Ctrl+J is on unix (a line feed on a `ConPTY` is Enter with Control): it does
-/// not submit.
-#[test]
-fn ctrl_enter_is_a_newline_and_does_not_submit() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    assert_eq!(press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE, now), None);
-    assert_eq!(
-        press(&mut app, KeyCode::Enter, CTRL, now),
-        None,
-        "Ctrl+Enter does not submit"
-    );
-    assert_eq!(app.editor.text(), "a\n");
-}
-
-#[test]
-fn changed_files_draw_the_column_and_an_unchanged_folder_does_not() {
-    let (_dir, _file, mut app, _now) = file_in_a_folder("alpha\n");
-    assert!(!app.side_wanted(), "nothing to show");
-    let files = app.side.view_mut::<FilesView>().expect("the Files tab");
-    files.set_changes(vec![Change {
-        path: "a.rs".to_owned(),
-        kind: ChangeKind::Modified,
-        added: Some(1),
-        removed: None,
-    }]);
-    assert!(app.side_wanted());
 }

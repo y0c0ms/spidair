@@ -83,7 +83,7 @@ fn rg_on_path() -> bool {
     }
     *FOUND.get_or_init(|| {
         let exe = if cfg!(windows) { "rg.exe" } else { "rg" };
-        spidair_types::path_dirs().iter().any(|dir| dir.join(exe).is_file())
+        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
     })
 }
 
@@ -115,22 +115,9 @@ fn rules(tools: &[&str]) -> String {
     rules.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
 }
 
-/// The operator's rules: the `Operator rules` section of the repo's `DECISIONS.md`, extracted by `build.rs`. It is the same
-/// text in every run, on every machine (no timestamp, no per-machine copy); only the operator edits it.
-pub(crate) const OPERATOR_RULES: &str = include_str!(concat!(env!("OUT_DIR"), "/operator_rules.md"));
-
-/// The operator rules as the prompt renders them, for a prompt that replaces the default sections.
-pub(crate) fn operator_rules_text() -> String {
-    SystemPrompt::from_sections([section(OPERATOR_RULES_SECTION, OPERATOR_RULES)]).text()
-}
-
-/// The name of the operator rules section, rendered as `<operator_rules>`.
-pub(crate) const OPERATOR_RULES_SECTION: &str = "operator_rules";
-
 /// Pi's section names in the order Pi renders them. A name not listed here follows them, in the order it was added.
-pub(crate) const SECTION_ORDER: [&str; 9] = [
+pub(crate) const SECTION_ORDER: [&str; 8] = [
     "preamble",
-    OPERATOR_RULES_SECTION,
     "tools",
     "rules",
     "docs",
@@ -294,20 +281,6 @@ pub(crate) fn is_headless(profile: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_operator_rules_are_the_root_decisions_section_when_the_repo_has_it() {
-        // The export has no root DECISIONS.md: the test then has nothing to compare with.
-        let Ok(text) = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DECISIONS.md"))
-        else {
-            return;
-        };
-        let heading = "## Operator rules\n";
-        let start = text.find(heading).expect("DECISIONS.md has the Operator rules section") + heading.len();
-        let rest = &text[start..];
-        let end = rest.find("\n## ").unwrap_or(rest.len());
-        assert_eq!(OPERATOR_RULES, rest[..end].trim());
-    }
 
     #[test]
     fn prompt_lists_tools_rules_context_cwd_and_date() {

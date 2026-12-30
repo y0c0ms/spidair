@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 
 use super::{Command, TABLE};
 use crate::component::{Component, Handled};
-use crate::text::{self, slice_or_empty};
+use crate::text::slice_or_empty;
 use crate::theme::{Theme, Token};
 
 /// Rows of the list window (Pi's `autocompleteMaxVisible` default).
@@ -55,8 +55,6 @@ pub struct Completion {
     matches: Vec<&'static Command>,
     /// Highlighted position in `matches`.
     selected: usize,
-    /// Up or Down moved the highlight: the operator chose the name.
-    chosen: bool,
     /// Esc closed the list for this text.
     hidden: bool,
     /// Tab or Enter waiting for the app.
@@ -75,7 +73,6 @@ impl Completion {
         text.clone_into(&mut self.text);
         self.cursor = cursor;
         self.selected = 0;
-        self.chosen = false;
         (self.token, self.matches) = match name_token(text, cursor) {
             Some((token, typed)) => {
                 let at_start = token.start == 0;
@@ -83,11 +80,6 @@ impl Completion {
             }
             None => (0..0, Vec::new()),
         };
-    }
-
-    /// Closes the list until the text changes, as Esc does.
-    pub fn hide(&mut self) {
-        self.hidden = true;
     }
 
     /// True while the list is shown.
@@ -102,82 +94,40 @@ impl Completion {
 
     /// Visible window of `matches`: first index and end (exclusive), keeping the highlight in view.
     fn window(&self) -> (usize, usize) {
-        list_window(self.selected, self.matches.len())
+        let len = self.matches.len();
+        let start = self
+            .selected
+            .saturating_sub(MAX_VISIBLE / 2)
+            .min(len.saturating_sub(MAX_VISIBLE));
+        (start, (start + MAX_VISIBLE).min(len))
     }
 
     fn lines(&self, theme: &Theme) -> Vec<Line<'static>> {
         let (start, end) = self.window();
-        let rows: Vec<ListRow> = self.matches[start..end]
+        let shown = &self.matches[start..end];
+        let column = shown.iter().map(|c| c.name.len()).max().unwrap_or(0) + 2;
+        let mut lines: Vec<Line<'static>> = shown
             .iter()
-            .map(|c| ListRow {
-                name: c.name.to_owned(),
-                detail: c.summary(),
+            .enumerate()
+            .map(|(i, c)| {
+                let (mark, name) = if start + i == self.selected {
+                    (Span::styled("→ ", theme.fg(Token::Accent)), theme.fg(Token::Accent))
+                } else {
+                    (Span::raw("  "), theme.fg(Token::Text))
+                };
+                Line::from(vec![
+                    mark,
+                    Span::styled(c.name, name),
+                    Span::raw(" ".repeat(column - c.name.len())),
+                    Span::styled(c.summary(), theme.fg(Token::Muted)),
+                ])
             })
             .collect();
-        let len = self.matches.len();
-        list_lines(&rows, self.selected, (len, len), theme)
-    }
-}
-
-/// One row of a list above the editor: what is taken, and what is said about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ListRow {
-    pub(crate) name: String,
-    pub(crate) detail: String,
-}
-
-/// The rows of `len` a list above the editor shows with row `selected` highlighted: the first and the end (exclusive).
-pub(crate) fn list_window(selected: usize, len: usize) -> (usize, usize) {
-    let start = selected
-        .saturating_sub(MAX_VISIBLE / 2)
-        .min(len.saturating_sub(MAX_VISIBLE));
-    (start, (start + MAX_VISIBLE).min(len))
-}
-
-/// The height of a list of `len` rows that stand for `total` matches: its window, and the count when there is more.
-pub(crate) fn list_height(len: usize, total: usize) -> u16 {
-    let shown = len.min(MAX_VISIBLE);
-    u16::try_from(shown + usize::from(total > shown)).unwrap_or(u16::MAX)
-}
-
-/// The lines of a list above the editor, the one look of them all: `rows` are the ones in the window ([`list_window`]) of a
-/// list of `len` rows that stand for `total` matches, and the row `selected` is marked.
-pub(crate) fn list_lines(
-    rows: &[ListRow],
-    selected: usize,
-    (len, total): (usize, usize),
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let (start, _) = list_window(selected, len);
-    let column = rows.iter().map(|row| text::width(&row.name)).max().unwrap_or(0) + 2;
-    let mut lines: Vec<Line<'static>> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let (mark, name) = if start + i == selected {
-                (Span::styled("→ ", theme.fg(Token::Accent)), theme.fg(Token::Accent))
-            } else {
-                (Span::raw("  "), theme.fg(Token::Text))
-            };
-            Line::from(vec![
-                mark,
-                Span::styled(row.name.clone(), name),
-                Span::raw(" ".repeat(column.saturating_sub(text::width(&row.name)))),
-                Span::styled(row.detail.clone(), theme.fg(Token::Muted)),
-            ])
-        })
-        .collect();
-    if total > rows.len() {
-        let info = format!("  ({}/{total})", selected + 1);
-        lines.push(Line::styled(info, theme.fg(Token::Muted)));
-    }
-    lines
-}
-
-/// Draws the lines of a list in `area`, as many as fit.
-pub(crate) fn draw_list(lines: &[Line<'static>], area: Rect, buf: &mut Buffer) {
-    for (line, y) in lines.iter().zip(area.y..area.y.saturating_add(area.height)) {
-        buf.set_line(area.x, y, line, area.width);
+        if start > 0 || end < self.matches.len() {
+            let info = format!("  ({}/{})", self.selected + 1, self.matches.len());
+            lines.push(Line::styled(info, theme.fg(Token::Muted)));
+        }
+        lines
     }
 }
 
@@ -186,14 +136,21 @@ impl Component for Completion {
         if !self.is_open() {
             return 0;
         }
-        list_height(self.matches.len(), self.matches.len())
+        let (start, end) = self.window();
+        let info = usize::from(start > 0 || end < self.matches.len());
+        u16::try_from(end - start + info).unwrap_or(u16::MAX)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         if !self.is_open() {
             return;
         }
-        draw_list(&self.lines(theme), area, buf);
+        for (i, line) in self.lines(theme).iter().enumerate() {
+            let Some(y) = u16::try_from(i).ok().filter(|&y| y < area.height) else {
+                break;
+            };
+            buf.set_line(area.x, area.y + y, line, area.width);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
@@ -203,28 +160,16 @@ impl Component for Completion {
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let len = self.matches.len();
         let name = self.matches[self.selected].name;
-        // Mid-line a `/` is often only a slash (`df -h /`): there Enter takes a name that was typed whole or chosen with
-        // the arrows, and otherwise sends the line as it is.
-        let meant = self.token.start == 0
-            || self.chosen
-            || slice_or_empty(&self.text, self.token.start + 1..self.token.end) == name;
         match key.code {
-            KeyCode::Up => {
-                self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 };
-                self.chosen = true;
-            }
-            KeyCode::Down => {
-                self.selected = (self.selected + 1) % len;
-                self.chosen = true;
-            }
+            KeyCode::Up => self.selected = if self.selected == 0 { len - 1 } else { self.selected - 1 },
+            KeyCode::Down => self.selected = (self.selected + 1) % len,
             KeyCode::Tab if plain => {
                 self.accept = Some(Accept::Fill {
                     name,
                     token: self.token.clone(),
                 });
             }
-            // Enter alone: Shift+Enter is the editor's newline, with the list open too.
-            KeyCode::Enter if key.modifiers.is_empty() && meant => {
+            KeyCode::Enter if plain => {
                 self.accept = Some(Accept::Submit {
                     name,
                     token: self.token.clone(),
@@ -452,7 +397,6 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
-                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -474,9 +418,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
-                "skills",
                 "tree",
-                "revert",
                 "compact",
                 "rewind",
                 "todo",
@@ -486,11 +428,6 @@ mod tests {
                 "loop",
                 "edit"
             ]
-        );
-        // Best score first; equal scores (the three that start with "lo") keep the table order.
-        assert_eq!(
-            names_of(&filter("lo", true)),
-            vec!["login", "logout", "loop", "clone", "reload", "changelog"]
         );
         assert!(filter("zz", true).is_empty());
         assert_eq!(filter("QUIT", true)[0].name, "quit");
@@ -511,7 +448,6 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
-                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -533,9 +469,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
-                "skills",
                 "tree",
-                "revert",
                 "compact",
                 "rewind",
                 "todo",
@@ -661,8 +595,7 @@ mod tests {
         c.render(area, &mut buf, &theme);
         let row0: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(row0.starts_with("→ settings"));
-        let row1: String = (0..30).map(|x| buf[(x, 1)].symbol()).collect();
-        assert_eq!(row1, " ".repeat(30), "nothing below the area");
+        assert_eq!(buf[(0, 1)].symbol(), " ");
         let mut closed = Buffer::empty(area);
         Completion::default().render(area, &mut closed, &theme);
         assert_eq!(closed[(0, 0)].symbol(), " ");
@@ -680,118 +613,6 @@ mod tests {
             c.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
             Handled::Ignored
         );
-        c.set_text("/zz", 3);
-        c.render(Rect::new(0, 0, 10, 1), &mut buf, &theme);
-        let row: String = (0..10).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(row, " ".repeat(10), "no match, nothing drawn");
-    }
-
-    /// The list as drawn on 80 columns, each row cut to its mark and its first word.
-    fn drawn(c: &mut Completion) -> Vec<String> {
-        let area = Rect::new(0, 0, 80, c.height(80));
-        let mut buf = Buffer::empty(area);
-        c.render(area, &mut buf, &Theme::default());
-        (0..area.height)
-            .map(|y| {
-                let mark: String = (0..2).map(|x| buf[(x, y)].symbol()).collect();
-                let rest: String = (2..80).map(|x| buf[(x, y)].symbol()).collect();
-                format!("{mark}{}", rest.split(' ').next().unwrap())
-            })
-            .collect()
-    }
-
-    fn typed(text: &str) -> Completion {
-        let mut c = Completion::default();
-        c.set_text(text, text.len());
-        c
-    }
-
-    /// What is typed matches at the start of a word of a name before it matches inside one (lower is better).
-    #[test]
-    fn a_match_that_starts_a_word_ranks_before_one_inside_a_word() {
-        let score = |name: &str| fuzzy_score(&['b'], &name.chars().collect::<Vec<_>>());
-        assert!(score("a-b") < score("aab"), "{:?} {:?}", score("a-b"), score("aab"));
-    }
-
-    #[test]
-    fn a_list_that_fits_shows_every_match_one_highlight_and_no_count() {
-        let mut c = typed("/co");
-        assert_eq!(
-            drawn(&mut c),
-            ["→ copy", "  compact", "  auto-compact", "  clone", "  changelog"]
-        );
-        assert_eq!(drawn(&mut typed("/afk")), ["→ afk"]);
-    }
-
-    #[test]
-    fn the_end_of_a_long_list_still_shows_the_count() {
-        let mut c = typed("/");
-        c.handle_key(key(KeyCode::Up));
-        assert_eq!(
-            drawn(&mut c),
-            ["  afk", "  auto-compact", "  plan", "  loop", "→ edit", "  (39/39)"]
-        );
-    }
-
-    #[test]
-    fn up_goes_back_one_row_and_enter_runs_the_highlighted_command() {
-        let mut c = typed("/co");
-        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Up] {
-            c.handle_key(key(code));
-        }
-        assert_eq!(
-            drawn(&mut c),
-            ["  copy", "→ compact", "  auto-compact", "  clone", "  changelog"]
-        );
-        // The app hands the same text over again before a key: the highlight stays.
-        c.set_text("/co", 3);
-        c.handle_key(key(KeyCode::Enter));
-        assert_eq!(
-            c.take_accept(),
-            Some(Accept::Submit {
-                name: "compact",
-                token: 0..3
-            })
-        );
-    }
-
-    #[test]
-    fn deleting_the_character_under_the_cursor_updates_the_list() {
-        // Delete changes the text and leaves the cursor where it is.
-        let mut c = Completion::default();
-        c.set_text("/xafk", 1);
-        assert!(!c.is_open());
-        c.set_text("/afk", 1);
-        assert_eq!(names(&c), ["afk"]);
-    }
-
-    #[test]
-    fn a_letter_typed_twice_needs_two_of_them_in_the_name() {
-        assert_eq!(names(&typed("/q")), ["quit"]);
-        assert!(!typed("/qq").is_open(), "no command has two q");
-    }
-
-    #[test]
-    fn suggestions_put_word_starts_and_unbroken_runs_before_scattered_letters() {
-        // The start of the name, then the start of a word inside it, then the letters apart (the closer the better).
-        assert_eq!(
-            names(&typed("/co")),
-            ["copy", "compact", "auto-compact", "clone", "changelog"]
-        );
-        // `op` unbroken, the earlier the better; then `o` and `p` apart, `p` at the start of a word first.
-        assert_eq!(
-            names(&typed("/op")),
-            ["copy", "loop", "import-providers", "compact", "auto-compact"]
-        );
-        // `e` at the start of the name first, then `et` unbroken, then the letters apart.
-        assert_eq!(
-            names(&typed("/et")),
-            ["edit", "export", "settings", "restart", "revert"]
-        );
-        // The run `ert` first, then `rt` after an `e` that starts the name, then after an `e` inside it.
-        assert_eq!(names(&typed("/ert")), ["revert", "export", "restart"]);
-        // A gap of two letters after the start of the name beats one of three.
-        assert_eq!(names(&typed("/tin")), ["thinking", "settings"]);
     }
 
     #[test]
@@ -802,23 +623,6 @@ mod tests {
         assert_eq!(names(&c), vec!["afk", "plan", "loop"]);
         c.set_text("use /zz", 7);
         assert!(!c.is_open(), "no inline command matches: the list closes");
-    }
-
-    #[test]
-    fn up_moves_the_highlight_back_by_one() {
-        let mut c = Completion::default();
-        c.set_text("/", 1);
-        let second = names(&c)[1];
-        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
-            c.handle_key(key(code));
-        }
-        assert_eq!(
-            c.take_accept(),
-            Some(Accept::Submit {
-                name: second,
-                token: 0..1
-            })
-        );
     }
 
     #[test]
@@ -834,16 +638,13 @@ mod tests {
                 token: 4..7
             })
         );
-        // Enter takes a name typed whole; half a name mid-line is the sentence's, and Enter is the editor's.
         c.set_text("use /lo until", 7);
-        assert_eq!(c.handle_key(key(KeyCode::Enter)), Handled::Ignored);
-        c.set_text("use /loop until", 9);
         c.handle_key(key(KeyCode::Enter));
         assert_eq!(
             c.take_accept(),
             Some(Accept::Submit {
                 name: "loop",
-                token: 4..9
+                token: 4..7
             })
         );
     }

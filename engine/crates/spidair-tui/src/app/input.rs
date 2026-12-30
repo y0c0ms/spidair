@@ -5,66 +5,35 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 use super::plan::PlanRequest;
 use super::plan_tab::{self, PlanKey};
-use super::{App, AppCommand, QUIT_WINDOW, Reply, is_program_notice};
-use crate::clipboard_paste::image_mime;
+use super::{App, AppCommand, QUIT_WINDOW, Reply};
 use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
 use crate::dialog::{Dialog, DialogOutcome, PlanChoice, Select, SelectItem};
-use crate::keyboard::KeyOwner;
-use crate::keys::{self, Action};
+use crate::keys::{self, Action, PanelAction, PanelContext};
+use crate::panel::browser::BrowserView;
 use crate::text::slice_or_empty;
 use crate::theme::Token;
 use crate::widgets::Level;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// How long the typing must pause before a question of the agent's takes the typed keys (see [`App::typed_ahead`]).
-const TYPING_PAUSE: Duration = Duration::from_secs(1);
-
 impl App {
-    /// The key as the text it types: on Windows a character that `AltGr` made (reported as Ctrl+Alt) is the character,
-    /// unless its chord is bound (see [`keys::altgr_text_key`]). The byte `0x08`, which some terminals send for Backspace
-    /// and is read as Ctrl+H, is Backspace in every text field, unless ctrl+h is bound. Elsewhere the key is unchanged.
-    pub(super) fn typed_key(&self, key: KeyEvent) -> KeyEvent {
-        let bound = self.keymap.action(key).is_some() || keys::panel_bound(key);
-        let ctrl_h = key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL;
-        // The program in the Jobs shell gets the byte as it was sent.
-        if ctrl_h && !bound && !self.side.takes_quit_keys() {
-            return KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, key.kind);
-        }
-        keys::altgr_text_key(key, cfg!(windows), bound)
-    }
-
-    /// Whether `key` is a character with Super, Hyper or Meta held that nothing is bound to. A terminal with kitty's
-    /// keyboard protocol passes such chords on (Cmd+C, Super+V): they type no letter, wherever the keys are. The browser
-    /// view keeps them, since its page has shortcuts of its own.
-    pub(super) fn is_foreign_chord(&self, key: KeyEvent) -> bool {
-        let foreign = [KeyModifiers::SUPER, KeyModifiers::HYPER, KeyModifiers::META];
-        matches!(key.code, KeyCode::Char(_))
-            && foreign.into_iter().any(|held| key.modifiers.contains(held))
-            && self.keymap.action(key).is_none()
-    }
-
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
-        self.widgets.key_pressed(now);
-        // With voice off the only voice text on screen is a failure notice, and it lasts for one key.
-        if !self.voice.strip.is_on() {
-            self.voice.strip.clear_notice();
-        }
-        self.voice.hold.clear_message();
-        // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
-        // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
-        // With a question in front the shell does not have the keys, and Ctrl+C is the app's again.
-        let shell_keeps_quit = self.side.takes_quit_keys() && self.dialogs.is_empty();
-        if self.keymap.action(key) == Some(Action::Clear) && !shell_keeps_quit {
+        // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open.
+        if self.keymap.action(key) == Some(Action::Clear) {
             return self.clear_key(now);
         }
         // Whether the prompt has the keys before this press: an Esc another box or panel had is theirs, and the press
         // that moves the keys back to the prompt is consumed (see [`App::escape`]).
+        // Backspace in an empty prompt takes the reply chip away first: the chip is the prompt's, not a character.
+        if key.code == KeyCode::Backspace && self.reply.is_some() && self.editor.is_empty() && !self.side.focused() {
+            self.drop_reply_chip();
+            return None;
+        }
         let prompt_owns = !self.keys_elsewhere();
         if !self.side.focused() {
             self.settle_slash();
@@ -83,15 +52,8 @@ impl App {
         if self.find_takes_keys() && self.find_key(key, now) {
             return None;
         }
-        if self.toggle_focus_key(key, now) {
+        if self.toggle_focus_key(key) {
             return None;
-        }
-        if self.keymap.action(key) == Some(Action::HoldToSpeak) && !self.keys_elsewhere() {
-            return self.hold_key(key, now);
-        }
-        // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
-        if self.voice_key(key, now) {
-            return self.take_voice_command().map(AppCommand::Voice);
         }
         self.handle_app_key(key, now, prompt_owns)
     }
@@ -116,27 +78,23 @@ impl App {
         self.first_frame.session_id(slot).map(str::to_owned)
     }
 
-    /// Tab between the side column and the open file view: true when it moved the keys or the column used it. The prompt keeps
-    /// its Tab (a command's completion), and so do a buffer being edited (it is text), a box or a text field of the
-    /// column, and a dialog in front. Any other view of the column has the first say: a shell uses every key, and the Files tab's
-    /// Tab is its search field.
-    fn toggle_focus_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+    /// Tab between the side column and the open file view: true when it moved the focus. The buffer being edited
+    /// keeps Tab (it is text), so the toggle waits for the view's Nav stage, and a dialog in front keeps the key.
+    fn toggle_focus_key(&mut self, key: KeyEvent) -> bool {
         let tab = key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE;
-        if !tab || !self.edit.is_open() || !self.dialogs.is_empty() {
-            return false;
-        }
-        let kept = match self.keyboard.owner() {
-            KeyOwner::Prompt => true,
-            KeyOwner::File => self.edit.stage() == crate::panel::edit::Stage::Edit,
-            KeyOwner::Side => self.side.modal() || self.side.takes_text(),
-        };
-        if kept {
+        if !tab
+            || !self.edit.is_open()
+            || self.edit.stage() == crate::panel::edit::Stage::Edit
+            || !self.dialogs.is_empty()
+        {
             return false;
         }
         if self.edit.is_focused() {
+            self.edit.blur();
             self.side.set_focused(true);
-        } else if !self.side_key(key, now) {
+        } else {
             self.edit.focus();
+            self.side.set_focused(false);
         }
         self.dirty = true;
         true
@@ -148,35 +106,31 @@ impl App {
         if self.app_key(key, now) {
             return self.after_app_key();
         }
-        // Shift+Tab cycles the thinking level (Pi) only while the prompt has the keys. A dialog's Confirm toggle, a
-        // focused side tab (its Shift+Tab moves its panes, or does nothing) and the other panes keep the key: a level
-        // change the operator did not mean rewrites the cache.
-        if key.code == KeyCode::BackTab && prompt_owns {
+        // Shift+Tab is Confirm's yes/no toggle inside a dialog, so it cycles the thinking level only without one (Pi).
+        if key.code == KeyCode::BackTab && self.dialogs.is_empty() {
             return self.cycle_thinking(now);
         }
         // Tab moves the focus between the side column and the main area's file view, with the view's rule as the
         // marker. A buffer being edited keeps Tab (it is text), so the toggle waits for the view's Nav stage.
         let action = self.keymap.action(key);
-        if let Some(view) = self.view_action(action) {
+        if let Some(view) = action.filter(|a| a.is_view()) {
             self.view(view, now);
             return None;
         }
-        let free = match self.dialog_key(key, now) {
-            Ok(free) => free,
+        let editing = match self.dialog_key(key, now) {
+            Ok(editing) => editing,
             Err(sent) => return sent,
         };
-        // A key that the file pane or the side column has and does not use goes nowhere: the prompt is not looked at then. (A
-        // `/` of the column can have given the prompt the keys just now.)
-        let editing = free && self.keyboard.is(KeyOwner::Prompt);
-        if editing && let Err(sent) = self.list_key(key, now) {
-            return sent;
+        if editing && self.completion.handle_key(key) == Handled::Consumed {
+            return self.accept_completion(now);
         }
         let handled = match action {
             Some(key @ (Action::Dequeue | Action::PasteImage)) if editing => Some(self.prompt_key(key, now)),
-            Some(Action::Exit) if free && self.editor.is_empty() => Some(self.quit_request()),
-            Some(Action::CycleForward) if free => Some(self.cycle_model(true, now)),
-            Some(Action::CycleBackward) if free => Some(self.cycle_model(false, now)),
-            Some(Action::SelectModel) if free => Some(self.run_command("/model", now)),
+            Some(Action::Clear) => Some(self.clear_key(now)),
+            Some(Action::Exit) if self.editor.is_empty() => Some(Some(self.sent(AppCommand::Quit))),
+            Some(Action::CycleForward) if editing => Some(self.cycle_model(true, now)),
+            Some(Action::CycleBackward) if editing => Some(self.cycle_model(false, now)),
+            Some(Action::SelectModel) if editing => Some(self.run_command("/model", now)),
             Some(Action::EditorExternal) if editing => Some(Some(AppCommand::ExternalEditor)),
             Some(Action::FollowUp) if editing && self.running => Some(self.queue_follow_up(now)),
             _ => None,
@@ -184,11 +138,10 @@ impl App {
         if let Some(out) = handled {
             return out;
         }
-        if self.end_of_chat(key, editing) || !editing {
+        if !editing {
             return None;
         }
         if self.editor.handle_key(key) == Handled::Consumed {
-            self.last_typed = (!self.editor.is_empty()).then_some(now);
             return self.submitted(now);
         }
         match action {
@@ -197,85 +150,10 @@ impl App {
         }
     }
 
-    /// End is the prompt's while it moves the cursor to the end of the line. When the cursor is there already, or a dialog
-    /// that does not use the key is in front (not `editing`), the chat on show goes to its end and follows again. True when
-    /// the chat took the key.
-    fn end_of_chat(&mut self, key: KeyEvent, editing: bool) -> bool {
-        let plain = key.code == KeyCode::End && key.modifiers.is_empty();
-        if !plain || !self.chat_on_show() {
-            return false;
-        }
-        let caret = self.editor.cursor_offset();
-        if editing {
-            self.editor.handle_key(key);
-        }
-        if self.editor.cursor_offset() == caret {
-            self.shown_transcript_mut().scroll_to_bottom();
-        }
-        true
-    }
-
-    /// The transcript's view `action` asks for, unless the question in front wants the key: Page Up and Page Down are its
-    /// own when it has more to show than fits.
-    fn view_action(&self, action: Option<Action>) -> Option<Action> {
-        let paged = self.dialogs.front().is_some_and(|(dialog, _)| dialog.is_cut());
-        action.filter(|a| a.is_view() && !(paged && matches!(a, Action::PageUp | Action::PageDown)))
-    }
-
-    /// A question the user did not open (an approval, a plan, a questionnaire, a host's or tool's yes/no) that comes while
-    /// they are typing does not take the words meant for the prompt as its answer: the `y` of a word would allow a command
-    /// nobody read. Until the typing pauses for [`TYPING_PAUSE`], a typed character, Backspace and the prompt's editing
-    /// chords go on into the prompt and Enter does nothing (it does not make the pause longer: whoever presses it is done
-    /// typing). The other keys (Esc, the arrows) are the question's at once. The dialog says so meanwhile
-    /// ([`App::typing_held_until`]). True when the key was typing.
-    fn typed_ahead(&mut self, key: KeyEvent, now: Instant) -> bool {
-        if self.typing_held_until(now).is_none() {
-            return false;
-        }
-        match key.code {
-            // The prompt's own chords too (Ctrl+A, Ctrl+Y, Alt+B): the user is still editing.
-            KeyCode::Char(_) | KeyCode::Backspace
-                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() || self.keymap.action(key).is_none() =>
-            {
-                self.editor.handle_key(key);
-                self.last_typed = Some(now);
-            }
-            KeyCode::Enter => {}
-            _ => return false,
-        }
-        true
-    }
-
-    /// While the typed keys go to the prompt although a question is in front (see [`App::typed_ahead`]): when that ends if
-    /// nothing more is typed.
-    pub(super) fn typing_held_until(&self, now: Instant) -> Option<Instant> {
-        let asked = self.dialogs.front().is_some_and(|(dialog, reply)| match dialog {
-            Dialog::Approval(_) | Dialog::Ask(_) | Dialog::Plan(_) => !dialog.uses_editor(),
-            // The confirms the app itself asks (an unsaved buffer, a job to stop) follow a key of the user's.
-            Dialog::Confirm(_) => matches!(reply, Reply::Confirm(_)),
-            // The host's list: a program's message can raise the cache question while the user types.
-            Dialog::Select(_) => matches!(reply, Reply::Select(_)),
-            _ => false,
-        });
-        let until = self.last_typed? + TYPING_PAUSE;
-        (asked && now < until).then_some(until)
-    }
-
-    /// The typing has paused at `now`: the question in front takes the keys from here on. True when the dialog must be drawn
-    /// again without the line that said otherwise.
-    pub(super) fn end_typing_hold(&mut self, now: Instant) -> bool {
-        let over = self.last_typed.is_some_and(|at| now >= at + TYPING_PAUSE);
-        if over {
-            self.last_typed = None;
-        }
-        over && !self.dialogs.is_empty()
-    }
-
     /// `?` on an empty prompt names the frame's glyphs in the notice line instead of being typed.
     fn legend_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let question = key.code == KeyCode::Char('?') && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        // With the side column focused the key is its tab's: the panel lists the tab's keys.
-        if !question || self.keys_elsewhere() || !self.editor.is_empty() {
+        if !question || !self.dialogs.is_empty() || !self.editor.is_empty() {
             return false;
         }
         let legend = crate::prompt_frame::legend(self.prompt.glyphs());
@@ -283,23 +161,9 @@ impl App {
         true
     }
 
-    /// The front dialog takes the key first: `Err` when it used it (with what it sent) or the key was still typing for the
-    /// prompt (see [`App::typed_ahead`]), else `Ok` with whether the editor
+    /// The front dialog takes the key first: `Err` when it used it (with what it sent), else `Ok` with whether the editor
     /// and its list may see the key (no dialog is open).
     fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> Result<bool, Option<AppCommand>> {
-        if self.typed_ahead(key, now) || self.answer_repeats(key, now) {
-            return Err(None);
-        }
-        let open = self.dialogs.len();
-        let used = self.front_dialog_key(key, now);
-        if self.dialogs.len() < open {
-            self.last_answer = Some((Some(key.code), now));
-        }
-        used
-    }
-
-    /// [`App::dialog_key`] once the key is known to be the front dialog's.
-    fn front_dialog_key(&mut self, key: KeyEvent, now: Instant) -> Result<bool, Option<AppCommand>> {
         if let PlanKey::Used(sent) = self.plan_decision_key(key, now) {
             return Err(sent);
         }
@@ -307,7 +171,7 @@ impl App {
             return Ok(true);
         };
         let handled = dialog.handle_key(key);
-        let sent = self.line_from_dialog().or_else(|| self.finish_dialog(now));
+        let sent = self.finish_dialog(now);
         if handled == Handled::Consumed {
             Err(sent)
         } else {
@@ -315,38 +179,11 @@ impl App {
         }
     }
 
-    /// A line typed or pasted into the front list that is none of its choices: it was meant for the prompt, so it goes there,
-    /// behind what the prompt holds. A program's line goes to the host as its message: nobody is there to send it.
-    pub(super) fn line_from_dialog(&mut self) -> Option<AppCommand> {
-        let Some((Dialog::Select(select), _)) = self.dialogs.front_mut() else {
-            return None;
-        };
-        let line = select.take_line()?;
-        if is_program_notice(&line) {
-            select.line_went_to_agent();
-            return Some(self.programs_line(&line));
-        }
-        let held = self.editor.text();
-        let text = if held.trim().is_empty() {
-            line
-        } else {
-            format!("{held}\n{line}")
-        };
-        self.editor.set_text(&text);
-        None
-    }
-
-    /// The command of a line a program typed: not the operator's message, and no sign of them (see [`Presence`](super::Presence)).
-    fn programs_line(&self, line: &str) -> AppCommand {
-        self.presence.line_was_a_programs();
-        AppCommand::FromProgram(line.trim().to_owned())
-    }
-
-    /// The prompt's keys that do not change the run: Alt+Up takes the queue back (the host answers), Ctrl+V pastes the
-    /// clipboard into the prompt.
+    /// The prompt's keys that do not change the run: Alt+Up takes the queue back (the host answers), Ctrl+V pastes a
+    /// clipboard image into the prompt.
     fn prompt_key(&mut self, action: Action, now: Instant) -> Option<AppCommand> {
         if action == Action::PasteImage {
-            self.paste_clipboard(now);
+            self.paste_clipboard_image(now);
             None
         } else {
             Some(AppCommand::Dequeue)
@@ -361,17 +198,14 @@ impl App {
         self.editor
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let pastes = self.editor.take_submitted_pastes();
-        let shell = self.editor.take_submitted_shell();
-        let text = self.editor.take_submit()?;
-        if shell {
-            return self.run_shell_line(&text, now);
-        }
-        self.run_line(&text, &pastes, true, now)
+        self.editor
+            .take_submit()
+            .and_then(|text| self.run_line(&text, &pastes, true, now))
     }
 
     /// A run's tab is read-only: a prompt typed there is not sent (it is the Agent's), and a notice says so. True when the
     /// tab is a run's, so the caller must not send.
-    pub(super) fn run_tab_read_only(&mut self, now: Instant) -> bool {
+    fn run_tab_read_only(&mut self, now: Instant) -> bool {
         if !matches!(self.tabs.current(), crate::panel::tabs::Current::Run(_)) {
             return false;
         }
@@ -389,110 +223,59 @@ impl App {
         if self.edit_handoff.is_some() {
             return Some(AppCommand::ExternalEditor);
         }
-        self.live_browser_wants()
+        self.browser_mut()
+            .and_then(BrowserView::take_open_request)
+            .map(AppCommand::OpenBrowser)
     }
 
-    /// Pasted text goes to whoever has the keys and to nobody else: what stands in front (an overlay, a question, the find bar),
-    /// else the file pane, the side column or the prompt. One that takes no text says so: a paste must not vanish.
+    /// Pasted text: the edit pane while it edits (its `i`), else the overlay in front, else the focused browser view, else
+    /// the front dialog or the editor (a big paste is then offered as a file).
     pub(super) fn paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        if self.overlay_open() {
-            return self.overlay_paste(text, now);
-        }
-        if !self.dialogs.is_empty() {
-            return self.dialog_paste(text, now);
-        }
-        if self.find_takes_keys() {
-            self.find_paste(text, now);
+        if self.edit.on_paste(text) {
             return None;
         }
-        let used = match self.keyboard.owner() {
-            KeyOwner::Prompt => {
-                // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is
-                // read instead.
-                if text.is_empty() {
-                    self.paste_clipboard(now);
-                } else {
-                    self.paste_into_prompt(text, now);
-                }
-                true
-            }
-            KeyOwner::File => self.edit.on_paste(text),
-            KeyOwner::Side => {
-                self.replay_slash(now);
-                self.side.paste(text)
-            }
-        };
-        if !used {
-            // Short: the notice is one line, also beside the column on a narrow screen.
-            let who = match self.keyboard.owner() {
-                KeyOwner::Side => self.side.current_title().unwrap_or("the side panel").to_owned(),
-                KeyOwner::File | KeyOwner::Prompt => "the open file".to_owned(),
-            };
-            self.not_pasted(&format!("{who} takes no text here (esc: prompt)"), now);
+        // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard's image
+        // is read instead, into the prompt. Nothing else is open to take it.
+        if text.is_empty() && self.overlay.is_none() && self.dialogs.is_empty() {
+            self.paste_clipboard_image(now);
+            return None;
+        }
+        if self.side_modal() && self.side.paste(text) {
+            return None;
+        }
+        if self.overlay_open() {
+            return self.overlay_paste(text);
+        }
+        if !self.browser_paste(text, now) {
+            self.paste_text(text, now);
         }
         None
-    }
-
-    /// Pasted text with a question in front. While the operator still types for the prompt it is the prompt's, as the keys are
-    /// (see [`App::typed_ahead`]).
-    fn dialog_paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        let typing = self.typing_held_until(now).is_some();
-        match self.dialogs.front_mut() {
-            Some((dialog, _)) if !typing && !dialog.uses_editor() => {
-                if dialog.handle_paste(text) == Handled::Ignored {
-                    self.not_pasted("the question in front takes no text", now);
-                }
-                self.line_from_dialog()
-            }
-            _ => {
-                self.paste_into_prompt(text, now);
-                None
-            }
-        }
-    }
-
-    pub(super) fn not_pasted(&mut self, why: &str, now: Instant) {
-        self.widgets.notify(format!("Not pasted: {why}"), Level::Warning, now);
-        self.dirty = true;
     }
 
     /// The prompt the editor just submitted: a slash command runs here, anything else goes to the agent.
     pub(super) fn submitted(&mut self, now: Instant) -> Option<AppCommand> {
         // Taken first, so a command leaves no pastes behind.
         let pastes = self.editor.take_submitted_pastes();
-        let shell = self.editor.take_submitted_shell();
         let text = self.editor.take_submit()?;
-        if shell && !is_program_notice(&text) {
-            return self.run_shell_line(&text, now);
-        }
+        self.transcript.scroll_to_bottom();
         self.run_line(&text, &pastes, false, now)
     }
 
     /// A line the operator submitted, from Enter or from Alt+Enter (`follow_up`): its command runs, else it is sent as
-    /// a prompt. A `/plan` with text turns plan mode on and sends the text in it, as typing `/plan` and then the text
-    /// would. An inline command that was pasted is text (see [`commands::inline_from_paste`]).
+    /// a prompt. An inline `/plan` turns plan mode on and sends the rest of the line in it, as typing `/plan` and then
+    /// the rest would.
     fn run_line(&mut self, text: &str, pastes: &[String], follow_up: bool, now: Instant) -> Option<AppCommand> {
-        // The typing is over, also for a name the command list completed: a question the line opens takes the next key.
-        self.last_typed = None;
-        if is_program_notice(text) {
-            return Some(self.programs_line(text));
-        }
-        let from_paste = commands::inline_from_paste(text, pastes)
-            || commands::inline_from_paste(text, self.editor.submitted_inline_pastes());
-        if let Some(prompt) = commands::plan_prompt(text).filter(|_| !from_paste) {
-            if self.run_tab_read_only(now) || !self.plan_on(now) {
-                // The text stays in the editor: it is the operator's to send. A request for a plan never goes out as
-                // one that may write.
+        if let Some(prompt) = commands::plan_prompt(text) {
+            if self.run_tab_read_only(now) {
+                // The text stays in the editor: it is the operator's, to send from the Agent's tab.
                 self.editor.set_text(text);
                 return None;
             }
+            self.toggle_plan(now);
             return self.submit_prompt(commands::unescape(&prompt), pastes, follow_up, now);
         }
         let typed_single_line = pastes.is_empty() && !text.contains('\n');
-        if let Some(outcome) =
-            commands::dispatch_submitted(text, &self.commands, typed_single_line).filter(|_| !from_paste)
-        {
-            self.show_the_end_for_a_sentence(text);
+        if let Some(outcome) = commands::dispatch_submitted(text, &self.commands, typed_single_line) {
             return self.run_outcome(outcome, now);
         }
         if self.run_tab_read_only(now) {
@@ -500,16 +283,7 @@ impl App {
             self.editor.set_text(text);
             return None;
         }
-        self.say_shell_goes_later(now);
         self.submit_prompt(commands::unescape(text), pastes, follow_up, now)
-    }
-
-    /// A line with a command inside it (`fix the tests /afk`) is a message the operator typed, so the chat goes to its end
-    /// as for any other; a line that starts with `/` is a command and leaves the chat where it is.
-    fn show_the_end_for_a_sentence(&mut self, line: &str) {
-        if !line.trim_start().starts_with('/') {
-            self.transcript.scroll_to_bottom();
-        }
     }
 
     /// Tab or Enter on the command list: the editor takes the name (Enter then submits it, as Pi does).
@@ -535,46 +309,6 @@ impl App {
         None
     }
 
-    /// The list above the editor, the commands' or the files', takes the key first: `Err` when it used it, with what it sent.
-    fn list_key(&mut self, key: KeyEvent, now: Instant) -> Result<(), Option<AppCommand>> {
-        if self.completion.handle_key(key) == Handled::Consumed {
-            return Err(self.accept_completion(now));
-        }
-        if self.mentions.handle_key(key) == Handled::Consumed {
-            self.accept_mention();
-            return Err(None);
-        }
-        Ok(())
-    }
-
-    /// Tab or Enter on the `@` list: the editor takes the file or folder in place of what was typed. A picture is attached as a
-    /// pasted one is, by its path: the host reads and scales it when the message is sent, so no disk is read here. After a
-    /// file a space follows, unless there is one; after a folder the list goes on with what is in it.
-    fn accept_mention(&mut self) {
-        let Some(taken) = self.mentions.take() else {
-            return;
-        };
-        self.last_typed = None;
-        let text = self.editor.text();
-        let spaced = slice_or_empty(&text, taken.token.end..).starts_with(char::is_whitespace);
-        let picture = !taken.dir && image_mime(&taken.path).is_some();
-        if picture {
-            self.editor.replace_range(taken.token, "");
-            let path = taken.path.display().to_string();
-            let quoted = path.contains(char::is_whitespace);
-            let path = if quoted { format!("\"{path}\"") } else { path };
-            self.editor.insert_image(&path, None);
-        } else {
-            self.editor.replace_range(taken.token, &taken.text);
-        }
-        if taken.dir && taken.text.ends_with('"') {
-            // Inside the quotes, where the name goes on.
-            self.editor.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        } else if !taken.dir && !spaced {
-            self.editor.insert_text(" ");
-        }
-    }
-
     /// Runs what a slash command answered: sends it, shows its notice, or opens its pick. Crate-visible for the tests.
     pub(crate) fn run_outcome(&mut self, outcome: CommandOutcome, now: Instant) -> Option<AppCommand> {
         match outcome {
@@ -583,12 +317,6 @@ impl App {
                 self.open_edit_view(path, line, now);
                 None
             }
-            // `/settings`: the Settings tab is the app's own side tab.
-            CommandOutcome::Send(AppCommand::OpenSettingsTab) => {
-                self.open_settings_tab();
-                None
-            }
-            CommandOutcome::Send(AppCommand::Quit) => self.quit_request(),
             CommandOutcome::Send(command) => Some(self.sent(command)),
             CommandOutcome::Overlay(overlay) => {
                 self.open_overlay(*overlay);
@@ -599,8 +327,11 @@ impl App {
             CommandOutcome::Notice(text) if text.contains('\n') => {
                 let mut lines = text.lines();
                 let title = lines.next().unwrap_or_default();
-                let items = lines.map(SelectItem::from);
-                let select = Select::new(title, items).read_only();
+                let items = lines.map(|line| SelectItem {
+                    label: line.to_owned(),
+                    description: None,
+                });
+                let select = Select::new(title, items);
                 self.dialogs
                     .push_back((Dialog::Select(select), Reply::Pick(Vec::new())));
                 None
@@ -618,9 +349,7 @@ impl App {
                     label: item.label.clone(),
                     description: item.detail.clone(),
                 });
-                // The value in use is where the choice starts.
-                let current = items.iter().position(|item| item.detail.as_deref() == Some("current"));
-                let select = Select::new(title, choices).starting_at(current.unwrap_or(0));
+                let select = Select::new(title, choices);
                 let commands = items.into_iter().map(|item| item.command).collect();
                 self.dialogs.push_back((Dialog::Select(select), Reply::Pick(commands)));
                 None
@@ -630,27 +359,10 @@ impl App {
 
     /// Notes a command leaving for the host; `/quit` ends the app.
     pub(super) fn sent(&mut self, command: AppCommand) -> AppCommand {
-        match command {
-            AppCommand::Quit => self.quit = true,
-            AppCommand::SetThinking(level) => self.show_thinking_level(level),
-            _ => {}
+        if command == AppCommand::Quit {
+            self.quit = true;
         }
         command
-    }
-
-    /// Shows the chosen thinking level on the key press, before the host has set it. The host answers with the level in
-    /// force: the same one, or the old one when it refuses the change or asks first. A level the model does not list is
-    /// left to the host, which clamps it.
-    fn show_thinking_level(&mut self, level: spidair_types::ThinkingLevel) {
-        if !self.commands.thinking_levels.contains(&level) {
-            return;
-        }
-        let name = Some(level.as_str().to_owned());
-        self.commands.thinking.clone_from(&name);
-        if self.footer.data.thinking_level.is_some() {
-            self.footer.data.thinking_level = name;
-        }
-        self.dirty = true;
     }
 
     /// Takes the answer of the front dialog once it is done; its reply may be a command for the host. A plan's answer
@@ -680,18 +392,19 @@ impl App {
             let command = self.answer_attach(offer, &outcome, now);
             return Some(self.sent(command));
         }
-        if let Reply::Quit = reply {
-            return (outcome == DialogOutcome::Confirmed(true)).then(|| self.sent(AppCommand::Quit));
-        }
-        if let Reply::SaveConflict(path) = reply {
-            self.answer_save_conflict(&path, &outcome, now);
+        if let Reply::OpenNote { path, title } = reply {
+            // The answer to "Discard the changes to <file> and open <note>?": a yes opens the note, anything else
+            // (no, Esc) keeps the buffer as it is.
+            if outcome == DialogOutcome::Confirmed(true) {
+                self.open_note_discarding(path, title, now);
+            }
             return None;
         }
-        if let Reply::OpenEditView { open, discard } = reply {
+        if let Reply::OpenEditView(open) = reply {
             // The answer to "Discard the changes to <file> and open <file>?": a yes opens the file as the clean path
             // would, anything else keeps the buffer.
             if outcome == DialogOutcome::Confirmed(true) {
-                self.open_edit_view_discarding(open, &discard, now);
+                self.open_edit_view_discarding(open, now);
             }
             return None;
         }
@@ -711,11 +424,11 @@ impl App {
         if matches!(reply, Reply::StopJob(_) | Reply::StopRun(_) | Reply::RunMessage(_)) {
             return Self::answer_run_box(reply, outcome);
         }
-        if let Reply::SwitchEdit { path, discard } = reply {
+        if let Reply::SwitchEdit { path } = reply {
             // The same question from the edit pane's own `[`/`]`: a yes opens the file in the pane, anything else
             // keeps the buffer.
             if outcome == DialogOutcome::Confirmed(true) {
-                self.switch_edit_discarding(path, &discard);
+                self.switch_edit_discarding(path);
             }
             return None;
         }
@@ -761,6 +474,7 @@ impl App {
         let current = self.commands.thinking.as_deref();
         let at = levels.iter().position(|l| Some(l.as_str()) == current);
         let next = levels[at.map_or(0, |i| (i + 1) % levels.len())];
+        self.commands.thinking = Some(next.as_str().to_owned());
         self.widgets
             .notify(format!("Thinking level: {}", next.as_str()), Level::Info, now);
         Some(self.sent(AppCommand::SetThinking(next)))
@@ -768,23 +482,12 @@ impl App {
 
     /// `/plan`: toggles plan mode, the footer badge follows.
     pub(super) fn toggle_plan(&mut self, now: Instant) {
-        let on = self.plan.as_ref().is_some_and(|plan| !plan.enabled());
-        self.set_plan(on, now);
-    }
-
-    /// Turns plan mode on for a `/plan` with text; false, with a notice, when this session has no plan mode.
-    fn plan_on(&mut self, now: Instant) -> bool {
-        self.set_plan(true, now);
-        self.plan.is_some()
-    }
-
-    fn set_plan(&mut self, on: bool, now: Instant) {
         let Some(plan) = self.plan.as_ref() else {
             self.widgets
                 .notify("Plan mode is not available in this session", Level::Info, now);
             return;
         };
-        plan.set(on);
+        let on = plan.toggle();
         self.footer.set_plan(on);
         let text = if on {
             "Plan mode on: read-only until the plan is approved"
@@ -801,19 +504,16 @@ impl App {
     }
 
     /// Bindings that win over the editor, the dialogs and the keymap, in this order: the edit pane's toggle (ctrl+alt+e
-    /// and F7), a side view that has a box open (every key is the panel's), the side panel's width keys (Alt+<, Alt+-, Alt+> and Alt+=),
+    /// and F7), a side view that has a box open (every key is the panel's), the run panel's width keys (Alt+< and Alt+>),
     /// the edit pane while it has the keys, the side panel's keys (its view switch, width, focus and the focused view's
     /// keys), the browser's keys (Ctrl+X stops or resumes the agent, F6 focuses the URL line, and with the view or the URL
     /// line focused every key but Ctrl+C and Ctrl+L, which stay the app's), and the run panel's keys. Three exceptions:
     /// with the browser view focused, Alt+Left and Alt+Right are its history (back, forward) and not the side panel's tab
-    /// steps; and the edit pane only takes keys without Alt, so alt+4 still shows the Git tab while a file is being edited.
-    /// True when `key` was one.
+    /// steps; the edit pane only takes keys without Alt, so alt+5 still shows the Git tab while a file is being edited;
+    /// and `enter` on the Notes tab is the note's to open even while the pane has the keys, because the pane's own
+    /// `enter` would enter Edit on the file it shows instead of opening the note the operator asked for. True when `key`
+    /// was one.
     pub(super) fn app_key(&mut self, key: KeyEvent, now: Instant) -> bool {
-        // A focused shell keeps every key: Ctrl+P is its previous command and Ctrl+F its cursor's way right.
-        if self.side.takes_quit_keys() && self.dialogs.is_empty() {
-            self.side_key(key, now);
-            return true;
-        }
         // Ctrl+F and Ctrl+Shift+F open the find bar wherever the keys are: the edit pane's buffer would otherwise take
         // the key, and the emacs binding it used to have in the prompt is gone.
         if self.keymap.action(key) == Some(Action::Find) {
@@ -825,27 +525,15 @@ impl App {
             self.toggle_edit_view(now);
             return true;
         }
-        // The main area's next view is the app's too, wherever the keys are: alt+0 is the Settings tab's key, so the
+        // The main area's next view is the app's too, wherever the keys are: alt+0 is the side panel's focus key, so the
         // main views cycle on alt+m.
         if self.keymap.action(key) == Some(Action::CycleMainView) {
             self.cycle_main_view();
             return true;
         }
-        // Alt+Shift+B is the Board's, wherever the keys are: Alt+B stays the editor's word back (operator, 2026-12-20).
-        if self.keymap.action(key) == Some(Action::OpenBoard) {
-            self.open_board();
-            return true;
-        }
-        // Ctrl+P opens the Files tab's search field from anywhere, the prompt and the edit pane included, unless a dialog
-        // is in front (a dialog keeps every key).
-        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL && self.dialogs.is_empty() {
-            self.open_files_search();
-            return true;
-        }
         // A side view with a box open (the Git tab's commit box) keeps every key, Esc and alt+0 included; the panel
         // only does its own thing with a key the view did not use, and nothing reaches the prompt.
-        // A question takes the keys from the box: nobody could answer it behind a search field or an input row.
-        if self.side_modal() && self.dialogs.is_empty() {
+        if self.side_modal() {
             self.side_key(key, now);
             return true;
         }
@@ -862,22 +550,38 @@ impl App {
         if self.legend_key(key, now) {
             return true;
         }
-        // Ctrl+N starts a reminder from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
+        // Ctrl+N starts a note from anywhere: the prompt never types it. The edit pane keeps its own keys (a focused
         // buffer owns every key it understands, and a file being edited must not lose a character to the tab).
         if key.code == KeyCode::Char('n') && key.modifiers == KeyModifiers::CONTROL && !self.edit.is_focused() {
-            self.new_reminder(now);
+            self.new_note(now);
             return true;
+        }
+        if self.browser_takes_keys()
+            && key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            return self.browser_key(key, now);
         }
         // The edit pane in the main area, while it has the keys. Alt-prefixed keys are the app's (and the panel's), so
         // alt+5 and alt+0 keep working with the pane focused. A dialog in front keeps them instead: the pane must not
         // type the `y` or `n` of its answer into the buffer (an unsaved buffer is exactly when one is asked).
         if self.edit.is_focused() && self.dialogs.is_empty() && !key.modifiers.contains(KeyModifiers::ALT) {
+            // `enter` on the Notes tab opens the note, whether or not the pane has a file open: the tab was chosen (its
+            // keys are the panel's) and the pane's own `enter` (enter Edit) would otherwise take the key. Files, Git
+            // and the rest keep the pane's keys, as they always have.
+            if key.code == KeyCode::Enter && self.side.current_id() == Some("notes") && self.side_key(key, now) {
+                return true;
+            }
             if self.edit_key(key, now) {
                 return true;
             }
-            return self.browser_key(key);
+            // The pane did not use the key: the side column (a click on its tab hands it the keys, see
+            // `App::side_mouse`) and the browser view come before the prompt, so a file open in the main area never
+            // swallows the keys the operator means for the column. When neither takes it (no tab was chosen, no URL
+            // line is live) it still reaches the prompt, as it always has.
+            return self.side_key(key, now) || self.browser_key(key, now) || self.run_key(key);
         }
-        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key)
+        self.rail_key(key) || self.side_key(key, now) || self.browser_key(key, now) || self.run_key(key)
     }
 
     /// The edit pane's keys, while it has them (see [`App::app_key`]). True when the pane used `key`.
@@ -901,6 +605,123 @@ impl App {
         }
         self.edit.blur();
         self.last_escape = None;
+        true
+    }
+
+    /// Whether the browser view takes the keys: the Browser tab is drawn, no dialog is open, and its view or URL line has
+    /// the focus; or the URL line has it (it works without a stream, see [`App::url_bar_live`]).
+    pub(super) fn browser_takes_keys(&self) -> bool {
+        (self.browser_drawn() && self.dialogs.is_empty() && self.browser().is_some_and(BrowserView::has_focus))
+            || self.url_bar_focused()
+    }
+
+    /// Whether the browser's URL bar is live: the Browser tab is current in a drawn column. Unlike
+    /// [`App::browser_drawn`] it does not need a stream: the operator can type a URL with no browser running.
+    pub(super) fn url_bar_live(&self) -> bool {
+        // Collapsed, the column is the rail: it still has a width, but the browser is not drawn, and the picture
+        // rectangle of its last frame lies over the rail's icons (a click on them went to the page instead).
+        self.side_area.width > 0 && !self.side.collapsed() && self.side.current_id() == Some("browser")
+    }
+
+    /// Whether the URL line has the keys: the bar is live, no dialog is open, and the line is focused.
+    fn url_bar_focused(&self) -> bool {
+        self.dialogs.is_empty()
+            && self.side.current_id() == Some("browser")
+            && self.browser().is_some_and(BrowserView::url_focused)
+    }
+
+    /// The browser's keys. Ctrl+X stops the agent while it drives and resumes it while it is paused (also with the tab
+    /// hidden: a paused stream stays resumable). F6 focuses the URL line while the Browser tab is current, with or without
+    /// a stream; so does Ctrl+L, but only while the page view or the URL line has the keys (otherwise it stays `/model`;
+    /// in the URL line it does nothing). With the view or the URL line focused, every key goes to it except Ctrl+C,
+    /// which keeps its app meaning (quit); the URL line takes every key, so none reaches the page or the prompt. Esc
+    /// with pick mode on cancels it, whichever part has the focus. Alt+\ is never taken here (it is the side panel's
+    /// toggle). True when the browser took `key`.
+    pub(super) fn browser_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.code == KeyCode::Char('\\') && key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        if key.code == KeyCode::Esc
+            && self.dialogs.is_empty()
+            && self.browser_drawn()
+            && self.browser().is_some_and(BrowserView::picking)
+        {
+            if let Some(view) = self.browser_mut() {
+                view.cancel_pick();
+            }
+            self.send_browser(None);
+            return true;
+        }
+        let paused = self.browser().is_some_and(|b| b.pause_reason().is_some());
+        match keys::panel_action(key, PanelContext::Browser) {
+            Some(PanelAction::StopBrowser) if self.browser_drawn() || paused => {
+                self.stop_browser();
+                return true;
+            }
+            Some(PanelAction::FocusUrl)
+                if self.url_bar_live()
+                    && self.dialogs.is_empty()
+                    && (key.code == KeyCode::F(6) || self.browser_takes_keys()) =>
+            {
+                if let Some(view) = self.browser_mut() {
+                    view.focus_url();
+                }
+                return true;
+            }
+            // F6 with the Browser tab hidden or its column not drawn: show the tab and focus the URL line. The column
+            // appears on the next draw; the URL line takes keys before it (see `url_bar_focused`).
+            Some(PanelAction::FocusUrl)
+                if key.code == KeyCode::F(6) && self.dialogs.is_empty() && !self.url_bar_focused() =>
+            {
+                self.select_view("browser");
+                if let Some(view) = self.browser_mut() {
+                    view.focus_url();
+                }
+                self.dirty = true;
+                return true;
+            }
+            _ => {}
+        }
+        let app_key = matches!(self.keymap.action(key), Some(Action::Clear));
+        if !self.browser_takes_keys() || app_key {
+            return false;
+        }
+        let sent = self.browser_mut().and_then(|view| view.key(key, now));
+        self.send_browser(sent);
+        true
+    }
+
+    /// A mouse event over the browser column (not under a dialog): the view takes it when the pointer is on its header (the
+    /// buttons and the URL field work without a stream), in its picture, or when it releases or drags a press it began
+    /// in the picture. The pointer's moves update the header's hover and never count as taken. True when the view took
+    /// it.
+    pub(super) fn browser_mouse(&mut self, m: MouseEvent, now: Instant) -> bool {
+        let moved = m.kind == MouseEventKind::Moved;
+        let over = self.url_bar_live() && self.browser().is_some_and(|view| view.takes_mouse(m.column, m.row));
+        if !over {
+            if moved && let Some(view) = self.browser_mut() {
+                view.clear_hover();
+                self.dirty |= view.take_redraw();
+            }
+            return false;
+        }
+        let wheel = self.panel.wheel;
+        let Some(view) = self.browser_mut() else {
+            return false;
+        };
+        let sent = view.mouse(m, now, wheel);
+        self.dirty |= self.browser_mut().is_some_and(BrowserView::take_redraw);
+        self.send_browser(sent);
+        !moved
+    }
+
+    /// Pasted text while the browser column has the focus: to the page, or into the URL line. True when it took the text.
+    pub(super) fn browser_paste(&mut self, text: &str, now: Instant) -> bool {
+        if !self.browser_takes_keys() {
+            return false;
+        }
+        let sent = self.browser_mut().and_then(|view| view.paste(text, now));
+        self.send_browser(sent);
         true
     }
 
@@ -939,8 +760,7 @@ impl App {
         }
     }
 
-    /// Ctrl+C: the first press keeps the text and asks for a second; a second within [`QUIT_WINDOW`] quits (see
-    /// [`App::quit_request`]). It does
+    /// Ctrl+C: the first press keeps the text and asks for a second; a second within [`QUIT_WINDOW`] quits. It does
     /// not abort a running agent (Esc does).
     pub(super) fn clear_key(&mut self, now: Instant) -> Option<AppCommand> {
         // The window counts the time the UI was free between the presses: a draw in between (a long transcript after a
@@ -952,7 +772,7 @@ impl App {
             .last_ctrl_c
             .is_some_and(|since| free(since, self.busy) < QUIT_WINDOW)
         {
-            return self.quit_request();
+            return Some(self.sent(AppCommand::Quit));
         }
         self.last_ctrl_c = Some((now, self.busy));
         // The prompt frame shows its quit hint for the same window the second press is counted in.

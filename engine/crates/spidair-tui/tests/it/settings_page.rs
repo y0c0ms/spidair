@@ -22,8 +22,6 @@ fn ch(c: char) -> KeyEvent {
 
 fn row(id: &str, group: &str, kind: RowKind, value: Value) -> SettingRow {
     SettingRow {
-        section: spidair_tui::settings::Section::Harness,
-        owner: None,
         id: id.to_owned(),
         group: group.to_owned(),
         label: id.rsplit('.').next().unwrap_or(id).to_owned(),
@@ -59,7 +57,6 @@ fn number(id: &str, group: &str, min: f64, max: f64, step: f64, value: f64) -> S
             min: Some(min),
             max: Some(max),
             step,
-            whole: false,
         },
         json!(value),
     )
@@ -154,13 +151,6 @@ fn toggle_flips_on_enter_space_and_arrows() {
         PageAction::Change {
             id: "a.on".into(),
             value: json!(false)
-        }
-    );
-    assert_eq!(
-        page.handle_key(key(KeyCode::Right)),
-        PageAction::Change {
-            id: "a.on".into(),
-            value: json!(true)
         }
     );
 }
@@ -333,11 +323,9 @@ fn esc_cancels_the_edit_and_does_not_close_the_page() {
 
 #[test]
 fn keys_other_than_the_edit_keys_do_nothing_during_an_edit() {
-    // The row has a save key, so an `s` that reached the page's own keys would save it.
-    let mut page = SettingsPage::new(vec![saved(
-        number("panel.width", "Panel", 1.0, 100.0, 5.0, 60.0),
-        &["panel", "width"],
-    )]);
+    let mut page = sample();
+    page.handle_key(key(KeyCode::Down));
+    page.handle_key(key(KeyCode::Down));
     page.handle_key(key(KeyCode::Enter));
     assert_eq!(
         page.handle_key(ch('s')),

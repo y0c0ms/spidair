@@ -53,11 +53,11 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["process", "feature", "signal"] }  # "feature" gates nix::unistd::sysconf (usage.rs); "signal" is kill (tree_pids' kill)
+nix = { workspace = true, features = ["process", "feature"] }  # "feature" gates nix::unistd::sysconf (usage.rs)
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -29,7 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::panel::edit::EditViews;
-use crate::prompt_frame::icons::{IconMode, glyphs};
+use crate::prompt_frame::icons::IconMode;
 use crate::theme::{Theme, Token};
 
 /// The Agent tab's label (it is always there, and it never closes).
@@ -38,12 +38,9 @@ pub const AGENT: &str = "Agent";
 pub const PLAN: &str = "Plan";
 /// The column before a tab's icon: it is the one column between two tabs, and the current tab's fill starts with it.
 const LEAD: u16 = 1;
-/// The mark after a tab's name: a file's unsaved text, or a run's state (see [`dot_of`]), in the icon mode's bullet.
-fn dot(mode: IconMode) -> String {
-    format!(" {}", glyphs(mode).mark)
-}
+/// The mark after a tab's name: a file's unsaved text, or a run's state (see [`dot_of`]).
+const DOT: &str = " ●";
 /// The close cross of the current file or run tab, pads included.
-/// Drawn in the theme's text colour, bold: the dim colour made it hard to see (operator, 2026-12-18).
 const CLOSE: &str = " ×";
 /// The columns between a tab's icon and its label.
 const GAP: u16 = 1;
@@ -338,7 +335,6 @@ impl Tabs {
         layout: &Layout,
     ) -> u16 {
         let selected = layout.selected(index);
-        let place = layout.places.get(index).copied().unwrap_or(index);
         let chip = Rect::new(x, area.y, layout.width(index), 1);
         if selected {
             buf.set_style(chip, Style::new().bg(Color::Reset));
@@ -359,25 +355,20 @@ impl Tabs {
         buf.set_stringn(x, area.y, &label, usize::from(cols(&label)), label_style);
         x = x.saturating_add(cols(&label));
         if let Some(token) = dot_of(slot) {
-            let dot = dot(layout.mode);
-            buf.set_stringn(x, area.y, &dot, usize::from(area.width), theme.fg(token));
-            x = x.saturating_add(cols(&dot));
+            buf.set_stringn(x, area.y, DOT, usize::from(area.width), theme.fg(token));
+            x = x.saturating_add(cols(DOT));
         }
         if selected && slot.closable {
             let close = Rect::new(x, area.y, cols(CLOSE).min(area.right().saturating_sub(x)), 1);
-            buf.set_stringn(
-                close.x,
-                close.y,
-                CLOSE,
-                usize::from(close.width),
-                theme.fg(Token::Text).add_modifier(Modifier::BOLD),
-            );
+            buf.set_stringn(close.x, close.y, CLOSE, usize::from(close.width), theme.fg(Token::Dim));
             if close.width > 0 {
-                self.hits.push((close, Hit::Close(place)));
+                self.hits.push((close, Hit::Close(index)));
                 x = x.saturating_add(close.width);
             }
         }
-        self.hits.push((chip, Hit::Select(place)));
+        if chip.width > 0 {
+            self.hits.push((chip, Hit::Select(index)));
+        }
         x
     }
 }
@@ -390,24 +381,21 @@ impl Default for Tabs {
 
 /// The strip as it fits `width` columns: which tabs are drawn, and how much of each label.
 struct Layout {
-    /// The tabs that fit, in order (never fewer than the one on show when the row has any width).
+    /// The tabs that fit, in order (never fewer than the first one when the row has any width).
     kept: Vec<Slot>,
-    /// The place of each kept tab in the whole strip: what a click on it names.
-    places: Vec<usize>,
     /// The columns of each kept tab's label (0 when only the icon is drawn).
     labels: Vec<u16>,
     /// The glyph set the widths are counted in.
     mode: IconMode,
-    /// The index in `kept` of the tab on show: its `×` takes columns, the others do not.
+    /// The index of the tab on show: its `×` takes columns, the others do not.
     current: usize,
 }
 
 impl Layout {
     /// Lays the slots out in `width` columns: every label whole, else the widest labels cut until they fit, else
-    /// icons only, else the trailing tabs are left out. The tab on show stays, and the Agent's is the last of the others to go.
-    fn fit(slots: &[Slot], width: u16, mode: IconMode, mut current: usize) -> Self {
+    /// icons only, else the trailing tabs are left out. The Agent's tab is the last to go.
+    fn fit(slots: &[Slot], width: u16, mode: IconMode, current: usize) -> Self {
         let mut kept: Vec<Slot> = slots.to_vec();
-        let mut places: Vec<usize> = (0..slots.len()).collect();
         let mut labels: Vec<u16> = slots.iter().map(|slot| cols(&slot.label)).collect();
         while !kept.is_empty() && total(&kept, &labels, mode, current) > width {
             // The widest label gives one column (it is what a narrow strip loses first).
@@ -416,28 +404,19 @@ impl Layout {
             };
             labels[widest] -= 1;
         }
-        // A label cut too short to say anything goes: the tab reads as its icon. A short name that is whole stays.
-        for (label, slot) in labels.iter_mut().zip(slots) {
-            if *label < MIN_LABEL && *label < cols(&slot.label) {
+        // A label too short to say anything goes: the tab reads as its icon.
+        for label in &mut labels {
+            if *label < MIN_LABEL {
                 *label = 0;
             }
         }
         // Icons only is still too wide: the trailing tabs are left out.
         while kept.len() > 1 && total(&kept, &labels, mode, current) > width {
-            let last = kept.len() - 1;
-            let gone = if last == current {
-                current -= 1;
-                last - 1
-            } else {
-                last
-            };
-            kept.remove(gone);
-            labels.remove(gone);
-            places.remove(gone);
+            kept.pop();
+            labels.pop();
         }
         Self {
             kept,
-            places,
             labels,
             mode,
             current,
@@ -488,7 +467,7 @@ fn tab_width(slot: &Slot, label: u16, mode: IconMode, selected: bool) -> u16 {
     let icon = cols(glyph(&slot.view, mode));
     let mut width = LEAD.saturating_add(icon).saturating_add(GAP).saturating_add(label);
     if dot_of(slot).is_some() {
-        width = width.saturating_add(cols(&dot(mode)));
+        width = width.saturating_add(cols(DOT));
     }
     if selected && slot.closable {
         width = width.saturating_add(cols(CLOSE));
@@ -504,21 +483,23 @@ fn total(kept: &[Slot], labels: &[u16], mode: IconMode, current: usize) -> u16 {
     })
 }
 
-/// The glyph of a main view's tab in `mode`: the Agent shows a spider, a run the robot, a file a filled page, the plan an
-/// outlined page with lines (nerd). Unicode and ascii draw the view's initial instead: the symbols are not in the console
-/// fonts. The ascii spider is `*` and the run's `@`, as before.
+/// The glyph of a main view's tab in `mode`: the Agent shows a spider, a run the robot, a file a page, the plan a
+/// clipboard. The unicode spider
+/// is `✳` (one cell, a text symbol): `🕷` is an emoji code point that many terminals draw two cells wide.
 #[must_use]
 pub fn glyph(view: &Current, mode: IconMode) -> &'static str {
     match (view, mode) {
         (Current::File(_), IconMode::Nerd) => "\u{F0219}", // nf-md-file_document
-        (Current::File(_), IconMode::Unicode | IconMode::Ascii) => "F",
+        (Current::File(_), IconMode::Unicode) => "▤",
+        (Current::File(_), IconMode::Ascii) => "F",
         (Current::Agent, IconMode::Nerd) => "\u{F11EA}", // nf-md-spider
-        (Current::Agent, IconMode::Unicode) => "A",
+        (Current::Agent, IconMode::Unicode) => "✳",
         (Current::Agent, IconMode::Ascii) => "*",
-        (Current::Plan, IconMode::Nerd) => "\u{F09EE}", // nf-md-file_document_outline
-        (Current::Plan, IconMode::Unicode | IconMode::Ascii) => "P",
+        (Current::Plan, IconMode::Nerd) => "\u{F0131}", // nf-md-clipboard_check
+        (Current::Plan, IconMode::Unicode) => "≡",
+        (Current::Plan, IconMode::Ascii) => "P",
         (_, IconMode::Nerd) => "\u{F06A9}", // nf-md-robot (the run tabs')
-        (_, IconMode::Unicode) => "R",
+        (_, IconMode::Unicode) => "◉",
         (_, IconMode::Ascii) => "@",
     }
 }
@@ -695,7 +676,7 @@ mod tests {
         let mut tabs = Tabs::new();
         tabs.set_current(Current::File(dir.path().join("a.txt")));
         let row = strip(&mut tabs, &edit, 40, IconMode::Unicode);
-        assert!(row.starts_with(" A Agent F a.txt"), "{row:?}");
+        assert!(row.starts_with(" ✳ Agent ▤ a.txt"), "{row:?}");
         assert!(row.contains("a.txt ×"), "{row:?}");
         let hits = tabs.hits().to_vec();
         assert!(hits.contains(&(Rect::new(0, 0, 8, 1), Hit::Select(0))), "{hits:?}");
@@ -709,32 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn the_cross_is_drawn_in_the_text_colour_bold_not_dim() {
-        let (dir, edit) = views(&["a.txt"], &["a.txt"]);
-        let mut tabs = Tabs::new();
-        tabs.set_current(Current::File(dir.path().join("a.txt")));
-        let area = Rect::new(0, 0, 40, 1);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::default();
-        tabs.render(area, &mut buf, &theme, IconMode::Unicode, &edit);
-        let x = (0..40)
-            .find(|&x| buf[(x, 0)].symbol() == "×")
-            .expect("the cross is drawn");
-        let cell = &buf[(x, 0)];
-        assert_eq!(
-            cell.fg,
-            theme.fg(Token::Text).fg.unwrap_or(Color::Reset),
-            "the cross uses the text colour"
-        );
-        assert!(cell.modifier.contains(Modifier::BOLD), "the cross is bold");
-    }
-
-    #[test]
     fn the_agent_alone_draws_its_tab_and_no_cross() {
         let (_dir, edit) = views(&[], &[]);
         let mut tabs = Tabs::new();
         let row = strip(&mut tabs, &edit, 30, IconMode::Unicode);
-        assert!(row.starts_with(" A Agent"), "{row:?}");
+        assert!(row.starts_with(" ✳ Agent"), "{row:?}");
         assert!(!row.contains('×'), "{row:?}");
     }
 
@@ -743,10 +703,10 @@ mod tests {
     fn the_agent_tab_is_a_spider_and_the_run_tabs_keep_the_robot() {
         let run = Current::Run("run-1".into());
         assert_eq!(glyph(&Current::Agent, IconMode::Nerd), "\u{F11EA}");
-        assert_eq!(glyph(&Current::Agent, IconMode::Unicode), "A");
+        assert_eq!(glyph(&Current::Agent, IconMode::Unicode), "✳");
         assert_eq!(glyph(&Current::Agent, IconMode::Ascii), "*");
         assert_eq!(glyph(&run, IconMode::Nerd), "\u{F06A9}");
-        assert_eq!(glyph(&run, IconMode::Unicode), "R");
+        assert_eq!(glyph(&run, IconMode::Unicode), "◉");
         assert_eq!(glyph(&run, IconMode::Ascii), "@");
         for mode in [IconMode::Nerd, IconMode::Unicode] {
             assert_eq!(glyph(&Current::Agent, mode).width(), 1, "{mode:?} is one cell");
@@ -798,11 +758,11 @@ mod tests {
         // Narrower: the labels are cut with an `…`, and a cut label still starts where the tab does.
         let cut = at(&mut tabs, &edit, 40);
         assert!(cut.contains('…'), "{cut:?}");
-        assert!(cut.contains("A Agent"), "{cut:?}");
+        assert!(cut.contains("✳ Agent"), "{cut:?}");
         // Very narrow: icons only.
         let icons = at(&mut tabs, &edit, 10);
         assert!(!icons.contains("Agent"), "{icons:?}");
-        assert!(icons.starts_with(" A"), "{icons:?}");
+        assert!(icons.starts_with(" ✳"), "{icons:?}");
         // No width at all, and no height either: nothing is drawn and nothing panics.
         assert_eq!(at(&mut tabs, &edit, 0), "");
         let area = Rect::new(0, 0, 20, 0);
@@ -820,8 +780,7 @@ mod tests {
         assert_eq!(glyph(&Current::Agent, IconMode::Nerd), "\u{F11EA}");
         assert_eq!(glyph(&Current::Run("r".into()), IconMode::Nerd), "\u{F06A9}");
         assert_eq!(glyph(&file, IconMode::Nerd), "\u{F0219}");
-        assert_eq!(glyph(&Current::Plan, IconMode::Nerd), "\u{F09EE}");
-        assert_eq!(glyph(&file, IconMode::Unicode), "F");
+        assert_eq!(glyph(&file, IconMode::Unicode), "▤");
         assert_eq!(glyph(&Current::Agent, IconMode::Ascii), "*");
         assert!(glyph(&file, IconMode::Ascii).is_ascii());
     }
@@ -844,7 +803,7 @@ mod tests {
         assert_eq!(buf[(1, 0)].fg, theme.color(Token::Muted));
         // The file's tab starts at column 8: its icon is in the accent on the main view's background (no fill), its
         // name bold and bright.
-        assert_eq!(buf[(9, 0)].symbol(), "F");
+        assert_eq!(buf[(9, 0)].symbol(), "▤");
         assert_eq!(
             buf[(9, 0)].bg,
             Color::Reset,
@@ -874,7 +833,7 @@ mod tests {
         tabs.render(area, &mut buf, &Theme::default(), IconMode::Unicode, &edit);
         let theme = Theme::default();
         let dots: Vec<Color> = (0..120)
-            .filter(|&x| buf[(x, 0)].symbol() == "•")
+            .filter(|&x| buf[(x, 0)].symbol() == "●")
             .map(|x| buf[(x, 0)].fg)
             .collect();
         assert_eq!(
@@ -887,7 +846,7 @@ mod tests {
             "running, done and failed; the queued run has no dot"
         );
         let row: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(row.contains("run running •"), "{row:?}");
+        assert!(row.contains("run running ●"), "{row:?}");
     }
 
     /// The Agent, a file and two runs at 40, 80 and 120 columns, in the Unicode and Nerd sets: with the run tab on show,
@@ -922,72 +881,5 @@ mod tests {
             }
         }
         insta::assert_snapshot!("strip_agent_file_two_runs", sections.join("\n--\n"));
-    }
-
-    /// The tabs a click selects in the strip of the last render, in order: their places in the whole strip.
-    fn shown(tabs: &Tabs) -> Vec<usize> {
-        let select = |(_, hit): &(Rect, Hit)| match hit {
-            Hit::Select(i) => Some(*i),
-            Hit::Close(_) => None,
-        };
-        tabs.hits().iter().filter_map(select).collect()
-    }
-
-    #[test]
-    fn a_narrow_strip_keeps_the_tab_on_show_and_its_close() {
-        let names = ["one.txt", "two.txt", "three.txt", "four.txt", "five.txt"];
-        let (dir, edit) = views(&names, &names);
-        let mut tabs = Tabs::new();
-        let slots = tabs.items(&edit);
-        for (name, at) in [("five.txt", 5), ("three.txt", 3)] {
-            tabs.set_current(Current::File(dir.path().join(name)));
-            assert_eq!(tabs.current_index(&slots), at);
-            for width in 6..24 {
-                strip(&mut tabs, &edit, width, IconMode::Unicode);
-                let places = shown(&tabs);
-                assert!(places.contains(&at), "{name} at {width} columns: {places:?}");
-                assert!(places.is_sorted(), "{places:?}");
-                assert!(
-                    tabs.hits().iter().any(|(_, hit)| *hit == Hit::Close(at)),
-                    "{name} closes at {width}"
-                );
-                // The Agent's tab is the last of the others to go, and no tab goes while one after it stays.
-                let others: Vec<usize> = places.iter().copied().filter(|p| *p != at).collect();
-                assert_eq!(
-                    others,
-                    (0..slots.len())
-                        .filter(|p| *p != at)
-                        .take(others.len())
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_strip_too_small_for_one_tab_has_no_control_without_a_cell() {
-        let (dir, edit) = views(&["one.txt"], &["one.txt"]);
-        let mut tabs = Tabs::new();
-        tabs.set_current(Current::File(dir.path().join("one.txt")));
-        for width in 1..8 {
-            strip(&mut tabs, &edit, width, IconMode::Unicode);
-            assert!(
-                tabs.hits().iter().all(|(at, _)| at.width > 0),
-                "{width}: {:?}",
-                tabs.hits()
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_name_is_shown_whole_and_a_cut_one_becomes_an_icon() {
-        let (_dir, edit) = views(&["go", "a-long-file-name.txt"], &["go", "a-long-file-name.txt"]);
-        let mut tabs = Tabs::new();
-        assert!(strip(&mut tabs, &edit, 60, IconMode::Unicode).contains("F go"));
-        let narrow = strip(&mut tabs, &edit, 14, IconMode::Unicode);
-        assert!(
-            !narrow.contains('…') || narrow.contains("a-"),
-            "no label is only a cut mark: {narrow:?}"
-        );
     }
 }

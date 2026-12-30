@@ -20,10 +20,8 @@
 //! searched when that server refuses the connection. `searchRouting.providers` is the one list both engines route through: the ids
 //! this engine implements are [`Provider::ALL`], and a provider it does not name is never called. [`set_provider_enabled`]
 //! writes that list for the `/settings` panel. A missing `web-search.json` gives the defaults. A malformed file, a wrong
-//! type or an invalid CIDR is an error from [`WebSearchSettings::try_load`]; [`WebSearchSettings::load`] makes it a
-//! startup notice and uses the defaults. Unknown keys are ignored.
-
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+//! type or an invalid CIDR is an error from [`WebSearchSettings::try_load`]; [`WebSearchSettings::load`] logs it and uses
+//! the defaults. Unknown keys are ignored.
 
 mod codex;
 mod codex_tool;
@@ -43,10 +41,8 @@ mod github;
 mod log;
 mod parallel;
 mod pdf;
-mod primary;
 pub mod repos;
 mod searxng;
-mod source_check;
 mod ssrf;
 mod store;
 mod tool_common;
@@ -58,17 +54,6 @@ pub use config::{
 };
 pub use parallel::WARNING as PARALLEL_WARNING;
 pub use tools::tools;
-
-/// Ends the headless browsers this process started, with all of their processes. The engine calls it as it exits, in
-/// every mode; a build without the `gemini` feature starts none.
-#[cfg(feature = "gemini")]
-pub fn stop_browsers() {
-    gemini::stop_browsers();
-}
-
-/// Ends the headless browsers this process started: none in a build without the `gemini` feature.
-#[cfg(not(feature = "gemini"))]
-pub fn stop_browsers() {}
 
 use serde::{Deserialize, Serialize};
 
@@ -83,9 +68,6 @@ pub struct Hit {
     pub snippet: String,
     /// The [`Provider`] id that found it (`searxng`, `duckduckgo`, `parallel-mcp`), or the engine `SearXNG` reports.
     pub engine: String,
-    /// The day the page was published (`2026-12-10`), when the engine reports it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub published: Option<String>,
 }
 
 /// A page Gemini's answer was grounded in, as the answer page cites it.

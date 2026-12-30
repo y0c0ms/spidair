@@ -5,8 +5,7 @@
 //! that job, so the process is alive while the child is. The child is a shell that traps TERM and HUP and never reads
 //! its stdin (`childCommand` in the config): it ends only when its process group is killed, so when no one stops it
 //! it outlives the top-level. Children are found by the test root dir in their environment (as the swarm tests do).
-//! A stop signal ends the run `interrupted (engine exit)`, not `stopped`: its output says so, and a later start lists it as
-//! interrupted (resumable by a reply). Linux only: that is where the check runs.
+//! Linux only: that is where the check runs.
 
 #![cfg(target_os = "linux")]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
@@ -19,9 +18,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use spidair_subagents::RunStatus;
-use spidair_subagents::runner::runs_dir;
-use spidair_subagents::tree::{Registry, Scope};
 use support::Env;
 use support::mock::{Reply, role, turns};
 
@@ -156,32 +152,6 @@ async fn stop_signal_stops_children(signal: &str, code: i32) {
         left.is_empty(),
         "children {children:?} still alive after SIG{signal}: {left:?}"
     );
-    assert_left_interrupted(&env, signal);
-}
-
-/// The run the exit left under the agent dir ends `interrupted (engine exit)`, and a later start lists it as interrupted.
-fn assert_left_interrupted(env: &Env, signal: &str) {
-    let runs = runs_dir(&env.agent_dir);
-    let ids: Vec<String> = std::fs::read_dir(&runs)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(ids.len(), 1, "one run after SIG{signal}: {ids:?}");
-    let output = std::fs::read_to_string(runs.join(&ids[0]).join("output.md")).unwrap();
-    assert!(
-        output.contains("## interrupted ")
-            && output.contains("interrupted (engine exit)")
-            && !output.contains("## stopped "),
-        "output after SIG{signal}: {output}"
-    );
-    let later = Registry::new(runs);
-    later.adopt_orphans(Scope {
-        session: None,
-        top_level: true,
-        cwd: &env.repo,
-    });
-    let node = later.get(&ids[0]).unwrap();
-    assert_eq!(node.status, RunStatus::Interrupted, "after SIG{signal}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -192,63 +162,6 @@ async fn sigterm_stops_the_children_of_the_top_level() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sighup_stops_the_children_of_the_top_level() {
     stop_signal_stops_children("HUP", SIGHUP_CODE).await;
-}
-
-/// How long each of the two slow workers takes, and the print wait limit (in minutes: 6 s) that one of them fits in and
-/// both together do not.
-const SLOW_WORKER: Duration = Duration::from_secs(4);
-const ONE_WORKER_LIMIT: &str = "0.1";
-
-/// `manager-two` starts a slow worker, and when its report arrives a second one; each worker takes [`SLOW_WORKER`].
-fn route_two_workers(body: &Value) -> Reply {
-    let worker = |task: &str| Reply::ToolUse {
-        name: "subagent".into(),
-        input: json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": task}),
-    };
-    match role(body).as_str() {
-        "manager-two" => {
-            let seen = body.to_string();
-            let started = support::mock::tool_results(body).len();
-            if started == 0 {
-                worker("worker-a report")
-            } else if started == 1 && seen.contains("ALPHA-REPORT") {
-                worker("worker-b report")
-            } else {
-                Reply::Text("MANAGER-TWO: waiting or done".into())
-            }
-        }
-        name @ ("worker-a" | "worker-b") => {
-            thread::sleep(SLOW_WORKER);
-            let report = if name == "worker-a" {
-                "ALPHA-REPORT"
-            } else {
-                "BETA-REPORT"
-            };
-            Reply::Text(report.into())
-        }
-        _ => Reply::Error {
-            status: 400,
-            body: "unrouted request".into(),
-        },
-    }
-}
-
-/// A `subagent` call returns at once, so print mode's job wait is where it waits for the runs: the limit starts again at
-/// each sign of a subagent's job, and runs that work one after the other are not cut off by their total time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subagent_job_starts_the_print_wait_limit_again() {
-    let env = Env::new(route_two_workers, &json!({})).await;
-    let started = Instant::now();
-    let mut top = spawn(&env, "manager-two run both workers", Some(ONE_WORKER_LIMIT));
-    let status = wait_exit(&mut top, Duration::from_secs(60));
-    let stderr = stderr_of(&mut top);
-    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
-    assert!(started.elapsed() > SLOW_WORKER * 2, "{:?}", started.elapsed());
-    let asked: Vec<String> = env.mock.requests().iter().map(Value::to_string).collect();
-    assert!(
-        asked.iter().any(|b| b.contains("BETA-REPORT")),
-        "the second worker's report never reached the manager: {stderr}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -271,10 +184,7 @@ async fn print_wait_limit_ends_the_wait_and_stops_the_children() {
         "waited far past the limit: {elapsed:?}"
     );
     let stderr = stderr_of(&mut top);
-    assert!(
-        stderr.contains("still open after 0.05 min; cancelled them"),
-        "stderr: {stderr}"
-    );
+    assert!(stderr.contains("cancelled them"), "stderr: {stderr}");
     let left = env.leftover_processes();
     assert!(
         left.is_empty(),

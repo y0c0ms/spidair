@@ -6,7 +6,7 @@
 //! SHA-384 of the archive, unpacks the engine into `versions/<version>` and repoints the `current` symlink atomically.
 //! Nothing unverified is ever unpacked or installed; the previous version stays for `--rollback`.
 //!
-//! Layout (created by `spidair install` from an unpacked release, [`install_local`], or by `engine/tools/install.sh`):
+//! Layout (see `engine/tools/install.sh`, which creates it):
 //!
 //! ```text
 //! ~/.local/lib/spidair/versions/<version>/spidair   the real binaries
@@ -21,8 +21,6 @@
 //! the signature (FIPS 204; the `ml-dsa` crate is not independently audited, which is stated here and in
 //! `docs/engine/UPDATE.md`) and SHA-384 for the digest.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod archive;
 mod client;
 mod config;
@@ -31,7 +29,6 @@ mod hex;
 mod install;
 mod key;
 mod layout;
-mod local;
 mod release;
 pub mod release_key;
 mod verify;
@@ -40,8 +37,7 @@ pub use client::ReleaseClient;
 pub use config::{DEFAULT_BASE_URL, DEFAULT_REPO, REPO_VAR, TOKEN_VAR, URL_VAR, UpdateConfig};
 pub use error::{Result, UpdateError};
 pub use install::{Check, InstallOutcome, Preflight, check, check_version, install, preflight, rollback};
-pub use layout::{Layout, PathCheck};
-pub use local::{LocalInstall, install_local};
+pub use layout::Layout;
 pub use release::{Asset, MAX_ASSET_BYTES, Release, SUMS_ASSET, SUMS_SIG_ASSET, newest};
 pub use verify::{ReleaseTrust, Sums};
 
@@ -79,7 +75,7 @@ mod tests {
         let script = include_str!("../../../tools/install.sh");
         let downloads: Vec<&str> = script
             .lines()
-            .filter(|line| !line.trim_start().starts_with('#') && line.contains("curl "))
+            .filter(|line| line.trim_start().starts_with("curl "))
             .collect();
         assert_eq!(downloads.len(), 2, "{downloads:?}");
         assert!(downloads.iter().all(|line| line.contains("-fsSL")), "{downloads:?}");

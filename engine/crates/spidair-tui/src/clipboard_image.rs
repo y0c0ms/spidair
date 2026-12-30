@@ -2,13 +2,11 @@
 //! `[image #N]` marker for that file; the host sends the image with the message (see `spidair::interactive`). Linux:
 //! `wl-paste` under Wayland, `xclip` under X11. Windows: the registered `PNG` format, else a DIB converted to PNG
 //! (`dib`), read through the Win32 clipboard (`windows`). macOS has no reader yet. The readers run through a function the
-//! caller passes, so the tests answer as the tools would. The text and the Windows file list (`read_text`,
-//! `read_files`) are read the same way.
+//! caller passes, so the tests answer as the tools would.
 
 use std::io;
 #[cfg(not(windows))]
 use std::io::Read;
-use std::io::Write as _;
 use std::path::PathBuf;
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -50,29 +48,10 @@ enum Session {
     Headless,
 }
 
-/// The image on the Windows clipboard: `Ok(None)` when it holds none. Windows reads the Win32 clipboard (see
-/// `read_windows`).
+/// The image on the clipboard: `Ok(None)` when it holds none. Windows reads the Win32 clipboard (see `read_windows`).
 #[cfg(windows)]
 pub fn read() -> io::Result<Option<ClipboardImage>> {
     read_windows(windows::read_format)
-}
-
-/// The text on the Windows clipboard (see [`windows::read_text`]).
-///
-/// # Errors
-/// The Win32 clipboard cannot be read.
-#[cfg(windows)]
-pub fn read_text() -> io::Result<Option<String>> {
-    windows::read_text()
-}
-
-/// The paths of the files copied on the Windows clipboard (see [`windows::read_files`]).
-///
-/// # Errors
-/// The Win32 clipboard cannot be read.
-#[cfg(windows)]
-pub fn read_files() -> io::Result<Vec<PathBuf>> {
-    windows::read_files()
 }
 
 /// The image on the clipboard: `Ok(None)` when it holds none.
@@ -81,40 +60,15 @@ pub fn read_files() -> io::Result<Vec<PathBuf>> {
 /// No reader for this platform or session, or a reader that is not installed.
 #[cfg(not(windows))]
 pub fn read() -> io::Result<Option<ClipboardImage>> {
-    read_with(cfg!(target_os = "linux"), session(), run_read)
-}
-
-/// The text on the clipboard: `Ok(None)` when it holds none, or none that is UTF-8. Windows reads the Win32 clipboard
-/// (`windows::read_text`); elsewhere the same readers as the image.
-///
-/// # Errors
-/// As [`read`].
-#[cfg(not(windows))]
-pub fn read_text() -> io::Result<Option<String>> {
-    read_text_with(cfg!(target_os = "linux"), session(), run_read)
-}
-
-/// The paths of the files copied on the clipboard (Explorer's copy, `CF_HDROP`); empty when it holds none. Only Windows
-/// has file lists.
-///
-/// # Errors
-/// Never on this platform.
-#[cfg(not(windows))]
-pub fn read_files() -> io::Result<Vec<PathBuf>> {
-    Ok(Vec::new())
-}
-
-/// The display the clipboard is read from.
-#[cfg(not(windows))]
-fn session() -> Session {
     let env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if env("WAYLAND_DISPLAY") || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
+    let session = if env("WAYLAND_DISPLAY") || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
         Session::Wayland
     } else if env("DISPLAY") {
         Session::X11
     } else {
         Session::Headless
-    }
+    };
+    read_with(cfg!(target_os = "linux"), session, run_read)
 }
 
 /// A clipboard format the Windows reader asks for, in the order `read_windows` prefers them.
@@ -172,29 +126,6 @@ fn read_with(
         Session::X11 => x11_image(&run),
         Session::Headless => Err(io::Error::other("no Wayland or X11 display to read the clipboard from")),
     }
-}
-
-/// The text under Wayland: `wl-paste` reads the text type; under X11 `xclip` reads the selection's text. An empty
-/// clipboard is no text, and text that is not UTF-8 is none too.
-#[cfg(any(not(windows), test))]
-fn read_text_with(
-    linux: bool,
-    session: Session,
-    run: impl Fn(&str, &[&str]) -> io::Result<Option<Vec<u8>>>,
-) -> io::Result<Option<String>> {
-    if !linux {
-        return Err(io::Error::other(
-            "reading text from the clipboard is only supported on Linux and Windows",
-        ));
-    }
-    let bytes = match session {
-        Session::Wayland => run("wl-paste", &["--no-newline", "--type", "text"])?,
-        Session::X11 => run("xclip", &["-selection", "clipboard", "-o"])?,
-        Session::Headless => return Err(io::Error::other("no Wayland or X11 display to read the clipboard from")),
-    };
-    Ok(bytes
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .filter(|text| !text.is_empty()))
 }
 
 /// The image under Wayland: `wl-paste` lists the types, then reads the chosen one.
@@ -295,8 +226,8 @@ fn run_read(program: &str, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
 /// The number of the next image file this process saves (`spidair-clipboard-<pid>-<n>`).
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
-/// Writes `image` to a new file in the temporary folder, named `spidair-clipboard-<pid>-<n>-<random>` with this process's
-/// next number, readable by this user alone, and returns its path.
+/// Writes `image` to a new file in the temporary folder, named `spidair-clipboard-<pid>-<n>` with this process's next
+/// number, and returns its path.
 ///
 /// # Errors
 /// The type is not one the prompt can send, or the file could not be written.
@@ -309,21 +240,9 @@ pub fn save(image: &ClipboardImage) -> io::Result<PathBuf> {
         other => return Err(io::Error::other(format!("no file type for {other}"))),
     };
     let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-    private_file(
-        &format!("spidair-clipboard-{}-{n}-", std::process::id()),
-        extension,
-        &image.bytes,
-    )
-}
-
-/// A new file `<prefix><random>.<extension>` in the temporary folder holding `bytes`, and its path. It is created anew
-/// (a link planted under a name is never written through) and on Unix only this user can read it. It is left there: a
-/// prompt that was sent names it.
-pub(crate) fn private_file(prefix: &str, extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let suffix = format!(".{extension}");
-    let mut file = tempfile::Builder::new().prefix(prefix).suffix(&suffix).tempfile()?;
-    file.write_all(bytes)?;
-    Ok(file.into_temp_path().keep()?)
+    let path = std::env::temp_dir().join(format!("spidair-clipboard-{}-{n}.{extension}", std::process::id()));
+    std::fs::write(&path, &image.bytes)?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -430,40 +349,6 @@ mod tests {
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
         assert_eq!(std::fs::read(&path).expect("read back"), image.bytes);
         std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn under_wayland_the_text_is_read_with_wl_paste_without_a_newline() {
-        let calls = Calls::default();
-        let run = fake(&calls, None, Some(b"hello\nthere"));
-        let text = read_text_with(true, Session::Wayland, run).expect("a reader ran");
-        assert_eq!(text.as_deref(), Some("hello\nthere"));
-        assert_eq!(calls.borrow().as_slice(), ["wl-paste --no-newline --type text"]);
-    }
-
-    #[test]
-    fn under_x11_the_text_is_read_with_xclip_and_empty_or_non_utf8_is_no_text() {
-        let calls = Calls::default();
-        let run = fake(&calls, None, Some(b"typed text"));
-        assert_eq!(
-            read_text_with(true, Session::X11, run)
-                .expect("a reader ran")
-                .as_deref(),
-            Some("typed text")
-        );
-        assert_eq!(calls.borrow().as_slice(), ["xclip -selection clipboard -o"]);
-
-        let empty = fake(&calls, None, Some(b""));
-        assert_eq!(read_text_with(true, Session::X11, empty).expect("a reader ran"), None);
-        let binary = fake(&calls, None, Some(b"\xff\xfe"));
-        assert_eq!(read_text_with(true, Session::X11, binary).expect("a reader ran"), None);
-    }
-
-    #[test]
-    fn no_display_has_no_text_reader() {
-        let never = |_: &str, _: &[&str]| -> io::Result<Option<Vec<u8>>> { panic!("no reader may run") };
-        assert!(read_text_with(true, Session::Headless, never).is_err(), "no display");
-        assert!(read_text_with(false, Session::Wayland, never).is_err(), "not Linux");
     }
 
     /// The formats a fake Windows clipboard was asked for, in order.
@@ -578,47 +463,14 @@ mod tests {
             let rest = name
                 .strip_prefix(&format!("spidair-clipboard-{}-", std::process::id()))
                 .unwrap_or_else(|| panic!("named for this process: {name}"));
-            let (number, _random) = rest
-                .split_once('-')
-                .unwrap_or_else(|| panic!("a random part follows: {name}"));
-            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"), "{name}");
-            number.parse::<u64>().unwrap_or_else(|_| panic!("numbered: {name}"))
+            rest.strip_suffix(".png")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("numbered, as .png: {name}"))
         };
         let first = save(&image).expect("saved");
         let second = save(&image).expect("saved");
         assert!(number(&second) > number(&first), "{first:?} then {second:?}");
         std::fs::remove_file(&first).ok();
         std::fs::remove_file(&second).ok();
-    }
-
-    /// A pasted screenshot is for this user alone, under a name nobody can guess and put a link on.
-    #[test]
-    fn a_saved_image_is_a_private_file_with_a_random_name() {
-        let image = ClipboardImage {
-            mime: "image/png".into(),
-            bytes: vec![1, 2, 3],
-        };
-        let (first, second) = (save(&image).unwrap(), save(&image).unwrap());
-        let viewed = crate::panel::image::write_temp_file(b"x", "png").unwrap();
-        for path in [&first, &second, &viewed] {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = std::fs::metadata(path).unwrap().permissions().mode();
-                assert_eq!(mode & 0o777, 0o600, "{}", path.display());
-            }
-            let name = path.file_name().unwrap().to_str().unwrap();
-            let pid = std::process::id().to_string();
-            assert!(name.contains(&pid), "{name}");
-            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"), "{name}");
-            let random = name.trim_end_matches(".png").rsplit('-').next().unwrap();
-            assert!(random.len() >= 6, "{name}");
-        }
-        assert_eq!(std::fs::read(&first).unwrap(), [1, 2, 3]);
-        assert_eq!(std::fs::read(&viewed).unwrap(), b"x");
-        assert_ne!(first, second);
-        for path in [first, second, viewed] {
-            std::fs::remove_file(path).ok();
-        }
     }
 }

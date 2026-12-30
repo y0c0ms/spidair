@@ -1,8 +1,7 @@
 //! Secret-looking paths and content. Matches are never printed: the rules answer yes or no.
 //!
 //! The path rules are a copy of the Node brief's rules (secret-guard's list plus key files and `auth.json`). They
-//! duplicate, and do not reuse, the private rules in spidair-guard: that crate exposes no public path check. The content is
-//! judged by the guard's redaction rules (what a tool result would hide) and by the Node brief's own wider list.
+//! duplicate, and do not reuse, the private rules in spidair-guard: that crate exposes no public path check.
 
 use regex::Regex;
 use std::fs::File;
@@ -14,16 +13,7 @@ use std::sync::OnceLock;
 const CONTENT_SCAN_BYTES: u64 = 64 * 1024;
 
 /// Basenames (lower case) that always look like secrets.
-const SECRET_NAMES: &[&str] = &[
-    ".npmrc",
-    ".netrc",
-    ".git-credentials",
-    "auth.json",
-    ".pgpass",
-    "htpasswd",
-    ".htpasswd",
-    "kubeconfig",
-];
+const SECRET_NAMES: &[&str] = &[".npmrc", ".netrc", ".git-credentials", "auth.json"];
 /// Basename prefixes (lower case): SSH private keys.
 const SECRET_PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa"];
 /// Basename suffixes (lower case): key and certificate files.
@@ -36,8 +26,7 @@ const CONTENT_PATTERNS: [&str; 6] = [
     r"sk-[A-Za-z0-9_-]{20,}",
     r"ghp_[A-Za-z0-9]{36}",
     r"xox[baprs]-",
-    // A name may go on (`AWS_SECRET_ACCESS_KEY=`) and, in JSON, ends in a quote (`"password": "…"`).
-    r#"(?i)(api[_-]?key|secret|token|password)([_-][A-Za-z0-9]+)*["']?\s*[:=]\s*\S{8,}"#,
+    r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}",
 ];
 
 /// True for a path that looks like it holds secrets (see the module doc). Matches on the basename and on `/proc`.
@@ -71,7 +60,7 @@ pub(crate) fn looks_like_secret(path: &Path) -> bool {
         return true;
     }
     let text = String::from_utf8_lossy(&buf);
-    content_patterns().iter().any(|re| re.is_match(&text)) || !spidair_guard::redact::secret_spans(&text).is_empty()
+    content_patterns().iter().any(|re| re.is_match(&text))
 }
 
 #[cfg(test)]
@@ -94,10 +83,6 @@ mod tests {
             "/work/server.pem",
             "/work/.env",
             "/work/cloudflare.env",
-            "/home/u/.pgpass",
-            "/srv/htpasswd",
-            "/srv/www/.htpasswd",
-            "/home/u/kubeconfig",
         ];
         for path in secret {
             assert!(is_secret_path(Path::new(path)), "{path}");
@@ -108,7 +93,6 @@ mod tests {
             "/work/src/environ",
             "/work/environment.txt",
             "/work/README.md",
-            "/work/docs/kubeconfig.md",
         ];
         for path in visible {
             assert!(!is_secret_path(Path::new(path)), "{path}");

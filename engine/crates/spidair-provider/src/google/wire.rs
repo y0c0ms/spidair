@@ -353,47 +353,28 @@ fn tool_result(r: &ToolResultMessage, model: &Model, out: &mut Vec<Value>) {
         resp["id"] = json!(r.tool_call_id);
     }
     let part = json!({"functionResponse": resp});
-    // All function responses of a turn go in one user content, right after the calls. The images that cannot be nested in them
-    // go in one turn behind it: a response that came after an image started a new turn, and Gemini refuses a turn that
-    // answers fewer calls than were made.
-    let images_at = out.last().filter(|last| is_image_turn(last)).map(|_| out.len() - 1);
-    let answers_at = images_at.unwrap_or(out.len()).checked_sub(1);
-    let answers = answers_at
-        .and_then(|at| out.get_mut(at))
-        .filter(|content| holds_answers(content));
-    if let Some(parts) = answers.and_then(|content| content["parts"].as_array_mut()) {
-        parts.push(part);
-    } else {
-        out.push(json!({"role": "user", "parts": [part]}));
+    // All function responses of a turn go in one user content.
+    match out.last_mut() {
+        Some(last)
+            if last["role"] == "user"
+                && last["parts"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some())) =>
+        {
+            if let Some(p) = last["parts"].as_array_mut() {
+                p.push(part);
+            }
+        }
+        _ => out.push(json!({"role": "user", "parts": [part]})),
     }
-    if images.is_empty() || nested {
-        return;
-    }
-    if let Some(parts) = images_at.and_then(|at| out[at]["parts"].as_array_mut()) {
+    if !images.is_empty() && !nested {
+        let mut parts = vec![json!({"text": "Tool result image:"})];
         parts.extend(images);
-        return;
+        out.push(json!({"role": "user", "parts": parts}));
     }
-    let mut parts = vec![json!({"text": IMAGE_TURN})];
-    parts.extend(images);
-    out.push(json!({"role": "user", "parts": parts}));
-}
-
-/// The text the turn of tool images starts with.
-const IMAGE_TURN: &str = "Tool result image:";
-
-fn is_image_turn(content: &Value) -> bool {
-    content["role"] == "user" && content["parts"][0]["text"] == IMAGE_TURN
-}
-
-/// Whether a content is the user turn of function responses.
-fn holds_answers(content: &Value) -> bool {
-    let parts = content["parts"].as_array();
-    content["role"] == "user"
-        && parts.is_some_and(|parts| parts.iter().any(|part| part.get("functionResponse").is_some()))
 }
 
 /// The block being streamed.
-#[derive(Clone)]
 enum Open {
     Text { index: usize, signature: Option<String> },
     Thinking { index: usize, signature: Option<String> },
@@ -403,7 +384,7 @@ enum Open {
 ///
 /// Feed each chunk (already unwrapped by the transport) to [`ChunkState::chunk`], then call [`ChunkState::finish`]
 /// when the stream ends. Both return `Err(message)` to end the stream with an `Error` event.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct ChunkState {
     open: Option<Open>,
     blocks: usize,
@@ -654,36 +635,6 @@ fn parse_usage(u: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recorded;
-
-    #[test]
-    fn a_level_change_moves_only_the_thinking_budget() {
-        // No cache-safe switch here: a level that reaches the wire is another thinking budget, and nothing else moves.
-        let model = Model {
-            id: "gemini-2.5-pro".into(),
-            api: "google-generative-ai".into(),
-            provider: "google".into(),
-            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
-            reasoning: true,
-            context_window: 1_000_000,
-            max_tokens: 65_536,
-            ..Model::default()
-        };
-        let mut req = StreamRequest::new(model.clone());
-        req.system_prompt = "be brief".into();
-        req.thinking = ThinkingLevel::High;
-        req.messages = recorded::thinking_history(&model);
-        let mut previous = request_body(&req, &model).expect("a request body");
-        req.messages.push(recorded::answer(&model, "six"));
-        req.messages.push(recorded::changed_turn("then 4 + 4?"));
-        req.thinking = ThinkingLevel::Low;
-        let next = request_body(&req, &model).expect("a request body");
-        let budget = "/generationConfig/thinkingConfig/thinkingBudget";
-        assert_eq!(previous.pointer(budget), Some(&json!(32768)));
-        assert_eq!(next.pointer(budget), Some(&json!(2048)));
-        *previous.pointer_mut(budget).expect("a budget") = json!(2048);
-        recorded::assert_bytes_before_new_message_identical(&previous, &next, "contents");
-    }
 
     #[test]
     fn model_families() {
@@ -706,6 +657,12 @@ mod tests {
         }
         assert_eq!(budget("gemini-2.5-pro", ThinkingLevel::High), 32768);
         assert_eq!(budget("gemini-2.0-flash", ThinkingLevel::High), -1);
+    }
+
+    #[test]
+    fn signatures_must_be_base64() {
+        assert!(is_base64("QUJD") && is_base64("QUI=") && is_base64("QQ=="));
+        assert!(!is_base64("") && !is_base64("QUJ") && !is_base64("QU!D") && !is_base64("Q==="));
     }
 
     #[test]

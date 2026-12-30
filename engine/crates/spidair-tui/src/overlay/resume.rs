@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -29,6 +29,7 @@ use super::{Panel, PanelOutcome};
 use crate::app::AppCommand;
 use crate::component::{Component, Handled};
 use crate::panel::wheel::Wheel;
+use crate::text::slice_or_empty;
 use crate::theme::{Theme, Token};
 
 /// How wide the panel must be for the preview beside the list, and the rows the preview asks for at least.
@@ -194,8 +195,6 @@ pub struct ResumePanel {
     notice: Option<Note>,
     /// The rows the body had at the last render (page up/down).
     page: usize,
-    /// Where the list was drawn at the last render, for a click on one of its rows.
-    list_area: Rect,
     outcomes: VecDeque<PanelOutcome>,
     /// The tab `/import` asked for: taken when the host's data arrives (see [`ResumePanel::sesync`]).
     wanted: Option<Tab>,
@@ -422,11 +421,12 @@ impl ResumePanel {
                 .filter(|s| s.cwd == data.folder && matches(&filter, &[&s.title, &s.cwd, &s.id]))
                 .map(Visible::Session)
                 .collect(),
-            Tab::All => by_folder(
-                data.sessions
-                    .iter()
-                    .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id])),
-            ),
+            Tab::All => data
+                .sessions
+                .iter()
+                .filter(|s| matches(&filter, &[&s.title, &s.cwd, &s.id]))
+                .map(Visible::Session)
+                .collect(),
             Tab::Sesync => data
                 .sesync
                 .iter()
@@ -509,7 +509,7 @@ impl ResumePanel {
     /// Enter: open the selected session, or import a sesync one.
     fn open(&mut self) {
         if let Some(row) = self.selected_session() {
-            self.send(PanelOutcome::SendAndClose(AppCommand::ResumeFile(row.path.clone())));
+            self.send(PanelOutcome::SendAndClose(AppCommand::Resume(row.id.clone())));
         } else if let Some(row) = self.selected_sesync() {
             match &row.path {
                 Some(path) => self.send(PanelOutcome::SendAndClose(AppCommand::ResumeImport {
@@ -601,7 +601,7 @@ impl ResumePanel {
         }
     }
 
-    /// The answer to the delete question (`y/N`): `y` deletes, anything else cancels, Enter included.
+    /// The answer to the delete question: `y` and Enter delete, anything else cancels.
     fn answer_delete(&mut self, yes: bool) {
         if let Some((id, path, sesync)) = self.confirm.take().filter(|_| yes) {
             let command = if sesync {
@@ -749,8 +749,8 @@ impl ResumePanel {
         let Some((state, header)) = self.preview_pane() else {
             return;
         };
-        let x = divider + 2;
-        let width = area.width.saturating_sub(list + 2);
+        let x = divider + 1;
+        let width = area.width.saturating_sub(list + 1);
         let lines = resume_preview::lines(state, &header, usize::from(width), usize::from(area.height), &look);
         for (i, line) in lines.iter().enumerate() {
             let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
@@ -769,20 +769,7 @@ impl ResumePanel {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let page = self.page.max(1).cast_signed();
         match key.code {
-            // Every row again, with the cursor still on its session: Enter after Esc opens what was highlighted.
-            KeyCode::Esc if !self.filter.is_empty() => {
-                let id = self.selected_id();
-                self.filter.clear();
-                let ids = self.visible(self.tab);
-                let at = ids.iter().position(|row| {
-                    let found = match row {
-                        Visible::Session(s) => &s.id,
-                        Visible::Sesync(s) => &s.id,
-                    };
-                    Some(found) == id.as_ref()
-                });
-                self.cursor = at.unwrap_or(0);
-            }
+            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
             KeyCode::Esc => self.send(PanelOutcome::Close),
             KeyCode::Tab => self.cycle_tab(1),
             KeyCode::BackTab => self.cycle_tab(-1),
@@ -851,7 +838,6 @@ impl Default for ResumePanel {
             previews: BTreeMap::new(),
             notice: None,
             page: 0,
-            list_area: Rect::default(),
             outcomes: VecDeque::new(),
             wanted: None,
             wheel: Wheel::default(),
@@ -943,18 +929,11 @@ fn folder_name(folder: &str) -> String {
     }
     std::env::var("HOME")
         .ok()
-        .and_then(|home| in_home(folder, &home))
-        .unwrap_or_else(|| folder.to_owned())
-}
-
-/// `folder` with `home` shortened to `~`; `None` when it is not `home` or a folder in it (`/home/me2` is not in `/home/me`), and
-/// without a home.
-fn in_home(folder: &str, home: &str) -> Option<String> {
-    if home.is_empty() {
-        return None;
-    }
-    let rest = folder.strip_prefix(home.trim_end_matches(['/', '\\']))?;
-    (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| format!("~{rest}"))
+        .filter(|home| !home.is_empty() && folder.starts_with(home.as_str()))
+        .map_or_else(
+            || folder.to_owned(),
+            |home| format!("~{}", slice_or_empty(folder, home.len()..)),
+        )
 }
 
 /// A session's line: cursor, title, then the age, the message count, the model and the tokens as far as they fit.
@@ -1056,7 +1035,6 @@ impl Component for ResumePanel {
         let items = self.items(usize::from(list), Some(theme));
         let rows = usize::from(area.height);
         self.page = rows;
-        self.list_area = Rect::new(area.x, area.y, list, area.height);
         let start = window_start(self.cursor_line(&items), items.len(), rows);
         for (i, item) in items.iter().skip(start).take(rows).enumerate() {
             let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
@@ -1069,9 +1047,7 @@ impl Component for ResumePanel {
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         if self.confirm.is_some() {
-            // A chord (Ctrl+Y) is the editor's key, not an answer.
-            let chord = key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT);
-            let yes = !chord && matches!(key.code, KeyCode::Char('y' | 'Y'));
+            let yes = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
             self.answer_delete(yes);
             return Handled::Consumed;
         }
@@ -1085,33 +1061,11 @@ impl Component for ResumePanel {
         Handled::Consumed
     }
 
-    /// The paste goes to the field that has the keys: the new name, else the filter. The delete question takes none.
-    fn handle_paste(&mut self, text: &str) -> Handled {
-        if self.confirm.is_some() {
-            return Handled::Ignored;
-        }
-        let line = crate::text::one_line(text);
-        if let Some(rename) = self.rename.as_mut() {
-            rename.text.push_str(&line);
-            return Handled::Consumed;
-        }
-        self.notice = None;
-        self.filter.push_str(&line);
-        self.cursor = 0;
-        self.request_preview();
-        Handled::Consumed
-    }
-
     fn handle_mouse(&mut self, event: MouseEvent) -> Handled {
-        // The delete question names its row: the cursor stays on it until the answer.
-        if self.confirm.is_some() {
-            return Handled::Consumed;
-        }
-        let on_list = self.list_area.contains(Position::new(event.column, event.row));
         match event.kind {
             MouseEventKind::ScrollDown => self.move_by(isize::from(self.wheel.rows)),
             MouseEventKind::ScrollUp => self.move_by(-isize::from(self.wheel.rows)),
-            MouseEventKind::Down(MouseButton::Left) if on_list => self.click(event.row - self.list_area.y),
+            MouseEventKind::Down(_) => self.click(event.row),
             _ => {}
         }
         self.request_preview();
@@ -1177,33 +1131,6 @@ fn window_start(cursor: usize, total: usize, size: usize) -> usize {
     let start = cursor.cast_signed() - (size / 2).cast_signed();
     let last = (total - size).cast_signed();
     usize::try_from(start.min(last).max(0)).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::in_home;
-
-    #[test]
-    fn only_the_home_folder_and_what_is_in_it_is_shortened() {
-        assert_eq!(in_home("/home/me/proj", "/home/me").as_deref(), Some("~/proj"));
-        assert_eq!(in_home("/home/me", "/home/me/").as_deref(), Some("~"));
-        assert_eq!(in_home("/home/me2/proj", "/home/me"), None, "another user's folder");
-        assert_eq!(in_home("/work/proj", ""), None, "no home");
-        assert_eq!(in_home(r"C:\Users\me\proj", r"C:\Users\me").as_deref(), Some(r"~\proj"));
-    }
-}
-
-/// The sessions of the All tab: each folder once, under one header, the folders in the order of their newest session.
-fn by_folder<'a>(sessions: impl Iterator<Item = &'a SessionRow>) -> Vec<Visible<'a>> {
-    let mut shown: Vec<&SessionRow> = sessions.collect();
-    let mut folders: Vec<&str> = Vec::new();
-    for session in &shown {
-        if !folders.contains(&session.cwd.as_str()) {
-            folders.push(&session.cwd);
-        }
-    }
-    shown.sort_by_key(|s| folders.iter().position(|folder| *folder == s.cwd));
-    shown.into_iter().map(Visible::Session).collect()
 }
 
 #[cfg(test)]

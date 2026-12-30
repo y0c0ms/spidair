@@ -4,14 +4,11 @@
 //! terminal input and the channel, elsewhere with a thread that reads the terminal input (parked while an external
 //! editor runs).
 
-#[cfg(any(not(unix), test))]
-mod burst;
 mod inbox;
 pub(super) mod trace;
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,11 +20,11 @@ use spidair_types::{AgentEvent, Message, StopReason};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::opening::{Look, Opening, Stage, animates, new_show};
 use super::plan::PlanRequest;
 use super::term::Term;
 use super::{App, AppCommand, UiRequest};
-use crate::boot::player::Surface;
+use crate::boot::kitty_path::{self, KittyPath};
+use crate::boot::player::{self, Outcome, Surface};
 use crate::highlight;
 use crate::widgets::Level;
 use crate::{clipboard, external_editor};
@@ -44,8 +41,6 @@ pub(super) enum Msg {
     AgentDone,
     /// The UI request channel closed.
     UiDone,
-    /// The agent's browser connection has news: the next tick takes it.
-    BrowserNews,
     /// Reading the terminal failed (the input thread, where there is one).
     #[cfg(not(unix))]
     Input(io::Error),
@@ -71,12 +66,6 @@ impl Pacer {
     fn drawn(&mut self, now: Instant) {
         self.last = Some(now);
     }
-}
-
-/// What the UI thread starts with: the opening that has the terminal, and what the host sent while it loaded.
-struct Start {
-    opening: Option<Arc<Opening>>,
-    sent: Vec<Msg>,
 }
 
 /// Forwards the plan requests into the UI thread's channel until the approver is gone or the UI thread is. A plain
@@ -110,17 +99,10 @@ fn track_reply(reply: &mut Option<String>, ev: &AgentEvent) {
 /// Keeps the `/copy` reply of the messages a batch carries: a session's history carries the same `message_end` as a
 /// run, so the last assistant answer on screen is the one `/copy` copies after a resume too.
 fn note_replies(reply: &mut Option<String>, msg: &Msg) {
-    let events = match msg {
-        // Another conversation is on screen: the answer of the one before is no longer the last.
-        Msg::Ui(UiRequest::ReplaceTranscript(events)) => {
-            *reply = None;
-            events
+    if let Msg::Ui(UiRequest::AppendHistory(events)) = msg {
+        for ev in events {
+            track_reply(reply, ev);
         }
-        Msg::Ui(UiRequest::AppendHistory(events)) => events,
-        _ => return,
-    };
-    for ev in events {
-        track_reply(reply, ev);
     }
 }
 
@@ -152,24 +134,7 @@ impl App {
         ui: UnboundedReceiver<UiRequest>,
         out: UnboundedSender<AppCommand>,
     ) -> io::Result<()> {
-        Self::run_after(None, build, events, ui, out).await
-    }
-
-    /// [`App::run`] for a start whose loading `opening` shows: it plays on until the app is built and has applied what the
-    /// host sent so far, and the app's first frame follows it on the same terminal.
-    ///
-    /// # Errors
-    /// Terminal setup, input or output failed.
-    pub async fn run_after(
-        opening: Option<Arc<Opening>>,
-        build: impl FnOnce() -> App + Send + 'static,
-        events: UnboundedReceiver<AgentEvent>,
-        mut ui: UnboundedReceiver<UiRequest>,
-        out: UnboundedSender<AppCommand>,
-    ) -> io::Result<()> {
         let (tx, mut inbox) = inbox::channel_pair()?;
-        // What the host sent while it loaded (a resumed conversation, the footer) comes before anything else.
-        let sent: Vec<Msg> = std::iter::from_fn(|| ui.try_recv().ok()).map(Msg::Ui).collect();
         forward(events, tx.clone(), Msg::Agent, Msg::AgentDone);
         forward(ui, tx.clone(), Msg::Ui, Msg::UiDone);
         // The syntax sets load in parallel with the UI start, not at the first code block on the UI thread. A
@@ -182,10 +147,7 @@ impl App {
         thread::Builder::new().name("spidair-ui".into()).spawn(move || {
             let mut app = build();
             app.set_wayland_copy();
-            let start = Start { opening, sent };
-            let ended = app.run_thread(start, &mut inbox, &tx, &out);
-            crate::git_child::stop_reads();
-            done_tx.send(ended).ok();
+            done_tx.send(app.run_thread(&mut inbox, &tx, &out)).ok();
         })?;
         done_rx
             .await
@@ -194,32 +156,33 @@ impl App {
 
     /// The UI thread's loop: apply everything that arrived, then draw once; sleep until input, an event or the next
     /// deadline (an animation, an expiry or the next frame slot). A key, paste or resize draws at once.
-    fn run_thread(
-        &mut self,
-        start: Start,
-        inbox: &mut Inbox,
-        tx: &Outbox,
-        out: &UnboundedSender<AppCommand>,
-    ) -> io::Result<()> {
+    fn run_thread(&mut self, inbox: &mut Inbox, tx: &Outbox, out: &UnboundedSender<AppCommand>) -> io::Result<()> {
+        let mut term = Term::enter()?;
+        // The boot animation owns the terminal until the first UI frame, which the loop then draws on the same
+        // buffer. A key that ended it goes to the loop first.
+        let mut urgent = false;
         // The last reply `/copy` copies, kept as the agent's events come in.
         let mut reply: Option<String> = None;
         // Set when the user asked for the external editor (see the loop).
         let mut edit = false;
-        self.apply_queued(start.sent, out, &mut reply, &mut edit);
-        spidair_types::startup_mark("history_shown");
-        let (mut term, typed) = self.take_terminal(start.opening, inbox, out, &mut reply, &mut edit)?;
-        // What was typed while the app loaded goes to the loop first.
-        let mut urgent = false;
-        for ev in typed {
-            urgent |= self.apply(Msg::Term(ev), out, &mut reply, &mut edit);
+        if player::enabled_here(self.boot.unwrap_or(true)) {
+            let theme = self.theme.clone();
+            // Images when the terminal draws kitty graphics (probed once, here, before the first frame).
+            let mut kitty = kitty_path::enabled_here().then(KittyPath::default);
+            // The base is drawn with the state the UI has at that moment: the requests that arrived meanwhile (the
+            // host's footer data, the agent's answers) are applied first, so the last boot frame is the first UI frame.
+            let mut base = |frame: &mut Frame<'_>| {
+                self.apply_queued(inbox.queued(), out, &mut reply, &mut edit);
+                self.draw(frame);
+            };
+            if let Outcome::Skipped(key) = player::play(&mut term, &player::SPIDAIR, &mut base, &theme, kitty.as_mut())?
+            {
+                urgent = self.apply(Msg::Term(key), out, &mut reply, &mut edit);
+            }
         }
+        self.detect_terminal();
         let input = inbox::start_input(tx)?;
         forward_plans(self.attach_plan(), tx.clone());
-        let news = tx.clone();
-        self.wake_for_browser(Arc::new(move || {
-            news.send(Msg::BrowserNews);
-        }));
-        self.prefill_restart_draft();
         let mut pacer = Pacer::default();
         let mut first_drawn = false;
         if std::mem::take(&mut edit) {
@@ -229,16 +192,12 @@ impl App {
         loop {
             let now = Instant::now();
             self.tick(now);
-            for cmd in self.take_outbox() {
-                out.send(cmd).ok();
-            }
             // Input that is already waiting is applied before the frame: a burst of resizes or keys costs one draw, at
             // the last size, and a frame never goes out ahead of input the terminal has already delivered (a draw can
             // take seconds on a long transcript, and the input behind it would wait for it).
             for msg in inbox.wait(Some(Duration::ZERO))? {
                 urgent |= self.apply(msg, out, &mut reply, &mut edit);
             }
-            self.apply_input_pause(&input);
             if std::mem::take(&mut edit) {
                 self.edit_externally(&mut term, &input)?;
                 urgent = true;
@@ -248,7 +207,7 @@ impl App {
                 term.draw(self)?;
                 let drawn = started.elapsed();
                 self.busy += drawn;
-                note_first_draw(&mut first_drawn);
+                spidair_types::startup_mark_first("first_draw", &mut first_drawn);
                 trace::line(|| format!("draw {}us", drawn.as_micros()));
                 pacer.drawn(now);
             }
@@ -274,11 +233,10 @@ impl App {
                 let took = started.elapsed().as_micros();
                 trace::line(|| format!("apply {} {took}us", label.as_deref().unwrap_or("-")));
             }
-            self.apply_input_pause(&input);
             // The engine asked to hand the session over to another build: only this thread owns the terminal, so the
             // restore and the exec happen here, between frames. A hand-over that cannot start returns and the app
             // keeps running with the terminal taken back.
-            if self.hand_over(&mut term, &input, inbox, out, &mut reply, &mut edit) {
+            if self.hand_over(&mut term, out) {
                 return Ok(());
             }
             if self.should_quit() {
@@ -287,120 +245,23 @@ impl App {
         }
     }
 
-    /// The terminal, and what was typed so far. The start's opening ends over the app's first screen; without one the boot
-    /// animation is played here, when the host and the terminal allow it. Either owns the terminal until the first UI
-    /// frame, which the loop then draws on the same buffer.
-    fn take_terminal(
-        &mut self,
-        opening: Option<Arc<Opening>>,
-        inbox: &mut Inbox,
-        out: &UnboundedSender<AppCommand>,
-        reply: &mut Option<String>,
-        edit: &mut bool,
-    ) -> io::Result<(Term, Vec<Event>)> {
-        let stage = if let Some(stage) = opening.and_then(|opening| opening.take()) {
-            stage?
-        } else {
-            let term = Term::enter()?;
-            let look = Look {
-                theme: self.theme.clone(),
-                tier: self.glyph_tier,
-            };
-            let show = animates(self.boot.unwrap_or(true), self.glyph_tier).then(|| new_show(look));
-            Stage {
-                term,
-                show,
-                typed: Vec::new(),
-            }
-        };
-        let Stage { mut term, show, typed } = stage;
-        let Some(mut show) = show else {
-            return Ok((term, typed));
-        };
-        // The base is drawn with the state the UI has at that moment: the requests that arrived meanwhile (the agent's
-        // answers) are applied first, so the last boot frame is the first UI frame.
-        let mut base = |frame: &mut Frame<'_>| {
-            self.apply_queued(inbox.queued(), out, reply, edit);
-            self.draw(frame);
-        };
-        let typed = show.end(&mut term, &mut base)?;
-        Ok((term, typed))
-    }
-
-    /// Applies the pause a restart check asked for (see [`UiRequest::RestartCheck`]) before the next read of the terminal:
-    /// the keys typed while the check runs are not read here, so they reach the engine that starts next.
-    fn apply_input_pause(&mut self, input: &InputGate) {
-        match self.input_pause.take() {
-            Some(true) => input.park(),
-            Some(false) => input.resume(),
-            None => {}
-        }
-    }
-
     /// Runs a hand-over the engine asked for between frames: `true` when the terminal and the process went to the new
-    /// build. The host has stopped this engine's work before it sends the hand-over (see `restart::hand_over`), so a launch
-    /// that fails leaves nothing to go on with: the terminal is taken back (the term does), the error is shown, and the app
-    /// quits (its exit prints the session's resume hint); the host is told too, and away's report records the failure.
-    ///
-    /// The terminal input is parked first: on Windows the new build runs on this console while this process waits for
-    /// it, and a reader left running here would take keys from the new build. Parked, nothing reads the console until
-    /// the hand-over has failed (then it resumes). The keys the reader took before the park are still queued: they were
-    /// typed before the restart, so they are applied to the prompt first, and the draft the new build starts with holds
-    /// them.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the drain applies the queued keys with the loop's reply and external-editor state, as the loop does"
-    )]
-    fn hand_over(
-        &mut self,
-        term: &mut Term,
-        input: &InputGate,
-        inbox: &mut Inbox,
-        out: &UnboundedSender<AppCommand>,
-        reply: &mut Option<String>,
-        edit: &mut bool,
-    ) -> bool {
+    /// build. A launch that fails takes the terminal back (the term does) and leaves an error notice; the app keeps
+    /// running, and the host is told too: away's report records the failure and the agent keeps working on it instead
+    /// of stopping.
+    fn hand_over(&mut self, term: &mut Term, out: &UnboundedSender<AppCommand>) -> bool {
         let Some(handover) = self.handover.take() else {
             return false;
         };
-        input.park();
-        // The Jobs tab's shell is a child of this process: it ends before the new build takes the console.
-        self.stop_shell();
-        // A git that never ends would hold this process, and so the start of the new build.
-        crate::git_child::stop_reads();
-        self.apply_queued(inbox.queued(), out, reply, edit);
-        let handover = self.carry_draft(handover);
-        // The draft's file, when it travels in one.
-        let draft_file = handover
-            .env
-            .iter()
-            .find(|(name, _)| name == super::restart_draft::RESTART_DRAFT_FILE_ENV)
-            .and_then(|(_, file)| file.as_ref())
-            .map(std::path::PathBuf::from);
-        spidair_types::log_line(&format!(
-            "hand-over: console reader parked: no key is read from here on; the draft in the prompt is {} chars with its pastes, carried in {}",
-            self.editor.expanded_text().chars().count(),
-            if draft_file.is_some() {
-                "a file"
-            } else {
-                "the environment"
-            }
-        ));
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {
-                // No build will read the file: it is the only copy of the draft, so it stays, and the error names it.
-                let why = match draft_file.filter(|file| file.exists()) {
-                    Some(file) => format!("{e} (your draft is kept in {})", file.display()),
-                    None => e.to_string(),
-                };
                 self.widgets.notify(
-                    format!("restart failed: {why}; the engine had stopped for the restart, so it ends here"),
+                    format!("restart failed: {e}; the engine keeps running"),
                     Level::Error,
                     Instant::now(),
                 );
-                out.send(AppCommand::RestartFailed(why)).ok();
-                self.quit = true;
+                out.send(AppCommand::RestartFailed(e.to_string())).ok();
                 false
             }
         }
@@ -447,7 +308,6 @@ impl App {
         let resumed = term.resume();
         input.resume();
         resumed?;
-        self.resend_pictures();
         let now = Instant::now();
         if choice.fallback {
             self.widgets.notify(external_editor::FALLBACK_NOTICE, Level::Info, now);
@@ -472,7 +332,6 @@ impl App {
         let resumed = term.resume();
         input.resume();
         resumed?;
-        self.resend_pictures();
         let now = Instant::now();
         if choice.fallback {
             self.widgets.notify(external_editor::FALLBACK_NOTICE, Level::Info, now);
@@ -549,21 +408,12 @@ impl App {
                 self.handle_plan(req, Instant::now());
                 false
             }
-            // The browser's news is taken by the tick before the next draw.
-            Msg::AgentDone | Msg::UiDone | Msg::BrowserNews => false,
+            Msg::AgentDone | Msg::UiDone => false,
             // `Inbox::wait` returns a read failure as its error; it never reaches here.
             #[cfg(not(unix))]
             Msg::Input(_) => false,
         }
     }
-}
-
-/// Ends the start with the first frame: the watchdog stops, and the trace has its last line.
-fn note_first_draw(done: &mut bool) {
-    if !*done {
-        spidair_types::startup_steps::started();
-    }
-    spidair_types::startup_mark_first("first_draw", done);
 }
 
 impl Surface for Term {
@@ -622,27 +472,6 @@ fn editor_ran(edited: &io::Result<()>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// `/copy` copies the last answer of the conversation on screen, not one of a conversation that was replaced.
-    #[test]
-    fn a_replaced_conversation_takes_its_copy_reply_with_it() {
-        let answer = |text: &str| AgentEvent::MessageEnd {
-            message: Box::new(Message::Assistant(AssistantMessage {
-                content: vec![ContentBlock::text(text)],
-                ..AssistantMessage::default()
-            })),
-        };
-        let mut reply = Some("of the session before".to_owned());
-        note_replies(&mut reply, &Msg::Ui(UiRequest::ReplaceTranscript(Vec::new())));
-        assert_eq!(reply, None);
-        note_replies(
-            &mut reply,
-            &Msg::Ui(UiRequest::ReplaceTranscript(vec![answer("forked")])),
-        );
-        assert_eq!(reply.as_deref(), Some("forked"));
-        note_replies(&mut reply, &Msg::Ui(UiRequest::AppendHistory(vec![answer("older")])));
-        assert_eq!(reply.as_deref(), Some("older"));
-    }
-
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -651,62 +480,6 @@ mod tests {
 
     use super::*;
     use crate::Theme;
-
-    /// A hand-over that cannot start: the engine had stopped for it, so the app ends and the host is told.
-    #[cfg(unix)]
-    #[test]
-    fn a_restart_that_cannot_start_ends_the_app_and_tells_the_host() {
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, mut inbox) = inbox::quiet_pair().unwrap();
-        let input = inbox::start_input(&tx).unwrap();
-        let (out, mut commands) = unbounded_channel();
-        let mut app = App::new(Theme::default());
-        let mut term = Term::unentered().unwrap();
-        let mut hand_over = |app: &mut App| app.hand_over(&mut term, &input, &mut inbox, &out, &mut None, &mut false);
-        assert!(!hand_over(&mut app), "there is nothing to hand over to");
-        assert!(!app.quit);
-        app.handover = Some(crate::app::Handover {
-            program: dir.path().join("missing"),
-            args: Vec::new(),
-            env: Vec::new(),
-            launcher_file: None,
-        });
-        assert!(!hand_over(&mut app));
-        assert!(app.quit);
-        assert!(matches!(commands.try_recv(), Ok(AppCommand::RestartFailed(_))));
-    }
-
-    /// A draft with a paste is in a file by the time the restart fails: the error names it, and it is still there.
-    #[cfg(unix)]
-    #[test]
-    fn a_restart_that_cannot_start_says_where_the_draft_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, mut inbox) = inbox::quiet_pair().unwrap();
-        let input = inbox::start_input(&tx).unwrap();
-        let (out, mut commands) = unbounded_channel();
-        let mut app = App::new(Theme::default()).with_paste_file(
-            crate::paste_file::PasteFileConfig::default(),
-            Some(dir.path().to_path_buf()),
-        );
-        app.handle_terminal(Event::Paste("a draft".into()), Instant::now());
-        app.handover = Some(crate::app::Handover {
-            program: dir.path().join("missing"),
-            args: Vec::new(),
-            env: Vec::new(),
-            launcher_file: None,
-        });
-        let mut term = Term::unentered().unwrap();
-        assert!(!app.hand_over(&mut term, &input, &mut inbox, &out, &mut None, &mut false));
-        let Ok(AppCommand::RestartFailed(why)) = commands.try_recv() else {
-            panic!("the host is told");
-        };
-        let file = dir.path().join(format!("restart-draft-{}.json", std::process::id()));
-        assert!(
-            why.contains(&format!("your draft is kept in {}", file.display())),
-            "{why}"
-        );
-        assert!(file.exists());
-    }
 
     /// Applies `msg` as the UI loop does, with no `/copy` reply yet and no editor request.
     fn apply(app: &mut App, msg: Msg, out: &UnboundedSender<AppCommand>) -> bool {
@@ -799,18 +572,16 @@ mod tests {
 
     #[test]
     fn copy_without_a_reply_says_so() {
-        // An app for each input: notices stack, so one app would still show the notice of the input before.
-        for reply in [None, Some("  ")] {
-            let mut app = App::new(Theme::default());
-            app.copy_reply(reply, Instant::now());
-            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
-            term.draw(|f| app.draw(f)).unwrap();
-            let buf = term.backend().buffer();
-            let screen: String = (0..12)
-                .flat_map(|y| (0..80).map(move |x| (x, y)))
-                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
-                .collect();
-            assert!(screen.contains("No agent messages to copy yet."), "{reply:?}: {screen}");
-        }
+        let mut app = App::new(Theme::default());
+        app.copy_reply(None, Instant::now());
+        app.copy_reply(Some("  "), Instant::now());
+        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..12)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+            .collect();
+        assert!(screen.contains("No agent messages to copy yet."), "{screen}");
     }
 }

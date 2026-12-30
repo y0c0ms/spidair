@@ -7,7 +7,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use serde_json::{Value, json};
-use spidair_tui::prompt_frame::icons::{IconMode, glyphs};
 use spidair_tui::transcript::Transcript;
 use spidair_tui::{Component, Theme, Token};
 use spidair_types::{
@@ -109,14 +108,13 @@ fn thinking(text: &str) -> ContentBlock {
     })
 }
 
-/// The colour of the glyph in the row that holds `needle`: the first `•` or spinner cell after the box corner.
+/// The colour of the glyph in the row that holds `needle`: the first `●` or spinner cell after the box corner.
 fn glyph_color(buf: &Buffer, row_has: &str) -> Option<Color> {
     let area = buf.area;
-    let spinner = glyphs(IconMode::Unicode).spinner;
     let row = (0..area.height).find(|&y| text_row(buf, y).contains(row_has))?;
     (0..area.width).find_map(|x| {
         let cell = &buf[(x, row)];
-        (cell.symbol() == "•" || spinner.contains(&cell.symbol())).then_some(cell.fg)
+        (cell.symbol() == "●" || "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(cell.symbol())).then_some(cell.fg)
     })
 }
 
@@ -212,27 +210,6 @@ fn view_tool_call_subagent_row() {
     insta::assert_snapshot!("tool_call_subagent_done", screen(&mut t, 80, 6));
 }
 
-// A spawn's call ends with a job's receipt while its runs work: the row says it started in the background, not `Done`, and
-// goes on saying so while the job's updates put the run tree under it.
-#[test]
-fn a_subagent_call_with_a_job_says_started_in_background_while_its_tree_updates() {
-    let mut t = Transcript::new();
-    let now = Instant::now();
-    let args = json!({ "agent": "scout", "task": "look around" });
-    t.push(&start("s", "subagent", args), now);
-    let mut receipt = ToolOutput::text("Started run-1 (scout). The result arrives as a message.");
-    receipt.details = Some(json!({ "jobId": "job-1" }));
-    t.push(&end("s", "subagent", receipt), now);
-    let out = screen(&mut t, 90, 12);
-    assert!(out.contains("Started in background") && !out.contains("Done"), "{out}");
-    t.push(&partial("s", "subagent", "run-1 scout running"), now);
-    let out = screen(&mut t, 90, 12);
-    assert!(
-        out.contains("Started in background") && out.contains("run-1 scout running") && !out.contains("Done"),
-        "{out}"
-    );
-}
-
 #[test]
 fn view_tool_call_read_is_its_header_only() {
     let mut t = Transcript::new();
@@ -282,7 +259,7 @@ fn the_call_header_is_a_glyph_the_name_and_the_command_in_the_box() {
     t.push(&end("b", "bash", ToolOutput::text("")), now);
     let top = shown(&mut t, 80, 6)[0].clone();
     assert!(
-        top.starts_with(" ╭─ • bash  $ npm test ") && top.ends_with("─╮"),
+        top.starts_with(" ╭─ ● bash  $ npm test ") && top.ends_with("─╮"),
         "{top:?}"
     );
     assert!(!top.contains("timeout"), "{top:?}");
@@ -290,19 +267,7 @@ fn the_call_header_is_a_glyph_the_name_and_the_command_in_the_box() {
     let mut g = Transcript::new();
     g.push(&start("g", "grep", json!({ "pattern": "x" })), now);
     g.push(&end("g", "grep", ToolOutput::text("")), now);
-    assert_eq!(shown(&mut g, 80, 4), [" • grep  \"x\""]);
-}
-
-// A change of icon set lays out the calls already shown again: a finished call's mark changes with the set.
-#[test]
-fn a_mode_change_draws_a_finished_call_in_the_new_set() {
-    let mut t = Transcript::new();
-    let now = Instant::now();
-    t.push(&start("b", "bash", json!({ "command": "x" })), now);
-    t.push(&end("b", "bash", ToolOutput::text("done")), now);
-    assert!(screen(&mut t, 40, 4).contains("• bash"));
-    t.set_icon_mode(IconMode::Nerd);
-    assert!(screen(&mut t, 40, 4).contains("● bash"));
+    assert_eq!(shown(&mut g, 80, 4), [" ● grep  \"x\""]);
 }
 
 // Port of index.test.ts: "the glyph takes its colour from the state: dim while running, green when done, red on
@@ -310,7 +275,6 @@ fn a_mode_change_draws_a_finished_call_in_the_new_set() {
 #[test]
 fn the_glyph_and_the_border_take_the_state_colour() {
     let theme = Theme::default();
-    let border = |buf: &Buffer| buf.content.iter().find(|cell| cell.symbol() == "╭").map(|cell| cell.fg);
     let mut t = Transcript::new();
     let now = Instant::now();
     t.push(&start("b", "bash", json!({ "command": "x" })), now);
@@ -320,7 +284,6 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Accent)),
         "running: spinner accent"
     );
-    assert_eq!(border(&buf), Some(theme.color(Token::Accent)));
     t.push(&end("b", "bash", ToolOutput::text("done")), now);
     let buf = draw(&mut t, 40, 4);
     assert_eq!(
@@ -328,7 +291,6 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Success)),
         "done: green"
     );
-    assert_eq!(border(&buf), Some(theme.color(Token::Success)));
     let mut bad = Transcript::new();
     bad.push(&start("b", "bash", json!({ "command": "x" })), now);
     bad.push(&end("b", "bash", ToolOutput::error("boom")), now);
@@ -337,11 +299,10 @@ fn the_glyph_and_the_border_take_the_state_colour() {
         Some(theme.color(Token::Error)),
         "failed: red"
     );
-    assert_eq!(border(&draw(&mut bad, 40, 4)), Some(theme.color(Token::Error)));
     // A subagent's glyph is its indigo, and its header row takes the state colour of the arrow.
     let mut sub = Transcript::new();
     sub.push(&start("s", "subagent", json!({ "agent": "a", "task": "t" })), now);
-    assert_eq!(shown(&mut sub, 40, 4)[0], " > a  t");
+    assert_eq!(shown(&mut sub, 40, 4)[0], " ▸ a  t");
 }
 
 // Port of index.test.ts: "work: a one-line tool's result is dim, indented, first 2 + last 2 lines; a read shows nothing
@@ -372,9 +333,9 @@ fn work_results_keep_two_head_and_two_tail_lines_and_a_read_shows_nothing() {
     let mut r = Transcript::new();
     r.push(&start("r", "read", json!({ "path": "a.txt" })), now);
     r.push(&end("r", "read", ToolOutput::text("a\nb")), now);
-    assert_eq!(shown(&mut r, 80, 6), [" • read  a.txt"]);
+    assert_eq!(shown(&mut r, 80, 6), [" ● read  a.txt"]);
     r.set_tools_expanded(true);
-    assert_eq!(shown(&mut r, 80, 6), [" • read  a.txt", "   a", "   b"]);
+    assert_eq!(shown(&mut r, 80, 6), [" ● read  a.txt", "   a", "   b"]);
 }
 
 // Port of index.test.ts: "full: a 5000-line bash result is a card with its first and last lines and the hidden count"
@@ -426,7 +387,7 @@ fn an_mcp_or_unknown_tool_header_is_one_line_and_expands_to_every_argument() {
     let now = Instant::now();
     t.push(&start("m", "mcp__files__list", json!({ "query": "notes" })), now);
     t.push(&end("m", "mcp__files__list", ToolOutput::text("")), now);
-    assert_eq!(shown(&mut t, 80, 4), [r#" • mcp__files__list query="notes""#]);
+    assert_eq!(shown(&mut t, 80, 4), [r#" ● mcp__files__list query="notes""#]);
 
     let long = "x".repeat(400);
     let mut u = Transcript::new();
@@ -461,7 +422,7 @@ fn an_image_read_is_only_its_header() {
         ),
         now,
     );
-    assert_eq!(shown(&mut t, 60, 4), [" • read  pic.png"]);
+    assert_eq!(shown(&mut t, 60, 4), [" ● read  pic.png"]);
 }
 
 // Port of index.test.ts: "thinking: hidden in quiet; work and full keep the markdown for ctrl+t; the one-line hook hides
@@ -496,40 +457,17 @@ fn a_running_bash_card_shows_its_budget_bar_and_time_on_its_bottom_border() {
         now,
     );
     t.tick(now + Duration::from_millis(500));
-    let early = shown(&mut t, 90, 6).last().cloned().unwrap_or_default();
-    assert!(early.starts_with(" ╰"), "{early:?}");
-    assert!(
-        !early.contains('━') && !early.contains("esc"),
-        "no live state yet: {early:?}"
-    );
+    assert!(!screen(&mut t, 90, 6).contains("running"));
     t.tick(now + Duration::from_secs(12));
     let out = shown(&mut t, 90, 6);
     assert_eq!(
         out.last().map(String::as_str),
         Some(&*format!(
-            " ╰─ ━───────── 12s / 9m40s · esc to interrupt · ctrl+o to expand {}╯",
+            " ╰─ ▰▱▱▱▱▱▱▱▱▱ 12s / 9m40s · esc to interrupt · ctrl+o to expand {}╯",
             "─".repeat(24)
         )),
         "{out:?}"
     );
-}
-
-// One esc press arms the stop of the run, and the running card then says `esc again to stop` until the stop is
-// disarmed; the card's lines are laid out again for each change.
-#[test]
-fn a_running_card_says_esc_again_to_stop_while_the_stop_is_armed() {
-    let mut t = Transcript::new();
-    let now = Instant::now();
-    t.push(&start("u", "bash", json!({ "command": "cargo test" })), now);
-    t.push(&partial("u", "bash", "compiling a"), now);
-    t.tick(now + Duration::from_secs(12));
-    let last = |t: &mut Transcript| shown(t, 90, 6).last().cloned().unwrap_or_default();
-    assert!(last(&mut t).contains("· esc to interrupt ·"), "{:?}", last(&mut t));
-    t.set_stop_armed(true);
-    assert!(last(&mut t).contains("· esc again to stop ·"), "{:?}", last(&mut t));
-    assert!(!last(&mut t).contains("to interrupt"), "{:?}", last(&mut t));
-    t.set_stop_armed(false);
-    assert!(last(&mut t).contains("· esc to interrupt ·"), "{:?}", last(&mut t));
 }
 
 // A running card is a closed box at 80 and 40 columns: the live state fits the bottom border (narrow, the expand hint
@@ -551,7 +489,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     assert!(
         narrow
             .last()
-            .is_some_and(|l| l.starts_with(" ╰─ ━───────── 12s · esc to interrupt")),
+            .is_some_and(|l| l.starts_with(" ╰─ ▰▱▱▱▱▱▱▱▱▱ 12s · esc to interrupt ")),
         "{narrow:?}"
     );
 
@@ -565,7 +503,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     assert!(
         narrow
             .last()
-            .is_some_and(|l| l.starts_with(" ╰─ running 12s · esc to interrupt")),
+            .is_some_and(|l| l.starts_with(" ╰─ running 12s · esc to interrupt ")),
         "{narrow:?}"
     );
 
@@ -591,7 +529,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     let done = shown(&mut timed, 40, 8);
     assert!(
         done.last()
-            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('━') && !l.contains("running")),
+            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('▰') && !l.contains("running")),
         "{done:?}"
     );
 }
@@ -674,67 +612,4 @@ fn a_bash_call_with_a_long_command_and_output_is_no_taller_than_nodes_collapsed_
     let output = numbered_lines(5000);
     t.push(&end("b", "bash", ToolOutput::text(output)), now);
     assert!(t.height(80) <= NODE_BASH_COLLAPSED_ROWS, "{} rows", t.height(80));
-}
-
-/// A resumed or rewound conversation is shown as the settings say: with low motion its thinking line stands still.
-#[test]
-fn a_replaced_transcript_keeps_low_motion() {
-    use spidair_tui::app::{App, UiRequest};
-    use spidair_tui::panel::settings::PanelSettings;
-    use spidair_types::AssistantEvent;
-    let t0 = Instant::now();
-    let mut app = App::new(Theme::default())
-        .with_boot_animation(false)
-        .with_panel_settings(PanelSettings::default().with_low_motion(true));
-    app.handle_ui(UiRequest::ReplaceTranscript(Vec::new()), t0);
-    for event in [
-        AssistantEvent::ThinkingStart { content_index: 0 },
-        AssistantEvent::ThinkingDelta {
-            content_index: 0,
-            delta: "Checking.".into(),
-        },
-    ] {
-        app.handle_agent(
-            &AgentEvent::MessageUpdate {
-                assistant_message_event: event,
-            },
-            t0,
-        );
-    }
-    let line = |app: &mut App, at: Instant| {
-        app.tick(at);
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
-        term.draw(|frame| app.draw(frame)).unwrap();
-        let buf = term.backend().buffer();
-        (0..20)
-            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .find(|row| row.contains("thinking"))
-            .expect("the thinking line")
-    };
-    let first = line(&mut app, t0 + Duration::from_millis(10));
-    let later = line(&mut app, t0 + Duration::from_millis(310));
-    assert_eq!(first, later);
-}
-
-/// A search left open over a rewind looks in the conversation that is there now.
-#[test]
-fn an_open_search_looks_in_the_replaced_transcript() {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use spidair_tui::app::{App, UiRequest};
-    let t0 = Instant::now();
-    let mut app = App::new(Theme::default()).with_boot_animation(false);
-    let press = |app: &mut App, code, mods| app.handle_terminal(Event::Key(KeyEvent::new(code, mods)), t0);
-    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
-    for c in "needle".chars() {
-        press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
-    }
-    let found = AgentEvent::MessageEnd {
-        message: Box::new(Message::User(UserMessage::new("a needle here"))),
-    };
-    app.handle_ui(UiRequest::ReplaceTranscript(vec![found]), t0);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
-    term.draw(|frame| app.draw(frame)).unwrap();
-    let buf = term.backend().buffer();
-    let shown: String = buf.content.iter().map(ratatui::buffer::Cell::symbol).collect();
-    assert!(shown.contains("1/1"), "{shown}");
 }

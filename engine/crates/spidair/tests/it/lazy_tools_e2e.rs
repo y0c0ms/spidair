@@ -26,7 +26,7 @@ const MODEL: &str = "claude-haiku-5-5";
 ///
 /// `codex_answer` is not here: it needs an `openai-codex` login in the agent `auth.json`, and these tests' agent dir
 /// has none, so the engine does not offer it at all (see `codex_answer_is_offered_only_with_its_login`).
-const WEB: [&str; 4] = ["web_search", "fetch_content", "get_search_content", "source_check"];
+const WEB: [&str; 3] = ["web_search", "fetch_content", "get_search_content"];
 
 /// The operator's pre-split baseline: the token cost (bytes / 4) of the schemas the same first request carried on
 /// `origin/main`, measured in `crates/spidair/src/setup.rs::schema_size_of_the_eager_set_before_and_after` (the
@@ -73,7 +73,14 @@ impl Env {
         std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
         let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
         std::fs::write(root.path().join("agent/settings.json"), settings.to_string()).unwrap();
-        crate::support::declare_browser(&root.path().join("agent"));
+        // A gemini build offers `gemini_answer` only when the browser it drives is installed. A configured browser
+        // path is taken as is, so the tests declare one and no longer depend on Chrome being on this machine (a box
+        // without it, node00win, failed the web bundle test on 2026-12-08).
+        std::fs::write(
+            root.path().join("agent/spidair-local.json"),
+            r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
+        )
+        .unwrap();
         Self { root, mock }
     }
 
@@ -131,19 +138,6 @@ async fn wait_settled<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>) {
 }
 
 /// The tool names offered in one request.
-/// The last turn of a request that has content. An effort marker (a directive-only system turn, with `output_config`) comes
-/// after it, at the end of a model that takes mid-conversation effort.
-fn last_content_turn(request: &Value) -> Value {
-    request["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|m| m.get("output_config").is_none())
-        .unwrap()
-        .clone()
-}
-
 /// The tools a request offers the model, in declaration order: the request-level list (without the hidden deferred
 /// placeholder), then each tool a mid-conversation `tool_addition` block defines (native tool changes keep the
 /// request-level list fixed and add later tools there, so the cached prefix survives).
@@ -290,14 +284,12 @@ async fn a_bare_web_in_the_prompt_loads_the_web_bundle() {
     );
     // The bundle's tools in the order the engine declares them (its definition order, which is what Node's
     // `bundleTools` produces too: it filters the installed list, it does not reorder by the bundle table).
-    // `source_check` is registered with the search tools, after them. A gemini build installs `gemini_answer` as well,
-    // declared last; `codex_answer` needs the `openai-codex` login this agent dir does not have, so the web bundle does
-    // not carry it (see [`WEB`]).
+    // A gemini build installs `gemini_answer` as well, declared after the search tools; `codex_answer` needs the
+    // `openai-codex` login this agent dir does not have, so the web bundle does not carry it (see [`WEB`]).
     let mut expected: Vec<String> = vec![
         "web_search".to_owned(),
         "fetch_content".to_owned(),
         "get_search_content".to_owned(),
-        "source_check".to_owned(),
     ];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer".to_owned());
@@ -473,7 +465,7 @@ async fn a_resumed_session_keeps_the_bundle_it_loaded_and_calls_its_tool() {
         "{:?}",
         tool_names(&requests[2])
     );
-    let receipt = last_content_turn(&requests[3]).to_string();
+    let receipt = requests[3]["messages"].as_array().unwrap().last().unwrap().to_string();
     assert!(
         receipt.contains("toolu_web") && receipt.contains("web_search"),
         "{receipt}"

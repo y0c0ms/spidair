@@ -412,49 +412,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One line per command the protocol lists, with its wire name.
-    const LISTED: [(&str, &str); 26] = [
-        (r#"{"type":"prompt","message":"hi"}"#, "prompt"),
-        (r#"{"type":"steer","message":"hi"}"#, "steer"),
-        (r#"{"type":"follow_up","message":"hi"}"#, "follow_up"),
-        (r#"{"type":"abort"}"#, "abort"),
-        (r#"{"type":"get_state"}"#, "get_state"),
-        (r#"{"type":"get_messages"}"#, "get_messages"),
-        (r#"{"type":"set_model","provider":"p","modelId":"m"}"#, "set_model"),
-        (r#"{"type":"get_available_models"}"#, "get_available_models"),
-        (r#"{"type":"set_thinking_level","level":"high"}"#, "set_thinking_level"),
-        (r#"{"type":"cycle_thinking_level"}"#, "cycle_thinking_level"),
-        (
-            r#"{"type":"get_available_thinking_levels"}"#,
-            "get_available_thinking_levels",
-        ),
-        (r#"{"type":"get_session_stats"}"#, "get_session_stats"),
-        (r#"{"type":"get_last_assistant_text"}"#, "get_last_assistant_text"),
-        (r#"{"type":"abort_retry"}"#, "abort_retry"),
-        (r#"{"type":"set_auto_retry","enabled":true}"#, "set_auto_retry"),
-        (
-            r#"{"type":"set_auto_compaction","enabled":false}"#,
-            "set_auto_compaction",
-        ),
-        (r#"{"type":"compact"}"#, "compact"),
-        (r#"{"type":"clear_queue"}"#, "clear_queue"),
-        (
-            r#"{"type":"set_steering_mode","mode":"one-at-a-time"}"#,
-            "set_steering_mode",
-        ),
-        (r#"{"type":"set_follow_up_mode","mode":"all"}"#, "set_follow_up_mode"),
-        (r#"{"type":"new_session"}"#, "new_session"),
-        (r#"{"type":"set_session_name","name":"n"}"#, "set_session_name"),
-        (r#"{"type":"get_commands"}"#, "get_commands"),
-        (r#"{"type":"usage"}"#, "usage"),
-        (r#"{"type":"notice","message":"hi"}"#, "notice"),
-        (r#"{"type":"budget","maxTokens":500}"#, "budget"),
-    ];
-
     #[test]
     fn every_listed_command_parses() {
-        assert_eq!(LISTED.len(), COMMANDS.len());
-        for (line, name) in LISTED {
+        let cases = [
+            (r#"{"type":"prompt","message":"hi"}"#, "prompt"),
+            (r#"{"type":"steer","message":"hi"}"#, "steer"),
+            (r#"{"type":"follow_up","message":"hi"}"#, "follow_up"),
+            (r#"{"type":"abort"}"#, "abort"),
+            (r#"{"type":"get_state"}"#, "get_state"),
+            (r#"{"type":"get_messages"}"#, "get_messages"),
+            (r#"{"type":"set_model","provider":"p","modelId":"m"}"#, "set_model"),
+            (r#"{"type":"get_available_models"}"#, "get_available_models"),
+            (r#"{"type":"set_thinking_level","level":"high"}"#, "set_thinking_level"),
+            (r#"{"type":"cycle_thinking_level"}"#, "cycle_thinking_level"),
+            (
+                r#"{"type":"get_available_thinking_levels"}"#,
+                "get_available_thinking_levels",
+            ),
+            (r#"{"type":"get_session_stats"}"#, "get_session_stats"),
+            (r#"{"type":"get_last_assistant_text"}"#, "get_last_assistant_text"),
+            (r#"{"type":"abort_retry"}"#, "abort_retry"),
+            (r#"{"type":"set_auto_retry","enabled":true}"#, "set_auto_retry"),
+            (
+                r#"{"type":"set_auto_compaction","enabled":false}"#,
+                "set_auto_compaction",
+            ),
+            (r#"{"type":"compact"}"#, "compact"),
+            (r#"{"type":"clear_queue"}"#, "clear_queue"),
+            (
+                r#"{"type":"set_steering_mode","mode":"one-at-a-time"}"#,
+                "set_steering_mode",
+            ),
+            (r#"{"type":"set_follow_up_mode","mode":"all"}"#, "set_follow_up_mode"),
+            (r#"{"type":"new_session"}"#, "new_session"),
+            (r#"{"type":"set_session_name","name":"n"}"#, "set_session_name"),
+            (r#"{"type":"get_commands"}"#, "get_commands"),
+            (r#"{"type":"usage"}"#, "usage"),
+            (r#"{"type":"notice","message":"hi"}"#, "notice"),
+            (r#"{"type":"budget","maxTokens":500}"#, "budget"),
+        ];
+        assert_eq!(cases.len(), COMMANDS.len());
+        for (line, name) in cases {
             let command = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
             assert_eq!(command.name(), name, "{line}");
             assert!(COMMANDS.contains(&name));
@@ -525,13 +523,14 @@ mod tests {
 
     #[test]
     fn id_is_kept_on_every_command_kind() {
-        for (line, name) in LISTED {
-            let with_id = line.replacen('{', r#"{"id":"a","#, 1);
-            let command = parse_line(&with_id).unwrap_or_else(|e| panic!("{with_id}: {e:?}"));
-            assert_eq!(command.id(), Some("a"), "{name}");
-            let command = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
-            assert_eq!(command.id(), None, "{name}");
-        }
+        let Ok(command) = parse_line(r#"{"id":"a","type":"get_commands"}"#) else {
+            panic!("get_commands expected");
+        };
+        assert_eq!(command.id(), Some("a"));
+        let Ok(command) = parse_line(r#"{"type":"get_commands"}"#) else {
+            panic!("get_commands expected");
+        };
+        assert_eq!(command.id(), None);
     }
 
     #[test]

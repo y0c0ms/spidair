@@ -55,12 +55,8 @@ fn hash_of(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The bytes of `path`, `None` when it is not there, not readable or not a regular file. A pipe or a device is never
-/// opened: a read of one waits for a writer that may never come, or never ends, and the caller is the screen's thread.
+/// The bytes of `path`, `None` when it is not there (or not readable).
 fn read(path: &Path) -> Option<Vec<u8>> {
-    if !fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
     fs::read(path).ok()
 }
 
@@ -84,11 +80,6 @@ impl EditBaselines {
             }
         };
         store.files.insert(key, before);
-    }
-
-    /// Forgets every recorded file: the session moved to another folder.
-    pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Store::default();
     }
 
     /// The recorded files that differ from their recorded content now, sorted by display path (see [`display_path`]),
@@ -241,11 +232,11 @@ pub fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-/// The absolute path a tool's `path` names: as given when absolute, else under `cwd`; `/tmp` and `/c/x` on Windows as in Git
-/// Bash. Lexical: `.` and `..` are folded and nothing is read from the disk; a `\\?\` prefix is stripped.
+/// The absolute path a tool's `path` names: as given when absolute, else under `cwd`. Lexical: `.` and `..` are folded
+/// and nothing is read from the disk; a `\\?\` prefix is stripped.
 #[must_use]
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let given = PathBuf::from(spidair_types::path::shell_path(&strip_verbatim(path)));
+    let given = PathBuf::from(strip_verbatim(path));
     let joined = if given.is_absolute() {
         given
     } else {
@@ -330,17 +321,6 @@ mod tests {
         let gone = dir.path().join("gone.txt");
         assert_eq!(real_path(&gone), real_path(dir.path()).join("gone.txt"));
         assert_eq!(real_path(Path::new("rel/x")), PathBuf::from("rel/x"));
-        // Through a linked folder the spellings differ, so this fails when nothing is resolved.
-        #[cfg(unix)]
-        {
-            let target = dir.path().join("target");
-            let link = dir.path().join("link");
-            fs::create_dir(&target).expect("mkdir");
-            std::os::unix::fs::symlink(&target, &link).expect("symlink");
-            let through = link.join("gone.txt");
-            assert_eq!(real_path(&through), real_path(&target).join("gone.txt"));
-            assert_ne!(real_path(&through), through);
-        }
     }
 
     #[test]
@@ -457,11 +437,6 @@ mod tests {
         fs::write(&file, vec![b'a'; MAX_FILE + 1]).expect("write");
         let baselines = EditBaselines::default();
         baselines.record(dir.path(), "big.txt");
-        {
-            let store = baselines.0.lock().expect("store");
-            assert_eq!(store.kept, 0, "no bytes of the file are kept");
-            assert!(matches!(store.files.values().next(), Some(Before::Hash(_))));
-        }
         assert!(baselines.scan(dir.path()).is_empty(), "unchanged");
         fs::write(&file, vec![b'b'; MAX_FILE + 1]).expect("write");
         let changes = baselines.scan(dir.path());
@@ -469,21 +444,6 @@ mod tests {
         assert_eq!(changes[0].added, None);
         let lines = baselines.diff(dir.path(), &changes[0], 100);
         assert_eq!(lines, vec!["big.txt: too large to diff".to_owned()]);
-    }
-
-    /// A `write` to a pipe (or a device) must not hang the hook that records the file before the call, nor the scan.
-    #[cfg(unix)]
-    #[test]
-    fn a_pipe_is_recorded_and_scanned_without_waiting_for_a_writer() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        crate::panel::changes::tests::mkfifo(&dir.path().join("pipe"));
-        let cwd = dir.path().to_path_buf();
-        let changes = crate::panel::changes::tests::within_seconds(move || {
-            let baselines = EditBaselines::default();
-            baselines.record(&cwd, "pipe");
-            baselines.scan(&cwd)
-        });
-        assert_eq!(changes, Some(vec![]), "a pipe has no content to compare");
     }
 
     #[test]

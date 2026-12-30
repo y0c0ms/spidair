@@ -1,10 +1,8 @@
-//! The release client's response size limits (`src/client.rs`): a list of exactly the limit is read, one byte more is
-//! refused, and so is an archive that announces more than its limit.
+//! The release client's response size limit (`src/client.rs`): a list of exactly the limit is read, one byte more is refused.
 
 #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
 use spidair_update::{ReleaseClient, UpdateConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -48,25 +46,4 @@ async fn a_list_one_byte_over_the_limit_is_refused() {
     let server = serve(padded_list(LIST_LIMIT + 1)).await;
     let err = client(&server).releases().await.unwrap_err().to_string();
     assert!(err.contains("larger than"), "{err}");
-}
-
-/// An archive that announces more than 96 MiB is refused on its `Content-Length`, before any of the body is read.
-#[tokio::test]
-async fn an_archive_over_the_limit_is_refused() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let _ = stream.read(&mut request).await.unwrap();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            96 * 1024 * 1024 + 1
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-    });
-    let client = ReleaseClient::new(UpdateConfig::new(base.as_str(), "y0c0ms/spidair", None)).unwrap();
-    let error = client.asset(&format!("{base}/archive")).await.unwrap_err().to_string();
-    server.await.unwrap();
-    assert!(error.contains("larger than"), "{error}");
 }

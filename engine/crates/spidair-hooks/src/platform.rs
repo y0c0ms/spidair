@@ -21,16 +21,12 @@ pub(crate) fn shell(command: &str) -> Command {
     use std::os::windows::process::CommandExt;
     if let Some(bash) = git_bash() {
         let mut cmd = Command::new(bash);
-        cmd.arg("-c")
-            .arg(format!("{}\n{command}", spidair_proctree::utf8_console()));
+        cmd.arg("-c").arg(command);
         return cmd;
     }
     let mut cmd = Command::new("cmd");
     // Raw, as Node does for `shell: true`: cmd's quote rules differ from the C runtime's, and /s strips the outer quotes.
-    cmd.raw_arg(format!(
-        "/d /s /c \"{} & {command}\"",
-        spidair_proctree::utf8_console_cmd()
-    ));
+    cmd.raw_arg(format!("/d /s /c \"{command}\""));
     cmd
 }
 
@@ -62,24 +58,15 @@ pub(crate) fn git_bash() -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Puts the command in its own process group.
+/// Puts the command in its own process group (unix); elsewhere the child is killed alone.
 #[cfg(unix)]
 pub(crate) fn own_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
-/// Gives the command a console of its own, without a window: [`shell`] sets that console to UTF-8, and the user's terminal
-/// stays as it is.
-#[cfg(windows)]
-pub(crate) fn own_group(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
 /// Puts the command in its own process group (unix); elsewhere the child is killed alone.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 pub(crate) fn own_group(_cmd: &mut Command) {}
 
 /// Kills the process group led by `child` (unix), then the child. Errors are ignored: the process may have exited.

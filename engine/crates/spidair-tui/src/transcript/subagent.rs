@@ -1,14 +1,12 @@
 //! The rows of the subagent tool, a port of Node's `extensions/view-mode/subagent-row.ts`:
 //!   ▸ name  task (cut to one line when collapsed; ctrl+o shows it whole)
-//!   └ Started in background                          a spawn or a reply: its runs go on in a job
-//!   └ Running in background (ID `<run id>`)          launch result of an async run (Node sessions)
+//!   └ Running in background (ID `<run id>`)          launch result of an async run
 //!   └ Done · 7 tools · 8k tok · 19s                 foreground result that carries progress
 //! The completion of an async run arrives later as a notification, not on this row, so the row keeps its launch state.
 
 use serde_json::Value;
 
 use super::view::{CallState, Row, seg};
-use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::theme::Token;
 
 /// Progress of a foreground run, from the result details (`results[0].progress`).
@@ -24,8 +22,6 @@ pub(super) struct Progress {
 pub(super) struct SubagentInfo {
     pub(super) run_id: Option<String>,
     pub(super) is_async: bool,
-    /// The result was a job's receipt (every spawn and reply): the runs go on in the background.
-    pub(super) job: bool,
     pub(super) progress: Option<Progress>,
 }
 
@@ -60,7 +56,6 @@ pub(super) fn subagent_info(details: Option<&Value>, args: &Value) -> SubagentIn
     SubagentInfo {
         run_id,
         is_async: args.get("async").and_then(Value::as_bool) == Some(true) || get("asyncId").is_some(),
-        job: false,
         progress,
     }
 }
@@ -129,7 +124,7 @@ fn short_model(m: Option<&Value>) -> Option<String> {
 /// The tasks of a parallel call, also when the model sent the list as a JSON string.
 fn task_list(args: &Value) -> Vec<Value> {
     let parsed;
-    let tasks = match args.get("tasks").or_else(|| args.get("chain")) {
+    let tasks = match args.get("tasks") {
         Some(Value::String(s)) => {
             parsed = serde_json::from_str::<Value>(s).ok();
             parsed.as_ref()
@@ -154,21 +149,13 @@ fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
 
 /// The header: ▸ agent · model  first line of the task (+N lines · ctrl+o). Expanded: the task in full. A parallel
 /// call's header counts its tasks.
-pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, expanded: bool, icons: IconMode) -> Row {
-    let arrow = glyphs(icons).closed;
+pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, expanded: bool) -> Row {
     let glyph = match state {
         CallState::Error => Token::Error,
         CallState::Ok => Token::Success,
         CallState::Running if pulse => Token::Muted,
         CallState::Running => Token::Accent,
     };
-    if let Some(action) = args.get("action").and_then(Value::as_str) {
-        let mut row: Row = vec![seg(format!("{arrow} "), glyph), seg(action, Token::Text).bold()];
-        if let Some(id) = args.get("id").and_then(Value::as_str) {
-            row.push(seg(format!(" {id}"), Token::Muted));
-        }
-        return row;
-    }
     let tasks = task_list(args);
     if !tasks.is_empty() {
         let agents = unique(
@@ -182,16 +169,8 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
                 .filter_map(|t| short_model(t.get("model")).or_else(|| short_model(args.get("model")))),
         );
         let mut row: Row = vec![
-            seg(format!("{arrow} "), glyph),
-            seg(
-                format!(
-                    "{} {}",
-                    tasks.len(),
-                    if args.get("tasks").is_some() { "tasks" } else { "steps" }
-                ),
-                Token::Text,
-            )
-            .bold(),
+            seg("▸ ", glyph),
+            seg(format!("{} tasks", tasks.len()), Token::Text).bold(),
         ];
         row.push(seg(format!(" · {}", agents.join(", ")), Token::Muted));
         if !models.is_empty() {
@@ -205,7 +184,7 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
         .and_then(Value::as_str)
         .filter(|a| !a.is_empty())
         .unwrap_or("subagent");
-    let mut row: Row = vec![seg(format!("{arrow} "), glyph), seg(agent, Token::Text).bold()];
+    let mut row: Row = vec![seg("▸ ", glyph), seg(agent, Token::Text).bold()];
     if let Some(model) = short_model(args.get("model")) {
         row.push(seg(format!(" · {model}"), Token::Dim));
     }
@@ -253,11 +232,6 @@ pub(super) fn subagent_state_row(state: CallState, info: Option<&SubagentInfo>) 
         CallState::Error => return arrow("Failed".into(), Token::Error),
         CallState::Running => return arrow("Running".into(), Token::Muted),
         CallState::Ok => {}
-    }
-    // Not "running": the line stays on screen after the runs ended, and the tree under it says where each run stands.
-    if let Some(info) = info.filter(|i| i.job) {
-        let ids = info.run_id.as_ref().map(|id| format!(" ({id})")).unwrap_or_default();
-        return arrow(format!("Started in background{ids}"), Token::Muted);
     }
     if let Some(info) = info.filter(|i| i.is_async) {
         let id = info.run_id.as_ref().map(|id| format!(" (ID {id})")).unwrap_or_default();
@@ -332,9 +306,8 @@ pub(super) fn subagent_call_rows(
     info: Option<&SubagentInfo>,
     pulse: bool,
     expanded: bool,
-    icons: IconMode,
 ) -> Vec<Row> {
-    let mut rows = vec![subagent_header_row(args, state, pulse, expanded, icons)];
+    let mut rows = vec![subagent_header_row(args, state, pulse, expanded)];
     rows.extend(subagent_task_rows(args, expanded));
     rows.push(subagent_state_row(state, info));
     rows
@@ -366,7 +339,6 @@ mod tests {
             None,
             false,
             false,
-            IconMode::Nerd,
         );
         assert_eq!(
             row_text(&rows[0]),
@@ -379,7 +351,6 @@ mod tests {
             None,
             false,
             false,
-            IconMode::Nerd,
         );
         assert!(row_text(&collapsed[0]).ends_with('…'));
         let full = subagent_call_rows(
@@ -388,7 +359,6 @@ mod tests {
             None,
             false,
             true,
-            IconMode::Nerd,
         );
         assert_eq!(row_text(&full[0]), format!("▸ scout  {long}"));
     }
@@ -408,36 +378,12 @@ mod tests {
                 None,
                 false,
                 false,
-                IconMode::Nerd,
             ));
             assert_eq!(
                 rows[..3],
                 ["▸ 2 tasks · w · haiku-5-5", "  1. w  Do A.", "  2. w  Do B."]
             );
         }
-    }
-
-    /// A chain shows its steps as a parallel call shows its tasks, and an action says what it does and to which run.
-    #[test]
-    fn a_chain_lists_its_steps_and_an_action_is_named() {
-        let rows = |args: Value| {
-            text(&subagent_call_rows(
-                &args,
-                CallState::Running,
-                None,
-                false,
-                false,
-                IconMode::Nerd,
-            ))
-        };
-        let chain = json!({ "chain": [{ "agent": "w", "task": "Do A." }, { "agent": "v", "task": "Check A." }] });
-        assert_eq!(
-            rows(chain)[..3],
-            ["▸ 2 steps · w, v", "  1. w  Do A.", "  2. v  Check A."]
-        );
-        let reply = json!({ "action": "reply", "id": "r-1", "message": "go on" });
-        assert_eq!(rows(reply)[0], "▸ reply r-1");
-        assert_eq!(rows(json!({ "action": "status" }))[0], "▸ status");
     }
 
     // Port of subagent-row.test.ts: "a running spawn shows Running, then the async launch shows the run id".
@@ -449,8 +395,7 @@ mod tests {
                 CallState::Running,
                 None,
                 false,
-                false,
-                IconMode::Nerd
+                false
             )),
             ["▸ scout  t", "└ Running"]
         );
@@ -465,8 +410,7 @@ mod tests {
                 CallState::Ok,
                 Some(&info),
                 false,
-                false,
-                IconMode::Nerd
+                false
             )),
             ["▸ scout  t", "└ Running in background (ID abc123)"]
         );
@@ -484,7 +428,6 @@ mod tests {
             Some(&info),
             false,
             false,
-            IconMode::Nerd,
         ));
         assert_eq!(rows.last().map(String::as_str), Some("└ Done · 7 tools · 8k tok · 19s"));
     }
@@ -498,7 +441,6 @@ mod tests {
             None,
             false,
             false,
-            IconMode::Nerd,
         );
         assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Failed"));
         assert_eq!(rows[0][0].tone, Some(Token::Error));
@@ -513,14 +455,7 @@ mod tests {
             None,
             false,
             false,
-            IconMode::Nerd,
         );
-        assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Done"));
-        // Progress that lacks a figure gives no figures at all.
-        let args = json!({ "agent": "scout", "task": "t" });
-        let details = json!({ "results": [{ "progress": { "toolCount": 1, "durationMs": 5 } }] });
-        let info = subagent_info(Some(&details), &args);
-        let rows = subagent_call_rows(&args, CallState::Ok, Some(&info), false, false, IconMode::Nerd);
         assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Done"));
     }
 
@@ -543,22 +478,13 @@ mod tests {
                 CallState::Running,
                 None,
                 false,
-                false,
-                IconMode::Nerd
+                false
             )[0][0]
                 .tone,
             Some(Token::Accent)
         );
         assert_eq!(
-            subagent_call_rows(
-                &json!({ "agent": "a", "task": "t" }),
-                CallState::Ok,
-                None,
-                false,
-                false,
-                IconMode::Nerd
-            )[0][0]
-                .tone,
+            subagent_call_rows(&json!({ "agent": "a", "task": "t" }), CallState::Ok, None, false, false)[0][0].tone,
             Some(Token::Success)
         );
     }

@@ -1,0 +1,73 @@
+{
+  "runId": "a0bb5ec9-959c-46c6-b2a0-7bf5aee1f3ab",
+  "toolCallId": "toolu_01HYyFvN5J2vLixPh2K2AgY9",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session.jsonl",
+  "completionOwnerId": "056ffa72-19ed-4033-bcdd-2c166b3637bb",
+  "mode": "workflow",
+  "state": "running",
+  "startedAt": 1795906467378,
+  "lastUpdate": 1795906467639,
+  "cwd": "/home/user/projects/demo-repo",
+  "sessionRoot": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session",
+  "pid": 3123920,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "steps": [
+    {
+      "agent": "spidair-worker",
+      "sessionName": "spidair-worker: worker for area demo-area (cd ~/src/dev/demo-area-w1, branch demo-area-w1)",
+      "label": "task-1",
+      "workflowKey": "task-1",
+      "parentWorkflowRunId": "a0bb5ec9-959c-46c6-b2a0-7bf5aee1f3ab",
+      "status": "running",
+      "startedAt": 1795906467607,
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session/957efa17-a260-471a-aac4-ba415df91c19/run-0/session.jsonl",
+      "async": true,
+      "runId": "957efa17-a260-471a-aac4-ba415df91c19"
+    }
+  ],
+  "workflow": {
+    "trace": [
+      {
+        "operation": "run",
+        "key": "task-1",
+        "state": "started",
+        "agent": "spidair-worker"
+      }
+    ],
+    "emits": [],
+    "console": [],
+    "scriptDigest": "1e69415054584f3bede677ee05cc480369747b40fe9d7c4c7d3e347cd6cccf67",
+    "resource": {
+      "kind": "workflow",
+      "name": "tasks",
+      "version": 1,
+      "invocation": "named",
+      "expansion": "resolved",
+      "id": "904b8184-df14-42fd-ad0c-a8c16c68ee16"
+    }
+  },
+  "workflowChildren": {
+    "version": 1,
+    "parentToolCallId": "toolu_01HYyFvN5J2vLixPh2K2AgY9",
+    "workflowRunId": "a0bb5ec9-959c-46c6-b2a0-7bf5aee1f3ab",
+    "inventoryComplete": false,
+    "workflowState": "running",
+    "children": [
+      {
+        "childId": "task-1",
+        "state": "running",
+        "runId": "957efa17-a260-471a-aac4-ba415df91c19",
+        "agent": "spidair-worker",
+        "sessionName": "spidair-worker: worker for area demo-area (cd ~/src/dev/demo-area-w1, branch demo-area-w1)",
+        "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session/957efa17-a260-471a-aac4-ba415df91c19/run-0/session.jsonl"
+      }
+    ]
+  },
+  "runFanoutBudget": {
+    "used": 38,
+    "limit": 1000,
+    "remaining": 962
+  },
+  "currentStep": 0
+}

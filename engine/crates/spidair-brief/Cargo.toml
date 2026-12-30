@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 ignore.workspace = true
 regex.workspace = true
-spidair-guard.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

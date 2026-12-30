@@ -182,10 +182,11 @@ fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
 }
 
-/// Shows and focuses the Files tab (alt+3 gives the tab the keys).
+/// Shows and focuses the Files tab.
 fn files_tab(app: &mut App) {
     rows(app);
     key(app, KeyCode::Char('3'), KeyModifiers::ALT);
+    key(app, KeyCode::Char('0'), KeyModifiers::ALT);
 }
 
 /// The tab's body as text, drawn until it shows `text` (the folder read is a thread).
@@ -299,7 +300,7 @@ fn a_change_in_a_subfolder_marks_the_folder_and_shows_inside_it() {
     files_tab(&mut app);
     let folder = format!(
         "{} {} repo",
-        icons::chevron(false, IconMode::Unicode),
+        icons::chevron(false),
         icons::folder_glyph(IconMode::Unicode, false)
     );
     assert!(
@@ -320,8 +321,7 @@ fn a_change_in_a_subfolder_marks_the_folder_and_shows_inside_it() {
 
     // Inside the folder, the changed file is the row that carries the mark (and, at the right edge, the letter).
     let mut view = FilesView::local(dir.path().to_path_buf(), baselines);
-    view.refresh();
-    assert!(view.take_moved(), "the edit shows in the baseline scan");
+    assert_eq!(view.refresh(), Ok(true), "the edit shows in the baseline scan");
     assert!(view.go(nested.join("src")));
     let screen = view_screen(&mut view, "a.rs");
     assert!(screen.contains(&row_text("~", "a.rs")), "{screen}");
@@ -374,11 +374,13 @@ fn an_empty_folder_says_so_in_both_modes() {
     let screen = view_screen(&mut local, "(empty folder)");
     assert!(screen.contains("(empty folder)"), "{screen}");
     assert_eq!(local.meta(), "0 entries", "the header counts none");
-    assert!(screen.contains("search"), "the search field stays: {screen}");
+    assert!(
+        screen.contains("name"),
+        "the path bar and the search chip stay: {screen}"
+    );
 
     let mut git_view = FilesView::new(dir.path().to_path_buf(), Baseline::default());
     let screen = view_screen(&mut git_view, "(empty folder)");
-    assert!(screen.contains("(empty folder)"), "{screen}");
     assert!(
         !screen.contains("no files changed yet"),
         "the retired empty-state line is gone: {screen}"

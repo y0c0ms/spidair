@@ -13,7 +13,7 @@ const FIXTURE: &str = include_str!("../../tests/fixtures/gemini/app.html");
 /// A sanitized copy of a live answer that cites pages with citation chips (see the file's header).
 const GROUNDED: &str = include_str!("../../tests/fixtures/gemini/answer-grounded.html");
 
-fn opts(profile: &Path, base_url: &str) -> Opts {
+fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
     Opts {
         browser: None,
         profile: profile.to_path_buf(),
@@ -33,10 +33,6 @@ fn opts(profile: &Path, base_url: &str) -> Opts {
 /// A fixture server and a pool on it; `None` (with a note) when no browser is installed.
 async fn fixture_pool(tweak: impl FnOnce(&mut Opts)) -> Option<(GeminiPool, MockServer, tempfile::TempDir)> {
     if platform::find_browser(None).is_none() {
-        assert!(
-            !std::env::var("SPIDAIR_REQUIRE_BROWSER").is_ok_and(|v| v == "1"),
-            "no Chrome/Chromium found and SPIDAIR_REQUIRE_BROWSER=1"
-        );
         eprintln!("note: no Chrome/Chromium found, skipping the browser test");
         return None;
     }
@@ -100,12 +96,10 @@ async fn backoff_withholds_and_restores_permits() {
     // Grow while a permit is still withheld cancels the withholding instead of adding one.
     inner.lock().withheld = 1;
     inner.lock().backoff = Backoff::new(2);
-    let permits = inner.slots.available_permits();
     for secs in [2.0, 2.0, 2.0, 9.0, 9.0, 9.0, 2.0, 2.0, 2.0] {
         inner.answered("again", outcome(secs), Instant::now());
     }
     assert_eq!(inner.lock().withheld, 1);
-    assert_eq!(inner.slots.available_permits(), permits, "no permit added");
 }
 
 #[tokio::test]
@@ -264,77 +258,6 @@ async fn limit_text_blocks_and_pauses_the_pool() {
     pool.shutdown().await;
 }
 
-/// Whether the one free tab of a one-tab pool was sent back to an empty chat.
-async fn free_tab_is_fresh(pool: &GeminiPool) -> bool {
-    let tab = pool.inner.take_tab().await.unwrap();
-    let fresh = tab.fresh;
-    pool.inner.return_tab(tab).await;
-    fresh
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_good_short_answer_naming_a_limit_phrase_with_sources_is_kept() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    let cancel = CancelToken::new();
-    let answer = pool
-        .ask("TRYAGAIN please", &cancel)
-        .await
-        .expect("an answer with sources is not a limit");
-    assert!(answer.text.contains("try again later"), "{}", answer.text);
-    assert_eq!(answer.sources.len(), 2);
-    pool.shutdown().await;
-}
-
-/// A refusal is short: from 300 characters on, an answer that starts like one is an answer.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_long_answer_that_starts_like_a_limit_message_is_kept() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    let answer = pool
-        .ask("LONG300 please", &CancelToken::new())
-        .await
-        .expect("300 characters are an answer");
-    assert_eq!(answer.text.len(), 300);
-    pool.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_question_holding_a_limit_phrase_is_answered() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    let cancel = CancelToken::new();
-    let answer = pool
-        .ask("what does \"try again later\" mean ", &cancel)
-        .await
-        .expect("the question is not a limit message");
-    assert!(answer.text.starts_with("Answer to: "), "{}", answer.text);
-    pool.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_question_queued_behind_a_limit_is_not_sent() {
-    let Some((pool, server, _dir)) = fixture_pool(|o| o.tabs = 1).await else {
-        return;
-    };
-    let cancel = CancelToken::new();
-    let (limit, queued) = tokio::join!(pool.ask("LIMIT me", &cancel), pool.ask("Normal question", &cancel));
-    assert!(
-        matches!(limit, Err(SearchError::Blocked(ref m)) if m.contains("reached your limit")),
-        "{limit:?}"
-    );
-    assert!(
-        matches!(queued, Err(SearchError::Blocked(ref m)) if m.contains("paused")),
-        "{queued:?}"
-    );
-    assert_eq!(hits(&server, "Normal question").await, 0);
-    assert_eq!(pool.inner.lock().cooldown.strikes(), 1);
-    pool.shutdown().await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_and_cancel_reset_the_tab() {
     let Some((pool, _server, _dir)) = fixture_pool(|o| {
@@ -347,7 +270,6 @@ async fn timeout_and_cancel_reset_the_tab() {
     };
     let cancel = CancelToken::new();
     assert!(matches!(pool.ask("SLOW one", &cancel).await, Err(SearchError::Timeout)));
-    assert!(free_tab_is_fresh(&pool).await, "the timed out chat was left");
     assert_eq!(
         pool.ask("after timeout", &cancel).await.unwrap().text,
         "Answer to: after timeout"
@@ -363,7 +285,6 @@ async fn timeout_and_cancel_reset_the_tab() {
     let (slow, queued) = tokio::join!(pool.ask("SLOW two", &stop), pool.ask("queued", &stop));
     assert!(matches!(slow, Err(SearchError::Cancelled)));
     assert!(matches!(queued, Err(SearchError::Cancelled)));
-    assert!(free_tab_is_fresh(&pool).await, "the cancelled chat was left");
     assert_eq!(
         pool.ask("after cancel", &cancel).await.unwrap().text,
         "Answer to: after cancel"
@@ -384,8 +305,10 @@ async fn dead_browser_is_relaunched_and_idle_browser_closed() {
     let cancel = CancelToken::new();
     pool.ask("before kill", &cancel).await.unwrap();
     let pid = pool.bench_stats().0.unwrap();
-    spidair_proctree::kill(&[pid]);
-    wait_until_gone(pid).await;
+    std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         pool.ask("after kill", &cancel).await.unwrap().text,
@@ -522,145 +445,4 @@ async fn handoff_survives_a_dropped_caller() {
     drop(guard);
     assert_eq!(settle(&pool, 1).await, (1, 1, 0), "(free tabs, permits, withheld)");
     pool.shutdown().await;
-}
-
-/// Waits (bounded) until the browser root `pid` has ended after [`spidair_proctree::kill`].
-async fn wait_until_gone(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while running(pid) && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Whether the process `pid` is still running (a zombie has ended).
-#[cfg(target_os = "linux")]
-fn running(pid: u32) -> bool {
-    alive(pid)
-}
-
-/// Whether the process `pid` is still running (a zombie has ended): `ps` lists its state, `Z` for a zombie.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn running(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .chars()
-                .next()
-                .is_some_and(|c| c != 'Z')
-        })
-}
-
-/// Whether the process `pid` is still running: `tasklist` names it in its row when it is.
-#[cfg(windows)]
-fn running(pid: u32) -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .any(|t| t == pid.to_string())
-        })
-}
-
-/// Whether `pid` is a live process (a zombie has ended, so it does not count).
-#[cfg(target_os = "linux")]
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| state != "Z")
-    })
-}
-
-/// The browser's process tree now: its root and every helper Chrome started (the GPU and zygote processes, the renderers).
-#[cfg(target_os = "linux")]
-async fn running_tree(pool: &GeminiPool) -> Vec<u32> {
-    let root = pool
-        .inner
-        .run
-        .lock()
-        .await
-        .as_ref()
-        .and_then(|r| r.session.pid)
-        .expect("the warmed browser runs");
-    spidair_proctree::tree_pids(root)
-}
-
-/// The processes of `tree` still alive after up to ten seconds for them to end.
-#[cfg(target_os = "linux")]
-async fn leftovers(tree: &[u32]) -> Vec<u32> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let left: Vec<u32> = tree.iter().copied().filter(|pid| alive(*pid)).collect();
-        if left.is_empty() || Instant::now() > deadline {
-            return left;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn shutdown_leaves_no_browser_process() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    pool.warm().await.unwrap();
-    let tree = running_tree(&pool).await;
-    assert!(tree.len() > 1, "Chrome's helper processes run under the root: {tree:?}");
-    pool.shutdown().await;
-    assert_eq!(
-        leftovers(&tree).await,
-        Vec::<u32>::new(),
-        "processes left after shutdown"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn dropped_pool_leaves_no_browser_process() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    pool.warm().await.unwrap();
-    let tree = running_tree(&pool).await;
-    assert!(tree.len() > 1, "Chrome's helper processes run under the root: {tree:?}");
-    drop(pool);
-    assert_eq!(
-        leftovers(&tree).await,
-        Vec::<u32>::new(),
-        "processes left after the pool was dropped"
-    );
-}
-
-/// The engine exits without dropping its pool (a process exit runs no destructors): the browser stays up until the
-/// exit path ends it by its root, and then none of its processes is left.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[expect(
-    clippy::mem_forget,
-    reason = "the exit runs no destructors: the pool is left undropped, as a process exit leaves it"
-)]
-async fn a_pool_never_dropped_is_ended_at_exit() {
-    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
-        return;
-    };
-    pool.warm().await.unwrap();
-    let tree = running_tree(&pool).await;
-    let root = tree[0];
-    std::mem::forget(pool);
-    assert!(
-        alive(root),
-        "the browser is still running when its pool is never dropped"
-    );
-    stop_browsers();
-    assert_eq!(
-        leftovers(&tree).await,
-        Vec::<u32>::new(),
-        "processes left after the exit"
-    );
 }

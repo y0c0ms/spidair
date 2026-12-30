@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use serde_json::Value;
-use spidair_agent::{Agent, AgentConfig, HookChain, LifecycleHook, ToolHook};
+use spidair_agent::{Agent, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
 use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
 use spidair_config::Env;
+use spidair_guard::Redactor;
 use spidair_hooks::{HooksConfig, ShellHooks};
 use spidair_plan::{Approval, PLAN_PROMPT_SECTION, PlanApproval, PlanGate, PlanMode, ProposePlan};
 use spidair_provider::BustNotifier;
@@ -130,12 +131,6 @@ pub(crate) struct Links {
     pub(crate) cache_stats: spidair_provider::CacheStats,
     /// Keeps each file's content before its first edit or write (the Files tab outside a git repo); `None` elsewhere.
     pub(crate) edit_baselines: Option<Arc<dyn ToolHook>>,
-    /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); print, line and rpc modes give
-    /// [`stderr_notifier`].
-    pub(crate) notify: Option<spidair_agent::Notifier>,
-    /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
-    /// `interactive::mcp_late`).
-    pub(crate) mcp_late: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).
@@ -153,16 +148,11 @@ fn budget_line(run: &Limits, spent: &Meter) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The notices of budgets and hooks: logged, shown on the screen when there is one (`screen`, the TUI), else printed
-/// on stderr; and passed to the Notification hooks. The hooks take the notifier at construction, so it reaches them
-/// through a weak slot filled right after.
-fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>, screen: Option<spidair_agent::Notifier>) -> Notifier {
+/// The notices of budgets and hooks: printed on stderr, and passed to the Notification hooks. The hooks take the
+/// notifier at construction, so it reaches them through a weak slot filled right after.
+fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>) -> Notifier {
     Arc::new(move |message: String| {
-        crate::ext_host::log_line(&message);
-        match &screen {
-            Some(show) => show(&message),
-            None => print_notice(&message),
-        }
+        eprintln!("spidair: {message}");
         if SENDING.get() {
             return;
         }
@@ -172,28 +162,6 @@ fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>, screen: Option<spidair_agent:
         }
         SENDING.set(false);
     })
-}
-
-/// A notice of print, line and rpc modes, which have no screen: stderr is their channel for it.
-#[expect(
-    clippy::print_stderr,
-    reason = "print, line and rpc modes have no screen: their notices go to stderr"
-)]
-pub(crate) fn print_notice(message: &str) {
-    eprintln!("spidair: {message}");
-}
-
-/// The agent's notices in print, line and rpc modes: stderr (see [`print_notice`]).
-pub(crate) fn stderr_notifier() -> spidair_agent::Notifier {
-    Arc::new(print_notice)
-}
-
-/// Writes the startup notices (see `spidair_types::startup_notice`) to stderr: print, line and rpc modes have no screen
-/// to show them on. Call once the start is done; a later notice is only logged.
-pub(crate) fn print_startup_notices() {
-    for notice in spidair_types::take_startup_notices() {
-        print_notice(&notice);
-    }
 }
 
 /// The approver of print, line and rpc modes: nobody can answer, so the plan is kept for the mode to show.
@@ -240,8 +208,6 @@ pub(crate) struct Parts {
     pub(crate) plan_on: bool,
     /// The command guard with the approval gate and the checkpoints (`setup::build_with` composes it).
     pub(crate) guard: Arc<dyn ToolHook>,
-    /// The command guard `guard` wraps (the same hook, before the wrap): the folder the run moves to is set on it.
-    pub(crate) command: Arc<spidair::guard::GuardHook>,
     /// The role-bash gate of a restricted subagent role (`None` for every other agent). It refuses in `gate` like the
     /// plan gate, so it sits right after the plan gate, in front of the approval prompt.
     pub(crate) role_gate: Option<Arc<dyn ToolHook>>,
@@ -254,8 +220,6 @@ pub(crate) struct Parts {
     pub(crate) price: Option<ModelCost>,
     /// What the auto-verify and effort-ladder hook needs from the run (see [`VerifyParts`]).
     pub(crate) verify: VerifyParts,
-    /// Shows the notices on the screen (see `Links::notify`); `None` in print, line and rpc modes.
-    pub(crate) screen: Option<spidair_agent::Notifier>,
 }
 
 /// The run's inputs to the verify hook: the profile and the UI decide the defaults, `settings` are the saved blocks, and
@@ -334,23 +298,10 @@ pub(crate) struct Wiring {
     pub(crate) propose: Arc<dyn Tool>,
     plan: PlanMode,
     shell: Arc<ShellHooks>,
-    /// The command guard of the tool hook (see [`Parts::command`]).
-    command: Arc<spidair::guard::GuardHook>,
-    /// The verify hook, also in the tool hook and the lifecycle hooks.
-    verify: Arc<Verify>,
     headless: Arc<Headless>,
 }
 
-/// How a model that has `propose_plan` only through `use_tool` calls it, after [`PLAN_PROMPT_SECTION`].
-const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
-    {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
-
 impl Wiring {
-    /// The command guard, for the user's own commands: it hides the secrets in them.
-    pub(crate) fn guard(&self) -> Arc<spidair::guard::GuardHook> {
-        Arc::clone(&self.command)
-    }
-
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
         let slot = Arc::new(OnceLock::new());
@@ -358,18 +309,13 @@ impl Wiring {
             parts.hooks,
             parts.cwd.clone(),
             parts.session_id,
-            notifier(Arc::clone(&slot), parts.screen.clone()),
+            notifier(Arc::clone(&slot)),
         ));
         // The notifier reaches the hooks through a weak reference: the two do not keep each other alive.
         let _ = slot.set(Arc::downgrade(&shell));
         let budget = Arc::new(
-            BudgetHook::new(
-                parts.link.run,
-                parts.link.session,
-                parts.price,
-                notifier(slot, parts.screen),
-            )
-            .with_commitments(parts.link.commitments.clone()),
+            BudgetHook::new(parts.link.run, parts.link.session, parts.price, notifier(slot))
+                .with_commitments(parts.link.commitments.clone()),
         );
         // The subagent tools read the meter from here (before any run, they see the run limits unspent).
         let _ = parts.link.meter.set(Arc::clone(&budget));
@@ -381,7 +327,6 @@ impl Wiring {
             .unwrap_or_else(|| Arc::clone(&headless) as Arc<dyn PlanApproval>);
         // The verify hook reads its entries and env here, once per run (see `VerifyInputs`).
         let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
-        let command_for_redact = Arc::clone(&parts.command);
         let verify = Arc::new(Verify::new(VerifyInputs {
             headless: parts.verify.headless,
             has_ui: parts.verify.has_ui,
@@ -390,7 +335,7 @@ impl Wiring {
             env_ladder: std::env::var("SPIDAIR_EFFORT_LADDER").ok(),
             cwd: parts.cwd,
             home,
-            redact: Arc::new(move |text: &str| command_for_redact.redact(text)),
+            redactor: Redactor::from_env(),
             log: parts
                 .verify
                 .session
@@ -408,8 +353,6 @@ impl Wiring {
         ]);
         let tool_hook = HookChain::new(hooks);
         Self {
-            command: parts.command,
-            verify: Arc::clone(&verify),
             tool_hook: Arc::new(tool_hook),
             lifecycle: vec![
                 Arc::clone(&shell) as Arc<dyn LifecycleHook>,
@@ -423,45 +366,23 @@ impl Wiring {
         }
     }
 
-    /// Puts the secret guard's settings in force again (the Settings tab changed them); what is wrong with their files.
-    pub(crate) fn follow_secret_guard(&self, env: &Env, cwd: &Path) -> Vec<String> {
-        crate::guard_settings::follow(&self.command, env, cwd)
-    }
-
-    /// Moves the run's hooks to the workspace `cwd`: the command guard's checks, the hook commands' directory and the
-    /// verify command's. Called when a session of another folder is opened in this run.
-    pub(crate) fn set_cwd(&self, cwd: &Path) {
-        self.command.set_cwd(cwd);
-        self.shell.set_cwd(cwd);
-        self.verify.set_cwd(cwd);
-    }
-
-    /// Another session is in place: hook commands get its id, and the verify command is that session's.
-    pub(crate) fn session_changed(&self, id: &str) {
-        self.shell.set_session_id(id);
-        self.verify.session_changed();
-    }
-
     /// The plan mode the agent and the TUI share.
     pub(crate) fn plan_mode(&self) -> PlanMode {
         self.plan.clone()
     }
 
-    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on. The section says how
-    /// the agent of `cfg` calls `propose_plan`: a model without native tool changes does not have it in its tool list, and
-    /// adding it there would re-write the cached prompt from its first token.
-    pub(crate) fn system_prompt(&self, base: &str, cfg: &AgentConfig) -> String {
-        if !self.plan.enabled() {
-            return base.to_owned();
+    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on.
+    pub(crate) fn system_prompt(&self, base: &str) -> String {
+        if self.plan.enabled() {
+            format!("{base}\n\n{PLAN_PROMPT_SECTION}")
+        } else {
+            base.to_owned()
         }
-        let dispatched = cfg.lazy_tools.is_some() && !spidair_agent::declares_mid_conversation(&cfg.model);
-        let how = if dispatched { PROPOSE_WITH_USE_TOOL } else { "" };
-        format!("{base}\n\n{PLAN_PROMPT_SECTION}{how}")
     }
 
     /// Sets the agent's system prompt for the next prompt (see [`Wiring::system_prompt`]).
     pub(crate) fn prompt_starts(&self, agent: &Agent, base: &str) {
-        agent.set_system_prompt(self.system_prompt(base, &agent.config()));
+        agent.set_system_prompt(self.system_prompt(base));
     }
 
     /// The plan the last `propose_plan` handed over to a headless approver, if any (taken: shown once).
@@ -568,49 +489,6 @@ mod tests {
             .any(|dir| PathBuf::from(dir).join("Git").join("bin").join("bash.exe").is_file())
     }
 
-    /// The Settings tab saves the guard's mode and calls this: the run's own command guard obeys the file as it is now, and what
-    /// is wrong with it comes back to be shown.
-    #[test]
-    fn the_runs_guard_follows_the_settings_file_as_it_is_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".config/spidair/user-settings.json");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let env = Env::fixed([
-            ("HOME", dir.path().display().to_string()),
-            ("SPIDAIR_CONFIG", dir.path().join("none.json").display().to_string()),
-        ]);
-        let command = spidair::guard::guard_hook(dir.path());
-        let wiring = Wiring::new(Parts {
-            screen: None,
-            hooks: HooksConfig::default(),
-            cwd: dir.path().to_path_buf(),
-            session_id: "s".into(),
-            plan_on: false,
-            guard: command.clone(),
-            command,
-            role_gate: None,
-            plan_approver: None,
-            link: no_budget(),
-            price: None,
-            verify: no_verify(),
-        });
-        let reads_a_secret = || {
-            let args = json!({"command": "cat .env"});
-            wiring.tool_hook.before("bash", &args).is_ok()
-        };
-        assert!(!reads_a_secret(), "block is the default");
-        std::fs::write(&file, r#"{"secret-guard": {"mode": "redact"}}"#).unwrap();
-        assert_eq!(wiring.follow_secret_guard(&env, dir.path()), Vec::<String>::new());
-        assert!(reads_a_secret(), "redact lets it run");
-        std::fs::write(&file, "{ broken").unwrap();
-        let problems = wiring.follow_secret_guard(&env, dir.path());
-        assert!(
-            problems.len() == 1 && problems[0].contains("user-settings.json"),
-            "{problems:?}"
-        );
-        assert!(!reads_a_secret(), "a broken file blocks again");
-    }
-
     #[test]
     fn the_notifier_reaches_hooks_and_recursion_stops_at_one_level() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,13 +508,11 @@ mod tests {
         let hooks: HooksConfig =
             serde_json::from_value(json!({"Notification": [{"hooks": [{"command": cmd}]}]})).unwrap();
         let wiring = Wiring::new(Parts {
-            screen: None,
             hooks,
             cwd: dir.path().to_path_buf(),
             session_id: "s".into(),
             plan_on: false,
             guard: spidair::guard::guard_hook(dir.path()),
-            command: spidair::guard::guard_hook(dir.path()),
             role_gate: None,
             plan_approver: None,
             link: no_budget(),
@@ -699,110 +575,15 @@ mod tests {
         assert_eq!(read_verify_settings(dir.path()), VerifySettings::default());
     }
 
-    /// A provider nobody asks.
-    struct Silent;
-
-    impl spidair_types::Provider for Silent {
-        fn stream(
-            &self,
-            _req: spidair_types::StreamRequest,
-            _cancel: spidair_types::CancelToken,
-        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
-            tokio::sync::mpsc::channel(1).1
-        }
-    }
-
-    #[test]
-    fn the_verify_redaction_reads_the_current_folders_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let parts = |cwd: &Path| Parts {
-            screen: None,
-            hooks: HooksConfig::default(),
-            cwd: cwd.to_path_buf(),
-            session_id: "s".into(),
-            plan_on: false,
-            guard: spidair::guard::guard_hook(cwd),
-            command: spidair::guard::guard_hook(cwd),
-            role_gate: None,
-            plan_approver: None,
-            link: no_budget(),
-            price: None,
-            verify: no_verify(),
-        };
-        let wiring = Wiring::new(parts(dir.path()));
-        std::fs::write(dir.path().join(".env"), "DB_PASSWORD=plainwordsecret\n").unwrap();
-        let redacted = wiring.verify.redact("settings: plainwordsecret");
-        assert!(!redacted.contains("plainwordsecret"), "{redacted}");
-        assert!(
-            redacted.starts_with("settings: "),
-            "the rest of the output stays: {redacted}"
-        );
-        let guard = spidair::guard::guard_hook(dir.path()).redact("settings: plainwordsecret");
-        assert!(guard.starts_with("settings: "), "{guard}");
-        wiring.set_cwd(other.path());
-        std::fs::write(other.path().join(".env"), "DB_PASSWORD=otherplainsecret\n").unwrap();
-        let redacted = wiring.verify.redact("settings: otherplainsecret");
-        assert!(!redacted.contains("otherplainsecret"), "{redacted}");
-    }
-
-    /// Another session is in place: hook commands hear its id, and the verify command is read from its first prompt.
-    #[cfg(unix)]
-    #[test]
-    fn a_session_change_reaches_the_hook_commands_and_the_verify_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let seen = dir.path().join("hook-input.json");
-        let command = format!("cat > '{}'", seen.display());
-        let hooks = json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]});
-        let open = || spidair_session::Session::create(dir.path(), dir.path()).unwrap();
-        let shared: SharedSession = Arc::new(Mutex::new(open()));
-        let wiring = Wiring::new(Parts {
-            screen: None,
-            hooks: serde_json::from_value(hooks).unwrap(),
-            cwd: dir.path().to_path_buf(),
-            session_id: "first".into(),
-            plan_on: false,
-            guard: spidair::guard::guard_hook(dir.path()),
-            command: spidair::guard::guard_hook(dir.path()),
-            role_gate: None,
-            plan_approver: None,
-            link: no_budget(),
-            price: None,
-            verify: VerifyParts {
-                session: Some(Arc::clone(&shared)),
-                ..no_verify()
-            },
-        });
-        let prompt = |text: &str| {
-            for hook in &wiring.lifecycle {
-                hook.prompt_submit(text).unwrap();
-            }
-        };
-        let named = || {
-            let entries = lock(&shared).path_named(&[], &[PROMPT_ENTRY], false).unwrap();
-            entries.iter().filter(|e| matches!(e, Entry::Custom(_))).count()
-        };
-        prompt("Check with `pytest -q`");
-        assert_eq!(named(), 1);
-        *lock(&shared) = open();
-        wiring.session_changed("second");
-        prompt("Check with `cargo test`");
-        assert_eq!(named(), 1, "the new session's first prompt names its command");
-        let input: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
-        assert_eq!(input["session_id"], "second");
-    }
-
     #[test]
     fn plan_section_follows_plan_mode() {
         let dir = tempfile::tempdir().unwrap();
         let parts = || Parts {
-            screen: None,
             hooks: HooksConfig::default(),
             cwd: dir.path().to_path_buf(),
             session_id: "s".into(),
             plan_on: true,
             guard: spidair::guard::guard_hook(dir.path()),
-            command: spidair::guard::guard_hook(dir.path()),
             role_gate: None,
             plan_approver: None,
             link: no_budget(),
@@ -810,27 +591,11 @@ mod tests {
             verify: no_verify(),
         };
         let on = Wiring::new(parts());
-        let mut cfg = AgentConfig::new(Arc::new(Silent), spidair_types::Model::default());
-        let listed = on.system_prompt("base", &cfg);
-        assert!(listed.starts_with("base\n\nPlan mode is on"));
-        assert!(
-            !listed.contains("use_tool"),
-            "without a registry the tool is in the list"
-        );
+        assert!(on.system_prompt("base").starts_with("base\n\nPlan mode is on"));
         let off = Wiring::new(Parts {
             plan_on: false,
             ..parts()
         });
-        assert_eq!(off.system_prompt("base", &cfg), "base");
-        // The section told a model to call a tool that was not in its list, and the call failed.
-        cfg.lazy_tools = Some(spidair_lazy::Registry::new(Vec::new(), Vec::new(), None));
-        let dispatched = on.system_prompt("base", &cfg);
-        assert!(
-            dispatched.contains(r#"use_tool: {"name": "propose_plan", "arguments": {"plan": "#),
-            "{dispatched}"
-        );
-        cfg.model.api = "anthropic-messages".into();
-        cfg.model.compat = Some(json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true}));
-        assert_eq!(on.system_prompt("base", &cfg), listed, "a native model has it declared");
+        assert_eq!(off.system_prompt("base"), "base");
     }
 }

@@ -149,20 +149,47 @@ fn alt_s_does_nothing_outside_the_model_panel() {
 }
 
 #[test]
-fn ctrl_p_is_the_files_search_and_never_switches_the_model() {
-    // Ctrl+P is the Files tab's search from anywhere; the models move on /model and Ctrl+L only.
+fn ctrl_p_walks_the_models_the_host_gives_in_their_order_and_wraps() {
+    // The host gives the favourites (its scope): Ctrl+P walks only these, in the order given.
     let favourites = CommandData {
         models: vec![info("openai", "gpt-5"), info("llama-swap", "gpt-5")],
         current_model: Some(info("openai", "gpt-5")),
         ..fixture(&[])
     };
     let mut app = app_with(favourites);
+    assert_eq!(
+        ctrl_p(&mut app),
+        Some(AppCommand::SetModel {
+            provider: "llama-swap".into(),
+            model_id: "gpt-5".into(),
+        })
+    );
+    app.handle_ui(
+        UiRequest::SetCommandData(Box::new(CommandData {
+            models: vec![info("openai", "gpt-5"), info("llama-swap", "gpt-5")],
+            current_model: Some(info("llama-swap", "gpt-5")),
+            ..fixture(&[])
+        })),
+        Instant::now(),
+    );
+    assert_eq!(
+        ctrl_p(&mut app),
+        Some(AppCommand::SetModel {
+            provider: "openai".into(),
+            model_id: "gpt-5".into(),
+        }),
+        "the last favourite wraps to the first"
+    );
+}
+
+#[test]
+fn ctrl_p_with_one_favourite_says_so() {
+    let one = CommandData {
+        models: vec![info("openai", "gpt-5")],
+        current_model: Some(info("openai", "gpt-5")),
+        ..fixture(&[])
+    };
+    let mut app = app_with(one);
     assert_eq!(ctrl_p(&mut app), None);
-    assert_eq!(app.side().current_id(), Some("files"));
-    assert_eq!(ctrl_p(&mut app), None, "and again: no model is sent");
-    let screen = screen_text(&mut app);
-    assert!(screen.contains("keys: side panel · Files · search"), "{screen}");
-    // A typed character goes to the search field, not to the prompt.
-    press(&mut app, KeyCode::Char('z'));
-    assert_eq!(app.editor_mut().text(), "");
+    assert!(screen_text(&mut app).contains("Only one model available"));
 }

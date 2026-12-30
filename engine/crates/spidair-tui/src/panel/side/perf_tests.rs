@@ -31,29 +31,33 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use spidair_session::{InboxItem, Speaker, Thread, ThreadLine};
 use spidair_subagents::{RunNode, RunStatus};
 use spidair_todo::{TodoItem, TodoState, TodoStatus};
 use spidair_types::ThinkingLevel;
 use stats_alloc::{Region, StatsAlloc};
 
 use crate::app::App;
+use crate::panel::browser::BrowserView;
 use crate::panel::changes::Baseline;
 use crate::panel::git::repos::Sources;
+use crate::panel::image::Caps;
+use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::bench_guard_tests::BENCH_TABS;
-use crate::panel::side::board::{BoardView, Row};
+use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
+use crate::panel::side::inbox::{InboxView, List};
 use crate::panel::side::jobs::JobsView;
-use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::settings::SettingsSide;
+use crate::panel::side::notes::NotesView;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{SidePanel, SideView};
 use crate::panel::viewer::ViewerConfig;
+use crate::prompt_frame::icons::IconMode;
 use crate::theme::Theme;
 use spidair_proctree::usage::Usage;
-use spidair_todo::{Change, Reminders, RemindersFile};
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message, StopReason, UserMessage};
 
 #[global_allocator]
@@ -73,13 +77,16 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
     let view: Box<dyn SideView> = match id {
         "agents" => Box::new(agents_fixture(now)),
         "diagrams" => Box::new(diagrams_fixture()),
-        "browser" => Box::new(LiveBrowser::default()),
+        "browser" => Box::new(BrowserSide::new(BrowserView::with_caps(
+            PanelSettings::default().images,
+            Caps::default(),
+        ))),
         "files" => Box::new(files_fixture(now)),
         "git" => Box::new(git_fixture(now)),
+        "notes" => Box::new(notes_fixture(now)),
         "todo" => Box::new(todo_fixture()),
         "jobs" => Box::new(jobs_fixture(now)),
-        "board" => Box::new(board_fixture(now)),
-        "settings" => Box::new(settings_fixture()),
+        "inbox" => Box::new(inbox_fixture()),
         other => panic!("no bench fixture for the side tab `{other}`: add one to perf_tests.rs"),
     };
     assert_eq!(view.id(), id, "the fixture for `{id}` is a different view");
@@ -136,7 +143,7 @@ fn files_fixture(now: Instant) -> FilesView {
     let mut view = FilesView::new(PathBuf::new(), Baseline::default());
     assert!(view.go(&root), "the folder opens");
     settle(|| {
-        view.tick(now, true);
+        view.tick(now);
         !view.loading() && !view.is_empty()
     });
     view
@@ -171,7 +178,27 @@ fn git_fixture(now: Instant) -> GitView {
     view
 }
 
-/// 500 reminders, and 300 todo items, a third done.
+/// A notes folder with 500 notes.
+fn notes_fixture(now: Instant) -> NotesView {
+    let dir = leak_dir("tab-bench-notes");
+    for i in 0..500 {
+        fs::write(
+            dir.join(format!("note-{i:03}.md")),
+            format!("# Note {i}\n\nA paragraph of the note with a few words in it.\n"),
+        )
+        .expect("write");
+    }
+    let mut view = NotesView::new();
+    view.set_icon_mode(IconMode::Unicode);
+    view.set_dir(dir);
+    settle(|| {
+        view.tick(now);
+        view.count() == 500
+    });
+    view
+}
+
+/// 300 todo items, a third done.
 fn todo_fixture() -> TodoView {
     let items = (1..=300)
         .map(|id| TodoItem {
@@ -186,23 +213,7 @@ fn todo_fixture() -> TodoView {
         .collect();
     let mut view = TodoView::default();
     view.set_state(TodoState { items, next_id: 301 });
-    view.set_reminders(reminders_fixture());
     view
-}
-
-/// A reminders file of 500, written in one go.
-fn reminders_fixture() -> RemindersFile {
-    let file = RemindersFile::in_dir(&leak_dir("tab-bench-reminders"));
-    let mut list = Reminders::default();
-    for i in 1..=500 {
-        list.apply(
-            &Change::Add(format!("reminder {i}: something to do before the week is out")),
-            i,
-        )
-        .expect("added");
-    }
-    fs::write(file.path(), serde_json::to_string(&list).expect("json")).expect("write");
-    file
 }
 
 /// 50 jobs, all running, each with a usage reading; 10 runs beside them.
@@ -231,57 +242,31 @@ fn jobs_fixture(now: Instant) -> JobsView {
     view
 }
 
-/// The Settings tab over a session's row and forty harness toggles.
-fn settings_fixture() -> SettingsSide {
-    use crate::settings::{RowKind, SaveKey, SessionKey, SettingRow};
-    let row = |id: String, save: SaveKey| SettingRow {
-        section: crate::settings::Section::Harness,
-        owner: None,
-        label: format!("Setting {id}"),
-        group: "Bench".into(),
-        kind: RowKind::Toggle,
-        value: serde_json::json!(true),
-        help: "A bench row.".into(),
-        warn: None,
-        save: Some(save),
-        id,
-    };
-    let mut rows = vec![row(
-        "session.cacheRetention".into(),
-        SaveKey::Session {
-            key: SessionKey::CacheRetention,
-        },
-    )];
-    rows.extend((0..40).map(|i| {
-        row(
-            format!("bench.{i}"),
-            SaveKey::Setting {
-                path: vec!["bench".into(), i.to_string()],
-            },
-        )
-    }));
-    let mut view = SettingsSide::new();
-    view.set_rows(rows);
-    view
-}
-
-/// A repository with 120 change records, spread over the Board's seven rows, and a Board that has scanned them: what a
-/// shown Board draws.
-fn board_fixture(now: Instant) -> BoardView {
-    let root = leak_dir("board-bench");
-    git(&root, &["init", "-q"]);
-    let dir = root.join(crate::panel::side::board::CHANGES_DIR);
-    fs::create_dir_all(&dir).expect("changes dir");
-    for i in 0..120usize {
-        let status = Row::ALL[i % Row::ALL.len()].status();
-        let card =
-            format!("# Card {i}\n\nstatus: {status}\nsummary: a card of the bench\n\n## History\n- bench line\n");
-        fs::write(dir.join(format!("2026-12-{:02}-card-{i:03}.md", 1 + i % 28)), card).expect("write");
-    }
-    let mut view = BoardView::new();
-    view.set_cwd(root);
-    view.tick_shown(now, true);
-    view.settle();
+/// 200 answer threads, half of them done, each with four lines of 300 characters.
+fn inbox_fixture() -> InboxView {
+    let day = 1_799_971_200_000u64;
+    let body = "a long reply that wraps over several rows of the column, with some words to break on ".repeat(4);
+    let items = (0..200u64)
+        .map(|i| {
+            let items = (0..4u64)
+                .map(|j| ThreadLine {
+                    from: if j % 2 == 0 { Speaker::You } else { Speaker::Me },
+                    at: day + i * 60_000 + j * 1000,
+                    source: None,
+                    text: body.clone(),
+                    explicit: false,
+                })
+                .collect();
+            InboxItem::Thread(Thread {
+                id: format!("thread-{i:03}"),
+                items,
+                done: i % 2 == 0,
+            })
+        })
+        .collect();
+    let mut view = InboxView::new();
+    view.set_items(items, day + 21 * 3_600_000, 0);
+    view.select_list(List::Answers);
     view
 }
 

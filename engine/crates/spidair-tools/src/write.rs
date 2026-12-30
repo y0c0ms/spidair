@@ -65,12 +65,11 @@ async fn write(args: WriteArgs, ctx: &ToolContext) -> Body {
         let dir_error = std::io::Error::from(std::io::ErrorKind::IsADirectory);
         return Ok(Err(io_text(&dir_error, "open", &abs)));
     }
-    if let Err(e) = crate::save::save(abs.clone(), args.content.into_bytes()).await {
+    if let Err(e) = tokio::fs::write(&abs, args.content.as_bytes()).await {
         return Ok(Err(io_text(&e, "open", &abs)));
     }
     check_cancel(ctx)?;
-    let path = path::named(&args.path, &abs);
-    Ok(Ok(ToolOutput::text(format!("Successfully wrote to {path}"))))
+    Ok(Ok(ToolOutput::text(format!("Successfully wrote to {}", args.path))))
 }
 
 #[cfg(test)]
@@ -123,31 +122,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("a/b/c.txt")).unwrap(), "");
-    }
-
-    /// `@src/x` is how a user points at a file, so the `@` is no part of the name; the result says so.
-    #[tokio::test]
-    async fn a_path_with_an_at_sign_names_the_file_that_was_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = run(json!({"path": "@types/a.d.ts", "content": "x"}), ctx(dir.path()))
-            .await
-            .unwrap();
-        let file = dir.path().join("types").join("a.d.ts");
-        assert!(file.exists());
-        assert_eq!(
-            out,
-            ToolOutput::text(format!(
-                "Successfully wrote to {} (the @ at the start is dropped; ./@types/a.d.ts keeps it)",
-                file.display()
-            ))
-        );
-        run(json!({"path": "./@types/a.d.ts", "content": "y"}), ctx(dir.path()))
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("@types").join("a.d.ts")).unwrap(),
-            "y"
-        );
     }
 
     #[tokio::test]

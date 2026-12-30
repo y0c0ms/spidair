@@ -1,48 +1,134 @@
-//! Path resolution for tool arguments: the rule of [`spidair_types::path`] with this process's home directory, and the
-//! spellings tried for a file to read that does not exist.
+//! Path resolution for tool arguments, as Pi's `path-utils.js` and `utils/paths.js`: unicode spaces become plain
+//! spaces, a leading `@` is dropped, `~` is the home directory, `file://` URLs are paths, relative paths resolve
+//! against the session cwd, `.` and `..` are folded lexically (like Node's `path.resolve`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use spidair_types::path;
 use unicode_normalization::UnicodeNormalization;
 
+/// Unicode space characters Pi replaces with a plain space (`[\u00A0\u2000-\u200A\u202F\u205F\u3000]`).
+fn is_unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
 /// Expands a tool path argument without resolving it: unicode spaces, `@` prefix, `~`, `file://` (Pi's `expandPath`).
-/// The rule is [`spidair_types::path`]'s, which the guard, the approval gate and the checkpoints read too.
 pub fn expand_path(input: &str) -> PathBuf {
-    path::expand(input, &home())
+    let spaced: String = input
+        .chars()
+        .map(|c| if is_unicode_space(c) { ' ' } else { c })
+        .collect();
+    let s = spaced.strip_prefix('@').unwrap_or(&spaced);
+    let s = if cfg!(windows) {
+        windows_shell_path(s)
+    } else {
+        s.to_owned()
+    };
+    expand_home(&s)
+}
+
+fn expand_home(s: &str) -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_default();
+    if s == "~" {
+        return home;
+    }
+    if let Some(rest) = s
+        .strip_prefix("~/")
+        .or_else(|| s.strip_prefix("~\\").filter(|_| cfg!(windows)))
+    {
+        return home.join(rest);
+    }
+    if let Some(url) = s.strip_prefix("file://") {
+        let path = url.strip_prefix("localhost").unwrap_or(url);
+        return PathBuf::from(file_url_path(path, cfg!(windows)));
+    }
+    PathBuf::from(s)
+}
+
+/// The path of a `file://` URL (after `localhost`), decoded. On Windows `/C:/x` is `C:/x`; any other rooted path
+/// stays rooted (`/tmp/x` is `\tmp\x`, on the current drive), as Node's `fileURLToPath` does.
+fn file_url_path(path: &str, windows: bool) -> String {
+    let decoded = percent_decode(path);
+    let b = decoded.as_bytes();
+    if windows && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded[1..].to_owned()
+    } else {
+        decoded
+    }
+}
+
+/// Decodes `%XX` escapes of a `file://` URL path (invalid escapes stay as they are).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Git Bash, MSYS, Cygwin and WSL drive paths (`/c/x`, `/mnt/c/x`, `/cygdrive/c/x`) as Windows paths (`C:\x`).
+fn windows_shell_path(s: &str) -> String {
+    if !s.starts_with('/') || s.starts_with("//") || s.contains('\\') {
+        return s.to_owned();
+    }
+    let rest = &s[1..];
+    let rest = rest
+        .strip_prefix("mnt/")
+        .or_else(|| rest.strip_prefix("cygdrive/"))
+        .unwrap_or(rest);
+    let mut parts = rest.splitn(2, '/');
+    let drive = parts.next().unwrap_or_default();
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return s.to_owned();
+    }
+    let suffix = parts.next().unwrap_or_default().replace('/', "\\");
+    format!("{}:\\{suffix}", drive.to_ascii_uppercase())
+}
+
+/// Folds `.` and `..` without touching the filesystem (Node's `path.resolve` normalisation).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Resolves a tool path argument against `cwd` (Pi's `resolveToCwd`).
 pub fn resolve_to_cwd(input: &str, cwd: &Path) -> PathBuf {
-    path::resolve(input, cwd, &home())
-}
-
-/// How a result names the file at `abs` that the argument `input` gave: as it was given, but in full when an `@` at the start
-/// was dropped. The model that meant a folder called `@types` would believe its file is there.
-///
-/// Windows drops the dots and spaces at the end of a file's name: then the name is the one on the disk.
-pub(crate) fn named(input: &str, abs: &Path) -> String {
-    if let Some(real) = name_on_disk(abs).filter(|_| cfg!(windows)) {
-        return format!(
-            "{} (Windows drops the dots and spaces at the end of a name)",
-            real.display()
-        );
+    let path = expand_path(input);
+    if path.is_absolute() {
+        return normalize(&path);
     }
-    match input.strip_prefix('@') {
-        Some(rest) => format!("{} (the @ at the start is dropped; ./@{rest} keeps it)", abs.display()),
-        None => input.to_owned(),
-    }
-}
-
-/// `path` without the dots and spaces at the end of its name; `None` when it has none.
-fn name_on_disk(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?.to_str()?;
-    let kept = name.trim_end_matches(['.', ' ']);
-    (kept != name && !kept.is_empty()).then(|| path.with_file_name(kept))
-}
-
-fn home() -> PathBuf {
-    std::env::home_dir().unwrap_or_default()
+    let cwd = expand_home(&cwd.to_string_lossy());
+    let base = if cwd.is_absolute() {
+        cwd
+    } else {
+        std::env::current_dir().unwrap_or_default().join(cwd)
+    };
+    normalize(&base.join(path))
 }
 
 /// Resolves a path to read; when it does not exist, tries the spellings macOS uses in screenshot names (narrow
@@ -94,15 +180,28 @@ fn curly_variant(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn home() -> PathBuf {
+        std::env::home_dir().unwrap()
+    }
+
     #[test]
     fn expands_like_pi() {
         assert_eq!(expand_path("~"), home());
         assert_eq!(expand_path("~/a/b"), home().join("a/b"));
         assert_eq!(expand_path("@src/x.rs"), PathBuf::from("src/x.rs"));
         assert_eq!(expand_path("a\u{00A0}b\u{3000}c"), PathBuf::from("a b c"));
-        assert_eq!(expand_path("file:///srv/a%20b"), PathBuf::from("/srv/a b"));
+        assert_eq!(expand_path("file:///tmp/a%20b"), PathBuf::from("/tmp/a b"));
         assert_eq!(expand_path("file://localhost/x%zz"), PathBuf::from("/x%zz"));
         assert_eq!(expand_path("~user/x"), PathBuf::from("~user/x"));
+    }
+
+    #[test]
+    fn file_url_paths_per_platform() {
+        assert_eq!(file_url_path("/C:/x%20y", true), "C:/x y");
+        assert_eq!(file_url_path("/c:/x", false), "/c:/x");
+        assert_eq!(file_url_path("/tmp/a%20b", true), "/tmp/a b");
+        assert_eq!(file_url_path("/tmp/a%20b", false), "/tmp/a b");
+        assert_eq!(file_url_path("/C", true), "/C");
     }
 
     #[test]
@@ -112,7 +211,7 @@ mod tests {
         let root = cwd.ancestors().last().unwrap();
         assert_eq!(resolve_to_cwd("src/../lib/./a.rs", &cwd), cwd.join("lib").join("a.rs"));
         // A rooted path without a drive is rooted on the current drive (Node's `path.resolve` on Windows too).
-        assert_eq!(resolve_to_cwd("/etc/../xx", &cwd), root.join("xx"));
+        assert_eq!(resolve_to_cwd("/etc/../x", &cwd), root.join("x"));
         assert_eq!(resolve_to_cwd(&"../".repeat(64), &cwd), root);
         assert_eq!(resolve_to_cwd(".", &cwd), cwd);
         assert_eq!(resolve_to_cwd("~/x", &cwd), home().join("x"));
@@ -122,21 +221,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_drops_the_end_of_a_name() {
-        let on_disk = |name: &str| name_on_disk(&Path::new("d. ").join(name));
-        assert_eq!(on_disk("trail.txt. "), Some(Path::new("d. ").join("trail.txt")));
-        assert_eq!(on_disk("a..txt"), None);
-        assert_eq!(on_disk(" . "), None);
-        let abs = std::env::temp_dir().join("trail.txt. ");
-        let shown = named("trail.txt. ", &abs);
-        if cfg!(windows) {
-            assert!(
-                shown.starts_with(&format!("{} (Windows", abs.with_file_name("trail.txt").display())),
-                "{shown}"
-            );
-        } else {
-            assert_eq!(shown, "trail.txt. ");
-        }
+    fn windows_shell_paths() {
+        assert_eq!(windows_shell_path("/c/Users/x"), "C:\\Users\\x");
+        assert_eq!(windows_shell_path("/mnt/d"), "D:\\");
+        assert_eq!(windows_shell_path("/cygdrive/e/a/b"), "E:\\a\\b");
+        assert_eq!(windows_shell_path("/usr/bin"), "/usr/bin");
+        assert_eq!(windows_shell_path("//server/share"), "//server/share");
+        assert_eq!(windows_shell_path("rel/c"), "rel/c");
+        assert_eq!(windows_shell_path("/c\\x"), "/c\\x");
     }
 
     #[test]

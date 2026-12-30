@@ -1,7 +1,6 @@
 //! The provider contract: one streaming request to a model API.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use tokio::sync::mpsc;
 
@@ -28,13 +27,6 @@ pub struct StreamRequest {
     pub thinking: ThinkingLevel,
     /// Output token limit (default: the model's).
     pub max_tokens: Option<u64>,
-    /// Whether a context overflow of this request is compacted and retried by the caller. Then a provider refuses a request
-    /// whose input leaves no room for the answer as an overflow, instead of sending it with a limit of a few tokens; a run
-    /// without the recovery sends it as before.
-    pub overflow_recovery: bool,
-    /// Index in `messages` from which an assistant's usage is from this conversation. The messages before it are the ones a
-    /// compaction kept: their usage counts the context from before the compaction, so it is no anchor for the estimate.
-    pub anchor_from: usize,
     /// Sampling temperature.
     pub temperature: Option<f64>,
     /// Session id, for prompt caching and session affinity.
@@ -42,10 +34,6 @@ pub struct StreamRequest {
     /// The mid-conversation tool changes an earlier process of this session declared (see [`ToolLoads`]). Only the
     /// Anthropic provider reads it; the others ignore it.
     pub tool_loads: Option<ToolLoads>,
-    /// The longest time this request may wait for a usage window to reset, or for a refusal (403) to pass, before it
-    /// fails. `None`: it does not wait, and a delay of more than a minute fails at once. A caller that sets it shows
-    /// [`AssistantEvent::Waiting`] to the user.
-    pub longest_wait: Option<Duration>,
     /// Extra HTTP headers (added to the model's).
     pub headers: BTreeMap<String, String>,
 }
@@ -55,7 +43,7 @@ pub struct StreamRequest {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolLoads {
     /// The session the loads belong to: a provider applies them only to that session, and only when it holds no record
-    /// of this conversation yet (a record made since then wins, see `generation`).
+    /// of the session yet (a record made in this process always wins).
     pub session: String,
     /// The tools the session's first request declared, by name (the fixed list): a resumed process declares these, and any
     /// other tool it has at its first request (a bundle its first prompt names) is a change of that request. Empty when the
@@ -63,15 +51,6 @@ pub struct ToolLoads {
     pub first: Vec<String>,
     /// The loads, oldest first.
     pub loads: Vec<ToolLoad>,
-    /// Which conversation of this process the loads were read for: the host takes a new number each time it replaces the
-    /// conversation (`/resume`, `/clone`, `/tree`). A record made for an earlier number is dropped, also when the session is
-    /// the same: a tool loaded after the point `/tree` goes back to is no longer part of the conversation.
-    pub generation: u64,
-    /// The sessions this conversation is a part of, newest first, when the host cut it out of the one shown before: the same
-    /// session for `/tree`, the session copied for `/clone` and `/fork`. A record a provider still holds of one of them says
-    /// what was sent, which the file cannot: its fixed list stays, and so does each change whose turn is still there. Empty
-    /// for any other conversation (`/new`, `/resume`, the start of the process).
-    pub part_of: Vec<String>,
 }
 
 /// One mid-conversation tool change: the tools it declared and the turn it goes after.
@@ -159,7 +138,7 @@ pub trait Provider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{AssistantMessage, ToolResultMessage, UserMessage};
+    use crate::message::AssistantMessage;
     use crate::stream::AssistantAccumulator;
     use crate::usage::StopReason;
 
@@ -217,57 +196,6 @@ mod tests {
         let _ = tx.send(last).await;
     }
 
-    fn user_at(timestamp: u64, text: &str) -> Message {
-        Message::User(UserMessage {
-            timestamp,
-            ..UserMessage::new(text)
-        })
-    }
-
-    #[test]
-    fn a_tool_change_goes_after_a_user_turn_or_a_tool_result_and_nothing_else() {
-        let result = Message::ToolResult(ToolResultMessage {
-            tool_call_id: "call_1".into(),
-            ..ToolResultMessage::default()
-        });
-        let messages = [
-            user_at(5, "read a.txt"),
-            Message::Assistant(AssistantMessage::default()),
-            result,
-            user_at(9, "and b.txt"),
-        ];
-        let turns = ToolAnchor::turns(&messages);
-        let at: Vec<usize> = turns.iter().map(|(index, _)| *index).collect();
-        assert_eq!(at, [0, 2, 3]);
-        assert!(
-            matches!(turns[0].1, ToolAnchor::User { timestamp: 5, .. }),
-            "{:?}",
-            turns[0]
-        );
-        assert_eq!(turns[1].1, ToolAnchor::Result("call_1".into()));
-        // Compaction moves the turns, not their anchors: a resumed session finds its changes by them.
-        assert_eq!(
-            ToolAnchor::turns(&messages[2..]),
-            [(0, turns[1].1.clone()), (1, turns[2].1.clone())]
-        );
-        assert_eq!(ToolAnchor::of(&messages[1]), None);
-    }
-
-    #[test]
-    fn user_turns_of_one_millisecond_have_an_anchor_each() {
-        // Queued prompts are stamped together; answers to a menu differ in one letter.
-        let anchors: Vec<Option<ToolAnchor>> = ('a'..='z')
-            .map(|c| ToolAnchor::of(&user_at(5, &format!("option {c}"))))
-            .collect();
-        for (i, anchor) in anchors.iter().enumerate() {
-            assert!(anchor.is_some());
-            assert!(
-                !anchors[..i].contains(anchor),
-                "turn {i} has the anchor of another turn"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn provider_stream_feeds_an_accumulator() {
         let model = Model {
@@ -279,7 +207,8 @@ mod tests {
         assert_eq!(req.effective_max_tokens(), 99);
         req.max_tokens = Some(5);
         assert_eq!(req.effective_max_tokens(), 5);
-        req.messages.push(Message::User(UserMessage::new("hello")));
+        req.messages
+            .push(Message::User(crate::message::UserMessage::new("hello")));
         let provider: Box<dyn Provider> = Box::new(Parrot);
         let mut rx = provider.stream(req.clone(), CancelToken::new());
         let mut acc = AssistantAccumulator::new(&req.model);

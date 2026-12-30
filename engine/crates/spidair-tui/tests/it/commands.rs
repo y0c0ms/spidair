@@ -8,7 +8,6 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use spidair_tui::Theme;
 use spidair_tui::app::{App, AppCommand, UiRequest};
-use spidair_tui::commands::{CommandData, ModelInfo};
 
 /// Draws `app` on a `width` x `height` test terminal; returns the screen as text, trailing blanks trimmed.
 fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -138,8 +137,8 @@ fn esc_hides_the_list_without_aborting_a_run() {
     press(&mut app, KeyCode::Backspace, NONE);
     assert_eq!(
         press(&mut app, KeyCode::Esc, NONE),
-        Some(AppCommand::InterruptTools),
-        "the first Esc at the prompt interrupts the tool and shows the stop hint"
+        None,
+        "the first Esc at the prompt only shows the stop hint"
     );
     assert_eq!(press(&mut app, KeyCode::Esc, NONE), Some(AppCommand::Abort));
 }
@@ -158,18 +157,10 @@ fn up_and_down_move_the_highlight_only_while_the_list_shows() {
     assert_eq!(text(&mut app), "");
     // list open: Up and Down wrap on the list, the editor keeps its text
     type_text(&mut app, "/");
-    let highlighted = |app: &mut App| {
-        let shown = screen(app, 60, 12);
-        let row = list_row(&shown).expect("list shown");
-        shown[row].split_whitespace().nth(1).unwrap().to_owned()
-    };
     press(&mut app, KeyCode::Up, NONE);
-    assert_eq!(highlighted(&mut app), "edit");
     press(&mut app, KeyCode::Down, NONE);
-    assert_eq!(highlighted(&mut app), "settings");
-    press(&mut app, KeyCode::Down, NONE);
-    assert_eq!(highlighted(&mut app), "model");
     assert_eq!(text(&mut app), "/");
+    assert!(list_row(&screen(&mut app, 60, 12)).is_some());
 }
 
 #[test]
@@ -195,58 +186,7 @@ fn dialogs_keep_their_keys() {
 #[test]
 fn command_data_is_accepted_and_does_not_change_quit() {
     let mut app = App::new(Theme::default());
-    let data = CommandData {
-        models: vec![ModelInfo {
-            provider: "anthropic".into(),
-            id: "claude-sonnet-4".into(),
-            ..ModelInfo::default()
-        }],
-        ..CommandData::default()
-    };
-    app.handle_ui(UiRequest::SetCommandData(Box::new(data)), Instant::now());
-    // With a model in the data /model opens its panel.
-    type_text(&mut app, "/model");
-    assert_eq!(enter(&mut app), None);
-    assert!(app.overlay_open());
-    assert_eq!(press(&mut app, KeyCode::Esc, NONE), None);
-    assert!(!app.overlay_open());
+    app.handle_ui(UiRequest::SetCommandData(Box::default()), Instant::now());
     type_text(&mut app, "/quit");
     assert_eq!(enter(&mut app), Some(AppCommand::Quit));
-}
-
-/// Shift+Enter is a newline with the command list open too: it used to run the highlighted command.
-#[test]
-fn shift_enter_with_the_list_open_is_a_newline() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    for c in "/plan".chars() {
-        app.handle_terminal(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)), now);
-    }
-    let sent = app.handle_terminal(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), now);
-    assert_eq!(sent, None);
-    assert_eq!(app.editor_mut().text(), "/plan\n");
-}
-
-/// Down walks the history past a command: the command list used to open on the recalled `/hotkeys` and take the key, so
-/// the newer prompts and the draft could not be reached.
-#[test]
-fn down_in_the_history_walks_past_a_command() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    for entry in ["one", "/hotkeys", "two"] {
-        app.editor_mut().history_mut().add(entry);
-    }
-    let mut seen = Vec::new();
-    for code in [
-        KeyCode::Up,
-        KeyCode::Up,
-        KeyCode::Up,
-        KeyCode::Down,
-        KeyCode::Down,
-        KeyCode::Down,
-    ] {
-        app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
-        seen.push(app.editor_mut().text());
-    }
-    assert_eq!(seen, ["two", "/hotkeys", "one", "/hotkeys", "two", ""]);
 }

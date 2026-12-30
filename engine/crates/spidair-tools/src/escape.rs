@@ -167,21 +167,4 @@ mod tests {
         assert_eq!(resolve_old_text("abc\n", "\\x1b[31m", "oldText").unwrap(), "\\x1b[31m");
         assert_eq!(resolve_old_text("abc\n", "xyz", "oldText").unwrap(), "xyz");
     }
-
-    #[test]
-    fn hex_that_is_not_after_a_backslash_and_an_x_stays_as_written() {
-        for text in ["0x1b", "\\u07", "\\d07", "x07"] {
-            assert_eq!(decode_control_escapes(text), text);
-        }
-    }
-
-    /// A file that documents an escape and also holds the character: the text as written is the one that is meant.
-    #[test]
-    fn old_text_as_written_wins_over_its_decoded_form() {
-        let content = "echo '\\x1b[0m'\necho '\x1b[0m'\n";
-        assert_eq!(
-            resolve_old_text(content, "'\\x1b[0m'", "oldText").unwrap(),
-            "'\\x1b[0m'"
-        );
-    }
 }

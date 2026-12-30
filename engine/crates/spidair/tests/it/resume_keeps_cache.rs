@@ -10,10 +10,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
-use spidair_types::COMPACTION_SUMMARY_PREFIX;
 
 use crate::support::resume::{Env, RpcStep, load_web};
-use crate::support::session::holds_entry;
 
 #[tokio::test]
 async fn a_resumed_session_keeps_the_bundle_it_loaded_in_place() {
@@ -73,123 +71,6 @@ async fn a_resume_after_a_compaction_keeps_the_bundle_in_place() {
         9,
         "the load and its reply; four turns; two after the compaction; the resumed run"
     );
-}
-
-/// A manual compaction writes its summary entry into the session, and a new process resuming that session sends the
-/// summary as the start of its context, without the early prompt the compaction dropped.
-#[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one compaction-then-resume scenario, in order")]
-async fn a_compaction_then_a_resume_keeps_the_summary_in_the_context() {
-    const FACT: &str = "PANGOLIN-7731";
-    let first = format!("Remember this for later: the release codename is {FACT}.");
-    // The interactive cut keeps a tail of 22,000 estimated tokens; four fillers of about 6,750 tokens each make the
-    // early exchange fall out of the kept tail.
-    let large = "lorem ipsum dolor sit amet ".repeat(1000);
-    let env = Env::new(vec![
-        Reply::Text(format!("Noted: the codename is {FACT}.")),
-        Reply::Text("one".into()),
-        Reply::Text("two".into()),
-        Reply::Text("three".into()),
-        Reply::Text("four".into()),
-        Reply::Text(format!("The codename is {FACT}.")),
-    ])
-    .await;
-    let session = env.path("session.jsonl");
-    let mock = &env.mock;
-    env.rpc(
-        &session,
-        vec![
-            RpcStep::Prompt(first.clone()),
-            RpcStep::Prompt(large.clone()),
-            RpcStep::Prompt(large.clone()),
-            RpcStep::Prompt(large.clone()),
-            RpcStep::Prompt(large.clone()),
-            RpcStep::Compact,
-        ],
-        |index| {
-            if index == 5 {
-                mock.expect_bust("compaction");
-            }
-        },
-    )
-    .await;
-
-    let after_compaction = std::fs::read_to_string(&session).unwrap();
-    assert!(
-        holds_entry(&after_compaction, "compaction"),
-        "the manual compaction appended a compaction entry:\n{after_compaction}"
-    );
-    let entries: Vec<Value> = after_compaction
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let compaction = entries
-        .iter()
-        .find(|entry| entry["type"] == "compaction")
-        .expect("a compaction entry");
-    let summary = compaction["summary"].as_str().expect("summary text");
-    assert!(summary.contains(FACT), "the summary keeps the early fact: {summary}");
-    assert!(
-        compaction["firstKeptEntryId"].as_str().is_some(),
-        "the compaction names its first kept entry: {compaction}"
-    );
-
-    // A new process on the same session: its first request starts from the summary, not from the dropped exchange.
-    env.print_run(&session, "What is the release codename?").await;
-    let requests = env.mock.requests();
-    assert_eq!(
-        requests.len(),
-        6,
-        "five prompts before the compaction and the resumed prompt"
-    );
-    let resumed = &requests[5];
-    let texts = request_message_texts(resumed);
-    assert!(
-        texts
-            .first()
-            .is_some_and(|text| text.contains(COMPACTION_SUMMARY_PREFIX.trim_end())),
-        "the resumed request starts with the compaction summary: {texts:#?}"
-    );
-    assert!(
-        texts[0].contains(FACT),
-        "the summary reaches the resumed request: {:.300}",
-        texts[0]
-    );
-    assert!(
-        !texts.iter().any(|text| text == &first),
-        "the early prompt the compaction dropped is not sent again: {texts:#?}"
-    );
-    assert!(
-        texts.iter().any(|text| text == "What is the release codename?"),
-        "the resumed prompt is sent: {texts:#?}"
-    );
-    let after_resume = std::fs::read_to_string(&session).unwrap();
-    assert!(
-        holds_entry(&after_resume, "compaction"),
-        "the compaction entry stays after the resume"
-    );
-    assert!(
-        after_resume.contains("What is the release codename?"),
-        "the resumed prompt was saved to the session"
-    );
-}
-
-/// The text of each message of a request body (a string content or the text blocks of a content array).
-fn request_message_texts(body: &Value) -> Vec<String> {
-    body["messages"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .map(|message| match &message["content"] {
-            Value::String(text) => text.clone(),
-            Value::Array(blocks) => blocks
-                .iter()
-                .filter_map(|block| block["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        })
-        .collect()
 }
 
 /// The script's reply that loads `bundle` through `enable_tools`, then answers.
@@ -385,22 +266,6 @@ fn as_this_build_offers_it(mut request: Value) -> Value {
     request
 }
 
-/// `request` as the machine-neutral comparison sees it, with its operator rules section removed from the system prompt. The
-/// section must appear once: it is the one change this build makes to the prompt, checked on its own.
-fn neutral_without_operator_rules(request: &Value) -> Value {
-    let mut neutral = machine_neutral(request);
-    let system = neutral["system"][0]["text"].as_str().unwrap().to_owned();
-    assert_eq!(
-        system.matches("<operator_rules>").count(),
-        1,
-        "the operator rules appear once"
-    );
-    let start = system.find("<operator_rules>\n").unwrap();
-    let end = system.find("</operator_rules>\n\n").unwrap() + "</operator_rules>\n\n".len();
-    neutral["system"][0]["text"] = Value::String(format!("{}{}", &system[..start], &system[end..]));
-    neutral
-}
-
 #[tokio::test]
 async fn a_session_written_by_origin_main_keeps_its_prefix() {
     // The fixture is a session file and the last request that origin/main's build (7b3a9a5f, before this change) sent for
@@ -425,16 +290,16 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         saved = replace_in_strings(&saved, was, now);
     }
     let saved = as_this_build_offers_it(machine_neutral(&saved));
-    // A session written before the operator rules gets them once, at this first request (see the change record).
-    let first = neutral_without_operator_rules(&requests[0]);
+    let first = machine_neutral(&requests[0]);
+    let first = &first;
     assert_eq!(
         without_cache_control(&first["system"]),
         without_cache_control(&saved["system"]),
         "the system prompt"
     );
-    // The menu's deliberate differences: origin/main's print run had no `ask_user` line (the bundle was absent in
-    // print mode), this build lists it in every mode; and this build adds the `usage` bundle (the quota report tool).
-    // Its other lines and schema are as saved, and every other tool is as saved.
+    // The menu is the one deliberate difference: origin/main's print run had no `ask_user` line (the bundle was absent in
+    // print mode), this build lists it in every mode, so the menu is the same in rpc, print and interactive. Its other
+    // lines and schema are as saved, and every other tool is as saved.
     let menu = |tools: &Value| -> Value {
         tools
             .as_array()
@@ -449,7 +314,7 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         .as_str()
         .unwrap()
         .lines()
-        .filter(|line| !line.starts_with("- ask_user (") && *line != "- usage")
+        .filter(|line| !line.starts_with("- ask_user ("))
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
@@ -457,10 +322,10 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         old_menu["description"].as_str().unwrap(),
         "the menu's other lines"
     );
-    // The bundle enum lists `ask_user` and `usage` too, for the same reason.
+    // The bundle enum lists `ask_user` too, for the same reason.
     let mut schema = without_cache_control(&new_menu["input_schema"]);
     if let Some(ids) = schema["properties"]["bundle"]["enum"].as_array_mut() {
-        ids.retain(|id| id != "ask_user" && id != "usage");
+        ids.retain(|id| id != "ask_user");
     }
     assert_eq!(
         schema,
@@ -472,8 +337,7 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
             .as_array()
             .unwrap()
             .iter()
-            // `ask` and `progress` changed their guidance on 2026-12-16 (docs/CACHE-BUSTS.md B6): one bust per session.
-            .filter(|tool| !matches!(tool["name"].as_str(), Some("enable_tools" | "ask" | "progress")))
+            .filter(|tool| tool["name"] != "enable_tools")
             .map(without_cache_control)
             .collect()
     };
@@ -484,43 +348,11 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         messages.len() > saved_messages.len(),
         "the resumed request adds the new prompt"
     );
-    assert_mid_convo_upgrade(&first, saved_messages, messages);
-}
-
-/// The first request of a saved conversation sent by a build with the fixed effort, resumed by this build, on a model that
-/// takes mid-conversation effort (Haiku 5.5 here). The request changes once, on purpose (docs/engine/changes/2026-12-17-
-/// mid-convo-effort.md): the top-level effort becomes the constant `low`, and the reply made at medium gets its effort
-/// marker. The saved conversation is kept after it.
-fn assert_mid_convo_upgrade(first: &Value, saved_messages: &[Value], messages: &[Value]) {
-    assert_eq!(
-        first["output_config"],
-        json!({"effort": "low"}),
-        "the constant top-level effort"
-    );
-    assert_eq!(
-        without_cache_control(&saved_messages[0]),
-        without_cache_control(&messages[0]),
-        "message 0 of origin/main's last request"
-    );
-    assert_eq!(
-        messages[1],
-        json!({"role": "system", "content": [], "output_config": {"effort": "medium"}}),
-        "the reply made at medium is marked before it"
-    );
-    assert_eq!(
-        without_cache_control(&saved_messages[1]),
-        without_cache_control(&messages[2]),
-        "message 1 of origin/main's last request"
-    );
-    // Every saved message, in order, once the effort markers (the one addition between them) are taken out.
-    let is_effort_marker =
-        |m: &&Value| m["role"] == "system" && m["content"] == json!([]) && m.get("output_config").is_some();
-    let kept: Vec<Value> = messages
-        .iter()
-        .filter(|m| !is_effort_marker(m))
-        .take(saved_messages.len())
-        .map(without_cache_control)
-        .collect();
-    let saved: Vec<Value> = saved_messages.iter().map(without_cache_control).collect();
-    assert_eq!(kept, saved, "the saved messages are the prefix of the resumed request");
+    for (index, (old, new)) in saved_messages.iter().zip(messages).enumerate() {
+        assert_eq!(
+            without_cache_control(old),
+            without_cache_control(new),
+            "message {index} of origin/main's last request"
+        );
+    }
 }

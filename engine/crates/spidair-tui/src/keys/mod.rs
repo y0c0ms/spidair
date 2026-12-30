@@ -2,11 +2,10 @@
 //! overrides from `keybindings.json` (Node's format), and the lookup the app uses for every key.
 //!
 //! [`TABLE`] is the single source of the app's keys, and [`PANEL`] of the side panel's (the Diagrams, the browser's and
-//! the two panel tabs' — Git and Todo — per context): the keys, `/hotkeys` (see `commands::hotkeys`) and the tests all
+//! the two panel tabs' — Git and Notes — per context): the keys, `/hotkeys` (see `commands::hotkeys`) and the tests all
 //! read them. An action the user binds replaces its default keys; an empty list unbinds it. A file entry that does not
 //! read is ignored and reported in [`Keymap::notices`].
 
-mod altgr;
 mod chord;
 
 use std::io;
@@ -14,7 +13,6 @@ use std::path::Path;
 
 use crossterm::event::KeyEvent;
 
-pub use altgr::{altgr_text_key, panel_bound};
 pub use chord::Chord;
 
 /// What a key can do in the app.
@@ -64,10 +62,6 @@ pub enum Action {
     /// Alt+M: the next main view — the Agent's transcript, the files open in the edit pane, a run's transcript — wrapping
     /// (not a Pi binding; alt+0 is the side panel's focus key).
     CycleMainView,
-    /// F8 held: speak, and the words stand in the prompt when the key goes up (see [`crate::voice::hold`]).
-    HoldToSpeak,
-    /// Alt+Shift+B: shows the Board at full width; on the Board, toggles its full width.
-    OpenBoard,
 }
 
 impl Action {
@@ -106,7 +100,7 @@ pub const TABLE: &[Row] = &[
         action: Action::Interrupt,
         name: "app.interrupt",
         keys: &["escape"],
-        description: "Interrupt the running tool; twice stops the run; idle, twice opens /tree",
+        description: "Abort the running turn; twice on an empty editor, open /tree",
     },
     Row {
         action: Action::Clear,
@@ -123,13 +117,13 @@ pub const TABLE: &[Row] = &[
     Row {
         action: Action::CycleForward,
         name: "app.model.cycleForward",
-        keys: &[],
+        keys: &["ctrl+p"],
         description: "Next model",
     },
     Row {
         action: Action::CycleBackward,
         name: "app.model.cycleBackward",
-        keys: &[],
+        keys: &["shift+ctrl+p"],
         description: "Previous model",
     },
     Row {
@@ -178,7 +172,7 @@ pub const TABLE: &[Row] = &[
         action: Action::PasteImage,
         name: "app.clipboard.pasteImage",
         keys: &["ctrl+v"],
-        description: "Paste the clipboard: an image (its file goes into the prompt; the message sends it), files, or text",
+        description: "Paste an image from the clipboard (its file goes into the prompt; the message sends it)",
     },
     Row {
         action: Action::PageUp,
@@ -208,7 +202,7 @@ pub const TABLE: &[Row] = &[
         action: Action::ScrollEnd,
         name: "app.transcript.end",
         keys: &["ctrl+end"],
-        description: "Jump to the newest output (so does End, once the cursor is at the end of the line)",
+        description: "Jump to the newest output",
     },
     Row {
         action: Action::ToggleSidePanel,
@@ -228,24 +222,12 @@ pub const TABLE: &[Row] = &[
         keys: &["alt+m"],
         description: "Next main view: the Agent, an open file, a run's transcript (wraps)",
     },
-    Row {
-        action: Action::HoldToSpeak,
-        name: "app.voice.hold",
-        keys: &["f8"],
-        description: "Hold to speak: the words stand in the prompt when you let go, to edit and send (esc throws them away)",
-    },
-    Row {
-        action: Action::OpenBoard,
-        name: "app.board.open",
-        keys: &["shift+alt+b"],
-        description: "Show the Board tab at full width (on the Board: back to the panel's width)",
-    },
 ];
 
 /// Where a panel key is live. [`PanelContext::Column`] while the side panel is drawn (its view switch and width keys);
 /// [`PanelContext::Focused`] while the panel has the keys (Esc gives them back); [`PanelContext::Diagrams`] while the
 /// Diagrams tab is current and focused; [`PanelContext::Git`] while the Git tab is current and focused;
-/// [`PanelContext::Todo`] while the Todo tab is current and focused; [`PanelContext::Browser`] while the Browser tab is
+/// [`PanelContext::Notes`] while the Notes tab is current and focused; [`PanelContext::Browser`] while the Browser tab is
 /// current and shown. The side panel itself takes its keys (see `panel::side`); this table is what `/hotkeys` lists, and
 /// the app maps the rows it handles itself (Ctrl+X) with [`panel_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,9 +240,9 @@ pub enum PanelContext {
     Diagrams,
     /// The Git tab is current and the panel is focused; its view takes nearly every key itself (see `panel/side/git.rs`).
     Git,
-    /// The Todo tab is current and the panel is focused; its view takes the keys of the pane that has them (see
-    /// `panel/side/todo.rs`).
-    Todo,
+    /// The Notes tab is current and the panel is focused; its view takes nearly every key itself (see
+    /// `panel/side/notes.rs`).
+    Notes,
     /// The Browser tab is current and shown.
     Browser,
     /// The Agents tab is current and has the keys; `o` opens the selected run in the main area.
@@ -270,8 +252,8 @@ pub enum PanelContext {
 /// What a panel key does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
-    /// alt+0: the Settings tab is shown and takes the keys (again: gives them back).
-    Settings,
+    /// alt+0: the side panel takes the keys.
+    Focus,
     /// Esc while focused: the keys go back to the editor.
     Unfocus,
     /// alt+1 … alt+9: shows the view with that number (the strip's order).
@@ -298,9 +280,8 @@ pub enum PanelAction {
     PageDown,
     /// Ctrl+X: stop the agent while it drives the browser, resume it while it is paused.
     StopBrowser,
-    /// Shift+F6: close the browser of the Browser tab (its tabs and sign-ins are kept).
-    CloseBrowser,
-    /// F6: show the Browser tab and go to the browser's address bar.
+    /// F6 or Ctrl+L: focus the browser's URL line (Enter navigates, Esc cancels). Ctrl+L only while the page view or the
+    /// URL line has the keys; otherwise it stays the model selector.
     FocusUrl,
     /// j, k, ↑ or ↓ (a panel tab): move the cursor by one row. The view takes it.
     Move,
@@ -322,10 +303,8 @@ pub enum PanelAction {
     Pull,
     /// b (Git tab): the branches pane. The view takes it.
     Branches,
-    /// S (Git tab): switch to the branch under the cursor. The view takes it.
+    /// g (Git tab): switch to the branch under the cursor. The view takes it.
     SwitchBranch,
-    /// g (Git tab): the commit graph. The view takes it.
-    Graph,
     /// l (Git tab): expand or collapse `origin` and its branches. The view takes it.
     Expand,
     /// Enter (Git tab): the file's diff in the edit view. The view takes it.
@@ -334,16 +313,22 @@ pub enum PanelAction {
     Refresh,
     /// / (Git tab): filter the rows. The view takes it.
     Filter,
-    /// Space or x (Todo tab): check the reminder off, or open it again. The view takes it.
-    CheckReminder,
-    /// a or n (Todo tab): a new reminder, in a row at the top of the list. The view takes it.
-    NewReminder,
-    /// Enter or e (Todo tab): edit the reminder in place. The view takes it.
-    EditReminder,
-    /// d, twice (Todo tab): delete the reminder. The view takes it.
-    DeleteReminder,
-    /// Tab (Todo tab): the keys to the other pane, the reminders or the agent's list. The view takes it.
-    OtherPane,
+    /// Space (Notes tab): toggle the item done. The view takes it.
+    ToggleNote,
+    /// n (Notes tab): a new note, in an input row at the foot of the tab. The view takes it.
+    NewNote,
+    /// e (Notes tab): edit the item under the cursor. The view takes it.
+    EditNote,
+    /// J or K (Notes tab): reorder the item down or up. The view takes it.
+    MoveNote,
+    /// d (Notes tab): delete the item under the cursor. The view takes it.
+    DeleteNote,
+    /// u (Notes tab): undo the tab's last change. The view takes it.
+    UndoNote,
+    /// s (Notes tab): put the item's text in the prompt. The view takes it.
+    NoteToPrompt,
+    /// y (Notes tab): copy the notes file's path. The view takes it.
+    CopyPath,
     /// o (Agents tab): open the selected run's transcript in the main area, as one of its tabs (Enter does too). The view
     /// takes it.
     OpenRun,
@@ -369,10 +354,10 @@ pub struct PanelRow {
 /// `/hotkeys` lists them after [`TABLE`].
 pub const PANEL: &[PanelRow] = &[
     PanelRow {
-        action: PanelAction::Settings,
+        action: PanelAction::Focus,
         context: PanelContext::Column,
         keys: &["alt+0"],
-        description: "Show the Settings tab and give it the keys (Esc or alt+0 gives them back)",
+        description: "Focus the side panel (Esc or alt+0 gives the keys back)",
     },
     PanelRow {
         action: PanelAction::SelectView,
@@ -380,7 +365,7 @@ pub const PANEL: &[PanelRow] = &[
         keys: &[
             "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
         ],
-        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Todo, Jobs, Board: alt+4 Git, alt+5 Todo, alt+6 Jobs; alt+8 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
+        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Inbox: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
     },
     PanelRow {
         action: PanelAction::Narrow,
@@ -458,13 +443,13 @@ pub const PANEL: &[PanelRow] = &[
         action: PanelAction::FocusUrl,
         context: PanelContext::Browser,
         keys: &["f6"],
-        description: "Go to the browser's address bar (the browser then has every key until ctrl+\\)",
+        description: "Edit the browser's URL (Enter goes, Esc cancels). In the view: Alt+Left/Right, Ctrl+R",
     },
     PanelRow {
-        action: PanelAction::CloseBrowser,
+        action: PanelAction::FocusUrl,
         context: PanelContext::Browser,
-        keys: &["shift+f6"],
-        description: "Close the browser, from anywhere, the page included (its tabs and sign-ins are kept; f6 opens it again). Alt+\\ only hides the panel: the browser goes on",
+        keys: &["ctrl+l"],
+        description: "Edit the browser's URL while the page or URL line has the keys (else the model selector)",
     },
     PanelRow {
         action: PanelAction::OpenRun,
@@ -527,15 +512,9 @@ pub const PANEL: &[PanelRow] = &[
         description: "Git: the branches pane (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::Graph,
-        context: PanelContext::Git,
-        keys: &["g"],
-        description: "Git: the commit graph (the view takes it)",
-    },
-    PanelRow {
         action: PanelAction::SwitchBranch,
         context: PanelContext::Git,
-        keys: &["shift+s"],
+        keys: &["g"],
         description: "Git: switch to the branch under the cursor (the view takes it)",
     },
     PanelRow {
@@ -570,39 +549,63 @@ pub const PANEL: &[PanelRow] = &[
     },
     PanelRow {
         action: PanelAction::Move,
-        context: PanelContext::Todo,
+        context: PanelContext::Notes,
         keys: &["j", "down", "k", "up"],
-        description: "Todo: move in the reminders (the view takes it)",
+        description: "Notes: move the cursor (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::CheckReminder,
-        context: PanelContext::Todo,
-        keys: &["space", "x"],
-        description: "Todo: check the reminder off, or open it again (the view takes it)",
+        action: PanelAction::ToggleNote,
+        context: PanelContext::Notes,
+        keys: &["space"],
+        description: "Notes: toggle the item done (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::NewReminder,
-        context: PanelContext::Todo,
-        keys: &["a", "n"],
-        description: "Todo: add a reminder; enter saves it and starts the next (the view takes it)",
+        action: PanelAction::NewNote,
+        context: PanelContext::Notes,
+        keys: &["n"],
+        description: "Notes: a new note, in an input row at the foot of the tab (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::EditReminder,
-        context: PanelContext::Todo,
-        keys: &["enter", "e"],
-        description: "Todo: edit the reminder in place (the view takes it)",
+        action: PanelAction::EditNote,
+        context: PanelContext::Notes,
+        keys: &["e"],
+        description: "Notes: edit the item under the cursor (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::DeleteReminder,
-        context: PanelContext::Todo,
+        action: PanelAction::Expand,
+        context: PanelContext::Notes,
+        keys: &["enter"],
+        description: "Notes: expand or collapse a multi-line item (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::MoveNote,
+        context: PanelContext::Notes,
+        keys: &["shift+j", "shift+k"],
+        description: "Notes: reorder the item down or up (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::DeleteNote,
+        context: PanelContext::Notes,
         keys: &["d"],
-        description: "Todo: delete the reminder, pressed twice (the view takes it)",
+        description: "Notes: delete the item under the cursor (the view takes it)",
     },
     PanelRow {
-        action: PanelAction::OtherPane,
-        context: PanelContext::Todo,
-        keys: &["tab"],
-        description: "Todo: the keys to the agent's list, and back (the view takes it)",
+        action: PanelAction::UndoNote,
+        context: PanelContext::Notes,
+        keys: &["u"],
+        description: "Notes: undo the tab's last change (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::NoteToPrompt,
+        context: PanelContext::Notes,
+        keys: &["s"],
+        description: "Notes: put the item's text in the prompt (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::CopyPath,
+        context: PanelContext::Notes,
+        keys: &["y"],
+        description: "Notes: copy the notes file's path (the view takes it)",
     },
 ];
 
@@ -772,7 +775,7 @@ mod tests {
             PanelContext::Focused,
             PanelContext::Diagrams,
             PanelContext::Git,
-            PanelContext::Todo,
+            PanelContext::Notes,
             PanelContext::Browser,
             PanelContext::Agents,
         ] {
@@ -815,7 +818,7 @@ mod tests {
         );
         assert_eq!(panel_action(stop, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(stop), None);
-        browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector();
+        browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context();
     }
 
     /// Shift+←/→ and h/l scroll a diagram sideways; the plain arrows keep stepping, and the keys are not panel keys
@@ -853,15 +856,15 @@ mod tests {
         );
     }
 
-    /// F6 goes to the browser's address bar; Ctrl+L is the model selector (the browser gets it as its own key while it has
-    /// the keys, before this table).
-    fn browser_address_key_is_f6_and_ctrl_l_stays_the_model_selector() {
+    /// F6 is the browser's URL line; Ctrl+L is the URL line too in the browser context (the app takes it only while the
+    /// page or the URL line has the keys), and the model selector everywhere else.
+    fn browser_url_key_is_f6_and_ctrl_l_is_the_url_line_in_the_browser_context() {
         let url = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
         assert_eq!(panel_action(url, PanelContext::Browser), Some(PanelAction::FocusUrl));
         assert_eq!(panel_action(url, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(url), None);
         let model = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
-        assert_eq!(panel_action(model, PanelContext::Browser), None);
+        assert_eq!(panel_action(model, PanelContext::Browser), Some(PanelAction::FocusUrl));
         assert_eq!(panel_action(model, PanelContext::Diagrams), None);
         assert_eq!(Keymap::defaults().action(model), Some(Action::SelectModel));
     }
@@ -879,7 +882,8 @@ mod tests {
             })
             .collect();
         shadowed.sort_unstable();
-        assert_eq!(shadowed, Vec::<&str>::new());
+        // Ctrl+L is the URL line while the page or the URL line has the keys (the app checks); else /model.
+        assert_eq!(shadowed, ["ctrl+l"]);
     }
 
     #[test]
@@ -937,23 +941,23 @@ mod tests {
         assert!(!Action::ToggleEditView.is_view());
     }
 
-    /// The tab order is Agents, Diagrams, Files, Git, Todo, Jobs: Git is alt+4, Todo alt+5, Jobs alt+6.
+    /// The tab order is Agents, Diagrams, Files, Git, Notes, Todo: Git is alt+4, Notes alt+5, Todo alt+6.
     #[test]
-    fn the_tab_order_text_names_git_before_todo_before_jobs() {
+    fn the_tab_order_text_names_git_before_notes_before_todo() {
         let row = PANEL
             .iter()
             .find(|r| r.action == PanelAction::SelectView)
             .expect("the view switch row is in PANEL");
         let text = row.description;
         let at = |name: &str| text.find(name).unwrap_or_else(|| panic!("{name} missing from {text}"));
-        assert!(at("Git") < at("Todo"), "{text}");
-        assert!(at("Todo") < at("Jobs"), "{text}");
+        assert!(at("Git") < at("Notes"), "{text}");
+        assert!(at("Notes") < at("Todo"), "{text}");
         assert!(text.contains("alt+4 Git"), "{text}");
-        assert!(text.contains("alt+5 Todo"), "{text}");
-        assert!(text.contains("alt+6 Jobs"), "{text}");
+        assert!(text.contains("alt+5 Notes"), "{text}");
+        assert!(text.contains("alt+6 Todo"), "{text}");
     }
 
-    /// The Git and Todo tabs list their keys in their own contexts, and those keys stay the table's elsewhere.
+    /// The Git and Notes tabs list their keys in their own contexts, and those keys stay the table's elsewhere.
     #[test]
     fn the_git_and_notes_tabs_list_their_keys() {
         let d = PanelContext::Git;
@@ -968,20 +972,19 @@ mod tests {
         assert_eq!(panel_action(ev(KeyCode::Char('p'), none), d), Some(PanelAction::Pull));
         assert_eq!(panel_action(ev(KeyCode::Enter, none), d), Some(PanelAction::OpenDiff));
         assert_eq!(panel_action(ev(KeyCode::Esc, none), d), Some(PanelAction::Unfocus));
-        let n = PanelContext::Todo;
+        let n = PanelContext::Notes;
         assert_eq!(
             panel_action(ev(KeyCode::Char('n'), none), n),
-            Some(PanelAction::NewReminder)
+            Some(PanelAction::NewNote)
         );
         assert_eq!(
-            panel_action(ev(KeyCode::Char(' '), none), n),
-            Some(PanelAction::CheckReminder)
+            panel_action(ev(KeyCode::Char('J'), KeyModifiers::SHIFT), n),
+            Some(PanelAction::MoveNote)
         );
         assert_eq!(
-            panel_action(ev(KeyCode::Char('d'), none), n),
-            Some(PanelAction::DeleteReminder)
+            panel_action(ev(KeyCode::Char('y'), none), n),
+            Some(PanelAction::CopyPath)
         );
-        assert_eq!(panel_action(ev(KeyCode::Char('u'), none), n), None);
         // Not panel keys in the other contexts, where they belong to the editor or the table.
         assert_eq!(panel_action(ev(KeyCode::Char('c'), none), PanelContext::Focused), None);
         assert_eq!(panel_action(ev(KeyCode::Char('n'), none), PanelContext::Diagrams), None);

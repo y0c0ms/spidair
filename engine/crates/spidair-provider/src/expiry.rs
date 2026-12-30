@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use crate::cache::format_usd;
+
 /// Anthropic keeps a prompt cache for 5 minutes.
 pub const CACHE_TTL_SHORT: Duration = Duration::from_mins(5);
 /// With long retention (`PI_CACHE_RETENTION=long`), 1 hour: the most Anthropic offers.
@@ -26,14 +28,17 @@ pub fn should_ask_before_resend(idle: Duration, ttl: Duration, context_tokens: u
     idle > ttl && context_tokens >= MIN_CONTEXT_TOKENS
 }
 
-/// Why a message after a pause costs more, e.g. `The provider cache expired: you were away for 75 min and it keeps a
-/// conversation for 60 min. All of it, about 812,000 tokens, is sent again.` `tokens` is the size as text.
-pub fn expiry_reason(idle: Duration, ttl: Duration, tokens: &str) -> String {
+/// The question, e.g. `The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens
+/// (about $2.44). Compact first?` The cost is named when the model is priced (`reread_usd`).
+pub fn expiry_question(idle: Duration, ttl: Duration, context_tokens: u64, reread_usd: Option<f64>) -> String {
+    let cost = reread_usd
+        .map(|usd| format!(" (about {})", format_usd(usd)))
+        .unwrap_or_default();
     format!(
-        "The provider cache expired: it keeps a conversation for {}, and the last message was {} ago. \
-         The whole conversation is sent again, about {tokens} tokens.",
-        fmt_idle(ttl),
+        "The provider cache expired (idle {}, it keeps {}). Sending now re-sends ~{} tokens{cost}. Compact first?",
         fmt_idle(idle),
+        fmt_idle(ttl),
+        fmt_tokens(context_tokens)
     )
 }
 
@@ -49,6 +54,20 @@ fn fmt_idle(d: Duration) -> String {
         format!("{minutes} min")
     } else {
         format!("{:.1} h", minutes as f64 / 60.0)
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "token counts for display only"
+)]
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else {
+        format!("{}k", (n as f64 / 1000.0).round() as u64)
     }
 }
 
@@ -71,9 +90,10 @@ mod tests {
 
     #[test]
     fn an_idle_time_from_ninety_minutes_is_shown_in_hours() {
-        let question = |idle: u64| expiry_reason(Duration::from_secs(idle * 60), Duration::from_secs(3600), "1,000");
-        assert!(question(90).contains("was 1.5 h ago"), "{}", question(90));
-        assert!(question(89).contains("was 89 min ago"), "{}", question(89));
+        let question =
+            |idle: u64| expiry_question(Duration::from_secs(idle * 60), Duration::from_secs(3600), 1000, None);
+        assert!(question(90).contains("idle 1.5 h"), "{}", question(90));
+        assert!(question(89).contains("idle 89 min"), "{}", question(89));
     }
 
     #[test]
@@ -105,11 +125,25 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_gives_idle_time_ttl_and_tokens() {
+    fn the_question_gives_idle_time_ttl_and_tokens() {
         assert_eq!(
-            expiry_reason(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, "812,000"),
-            "The provider cache expired: it keeps a conversation for 60 min, and the last message was 75 min ago. \
-             The whole conversation is sent again, about 812,000 tokens."
+            expiry_question(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, 812_000, None),
+            "The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens. Compact first?"
         );
+    }
+
+    #[test]
+    fn the_question_names_the_reread_cost_when_the_model_is_priced() {
+        assert_eq!(
+            expiry_question(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, 812_000, Some(2.436)),
+            "The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens (about $2.44). Compact first?"
+        );
+    }
+
+    #[test]
+    fn long_idle_times_are_in_hours_and_big_contexts_in_millions() {
+        let text = expiry_question(Duration::from_secs(150 * MIN), CACHE_TTL_LONG, 1_500_000, None);
+        assert!(text.contains("idle 2.5 h"), "{text}");
+        assert!(text.contains("~1.5M tokens"), "{text}");
     }
 }

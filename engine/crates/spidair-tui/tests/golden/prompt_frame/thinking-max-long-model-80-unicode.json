@@ -8,9 +8,7 @@
     "cwdLabel": "~/projects/spidair-dev",
     "git": {
       "branch": "main",
-      "changed": 7,
-      "added": 0,
-      "deleted": 0
+      "dirty": 7
     },
     "pulse": true,
     "totals": {
@@ -43,8 +41,16 @@
       "border"
     ],
     [
-      "claude-opus-5-5-extended-thinking-preview-build-2026-06-01-with-a-long…",
+      "claude-opus-5-5-extended-thinking-preview-build-2026-06-01-with-a-lo…",
       "text"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "⦿",
+      "thinkingMax"
     ],
     [
       " max",
@@ -61,15 +67,15 @@
       "border"
     ],
     [
-      "ctx 12%",
+      "⛁ 12%",
       "warning"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "@",
+      "◷",
       "muted"
     ],
     [
@@ -81,7 +87,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -97,7 +103,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -113,11 +119,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "~",
+      "⟲",
       "muted"
     ],
     [
@@ -129,11 +135,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "»",
+      "↯",
       "muted"
     ],
     [
@@ -145,7 +151,7 @@
       "text"
     ],
     [
-      " ────────────────────────────╯",
+      " ──────────────────────────────╯",
       "border"
     ]
   ]

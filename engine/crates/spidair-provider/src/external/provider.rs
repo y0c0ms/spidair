@@ -243,7 +243,18 @@ impl ExternalProvider {
                 return;
             }
         };
-        let body = stream_request(&req, &rid);
+        let body = json!({
+            "type": "stream",
+            "requestId": rid,
+            "model": req.model,
+            "context": {"systemPrompt": req.system_prompt, "messages": req.messages, "tools": req.tools},
+            "options": {
+                "reasoning": req.thinking,
+                "temperature": req.temperature,
+                "maxTokens": req.effective_max_tokens(),
+                "sessionId": req.session_id,
+            },
+        });
         if !prog.shared.send(&body) {
             let text = error_text(&prog.shared.exited_error(true));
             let _ = tx.send(terminal(&acc, StopReason::Error, Some(text), true)).await;
@@ -253,16 +264,7 @@ impl ExternalProvider {
             prog.shared.send(&json!({"type": "cancel", "requestId": rid}));
             return;
         }
-        forward(
-            &prog.shared,
-            &rid,
-            rx,
-            &mut acc,
-            &cancel,
-            &tx,
-            self.inner.spec.idle_timeout,
-        )
-        .await;
+        forward(&prog.shared, &rid, rx, &mut acc, &cancel, &tx).await;
     }
 }
 
@@ -270,12 +272,7 @@ fn aborted(acc: &AssistantAccumulator) -> AssistantEvent {
     terminal(acc, StopReason::Aborted, Some("Request was aborted".into()), false)
 }
 
-/// Passes the events of stream `rid` on until the terminal one; cancellation, a lost program, and a program that
-/// sends nothing for `idle` end it too (the last one as a retryable stall, after a `cancel` to the program).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the stream's inputs; idle is the one the timeout needs"
-)]
+/// Passes the events of stream `rid` on until the terminal one; cancellation and a lost program end it too.
 async fn forward(
     shared: &Shared,
     rid: &str,
@@ -283,7 +280,6 @@ async fn forward(
     acc: &mut AssistantAccumulator,
     cancel: &CancelToken,
     tx: &mpsc::Sender<AssistantEvent>,
-    idle: Duration,
 ) {
     let cancel_line = json!({"type": "cancel", "requestId": rid});
     loop {
@@ -293,16 +289,7 @@ async fn forward(
                 let _ = tx.send(aborted(acc)).await;
                 return;
             }
-            raw = tokio::time::timeout(idle, rx.recv()) => raw,
-        };
-        let Ok(raw) = raw else {
-            shared.send(&cancel_line);
-            let text = format!(
-                "Connection stalled: the program sent nothing for {} s",
-                idle.as_secs_f64()
-            );
-            let _ = tx.send(terminal(acc, StopReason::Error, Some(text), true)).await;
-            return;
+            raw = rx.recv() => raw,
         };
         let Some(raw) = raw else {
             let text = error_text(&shared.exited_error(true));
@@ -312,7 +299,7 @@ async fn forward(
         let event = match step(raw) {
             Step::Skip => continue,
             Step::Bad(text) => {
-                shared.log.output(&format!("stream line not understood: {text}"));
+                shared.log(&format!("stream line not understood: {text}"));
                 continue;
             }
             Step::Event(ev) => {
@@ -345,67 +332,11 @@ impl Provider for ExternalProvider {
     }
 }
 
-/// The `stream` message of one request: the model, the context and the options. `options.reasoning` is the request's
-/// effort, which the session fixes (see `spidair-agent`).
-fn stream_request(req: &StreamRequest, request_id: &str) -> Value {
-    json!({
-        "type": "stream",
-        "requestId": request_id,
-        "model": req.model,
-        "context": {"systemPrompt": req.system_prompt, "messages": req.messages, "tools": req.tools},
-        "options": {
-            "reasoning": req.thinking,
-            "temperature": req.temperature,
-            "maxTokens": req.effective_max_tokens(),
-            "sessionId": req.session_id,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::recorded;
-
-    #[test]
-    fn a_level_change_moves_only_options_reasoning() {
-        // No cache-safe switch here: the program is sent the request's level as `options.reasoning`, and nothing else moves.
-        let model = spidair_types::Model {
-            id: "agent".into(),
-            api: super::super::EXTERNAL_API.into(),
-            provider: "ext".into(),
-            reasoning: true,
-            ..spidair_types::Model::default()
-        };
-        let mut req = StreamRequest::new(model.clone());
-        req.system_prompt = "be brief".into();
-        req.thinking = spidair_types::ThinkingLevel::High;
-        req.messages = recorded::thinking_history(&model);
-        // The external wire nests the conversation under `context`: its fields are compared as the request's own.
-        let flat = |body: Value| {
-            let mut body = body;
-            let context = body
-                .as_object_mut()
-                .expect("a request")
-                .remove("context")
-                .expect("a context");
-            for (key, value) in context.as_object().expect("a context object") {
-                body[key] = value.clone();
-            }
-            body
-        };
-        let mut previous = flat(stream_request(&req, "stream-1"));
-        req.messages.push(recorded::answer(&model, "six"));
-        req.messages.push(recorded::changed_turn("then 4 + 4?"));
-        req.thinking = spidair_types::ThinkingLevel::Low;
-        let next = flat(stream_request(&req, "stream-1"));
-        assert_eq!(previous["options"]["reasoning"], "high");
-        assert_eq!(next["options"]["reasoning"], "low");
-        previous["options"]["reasoning"] = "low".into();
-        recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
-    }
 
     #[test]
     fn a_provider_is_shown_by_its_name() {
@@ -427,10 +358,10 @@ mod tests {
             !message.contains("crashed"),
             "{MAX_RESTARTS} crashes allow a restart: {message}"
         );
-        crashes_at(MAX_RESTARTS + 1);
+        crashes_at(MAX_RESTARTS + 2);
         let message = provider.live().await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(
-            message.contains(&format!("crashed {} times in 60 s", MAX_RESTARTS + 1)),
+            message.contains(&format!("crashed {} times in 60 s", MAX_RESTARTS + 2)),
             "{message}"
         );
     }

@@ -10,17 +10,12 @@ use std::sync::Arc;
 use serde_json::Value;
 use spidair_types::Model;
 
-use crate::convert::compat_bool;
 use crate::prefix::{Fingerprint, STABILITY_TAIL_TOKENS, find_bust, fingerprint};
 use crate::stats::{CacheStats, CacheTicket, PreviousRequest};
 
 /// Most `cache_control` breakpoints Anthropic accepts in one request.
 pub(crate) const MAX_BREAKPOINTS: usize = 4;
 const CACHE_CONTROL: &str = "cache_control";
-/// Keys under which the body holds data, not parts the API takes a marker on: a tool call's arguments and a tool's
-/// schema. A `cache_control` key there is a name of the tool's or the model's own, and is left alone. (The top-level
-/// `input` of the Responses API is the conversation and is walked.)
-const DATA: [&str; 5] = ["input", "input_schema", "parameters", "arguments", "args"];
 /// Anthropic's order of breakpoints: a 1 h breakpoint must not follow a 5 m one in this order.
 const WIRE_ORDER: [&str; 3] = ["tools", "system", "messages"];
 
@@ -33,19 +28,8 @@ pub struct CacheBust {
     pub reprocessed_tokens: u64,
 }
 
-/// What a bust was caused by, as its notifier is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BustCause {
-    /// The request's model or its provider differs from the previous request's: it has no cache of the conversation. The
-    /// operator asked for the switch, so the warning is for the screen only (the agent is not told of it).
-    ModelSwitch,
-    /// The request prefix changed under the same model: the tools, the system prompt, the messages or the fixed request
-    /// settings. Not expected, so the agent is told of it.
-    PrefixChange,
-}
-
-/// Receives the warning text of a bust and its cause, before its request is sent (see [`CacheOptions::notify`]).
-pub type BustNotifier = Arc<dyn Fn(&str, BustCause) + Send + Sync>;
+/// Receives the warning text of a bust, before its request is sent (see [`CacheOptions::notify`]).
+pub type BustNotifier = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Prompt-cache settings of a provider.
 #[derive(Clone)]
@@ -57,8 +41,8 @@ pub struct CacheOptions {
     /// Keep a clone to read the report, and to call [`CacheStats::forget_previous`] after a compaction. A provider
     /// rebuilt for another model (a model switch) must get a clone of the same stats.
     pub stats: CacheStats,
-    /// Called with the warning of each bust (`Prompt cache will be busted: ...`) and its cause before its request is
-    /// sent: the host shows it as Node's `ctx.ui.notify` warning. `None` (the default) sends no warning.
+    /// Called with the warning of each bust (`Prompt cache will be busted: ...`) before its request is sent: the
+    /// host shows it as Node's `ctx.ui.notify` warning. `None` (the default) sends no warning.
     pub notify: Option<BustNotifier>,
     /// The prompt-cache lifetime: `Some(true)` asks for 1 h (writes cost 2x the input price), `Some(false)` for the
     /// 5 min default (1.25x). `None` reads `PI_CACHE_RETENTION` (`long` is 1 h), as Pi does.
@@ -82,75 +66,48 @@ pub fn bills_input(model: &Model) -> bool {
     model.cost.input > 0.0 || model.cost.cache_read > 0.0 || model.cost.cache_write > 0.0
 }
 
-/// What re-sending `tokens` costs after the cache expired, in dollars: nothing is cached any more, so the whole context
-/// is written to the cache again, at the write rate for the request's ttl. `None` when that price is not set.
-pub fn rewrite_cost(model: &Model, tokens: u64, long_retention: bool) -> Option<f64> {
-    write_usd(model, tokens, long_retention_for(model, long_retention))
-}
-
-/// Whether a request of `model` asks for the 1 h cache: the host's retention (`long_retention`), unless the model does
-/// not take long retention (`supportsLongCacheRetention`). Anthropic's `ttl: 1h` breakpoints follow this.
-pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
-    long_retention && compat_bool(model, "supportsLongCacheRetention").unwrap_or(true)
-}
-
-/// The price of writing a token to the cache, in dollars per million: Anthropic's 1 h write is 2x the input price, its
-/// 5 min write is the model's cache-write price. Other APIs have their own write price (the chat-completions APIs charge no write).
-fn write_price(model: &Model, long: bool) -> f64 {
-    if long && model.api == "anthropic-messages" {
-        2.0 * model.cost.input
-    } else {
-        model.cost.cache_write
-    }
-}
-
-/// The dollars of writing `tokens` to the cache at the write price for the ttl; `None` when that price is not set.
+/// What re-reading `tokens` costs at the model's input price, in dollars; `None` when that price is not set.
 #[expect(
     clippy::cast_precision_loss,
     reason = "token counts stay far below 2^52; the cost is an estimate"
 )]
-fn write_usd(model: &Model, tokens: u64, long: bool) -> Option<f64> {
-    let price = write_price(model, long);
-    (price > 0.0).then(|| tokens as f64 * price / 1_000_000.0)
+pub fn reread_cost(model: &Model, tokens: u64) -> Option<f64> {
+    (model.cost.input > 0.0).then(|| tokens as f64 * model.cost.input / 1_000_000.0)
 }
 
-/// The price note of writing `tokens` to the cache for the request's ttl, e.g. ` (about $2.68 at $8/M cache write, 1h)`;
-/// empty when the write is not priced.
-fn write_note(model: &Model, tokens: u64, long: bool) -> String {
-    let Some(usd) = write_usd(model, tokens, long) else {
-        return String::new();
-    };
-    let ttl = match (model.api.as_str(), long) {
-        ("anthropic-messages", true) => ", 1h",
-        ("anthropic-messages", false) => ", 5m",
-        _ => "",
-    };
-    format!(
-        " (about {} at ${}/M cache write{ttl})",
-        format_usd(usd),
-        write_price(model, long)
-    )
-}
-
-/// The warning of a model switch that makes the next prompt write the conversation to the new model's cache: the new model
-/// has no cache of it, so the whole context is written again. `None` for the same model, a free target model, or a context
-/// within the tail tolerance. Priced at the new model's cache-write rate for the ttl its requests use.
-pub fn model_switch_warning(from: &Model, to: &Model, context_tokens: u64, long_retention: bool) -> Option<String> {
+/// The warning of a model switch that makes the next prompt re-read the conversation: the new model has no cache of it,
+/// so the whole context is re-read. `None` for the same model, a free target model, or a context within the tail
+/// tolerance.
+pub fn model_switch_warning(from: &Model, to: &Model, context_tokens: u64) -> Option<String> {
     let same = from.provider == to.provider && from.id == to.id;
     if same || !bills_input(to) || context_tokens <= STABILITY_TAIL_TOKENS {
         return None;
     }
-    let long = long_retention_for(to, long_retention);
-    Some(format!(
-        "Prompt cache will be busted by the switch to {}/{}: about {context_tokens} tokens will be re-written to the cache on the next prompt{}.",
-        to.provider,
-        to.id,
-        write_note(to, context_tokens, long)
+    Some(switch_warning(
+        &format!("the switch to {}/{}", to.provider, to.id),
+        to,
+        context_tokens,
     ))
 }
 
+/// The warning of a thinking change on an Anthropic model: Anthropic reprocesses the messages after a changed thinking
+/// budget (the tools and the system prompt stay cached). The context is the bound of that re-read.
+pub fn thinking_switch_warning(model: &Model, context_tokens: u64) -> Option<String> {
+    if model.api != "anthropic-messages" || !bills_input(model) || context_tokens <= STABILITY_TAIL_TOKENS {
+        return None;
+    }
+    Some(switch_warning("the thinking change", model, context_tokens))
+}
+
+fn switch_warning(change: &str, model: &Model, tokens: u64) -> String {
+    let cost = reread_cost(model, tokens)
+        .map(|usd| format!(" (about {} at ${}/M input)", format_usd(usd), model.cost.input))
+        .unwrap_or_default();
+    format!("Prompt cache will be busted by {change}: about {tokens} tokens will be re-read on the next prompt{cost}.")
+}
+
 /// A dollar amount in a notice: cents, or `<$0.01` below a cent.
-pub fn format_usd(usd: f64) -> String {
+pub(crate) fn format_usd(usd: f64) -> String {
     if usd < 0.01 {
         "<$0.01".to_owned()
     } else {
@@ -186,7 +143,7 @@ impl Control {
     pub(crate) fn apply(&self, body: &mut Value, session: Option<&str>, model: &Model) -> CacheTicket {
         limit_breakpoints(body, self.options.max_breakpoints.min(MAX_BREAKPOINTS));
         order_ttls(body);
-        let bust = self.check(session, model, fingerprint(body));
+        let bust = self.check(session, &model.id, fingerprint(body), bills_input(model));
         if let Some(b) = &bust {
             tracing::warn!(
                 reason = %b.reason,
@@ -200,7 +157,7 @@ impl Control {
     /// Compares `next` with the previous request of the same session and keeps `next` for the following one. The
     /// reprocessed tokens of a bust are scaled as Node does (see [`scale_factor`]). The warning goes to the notifier,
     /// if there is one; a change of model is warned about only when its input is billed.
-    fn check(&self, session: Option<&str>, model: &Model, next: Fingerprint) -> Option<CacheBust> {
+    fn check(&self, session: Option<&str>, model: &str, next: Fingerprint, billed: bool) -> Option<CacheBust> {
         let estimate = next.estimate();
         let previous = self
             .options
@@ -208,14 +165,11 @@ impl Control {
             .take_previous()
             .filter(|p| p.session.as_deref() == session);
         let bust = previous.as_ref().and_then(|p| self.bust_from(p, model, &next));
-        let switched = previous
-            .as_ref()
-            .is_some_and(|p| p.model != model.id || p.provider != model.provider);
+        let switched = previous.as_ref().is_some_and(|p| p.model != model);
         self.options.stats.remember_previous(PreviousRequest {
             session: session.map(str::to_owned),
             api: self.api.clone(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
+            model: model.to_owned(),
             fingerprint: next,
             estimate,
         });
@@ -224,29 +178,20 @@ impl Control {
             // nothing to switch to). The price is read from the request's model, not frozen at the provider's
             // construction: `Agent::set_model` keeps the provider and a reused provider would stay silent on a
             // switch to a paid model (found by the cache gate test, 2026-12-09).
-            && (!switched || bills_input(model))
+            && (!switched || billed)
         {
-            let cause = if switched {
-                BustCause::ModelSwitch
-            } else {
-                BustCause::PrefixChange
-            };
-            notify(&warning_text(b), cause);
+            notify(&warning_text(b));
         }
         bust
     }
 
-    /// The bust of a request against the previous request `prev`: a diff of the two prompts when both go to the same
-    /// provider and API, else the switch to another cache (the providers are named when the model id is the same).
-    fn bust_from(&self, prev: &PreviousRequest, model: &Model, next: &Fingerprint) -> Option<CacheBust> {
-        let raw = if prev.model == model.id && prev.provider != model.provider {
-            let of = |provider: &str| format!("{provider}/{}", model.id);
-            switched_bust(&of(&prev.provider), &of(&model.provider), prev.estimate)
-        } else if prev.api != self.api || prev.provider != model.provider {
-            switched_bust(&prev.model, &model.id, prev.estimate)
-        } else {
-            find_bust(&prev.fingerprint, next)
-        }?;
+    /// The bust of a request against the previous request `prev`: a diff of the two prompts when both are the same
+    /// API, else the switch to another model's cache.
+    fn bust_from(&self, prev: &PreviousRequest, model: &str, next: &Fingerprint) -> Option<CacheBust> {
+        if prev.api != self.api {
+            return switched_bust(&prev.model, model, prev.estimate);
+        }
+        let raw = find_bust(&prev.fingerprint, next)?;
         let scale = scale_factor(self.options.stats.last_real(), prev.estimate);
         Some(CacheBust {
             reprocessed_tokens: scaled_tokens(raw.reprocessed_tokens, scale),
@@ -255,7 +200,7 @@ impl Control {
     }
 }
 
-/// The bust of a request of another API or provider than the previous one: the new model has no cache of this conversation, so
+/// The bust of a request of another API than the previous one: the new model has no cache of this conversation, so
 /// the whole previous request is reprocessed. Within the tail tolerance it is not a bust (see [`find_bust`]).
 fn switched_bust(from: &str, to: &str, previous_estimate: u64) -> Option<CacheBust> {
     (previous_estimate > STABILITY_TAIL_TOKENS).then(|| CacheBust {
@@ -333,7 +278,7 @@ fn walk(v: &Value, path: &[String], out: &mut Vec<Path>) {
                 out.push(path.to_vec());
             }
             for (k, v) in map {
-                if k != CACHE_CONTROL && !DATA.contains(&k.as_str()) {
+                if k != CACHE_CONTROL {
                     walk(v, &child(path, k), out);
                 }
             }
@@ -422,37 +367,6 @@ fn order_ttls(body: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_cache_control_key_in_a_tools_data_is_not_a_marker() {
-        let long = json!({"type": "ephemeral", "ttl": "1h"});
-        let data = json!({"cache_control": {"type": "object"}});
-        let mut body = json!({
-            "tools": [{"name": "http", "input_schema": {"type": "object", "properties": data}}],
-            "system": [{"type": "text", "text": "s", "cache_control": long}],
-            "messages": [
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "http",
-                    "input": {"body": data}}]},
-                {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": long}]},
-                {"role": "user", "content": [{"type": "text", "text": "b", "cache_control": long}]},
-            ],
-            "functions": [{"parameters": data, "arguments": data, "args": data}],
-        });
-        let data_now = |body: &Value| {
-            (
-                body["tools"].clone(),
-                body["messages"][0].clone(),
-                body["functions"].clone(),
-            )
-        };
-        let before = data_now(&body);
-        order_ttls(&mut body);
-        assert_eq!(body["system"][0]["cache_control"], long, "still an hour");
-        limit_breakpoints(&mut body, 3);
-        assert_eq!(marker_paths(&body).len(), 3);
-        limit_breakpoints(&mut body, 0);
-        assert_eq!(data_now(&body), before, "the data is as it was");
-    }
-
     use std::sync::Mutex;
 
     use serde_json::json;
@@ -691,9 +605,7 @@ mod tests {
         let sink = Arc::clone(&told);
         let control = Control::new(
             CacheOptions {
-                notify: Some(Arc::new(move |text: &str, _: BustCause| {
-                    sink.lock().unwrap().push(text.to_owned());
-                })),
+                notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
                 ..CacheOptions::default()
             },
             "anthropic-messages",
@@ -726,7 +638,7 @@ mod tests {
         let sink = Arc::clone(&told);
         let control = Control::new(
             CacheOptions {
-                notify: Some(Arc::new(move |_: &str, _: BustCause| *sink.lock().unwrap() += 1)),
+                notify: Some(Arc::new(move |_: &str| *sink.lock().unwrap() += 1)),
                 ..CacheOptions::default()
             },
             "anthropic-messages",
@@ -770,9 +682,7 @@ mod tests {
         let sink = Arc::clone(&told);
         let options = CacheOptions {
             stats: stats.clone(),
-            notify: Some(Arc::new(move |text: &str, _: BustCause| {
-                sink.lock().unwrap().push(text.to_owned());
-            })),
+            notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
             ..CacheOptions::default()
         };
         (options, told)
@@ -835,67 +745,6 @@ mod tests {
         assert_eq!(bust.reprocessed_tokens, tokens, "the previous request's total estimate");
     }
 
-    /// The same model id at another provider: its cache is another one, whether the two share the API or not. The operator
-    /// asked for the switch, so the agent is not told of it.
-    #[test]
-    fn the_same_model_at_another_provider_is_a_switch_not_a_silent_or_an_unexpected_bust() {
-        for (from_api, to_api) in [
-            ("anthropic-messages", "anthropic-messages"),
-            ("openai-completions", "anthropic-messages"),
-        ] {
-            let causes = Arc::new(Mutex::new(Vec::new()));
-            let sink = Arc::clone(&causes);
-            let options = CacheOptions {
-                notify: Some(Arc::new(move |text: &str, cause: BustCause| {
-                    sink.lock().unwrap().push((text.to_owned(), cause));
-                })),
-                ..CacheOptions::default()
-            };
-            let at = |provider: &str| Model {
-                provider: provider.into(),
-                ..model_of("claude-a")
-            };
-            let mut body = request_of("claude-a");
-            Control::new(options.clone(), from_api).apply(&mut body, Some("s1"), &at("anthropic"));
-            let second = Control::new(options, to_api);
-            second.apply(&mut body, Some("s1"), &at("opencode"));
-            second.apply(&mut body, Some("s1"), &at("opencode"));
-            let causes = causes.lock().unwrap().clone();
-            assert_eq!(causes.len(), 1, "{from_api} to {to_api}: {causes:?}");
-            assert_eq!(causes[0].1, BustCause::ModelSwitch);
-            assert!(
-                causes[0]
-                    .0
-                    .contains("switched from anthropic/claude-a to opencode/claude-a"),
-                "{}",
-                causes[0].0
-            );
-        }
-    }
-
-    /// The number of a switch is the previous request's real size when its usage was reported, as for any other bust.
-    #[test]
-    fn a_switch_of_provider_counts_the_tokens_the_previous_request_really_had() {
-        let stats = CacheStats::default();
-        let (options, _told) = recording(&stats);
-        let at = |provider: &str| Model {
-            provider: provider.into(),
-            ..model_of("claude-a")
-        };
-        let mut body = request_of("claude-a");
-        let estimate = fingerprint_of(&body).estimate();
-        let real = estimate / 2;
-        Control::new(options.clone(), "anthropic-messages")
-            .apply(&mut body, Some("s1"), &at("anthropic"))
-            .finish(CacheUsage {
-                input: real,
-                ..CacheUsage::default()
-            });
-        Control::new(options, "anthropic-messages").apply(&mut body, Some("s1"), &at("opencode"));
-        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("the switch");
-        assert_eq!(bust.reprocessed_tokens, real, "not the estimate of {estimate}");
-    }
-
     #[test]
     fn a_switch_to_a_free_model_is_recorded_but_not_warned_about() {
         let stats = CacheStats::default();
@@ -935,12 +784,31 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_resend_is_priced_at_the_write_rate_for_its_ttl() {
-        // 812,000 tokens of Opus 5.5 (input $4, cache write $5 at 5 min, $8 at 1 h) re-sent after the cache expired.
-        let model = opus_5_5();
-        assert_eq!(rewrite_cost(&model, 812_000, true), Some(6.496));
-        assert_eq!(rewrite_cost(&model, 812_000, false), Some(4.06));
-        assert_eq!(rewrite_cost(&Model::default(), 812_000, true), None, "a free model");
+    fn a_reread_is_priced_only_when_the_input_price_is_set() {
+        let mut model = Model::default();
+        assert_eq!(reread_cost(&model, 1_000_000), None);
+        model.cost.input = 2.0;
+        assert_eq!(reread_cost(&model, 500_000), Some(1.0));
+    }
+
+    #[test]
+    fn a_thinking_change_warns_only_on_a_billed_anthropic_model_past_the_tail() {
+        let mut model = Model {
+            api: "anthropic-messages".into(),
+            ..Model::default()
+        };
+        assert!(thinking_switch_warning(&model, 50_000).is_none(), "a free model");
+        model.cost.input = 3.0;
+        assert!(
+            thinking_switch_warning(&model, STABILITY_TAIL_TOKENS).is_none(),
+            "within the tail"
+        );
+        assert!(thinking_switch_warning(&model, 50_000).is_some());
+        model.api = "openai-completions".into();
+        assert!(
+            thinking_switch_warning(&model, 50_000).is_none(),
+            "only Anthropic re-reads after a thinking change"
+        );
     }
 
     #[test]
@@ -992,54 +860,15 @@ mod tests {
     }
 
     #[test]
-    fn a_model_switch_warns_with_the_rewritten_tokens_and_their_write_price() {
+    fn a_model_switch_warns_with_the_reread_tokens_and_their_price() {
         let from = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
         let to = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
         assert_eq!(
-            model_switch_warning(&from, &to, 50_100, false).as_deref(),
+            model_switch_warning(&from, &to, 50_100).as_deref(),
             Some(
                 "Prompt cache will be busted by the switch to anthropic/claude-haiku-4-5: about 50100 tokens will be \
-                 re-written to the cache on the next prompt (about $0.19 at $3.75/M cache write, 5m)."
+                 re-read on the next prompt (about $0.05 at $1/M input)."
             )
-        );
-    }
-
-    #[test]
-    fn a_switch_to_opus_is_priced_at_the_one_hour_and_the_five_minute_write_rate() {
-        let from = priced("anthropic", "claude-haiku-5-5", "anthropic-messages", 1.0);
-        let to = opus_5_5();
-        assert_eq!(
-            model_switch_warning(&from, &to, 100_000, true).as_deref(),
-            Some(
-                "Prompt cache will be busted by the switch to anthropic/claude-opus-5-5: about 100000 tokens will be \
-                 re-written to the cache on the next prompt (about $0.80 at $8/M cache write, 1h)."
-            )
-        );
-        assert_eq!(
-            model_switch_warning(&from, &to, 100_000, false).as_deref(),
-            Some(
-                "Prompt cache will be busted by the switch to anthropic/claude-opus-5-5: about 100000 tokens will be \
-                 re-written to the cache on the next prompt (about $0.50 at $5/M cache write, 5m)."
-            )
-        );
-    }
-
-    /// Opus 5.5: input $4, cache write $5 (5 min) and $8 (1 h).
-    fn opus_5_5() -> Model {
-        let mut model = priced("anthropic", "claude-opus-5-5", "anthropic-messages", 4.0);
-        model.cost.cache_write = 5.0;
-        model
-    }
-
-    #[test]
-    fn a_retention_the_model_does_not_take_is_priced_as_five_minutes() {
-        let mut model = opus_5_5();
-        model.compat = Some(json!({"supportsLongCacheRetention": false}));
-        let from = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
-        assert!(
-            model_switch_warning(&from, &model, 339_585, true)
-                .expect("a warning")
-                .ends_with("(about $1.70 at $5/M cache write, 5m)."),
         );
     }
 
@@ -1054,16 +883,30 @@ mod tests {
         };
         let haiku = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
         assert!(
-            model_switch_warning(&sonnet, &sonnet, 50_100, false).is_none(),
+            model_switch_warning(&sonnet, &sonnet, 50_100).is_none(),
             "the same model"
         );
         assert!(
-            model_switch_warning(&sonnet, &free, 50_100, false).is_none(),
+            model_switch_warning(&sonnet, &free, 50_100).is_none(),
             "a free target model"
         );
         assert!(
-            model_switch_warning(&sonnet, &haiku, STABILITY_TAIL_TOKENS, false).is_none(),
+            model_switch_warning(&sonnet, &haiku, STABILITY_TAIL_TOKENS).is_none(),
             "within the tail tolerance"
         );
+    }
+
+    #[test]
+    fn a_thinking_change_warns_on_anthropic_models_only() {
+        let sonnet = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
+        assert_eq!(
+            thinking_switch_warning(&sonnet, 50_100).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 50100 tokens will be re-read on the next \
+                 prompt (about $0.15 at $3/M input)."
+            )
+        );
+        let other_api = priced("p", "m", "openai-completions", 3.0);
+        assert!(thinking_switch_warning(&other_api, 50_100).is_none());
     }
 }

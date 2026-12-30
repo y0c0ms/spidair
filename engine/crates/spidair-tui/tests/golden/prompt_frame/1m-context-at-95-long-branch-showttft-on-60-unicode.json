@@ -8,9 +8,7 @@
     "cwdLabel": "~/projects/a-very-long-folder-name-for-the-preview",
     "git": {
       "branch": "feature/a-long-branch-name-for-preview",
-      "changed": 12,
-      "added": 0,
-      "deleted": 0
+      "dirty": 12
     },
     "pulse": true,
     "totals": {
@@ -47,11 +45,19 @@
       "text"
     ],
     [
+      " ",
+      "text"
+    ],
+    [
+      "◑",
+      "thinkingMedium"
+    ],
+    [
       " medium",
       "dim"
     ],
     [
-      " ───────────────────────────────╮",
+      " ─────────────────────────────╮",
       "border"
     ]
   ],
@@ -61,15 +67,15 @@
       "border"
     ],
     [
-      "ctx 95%",
+      "⛁ 95%",
       "error"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "@",
+      "◷",
       "muted"
     ],
     [
@@ -81,7 +87,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -97,7 +103,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -113,11 +119,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "~",
+      "⟲",
       "muted"
     ],
     [
@@ -129,11 +135,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "»",
+      "↯",
       "muted"
     ],
     [
@@ -145,7 +151,23 @@
       "text"
     ],
     [
-      " ────────╯",
+      " › ",
+      "border"
+    ],
+    [
+      "◷",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "0.6s",
+      "text"
+    ],
+    [
+      " ─╯",
       "border"
     ]
   ]

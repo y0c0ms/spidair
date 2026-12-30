@@ -1,7 +1,7 @@
 //! The queue of the running agent in the app: the lines above the editor that show what is queued, and Alt+Up, which
 //! takes the queued messages back into the editor (Node's `Steering:` / `Follow-up:` lines and the restore).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use insta::assert_snapshot;
@@ -61,37 +61,12 @@ fn queued_messages_show_above_the_editor_with_the_restore_hint() {
     assert!(shown.contains("Steering: draft"), "{shown}");
     assert!(shown.contains("Follow-up: later"), "{shown}");
     assert!(shown.contains("Alt+Up to edit all queued messages"), "{shown}");
-    assert!(shown.contains("esc esc to interrupt the agent and send now"), "{shown}");
+    assert!(shown.contains("esc to interrupt the agent and send now"), "{shown}");
 
     queue(&mut app, &[], &[], now);
     let shown = screen(&mut app, 100, 24);
     assert!(!shown.contains("Steering: draft"), "the queue left the screen: {shown}");
     assert!(!shown.contains("Alt+Up to edit"), "{shown}");
-}
-
-#[test]
-fn the_queue_hint_says_esc_again_to_stop_after_one_esc_and_reverts_after_the_window() {
-    let mut app = App::new(Theme::default());
-    let now = Instant::now();
-    app.handle_agent(&AgentEvent::AgentStart, now);
-    queue(&mut app, &["draft"], &[], now);
-    assert_eq!(
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now),
-        Some(AppCommand::InterruptTools),
-        "the first esc only arms the stop"
-    );
-    let armed = screen(&mut app, 100, 24);
-    assert!(
-        armed.contains("↳ Alt+Up to edit all queued messages · esc again to stop"),
-        "{armed}"
-    );
-    assert!(!armed.contains("send now"), "{armed}");
-    app.tick(now + Duration::from_millis(1100));
-    let reverted = screen(&mut app, 100, 24);
-    assert!(
-        reverted.contains("esc esc to interrupt the agent and send now"),
-        "{reverted}"
-    );
 }
 
 #[test]
@@ -174,10 +149,10 @@ fn row_text(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-/// The side panel's divider: the first column of the divider (`┃`) in the top row.
+/// The side panel's divider: the first column of the divider (`║`) in the top row.
 fn divider_x(buf: &Buffer) -> u16 {
     (0..buf.area.width)
-        .find(|&x| buf[(x, 0)].symbol() == "┃")
+        .find(|&x| buf[(x, 0)].symbol() == "║")
         .unwrap_or_else(|| panic!("the side panel divider"))
 }
 

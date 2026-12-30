@@ -30,7 +30,7 @@ function waitMsg(match, timeoutMs, since = 0) {
 }
 
 const fixtures = await serveFixtures();
-const driver = await openBrowserSession(fork, "spidair-view-stop", daemonJson);
+const driver = await openBrowserSession(fork, "spidair-view-stop");
 const driverLog = [];
 let driving = true;
 const driverLoop = (async () => {
@@ -44,7 +44,7 @@ const driverLoop = (async () => {
 
 let ws;
 try {
-  const info = await waitFor(() => readDaemonInfo(daemonJson), 30_000, 200);
+  const info = await waitFor(readDaemonInfo, 30_000, 200);
   if (!info) throw new Error("daemon.json did not appear (the driver did not start a daemon)");
   ws = new WebSocket(`ws://127.0.0.1:${info.port}/view?token=${encodeURIComponent(info.viewToken)}`);
   ws.addEventListener("message", (event) => {

@@ -76,7 +76,7 @@ fn line_width_is_exact_with_wide_text() {
     assert_eq!(line(&items[..1], 20, Edge::Top), format!("╭─ 漢字 {}╮", "─".repeat(11)));
     assert_eq!(
         line(&items, 20, Edge::Bottom),
-        format!("╰─ 漢字 | 🚀go {}╯", "─".repeat(4))
+        format!("╰─ 漢字 › 🚀go {}╯", "─".repeat(4))
     );
     assert_eq!(
         line(&[], 8, Edge::Bottom),
@@ -311,8 +311,8 @@ fn borders_and_sides_are_exact() {
     let (buf, _, _) = render(&mut e, 40);
     let rows = rows(&buf);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], "╭─ model-x | ~/src/spidair | ⎇ main ───╮");
-    assert_eq!(rows[2], "╰─ $0.01 | ctx 12% | 漢字 tokens ──────╯");
+    assert_eq!(rows[0], "╭─ model-x › ~/src/spidair › ⎇ main ───╮");
+    assert_eq!(rows[2], "╰─ $0.01 › ctx 12% › 漢字 tokens ──────╯");
     assert_eq!(rows[1], format!("│  text{}│", " ".repeat(32)));
     let theme = Theme::default();
     let model = &buf[(3, 0)];
@@ -378,7 +378,6 @@ fn framed_mode_draws_no_scroll_hints() {
 #[test]
 fn clearing_the_frame_restores_the_plain_editor() {
     let mut e = editor("same", Some(status_frame()));
-    assert_eq!(e.frame(), Some(&status_frame()));
     render(&mut e, 30);
     e.set_frame(None);
     assert_eq!(render(&mut e, 30).0, render(&mut editor("same", None), 30).0);
@@ -432,7 +431,7 @@ fn items_fill_the_border_exactly_at_five_chrome_cells() {
 #[test]
 fn hint_sits_after_the_items_before_the_corner() {
     let hint = FrameSegment {
-        text: " scrolled up · ctrl+end ".to_owned(),
+        text: " ↓ new below · ctrl+end ".to_owned(),
         token: Token::Accent,
         bold: false,
     };
@@ -444,7 +443,7 @@ fn hint_sits_after_the_items_before_the_corner() {
     let runs = frame.border_runs(Edge::Top, 40).unwrap_or_default();
     let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(text.width(), 40, "{text:?}");
-    assert_eq!(text, format!("╭─ model-x {} scrolled up · ctrl+end ─╮", "─".repeat(3)));
+    assert_eq!(text, format!("╭─ model-x {} ↓ new below · ctrl+end ─╮", "─".repeat(3)));
     let hinted = runs.iter().find(|(_, seg)| seg.is_some_and(|s| s.text == hint.text));
     assert_eq!(hinted.and_then(|(_, seg)| *seg).map(|s| s.token), Some(Token::Accent));
     // Too narrow for the hint: the items get the width, no hint.
@@ -502,67 +501,4 @@ fn the_hint_is_drawn_on_the_top_border_of_the_editor() {
     let hint_width = u16::try_from(" ctrl+c again to quit · prompt kept ".width()).unwrap_or(0);
     let first = 80 - 2 - hint_width;
     assert_eq!(buf[(first + 1, 0)].fg, Theme::default().color(Token::Warning));
-}
-
-#[test]
-fn nerd_chrome_puts_the_nerd_chevron_between_the_items() {
-    let mut e = editor(
-        "text",
-        Some(EditorFrame {
-            chrome: Chrome::Nerd,
-            ..status_frame()
-        }),
-    );
-    let (buf, _, _) = render(&mut e, 40);
-    // nf-md-chevron_right U+F0142 between the items.
-    assert_eq!(
-        rows(&buf)[0],
-        "╭─ model-x \u{F0142} ~/src/spidair \u{F0142} ⎇ main ───╮"
-    );
-}
-
-#[test]
-fn a_click_on_the_hint_is_a_click_on_its_own_cells_only() {
-    // At 40 columns the 24 cells of the hint are the columns 14 to 37: one rule cell and the corner follow.
-    let mut e = editor(
-        "text",
-        Some(EditorFrame {
-            top: vec![item(Some("model"), 1, "model-x")],
-            hint: Some(FrameSegment {
-                text: " ↓ new below · ctrl+end ".to_owned(),
-                token: Token::Text,
-                bold: false,
-            }),
-            ..EditorFrame::default()
-        }),
-    );
-    let area = Rect::new(2, 5, 40, e.height(40));
-    let mut buf = Buffer::empty(Rect::new(0, 0, 50, 20));
-    e.render(area, &mut buf, &Theme::default());
-    let on_hint = |y: u16| -> Vec<u16> {
-        (0..50)
-            .filter(|x| e.frame_hint_at(area, Position::new(*x, y)))
-            .collect()
-    };
-    assert_eq!(on_hint(5), (16..40).collect::<Vec<u16>>());
-    assert_eq!(on_hint(6), Vec::<u16>::new(), "the text row under it");
-}
-
-/// Items of rank 0 are never dropped: a second one is drawn as soon as one cell of it fits after the separator.
-#[test]
-fn a_separator_is_drawn_only_with_room_for_the_item_after_it() {
-    let items = [item(Some("a"), 0, "aaaa"), item(Some("b"), 0, "bb")];
-    assert_eq!(line(&items, 14, Edge::Top), "╭─ aaaa | bb ╮");
-    assert_eq!(line(&items, 13, Edge::Top), "╭─ aaaa | b ╮");
-    assert_eq!(line(&items, 12, Edge::Top), "╭─ aaaa ───╮");
-}
-
-#[test]
-fn a_segment_without_room_leaves_no_empty_run() {
-    let mut wide = item(Some("a"), 0, "aaaa");
-    wide.segments.extend(item(None, 0, "bb").segments);
-    let items = [wide];
-    let runs = border_line(&items, 9, Edge::Top).unwrap_or_default();
-    let texts: Vec<&str> = runs.iter().map(|(text, _)| text.as_str()).collect();
-    assert_eq!(texts, ["╭─ ", "aaaa", " ╮"]);
 }

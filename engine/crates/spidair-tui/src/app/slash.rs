@@ -1,5 +1,5 @@
 //! The `/` key in the side column. A `/` typed while the column's list has the keys opens that view's filter (the Git tab's,
-//! the Files tab's search, the Git tab's filter), unless the word typed after it is a slash command's name: then the
+//! the Files tab's search, the Notes tab's filter), unless the word typed after it is a slash command's name: then the
 //! text goes to the prompt, as it does when the view has no filter at all. A `/` in a text field of the view is typed
 //! there. The keys held while the word is decided are replayed to the view unchanged when it is not a command name, so
 //! the filter gets exactly what was typed.
@@ -9,6 +9,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::App;
+use super::run_keys::Focus;
 use crate::commands;
 use crate::component::Component;
 
@@ -64,16 +65,13 @@ impl App {
                 return true;
             }
         }
-        self.replay_slash(now);
-        self.side_key(key, now)
-    }
-
-    /// Gives the column the keys held after a `/`: they were not a command's name. A paste does this too, so it lands in
-    /// the filter the `/` opens.
-    pub(super) fn replay_slash(&mut self, now: Instant) {
-        for held_key in self.slash.take().into_iter().flat_map(|held| held.keys) {
+        let Some(held) = self.slash.take() else {
+            return false;
+        };
+        for held_key in held.keys {
             self.side_key_now(held_key, now);
         }
+        self.side_key(key, now)
     }
 
     /// The held `/` when the column loses the keys (a click elsewhere): its keys go to the prompt, as typed.
@@ -86,9 +84,10 @@ impl App {
         }
     }
 
-    /// The prompt takes the keys from the column.
+    /// The prompt takes the keys: the column gives them back, and the Agents run panel's focus goes with them.
     pub(super) fn give_prompt_keys(&mut self) {
         self.side.set_focused(false);
+        self.rail.focus = Focus::Prompt;
         self.dirty = true;
     }
 }

@@ -7,9 +7,7 @@
     "thinking": "medium",
     "cwdLabel": "~/projects/spidair-dev",
     "git": {
-      "changed": 0,
-      "added": 0,
-      "deleted": 0
+      "dirty": 0
     },
     "pulse": true,
     "totals": {
@@ -46,15 +44,23 @@
       "text"
     ],
     [
+      " ",
+      "text"
+    ],
+    [
+      "◑",
+      "thinkingMedium"
+    ],
+    [
       " medium",
       "dim"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "/",
+      "⌂",
       "muted"
     ],
     [
@@ -66,7 +72,7 @@
       "text"
     ],
     [
-      " ────╮",
+      " ──╮",
       "border"
     ]
   ],
@@ -76,15 +82,15 @@
       "border"
     ],
     [
-      "ctx 12%",
+      "⛁ 12%",
       "warning"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "@",
+      "◷",
       "muted"
     ],
     [
@@ -96,7 +102,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -112,7 +118,7 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
@@ -128,11 +134,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "~",
+      "⟲",
       "muted"
     ],
     [
@@ -144,11 +150,11 @@
       "text"
     ],
     [
-      " | ",
+      " › ",
       "border"
     ],
     [
-      "»",
+      "↯",
       "muted"
     ],
     [
@@ -160,7 +166,7 @@
       "text"
     ],
     [
-      " ────────╯",
+      " ──────────╯",
       "border"
     ]
   ]

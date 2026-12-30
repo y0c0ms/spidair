@@ -26,9 +26,6 @@ use serde::Deserialize;
 /// Bytes read from a session file for its folder and its first user message.
 const HEAD_BYTES: u64 = 64 * 1024;
 
-/// The UTF-8 byte order mark, as a character.
-const BYTE_ORDER_MARK: char = '\u{feff}';
-
 /// One session sesync knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -140,8 +137,7 @@ impl StateDir {
     }
 
     /// The state directory and the config directory, from the environment: `SPIDAIR_SESYNC_STATE` overrides both, so a
-    /// test (or an operator with a hand-made tree) points at its own. Otherwise they are sesync's own (`SESYNC_DIR` and
-    /// `SESYNC_CONFIG_DIR`, else under the home).
+    /// test (or an operator with a hand-made tree) points at its own.
     pub fn detect(get: &dyn Fn(&str) -> Option<String>, home: Option<&Path>, now: u64) -> Option<Self> {
         if let Some(dir) = get("SPIDAIR_SESYNC_STATE").filter(|d| !d.is_empty()) {
             let dir = PathBuf::from(dir);
@@ -169,7 +165,7 @@ impl StateDir {
 
     /// The peers in `machines.json`, without this machine.
     fn peers(&self) -> Vec<String> {
-        let Ok(text) = read_text(&self.config.join("machines.json")) else {
+        let Ok(text) = fs::read_to_string(self.config.join("machines.json")) else {
             return Vec::new();
         };
         let Ok(machines) = serde_json::from_str::<Machines>(&text) else {
@@ -201,7 +197,7 @@ struct Entry {
 
 impl Source for StateDir {
     fn rows(&self) -> Result<Vec<Row>, String> {
-        let text = read_text(&self.dir.join("state.json")).map_err(|e| format!("sesync state.json: {e}"))?;
+        let text = fs::read_to_string(self.dir.join("state.json")).map_err(|e| format!("sesync state.json: {e}"))?;
         let state: State = serde_json::from_str(&text).map_err(|e| format!("sesync state.json: {e}"))?;
         let titles = read_titles(&self.dir);
         let shared = Self::shared(&state);
@@ -297,7 +293,7 @@ fn age(now: u64, seen: f64) -> u64 {
 
 /// The titles sesync read, by source key. A broken or missing file has no titles (the rows read them themselves).
 fn read_titles(dir: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = read_text(&dir.join("titles.json")) else {
+    let Ok(text) = fs::read_to_string(dir.join("titles.json")) else {
         return BTreeMap::new();
     };
     let Ok(titles) = serde_json::from_str::<Titles>(&text) else {
@@ -311,17 +307,7 @@ fn read_titles(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A text file sesync or a session keeps, read as UTF-8 with a byte order mark (what Windows editors and PowerShell
-/// write) dropped: a BOM is not JSON, so the file would not parse.
-fn read_text(path: &Path) -> std::io::Result<String> {
-    let mut text = fs::read_to_string(path)?;
-    if text.starts_with(BYTE_ORDER_MARK) {
-        text.drain(..BYTE_ORDER_MARK.len_utf8());
-    }
-    Ok(text)
-}
-
-/// The first [`HEAD_BYTES`] of a session file, lossily decoded, without a byte order mark.
+/// The first [`HEAD_BYTES`] of a session file, lossily decoded.
 fn head_of(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -329,26 +315,16 @@ fn head_of(path: &Path) -> Option<String> {
         .take(HEAD_BYTES)
         .read_to_end(&mut bytes)
         .ok()?;
-    Some(
-        String::from_utf8_lossy(&bytes)
-            .trim_start_matches(BYTE_ORDER_MARK)
-            .to_owned(),
-    )
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The `cwd` of the session header in `head`.
 fn header_cwd(head: &str) -> Option<String> {
     for line in head.lines() {
-        // Parsed, not matched byte for byte: `{"type": "session"}` (a space after the colon) is the same header.
-        if !line.contains("session") {
+        if !line.contains("\"type\":\"session\"") {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some("session") {
-            continue;
-        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
         if let Some(cwd) = value
             .get("cwd")
             .and_then(serde_json::Value::as_str)
@@ -370,7 +346,7 @@ fn first_user_text(head: &str) -> Option<String> {
             continue;
         };
         if let Some(text) = user_text(&value) {
-            return Some(spidair_types::without_voice_note(&text).to_owned());
+            return Some(text);
         }
     }
     None
@@ -391,21 +367,22 @@ fn user_text(value: &serde_json::Value) -> Option<String> {
         .find_map(|block| block.get("text").and_then(serde_json::Value::as_str).map(str::to_owned))
 }
 
-// sesync keeps the same home-relative folders on every OS, Windows included. Its home is `HOME`, else `USERPROFILE`
-// (see `home`), and the state and config directories are sesync's own (`SESYNC_DIR`, `SESYNC_CONFIG_DIR`).
+// sesync keeps the same home-relative folders on every OS (on Windows too: `%USERPROFILE%\.local\share\sesync` and
+// `%USERPROFILE%\.config\sesync`). Looking in `%LOCALAPPDATA%`/`%APPDATA%` found no `state.json` there, so the
+// /resume panel never showed its sesync tab on Windows.
 
-/// sesync's state directory: `SESYNC_DIR`, else `~/.local/share/sesync`. sesync does not read `XDG_DATA_HOME`.
+/// `$XDG_DATA_HOME/sesync`, or `~/.local/share/sesync`.
 fn data_dir(get: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = get("SESYNC_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir));
+    if let Some(xdg) = get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(xdg).join("sesync"));
     }
     home.map(|h| h.join(".local").join("share").join("sesync"))
 }
 
-/// sesync's config directory: `SESYNC_CONFIG_DIR`, else `~/.config/sesync`. sesync does not read `XDG_CONFIG_HOME`.
+/// `$XDG_CONFIG_HOME/sesync`, or `~/.config/sesync`.
 fn config_dir(get: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = get("SESYNC_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir));
+    if let Some(xdg) = get("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(xdg).join("sesync"));
     }
     home.map(|h| h.join(".config").join("sesync"))
 }
@@ -567,24 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_order_mark_on_sesyncs_files_and_a_session_header_is_ignored() {
-        let tree = Tree::new();
-        tree.write("state.json", &format!("\u{feff}{}", tree.state()));
-        tree.write(
-            "titles.json",
-            &format!(
-                "\u{feff}{{\"version\":1,\"titles\":{{{}:{{\"title\":\"Fix the parser\"}}}}}}",
-                serde_json::to_string(&tree.pi.display().to_string()).expect("json")
-            ),
-        );
-        fs::write(&tree.pi, format!("\u{feff}{PI}")).expect("pi file");
-        let rows = tree.state_dir().rows().expect("rows");
-        let pi = rows.iter().find(|r| r.id == "c-pi").expect("the pi row");
-        assert_eq!(pi.title, "Fix the parser", "titles.json without its BOM is read");
-        assert_eq!(pi.folder, "/home/me/proj", "the header line after a BOM is read");
-    }
-
-    #[test]
     fn a_broken_state_file_says_so_instead_of_panicking() {
         let tree = Tree::new();
         tree.write("state.json", "{not json");
@@ -615,72 +574,10 @@ mod tests {
         assert_eq!(found.config, home.path().join(".config").join("sesync"));
     }
 
-    /// Runs on the Windows CI job: a real profile folder with a non-ASCII name, as `USERPROFILE` gives it.
-    #[cfg(windows)]
-    #[test]
-    fn a_windows_profile_with_a_non_ascii_name_finds_sesync_in_it() {
-        let profile = tempfile::tempdir().expect("profile");
-        let user = profile.path().join("João Ç");
-        let data = user.join(".local").join("share").join("sesync");
-        fs::create_dir_all(&data).expect("data dir");
-        fs::write(data.join("state.json"), "{}").expect("state");
-        let get = |k: &str| (k == "USERPROFILE").then(|| user.display().to_string());
-        let found = StateDir::detect(&get, spidair_types::home::home_from(&get, true).as_deref(), 0).expect("detected");
-        assert_eq!(found.dir, data);
-    }
-
-    #[test]
-    fn detect_reads_sesyncs_own_directories_and_ignores_xdg() {
-        let home = tempfile::tempdir().expect("home");
-        let data = home.path().join(".local").join("share").join("sesync");
-        fs::create_dir_all(&data).expect("data dir");
-        fs::write(data.join("state.json"), "{}").expect("state");
-        let xdg = home.path().join("xdg");
-        fs::create_dir_all(xdg.join("sesync")).expect("xdg dir");
-        fs::write(xdg.join("sesync").join("state.json"), "{}").expect("xdg state");
-        let get = |k: &str| (k == "XDG_DATA_HOME").then(|| xdg.display().to_string());
-        let found = StateDir::detect(&get, Some(home.path()), 0).expect("detected");
-        assert_eq!(
-            found.dir, data,
-            "sesync does not read XDG_DATA_HOME, so neither does this"
-        );
-    }
-
-    #[test]
-    fn sesync_dir_and_config_dir_override_the_home_folders() {
-        let tree = Tree::new();
-        let config = tempfile::tempdir().expect("config");
-        let get = |k: &str| match k {
-            "SESYNC_DIR" => Some(tree.data.path().display().to_string()),
-            "SESYNC_CONFIG_DIR" => Some(config.path().display().to_string()),
-            _ => None,
-        };
-        tree.write("state.json", &tree.state());
-        let home = tempfile::tempdir().expect("home");
-        let found = StateDir::detect(&get, Some(home.path()), 0).expect("detected");
-        assert_eq!(found.dir, tree.data.path());
-        assert_eq!(found.config, config.path());
-    }
-
     #[test]
     fn ages_never_go_negative_and_zero_stays_zero() {
         assert_eq!(age(100, 0.0), 0);
         assert_eq!(age(100, 250.0), 0);
         assert_eq!(age(1_000, 10.5), 990);
-    }
-
-    #[test]
-    fn a_header_written_with_spaces_after_the_colons_names_its_folder() {
-        // As Python's `json.dumps` writes it; a line that only says `session` and one that is not JSON are passed over.
-        let head = concat!(
-            "{\"note\": \"session\"}\n",
-            "session, cut short\n",
-            "{\"type\": \"session\", \"id\": \"s\", \"cwd\": \"/home/me/proj\"}\n",
-        );
-        assert_eq!(header_cwd(head).as_deref(), Some("/home/me/proj"));
-        assert_eq!(
-            header_cwd("{\"type\": \"message\", \"cwd\": \"/x\", \"about\": \"session\"}\n"),
-            None
-        );
     }
 }

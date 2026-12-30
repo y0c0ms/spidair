@@ -10,24 +10,19 @@ use crate::{Skill, frontmatter};
 /// directories are searched recursively (dot entries and `node_modules` skipped). Directly in each given directory, a
 /// `.md` file with a description is a skill too (Pi's root files). The first skill with a name wins.
 pub(crate) fn load_dirs(dirs: &[PathBuf]) -> Vec<Skill> {
-    load_within(dirs, None)
-}
-
-/// [`load_dirs`] that never leaves `bound` (a real path): a link out of a cloned repository is not walked.
-pub(crate) fn load_within(dirs: &[PathBuf], bound: Option<&Path>) -> Vec<Skill> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     for dir in dirs {
-        walk(dir, true, bound, &mut visited, &mut out);
+        walk(dir, true, &mut visited, &mut out);
     }
     out
 }
 
-fn walk(dir: &Path, root: bool, bound: Option<&Path>, visited: &mut HashSet<PathBuf>, out: &mut Vec<Skill>) {
+fn walk(dir: &Path, root: bool, visited: &mut HashSet<PathBuf>, out: &mut Vec<Skill>) {
     let Ok(canonical) = fs::canonicalize(dir) else {
         return;
     };
-    if bound.is_some_and(|bound| !canonical.starts_with(bound)) || !visited.insert(canonical) {
+    if !visited.insert(canonical) {
         return;
     }
     let Ok(read) = fs::read_dir(dir) else {
@@ -46,7 +41,7 @@ fn walk(dir: &Path, root: bool, bound: Option<&Path>, visited: &mut HashSet<Path
             continue;
         }
         if entry.is_dir() {
-            walk(&entry, false, bound, visited, out);
+            walk(&entry, false, visited, out);
         } else if root && entry.is_file() && entry.extension().is_some_and(|ext| ext == "md") {
             push(out, read_skill(&entry));
         }

@@ -48,7 +48,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::condition::evaluate;
@@ -60,7 +60,7 @@ use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
 use spidair_types::{Message, StopReason, UserMessage};
 
-use super::{Controls, cache_idle};
+use super::Controls;
 
 /// The footer key of the `/loop` segment (`UiRequest::SetStatus`).
 const LOOP_STATUS: &str = "loop";
@@ -94,9 +94,6 @@ const RESUMED: &str = "Loop resumed.";
 
 /// esc paused the loop: how to get it back, and how to end it.
 const PAUSED: &str = "Loop paused: esc suspends the ongoing loop. /loop resume continues it, /loop turns it off.";
-
-/// Another conversation takes the place of the one the loop works on. Short enough for one line of a 60-column screen.
-const SESSION_LEFT: &str = "Loop paused: chat changed. /loop resume continues it.";
 
 /// away paused the loop: away's instructions outrank the loop's.
 const AWAY_PAUSED: &str =
@@ -139,11 +136,6 @@ struct State {
 pub(super) struct Loop(State);
 
 impl Loop {
-    /// The loop will send another round: it is on and not paused. A paused one waits for the operator.
-    pub(super) fn going(&self) -> bool {
-        self.0.active && !self.0.paused
-    }
-
     /// A loop that is off, over the `loop` block of settings.json (`{"mode": "compact", "conditionTimeoutMs": 5000}`,
     /// read by [`spidair_loop::Settings::from_json`]; a missing or malformed field keeps the engine's default).
     pub(super) fn new(settings: &serde_json::Value) -> Self {
@@ -303,13 +295,13 @@ impl Loop {
 
     /// esc (any abort) suspends a running loop; the notice comes back once, and nothing comes back when there was no
     /// loop to pause.
-    fn pause(&mut self, why: &str) -> Option<String> {
+    fn pause(&mut self) -> Option<String> {
         if !self.0.active || self.0.paused {
             return None;
         }
         self.0.paused = true;
         self.0.generation += 1;
-        Some(why.to_owned())
+        Some(PAUSED.to_owned())
     }
 
     /// A prompt the operator typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`), silently.
@@ -350,15 +342,6 @@ pub(super) async fn command(controls: &Controls, args: &str) {
         (notice, action, looping.0.generation)
     };
     show(controls, notice, now);
-    // The loop's first message can be the session's first request, or come after a long idle time: the cost is asked as for a
-    // typed prompt. Its later rounds follow a request of its own.
-    if let Action::Submit(text) = &action
-        && controls.agent.is_idle()
-        && !cache_idle::before_prompt(controls, None).await
-    {
-        controls.ui.send(UiRequest::ReturnPrompt(text.clone())).ok();
-        return pause(controls);
-    }
     act(controls, action, generation).await;
 }
 
@@ -390,7 +373,7 @@ pub(super) async fn after_run(controls: &Controls, messages: &[Message], todo: O
     }
     let verdict = match &round.condition {
         Some(condition) => {
-            let run = run_condition(&controls.cwd(), condition, round.timeout_ms).await;
+            let run = run_condition(&controls.cwd, condition, round.timeout_ms).await;
             Some(evaluate(condition, &run, round.timeout_ms))
         }
         None => None,
@@ -414,15 +397,7 @@ pub(super) async fn after_run(controls: &Controls, messages: &[Message], todo: O
 /// esc (any abort) while a loop runs pauses it.
 pub(super) fn pause(controls: &Controls) {
     let now = now_ms();
-    let notice = lock_loop(controls).pause(PAUSED);
-    show(controls, notice, now);
-}
-
-/// The conversation is about to be replaced by another one (`/new`, `/resume`, `/fork`, `/clone`, `/tree`, `/revert`): the
-/// loop is paused before that, or its next round would be sent there.
-pub(super) fn leave_session(controls: &Controls) {
-    let now = now_ms();
-    let notice = lock_loop(controls).pause(SESSION_LEFT);
+    let notice = lock_loop(controls).pause();
     show(controls, notice, now);
 }
 
@@ -456,49 +431,26 @@ fn round(controls: &Controls) -> Option<Round> {
 }
 
 /// Submits what a decision asked for. `generation` is the state the decision was made for: a compaction takes time, and
-/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`). A prompt typed during the
-/// compaction has its own run then (see `Agent::compact`).
+/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`).
 async fn act(controls: &Controls, action: Action, generation: u64) {
     match action {
         Action::Nothing => {}
-        Action::Submit(text) => submit(controls, &text, generation),
+        Action::Submit(text) => submit(controls, &text),
         Action::CompactThenSubmit(text) => {
-            // A run that started while the condition ran (a job's result) goes on: the compaction would abort it, and its own
-            // end makes the next round.
-            if !controls.agent.is_idle() {
+            controls.compact().await;
+            if lock_loop(controls).0.generation != generation {
                 return;
             }
-            controls.compact().await;
-            submit(controls, &text, generation);
+            submit(controls, &text);
         }
     }
 }
 
 /// Starts a run with `text`, the way a typed prompt does: the prompt preparation first (skills, brief, checkpoint),
-/// then the agent's start, which queues the message behind a run that is still active instead of waiting for it. Nothing
-/// is prepared or started for a loop that is no longer at `generation`.
-fn submit(controls: &Controls, text: &str, generation: u64) {
-    if lock(&controls.looping).0.generation != generation {
-        return;
-    }
+/// then `Agent::start`, which queues the message behind a run that is still active instead of waiting for it.
+fn submit(controls: &Controls, text: &str) {
     let text = controls.prepare(text);
-    // The hooks may take a while, so they are asked before the loop's lock is held.
-    if controls.agent.check_prompt(&text).is_err() {
-        return;
-    }
-    start_if_current(&controls.looping, generation, || {
-        controls.agent.start_checked(UserMessage::new(text), |_| {});
-    });
-}
-
-/// Calls `start` when the loop is still at `generation`. The check and the start share the loop's lock: whoever pauses the
-/// loop before it ends the run in progress and opens another session ([`leave_session`]) finds the round either started,
-/// and ends it, or never sees it.
-fn start_if_current(looping: &Mutex<Loop>, generation: u64, start: impl FnOnce()) {
-    let looping = lock(looping);
-    if looping.0.generation == generation {
-        start();
-    }
+    controls.agent.start(UserMessage::new(text));
 }
 
 /// Shows what a change did: its notice (when it has one) and the footer segment as the loop now reads.
@@ -519,13 +471,7 @@ fn show(controls: &Controls, notice: Option<String>, now_ms: f64) {
 /// The loop's state under its lock; a task that panicked holding it leaves a consistent state behind, so poison is not
 /// fatal.
 fn lock_loop(controls: &Controls) -> MutexGuard<'_, Loop> {
-    lock(&controls.looping)
-}
-
-fn lock(looping: &Mutex<Loop>) -> MutexGuard<'_, Loop> {
-    #[cfg(test)]
-    spidair_testkit::race::before_lock(looping);
-    looping.lock().unwrap_or_else(PoisonError::into_inner)
+    controls.looping.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The stop reason of the run's last assistant message: `Aborted` and `Error` are what the loop reads, everything else
@@ -563,10 +509,10 @@ fn fingerprint(todo: Option<&TodoState>, messages: &[Message]) -> String {
 /// bash tool uses, see [`shell`]), killed after `timeout_ms`. The facts [`evaluate`] reads: an exit status (or none),
 /// whether the deadline passed, the output of a failed command, and why a command could not start at all.
 async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> ConditionRun {
-    use spidair_proctree::output::decode;
     use spidair_tools::process;
-    let mut shell = shell(&condition.command);
+    let mut shell = shell();
     shell
+        .arg(&condition.command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -607,7 +553,11 @@ async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> Co
     match waited {
         Ok(output) => ConditionRun {
             exit_code: output.status.code(),
-            output: format!("{}{}", decode(&output.stdout), decode(&output.stderr)),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
             ..ConditionRun::default()
         },
         Err(e) => ConditionRun {
@@ -621,23 +571,21 @@ async fn run_condition(cwd: &Path, condition: &Condition, timeout_ms: u64) -> Co
 /// ([`spidair_tools::process::find_shell`]: Git Bash when it is installed), so a `--until '/loop …'` condition reads the
 /// same command line a bash tool call does; `cmd /C` when Git Bash is absent (there the bash tool refuses to run at
 /// all). On unix `sh -c`, as before (the bash tool's `/bin/bash` would change what an existing condition means).
-fn shell(command: &str) -> tokio::process::Command {
+fn shell() -> tokio::process::Command {
     #[cfg(windows)]
     let shell = if let Some(bash) = spidair_tools::process::find_shell() {
         let mut shell = tokio::process::Command::new(bash);
-        shell
-            .arg("-c")
-            .arg(format!("{}\n{command}", spidair_proctree::utf8_console()));
+        shell.arg("-c");
         shell
     } else {
         let mut shell = tokio::process::Command::new("cmd");
-        shell.arg("/C").arg(command);
+        shell.arg("/C");
         shell
     };
     #[cfg(not(windows))]
     let shell = {
         let mut shell = tokio::process::Command::new("sh");
-        shell.arg("-c").arg(command);
+        shell.arg("-c");
         shell
     };
     shell
@@ -682,9 +630,6 @@ fn now_ms() -> f64 {
 }
 
 #[cfg(test)]
-mod race;
-
-#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
@@ -700,7 +645,7 @@ mod tests {
 
     use super::super::apply;
     use super::super::relay::relay_until_stopped;
-    use super::super::tests::{Gated, Shrinker, controls, drain, next_request, test_relay, user_texts};
+    use super::super::tests::{Gated, controls, drain, next_request, test_relay, user_texts};
     use super::*;
 
     /// A loop over the `loop` block `settings` (settings.json's `loop` value), over the mock provider: the requests it
@@ -720,9 +665,7 @@ mod tests {
                 gate: gate.clone(),
                 started,
             });
-            let mut config = AgentConfig::new(provider, Model::default());
-            config.compaction = Some(Arc::new(Shrinker));
-            let agent = Agent::new(config);
+            let agent = Agent::new(AgentConfig::new(provider, Model::default()));
             let (base, ui) = controls(agent, Vec::new());
             let controls = Controls {
                 looping: Arc::new(Mutex::new(Loop::new(settings))),
@@ -739,10 +682,7 @@ mod tests {
         /// The condition command runs in `dir`.
         fn in_dir(mut self, dir: &Path) -> Self {
             self.controls = Controls {
-                location: Arc::new(Mutex::new(super::super::folder::Location {
-                    cwd: dir.to_path_buf(),
-                    sessions_dir: None,
-                })),
+                cwd: dir.to_path_buf(),
                 ..self.controls.clone()
             };
             self
@@ -1027,32 +967,6 @@ mod tests {
         );
     }
 
-    /// `/new` while the condition command of a round runs: the round was decided for the conversation before, and its prompt
-    /// went into the new one.
-    #[tokio::test]
-    async fn a_round_is_not_sent_into_a_new_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut h = Harness::new(&Value::Null).in_dir(dir.path());
-        let again = in_the_condition_shell("sleep 1; exit 1", "ping -n 2 127.0.0.1 >nul & exit 1");
-        let start = AppCommand::Loop(format!("--until '{again}' keep going"));
-        assert!(apply(&h.controls, start).await);
-        assert_eq!(next_request(&mut h.requests).await, ["keep going"]);
-        h.gate.add_permits(1);
-        h.controls.agent.wait_idle().await;
-        let controls = h.controls.clone();
-        let round = tokio::spawn(async move {
-            after_run(&controls, &[ended("not yet", StopReason::Stop)], None).await;
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(apply(&h.controls, AppCommand::NewSession).await);
-        round.await.unwrap();
-        quiet(&mut h.requests).await;
-        assert!(h.controls.agent.messages().is_empty(), "the new session is empty");
-        let said = h.said();
-        said.notice(SESSION_LEFT);
-        assert_eq!(said.footer, Footer::Set(Some(HELD.to_owned())));
-    }
-
     #[tokio::test]
     async fn away_wins_while_it_is_on() {
         let mut h = Harness::new(&Value::Null);
@@ -1110,26 +1024,6 @@ mod tests {
         quiet(&mut h.requests).await;
     }
 
-    /// `loop.mode = compact`: the compaction of a round aborted the run that a job's result had started meanwhile, and the loop
-    /// took that abort for the operator's and ended.
-    #[tokio::test]
-    async fn a_round_that_compacts_leaves_a_run_that_started_meanwhile_alone() {
-        let mut h = Harness::new(&json!({"mode": "compact"}));
-        assert!(apply(&h.controls, AppCommand::Loop(String::new())).await);
-        next_request(&mut h.requests).await;
-        h.gate.add_permits(1);
-        h.controls.agent.wait_idle().await;
-        h.controls.agent.start(UserMessage::new("a job's result"));
-        next_request(&mut h.requests).await;
-        after_run(&h.controls, &[ended("ok", StopReason::Stop)], None).await;
-        assert!(!h.controls.agent.is_idle(), "its run goes on");
-        assert!(running(&h.controls), "and the loop with it");
-        h.gate.add_permits(1);
-        h.controls.agent.wait_idle().await;
-        let last = h.controls.agent.messages().pop().expect("an answer");
-        assert!(matches!(last, Message::Assistant(a) if a.stop_reason == StopReason::Stop));
-    }
-
     #[tokio::test]
     async fn a_bad_argument_is_the_parsers_notice() {
         let mut h = Harness::new(&Value::Null);
@@ -1157,14 +1051,6 @@ mod tests {
         assert_eq!(run.exit_code, Some(0), "{run:?}");
         assert!(run.output.contains("cannot find crate"), "{run:?}");
         assert!(!run.timed_out && run.start_error.is_none());
-        // A relative file name is read in the given directory.
-        std::fs::write(dir.path().join("marker.txt"), "only-in-that-dir").unwrap();
-        let read = Condition {
-            command: in_the_condition_shell("cat marker.txt", "type marker.txt").to_owned(),
-            until: true,
-        };
-        let run = run_condition(dir.path(), &read, 5_000).await;
-        assert_eq!(run.output, "only-in-that-dir", "{run:?}");
         // `loop.conditionTimeoutMs = 0` waits as long as the command takes.
         let slow = Condition {
             command: "sleep 0.2; exit 1".to_owned(),
@@ -1172,15 +1058,6 @@ mod tests {
         };
         let run = run_condition(dir.path(), &slow, 0).await;
         assert_eq!(run.exit_code, Some(1), "{run:?}");
-        #[cfg(windows)]
-        {
-            let accents = Condition {
-                command: "powershell -NoProfile -Command \"Write-Output 'ação €'\"".to_owned(),
-                until: true,
-            };
-            let run = run_condition(dir.path(), &accents, 60_000).await;
-            assert_eq!(run.output.trim_end(), "ação €", "{run:?}");
-        }
         assert!(!run.timed_out, "no deadline");
     }
 
@@ -1269,7 +1146,7 @@ mod tests {
             Some("↻ loop 1/10 · until cargo test")
         );
         let mut held = started("");
-        assert!(held.pause(PAUSED).is_some());
+        assert!(held.pause().is_some());
         assert_eq!(held.status(0.0).as_deref(), Some("↻ loop paused"));
     }
 
@@ -1302,8 +1179,8 @@ mod tests {
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_ON_RESUME));
         let _ = looping.command("", 0.0);
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_PAUSED));
-        assert!(looping.pause(PAUSED).is_some());
-        assert_eq!(looping.pause(PAUSED), None, "pausing a paused loop says nothing");
+        assert!(looping.pause().is_some());
+        assert_eq!(looping.pause(), None, "pausing a paused loop says nothing");
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(RESUMED));
         assert_eq!(looping.command("off", 0.0).0.as_deref(), Some(DISABLED));
         assert_eq!(looping.status(0.0), None);
@@ -1321,7 +1198,7 @@ mod tests {
         );
         looping.typed_prompt("carry on");
         assert_eq!(looping.prompt(), "carry on");
-        assert!(looping.pause(PAUSED).is_some());
+        assert!(looping.pause().is_some());
         looping.typed_prompt("typed while paused");
         assert_eq!(looping.prompt(), "carry on", "a paused loop keeps its prompt");
     }
@@ -1340,8 +1217,8 @@ mod tests {
         assert!(looping.stand_aside().is_some());
     }
 
-    #[tokio::test]
-    async fn compact_mode_compacts_before_it_submits() {
+    #[test]
+    fn compact_mode_compacts_before_it_submits() {
         let mut looping = Loop::new(&json!({"mode": "compact"}));
         let (notice, action) = looping.command("", 0.0);
         assert!(notice.is_some());
@@ -1353,17 +1230,6 @@ mod tests {
         let (notice, action) = looping.after_yield(false, None, "", 0.0);
         assert_eq!(notice, None);
         assert_eq!(action, Action::CompactThenSubmit(LOOP_PROMPT.to_owned()));
-
-        // The host does as the action says: the next round goes out over the compacted conversation.
-        let mut h = Harness::new(&json!({"mode": "compact"}));
-        assert!(apply(&h.controls, AppCommand::Loop(String::new())).await);
-        assert_eq!(next_request(&mut h.requests).await, [LOOP_PROMPT]);
-        let _ = h.said();
-        h.gate.add_permits(1);
-        h.controls.agent.wait_idle().await;
-        after_run(&h.controls, &[ended("round one", StopReason::Stop)], None).await;
-        assert_eq!(next_request(&mut h.requests).await, ["summary", "tail", LOOP_PROMPT]);
-        assert_eq!(h.said().notices, ["Compacted from 360000 tokens"]);
     }
 
     #[test]

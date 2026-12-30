@@ -12,10 +12,6 @@ pub type RunId = String;
 
 /// A new run id: `run-` followed by 8 lowercase hex chars.
 pub fn new_run_id() -> RunId {
-    #[cfg(test)]
-    if spidair_testkit::race::exploring() {
-        return format!("run-{:08x}", spidair_testkit::race::number());
-    }
     format!("run-{}", spidair_types::ids::new_entry_id())
 }
 
@@ -70,10 +66,6 @@ pub struct AgentDef {
     pub inherit_project_context: bool,
     /// Whether the child loads the skills.
     pub inherit_skills: bool,
-    /// `cache: long`: the child's prompt cache lives 1 h, not 5 min. For an agent whose runs wait longer than 5 min on
-    /// their jobs, which otherwise pays for its whole prompt again after each wait. A 1 h write costs more, so it is not
-    /// the default.
-    pub long_cache: bool,
     /// The frontmatter `runner:` block of an agent that runs an external CLI (`runner: type: external-cli`), as the file
     /// writes it. `Some` means this engine cannot run the agent: it needs the adapter for `claude`, `codex` or
     /// `cursor-agent` that [`crate::child`] does not have.
@@ -89,10 +81,6 @@ pub struct AgentDef {
     pub prompt: String,
     /// File the definition was read from.
     pub source: Option<PathBuf>,
-    /// What `action=list` says about this definition besides its file: that it comes from the project's folder, or what
-    /// of that folder was left out (see [`crate::agents::discover_for`]).
-    #[serde(skip)]
-    pub notes: Vec<String>,
 }
 
 /// State of a run.
@@ -263,30 +251,6 @@ impl RunNode {
     }
 }
 
-/// What a child reports to its owner's inbox: a question (`contact_supervisor` needing a decision or a budget, or its
-/// `ask` tool) or a milestone (`progress_update`, or its `progress` tool).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Report {
-    /// A question; answering it replies to the run.
-    Question {
-        /// The question.
-        text: String,
-        /// The options, in order (empty for a free-text question).
-        options: Vec<String>,
-        /// The option taken when the run ends unanswered (`ask` only).
-        default: Option<String>,
-        /// The option the agent recommends (`ask` only).
-        recommended: Option<String>,
-    },
-    /// A milestone.
-    Progress {
-        /// The milestone.
-        text: String,
-        /// The track it belongs to, if any.
-        track: Option<String>,
-    },
-}
-
 /// Something a child process reported.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChildEvent {
@@ -307,15 +271,8 @@ pub enum ChildEvent {
     ToolCall,
     /// The child's own run tree.
     Subtree(Vec<RunNode>),
-    /// The child printed something: said at most once a minute. A call's job passes it on, so whoever waits for that job
-    /// knows the run is at work.
-    Heard,
     /// The child asked its supervisor.
     Question(String),
-    /// A message of the supervisor joined the child's conversation: an open question is answered.
-    Answered,
-    /// What the child reports to its owner's inbox (see [`Report`]).
-    Report(Report),
     /// The child is idle after its last message.
     Idle {
         /// Final assistant text.

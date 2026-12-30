@@ -24,7 +24,6 @@ mod inline;
 mod login;
 mod logout;
 mod loop_mode;
-mod mcp;
 mod model;
 mod new;
 mod plan;
@@ -33,13 +32,10 @@ mod reload;
 mod rename;
 mod restart;
 mod resume;
-mod revert;
 mod rewind;
 mod session;
 mod settings;
 mod share;
-mod shell;
-mod skills;
 mod swarm;
 mod thinking;
 mod todo;
@@ -50,7 +46,6 @@ mod usage;
 
 pub use inline::{runnable_range, unescape};
 pub use resume::{preview, session_label};
-pub use shell::{ShellLine, shell_line};
 pub use swarm::SwarmMode;
 
 use crate::app::AppCommand;
@@ -67,7 +62,6 @@ pub const TABLE: &[Command] = &[
     export::COMMAND,
     import::COMMAND,
     import_providers::COMMAND,
-    mcp::COMMAND,
     share::COMMAND,
     bug::COMMAND,
     copy::COMMAND,
@@ -89,9 +83,7 @@ pub const TABLE: &[Command] = &[
     update::COMMAND,
     new::COMMAND,
     resume::COMMAND,
-    skills::COMMAND,
     tree::COMMAND,
-    revert::COMMAND,
     compact::COMMAND,
     rewind::COMMAND,
     todo::COMMAND,
@@ -100,29 +92,6 @@ pub const TABLE: &[Command] = &[
     plan::COMMAND,
     loop_mode::COMMAND,
     edit::COMMAND,
-];
-
-/// The commands that take nothing after their name. As in Pi, such a line that goes on is a sentence for the model:
-/// `/share the plan with Ana` uploads nothing. `/usage` and `/rewind` ignore what follows on purpose.
-pub(crate) const NAME_ONLY: &[&str] = &[
-    "changelog",
-    "clone",
-    "copy",
-    "fork",
-    "hotkeys",
-    "import",
-    "import-providers",
-    "mcp",
-    "new",
-    "quit",
-    "reload",
-    "revert",
-    "session",
-    "settings",
-    "share",
-    "skills",
-    "tree",
-    "trust",
 ];
 
 /// A slash command: `/rename` plus its arguments.
@@ -294,8 +263,8 @@ pub fn parse(line: &str) -> Option<(&'static Command, &str)> {
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let command = TABLE.iter().find(|c| c.name == name)?;
     let args = args.trim();
-    // Like any unknown command, it is then a prompt.
-    if !args.is_empty() && NAME_ONLY.contains(&command.name) {
+    // Pi runs `/quit` only as the whole line: `/quit now` is a prompt for the model, like any unknown command.
+    if command.name == quit::COMMAND.name && !args.is_empty() {
         return None;
     }
     Some((command, args))
@@ -326,25 +295,15 @@ fn dispatch_line(line: &str, data: &CommandData, inline_afk: bool) -> Option<Com
     Some((command.run)(args, data))
 }
 
-/// The prompt a `/plan` line carries: the rest of the line, sent after plan mode is turned on. The `/plan` leads the line
-/// or sits inside it. `None` for any other line, and for a bare `/plan` (it only toggles).
+/// The prompt an inline `/plan` carries: the rest of the line, sent after plan mode is turned on. `None` for any other
+/// line, and for a line that starts with a command (a leading `/plan` keeps its own text, as it always has).
 pub fn plan_prompt(line: &str) -> Option<String> {
-    let moved;
-    let (command, args) = if let Some(leading) = parse(line) {
-        leading
-    } else {
-        moved = inline::inline_line(line)?;
-        parse(&moved)?
-    };
+    if parse(line).is_some() {
+        return None;
+    }
+    let moved = inline::inline_line(line)?;
+    let (command, args) = parse(&moved)?;
     (command.name == plan::COMMAND.name && !args.is_empty()).then(|| args.to_owned())
-}
-
-/// True when the inline command `line` would run came in with one of `pastes`: pasted text is prompt text, so a log or a
-/// note that holds `/loop` or `/plan` starts neither. A leading command runs either way.
-pub fn inline_from_paste(line: &str, pastes: &[String]) -> bool {
-    parse(line).is_none()
-        && inline::inline_token(line)
-            .is_some_and(|token| pastes.iter().any(|paste| inline::holds(paste, token.command.name)))
 }
 
 /// True when `word` is the name of a slash command (`rename` for `/rename`).
@@ -416,11 +375,7 @@ mod tests {
             plan_prompt("use /plan fix the parser").as_deref(),
             Some("use fix the parser")
         );
-        assert_eq!(
-            plan_prompt("/plan fix it").as_deref(),
-            Some("fix it"),
-            "a leading /plan sends its text"
-        );
+        assert_eq!(plan_prompt("/plan fix it"), None, "a leading /plan keeps its own text");
         assert_eq!(plan_prompt(" /plan"), None, "a bare inline /plan has no prompt");
         assert_eq!(
             plan_prompt("use /loop x /plan y"),

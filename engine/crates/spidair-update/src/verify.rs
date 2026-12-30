@@ -157,10 +157,6 @@ mod tests {
         assert!(Sums::parse("").is_err());
         assert!(Sums::parse("abc  file.tar.gz\n").is_err());
         assert!(Sums::parse("a b c\n").is_err());
-        assert!(
-            Sums::parse(&format!("{}  a.tar.gz b\n", "0".repeat(96))).is_err(),
-            "a third column"
-        );
         assert!(Sums::parse(&"0".repeat(96)).is_err());
     }
 

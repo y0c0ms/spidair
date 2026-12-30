@@ -1,7 +1,7 @@
 //! The store: turns, their manifests and blobs, the diff, restore and prune.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -18,9 +18,6 @@ pub const KEEP_TURNS: usize = 50;
 /// The prompt recorded for a turn that a tool call opened without one (no run began it).
 const IMPLICIT_PROMPT: &str = "(tool edit outside a prompt)";
 
-/// The after-state of a path that could not be read when its turn ended: no hash equals it.
-const NOT_A_FILE: &str = "not-a-file";
-
 /// What one file looked like around one turn. `None` is "no such file".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -28,9 +25,6 @@ pub(crate) struct Entry {
     pub before: Option<String>,
     /// The content after the turn finished: the agent's last write, for the conflict check.
     pub after: Option<String>,
-    /// The file's permission bits before the turn, for a restore of a file that was deleted meanwhile (Unix only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<u32>,
 }
 
 /// One turn: a run that edited files. Files are keyed by their path (relative to the workspace when under it).
@@ -41,10 +35,6 @@ pub(crate) struct Turn {
     pub started_at: String,
     pub finished: bool,
     pub files: BTreeMap<String, Entry>,
-    /// The session entry of the prompt's user message, once the run saved it (see [`Checkpoints::tag_open_turn`]).
-    /// Absent in manifests written before it was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<String>,
 }
 
 /// A turn as `/rewind` lists it.
@@ -58,8 +48,6 @@ pub struct TurnInfo {
     pub started_at: String,
     /// The files the turn touched, as keys.
     pub files: Vec<String>,
-    /// The session entry of the turn's prompt, when the run recorded it (see [`Checkpoints::tag_open_turn`]).
-    pub entry: Option<String>,
 }
 
 /// What a restore did. Nothing is written when `conflicts` is not empty and the restore was not forced.
@@ -78,17 +66,8 @@ pub struct RestoreReport {
 pub struct Checkpoints {
     dir: PathBuf,
     cwd: PathBuf,
-    /// Oldest first, as last read: another spidair on the same session writes to the store too.
+    /// Oldest first. At most the last one is open (unfinished).
     turns: Vec<Turn>,
-    /// The id of the turn this store has open. Memory holds its latest state; every other turn is as on disk.
-    open: Option<u64>,
-}
-
-/// Held while the store is read and changed: two panes on one session number their turns one after the other, and neither
-/// prunes a blob the other is about to name. Released when dropped.
-struct StoreLock {
-    /// Kept open: the lock lives as long as the handle.
-    _file: File,
 }
 
 impl Checkpoints {
@@ -101,23 +80,14 @@ impl Checkpoints {
             dir,
             cwd: lexical(cwd),
             turns,
-            open: None,
         };
-        if store.turns.last().is_some_and(|t| !t.finished) {
-            // It may be another spidair's, at work: read again under the lock, so that what it wrote meanwhile is not put back.
-            let _lock = store.lock()?;
-            store.refresh()?;
-            store.open = store.turns.last().filter(|t| !t.finished).map(|t| t.id);
-            store.finish_open()?;
-        }
+        store.finish_turn()?;
         Ok(store)
     }
 
     /// Starts a turn for `prompt`, finishing the open one first. Returns its id.
     pub fn begin_turn(&mut self, prompt: &str) -> Result<u64> {
         self.finish_turn()?;
-        let _lock = self.lock()?;
-        self.refresh()?;
         let id = self.turns.last().map_or(1, |t| t.id + 1);
         self.turns.push(Turn {
             id,
@@ -125,24 +95,9 @@ impl Checkpoints {
             started_at: now_iso(),
             finished: false,
             files: BTreeMap::new(),
-            entry: None,
         });
-        self.open = Some(id);
-        self.save_open()?;
+        self.save_last()?;
         Ok(id)
-    }
-
-    /// Records the session entry of the open turn's prompt: its first user message. Later user messages of the same run
-    /// (steers) keep the first. A no-op when no turn is open.
-    pub fn tag_open_turn(&mut self, entry: &str) -> Result<()> {
-        let Some(idx) = self.open_index() else {
-            return Ok(());
-        };
-        if self.turns[idx].entry.is_none() {
-            self.turns[idx].entry = Some(entry.to_owned());
-            self.save_open()?;
-        }
-        Ok(())
     }
 
     /// Keeps the content of `path` before the open turn's first touch of it. Later touches in the same turn change
@@ -151,59 +106,37 @@ impl Checkpoints {
         if self.open_index().is_none() {
             self.begin_turn(IMPLICIT_PROMPT)?;
         }
-        let Some(idx) = self.open_index() else {
-            return Ok(());
-        };
-        let abs = real_file(&self.absolute(path));
+        let abs = self.absolute(path);
         let key = self.key(&abs);
+        let idx = self.turns.len() - 1;
         if self.turns[idx].files.contains_key(&key) {
             return Ok(());
         }
-        let _lock = self.lock()?;
         let before = self.store_current(&abs)?;
-        let entry = Entry {
-            before,
-            after: None,
-            mode: blob::mode(&abs),
-        };
-        self.turns[idx].files.insert(key, entry);
-        self.save_open()
+        self.turns[idx].files.insert(key, Entry { before, after: None });
+        self.save_last()
     }
 
     /// Ends the open turn: records each touched file's current content as its after-state, then prunes. A no-op
     /// when no turn is open.
     pub fn finish_turn(&mut self) -> Result<()> {
-        if self.open_index().is_none() {
-            return Ok(());
-        }
-        let _lock = self.lock()?;
-        self.finish_open()
-    }
-
-    /// [`Self::finish_turn`], with the store locked.
-    fn finish_open(&mut self) -> Result<()> {
         let Some(idx) = self.open_index() else {
             return Ok(());
         };
         let keys: Vec<String> = self.turns[idx].files.keys().cloned().collect();
         for key in keys {
-            // A path that is a folder now (or cannot be read) ends its own entry, not every later rewind.
-            let after = blob::hash_file(&self.abs(&key)).unwrap_or_else(|_| Some(NOT_A_FILE.to_owned()));
+            let after = blob::hash_file(&self.abs(&key))?;
             if let Some(entry) = self.turns[idx].files.get_mut(&key) {
                 entry.after = after;
             }
         }
         self.turns[idx].finished = true;
-        self.save_open()?;
-        self.open = None;
-        self.refresh()?;
+        self.save_last()?;
         self.prune()
     }
 
-    /// The turns, newest first, those of another spidair on the session too.
-    pub fn list(&mut self) -> Vec<TurnInfo> {
-        // A store that cannot be read now still lists what it knew; a restore says what is wrong.
-        let _ = self.refresh();
+    /// The turns, newest first.
+    pub fn list(&self) -> Vec<TurnInfo> {
         self.turns
             .iter()
             .rev()
@@ -212,7 +145,6 @@ impl Checkpoints {
                 prompt: t.prompt.clone(),
                 started_at: t.started_at.clone(),
                 files: t.files.keys().cloned().collect(),
-                entry: t.entry.clone(),
             })
             .collect()
     }
@@ -239,31 +171,6 @@ impl Checkpoints {
             .to_string())
     }
 
-    /// The files that [`Checkpoints::restore`] of turn `id` puts back, those of the later turns too, each with the turn that
-    /// touched it first (for [`Checkpoints::diff`]).
-    pub fn plan(&self, id: u64) -> Result<Vec<(String, u64)>> {
-        let touches = self.first_touches(self.position(id)?);
-        Ok(touches
-            .into_iter()
-            .map(|(key, (turn, _))| (key.to_owned(), turn))
-            .collect())
-    }
-
-    fn position(&self, id: u64) -> Result<usize> {
-        self.turns.iter().position(|t| t.id == id).ok_or(Error::NoTurn(id))
-    }
-
-    /// Each file touched from the turn at `from` on: the first turn that touched it, and what that turn saw.
-    fn first_touches(&self, from: usize) -> BTreeMap<&str, (u64, &Entry)> {
-        let mut touches = BTreeMap::new();
-        for turn in &self.turns[from..] {
-            for (key, entry) in &turn.files {
-                touches.entry(key.as_str()).or_insert((turn.id, entry));
-            }
-        }
-        touches
-    }
-
     /// Rewinds the files to their state before turn `id`, and drops turn `id` and every later turn. A file is
     /// restored to the content its earliest later touch saw. A file changed since the agent's last write is a
     /// conflict: unless `force`, nothing is written and the conflicts are reported.
@@ -271,26 +178,25 @@ impl Checkpoints {
         if self.open_index().is_some() {
             return Err(Error::TurnOpen);
         }
-        let _lock = self.lock()?;
-        self.refresh()?;
-        let from = self.position(id)?;
-        let targets: BTreeMap<String, (Option<String>, Option<u32>)> = self
-            .first_touches(from)
-            .into_iter()
-            .map(|(key, (_, entry))| (key.to_owned(), (entry.before.clone(), entry.mode)))
-            .collect();
+        let from = self.turns.iter().position(|t| t.id == id).ok_or(Error::NoTurn(id))?;
+        let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for turn in &self.turns[from..] {
+            for (key, entry) in &turn.files {
+                targets.entry(key.clone()).or_insert_with(|| entry.before.clone());
+            }
+        }
         let mut report = RestoreReport::default();
-        for (key, (target, _)) in &targets {
+        for (key, target) in &targets {
             // A file already at its target was put there by a restore that was cut short: it is not a conflict.
-            if self.changed_outside(key) && !self.at_target(key, target.as_deref()) {
+            if self.changed_outside(key)? && !self.at_target(key, target.as_deref())? {
                 report.conflicts.push(key.clone());
             }
         }
         if !report.conflicts.is_empty() && !force {
             return Ok(report);
         }
-        for (key, (target, mode)) in &targets {
-            match self.write_target(key, target.as_deref(), *mode) {
+        for (key, target) in &targets {
+            match self.write_target(key, target.as_deref()) {
                 Ok(()) => report.restored.push(key.clone()),
                 Err(e) => report.errors.push(format!("{key}: {e}")),
             }
@@ -305,24 +211,23 @@ impl Checkpoints {
     }
 
     /// Whether `key` holds `target` (a blob hash, or `None` for a missing file) already.
-    fn at_target(&self, key: &str, target: Option<&str>) -> bool {
-        blob::hash_file(&self.abs(key)).is_ok_and(|now| now.as_deref() == target)
+    fn at_target(&self, key: &str, target: Option<&str>) -> Result<bool> {
+        Ok(blob::hash_file(&self.abs(key))?.as_deref() == target)
     }
 
     /// Whether `key` changed since the last turn that touched it finished (someone else edited it).
-    fn changed_outside(&self, key: &str) -> bool {
+    fn changed_outside(&self, key: &str) -> Result<bool> {
         let expected = self
             .turns
             .iter()
             .rev()
             .find_map(|t| t.files.get(key))
             .and_then(|e| e.after.clone());
-        // What cannot be read now is someone else's doing: nothing is written over it unasked.
-        blob::hash_file(&self.abs(key)).map_or(true, |now| now != expected)
+        Ok(blob::hash_file(&self.abs(key))? != expected)
     }
 
     /// Puts `file` back to `target` (a blob), or deletes it when `target` is `None`.
-    fn write_target(&self, key: &str, target: Option<&str>, mode: Option<u32>) -> Result<()> {
+    fn write_target(&self, key: &str, target: Option<&str>) -> Result<()> {
         let path = self.abs(key);
         match target {
             Some(hash) => {
@@ -330,12 +235,7 @@ impl Checkpoints {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                // A file that is still there keeps the mode it has now.
-                let gone = !path.exists();
                 blob::write_atomic(&path, &bytes)?;
-                if gone && let Some(mode) = mode {
-                    blob::set_mode(&path, mode)?;
-                }
             }
             None => match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -406,33 +306,11 @@ impl Checkpoints {
     }
 
     fn open_index(&self) -> Option<usize> {
-        self.turns.iter().rposition(|t| Some(t.id) == self.open)
+        self.turns.last().filter(|t| !t.finished).map(|_| self.turns.len() - 1)
     }
 
-    /// Waits until no other spidair is changing the store.
-    fn lock(&self) -> Result<StoreLock> {
-        fs::create_dir_all(&self.dir)?;
-        let file = File::create(self.dir.join("lock"))?;
-        // A file system without locks: the store works as for one spidair.
-        let _ = file.lock();
-        Ok(StoreLock { _file: file })
-    }
-
-    /// Reads the turns from disk again; the turn this store has open stays as memory holds it.
-    fn refresh(&mut self) -> Result<()> {
-        let mut turns = load_turns(&self.dir.join("turns"))?;
-        if let Some(open) = self.open_index().map(|i| self.turns.swap_remove(i)) {
-            turns.retain(|t| t.id != open.id);
-            turns.push(open);
-            turns.sort_by_key(|t| t.id);
-        }
-        self.turns = turns;
-        Ok(())
-    }
-
-    /// Writes the manifest of the open turn.
-    fn save_open(&self) -> Result<()> {
-        let Some(turn) = self.open_index().map(|i| &self.turns[i]) else {
+    fn save_last(&self) -> Result<()> {
+        let Some(turn) = self.turns.last() else {
             return Ok(());
         };
         let json = serde_json::to_vec_pretty(turn)?;
@@ -457,12 +335,7 @@ impl Checkpoints {
 
     /// The key of an absolute path: relative to the workspace when under it, else absolute.
     fn key(&self, abs: &Path) -> String {
-        // A followed link has the real folder's name, which the workspace's may not be (`/home` can be a link).
-        let real_cwd = fs::canonicalize(&self.cwd).unwrap_or_default();
-        let rel = abs
-            .strip_prefix(&self.cwd)
-            .or_else(|_| abs.strip_prefix(&real_cwd))
-            .unwrap_or(abs);
+        let rel = abs.strip_prefix(&self.cwd).unwrap_or(abs);
         rel.to_string_lossy().into_owned()
     }
 
@@ -509,21 +382,6 @@ fn remove_manifest(dir: &Path, id: u64) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
-}
-
-/// The file a write to `path` changes: a link is followed, also one whose file does not exist yet. A restore would else put a
-/// plain file in the link's place and leave the file behind it changed.
-fn real_file(path: &Path) -> PathBuf {
-    let mut file = path.to_path_buf();
-    // As many links in a row as Linux follows.
-    for _ in 0..40 {
-        let Ok(target) = fs::read_link(&file) else { break };
-        let folder = file
-            .parent()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-        file = lexical(&folder.unwrap_or_default().join(target));
-    }
-    file
 }
 
 /// Removes `.` and resolves `..` lexically (no file system access, no symlink resolution).

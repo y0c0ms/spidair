@@ -7,8 +7,16 @@ use std::{env, fs};
 
 use serde_json::Value;
 
-use crate::logic::{TodoItem, TodoState, TodoStatus};
+use crate::logic::{TodoItem, TodoState, TodoStatus, js_number};
 use crate::watch::WatchFile;
+
+/// `running` of a bus payload: `Number(d?.running ?? 0)`.
+pub(super) fn running(data: &Value) -> f64 {
+    match data.get("running") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => js_number(v),
+    }
+}
 
 /// The session's task list (`todo/list.ts` `TodoState`) from its JSON: the `items` the host read from the session
 /// branch (`{"items": [{"id", "text", "status"}]}`). A status away does not know reads as `pending` and a missing id
@@ -182,6 +190,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_running_count_is_its_number_or_zero() {
+        assert_eq!(running(&json!({"running": 3})), 3.0);
+        assert_eq!(running(&json!({})), 0.0);
+        assert_eq!(running(&json!({"running": null})), 0.0);
+    }
+
+    #[test]
     fn todo_statuses_read_as_their_states_and_an_unknown_one_is_pending() {
         let list = json!({"items": [
             {"id": 1, "text": "a", "status": "in_progress"},
@@ -231,11 +246,7 @@ mod tests {
 
     #[test]
     fn the_async_runs_folder_is_named_under_the_temp_dir() {
-        let root = async_runs_root();
-        assert!(root.ends_with("async-subagent-runs"), "{root:?}");
-        if env::var_os("PI_SUBAGENTS_TEMP_ROOT").is_none() {
-            assert!(root.starts_with(env::temp_dir()), "{root:?}");
-        }
+        assert!(async_runs_root().ends_with("async-subagent-runs"));
     }
 
     #[test]

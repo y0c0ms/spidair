@@ -76,22 +76,16 @@ impl Compaction for HeadlessCompaction {
         overflow_retry_allowed(&self.settings, model)
     }
 
-    fn recovers_overflow(&self) -> bool {
-        true
-    }
-
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(Error::Aborted);
             }
-            // The compaction reads and writes the session file: it runs on a blocking thread, which alone holds the lock.
-            let session = Arc::clone(&self.session);
-            let messages = messages.to_vec();
-            let outcome =
-                tokio::task::spawn_blocking(move || compact_with(&mut lock(&session), &messages, Policy::Headless))
-                    .await
-                    .map_err(|e| Error::Session(format!("compaction: {e}")))??;
+            // Sync section: no await while the session lock is held.
+            let outcome = {
+                let mut session = lock(&self.session);
+                compact_with(&mut session, messages, Policy::Headless)?
+            };
             let mut churn = churn_lock(&self.churn);
             churn.compacted_once = true;
             churn.turns_since = 0;
@@ -168,7 +162,7 @@ mod tests {
     use serde_json::json;
     use spidair::config::CompactionSettings;
     use spidair_agent::{Compaction, LifecycleHook};
-    use spidair_compact::{KEEP_TOKENS, pi_message_tokens};
+    use spidair_compact::{KEEP_TOKENS, pi_context_tokens, pi_message_tokens};
     use spidair_session::{Entry, Session};
     use spidair_todo::{TOOL_NAME, TodoState};
     use spidair_types::{
@@ -417,20 +411,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (guard, _) = headless(big_session(dir.path()), CompactionSettings::default());
         assert!(guard.checks_each_response());
-        // Pi takes the last answer's usage and estimates only what came after it: 8 characters are 2 tokens.
-        let answer = AssistantMessage {
-            content: vec![ContentBlock::text("ok")],
-            usage: Usage {
-                total_tokens: 50_000,
-                ..Usage::default()
-            },
-            ..AssistantMessage::default()
-        };
-        let messages = vec![
-            Message::User(UserMessage::new("hi")),
-            Message::Assistant(answer),
-            Message::User(UserMessage::new("12345678")),
-        ];
-        assert_eq!(guard.tokens(&messages), 50_002);
+        let messages = vec![Message::User(UserMessage::new("hi"))];
+        assert_eq!(guard.tokens(&messages), pi_context_tokens(&messages));
     }
 }

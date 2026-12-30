@@ -46,13 +46,6 @@ pub enum PageAction {
         /// The save key and the current value of each such row, in page order.
         entries: Vec<(SaveKey, Value)>,
     },
-    /// A button of a buttons row was pressed: the host runs `command`.
-    Press {
-        /// The row's id.
-        id: String,
-        /// The slash command of the focused button, without the slash.
-        command: String,
-    },
     /// Close the page.
     Close,
 }
@@ -75,8 +68,6 @@ pub struct SettingsPage {
     pub(super) items: Vec<Item>,
     pub(super) cursor: usize,
     pub(super) edit: Option<Edit>,
-    /// The focused button of the cursor's buttons row (see [`RowKind::Buttons`]); 0 on any other row.
-    pub(super) button: usize,
 }
 
 impl SettingsPage {
@@ -110,7 +101,6 @@ impl SettingsPage {
             items,
             cursor,
             edit: None,
-            button: 0,
         }
     }
 
@@ -123,93 +113,7 @@ impl SettingsPage {
             items,
             cursor: 0,
             edit: None,
-            button: 0,
         }
-    }
-
-    /// Shows only the rows `keep` accepts, in their order. The others are not stops of the cursor and keep their values.
-    /// The cursor stays on its row when that row is kept, else goes to the first kept row. Only for a list page.
-    pub fn show_only(&mut self, keep: impl Fn(&SettingRow) -> bool) {
-        let current = self.cursor_index();
-        self.items = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| keep(row))
-            .map(|(index, _)| Item::Row(index))
-            .collect();
-        self.cursor = current
-            .and_then(|at| self.items.iter().position(|item| *item == Item::Row(at)))
-            .unwrap_or(0);
-        self.button = 0;
-    }
-
-    /// Sets the value of the row `id` without a change (the page is not told of a change): a preview the host is undoing.
-    pub fn set_value(&mut self, id: &str, value: Value) {
-        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-            row.value = value;
-        }
-    }
-
-    /// Replaces the row with `row`'s id by `row`; the cursor stays where it is. Nothing happens without such a row.
-    pub fn set_row(&mut self, row: SettingRow) {
-        if let Some(old) = self.rows.iter_mut().find(|old| old.id == row.id) {
-            *old = row;
-        }
-    }
-
-    /// The focused button of the cursor's buttons row (0 on any other row).
-    pub fn button(&self) -> usize {
-        self.button
-    }
-
-    /// Focuses button `at` of the cursor's buttons row, when there is one. False when the cursor is on another kind
-    /// of row or the row has no such button.
-    pub fn focus_button(&mut self, at: usize) -> bool {
-        let count = match self.cursor_row() {
-            Some(SettingRow {
-                kind: RowKind::Buttons(buttons),
-                ..
-            }) => buttons.len(),
-            _ => 0,
-        };
-        if at < count {
-            self.button = at;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The indices (into [`SettingsPage::rows`]) of the rows shown, in order: every row unless a filter hides some.
-    pub fn shown_rows(&self) -> Vec<usize> {
-        self.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Row(index) => Some(*index),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Replaces the rows of a list page with `rows`. The cursor stays on its row (by id; on the same place when that row is
-    /// gone) and an open edit stays with its row: the host sends the rows after every save, also while the page is in use.
-    pub fn replace_rows(&mut self, rows: Vec<SettingRow>) {
-        let moved = |at: usize| rows.iter().position(|row| row.id == self.rows[at].id);
-        let at = self.cursor_index();
-        let cursor = at
-            .and_then(moved)
-            .unwrap_or_else(|| at.unwrap_or(0).min(rows.len().saturating_sub(1)));
-        let edit = self.edit.as_ref().and_then(|edit| {
-            moved(edit.row).map(|row| Edit {
-                row,
-                text: edit.text.clone(),
-                error: edit.error.clone(),
-            })
-        });
-        *self = Self::list(rows);
-        self.cursor = cursor;
-        self.edit = edit;
     }
 
     /// The index (in [`SettingsPage::rows`]) of the row under the cursor, `None` when the cursor is not on a row.
@@ -266,22 +170,10 @@ impl SettingsPage {
             }
             KeyCode::Enter => self.enter(),
             KeyCode::Char(' ') if plain => self.enter(),
-            KeyCode::Left => self.arrow(Dir::Back),
-            KeyCode::Right => self.arrow(Dir::Forward),
+            KeyCode::Left => self.change(Dir::Back),
+            KeyCode::Right => self.change(Dir::Forward),
             KeyCode::Char('s' | 'S') if plain => self.save(),
             _ => PageAction::None,
-        }
-    }
-
-    /// Puts the cursor on the row at `index` (the page's own order) when that row is shown.
-    pub fn select_row(&mut self, index: usize) {
-        if let Some(at) = self
-            .items
-            .iter()
-            .position(|item| matches!(item, Item::Row(row) if *row == index))
-        {
-            self.cursor = at;
-            self.button = 0;
         }
     }
 
@@ -296,43 +188,8 @@ impl SettingsPage {
             at = next;
             if !matches!(self.items[at], Item::Heading(_)) {
                 self.cursor = at;
-                self.button = 0;
                 return;
             }
-        }
-    }
-
-    /// Left or right: on a buttons row the focus moves to the neighbour button (it does not wrap), on any other row the
-    /// value changes.
-    fn arrow(&mut self, dir: Dir) -> PageAction {
-        let Some(SettingRow {
-            kind: RowKind::Buttons(buttons),
-            ..
-        }) = self.cursor_row()
-        else {
-            return self.change(dir);
-        };
-        self.button = match dir {
-            Dir::Back => self.button.saturating_sub(1),
-            Dir::Enter | Dir::Forward => (self.button + 1).min(buttons.len().saturating_sub(1)),
-        };
-        PageAction::None
-    }
-
-    /// Enter on a buttons row: the focused button's command.
-    fn press(&self) -> PageAction {
-        match self.cursor_row() {
-            Some(SettingRow {
-                id,
-                kind: RowKind::Buttons(buttons),
-                ..
-            }) => buttons
-                .get(self.button)
-                .map_or(PageAction::None, |button| PageAction::Press {
-                    id: id.clone(),
-                    command: button.command.clone(),
-                }),
-            _ => PageAction::None,
         }
     }
 
@@ -344,18 +201,15 @@ impl SettingsPage {
             Some(Item::Row(index)) => *index,
             Some(Item::Heading(_)) | None => return PageAction::None,
         };
-        match self.rows[index].kind {
-            RowKind::Number { .. } => {
-                self.edit = Some(Edit {
-                    row: index,
-                    text: String::new(),
-                    error: None,
-                });
-                PageAction::None
-            }
-            RowKind::Buttons(_) => self.press(),
-            RowKind::Pin => PageAction::None,
-            RowKind::Toggle | RowKind::Choice(_) | RowKind::NamedChoice(_) => self.change(Dir::Enter),
+        if matches!(self.rows[index].kind, RowKind::Number { .. }) {
+            self.edit = Some(Edit {
+                row: index,
+                text: String::new(),
+                error: None,
+            });
+            PageAction::None
+        } else {
+            self.change(Dir::Enter)
         }
     }
 
@@ -433,19 +287,12 @@ impl SettingsPage {
         };
         let row = &mut self.rows[edit.row];
         let Some(value) = parse_number(row, &edit.text) else {
-            let fraction = matches!(row.kind, RowKind::Number { whole: true, .. })
-                && edit.text.parse().is_ok_and(|typed: f64| typed.fract() != 0.0);
-            edit.error = Some(if fraction {
-                // Short: the tab's column is narrow, and this is the whole of what to do about it.
-                format!("Whole numbers only, {}", range_text(row))
-            } else {
-                format!(
-                    "{} must be a number from {}, got \"{}\"",
-                    row.label,
-                    range_text(row),
-                    edit.text
-                )
-            });
+            edit.error = Some(format!(
+                "{} must be a number from {}, got \"{}\"",
+                row.label,
+                range_text(row),
+                edit.text
+            ));
             return PageAction::None;
         };
         let value = number_value(value);

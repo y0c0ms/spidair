@@ -1,0 +1,9 @@
+**Python retry libraries on GitHub**
+
+* **tenacity/tenacity** - general-purpose retrying library
+* **jd/tenacity** (fork, same name as above in a different case: Tenacity/Tenacity)
+* https://github.com/litl/backoff
+* https://github.com/sponsors/litl
+* https://github.com/features/actions
+
+Source: github.com. Last updated 2024-05 per the repositories' pages.

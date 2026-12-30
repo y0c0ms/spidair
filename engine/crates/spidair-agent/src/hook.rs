@@ -27,14 +27,6 @@ pub trait ToolHook: Send + Sync {
     /// Rewrites a tool result or background job result before it is emitted, stored or sent to the model.
     fn after(&self, tool: &str, out: ToolOutput) -> ToolOutput;
 
-    /// Like [`ToolHook::after`], with the id of the call that gave the result (its partial results and its job's result
-    /// too). The agent calls this one. The default ignores the id and calls `after`; a hook that needs to know which call
-    /// this is (calls of one batch run at the same time) overrides it, together with [`ToolHook::before_call`].
-    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
-        let _ = tool_call_id;
-        self.after(tool, out)
-    }
-
     /// Called at the start of each turn (one model response and the calls it makes), in the agent's turn, before that
     /// turn's first [`ToolHook::before_call`] and before its model request. A hook that resets its per-turn state here
     /// is therefore never asked about a call of the new turn before the reset. The default does nothing.
@@ -110,13 +102,6 @@ impl ToolHook for HookChain {
         self.hooks.iter().fold(out, |out, hook| hook.after(tool, out))
     }
 
-    /// Each member's `after_result`, each fed the output of the one before: the members that pair it with a call see the id.
-    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
-        self.hooks
-            .iter()
-            .fold(out, |out, hook| hook.after_result(tool_call_id, tool, out))
-    }
-
     /// Each member's `after_batch`, in order, each awaited before the next.
     fn after_batch<'a>(
         &'a self,
@@ -152,14 +137,10 @@ impl ToolHook for HookChain {
 pub trait LifecycleHook: Send + Sync {
     /// A session started (fired by the app layer, not by the agent).
     fn session_start(&self) {}
-    /// A user prompt was submitted, whichever way (a new run, a steer or a follow-up); `Err(text)` refuses it: it
-    /// reaches no request and is not recorded.
+    /// A user prompt was submitted; `Err(text)` refuses it: no run starts and the prompt is not recorded.
     fn prompt_submit(&self, _prompt: &str) -> Result<(), String> {
         Ok(())
     }
-    /// The work on a user prompt begins: a run that holds one starts, or a follow-up's turn does. Called under the
-    /// agent's lock: it must be quick and must not call the agent.
-    fn run_start(&self) {}
     /// Before each provider request; `turn` is 1-based within the run. `Err(text)` ends the run before the request:
     /// the run ends with an assistant error message carrying `text` (the same path as a provider error).
     fn before_turn(&self, _turn: u32) -> Result<(), String> {
@@ -176,9 +157,9 @@ pub trait LifecycleHook: Send + Sync {
     fn turn_end(&self, _turn: u32, _usage: &Usage) {}
     /// The session ended (fired by the app layer, not by the agent).
     fn session_end(&self) {}
-    /// The request effort of the session, given the chosen level (`base`). Each hook maps it in order. For a model that
-    /// takes mid-conversation effort it is called for every request; for any other model once, when the effort is fixed: the
-    /// session's first request, and the first request after a compaction (see `Agent::request_thinking`). The default keeps `base`.
+    /// The thinking level of the next request, given the level it would use (`base`). Each hook maps it in order; the
+    /// result is for that request only: the configured level and the session's record do not change. The default keeps
+    /// `base`.
     fn request_thinking(&self, base: ThinkingLevel) -> ThinkingLevel {
         base
     }

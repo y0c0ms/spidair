@@ -2,8 +2,8 @@
 //! `panels.ts`: `ctx.ui.custom` with the overlay anchor centre, width 80%, maxHeight 80%, on a surface a little
 //! different from the terminal).
 //!
-//! An [`Overlay`] is one panel: `/model` ([`ModelPanel`]), `/login` ([`LoginPanel`]) or `/import-providers`. `/settings`
-//! is a side tab now (see [`crate::panel::side::settings`]). It is a [`Component`] (its body) and a [`Panel`] (title, hint, and what it wants done). The app
+//! An [`Overlay`] is one panel: `/model` ([`ModelPanel`]), `/login` ([`LoginPanel`]) or `/settings`
+//! ([`SettingsPanel`]). It is a [`Component`] (its body) and a [`Panel`] (title, hint, and what it wants done). The app
 //! opens one with [`App::open_overlay`](crate::app::App::open_overlay) (a command answers
 //! `CommandOutcome::Overlay`), routes every key to it, forwards what it sends, and drops it when it closes. [`draw`]
 //! paints the frame: the surface, the rounded border, the title and hint lines, and the body inside.
@@ -11,13 +11,11 @@
 pub mod import;
 pub mod login;
 pub mod login_list;
-pub mod mcp;
 pub mod model;
 pub mod pane;
 pub mod resume;
 pub mod resume_preview;
-mod scrolled;
-pub mod skills;
+pub mod settings;
 
 pub(crate) mod git_commit;
 
@@ -26,7 +24,7 @@ pub mod fixture;
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
@@ -36,15 +34,13 @@ use crate::app::AppCommand;
 use crate::boot::glyph::{Depth, colour_depth};
 use crate::component::{Component, Handled};
 use crate::dialog::{Anchor, OverlayOptions, SizeValue, overlay_rect};
-use crate::prompt_frame::icons::Glyphs;
 use crate::theme::{Theme, Token};
 
 pub use import::ImportPanel;
 pub use login::LoginPanel;
-pub use mcp::McpPanel;
 pub use model::ModelPanel;
 pub use resume::ResumePanel;
-pub use skills::SkillsPanel;
+pub use settings::SettingsPanel;
 
 /// What a panel wants the app to do after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,14 +90,12 @@ pub enum Overlay {
     Model(ModelPanel),
     /// `/login`: the providers to sign in to.
     Login(LoginPanel),
+    /// `/settings`: the settings menu.
+    Settings(SettingsPanel),
     /// `/import-providers`: the providers and keys of other harnesses.
     Import(ImportPanel),
-    /// `/mcp`: the MCP servers, their state, tools and last error, with enable, reconnect and sign-in.
-    Mcp(McpPanel),
     /// `/resume`: the sessions of this folder, of the machine and of sesync, on tabs.
     Resume(ResumePanel),
-    /// `/skills`: the session's active skills, and the skill shop, on tabs.
-    Skills(SkillsPanel),
     /// A fixture for tests of the frame and the key routing; not a command's panel.
     #[doc(hidden)]
     Fixture(fixture::FixturePanel),
@@ -113,10 +107,9 @@ macro_rules! each {
         match $overlay {
             Overlay::Model($panel) => $body,
             Overlay::Login($panel) => $body,
+            Overlay::Settings($panel) => $body,
             Overlay::Import($panel) => $body,
-            Overlay::Mcp($panel) => $body,
             Overlay::Resume($panel) => $body,
-            Overlay::Skills($panel) => $body,
             Overlay::Fixture($panel) => $body,
         }
     };
@@ -178,31 +171,24 @@ impl Panel for Overlay {
     }
 }
 
-/// The columns a panel takes at least, where the screen has them: two panes side by side need them.
-const MIN_WIDTH: i64 = 84;
-
 /// The overlay's placement: centred, 80% of the width and 76% of the height (the mock's `/model` panel; Node's
 /// `overlayOptions` caps the height at 80%).
 pub fn options() -> OverlayOptions {
     OverlayOptions {
         anchor: Anchor::Center,
         width: Some(SizeValue::Percent { digits: 80, scale: 0 }),
-        min_width: Some(MIN_WIDTH),
         max_height: Some(SizeValue::Percent { digits: 76, scale: 0 }),
         ..OverlayOptions::default()
     }
 }
 
 /// The surface behind a panel (Node's `surfaceCode`): truecolor `38;42;52`, the 256-colour `236` otherwise, none when
-/// the environment has no colour. A `light` theme writes dark text, so its surface is a light grey. `env` reads
-/// environment variables.
-pub fn surface(env: &dyn Fn(&str) -> Option<String>, light: bool) -> Option<Color> {
-    Some(match (colour_depth(env)?, light) {
-        (Depth::TrueColor, false) => Color::Rgb(38, 42, 52),
-        (Depth::TrueColor, true) => Color::Rgb(244, 245, 249),
-        (Depth::Ansi256, false) => Color::Indexed(236),
-        (Depth::Ansi256, true) => Color::Indexed(255),
-    })
+/// the environment has no colour. `env` reads environment variables.
+pub fn surface(env: &dyn Fn(&str) -> Option<String>) -> Option<Color> {
+    match colour_depth(env)? {
+        Depth::TrueColor => Some(Color::Rgb(38, 42, 52)),
+        Depth::Ansi256 => Some(Color::Indexed(236)),
+    }
 }
 
 /// The panel's rectangle inside `area`: 80% of the width, 76% of the height, centred (see [`options`]). The panel does
@@ -213,9 +199,8 @@ pub fn frame_rect(_panel: &Overlay, area: Rect) -> Rect {
 
 /// Paints the overlay over `area` of `buf`: clears what is under it, fills it with `surface`, draws the rounded
 /// border in the accent border colour, then the title row (name left, state right), the filter row when the panel
-/// has one, the body, and the hint row at the bottom, with a rule above the hint and under the title. A frame too low
-/// for all of it (a pane of a few rows) keeps the first rows: a row below the frame is not drawn.
-pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, surface: Option<Color>, glyphs: &Glyphs) {
+/// has one, the body, and the hint row at the bottom, with a rule above the hint and under the title.
+pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, surface: Option<Color>) {
     let rect = frame_rect(panel, area);
     if rect.is_empty() {
         return;
@@ -226,8 +211,7 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         .border_type(BorderType::Rounded)
         .border_style(theme.fg(Token::BorderAccent).patch(bg))
         .style(bg);
-    // One blank column inside the border on each side.
-    let inner = block.inner(rect).inner(Margin::new(1, 0));
+    let inner = block.inner(rect);
     block.render(rect, buf);
     if inner.is_empty() {
         return;
@@ -246,18 +230,14 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         title.push(Span::styled("  ⌕ ", quiet));
         title.push(Span::styled(filter.clone(), text));
         if !filter.is_empty() {
-            title.push(Span::styled(glyphs.edge_bar, theme.fg(Token::Accent).patch(bg)));
+            title.push(Span::styled("▌", theme.fg(Token::Accent).patch(bg)));
         }
     }
-    let title = Line::from(title);
-    let title_width = title.width();
-    buf.set_line(inner.x, y, &title, inner.width);
-    // The state gets what the title leaves, and is cut there: it was written over the title on a narrow screen.
-    let room = usize::from(inner.width).saturating_sub(title_width + 2);
-    let info = crate::text::truncate(&Line::styled(panel.title_right(), quiet), room, "…");
+    buf.set_line(inner.x, y, &Line::from(title), inner.width);
+    let info = Line::styled(panel.title_right(), quiet);
     write_right(buf, inner, y, &info);
     y += 1;
-    write_row(buf, inner, y, &rule);
+    buf.set_line(inner.x, y, &rule, inner.width);
     y += 1;
 
     // Filter row: `filter: text` with a cursor, the count on the right.
@@ -265,14 +245,14 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         let typed = Line::from(vec![
             Span::styled("filter: ", quiet),
             Span::styled(filter, text),
-            Span::styled(glyphs.edge_bar, theme.fg(Token::Accent).patch(bg)),
+            Span::styled("▌", theme.fg(Token::Accent).patch(bg)),
         ]);
-        write_row(buf, inner, y, &typed);
+        buf.set_line(inner.x, y, &typed, inner.width);
         if let Some(count) = panel.filter_count() {
             write_right(buf, inner, y, &Line::styled(count, quiet));
         }
         y += 1;
-        write_row(buf, inner, y, &rule);
+        buf.set_line(inner.x, y, &rule, inner.width);
         y += 1;
     }
 
@@ -296,16 +276,16 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     buf.set_line(inner.x, rule_y + 1, &Line::styled(hint, quiet), inner.width);
 }
 
-/// The hint as it fits `width` columns. A hint that is too wide keeps as many of its first items as fit and its last
+/// The hint as it fits `width` columns. A hint that is too wide keeps its first item (the arrows) and its last
 /// (`esc close`) with `...` between, so the way out is never lost. Items are the parts split by ` · `.
 fn fit_hint(hint: &str, width: usize) -> String {
     if hint.width() <= width {
         return hint.to_string();
     }
     let items: Vec<&str> = hint.split(" · ").collect();
-    if let Some(last) = items.last() {
-        for keep in (1..items.len().saturating_sub(1)).rev() {
-            let short = format!("{} · ... · {last}", items[..keep].join(" · "));
+    if let (Some(first), Some(last)) = (items.first(), items.last()) {
+        if items.len() > 2 {
+            let short = format!("{first} · ... · {last}");
             if short.width() <= width {
                 return short;
             }
@@ -325,96 +305,11 @@ fn fit_hint(hint: &str, width: usize) -> String {
     format!("{out}...")
 }
 
-/// Writes `line` on row `y` of `inner`, when the row is one of its rows.
-fn write_row(buf: &mut Buffer, inner: Rect, y: u16, line: &Line<'_>) {
-    if y < inner.bottom() {
-        buf.set_line(inner.x, y, line, inner.width);
-    }
-}
-
 /// Writes `line` right-aligned on row `y` of `inner`, when it fits.
 fn write_right(buf: &mut Buffer, inner: Rect, y: u16, line: &Line<'_>) {
     let width = u16::try_from(line.width()).unwrap_or(u16::MAX);
-    if width == 0 || width > inner.width || y >= inner.bottom() {
+    if width == 0 || width > inner.width {
         return;
     }
     buf.set_line(inner.right() - width, y, line, width);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::commands::CommandData;
-    use crate::prompt_frame::icons::{IconMode, glyphs};
-
-    /// The state on the right gets what the title leaves, two blanks between them, and is cut there.
-    #[test]
-    fn a_long_state_is_cut_beside_the_title() {
-        let stored: Vec<String> = login_list::BASE.iter().map(|entry| entry.label.to_owned()).collect();
-        let mut panel = Overlay::Login(LoginPanel::new(&stored, &[]));
-        let area = Rect::new(0, 0, 84, 30);
-        let mut buf = Buffer::empty(area);
-        draw(
-            &mut panel,
-            area,
-            &mut buf,
-            &Theme::default(),
-            None,
-            glyphs(IconMode::Unicode),
-        );
-        let frame = frame_rect(&panel, area);
-        let row: String = (frame.x + 2..frame.right() - 2)
-            .map(|x| buf[(x, frame.y + 1)].symbol())
-            .collect();
-        assert!(
-            row.starts_with("Log in  stored: Anthropic") && row.ends_with('…'),
-            "{row}"
-        );
-    }
-
-    /// A split pane dragged down to a few rows with a panel open: the frame wrote its rule below the screen, which is a
-    /// panic, and the session's screen was gone.
-    #[test]
-    fn every_panel_draws_in_a_terminal_of_any_size() {
-        let mut panels = [
-            Overlay::Model(ModelPanel::new(&CommandData::default(), "")),
-            Overlay::Login(LoginPanel::new(&[], &[])),
-            Overlay::Import(ImportPanel::new()),
-            Overlay::Mcp(McpPanel::new()),
-            Overlay::Resume(ResumePanel::new("")),
-            Overlay::Resume(ResumePanel::sesync()),
-            Overlay::Skills(SkillsPanel::new()),
-            Overlay::Fixture(fixture::FixturePanel::new()),
-        ];
-        let sizes = (0..30).flat_map(|height| (0..30).chain([80, 200]).map(move |width| (width, height)));
-        for (width, height) in sizes {
-            let area = Rect::new(0, 0, width, height);
-            for panel in &mut panels {
-                let mut buf = Buffer::empty(area);
-                draw(
-                    panel,
-                    area,
-                    &mut buf,
-                    &Theme::default(),
-                    None,
-                    glyphs(IconMode::Unicode),
-                );
-                let _ = panel.cursor(area);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod hint_tests {
-    use super::fit_hint;
-
-    #[test]
-    fn a_hint_keeps_the_first_items_that_fit_and_the_way_out() {
-        let hint = "↑↓ move · tab pane · enter choose · esc close";
-        assert_eq!(fit_hint(hint, 45), hint);
-        assert_eq!(fit_hint(hint, 44), "↑↓ move · tab pane · ... · esc close");
-        assert_eq!(fit_hint(hint, 36), "↑↓ move · tab pane · ... · esc close");
-        assert_eq!(fit_hint(hint, 35), "↑↓ move · ... · esc close");
-    }
 }

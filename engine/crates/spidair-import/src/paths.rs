@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// The environment a harness lookup needs, read once.
 #[derive(Debug, Clone, Default)]
 pub struct Paths {
-    /// The home directory, by sesync's rule (`spidair_types::home`): `HOME` when usable, else `USERPROFILE` on Windows.
+    /// `HOME`, else `USERPROFILE`.
     pub home: Option<PathBuf>,
     /// `APPDATA`.
     pub appdata: Option<PathBuf>,
@@ -35,7 +35,7 @@ impl Paths {
         let dir = |k: &str| get(k).map(PathBuf::from);
         let sep = if windows { ';' } else { ':' };
         Self {
-            home: spidair_types::home::home_from(lookup, windows),
+            home: dir("HOME").or_else(|| dir("USERPROFILE")),
             appdata: dir("APPDATA"),
             localappdata: dir("LOCALAPPDATA"),
             xdg_data: dir("XDG_DATA_HOME"),

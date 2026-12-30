@@ -43,21 +43,6 @@ impl Rewind {
     pub fn finish_turn(&self) -> spidair_checkpoint::Result<()> {
         lock(&self.store).finish_turn()
     }
-
-    /// Records the session entry of the open turn's prompt (the run's first user message).
-    pub fn tag_turn(&self, entry: &str) -> spidair_checkpoint::Result<()> {
-        lock(&self.store).tag_open_turn(entry)
-    }
-
-    /// Whether the turn that the session entry `entry` started changed files. A turn recorded before entries were
-    /// kept has no entry, so it is never found: the answer is then no.
-    pub fn entry_changed_files(&self, entry: &str) -> bool {
-        lock(&self.store)
-            .list()
-            .iter()
-            .find(|turn| turn.entry.as_deref() == Some(entry))
-            .is_some_and(|turn| !turn.files.is_empty())
-    }
 }
 
 fn lock(store: &SharedCheckpoints) -> MutexGuard<'_, Checkpoints> {
@@ -138,20 +123,16 @@ pub async fn command<P: Prompter>(rewind: Option<&Rewind>, prompter: &mut P, out
     let Some(turn) = turns.iter().find(|t| t.id == id) else {
         return writeln!(out, "rewind: no turn {id}");
     };
-    let plan = match lock(&rewind.store).plan(id) {
-        Ok(plan) => plan,
-        Err(e) => return writeln!(out, "rewind failed: {e}"),
-    };
-    if plan.is_empty() {
+    if turn.files.is_empty() {
         return writeln!(
             out,
-            "rewind: turn {id} and the later ones touched no files, so there is nothing to restore"
+            "rewind: turn {id} touched no files, so there is nothing to restore"
         );
     }
     loop {
-        let question = format!("{}? [y/N], d = show the diff: ", restore_question(turn, &plan));
+        let question = format!("Restore {} files? [y/N], d = show the diff: ", turn.files.len());
         match prompter.ask(&question).await.as_deref().map(str::trim) {
-            Some("d" | "D") => show_diffs(rewind, &plan, out)?,
+            Some("d" | "D") => show_diffs(rewind, turn, out)?,
             Some("y" | "Y" | "yes") => break,
             _ => return cancelled(out),
         }
@@ -201,19 +182,9 @@ fn list_turns(turns: &[TurnInfo], out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Prints the diff of every file of `turn` against its state now.
-/// What the restore to before `turn` does, for its question: a restore takes the later turns back too.
-pub(crate) fn restore_question(turn: &TurnInfo, plan: &[(String, u64)]) -> String {
-    let later = plan.iter().filter(|(file, _)| !turn.files.contains(file)).count();
-    if later == 0 {
-        format!("Restore {} files", plan.len())
-    } else {
-        format!("Restore {} files, {later} of them of later turns", plan.len())
-    }
-}
-
-fn show_diffs(rewind: &Rewind, plan: &[(String, u64)], out: &mut impl Write) -> io::Result<()> {
-    for (file, turn) in plan {
-        let diff = lock(&rewind.store).diff(*turn, file);
+fn show_diffs(rewind: &Rewind, turn: &TurnInfo, out: &mut impl Write) -> io::Result<()> {
+    for file in &turn.files {
+        let diff = lock(&rewind.store).diff(turn.id, file);
         match diff {
             Ok(text) if text.is_empty() => writeln!(out, "{file}: no change since the turn")?,
             Ok(text) => {
@@ -407,13 +378,10 @@ mod tests {
         rewind.begin_turn("second").unwrap();
         edit(&rewind, &work, "a.txt", "three\n");
         rewind.finish_turn().unwrap();
-        rewind.begin_turn("third").unwrap();
-        edit(&rewind, &work, "a.txt", "four\n");
-        rewind.finish_turn().unwrap();
         let (_, _) = run(Some(&rewind), &["2", "y"]).await;
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "two\n");
         let turns = rewind.store.lock().unwrap().list();
-        assert_eq!(turns.len(), 1, "the third turn is dropped with the second");
+        assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].prompt, "first");
     }
 

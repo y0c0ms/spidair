@@ -1,8 +1,6 @@
 //! The headless Chrome behind the pool: launch with its own profile, consent cookie, tab setup, close.
 
-use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chromiumoxide::cdp::browser_protocol::network::{
@@ -13,7 +11,6 @@ use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures::StreamExt as _;
-use spidair_proctree::ProcessTree;
 use tokio::task::JoinHandle;
 
 use crate::SearchError;
@@ -70,97 +67,18 @@ const CLIPBOARD_HOOK: &str = r"(() => {
 pub(crate) struct Session {
     browser: Browser,
     handler: JoinHandle<()>,
-    _profile: ProfileLease,
     user_agent: String,
-    /// Browser process id (for RSS measurements). Taken when the browser is ended, so an ended session has none.
+    /// Browser process id (for RSS measurements).
     pub(crate) pid: Option<u32>,
-}
-
-/// The browsers this process runs, by root pid, each with the [`ProcessTree`] that ends its processes: on Windows a Job
-/// Object, which reaches helpers that outlive the root. [`stop_all`] ends them when the engine exits, whatever mode it
-/// runs in and whether or not the pool's owner got to shut its pool down.
-static RUNNING: Mutex<Vec<(u32, ProcessTree)>> = Mutex::new(Vec::new());
-
-fn track(pid: u32, tree: ProcessTree) {
-    RUNNING.lock().unwrap_or_else(PoisonError::into_inner).push((pid, tree));
-}
-
-/// Forgets the browser whose root is `pid`, returning its process tree (`None` when it is not tracked).
-fn untrack(pid: u32) -> Option<ProcessTree> {
-    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = running.iter().position(|(root, _)| *root == pid)?;
-    Some(running.swap_remove(at).1)
-}
-
-/// Ends every browser this process still runs, with all of its processes. Synchronous: it is called as the engine
-/// exits, which runs no destructors, so a pool that was never dropped is ended here.
-pub(crate) fn stop_all() {
-    let roots: Vec<u32> = RUNNING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .map(|(pid, _)| *pid)
-        .collect();
-    for pid in roots {
-        stop_root(pid);
-    }
-}
-
-/// Ends the browser whose root is `pid`, with all of its processes, and forgets it.
-pub(crate) fn stop_root(pid: u32) {
-    let tree = untrack(pid);
-    spidair_proctree::kill(&spidair_proctree::tree_pids(pid));
-    if let Some(tree) = tree {
-        tree.kill();
-    }
-}
-
-/// A profile directory for one browser: `profile`, or a temporary one when another process holds it.
-#[derive(Debug)]
-struct ProfileLease {
-    path: std::path::PathBuf,
-    _lock: Option<File>,
-    _temp: Option<tempfile::TempDir>,
-}
-
-/// Takes the profile lock (`.spidair-profile.lock` in the profile dir) or a temporary profile beside it.
-fn lease_profile(profile: &Path) -> std::io::Result<ProfileLease> {
-    std::fs::create_dir_all(profile)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(profile.join(".spidair-profile.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {
-            return Ok(ProfileLease {
-                path: profile.to_path_buf(),
-                _lock: Some(lock),
-                _temp: None,
-            });
-        }
-        // Another browser has it, which is what the temporary one is for.
-        Err(TryLockError::WouldBlock) => {}
-        Err(TryLockError::Error(e)) => spidair_types::log_line(&format!(
-            "the browser profile {} cannot be locked ({e}): a temporary one is used, without its cookies",
-            profile.display()
-        )),
-    }
-    let temp = tempfile::tempdir()?;
-    Ok(ProfileLease {
-        path: temp.path().to_path_buf(),
-        _lock: None,
-        _temp: Some(temp),
-    })
 }
 
 /// Launches `exe` headless on `profile` and sets Google's consent cookie.
 pub(crate) async fn launch(exe: &Path, profile: &Path, launch_timeout: Duration) -> Result<Session, SearchError> {
     let unavailable = |e: &dyn std::fmt::Display| SearchError::Unavailable(format!("browser {}: {e}", exe.display()));
-    let lease = lease_profile(profile).map_err(|e| unavailable(&e))?;
+    std::fs::create_dir_all(profile).map_err(|e| unavailable(&e))?;
     let builder = BrowserConfig::builder()
         .chrome_executable(exe)
-        .user_data_dir(&lease.path)
+        .user_data_dir(profile)
         .new_headless_mode()
         .disable_default_args()
         .args(FLAGS)
@@ -180,14 +98,9 @@ pub(crate) async fn launch(exe: &Path, profile: &Path, launch_timeout: Duration)
     // The handler only yields errors for a broken connection.
     let handler = tokio::spawn(async move { while let Some(Ok(())) = handler.next().await {} });
     let pid = browser.get_mut_child().and_then(|c| c.as_mut_inner().id());
-    // Before any await: the Job Object takes the browser before its helpers start (Windows; a no-op on Unix).
-    if let Some(pid) = pid {
-        track(pid, ProcessTree::assign(Some(pid)));
-    }
     let mut session = Session {
         browser,
         handler,
-        _profile: lease,
         user_agent: String::new(),
         pid,
     };
@@ -249,10 +162,8 @@ impl Session {
         self.browser.pages().await.map_or(0, |pages| pages.len())
     }
 
-    /// Closes the browser: asks it to exit, then ends whatever of its tree is still running. The tree is read before
-    /// the exit, because a helper whose browser has exited is no longer under its pid.
+    /// Closes the browser (and kills it if it does not exit).
     pub(crate) async fn close(mut self) {
-        let tree = self.pid.map(spidair_proctree::tree_pids).unwrap_or_default();
         if !matches!(
             tokio::time::timeout(Duration::from_secs(3), self.browser.close()).await,
             Ok(Ok(_))
@@ -261,36 +172,5 @@ impl Session {
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), self.browser.wait()).await;
         self.handler.abort();
-        self.end_tree(&tree);
-    }
-
-    /// Forgets this browser and ends the processes `tree` names, then its process tree (Windows: its Job Object, which
-    /// ends the helpers that outlived the root).
-    fn end_tree(&mut self, tree: &[u32]) {
-        spidair_proctree::kill(tree);
-        if let Some(process_tree) = self.pid.take().and_then(untrack) {
-            process_tree.kill();
-        }
-    }
-}
-
-impl Drop for Session {
-    /// A session dropped without [`Session::close`] (its pool went away) ends its tree too.
-    fn drop(&mut self) {
-        let tree = self.pid.map(spidair_proctree::tree_pids).unwrap_or_default();
-        self.end_tree(&tree);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_held_profile_gives_the_next_browser_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = super::lease_profile(dir.path()).unwrap();
-        assert_eq!(first.path, dir.path());
-        assert_ne!(super::lease_profile(dir.path()).unwrap().path, dir.path());
-        drop(first);
-        assert_eq!(super::lease_profile(dir.path()).unwrap().path, dir.path());
     }
 }

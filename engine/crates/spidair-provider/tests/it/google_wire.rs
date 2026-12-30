@@ -291,41 +291,13 @@ async fn a_function_response_does_not_join_a_user_text_message() {
     .await;
     let m = gemini(&mock.url, "gemini-3-flash-preview");
     let mut req = request(&m);
-    // Two panes: the other pane's user text closed the call, and this pane's result comes after it.
-    req.messages
-        .push(calls_turn(&m, vec![ToolCall::new("c9", "read", json!({}))]).into());
-    req.messages.push(UserMessage::new("from the other pane").into());
-    req.messages
-        .push(result("c9", "read", vec![ContentBlock::text("late")]).into());
-    collect(provider(&m).as_ref(), req).await;
-    let contents = mock.seen()[0].body["contents"].clone();
-    assert_eq!(contents.as_array().unwrap().len(), 4, "{contents}");
-    assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "c9");
-    assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 1, "{contents}");
-    assert_eq!(
-        contents[3],
-        json!({"role": "user", "parts": [{"text": "from the other pane"}]})
-    );
-}
-
-#[tokio::test]
-async fn a_result_without_its_call_is_sent_as_user_text_not_as_a_function_response() {
-    let mock = Mock::start(vec![Reply::Sse(vec![
-        chunk(&json!([{"text": "x"}])),
-        finish("STOP", &usage()),
-    ])])
-    .await;
-    let m = gemini(&mock.url, "gemini-3-flash-preview");
-    let mut req = request(&m);
     req.messages
         .push(result("c9", "read", vec![ContentBlock::text("late")]).into());
     collect(provider(&m).as_ref(), req).await;
     let contents = mock.seen()[0].body["contents"].clone();
     assert_eq!(contents.as_array().unwrap().len(), 2, "{contents}");
     assert_eq!(contents[0], json!({"role": "user", "parts": [{"text": "hi"}]}));
-    assert_eq!(contents[1]["role"], "user");
-    assert!(!contents.to_string().contains("functionResponse"), "{contents}");
-    assert!(contents[1].to_string().contains("late"), "{contents}");
+    assert_eq!(contents[1]["parts"][0]["functionResponse"]["id"], "c9");
 }
 
 #[tokio::test]
@@ -359,71 +331,6 @@ async fn an_image_result_is_nested_only_from_gemini_three_and_only_otherwise_get
             "{id} image={image}: {contents}"
         );
     }
-}
-
-/// Two `read` calls of one turn, the first of an image: the second answer started a turn of its own behind the image.
-#[tokio::test]
-async fn an_image_among_parallel_results_does_not_split_the_answers() {
-    let mock = Mock::start(vec![Reply::Sse(vec![
-        chunk(&json!([{"text": "x"}])),
-        finish("STOP", &usage()),
-    ])])
-    .await;
-    let m = gemini(&mock.url, "gemini-2.5-flash");
-    let mut req = request(&m);
-    let calls = ["c1", "c2", "c3"].map(|id| ToolCall::new(id, "read", json!({})));
-    req.messages.push(calls_turn(&m, calls.to_vec()).into());
-    let image = || vec![ContentBlock::image("R0lG", "image/gif")];
-    req.messages.push(result("c1", "read", image()).into());
-    req.messages
-        .push(result("c2", "read", vec![ContentBlock::text("ok")]).into());
-    req.messages.push(result("c3", "read", image()).into());
-    collect(provider(&m).as_ref(), req).await;
-    let contents = mock.seen()[0].body["contents"].clone();
-    let turns = contents.as_array().unwrap();
-    assert_eq!(turns.len(), 4, "prompt, calls, answers, images: {contents}");
-    let answers = turns[2]["parts"].as_array().unwrap();
-    assert_eq!(
-        answers.iter().filter(|p| p.get("functionResponse").is_some()).count(),
-        3,
-        "{contents}"
-    );
-    assert_eq!(
-        turns[3]["parts"].as_array().unwrap().len(),
-        3,
-        "the text and two images: {contents}"
-    );
-}
-
-#[tokio::test]
-async fn the_image_turn_of_a_gemini_two_result_holds_no_function_response() {
-    // Two calls of one turn; the first result is an image, which Gemini 2.5 takes only in a user turn of its own.
-    let mock = Mock::start(vec![Reply::Sse(vec![
-        chunk(&json!([{"text": "x"}])),
-        finish("STOP", &usage()),
-    ])])
-    .await;
-    let m = gemini(&mock.url, "gemini-2.5-flash");
-    let mut req = request(&m);
-    let calls = ["c1", "c2"].map(|id| ToolCall::new(id, "read", json!({})));
-    req.messages.push(calls_turn(&m, calls.into()).into());
-    req.messages
-        .push(result("c1", "read", vec![ContentBlock::image("R0lG", "image/gif")]).into());
-    req.messages
-        .push(result("c2", "read", vec![ContentBlock::text("ok")]).into());
-    collect(provider(&m).as_ref(), req).await;
-    let contents = mock.seen()[0].body["contents"].clone();
-    let turns = contents.as_array().unwrap();
-    let responses: Vec<usize> = turns
-        .iter()
-        .map(|turn| {
-            let parts = turn["parts"].as_array().unwrap();
-            let count = parts.iter().filter(|p| p.get("functionResponse").is_some()).count();
-            assert!(count == 0 || count == parts.len(), "a mixed turn: {turn}");
-            count
-        })
-        .collect();
-    assert_eq!(responses.iter().sum::<usize>(), 2, "both results are sent: {contents}");
 }
 
 #[tokio::test]

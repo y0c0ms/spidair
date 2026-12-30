@@ -2,7 +2,6 @@
 //! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
 
 mod budget;
-mod children;
 mod hook;
 mod limits;
 mod meter;

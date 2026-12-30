@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::Auth;
 use crate::cache::Control;
 use crate::convert::{
-    MIN_ANSWER_TOKENS, clamp_level, compat_bool, compat_str, mapped_level, output_limit, parse_arguments, safe_id,
+    MIN_ANSWER_TOKENS, clamp_level, clamp_to_context, compat_bool, compat_str, mapped_level, parse_arguments, safe_id,
     short_hash, thinking_budget,
 };
 use crate::http::{Cx, Handler, HttpRequest};
@@ -49,7 +49,7 @@ pub(crate) struct OpenAi {
 impl Provider for OpenAi {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
         let built = build(&req, &self.auth, self.long_cache, &self.cache);
-        crate::http::start(&self.client, built, req.model, req.longest_wait, cancel)
+        crate::http::start(&self.client, built, req.model, cancel)
     }
 }
 
@@ -226,7 +226,7 @@ fn build(
     if c.store {
         body.insert("store".into(), json!(false));
     }
-    let max = output_limit(req, req.max_tokens.unwrap_or(model.max_tokens))?;
+    let max = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens));
     body.insert(c.max_tokens_field.clone(), json!(max));
     if let Some(t) = req.temperature {
         body.insert("temperature".into(), json!(t));
@@ -262,8 +262,8 @@ fn request(req: &StreamRequest, c: &Compat, auth: &Auth, body: &Value) -> spidai
             headers.extend([("x-client-request-id", session), ("x-session-affinity", session)]);
         }
     }
-    if c.opencode_session {
-        headers.extend(crate::opencode_headers(model, req));
+    if let Some(session) = req.session_id.as_deref().filter(|_| c.opencode_session) {
+        headers.push(("x-opencode-session", session));
     }
     headers.extend(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let bearer = format!("Bearer {}", auth.parts().0);
@@ -274,7 +274,7 @@ fn request(req: &StreamRequest, c: &Compat, auth: &Auth, body: &Value) -> spidai
 /// Pi's `resolveJsonSchemaStrictSampling` (constrained-sampling.js:198) and `getJsonSchemaToolParameters` for one
 /// `OpenAI` tool, `supports` being `compat.supportsStrictMode`. Returns the parameters to send and whether the tool is
 /// strict. No extra keyword check: Pi passes none for `OpenAI`. A tool without constrained sampling is non-strict.
-pub(crate) fn strict_parameters(tool: &ToolDef, supports: bool) -> spidair_types::Result<(Value, bool)> {
+fn strict_parameters(tool: &ToolDef, supports: bool) -> spidair_types::Result<(Value, bool)> {
     let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling else {
         return Ok((tool.parameters.clone(), false));
     };
@@ -439,7 +439,6 @@ fn reasoning(req: &StreamRequest, c: &Compat, body: &mut Map<String, Value>) {
 }
 
 /// An open block, by content index.
-#[derive(Clone)]
 enum Block {
     Text,
     /// Thinking, with the field the reasoning came in.
@@ -447,7 +446,6 @@ enum Block {
     Tool(Tool),
 }
 
-#[derive(Clone)]
 struct Tool {
     stream_index: Option<u64>,
     id: String,
@@ -456,7 +454,6 @@ struct Tool {
 }
 
 /// Turns chat completion chunks into assistant events.
-#[derive(Clone)]
 pub(crate) struct Stream {
     model_id: String,
     needs_finish_reason: bool,
@@ -686,8 +683,7 @@ impl Handler for Stream {
                 },
                 Block::Tool(t) => {
                     let (arguments, error) = parse_arguments(&t.args);
-                    let id = id_or_new(t.id, &t.name);
-                    let mut tool_call = ToolCall::new(id, t.name, arguments);
+                    let mut tool_call = ToolCall::new(t.id, t.name, arguments);
                     tool_call.arguments_error = error;
                     AssistantEvent::ToolCallEnd {
                         content_index,
@@ -712,19 +708,9 @@ impl Handler for Stream {
     }
 }
 
-/// The id of a streamed call. A server that sends none: the call gets one, or every such call and its result are one.
-fn id_or_new(id: String, name: &str) -> String {
-    if id.is_empty() {
-        spidair_types::ids::new_tool_call_id(name)
-    } else {
-        id
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recorded;
     use spidair_types::{AssistantMessage, ContentBlock, ToolResultMessage};
     use spidair_types::{InputModality, Model, Secret, ThinkingContent, ToolDef, UserMessage};
 
@@ -739,25 +725,6 @@ mod tests {
             max_tokens: 16_384,
             ..Model::default()
         }
-    }
-
-    #[test]
-    fn a_level_change_moves_only_reasoning_effort() {
-        // No cache-safe switch here: a level that reaches the wire is another `reasoning_effort`, and nothing else moves.
-        let model = model();
-        let mut req = StreamRequest::new(model.clone());
-        req.system_prompt = "be brief".into();
-        req.thinking = ThinkingLevel::High;
-        req.messages = recorded::thinking_history(&model);
-        let (mut previous, _) = body(&req);
-        req.messages.push(recorded::answer(&model, "six"));
-        req.messages.push(recorded::changed_turn("then 4 + 4?"));
-        req.thinking = ThinkingLevel::Low;
-        let (next, _) = body(&req);
-        assert_eq!(previous["reasoning_effort"], "high");
-        assert_eq!(next["reasoning_effort"], "low");
-        previous["reasoning_effort"] = json!("low");
-        recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
     }
 
     fn body(req: &StreamRequest) -> (Value, HttpRequest) {
@@ -779,8 +746,6 @@ mod tests {
                 anchor: None,
                 names: vec!["find".into()],
             }],
-            generation: 0,
-            part_of: Vec::new(),
         });
         assert_eq!(body(&req).0, plain, "the body is the same with the loads");
     }
@@ -834,11 +799,8 @@ mod tests {
     /// The values are stable across requests (and processes): a changing user-agent busts the server-side prompt cache.
     #[test]
     fn user_agent_is_stable_across_requests() {
-        let mut req = StreamRequest::new(model());
+        let req = StreamRequest::new(model());
         let (_, first) = body(&req);
-        req.messages = vec![UserMessage::new("hi").into()];
-        req.session_id = Some("s1".into());
-        req.thinking = ThinkingLevel::High;
         let (_, second) = body(&req);
         for name in ["user-agent", "accept-language"] {
             assert_eq!(first.headers[name], second.headers[name], "{name} is stable");
@@ -1742,20 +1704,6 @@ mod tests {
         let (_, http) = body(&req);
         assert_eq!(http.headers["session_id"], "s1");
         assert_eq!(http.headers["x-session-affinity"], "s1");
-
-        req.model.compat =
-            Some(json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openai-nosession"}));
-        let (_, http) = body(&req);
-        assert!(!http.headers.contains_key("session_id"), "the openai format only");
-        assert_eq!(http.headers["x-session-affinity"], "s1");
-        assert_eq!(http.headers["x-client-request-id"], "s1");
-
-        req.model.compat = Some(json!({"sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter"}));
-        let (_, http) = body(&req);
-        assert_eq!(http.headers["x-session-id"], "s1");
-        for other in ["session_id", "x-session-affinity", "x-client-request-id"] {
-            assert!(!http.headers.contains_key(other), "{other}");
-        }
     }
 
     #[test]
@@ -1896,25 +1844,6 @@ mod tests {
         let calls: Vec<&ToolCall> = msg.tool_calls().collect();
         assert_eq!(calls.len(), 1);
         assert_eq!((calls[0].id.as_str(), &calls[0].arguments), ("c1", &json!({"p": 1})));
-    }
-
-    /// A server that never sends an id: each call still has one of its own, so each result finds its call.
-    #[test]
-    fn calls_of_a_server_without_ids_get_ids_of_their_own() {
-        let (_, msg) = streamed(
-            &model(),
-            false,
-            &[json!({"choices": [{"delta": {"tool_calls": [
-                {"index": 0, "function": {"name": "read", "arguments": "{}"}},
-                {"index": 1, "function": {"name": "read", "arguments": "{}"}},
-            ]}}]})],
-        );
-        let ids: Vec<&str> = msg.tool_calls().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids.len(), 2);
-        assert!(
-            ids.iter().all(|id| id.starts_with("read_")) && ids[0] != ids[1],
-            "{ids:?}"
-        );
     }
 
     #[test]

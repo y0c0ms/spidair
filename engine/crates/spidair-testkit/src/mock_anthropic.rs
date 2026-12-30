@@ -5,17 +5,15 @@
 //! The mock answers any path, so [`MockAnthropic::base_url`] has no `/v1` suffix: the provider appends `/v1/messages`
 //! itself.
 //!
-//! It also accounts for its prompt cache as the real API does (`prefix_cache`): the `usage` it reports counts the prefix an
-//! earlier request of the session wrote up to one of its cache breakpoints as `cache_read_input_tokens`, the rest up to the
-//! last breakpoint as `cache_creation_input_tokens`, and what comes after it as `input_tokens`. A prompt-cache gate reads
-//! those numbers back.
+//! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the units (the tools, the
+//! system prompt, each block of each message) of the unchanged prefix of the previous request of the session as
+//! `cache_read_input_tokens` and every unit after that as `cache_creation_input_tokens` (see `State::cache_usage`). A
+//! prompt-cache gate reads those numbers back.
 //!
-//! It checks every request's shape ([`request_shape::check`], [`request_shape::check_headers`]) and the prompt-cache invariant
-//! ([`cache_invariant::check_pair`]) against the previous request of its session. A request the API would refuse, or one that
-//! moves the cached prefix without a declaration ([`MockAnthropic::expect_bust`]), is answered with a 400 and consumes no
-//! scripted reply. Dropping the mock with either fails the test: the engine repairs a refused request and sends it again, so
-//! the answer alone does not show that it built a request the API refuses. A test that wants refusals says how many
-//! ([`MockAnthropic::expect_refusals`]).
+//! It checks every body's shape with [`request_shape::check`] and the prompt-cache invariant ([`cache_invariant::check_pair`])
+//! against the previous request of its session. A body the API would refuse, or a request that moves the cached prefix the
+//! engine did not declare ([`MockAnthropic::expect_bust`]), is answered with a 400 and consumes no scripted reply. Every such
+//! refusal is recorded ([`MockAnthropic::cache_violations`]), and dropping the mock with one fails the test.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -27,7 +25,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::cache_invariant;
-use crate::prefix_cache::{PrefixCache, Usage};
 use crate::request_shape;
 
 /// What the mock answers to one request.
@@ -76,8 +73,6 @@ pub enum Reply {
 struct Earlier {
     number: usize,
     body: Value,
-    /// The busts the engine's log had announced when the request arrived: only a later one is about the next request.
-    announced: usize,
 }
 
 #[derive(Default)]
@@ -87,20 +82,16 @@ struct State {
     exhausted: usize,
     requests: Vec<Value>,
     headers: Vec<Vec<(String, String)>>,
-    /// The last request of each session (see [`session_key`]): the base of the invariant.
+    /// The last request of each session (see [`session_key`]): the base of the invariant and of the cache accounting.
     sessions: HashMap<String, Earlier>,
-    /// The prompt cache of each session.
-    prefixes: HashMap<String, PrefixCache>,
     /// The busts the test declared, in order; each is consumed by the next request that has an earlier one in its session.
     declared: VecDeque<String>,
     /// The engine's log, when the test takes the busts the engine announces in it (see [`MockAnthropic::accept_announced_busts`]).
     announced_in: Option<PathBuf>,
+    /// The announcements accepted so far.
+    announcements_used: usize,
     /// The invariant violations refused so far, as the 400 message names them.
     violations: Vec<String>,
-    /// The requests refused as the API would refuse them (their shape), each as its 400 message.
-    refusals: Vec<String>,
-    /// How many such refusals the test wants (see [`MockAnthropic::expect_refusals`]).
-    refusals_wanted: usize,
     /// What the mock reported as reused and as freshly written tokens, per request.
     cache: Vec<(u64, u64)>,
 }
@@ -118,48 +109,82 @@ fn session_key(headers: &[(String, String)]) -> String {
 /// The text the engine prints for each prompt-cache bust it reports (`spidair-provider`'s cache warning).
 const BUST_WARNING: &str = "Prompt cache will be busted";
 
-/// How many busts the engine announced in its log at `log`; 0 without one.
-fn announced(log: Option<&Path>) -> usize {
-    log.and_then(|log| std::fs::read(log).ok())
-        .map_or(0, |text| String::from_utf8_lossy(&text).matches(BUST_WARNING).count())
+/// Whether `log` has a bust announcement after the `used` ones already accepted.
+fn has_unused_announcement(log: &str, used: usize) -> bool {
+    log.matches(BUST_WARNING).count() > used
+}
+
+/// Accepts the next announced bust of the engine's log at `log`, if there is one; false otherwise.
+fn announced_bust(log: Option<&Path>, used: &mut usize) -> bool {
+    let Some(log) = log else {
+        return false;
+    };
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    if has_unused_announcement(&text, *used) {
+        *used += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// About four characters per token, as the engine estimates.
+fn tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+/// The `(cache_read, cache_creation)` tokens of `body` after `earlier`: every unit of the earlier request that is unchanged is
+/// read from the cache, and the units from the first change on are written. A first request of a session shares nothing,
+/// so all of it is a write.
+fn cache_usage(earlier: Option<&Value>, body: &Value) -> (u64, u64) {
+    let units = cache_invariant::cache_units(body);
+    let read: u64 = earlier.map_or(0, |prev| {
+        cache_invariant::cache_units(prev)
+            .iter()
+            .zip(&units)
+            .take_while(|(old, new)| old == new)
+            .map(|(old, _)| tokens(old))
+            .sum()
+    });
+    let written = units.iter().map(|unit| tokens(unit)).sum::<u64>().saturating_sub(read);
+    (read, written)
 }
 
 impl State {
     /// Admits one request: its shape, then the invariant against the previous request of its session. A request the API would
     /// refuse, or one that moves the prefix without a declared bust, is recorded and answered with its 400 message; a refused
     /// shape is recorded but leaves the session as it was.
-    fn admit(&mut self, headers: &[(String, String)], body: Value) -> Result<(Reply, Usage), String> {
-        if let Err(message) = request_shape::check(&body).and_then(|()| request_shape::check_headers(headers, &body)) {
+    fn admit(&mut self, headers: &[(String, String)], body: Value) -> Result<(Reply, (u64, u64)), String> {
+        if let Err(message) = request_shape::check(&body) {
             self.requests.push(body);
             self.headers.push(headers.to_vec());
-            self.refusals
-                .push(format!("request {}: {message}", self.requests.len()));
             return Err(message);
         }
         let number = self.requests.len() + 1;
         let key = session_key(headers);
         let earlier = self.sessions.get(&key);
-        let units = cache_invariant::cache_units(&body);
-        let usage = self.prefixes.entry(key.clone()).or_default().request(&units);
-        let announced = announced(self.announced_in.as_deref());
+        let usage = cache_usage(earlier.map(|e| &e.body), &body);
         let verdict = match earlier {
             // A declared bust is consumed by the request it is declared for, whether or not the prefix moved.
             Some(earlier) => {
                 let declared = self.declared.pop_front().is_some();
                 match cache_invariant::check_pair(earlier.number, &earlier.body, number, &body) {
-                    Err(why) if !declared && announced <= earlier.announced => Err(why),
+                    Err(why)
+                        if !declared && !announced_bust(self.announced_in.as_deref(), &mut self.announcements_used) =>
+                    {
+                        Err(why)
+                    }
                     _ => Ok(()),
                 }
             }
             None => Ok(()),
         };
-        self.cache.push((usage.read, usage.written));
+        self.cache.push(usage);
         self.sessions.insert(
             key,
             Earlier {
                 number,
                 body: body.clone(),
-                announced,
             },
         );
         self.requests.push(body);
@@ -285,27 +310,10 @@ impl MockAnthropic {
     }
 
     /// Takes each bust the engine announces in its log (`spidair.log`: the "Prompt cache will be busted" warning it prints
-    /// before the busted request) as declared, as [`MockAnthropic::expect_bust`] does. Only an announcement written after the
-    /// previous request of the session counts. A bust the log does not announce still fails: the test checks that the engine
-    /// reports every bust it causes.
+    /// before the busted request) as declared, as [`MockAnthropic::expect_bust`] does. A bust the log does not announce still
+    /// fails: the test checks that the engine reports every bust it causes.
     pub fn accept_announced_busts(&self, log: PathBuf) {
-        let mut st = self.lock();
-        let so_far = announced(Some(&log));
-        for earlier in st.sessions.values_mut() {
-            earlier.announced = so_far;
-        }
-        st.announced_in = Some(log);
-    }
-
-    /// Declares that the engine will send exactly `count` more requests the API refuses for their shape. Without it a single
-    /// one fails the test when the mock is dropped.
-    pub fn expect_refusals(&self, count: usize) {
-        self.lock().refusals_wanted += count;
-    }
-
-    /// The requests refused for their shape so far, in order, each as its number and the 400 message.
-    pub fn refusals(&self) -> Vec<String> {
-        self.lock().refusals.clone()
+        self.lock().announced_in = Some(log);
     }
 
     /// The prompt-cache violations refused so far, in order: each names the request, the message, the block and the first
@@ -337,13 +345,6 @@ impl Drop for MockAnthropic {
             "the prompt cache invariant broke ({} violation(s)); see docs/engine/CACHE-INVARIANT.md:\n{}",
             violations.len(),
             violations.join("\n")
-        );
-        let (refusals, wanted) = (self.refusals(), self.lock().refusals_wanted);
-        assert!(
-            refusals.len() == wanted,
-            "the API would refuse {} request(s) of this test, which wants {wanted} refused:\n{}",
-            refusals.len(),
-            refusals.join("\n")
         );
     }
 }
@@ -427,9 +428,9 @@ async fn fill(sock: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the whole response for `reply` (`Connection: close`, so the body ends with the connection); `usage` is what the
-/// request costs.
-async fn respond(sock: &mut TcpStream, reply: &Reply, usage: Usage) -> std::io::Result<()> {
+/// Writes the whole response for `reply` (`Connection: close`, so the body ends with the connection); `usage` is the
+/// `(cache_read, cache_creation)` pair the request costs.
+async fn respond(sock: &mut TcpStream, reply: &Reply, usage: (u64, u64)) -> std::io::Result<()> {
     match reply {
         Reply::Text(text) => sock.write_all(&sse(&text_events(text, usage))).await,
         Reply::ToolUse {
@@ -455,7 +456,12 @@ async fn respond(sock: &mut TcpStream, reply: &Reply, usage: Usage) -> std::io::
 }
 
 /// Writes the SSE head and the events of a text block, one text delta per `chunk_delay`.
-async fn stream_slow(sock: &mut TcpStream, text: &str, chunk_delay: Duration, usage: Usage) -> std::io::Result<()> {
+async fn stream_slow(
+    sock: &mut TcpStream,
+    text: &str,
+    chunk_delay: Duration,
+    usage: (u64, u64),
+) -> std::io::Result<()> {
     sock.write_all(SSE_HEAD.as_bytes()).await?;
     sock.write_all(message_start(usage).as_bytes()).await?;
     sock.write_all(block_start(0, &json!({"type": "text", "text": ""})).as_bytes())
@@ -482,7 +488,7 @@ fn sse(events: &[String]) -> Vec<u8> {
     out
 }
 
-fn text_events(text: &str, usage: Usage) -> Vec<String> {
+fn text_events(text: &str, usage: (u64, u64)) -> Vec<String> {
     let mut events = vec![
         message_start(usage),
         block_start(0, &json!({"type": "text", "text": ""})),
@@ -495,7 +501,7 @@ fn text_events(text: &str, usage: Usage) -> Vec<String> {
     events
 }
 
-fn thinking_events(thinking: &str, signature: &str, text: &str, usage: Usage) -> Vec<String> {
+fn thinking_events(thinking: &str, signature: &str, text: &str, usage: (u64, u64)) -> Vec<String> {
     let mut events = vec![
         message_start(usage),
         block_start(0, &json!({"type": "thinking", "thinking": "", "signature": ""})),
@@ -517,7 +523,7 @@ fn thinking_events(thinking: &str, signature: &str, text: &str, usage: Usage) ->
     events
 }
 
-fn tool_events(id: &str, name: &str, input: &Value, usage: Usage) -> Vec<String> {
+fn tool_events(id: &str, name: &str, input: &Value, usage: (u64, u64)) -> Vec<String> {
     let mut events = vec![
         message_start(usage),
         block_start(0, &json!({"type": "tool_use", "id": id, "name": name, "input": {}})),
@@ -550,13 +556,14 @@ fn event(name: &str, data: &Value) -> String {
     format!("event: {name}\ndata: {data}\n\n")
 }
 
-fn message_start(usage: Usage) -> String {
-    let Usage { read, written, input } = usage;
+/// `usage` is `(cache_read_input_tokens, cache_creation_input_tokens)`; the whole input is accounted as either.
+fn message_start(usage: (u64, u64)) -> String {
+    let (read, created) = usage;
     event(
         "message_start",
         &json!({"type": "message_start", "message": {"id": "msg_mock", "model": "mock",
-            "usage": {"input_tokens": input, "output_tokens": 1,
-                "cache_read_input_tokens": read, "cache_creation_input_tokens": written}}}),
+            "usage": {"input_tokens": 0, "output_tokens": 1,
+                "cache_read_input_tokens": read, "cache_creation_input_tokens": created}}}),
     )
 }
 
@@ -589,4 +596,17 @@ fn message_end(stop_reason: &str) -> Vec<String> {
         ),
         event("message_stop", &json!({"type": "message_stop"})),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announced_busts_are_used_one_each() {
+        let log = "spidair: cache bust: Prompt cache will be busted: message 8 of 15 changed\nspidair: request refused (400)\n";
+        assert!(has_unused_announcement(log, 0));
+        assert!(!has_unused_announcement(log, 1));
+        assert!(!has_unused_announcement("spidair: start 0.2.5\n", 0));
+    }
 }

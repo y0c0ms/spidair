@@ -162,8 +162,6 @@ fn draw_text_lanes(node: &Node, lanes: usize, x: u16, y: u16, buf: &mut Buffer) 
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use ratatui::buffer::Buffer;
 
     use super::*;
@@ -223,27 +221,11 @@ mod tests {
             kitty: true,
             sixel: false,
             color: true,
-            truecolor: true,
         });
         assert_eq!(trial.view.plan(), Plan::Kitty);
         let area = Rect::new(0, 0, 40, 6);
         let mut buf = Buffer::empty(area);
         trial.draw(area, 0, &mut buf);
-        // The picture is decoded off the thread: draw until it is placed.
-        let deadline = Instant::now() + Duration::from_mins(1);
-        let mut written = String::new();
-        loop {
-            written.push_str(&String::from_utf8_lossy(
-                &trial.take_pending_write().unwrap_or_default(),
-            ));
-            if written.contains("a=p,") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the picture was not placed");
-            std::thread::sleep(Duration::from_millis(2));
-            trial.draw(area, 0, &mut buf);
-        }
-        assert!(written.contains(",c=2,r=4,"), "two columns for two lanes: {written:?}");
         assert_eq!(trial.lanes, 2, "the merge takes two lanes");
         assert_eq!(buf[(2, 1)].symbol(), " ", "one space after the two lane cells");
         assert_eq!(buf[(3, 1)].symbol(), "M", "the short hash of M starts at column 3");

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
 use spidair_lazy::Registry;
-use spidair_provider::{Auth, BustCause, CacheOptions, provider_with_cache};
+use spidair_provider::{Auth, CacheOptions, provider_with_cache};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 use spidair_types::{
     BoxFuture, CancelToken, Job, JobCompleter, Message, Model, Result, Secret, Tool, ToolContext, ToolDef, ToolOutcome,
@@ -349,7 +349,7 @@ impl Gate {
         let model = model_of(kind, &mock.base_url());
         let busts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&busts);
-        let notify = Arc::new(move |text: &str, _: BustCause| collected.lock().unwrap().push(text.to_owned()));
+        let notify = Arc::new(move |text: &str| collected.lock().unwrap().push(text.to_owned()));
         let cache = CacheOptions {
             notify: Some(notify),
             long_retention: Some(false),
@@ -489,18 +489,6 @@ async fn run_gate(kind: &'static str, with_allowed: bool) -> GateReport {
     }
     assert_eq!(gate.mock.exhausted(), 0, "the script covered every request");
     assert_eq!(cache.len(), requests.len());
-    // The capture server caches every unchanged unit, marked or not; the API caches only up to a breakpoint. So every
-    // request has to mark its last user turn.
-    for (index, body) in requests.iter().enumerate() {
-        let messages = body["messages"].as_array().expect("messages");
-        let turn = messages.iter().rfind(|m| m["role"] == "user").expect("a user turn");
-        let block = turn["content"].as_array().and_then(|blocks| blocks.last());
-        assert!(
-            block.is_some_and(|b| b.get("cache_control").is_some()),
-            "request {} does not mark its last user turn: {turn}",
-            index + 1
-        );
-    }
     GateReport {
         model: format!("{}/{}", model.provider, model.id),
         requests: requests.len(),

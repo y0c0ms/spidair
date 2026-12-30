@@ -43,17 +43,6 @@ impl Target {
 pub(super) struct Find {
     pub(super) bar: Bar,
     pub(super) target: Target,
-    /// A search that has to read the stored history first, and whether a frame has said so yet.
-    reading: Option<Reading>,
-}
-
-/// Where a search is that waits for the stored history (see [`App::read_for_find`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    /// Asked: no frame shows that it is reading yet.
-    Asked,
-    /// The bar says it is reading: the next tick reads and searches.
-    Shown,
 }
 
 impl App {
@@ -69,7 +58,6 @@ impl App {
         self.find = Some(Find {
             bar: Bar::new(),
             target,
-            reading: None,
         });
         self.dirty = true;
     }
@@ -118,22 +106,9 @@ impl App {
         true
     }
 
-    /// Pasted text while the bar has the keys: into the query at its caret, on one line.
-    pub(super) fn find_paste(&mut self, text: &str, now: Instant) {
-        let line = crate::text::one_line(text);
-        let insert = |bar: &mut Bar| {
-            for c in line.chars() {
-                bar.type_char(c);
-            }
-            !line.is_empty()
-        };
-        self.find_edit(insert, now);
-        self.dirty = true;
-    }
-
     /// Runs a key's `edit` on the query, and hands the searched view the query again when the text changed (a caret
     /// move does not search again).
-    pub(super) fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {
+    fn find_edit(&mut self, edit: impl FnOnce(&mut Bar) -> bool, now: Instant) {
         if !self.find.as_mut().is_some_and(|find| edit(&mut find.bar)) {
             return;
         }
@@ -142,52 +117,9 @@ impl App {
         };
         let (target, query) = (find.target, find.bar.text().to_owned());
         match target {
-            // Reading a long session takes a moment on this thread: a frame says so first.
-            Target::Transcript if !query.is_empty() && self.shown_transcript_mut().has_stored_history() => {
-                if let Some(find) = self.find.as_mut() {
-                    find.reading.get_or_insert(Reading::Asked);
-                    find.bar.set_reading(true);
-                }
-            }
-            Target::Transcript => {
-                if let Some(find) = self.find.as_mut() {
-                    find.reading = None;
-                    find.bar.set_reading(false);
-                }
-                self.shown_transcript_mut().find(&query, now);
-            }
+            Target::Transcript => self.shown_transcript_mut().find(&query, now),
             Target::Edit => self.edit.find(&query),
         }
-    }
-
-    /// A frame was drawn: a search that waits to read the stored history has said so (or the screen is too small to say
-    /// anything) and may read now.
-    pub(super) fn find_drawn(&mut self) {
-        if let Some(reading) = self.find.as_mut().and_then(|find| find.reading.as_mut()) {
-            *reading = Reading::Shown;
-        }
-    }
-
-    /// Whether a search has said it is reading the stored history and can do so now.
-    pub(super) fn find_read_due(&self) -> bool {
-        self.find
-            .as_ref()
-            .is_some_and(|find| find.reading == Some(Reading::Shown))
-    }
-
-    /// Reads the stored history and searches it, once a frame has said so. True when it did.
-    pub(super) fn read_for_find(&mut self, now: Instant) -> bool {
-        if !self.find_read_due() {
-            return false;
-        }
-        let Some(find) = self.find.as_mut() else {
-            return false;
-        };
-        find.reading = None;
-        find.bar.set_reading(false);
-        let query = find.bar.text().to_owned();
-        self.shown_transcript_mut().find(&query, now);
-        true
     }
 
     /// The next (`forward`) or previous match of the searched view, wrapping.

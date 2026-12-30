@@ -1,359 +1,63 @@
-//! The rows of the Settings tab: the Session rows (the model, the thinking level and the cache lifetime of this session,
-//! kept on the session file, and the Restart and update-check actions) first, then the Harness rows: the appearance (theme and
-//! glyph tier), one source per owner of settings.json keys, the web search providers of `web-search.json`, and the rows
-//! the enabled extensions declare (see `spidair_extmgr::declared_rows`). The rows are built on the page model of
+//! The rows of `/settings`: one source per owner of settings.json keys, built on the page model of
 //! [`spidair_tui::settings`]. Each source reads its keys the way the engine reads them, shows the value the engine uses
-//! when a key is absent (or invalid), and names where a change is saved. The tab lists the rows; the host saves a change
-//! with [`crate::cmd_io::save_setting`], [`spidair_search::set_provider_enabled`] or the session.
+//! when a key is absent (or invalid), and names where a change is saved. The panel lists the rows; the host saves a
+//! change with [`crate::cmd_io::save_setting`] or [`spidair_search::set_provider_enabled`].
 //!
 //! The web search providers are the one group read from `web-search.json`, the file both engines route through, so a
 //! change is saved there and not in settings.json. The subagent limits and the skill injection are read from other
-//! files, and the status line's other keys are not wired: none of them has a row. The secret guard's row is added by the
-//! host (`guard_settings::row`), which knows the folder it is judged in.
+//! files, and the secret guard and the status line are not wired: none of them has a row.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
+use spidair::config::DEFAULT_THINKING_LEVEL;
 use spidair_approve::Mode;
-use spidair_brief::brief_enabled;
-use spidair_extmgr::{
-    DeclaredKind, DeclaredRow, ExtConfig, ExtState, builtin_manifests, declared_rows, discover_user, resolve,
-};
 use spidair_search::{PARALLEL_WARNING, Provider, WebSearchSettings};
-use spidair_tui::panel::side::jobs::shell_detect::{SystemHost, detected};
 use spidair_tui::paste_file::DEFAULT_MIN_LINES;
-use spidair_tui::prompt_frame::icons::IconMode;
-use spidair_tui::settings::{
-    Button, Registry, RowKind, SaveKey, Section, SessionKey, SettingRow, Tone, number_value, pins,
-};
-use spidair_types::{LONGEST_WAIT_HOURS, ThinkingLevel};
+use spidair_tui::settings::{Registry, RowKind, SaveKey, SettingRow, number_value};
+use spidair_types::ThinkingLevel;
 
 use crate::cmd_io;
-use crate::ext_cli::{host_version, scanned_id};
-
-/// The values of the session the Session rows show: the model in use, the thinking level in use with the levels its
-/// model supports, and the session's own prompt-cache choice (`None`: the harness value applies).
-pub(crate) struct SessionValues {
-    /// The model in use, as `provider/id`.
-    pub(crate) model: String,
-    /// The thinking level in use.
-    pub(crate) thinking: ThinkingLevel,
-    /// The levels the model supports, lowest first.
-    pub(crate) levels: Vec<ThinkingLevel>,
-    /// The session's cache lifetime: `Some(true)` for 1 h, `Some(false)` for 5 min, `None` when it has none.
-    pub(crate) cache_long: Option<bool>,
-}
 
 /// The owners, in the panel's order: each group is listed where its first owner is.
 pub(crate) fn registry() -> Registry {
     let mut registry = Registry::default();
     registry.register("tui", view);
+    registry.register("thinking", model);
     registry.register("brief", prompt);
-    registry.register("retry", usage_limits);
     registry.register("panel", side_panel);
     registry.register("paste-file", paste_file);
     registry.register("approval", approval);
     registry.register("cache-control", cache);
-    registry.register("voice", crate::settings_voice::rows);
     registry
 }
 
-/// The rows of the Settings tab for the agent dir and `session`: the Session rows, then the appearance rows (theme and
-/// glyph tier), then those of settings.json (a missing or unreadable file gives the defaults), then the web search
-/// providers of `web-search.json`, then the rows of the enabled extensions, each put after the last row of its group.
-pub(crate) fn for_agent_dir(
-    agent_dir: &Path,
-    extensions: &Path,
-    session: &SessionValues,
-    icons: IconMode,
-) -> Vec<SettingRow> {
+/// The rows for the agent dir: those of settings.json (a missing or unreadable file gives the defaults), then the web
+/// search providers of `web-search.json`.
+pub(crate) fn for_agent_dir(agent_dir: &Path) -> Vec<SettingRow> {
     let settings = cmd_io::read_settings(&agent_dir.join("settings.json")).unwrap_or_else(|_| json!({}));
-    let mut rows = session_rows(&settings, session);
-    rows.extend(appearance_rows(&settings, agent_dir, icons));
-    rows.extend(registry().rows(&settings));
-    rows.extend(pins::with_pins(&[], &pins::pins_of(&settings)));
-    rows.push(crate::jobs_shell::row(
-        &SystemHost,
-        &settings,
-        detected(),
-        std::env::var("SPIDAIR_SHELL").ok().as_deref(),
-    ));
+    let mut rows = registry().rows(&settings);
     rows.extend(search_providers(&WebSearchSettings::load(agent_dir)));
-    for row in extension_rows(&settings, extensions) {
-        insert_in_group(&mut rows, row);
-    }
     rows
-}
-
-/// Puts a Harness row after the last Harness row of its group, or at the end when the group is new.
-fn insert_in_group(rows: &mut Vec<SettingRow>, row: SettingRow) {
-    let last = rows
-        .iter()
-        .rposition(|other| other.section == row.section && other.group == row.group);
-    match last {
-        Some(at) => rows.insert(at + 1, row),
-        None => rows.push(row),
-    }
-}
-
-/// The Session rows: the model of this session (a button opens the model picker, as `/model` does), the thinking level
-/// (`/thinking` records it), the session's cache lifetime (the cache row shows the harness value until the session
-/// chooses its own), and the actions: the action bar with Restart (`/restart`), then the update check (`/update check`).
-fn session_rows(settings: &Value, session: &SessionValues) -> Vec<SettingRow> {
-    let model = SettingRow {
-        id: "session.model".into(),
-        section: Section::Session,
-        owner: None,
-        group: "Model".into(),
-        label: "Model".into(),
-        kind: RowKind::Buttons(vec![Button {
-            label: "Change…".into(),
-            tone: Tone::Accent,
-            command: "model".into(),
-        }]),
-        value: json!(session.model),
-        help: "The model of this session. Change… opens the model picker (/model).".into(),
-        warn: None,
-        save: None,
-    };
-    let levels: Vec<String> = session.levels.iter().map(|level| level.as_str().to_owned()).collect();
-    let thinking = SettingRow {
-        id: "session.thinking".into(),
-        section: Section::Session,
-        owner: None,
-        group: "Model".into(),
-        label: "Thinking level (this session)".into(),
-        kind: RowKind::Choice(levels),
-        value: json!(session.thinking.as_str()),
-        help:
-            "The thinking level of this session, from the levels its model supports. Takes effect at the next message."
-                .into(),
-        warn: None,
-        save: Some(SaveKey::Session {
-            key: SessionKey::Thinking,
-        }),
-    };
-    let (harness, _) = cache_choice(settings);
-    let shown = match session.cache_long {
-        Some(true) => "long",
-        Some(false) => "short",
-        None => harness,
-    };
-    let cache = SettingRow {
-        id: "session.cacheRetention".into(),
-        section: Section::Session,
-        owner: None,
-        group: "Prompt cache".into(),
-        label: "Cache lifetime (this session)".into(),
-        kind: RowKind::Choice(vec!["long".into(), "short".into()]),
-        value: json!(shown),
-        help:
-            "long: 1 hour, short: 5 minutes, for this session only. Until it is changed here, the new-sessions value \
-               applies. Subagents always use 5 minutes. Takes effect at the next request."
-                .into(),
-        warn: None,
-        save: Some(SaveKey::Session {
-            key: SessionKey::CacheRetention,
-        }),
-    };
-    vec![model, thinking, cache, action_bar(), update_row()]
-}
-
-/// The action bar of the Session section: Manage skills and Restart, each a slash command the host runs.
-fn action_bar() -> SettingRow {
-    SettingRow {
-        id: "session.actions".into(),
-        section: Section::Session,
-        owner: None,
-        group: String::new(),
-        label: String::new(),
-        kind: RowKind::Buttons(vec![
-            Button {
-                label: "Manage skills".into(),
-                tone: Tone::Accent,
-                command: "skills".into(),
-            },
-            Button {
-                label: "Restart".into(),
-                tone: Tone::Accent,
-                command: "restart".into(),
-            },
-        ]),
-        value: Value::Null,
-        help: "Manage skills: the skills this session sees, each on or off for this session or by default, and the \
-               skill shop (/skills). Restart: restarts into the installed spidair and reopens this session (/restart); \
-               running jobs and subagents are listed first, with a confirm."
-            .into(),
-        warn: None,
-        save: None,
-    }
-}
-
-/// The update row, on a line of its own so it fits a narrow panel. Its button only checks: the screen swaps in the
-/// install button when a check finds a newer release for this platform (`UiRequest::SetUpdate`). The help is one line
-/// and names the running version.
-fn update_row() -> SettingRow {
-    SettingRow {
-        id: "session.update".into(),
-        section: Section::Session,
-        owner: None,
-        group: String::new(),
-        label: String::new(),
-        kind: RowKind::Buttons(vec![Button {
-            label: "Check for new version".into(),
-            tone: Tone::Ok,
-            command: "update check".into(),
-        }]),
-        value: Value::Null,
-        help: format!(
-            "Running {}{}",
-            env!("CARGO_PKG_VERSION"),
-            if crate::build_identity::is_dev_build() {
-                " (dev)"
-            } else {
-                ""
-            }
-        ),
-        warn: None,
-        save: None,
-    }
-}
-
-/// The appearance rows, in the View group: the theme (the built-in ones and the user's `themes/*.json`, saved as the
-/// top-level `theme`; the screen previews a theme as the cursor moves, and Enter saves it), and the glyph tier (the tier
-/// in use, saved to the user's settings file, where the tier is read from).
-fn appearance_rows(settings: &Value, agent_dir: &Path, icons: IconMode) -> Vec<SettingRow> {
-    let themes = spidair_tui::theme::choices(&agent_dir.join(spidair_tui::theme::USER_THEMES_DIR));
-    // The launcher writes its own name for the default (`spidair-minimal`), the same theme as `dark`.
-    let mut allowed: Vec<&str> = themes.iter().map(String::as_str).collect();
-    allowed.push("spidair-minimal");
-    let (value, warn) = choice(settings, &["theme"], &allowed, "dark");
-    let value = if value == json!("spidair-minimal") {
-        json!("dark")
-    } else {
-        value
-    };
-    let mut theme = row(
-        "View",
-        &["theme"],
-        "Theme",
-        RowKind::Choice(themes),
-        value,
-        "The colours of the whole screen. Moving through the choices shows each at once; Enter keeps the theme and saves \
-         it to settings.json, Esc goes back to the saved one. Your own themes are the *.json files of the agent's themes \
-         folder.",
-    );
-    theme.warn = warn;
-    let mut glyphs = row(
-        "View",
-        &["status-line", "icons"],
-        "Glyphs",
-        RowKind::Choice(
-            ["auto", "nerd", "unicode", "ascii"]
-                .iter()
-                .map(|tier| (*tier).to_owned())
-                .collect(),
-        ),
-        json!(icons.as_str()),
-        "The icon set in use: nerd needs a Nerd Font, unicode works in most fonts, ascii works in any terminal. auto picks \
-         nerd in WezTerm, Ghostty and herdr and unicode elsewhere. Saved to your user settings file and applied at once; \
-         SPIDAIR_GLYPHS overrides it.",
-    );
-    glyphs.save = Some(SaveKey::UserSetting {
-        path: vec!["status-line".into(), "icons".into()],
-    });
-    vec![theme, glyphs]
-}
-
-/// The rows the enabled extensions declare (`x-row` in their `settings.schema.json`, see `spidair_extmgr::declared_rows`),
-/// of the active and validated extensions only: the built-ins and the user extensions of `extensions`. A row is saved at
-/// `nativeExtensions.settings.<extension>.<key>`, where the extension reads its settings; its value is the saved one (the
-/// schema has checked it: a value it refuses refuses the extension), else the declared default.
-fn extension_rows(settings: &Value, extensions: &Path) -> Vec<SettingRow> {
-    let builtin = builtin_manifests();
-    let user = discover_user(extensions).unwrap_or_default();
-    let config = ExtConfig::from_settings_value(settings).unwrap_or_default();
-    let compiled: Vec<&str> = builtin.iter().map(scanned_id).collect();
-    let mut rows = Vec::new();
-    for entry in resolve(&builtin, &user, &config, &host_version(), &compiled)
-        .iter()
-        .filter(|entry| matches!(entry.state, ExtState::Active | ExtState::Validated))
-    {
-        let schema = builtin
-            .iter()
-            .chain(user.iter())
-            .find(|scanned| scanned_id(scanned) == entry.id)
-            .and_then(|scanned| scanned.loaded.as_ref().ok())
-            .and_then(|loaded| loaded.schema.as_ref());
-        if let Some(schema) = schema {
-            rows.extend(
-                declared_rows(schema)
-                    .iter()
-                    .map(|declared| extension_row(&entry.id, declared, settings)),
-            );
-        }
-    }
-    rows
-}
-
-/// The Settings row of one row `declared` by extension `extension`, with the extension as its owner (the plug).
-fn extension_row(extension: &str, declared: &DeclaredRow, settings: &Value) -> SettingRow {
-    let path = ["nativeExtensions", "settings", extension, declared.key.as_str()];
-    let saved = lookup(settings, &path);
-    let kind = match &declared.kind {
-        DeclaredKind::Toggle => RowKind::Toggle,
-        DeclaredKind::Choice(list) => RowKind::Choice(list.clone()),
-        DeclaredKind::Number { min, max, step, whole } => RowKind::Number {
-            min: *min,
-            max: *max,
-            step: *step,
-            whole: *whole,
-        },
-    };
-    SettingRow {
-        id: path.join("."),
-        section: Section::Harness,
-        owner: Some(extension.to_owned()),
-        group: declared.group.clone(),
-        label: declared.label.clone(),
-        kind,
-        value: saved.cloned().unwrap_or_else(|| declared.default.clone()),
-        help: declared.help.clone(),
-        warn: None,
-        save: Some(SaveKey::Setting {
-            path: path.iter().map(|key| (*key).to_owned()).collect(),
-        }),
-    }
 }
 
 /// The notice after a change to `value` at `save`: where it was saved, and when it takes effect.
 pub(crate) fn saved_notice(save: &SaveKey, value: &Value) -> String {
     let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
     match save {
-        SaveKey::Setting { path } if path.as_slice() == ["theme"] => format!("Theme {text} saved."),
-        SaveKey::Setting { path } if path.as_slice() == ["jobs", "shell"] => {
-            format!("Shell saved: {text}. Takes effect at the next shell start.")
-        }
-        SaveKey::Pins { .. } => "Pinned folders saved.".to_owned(),
         SaveKey::Setting { path } => {
             let key = path.join(".");
-            format!("Saved {key}: {text}. Takes effect at the next start.")
-        }
-        SaveKey::UserSetting { path } => {
-            format!("Saved {} in your settings: {text}. Takes effect now.", path.join("."))
+            let when = if key == "defaultThinkingLevel" {
+                "Takes effect at the next session."
+            } else {
+                "Takes effect at the next start."
+            };
+            format!("Saved {key}: {text}. {when}")
         }
         SaveKey::SearchProvider { id } => {
             let state = if value.as_bool() == Some(true) { "on" } else { "off" };
             format!("Saved web-search.json {id}: {state}. Takes effect at the next start.")
         }
-        SaveKey::Session { key } => match key {
-            SessionKey::Thinking => {
-                format!("Thinking level of this session: {text}. Takes effect at the next message.")
-            }
-            SessionKey::CacheRetention => {
-                format!("Cache lifetime of this session: {text}. Takes effect at the next request.")
-            }
-        },
     }
 }
 
@@ -366,8 +70,6 @@ fn lookup<'a>(settings: &'a Value, path: &[&str]) -> Option<&'a Value> {
 fn row(group: &str, path: &[&str], label: &str, kind: RowKind, value: Value, help: &str) -> SettingRow {
     SettingRow {
         id: path.join("."),
-        section: Section::Harness,
-        owner: None,
         group: group.into(),
         label: label.into(),
         kind,
@@ -390,8 +92,6 @@ fn search_providers(settings: &WebSearchSettings) -> Vec<SettingRow> {
             let on = settings.providers.contains(&provider);
             SettingRow {
                 id: format!("web-search.{}", provider.id()),
-                section: Section::Harness,
-                owner: None,
                 group: "Web search".into(),
                 label: provider.label().into(),
                 kind: RowKind::Toggle,
@@ -455,50 +155,34 @@ fn view(settings: &Value) -> Vec<SettingRow> {
     )]
 }
 
+/// The default thinking level of a new session.
+fn model(settings: &Value) -> Vec<SettingRow> {
+    let levels: Vec<&str> = ThinkingLevel::ALL.iter().map(|level| level.as_str()).collect();
+    let path = ["defaultThinkingLevel"];
+    let (value, warn) = choice(settings, &path, &levels, DEFAULT_THINKING_LEVEL.as_str());
+    let mut row = row(
+        "Model",
+        &path,
+        "Thinking level of new sessions",
+        RowKind::Choice(levels.iter().map(|level| (*level).to_owned()).collect()),
+        value,
+        "The thinking level a new session starts with. Takes effect at the next session.",
+    );
+    row.warn = warn;
+    vec![row]
+}
+
 /// Whether the workspace brief is sent. Unset, `spidair_brief::brief_enabled` turns it on for interactive (and subagent
-/// and rpc) runs and off for headless ones, which is what Node's print run does on the wire. The row shows the value
-/// an interactive run uses, so a first toggle saves the opposite of what the row shows.
+/// and rpc) runs and off for headless ones, which is what Node's print run does on the wire.
 fn prompt(settings: &Value) -> Vec<SettingRow> {
-    let saved = lookup(settings, &["workspaceBrief", "enabled"]).and_then(Value::as_bool);
     vec![row(
         "Prompt",
         &["workspaceBrief", "enabled"],
         "Workspace brief",
         RowKind::Toggle,
-        json!(brief_enabled(Some(crate::profile::INTERACTIVE), saved)),
-        "Sends the workspace brief with the first prompt of a conversation. Unset: on in interactive, off in headless (print/benchmark) runs.",
+        toggle(settings, &["workspaceBrief", "enabled"], false),
+        "Sends the workspace brief with each prompt. Unset: on in interactive, off in headless (print/benchmark) runs.",
     )]
-}
-
-/// What a model request does when a usage window is used up (`retry`, read at start by `Settings::longest_wait`).
-fn usage_limits(settings: &Value) -> Vec<SettingRow> {
-    let most = f64::from(LONGEST_WAIT_HOURS);
-    let (hours, warn) = number(settings, &["retry", "maxWaitHours"], most, 1.0, most);
-    let wait = row(
-        "Usage limits",
-        &["retry", "waitForUsageReset"],
-        "Wait for the reset",
-        RowKind::Toggle,
-        toggle(settings, &["retry", "waitForUsageReset"], true),
-        "When a usage window (5-hour, weekly) is used up, or the provider refuses a request (403), the turn waits and then \
-         continues by itself. Esc stops waiting. Off: the turn fails at once. Takes effect at the next start.",
-    );
-    let mut longest = row(
-        "Usage limits",
-        &["retry", "maxWaitHours"],
-        "Longest wait, hours",
-        RowKind::Number {
-            min: Some(1.0),
-            max: Some(most),
-            step: 1.0,
-            whole: true,
-        },
-        hours,
-        "A turn waits this long at most, from 1 to 167 hours (6 days 23 hours). A reset later than that fails the turn at \
-         once. Takes effect at the next start.",
-    );
-    longest.warn = warn;
-    vec![wait, longest]
 }
 
 /// The side panel's block (`panel`, read at start by `PanelSettings::from_json`).
@@ -513,7 +197,6 @@ fn side_panel(settings: &Value) -> Vec<SettingRow> {
             min: Some(1.0),
             max: Some(100.0),
             step: 5.0,
-            whole: true,
         },
         width,
         "Most of the terminal width the diagram viewer may take, from 1 to 100. Takes effect at the next start.",
@@ -528,18 +211,18 @@ fn side_panel(settings: &Value) -> Vec<SettingRow> {
         "Whether image views are drawn: auto (when the terminal can), on or off. Takes effect at the next start.",
     );
     images_row.warn = images_warn;
-    // The browser-agent integration owns this row: the engine has no declaration path for it (it is not an engine
-    // extension with a settings schema), so the row stays and carries the extension's plug.
-    let mut browser = row(
-        "Side panel",
-        &["panel", "autoOpenBrowser"],
-        "Browser opens by itself",
-        RowKind::Toggle,
-        toggle(settings, &["panel", "autoOpenBrowser"], true),
-        "Opens a browser view in the side panel by itself. From the browser-agent extension. Takes effect at the next start.",
-    );
-    browser.owner = Some("browser-agent".into());
-    vec![width_row, images_row, browser]
+    vec![
+        width_row,
+        images_row,
+        row(
+            "Side panel",
+            &["panel", "autoOpenBrowser"],
+            "Browser opens by itself",
+            RowKind::Toggle,
+            toggle(settings, &["panel", "autoOpenBrowser"], true),
+            "Opens a browser view in the side panel by itself. Takes effect at the next start.",
+        ),
+    ]
 }
 
 /// The paste-file block (`paste-file`, read at start by `PasteFileConfig::from_json`): a big paste becomes a file.
@@ -555,7 +238,6 @@ fn paste_file(settings: &Value) -> Vec<SettingRow> {
             min: Some(1.0),
             max: None,
             step: 5.0,
-            whole: true,
         },
         lines,
         "The smallest paste, in lines, that is saved as a file. Takes effect at the next start.",
@@ -605,42 +287,278 @@ fn approval(settings: &Value) -> Vec<SettingRow> {
     vec![row]
 }
 
-/// The harness's prompt-cache lifetime (`cache-control.retention`, Node's key) and its warning: `long` or `short`,
-/// absent is long.
-fn cache_choice(settings: &Value) -> (&'static str, Option<String>) {
-    let path = ["cache-control", "retention"];
-    let (value, warn) = choice(settings, &path, &["long", "short"], "long");
-    let text = if value == json!("short") { "short" } else { "long" };
-    (
-        text,
-        warn.map(|_| {
-            format!(
-                "{} is not long or short: long is used",
-                lookup(settings, &path).unwrap_or(&Value::Null)
-            )
-        }),
-    )
-}
-
-/// The new-sessions prompt-cache lifetime (`cache-control.retention`, Node's key): `long` asks for 1 h, `short` for
-/// 5 min. A session's own choice (the Session row) wins for that session; the subagents always use 5 min.
+/// The main conversation's prompt-cache lifetime (`cache-control.retention`, Node's key): `long` asks for 1 h,
+/// `short` for 5 min. Subagents always use 5 min; `PI_CACHE_RETENTION` overrides both.
 fn cache(settings: &Value) -> Vec<SettingRow> {
     let choices = ["long", "short"];
     let path = ["cache-control", "retention"];
-    let (value, warn) = cache_choice(settings);
+    let (value, warn) = choice(settings, &path, &choices, "long");
     let mut row = row(
         "Prompt cache",
         &path,
-        "Cache lifetime of new sessions",
+        "Cache lifetime (main session)",
         RowKind::Choice(choices.iter().map(|c| (*c).to_owned()).collect()),
-        json!(value),
+        value,
         "long: 1 hour, pauses up to an hour stay cached, cache writes cost 2x input. short: 5 minutes, writes cost \
-         1.25x. A session's own choice (Session section) wins for that session. Subagents always use 5 minutes. Absent: \
-         long. Takes effect at the next start.",
+         1.25x. Subagents always use 5 minutes. Absent: long. Takes effect at the next start.",
     );
-    row.warn = warn;
+    row.warn = warn.map(|_| {
+        format!(
+            "{} is not long or short: long is used",
+            lookup(settings, &path).unwrap_or(&Value::Null)
+        )
+    });
     vec![row]
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn rows_of(settings: &Value) -> Vec<SettingRow> {
+        registry().rows(settings)
+    }
+
+    /// The search provider rows as `/settings` shows them, from `web-search.json` alone.
+    fn search_rows(json_text: &str) -> Vec<SettingRow> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("web-search.json"), json_text).unwrap();
+        search_providers(&WebSearchSettings::load(dir.path()))
+    }
+
+    fn find<'a>(rows: &'a [SettingRow], id: &str) -> &'a SettingRow {
+        rows.iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("no row {id}"))
+    }
+
+    #[test]
+    fn every_row_has_its_key_its_group_and_its_default_when_absent() {
+        let rows = rows_of(&json!({}));
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "tui.bootAnimation",
+                "defaultThinkingLevel",
+                "workspaceBrief.enabled",
+                "panel.maxWidthPct",
+                "panel.images",
+                "panel.autoOpenBrowser",
+                "paste-file.enabled",
+                "paste-file.ask",
+                "paste-file.minLines",
+                "approval.mode",
+                "cache-control.retention",
+            ]
+        );
+        let groups: Vec<&str> = rows.iter().map(|row| row.group.as_str()).collect();
+        assert_eq!(
+            groups,
+            [
+                "View",
+                "Model",
+                "Prompt",
+                "Side panel",
+                "Side panel",
+                "Side panel",
+                "Paste file",
+                "Paste file",
+                "Paste file",
+                "Approval",
+                "Prompt cache",
+            ]
+        );
+        assert_eq!(find(&rows, "tui.bootAnimation").value, json!(true));
+        assert_eq!(find(&rows, "defaultThinkingLevel").value, json!("medium"));
+        assert_eq!(find(&rows, "workspaceBrief.enabled").value, json!(false));
+        assert_eq!(find(&rows, "panel.maxWidthPct").value, json!(60));
+        assert_eq!(find(&rows, "panel.images").value, json!("auto"));
+        assert_eq!(find(&rows, "panel.autoOpenBrowser").value, json!(true));
+        assert_eq!(find(&rows, "paste-file.minLines").value, json!(25));
+        assert_eq!(find(&rows, "approval.mode").value, json!("yolo"));
+        assert_eq!(find(&rows, "cache-control.retention").value, json!("long"));
+        assert!(rows.iter().all(|row| row.warn.is_none()));
+        rows.iter().for_each(assert_saved_at_its_id);
+    }
+
+    /// The rows of settings.json save a change at the path their id names.
+    fn assert_saved_at_its_id(row: &SettingRow) {
+        match row.save.as_ref() {
+            Some(SaveKey::Setting { path }) => {
+                assert_eq!(path.join("."), row.id, "a change is saved under the row's id");
+            }
+            other => panic!("{} is saved with {other:?}", row.id),
+        }
+    }
+
+    #[test]
+    fn the_search_providers_are_rows_of_their_own_group() {
+        let rows = search_rows("{}");
+        let got: Vec<(&str, &str, bool)> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.label.as_str(), row.value == json!(true)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("web-search.searxng", "SearXNG", true),
+                ("web-search.duckduckgo", "DuckDuckGo", true),
+                ("web-search.parallel-mcp", "Parallel (free, no key)", false),
+            ]
+        );
+        assert!(rows.iter().all(|row| row.group == "Web search"));
+        assert!(rows.iter().all(|row| row.kind == RowKind::Toggle));
+        assert!(rows.iter().all(|row| row.warn.is_none()), "Parallel is off");
+        let saved: Vec<&SaveKey> = rows.iter().filter_map(|row| row.save.as_ref()).collect();
+        assert_eq!(
+            saved,
+            [
+                &SaveKey::SearchProvider { id: "searxng".into() },
+                &SaveKey::SearchProvider {
+                    id: "duckduckgo".into()
+                },
+                &SaveKey::SearchProvider {
+                    id: "parallel-mcp".into()
+                },
+            ]
+        );
+        // Its settings entry carries the warning, as the help does.
+        let parallel = search_rows(r#"{"searchRouting":{"providers":["parallel-mcp"]}}"#);
+        let row = find(&parallel, "web-search.parallel-mcp");
+        assert_eq!(row.value, json!(true));
+        assert_eq!(row.warn.as_deref(), Some(PARALLEL_WARNING));
+        assert!(row.help.contains("Not private"), "{}", row.help);
+        assert_eq!(find(&parallel, "web-search.searxng").value, json!(false));
+    }
+
+    #[test]
+    fn the_rows_of_the_agent_dir_are_the_settings_then_the_search_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"panel":{"images":"off"}}"#).unwrap();
+        std::fs::write(
+            dir.path().join("web-search.json"),
+            r#"{"searchRouting":{"providers":["duckduckgo"]}}"#,
+        )
+        .unwrap();
+        let rows = for_agent_dir(dir.path());
+        let groups: Vec<&str> = rows.iter().map(|row| row.group.as_str()).collect();
+        assert_eq!(groups.last(), Some(&"Web search"));
+        assert_eq!(find(&rows, "panel.images").value, json!("off"));
+        assert_eq!(find(&rows, "web-search.duckduckgo").value, json!(true));
+        assert_eq!(find(&rows, "web-search.searxng").value, json!(false));
+    }
+
+    #[test]
+    fn the_saved_values_show() {
+        let settings = json!({
+            "tui": {"bootAnimation": false},
+            "defaultThinkingLevel": "high",
+            "workspaceBrief": {"enabled": true},
+            "panel": {"maxWidthPct": 40, "images": "off", "autoOpenBrowser": false},
+            "paste-file": {"enabled": false, "ask": false, "minLines": 10},
+            "approval": {"mode": "cached"},
+            "cache-control": {"retention": "short"},
+        });
+        let rows = rows_of(&settings);
+        assert_eq!(find(&rows, "tui.bootAnimation").value, json!(false));
+        assert_eq!(find(&rows, "defaultThinkingLevel").value, json!("high"));
+        assert_eq!(find(&rows, "workspaceBrief.enabled").value, json!(true));
+        assert_eq!(find(&rows, "panel.maxWidthPct").value, json!(40));
+        assert_eq!(find(&rows, "panel.images").value, json!("off"));
+        assert_eq!(find(&rows, "panel.autoOpenBrowser").value, json!(false));
+        assert_eq!(find(&rows, "paste-file.enabled").value, json!(false));
+        assert_eq!(find(&rows, "paste-file.ask").value, json!(false));
+        assert_eq!(find(&rows, "paste-file.minLines").value, json!(10));
+        assert_eq!(find(&rows, "approval.mode").value, json!("cached"));
+        assert_eq!(find(&rows, "cache-control.retention").value, json!("short"));
+    }
+
+    #[test]
+    fn an_invalid_saved_value_shows_the_default_with_a_warning() {
+        let rows = rows_of(&json!({
+            "panel": {"maxWidthPct": 500, "images": "sometimes"},
+            "defaultThinkingLevel": "warp",
+            "approval": {"mode": "always-ask"},
+            "paste-file": {"minLines": 0},
+        }));
+        let width = find(&rows, "panel.maxWidthPct");
+        assert_eq!(width.value, json!(60));
+        assert!(width.warn.as_deref().unwrap_or_default().contains("500"));
+        assert!(find(&rows, "panel.images").warn.is_some());
+        assert_eq!(find(&rows, "defaultThinkingLevel").value, json!("medium"));
+        let mode = find(&rows, "approval.mode");
+        assert!(
+            mode.warn.as_deref().unwrap_or_default().contains("always-ask"),
+            "{mode:?}"
+        );
+        assert!(find(&rows, "paste-file.minLines").warn.is_some());
+    }
+
+    #[test]
+    fn the_choices_are_the_engine_values() {
+        let rows = rows_of(&json!({}));
+        let choices = |id: &str| match &find(&rows, id).kind {
+            RowKind::Choice(list) => list.clone(),
+            other => panic!("{id} is {other:?}"),
+        };
+        assert_eq!(choices("approval.mode"), ["ask", "cached", "write", "yolo"]);
+        assert_eq!(
+            choices("defaultThinkingLevel"),
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(choices("panel.images"), ["auto", "on", "off"]);
+    }
+
+    #[test]
+    fn the_saved_keys_are_the_ones_the_engine_reads() {
+        // Each reader is the engine's own: a value saved by a row is what the reader takes.
+        let saved = |path: &[&str], value: Value| {
+            let mut settings = json!({});
+            cmd_io::set_path(&mut settings, path, value);
+            settings
+        };
+        let panel = saved(&["panel", "maxWidthPct"], json!(35));
+        assert_eq!(
+            spidair_tui::panel::settings::PanelSettings::from_json(&panel)
+                .unwrap()
+                .max_width_pct,
+            35
+        );
+        let lines = saved(&["paste-file", "minLines"], json!(12));
+        assert_eq!(
+            spidair_tui::paste_file::PasteFileConfig::from_json(&lines["paste-file"]).min_lines,
+            12
+        );
+        let level = saved(&["defaultThinkingLevel"], json!("low"));
+        let config: spidair::config::Settings = serde_json::from_value(level).unwrap();
+        assert_eq!(config.thinking_level(), Some(ThinkingLevel::Low));
+        let brief = saved(&["workspaceBrief", "enabled"], json!(true));
+        let config: spidair::config::Settings = serde_json::from_value(brief).unwrap();
+        assert_eq!(config.workspace_brief.enabled, Some(true));
+    }
+
+    #[test]
+    fn the_notice_says_the_key_the_value_and_when_it_takes_effect() {
+        let key = |path: &[&str]| SaveKey::Setting {
+            path: path.iter().map(|k| (*k).to_owned()).collect::<Vec<String>>(),
+        };
+        assert_eq!(
+            saved_notice(&key(&["tui", "bootAnimation"]), &json!(false)),
+            "Saved tui.bootAnimation: false. Takes effect at the next start."
+        );
+        assert_eq!(
+            saved_notice(&key(&["defaultThinkingLevel"]), &json!("high")),
+            "Saved defaultThinkingLevel: high. Takes effect at the next session."
+        );
+        assert_eq!(
+            saved_notice(
+                &SaveKey::SearchProvider {
+                    id: "parallel-mcp".into()
+                },
+                &json!(true)
+            ),
+            "Saved web-search.json parallel-mcp: on. Takes effect at the next start."
+        );
+    }
+}

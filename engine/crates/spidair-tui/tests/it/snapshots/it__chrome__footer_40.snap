@@ -6,7 +6,7 @@ Buffer {
     area: Rect { x: 0, y: 0, width: 40, height: 2 },
     content: [
         "claude-sonnet-4-5 ◕ high                ",
-        "⛁ 76%/200k 󰅂 2 jobs 󰅂 ↑ 1.2M 󰅂 ↓ 46k    ",
+        "⛁ 76%/200k › 2 jobs › ↑ 1.2M › ↓ 46k    ",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,

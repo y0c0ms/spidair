@@ -43,7 +43,11 @@ async fn a_refused_request_is_logged_with_its_roles_and_a_redacted_body() {
         json!({"defaultProvider": "anthropic", "defaultModel": "claude-opus-5-5"}).to_string(),
     )
     .unwrap();
-    crate::support::declare_browser(&root.path().join("agent"));
+    std::fs::write(
+        root.path().join("agent/spidair-local.json"),
+        r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
+    )
+    .unwrap();
     let out = Command::new(bin())
         .arg("--session")
         .arg(root.path().join("session.jsonl"))

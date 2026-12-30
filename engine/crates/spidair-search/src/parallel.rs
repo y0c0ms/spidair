@@ -153,7 +153,6 @@ pub(crate) fn parse(body: &str) -> Result<Vec<Hit>, SearchError> {
                 url: url.to_owned(),
                 snippet: cut(&snippet),
                 engine: Provider::Parallel.id().to_owned(),
-                published: None,
             })
         })
         .collect())
@@ -203,7 +202,6 @@ mod tests {
                 url: "https://doc.rust-lang.org/std".into(),
                 snippet: "The Rust Standard Library".into(),
                 engine: "parallel-mcp".into(),
-                published: None,
             }]
         );
     }

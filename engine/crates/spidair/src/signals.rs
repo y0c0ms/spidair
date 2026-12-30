@@ -67,7 +67,6 @@ pub(crate) fn stop_requests() -> io::Result<UnboundedReceiver<u8>> {
 fn forward(tx: &UnboundedSender<u8>, code: u8, received: &mut usize) -> bool {
     *received += 1;
     if *received > 1 {
-        crate::stop_browsers();
         std::process::exit(i32::from(code));
     }
     tx.send(code).is_ok()

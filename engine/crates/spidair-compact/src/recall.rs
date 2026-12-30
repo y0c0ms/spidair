@@ -564,20 +564,4 @@ mod tests {
         assert_eq!(digits(""), None);
         assert_eq!(digits("15"), Some(15));
     }
-
-    #[test]
-    fn a_later_call_reads_what_was_appended_without_rewriting_the_index_file() {
-        let dir = temp_dir("tool-keeps-index");
-        let path = sample(&dir);
-        let tool = RecallTool::new(path.clone());
-        run(&tool, &json!({"query": "haiku"}));
-        let saved = dir.join("s.jsonl.recall");
-        fs::remove_file(&saved).unwrap();
-        let mut body = fs::read_to_string(&path).unwrap();
-        body.push_str(&jsonl(&[user("a small numbat")]));
-        fs::write(&path, body).unwrap();
-        let (_, text) = run(&tool, &json!({"query": "numbat"}));
-        assert!(text.contains("a small numbat"), "{text}");
-        assert!(!saved.exists(), "a few bytes are not worth a save");
-    }
 }

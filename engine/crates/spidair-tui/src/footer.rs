@@ -1,4 +1,4 @@
-//! The status lines below the editor, in the look of spidair's `status-line` extension: items joined by the glyph set's separator,
+//! The status lines below the editor, in the look of spidair's `status-line` extension: items joined by ` › `,
 //! each line dropping its least important items first when the terminal is narrow, never wrapping.
 //!
 //! Line 1: model and thinking level, provider, folder, git branch, session name, cost.
@@ -20,20 +20,12 @@ use spidair_types::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::component::Component;
-use crate::prompt_frame::icons::{Glyphs, IconMode, glyphs};
 use crate::theme::{Theme, Token};
 
-/// The separator between items: the glyph set's, with a space either side.
-fn separator(g: &Glyphs) -> String {
-    format!(" {} ", g.separator)
-}
+const SEPARATOR: &str = " › ";
 
 /// What the footer shows. The app updates it from session and agent events.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts the footer shows, each read by name"
-)]
 pub struct FooterData {
     /// Plan mode is on: the footer shows the `PLAN` badge.
     pub plan: bool,
@@ -89,11 +81,6 @@ pub struct FooterData {
     pub usage: Option<String>,
     /// Usage wait note (the host's `usage_wait_note`); the prompt frame shows it when set.
     pub wait_note: Option<String>,
-    /// The session is not being saved (its file is gone, takes no writes or is read-only): the prompt frame says so for
-    /// as long as it lasts.
-    pub not_saved: bool,
-    /// A resume after a usage limit is planned while the agent is idle: one Esc at the empty prompt cancels it.
-    pub resume_pending: bool,
     /// Active subagent runs (the host's registry); the prompt frame shows the swarm count when above zero.
     pub swarm: usize,
     /// The current model's runtime state when it is a local one (llama-swap's `starting` or `stopping`, from the
@@ -342,22 +329,14 @@ fn utf16_len(text: &str) -> u64 {
     u64::try_from(text.encode_utf16().count()).unwrap_or(u64::MAX)
 }
 
-impl Default for Footer {
-    fn default() -> Self {
-        Self::new(FooterData::default())
-    }
-}
-
 /// The footer component: two status lines from [`FooterData`], or an extension's own lines.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Footer {
     /// The values shown; set fields directly.
     pub data: FooterData,
     custom: Option<Vec<Line<'static>>>,
     native: bool,
     budget: Option<String>,
-    /// The glyph set of the lines (the icon mode's, see [`Footer::set_icon_mode`]).
-    glyphs: &'static Glyphs,
 }
 
 impl Footer {
@@ -368,13 +347,7 @@ impl Footer {
             custom: None,
             native: false,
             budget: None,
-            glyphs: glyphs(IconMode::Nerd),
         }
-    }
-
-    /// The glyph set of the lines: nerd keeps the symbols, unicode and ascii draw only what their tier draws.
-    pub fn set_icon_mode(&mut self, mode: IconMode) {
-        self.glyphs = glyphs(mode);
     }
 
     /// Replaces the status lines with `lines` (Pi `setFooter`); `None` restores them.
@@ -409,17 +382,12 @@ impl Footer {
             return if items.is_empty() {
                 Vec::new()
             } else {
-                vec![join(fit(items, width, self.glyphs), theme, self.glyphs)]
+                vec![join(fit(items, width), theme)]
             };
         }
-        let g = self.glyphs;
         vec![
-            join(fit(top_items(d, g, theme), width, g), theme, g),
-            join(
-                fit(bottom_items(d, self.budget.as_deref(), g, theme), width, g),
-                theme,
-                g,
-            ),
+            join(fit(top_items(d, theme), width), theme),
+            join(fit(bottom_items(d, self.budget.as_deref(), theme), width), theme),
         ]
     }
 }
@@ -474,16 +442,14 @@ fn labelled(rank: u8, icon: &'static str, value: &str, theme: &Theme) -> Item {
     )
 }
 
-fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
+fn top_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
     let mut model = vec![match &d.model {
         Some(m) => Span::styled(m.clone(), theme.fg(Token::Text)),
         None => Span::styled("no-model", theme.fg(Token::Dim)),
     }];
     if let Some(level) = &d.thinking_level {
-        let (glyph, token) = thinking(level, g);
-        if !glyph.is_empty() {
-            model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
-        }
+        let (glyph, token) = thinking(level);
+        model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
         model.push(Span::styled(format!(" {level}"), theme.fg(Token::Dim)));
     }
     let mut items = Vec::new();
@@ -494,9 +460,9 @@ fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     if let Some(p) = &d.provider {
         items.push(item(6, vec![Span::styled(p.clone(), theme.fg(Token::Dim))]));
     }
-    items.push(labelled(3, g.folder, &d.cwd, theme));
+    items.push(labelled(3, "⌂", &d.cwd, theme));
     if let Some(b) = &d.git_branch {
-        items.push(labelled(2, g.branch, b, theme));
+        items.push(labelled(2, "⑂", b, theme));
     }
     if let Some(n) = &d.session_name {
         items.push(item(4, vec![Span::styled(n.clone(), theme.fg(Token::Accent))]));
@@ -505,12 +471,12 @@ fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     items
 }
 
-fn bottom_items(d: &FooterData, budget: Option<&str>, g: &Glyphs, theme: &Theme) -> Vec<Item> {
+fn bottom_items(d: &FooterData, budget: Option<&str>, theme: &Theme) -> Vec<Item> {
     let mut items = Vec::new();
     if d.context_window > 0 {
         let window = tokens(d.context_window);
         let (text, token) = match d.context_used {
-            None => (format!("{} ?/{window}", g.context), Token::Dim),
+            None => (format!("⛁ ?/{window}"), Token::Dim),
             Some(used) => {
                 #[expect(clippy::cast_precision_loss, reason = "a percentage for display")]
                 let pct = used as f64 * 100.0 / d.context_window as f64;
@@ -521,7 +487,7 @@ fn bottom_items(d: &FooterData, budget: Option<&str>, g: &Glyphs, theme: &Theme)
                 } else {
                     Token::Muted
                 };
-                (format!("{} {pct:.0}%/{window}", g.context), token)
+                (format!("⛁ {pct:.0}%/{window}"), token)
             }
         };
         items.push(item(0, vec![Span::styled(text, theme.fg(token))]));
@@ -530,11 +496,11 @@ fn bottom_items(d: &FooterData, budget: Option<&str>, g: &Glyphs, theme: &Theme)
         items.push(item(1, vec![Span::styled(line.to_owned(), theme.fg(Token::Muted))]));
     }
     items.extend(jobs_item(d, theme));
-    items.push(labelled(2, g.up, &tokens(d.tokens_in), theme));
-    items.push(labelled(2, g.down, &tokens(d.tokens_out), theme));
+    items.push(labelled(2, "↑", &tokens(d.tokens_in), theme));
+    items.push(labelled(2, "↓", &tokens(d.tokens_out), theme));
     if d.cache_read > 0 || d.cache_write > 0 {
         let value = format!("R{} W{}", tokens(d.cache_read), tokens(d.cache_write));
-        items.push(labelled(4, g.cache_hit, &value, theme));
+        items.push(labelled(4, "⟲", &value, theme));
     }
     items.extend(status_items(d, theme));
     items
@@ -592,15 +558,15 @@ fn status_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
 }
 
 /// Pi's thinking-level glyph and theme color.
-fn thinking(level: &str, g: &Glyphs) -> (&'static str, Token) {
+fn thinking(level: &str) -> (&'static str, Token) {
     match level {
-        "minimal" => (g.thinking_level[1], Token::ThinkingMinimal),
-        "low" => (g.thinking_level[2], Token::ThinkingLow),
-        "medium" => (g.thinking_level[3], Token::ThinkingMedium),
-        "high" => (g.thinking_level[4], Token::ThinkingHigh),
-        "xhigh" => (g.thinking_level[5], Token::ThinkingXhigh),
-        "max" => (g.thinking_level[6], Token::ThinkingMax),
-        _ => (g.thinking_level[0], Token::ThinkingOff),
+        "minimal" => ("◔", Token::ThinkingMinimal),
+        "low" => ("◔", Token::ThinkingLow),
+        "medium" => ("◑", Token::ThinkingMedium),
+        "high" => ("◕", Token::ThinkingHigh),
+        "xhigh" => ("●", Token::ThinkingXhigh),
+        "max" => ("⦿", Token::ThinkingMax),
+        _ => ("○", Token::ThinkingOff),
     }
 }
 
@@ -632,9 +598,9 @@ fn tokens(n: u64) -> String {
 }
 
 /// Drops the highest-ranked items (the last of equal rank first) until the line fits `width`.
-fn fit(mut items: Vec<Item>, width: usize, g: &Glyphs) -> Vec<Item> {
+fn fit(mut items: Vec<Item>, width: usize) -> Vec<Item> {
     let total = |items: &[Item]| {
-        items.iter().map(Item::width).sum::<usize>() + items.len().saturating_sub(1) * separator(g).width()
+        items.iter().map(Item::width).sum::<usize>() + items.len().saturating_sub(1) * SEPARATOR.width()
     };
     while total(&items) > width {
         let worst = items
@@ -649,12 +615,12 @@ fn fit(mut items: Vec<Item>, width: usize, g: &Glyphs) -> Vec<Item> {
     items
 }
 
-fn join(items: Vec<Item>, theme: &Theme, g: &Glyphs) -> Line<'static> {
+fn join(items: Vec<Item>, theme: &Theme) -> Line<'static> {
     let sep: Style = theme.fg(Token::Border);
     let mut spans = Vec::new();
     for (i, it) in items.into_iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(separator(g), sep));
+            spans.push(Span::styled(SEPARATOR, sep));
         }
         spans.extend(it.spans);
     }
@@ -702,19 +668,10 @@ mod tests {
     fn fit_drops_high_ranks_last_first() {
         let t = Theme::default();
         let mk = |rank, text: &'static str| item(rank, vec![Span::raw(text)]);
-        let g = glyphs(IconMode::Nerd);
-        let line = |w| {
-            join(
-                fit(vec![mk(0, "aaaa"), mk(2, "bb"), mk(3, "cc"), mk(3, "dd")], w, g),
-                &t,
-                g,
-            )
-            .to_string()
-        };
-        // The nerd separator is nf-md-chevron_right U+F0142.
-        assert_eq!(line(22), "aaaa \u{F0142} bb \u{F0142} cc \u{F0142} dd");
-        assert_eq!(line(16), "aaaa \u{F0142} bb \u{F0142} cc");
-        assert_eq!(line(9), "aaaa \u{F0142} bb");
+        let line = |w| join(fit(vec![mk(0, "aaaa"), mk(2, "bb"), mk(3, "cc"), mk(3, "dd")], w), &t).to_string();
+        assert_eq!(line(22), "aaaa › bb › cc › dd");
+        assert_eq!(line(16), "aaaa › bb › cc");
+        assert_eq!(line(9), "aaaa › bb");
         assert_eq!(line(2), "aaaa", "rank 0 stays even when too wide");
     }
 
@@ -952,32 +909,10 @@ mod tests {
     }
 
     #[test]
-    fn a_compacted_context_counts_from_its_estimate_not_the_usage_before() {
-        let mut d = FooterData::default();
-        d.add_event(&end(usage(360_000, 0, 0.0)));
-        assert_eq!(d.context_used, Some(360_000));
-        // The compaction's summary and the kept tail carry no usage: the whole context is estimated.
-        d.set_context(&[user("summary"), user("tail")]);
-        d.set_context_edited(true);
-        assert_eq!(d.context_used, Some(3), "7 and 4 characters: 2 and 1 tokens");
-        assert!(d.add_event(&AgentEvent::MessageEnd {
-            message: Box::new(user("prompt"))
-        }));
-        assert_eq!(
-            d.context_used,
-            Some(5),
-            "the prompt's 2 tokens add to the estimate, not to the 360k usage"
-        );
-    }
-
-    #[test]
     fn without_usage_the_context_is_the_whole_estimate_with_the_system_merged() {
         let mut d = FooterData::default();
         d.set_context(&[system("abcd", json!({})), user("abcde")]);
         assert_eq!((d.context_base, d.context_used), (None, Some(3)));
-        // Two system messages count as one merged text, "abcd\n\nefgh" (3 tokens), not as the last of them (1).
-        d.set_context(&[system("abcd", json!({})), system("efgh", json!({})), user("abcde")]);
-        assert_eq!((d.context_base, d.context_used), (None, Some(5)));
     }
 
     #[test]
@@ -1013,7 +948,7 @@ mod tests {
         let top = |f: &Footer| f.lines(80, &t)[0].to_string();
         assert!(!top(&f).contains("PLAN"));
         f.set_plan(true);
-        assert!(top(&f).starts_with("PLAN \u{F0142} m"), "{}", top(&f));
+        assert!(top(&f).starts_with("PLAN › m"), "{}", top(&f));
         assert!(f.data.plan);
         f.set_plan(false);
         assert!(!top(&f).contains("PLAN"));
@@ -1037,7 +972,6 @@ mod tests {
         assert_eq!(f.height(80), 2);
         f.set_override(Some(vec![Line::from("custom")]));
         assert_eq!(f.height(80), 1);
-        assert_eq!(f.lines(80, &Theme::default())[0].to_string(), "custom");
         f.set_override(None);
         assert_eq!(f.height(80), 2);
     }

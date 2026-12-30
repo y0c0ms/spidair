@@ -9,8 +9,6 @@
 //! - [`Spinner`], [`WorkingIndicator`]: Pi's braille spinner and the working line with a moving highlight.
 //! - [`StreamReveal`]: smooth reveal of streamed text, adapting to the backlog.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod builder;
 mod frame;
 mod reveal;

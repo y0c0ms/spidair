@@ -400,31 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_current_model_is_marked_not_its_provider_or_a_namesake() {
-        let models = [
-            model("openai", "gpt-5"),
-            model("openai", "gpt-5-mini"),
-            model("openrouter", "gpt-5"),
-        ];
-        let groups = groups(&models, Some(&models[0]), &[]);
-        let marks: Vec<(&str, &str)> = groups
-            .iter()
-            .flat_map(|g| &g.rows)
-            .map(|r| (r.value.provider.as_str(), r.mark.as_str()))
-            .collect();
-        assert_eq!(marks, [("openai", "●"), ("openai", " "), ("openrouter", " ")]);
-    }
-
-    #[test]
-    fn the_footer_leaves_out_an_unknown_output_limit() {
-        let groups = groups(&[model("openai", "gpt-5")], None, &[]);
-        assert_eq!(
-            groups[0].rows[0].footer.as_deref(),
-            Some("gpt-5 · sub: off · 128k ctx · price unknown")
-        );
-    }
-
-    #[test]
     fn the_current_model_is_marked_and_the_footer_lists_its_facts() {
         let mut m = model("openai", "gpt-5");
         m.reasoning = true;

@@ -325,12 +325,6 @@ mod tests {
             ("LOCALAPPDATA", "C:\\Users\\y0c0ms\\AppData\\Local"),
         ];
         assert_eq!(run(true, &env, WIN_HOME, &[], &existing).chromium, PathBuf::from(local));
-
-        // With Edge only under Program Files (x86), that base is the one that finds it.
-        let x86 = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-        let mut existing = built_fork(true);
-        existing.extend(strings(&[WIN_HOME_NODE, x86]));
-        assert_eq!(run(true, &env, WIN_HOME, &[], &existing).chromium, PathBuf::from(x86));
     }
 
     #[test]
@@ -344,21 +338,6 @@ mod tests {
         let found = run(true, &env, WIN_HOME, &["C:\\nodejs", "C:\\tools"], &existing);
         assert_eq!(found.node, PathBuf::from("C:\\tools\\node.exe"));
         assert_eq!(found.problems, Vec::<String>::new());
-    }
-
-    /// Windows runs `node` as the extensions of PATHEXT say: a file with one that is not listed is not the program.
-    #[test]
-    fn windows_node_has_an_extension_that_pathext_lists() {
-        let dirs = ["C:\\first", "C:\\second"];
-        let existing = strings(&["C:\\first\\node.com", "C:\\second\\node.exe"]);
-        let node = |pathext| run(true, &[("PATHEXT", pathext)], WIN_HOME, &dirs, &existing).node;
-        assert_eq!(node(".EXE;.CMD"), PathBuf::from("C:\\second\\node.exe"));
-        assert_eq!(node(".COM;.CMD"), PathBuf::from("C:\\first\\node.com"));
-        assert_eq!(
-            node(".COM;.EXE"),
-            PathBuf::from("C:\\first\\node.com"),
-            "both are listed"
-        );
     }
 
     #[test]

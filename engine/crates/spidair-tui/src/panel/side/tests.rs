@@ -11,7 +11,7 @@ use ratatui::style::Modifier;
 use super::*;
 use crate::panel::motion;
 use crate::prompt_frame::icons::IconMode;
-use crate::theme::{Theme, Token};
+use crate::theme::Theme;
 
 /// A view that records the keys and clicks it gets.
 struct Fake {
@@ -23,19 +23,6 @@ struct Fake {
     keys: Vec<KeyCode>,
     mouse: usize,
     eats_mouse: bool,
-    eats_keys: bool,
-    help: &'static [KeyHelp],
-    /// What the view does with `Esc` (see [`SideView::modal`] and [`SideView::takes_esc`]).
-    esc: EscMode,
-}
-
-/// The `Esc` a [`Fake`] takes: the panel's own, every key (a box), or an inner focus of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum EscMode {
-    #[default]
-    Panel,
-    Modal,
-    Inner,
 }
 
 impl Fake {
@@ -49,9 +36,6 @@ impl Fake {
             keys: Vec::new(),
             mouse: 0,
             eats_mouse: true,
-            eats_keys: true,
-            help: &[],
-            esc: EscMode::Panel,
         }
     }
 }
@@ -86,16 +70,7 @@ impl SideView for Fake {
     }
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.keys.push(key.code);
-        self.eats_keys
-    }
-    fn key_help(&self) -> &'static [KeyHelp] {
-        self.help
-    }
-    fn modal(&self) -> bool {
-        self.esc == EscMode::Modal
-    }
-    fn takes_esc(&self) -> bool {
-        self.esc == EscMode::Inner
+        true
     }
     fn on_mouse(&mut self, _ev: MouseEvent, _area: Rect, _wheel: Wheel) -> bool {
         self.mouse += 1;
@@ -127,11 +102,6 @@ fn boxed(ids: &[&'static str]) -> Vec<Box<dyn SideView>> {
 
 fn five() -> SidePanel {
     SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), false)
-}
-
-/// Five tabs and the Settings tab (`alt+0`) last.
-fn five_and_settings() -> SidePanel {
-    SidePanel::new(boxed(&["a", "b", "c", "d", "settings"]), false)
 }
 
 fn alt(code: KeyCode) -> KeyEvent {
@@ -175,7 +145,6 @@ fn register_appends_after_the_built_ins_and_keeps_their_numbers() {
     assert!(p.handle_key(alt(KeyCode::Char('6'))));
     assert_eq!(p.current_id(), Some("ext"), "alt+6 selects the registered view");
     assert_eq!(p.register(Box::new(Fake::new("a"))), None, "a duplicate id is refused");
-    assert_eq!(p.view_ids(), ["a", "b", "c", "d", "e", "ext"], "and not added");
     assert!(p.step(1));
     assert_eq!(
         p.current_id(),
@@ -224,7 +193,7 @@ fn alt_digits_select_and_out_of_range_is_not_used() {
     assert_eq!(p.current_id(), Some("a"));
     assert!(!p.handle_key(alt(KeyCode::Char('9'))), "no ninth view");
     assert_eq!(p.current_id(), Some("a"));
-    // Choosing a tab hands it the keys (the Todo tab needs `a`, Files `/`), so a plain digit belongs to the view
+    // Choosing a tab hands it the keys (the Notes tab needs `n`, Files `/`), so a plain digit belongs to the view
     // until Esc gives the keys back.
     assert!(p.focused(), "alt+1 focused the chosen tab");
     assert!(
@@ -282,12 +251,11 @@ fn alt_minus_and_equals_change_width_in_steps_and_clamp() {
 }
 
 #[test]
-fn alt_zero_shows_the_settings_tab_and_esc_or_alt_zero_gives_the_keys_back() {
-    let mut p = five_and_settings();
+fn alt_zero_toggles_focus_and_esc_unfocuses_other_keys_go_to_view() {
+    let mut p = five();
     assert!(!p.focused());
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(p.focused());
-    assert_eq!(p.current_id(), Some("settings"));
     // Focused, alt+digits still switch tabs (they are the panel's own chrome), and the new tab keeps the keys.
     assert!(p.handle_key(alt(KeyCode::Char('2'))));
     assert_eq!(p.current_id(), Some("b"), "alt+2 selects the second tab");
@@ -302,21 +270,9 @@ fn alt_zero_shows_the_settings_tab_and_esc_or_alt_zero_gives_the_keys_back() {
         !p.handle_key(plain(KeyCode::Char('y'))),
         "unfocused plain keys are not the panel's"
     );
-}
-
-#[test]
-fn alt_zero_from_another_tab_selects_the_settings_tab_and_again_gives_the_keys_back() {
-    let mut p = five_and_settings();
-    assert!(p.handle_key(alt(KeyCode::Char('2'))));
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
-    assert_eq!(
-        p.current_id(),
-        Some("settings"),
-        "alt+0 selects the Settings tab from any tab"
-    );
-    assert!(p.focused());
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
-    assert!(!p.focused(), "alt+0 with the keys gives them back");
+    assert!(!p.focused(), "alt+0 toggles back");
 }
 
 #[test]
@@ -427,7 +383,7 @@ fn dragging_draws_the_divider_lit_in_both_columns() {
     p.set_dragging(true);
     let buf = rendered(&mut p);
     let accent = Theme::default().color(Token::Accent);
-    for (x, glyph) in [(DIVIDER, "┃"), (DIVIDER + 1, " ")] {
+    for (x, glyph) in [(DIVIDER, "║"), (DIVIDER + 1, " ")] {
         assert_eq!(buf[(x, 4)].symbol(), glyph, "column {x} is the double line or blank");
         assert_eq!(buf[(x, 4)].fg, accent, "column {x} is the accent blue");
         assert!(buf[(x, 4)].modifier.contains(Modifier::BOLD), "column {x} is bold");
@@ -436,7 +392,7 @@ fn dragging_draws_the_divider_lit_in_both_columns() {
     let buf = rendered(&mut p);
     assert_eq!(
         buf[(DIVIDER, 4)].symbol(),
-        "┃",
+        "║",
         "the divider is a plain line once the drag is over"
     );
     assert_ne!(buf[(DIVIDER, 4)].fg, accent);
@@ -569,7 +525,7 @@ fn render_draws_the_divider_and_the_current_body() {
     let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), true);
     p.select_index(1);
     let buf = rendered(&mut p);
-    assert_eq!(buf[(DIVIDER, 5)].symbol(), "┃");
+    assert_eq!(buf[(DIVIDER, 5)].symbol(), "║");
     assert_eq!(buf[(DIVIDER + 1, 5)].symbol(), " ", "the divider takes two columns");
     assert_eq!(
         buf[(DIVIDER + 2, 2)].symbol(),
@@ -605,19 +561,19 @@ fn chrome_puts_the_header_rule_on_row_1_and_the_hint_on_the_last_row_at_60_and_3
         let rule = "─".repeat(usize::from(width - DIVIDER_COLS));
         assert!(rows[0].contains('a'), "header row at {width}");
         assert!(
-            rows[1].ends_with(&rule) && rows[1].starts_with('┃'),
+            rows[1].ends_with(&rule) && rows[1].starts_with('║'),
             "header rule is row 1 at {width}: {:?}",
             rows[1]
         );
         assert!(rows[2].contains('a'), "body starts under the rule at {width}");
-        assert_eq!(rows[8], format!("┃ {rule}"), "foot rule above the hint at {width}");
+        assert_eq!(rows[8], format!("║ {rule}"), "foot rule above the hint at {width}");
         let hint: String = rows[9].chars().skip(usize::from(DIVIDER_COLS)).collect();
         assert!(
-            hint.starts_with("alt+0 settings"),
+            hint.starts_with("alt+0 focus"),
             "hint is the last row at {width}: {hint:?}"
         );
         assert_eq!(
-            hint.trim_end().ends_with('…'),
+            hint.ends_with('…'),
             width < 60,
             "the hint is cut with an ellipsis only where it does not fit ({width}): {hint:?}"
         );
@@ -638,7 +594,7 @@ fn chrome_shows_the_whole_hint_when_the_column_is_wide_enough() {
         .collect::<String>()
         .trim_end()
         .to_owned();
-    assert_eq!(hint, "alt+0 settings · alt+1-9 tabs · alt+\\ hide");
+    assert_eq!(hint, "alt+0 focus · alt+1-9 tabs · alt+\\ hide");
 }
 
 #[test]
@@ -705,17 +661,6 @@ fn motion_moves_the_shimmer_and_the_dot_and_the_frames_stop_when_they_end() {
     let mut p = SidePanel::new(views, false);
     p.mark_unseen("b");
     let epoch = p.epoch;
-    // Whether the header's status dot is drawn dim at `now`.
-    let dot_is_dim = |p: &mut SidePanel, now| {
-        let buf = render_at(p, now);
-        let x = (DIVIDER..60)
-            .find(|&x| buf[(x, 0)].symbol() == "•")
-            .expect("the dot of the unseen tab");
-        buf[(x, 0)].modifier.contains(Modifier::DIM)
-    };
-    let dim_half = epoch + Duration::from_millis(motion::PULSE_PERIOD_MS * 3 / 4);
-    assert!(dot_is_dim(&mut p, dim_half), "the dot's dim half");
-    assert!(!dot_is_dim(&mut p, epoch), "its bright half");
     let at_0 = render_at(&mut p, epoch);
     let at_500 = render_at(&mut p, epoch + Duration::from_millis(500));
     assert_ne!(at_0, at_500, "the shimmer and the pulse moved");
@@ -781,13 +726,6 @@ fn click(col: u16, row: u16) -> MouseEvent {
 }
 
 /// A collapsed low-motion five-view panel, rendered once.
-fn collapsed_five_and_settings() -> SidePanel {
-    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "settings"]), true);
-    p.set_collapsed(true);
-    rail_rendered(&mut p);
-    p
-}
-
 fn collapsed_five() -> SidePanel {
     let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), true);
     p.set_collapsed(true);
@@ -835,66 +773,9 @@ fn a_narrow_screen_takes_the_body_over_once_the_column_is_expanded() {
     assert!(p.takes_over(), "narrow again: the takeover again");
     assert!(p.handle_key(plain(KeyCode::Esc)), "Esc is the panel's");
     assert!(
-        p.takes_over() && !p.collapsed() && !p.focused(),
-        "Esc gives the keys back and keeps the takeover on screen"
+        p.collapsed() && p.shows_rail() && !p.focused(),
+        "Esc gives the chat back as the rail"
     );
-}
-
-/// The foot row of a takeover drawn over 48 columns.
-fn takeover_foot(p: &mut SidePanel) -> String {
-    let area = Rect::new(0, 0, 48, 10);
-    let mut buf = Buffer::empty(area);
-    p.render(area, &mut buf, &Theme::default(), Instant::now());
-    (0..48).map(|x| buf[(x, 9)].symbol()).collect()
-}
-
-#[test]
-fn a_takeover_without_the_keys_shows_esc_back_to_chat() {
-    let mut p = five();
-    p.set_narrow(true);
-    p.toggle_collapsed();
-    p.set_focused(false);
-    let foot = takeover_foot(&mut p);
-    assert!(foot.starts_with("esc back to chat"), "{foot:?}");
-}
-
-#[test]
-fn a_takeover_while_the_view_takes_esc_shows_the_views_own_hint() {
-    let mut p = five();
-    tweak(&mut p.views[0], |f| f.esc = EscMode::Inner);
-    p.set_narrow(true);
-    p.toggle_collapsed();
-    let foot = takeover_foot(&mut p);
-    assert!(foot.starts_with("esc closes it, esc again back to prompt"), "{foot:?}");
-}
-
-#[test]
-fn a_tab_with_key_rows_names_the_way_back_before_them() {
-    let mut p = five();
-    tweak(&mut p.views[0], |f| f.help = FAKE_KEYS);
-    let _ = rendered(&mut p);
-    p.set_focused(true);
-    let buf = rendered(&mut p);
-    let foot = panel_row(&buf, 9);
-    assert!(
-        foot.contains("esc back to prompt · …"),
-        "the way back comes first, and no key is cut mid-word: {foot:?}"
-    );
-}
-
-#[test]
-fn a_tab_that_keeps_every_key_names_no_way_back_to_the_prompt() {
-    let mut p = five();
-    tweak(&mut p.views[0], |f| {
-        f.help = FAKE_KEYS;
-        f.esc = EscMode::Modal;
-    });
-    let _ = rendered(&mut p);
-    p.set_focused(true);
-    let buf = rendered(&mut p);
-    let foot: String = (DIVIDER..DIVIDER + 30).map(|x| buf[(x, 9)].symbol()).collect();
-    assert!(!foot.contains("esc back to prompt"), "Esc is the view's here: {foot:?}");
-    assert!(foot.contains("j k"), "{foot:?}");
 }
 
 #[test]
@@ -910,7 +791,7 @@ fn a_takeover_has_the_whole_width_and_no_divider() {
         Some(0),
         "the header starts at the screen's edge"
     );
-    assert_ne!(buf[(0, 3)].symbol(), "┃", "no divider on the left");
+    assert_ne!(buf[(0, 3)].symbol(), "║", "no divider on the left");
     let outcome = p.handle_mouse(click(0, 3));
     assert!(
         !matches!(outcome, MouseOutcome::Resize(_)),
@@ -943,8 +824,8 @@ fn width_is_the_rail_width_while_collapsed_or_narrow() {
     assert_eq!(p.width(100, 65), 31);
     p.set_icon_mode(IconMode::Ascii);
     p.set_collapsed(true);
-    assert_eq!(p.rail_width(), 4);
-    assert_eq!(p.width(100, 65), 4);
+    assert_eq!(p.rail_width(), 5);
+    assert_eq!(p.width(100, 65), 5);
 }
 
 #[test]
@@ -985,10 +866,10 @@ fn select_and_mark_unseen_while_collapsed_keep_it_collapsed_and_the_rail_shows_t
 fn rail_renders_the_icons_and_the_expand_button() {
     let mut p = collapsed_five();
     let buf = rail_rendered(&mut p);
-    assert_eq!(buf[(57, 4)].symbol(), "┃");
+    assert_eq!(buf[(57, 4)].symbol(), "║");
     // The expand button is the rail's first row; the icons stack under it.
     assert_eq!(buf[(58, 0)].symbol(), "«");
-    assert_eq!(buf[(58, 1)].symbol(), "A");
+    assert_eq!(buf[(58, 1)].symbol(), "◉");
     assert_eq!(p.hits.len(), 5);
 }
 
@@ -1025,11 +906,10 @@ fn click_on_the_expand_button_expands_on_the_current_tab() {
 fn wheel_and_divider_press_on_the_rail_do_nothing() {
     let mut p = collapsed_five();
     for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
-        for row in [1, 5] {
-            assert_eq!(p.handle_mouse(mouse(kind, 58, row)), MouseOutcome::Consumed);
-            assert_eq!(p.current_id(), Some("a"), "no tab step: {kind:?} on row {row}");
-        }
+        assert_eq!(p.handle_mouse(mouse(kind, 58, 1)), MouseOutcome::Consumed);
+        assert_eq!(p.handle_mouse(mouse(kind, 58, 5)), MouseOutcome::Consumed);
     }
+    assert_eq!(p.current_id(), Some("a"), "no tab step");
     assert_eq!(p.handle_mouse(click(57, 3)), MouseOutcome::Consumed, "no resize drag");
     assert!(p.collapsed() && !p.dragging);
     assert_eq!(p.handle_mouse(click(10, 3)), MouseOutcome::Ignored, "outside the rail");
@@ -1048,10 +928,10 @@ fn alt_digits_expand_then_select_on_a_collapsed_panel() {
 
 #[test]
 fn alt_zero_expands_then_focuses() {
-    let mut p = collapsed_five_and_settings();
+    let mut p = collapsed_five();
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(!p.collapsed() && p.focused());
-    let mut p = collapsed_five_and_settings();
+    let mut p = collapsed_five();
     p.set_narrow(true);
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(
@@ -1155,7 +1035,7 @@ impl SideView for Modal {
         self.id
     }
     fn icon(&self) -> ViewIcon {
-        ViewIcon::Todo
+        ViewIcon::Notes
     }
     fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {}
     fn on_key(&mut self, key: KeyEvent) -> bool {
@@ -1308,207 +1188,13 @@ fn the_foot_hint_follows_the_focus() {
         (DIVIDER..DIVIDER + 30).map(|x| buf[(x, 9)].symbol()).collect()
     };
     let unfocused = foot(&mut p);
-    assert!(unfocused.contains("alt+0 settings"), "{unfocused:?}");
+    assert!(unfocused.contains("alt+0 focus"), "{unfocused:?}");
     assert!(!unfocused.contains("esc back"), "{unfocused:?}");
     p.set_focused(true);
     let focused = foot(&mut p);
     assert!(focused.contains("esc back to prompt"), "{focused:?}");
     assert!(
-        focused.trim_end().ends_with("…"),
+        focused.ends_with("…"),
         "the hint is cut with an ellipsis in a 29-column column: {focused:?}"
     );
-}
-
-/// The keys a fake view lists for its focused pane.
-const FAKE_KEYS: &[KeyHelp] = &[
-    KeyHelp {
-        key: "j k",
-        action: "move",
-    },
-    KeyHelp {
-        key: "esc",
-        action: "back",
-    },
-];
-
-/// Row `y` of the 60x10 test screen over the panel's columns.
-fn panel_row(buf: &Buffer, y: u16) -> String {
-    (DIVIDER..DIVIDER + 30).map(|x| buf[(x, y)].symbol()).collect()
-}
-
-#[test]
-fn question_mark_opens_the_tabs_key_list_and_esc_closes_it_before_leaving() {
-    let mut p = five();
-    tweak(&mut p.views[0], |f| {
-        f.eats_keys = false;
-        f.help = FAKE_KEYS;
-    });
-    let _ = rendered(&mut p);
-    p.set_focused(true);
-    assert!(p.handle_key(plain(KeyCode::Char('?'))), "the panel opens its list");
-    let buf = rendered(&mut p);
-    assert!(panel_row(&buf, 2).contains("a keys"), "{:?}", panel_row(&buf, 2));
-    assert!(panel_row(&buf, 4).contains("j k") && panel_row(&buf, 4).contains("move"));
-    assert!(
-        p.handle_key(plain(KeyCode::Char('j'))),
-        "the open list keeps the other keys"
-    );
-    assert_eq!(
-        fake_keys(&p, 0),
-        vec![KeyCode::Char('?')],
-        "the view was offered `?` (and declined it), and nothing while the list is open"
-    );
-    assert!(p.handle_key(plain(KeyCode::Esc)));
-    assert!(p.focused(), "Esc closed the list and kept the focus");
-    assert!(!p.help_open());
-}
-
-#[test]
-fn a_question_mark_the_view_uses_is_the_views() {
-    let mut p = five();
-    p.set_focused(true);
-    assert!(p.handle_key(plain(KeyCode::Char('?'))));
-    assert_eq!(fake_keys(&p, 0), vec![KeyCode::Char('?')]);
-    assert!(!p.help_open(), "a view that eats `?` gets it and no list opens");
-}
-
-#[test]
-fn the_foot_hint_names_the_focused_panes_keys_when_the_view_lists_them() {
-    let mut p = five();
-    tweak(&mut p.views[0], |f| f.help = FAKE_KEYS);
-    let _ = rendered(&mut p);
-    p.set_focused(true);
-    let buf = rendered(&mut p);
-    assert!(
-        panel_row(&buf, 9).contains("esc back to prompt · …"),
-        "{:?}",
-        panel_row(&buf, 9)
-    );
-    let unfocused = {
-        p.set_focused(false);
-        panel_row(&rendered(&mut p), 9)
-    };
-    assert!(unfocused.contains("alt+0 settings"), "{unfocused:?}");
-}
-
-#[test]
-fn focus_colours_the_header_rule_and_the_divider_by_the_keys() {
-    let theme = Theme::default();
-    let mut p = five();
-    let buf = rendered(&mut p);
-    assert_eq!(
-        buf[(DIVIDER + 2, 1)].fg,
-        theme.color(Token::BorderMuted),
-        "the prompt has the keys"
-    );
-    assert_eq!(buf[(DIVIDER, 4)].fg, theme.color(Token::BorderMuted), "the divider too");
-    p.set_focused(true);
-    let buf = rendered(&mut p);
-    assert_eq!(
-        buf[(DIVIDER + 2, 1)].fg,
-        theme.color(Token::BorderAccent),
-        "the column has the keys"
-    );
-    assert_eq!(
-        buf[(DIVIDER, 4)].fg,
-        theme.color(Token::BorderAccent),
-        "the divider too"
-    );
-}
-
-#[test]
-fn click_on_the_overflow_count_selects_the_nearest_hidden_tab() {
-    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), false);
-    let _ = rendered(&mut p);
-    let (index, count) = *p.hits.last().expect("the count is drawn");
-    assert_eq!(index, 4, "the first view the strip hides");
-    let out = p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), count.x + 1, count.y));
-    assert_eq!(out, MouseOutcome::Consumed);
-    assert_eq!(p.current_id(), Some("e"));
-    let _ = rendered(&mut p);
-    assert!(
-        p.hits.iter().any(|&(i, _)| i == 4),
-        "the chosen tab is on the strip now"
-    );
-}
-
-#[test]
-fn a_key_to_a_hidden_tab_puts_it_on_the_strip() {
-    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), false);
-    let _ = rendered(&mut p);
-    assert!(p.handle_key(alt(KeyCode::Char('9'))));
-    let _ = rendered(&mut p);
-    assert!(
-        p.hits.iter().any(|&(i, _)| i == 8),
-        "alt+9's tab is drawn: {:?}",
-        p.hits
-    );
-}
-
-/// A view whose body is a picture under the text (see [`SideView::is_picture`]).
-#[derive(Default)]
-struct Picture {
-    shown: bool,
-}
-
-impl SideView for Picture {
-    fn id(&self) -> &'static str {
-        "picture"
-    }
-    fn title(&self) -> &'static str {
-        "Picture"
-    }
-    fn icon(&self) -> ViewIcon {
-        ViewIcon::Browser
-    }
-    fn is_picture(&self) -> bool {
-        true
-    }
-    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCtx<'_>) {
-        self.shown = true;
-    }
-    fn hide_images(&mut self) {
-        self.shown = false;
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-#[test]
-fn no_other_text_is_written_over_a_picture() {
-    let mut panel = SidePanel::new(vec![Box::new(Fake::new("text")), Box::new(Picture::default())], false);
-    let area = Rect::new(0, 0, 60, 20);
-    let draw = |panel: &mut SidePanel| {
-        let mut buf = Buffer::empty(area);
-        panel.render(area, &mut buf, &Theme::default(), Instant::now());
-        panel.view::<Picture>().unwrap().shown
-    };
-    assert!(panel.select("picture"));
-    assert!(panel.slide.is_none(), "no text slides out over it");
-    assert!(draw(&mut panel));
-    panel.set_focused(true);
-    panel.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-    assert!(!draw(&mut panel), "the key list has the body for itself");
-    panel.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(draw(&mut panel), "and the picture comes back");
-    assert!(panel.select("text"));
-    assert!(panel.slide.is_none(), "no text slides in over it");
-}
-
-/// A column the user made wider than the cap stays that wide on a tab that asks for a width.
-#[test]
-fn a_wanted_width_never_narrows_the_users() {
-    let mut views = boxed(&["a", "b"]);
-    tweak(&mut views[1], |f| f.wanted = Some(40));
-    let mut p = SidePanel::new(views, true);
-    p.set_width_pct(65);
-    p.select_index(1);
-    assert_eq!(p.width(100, 60), 66);
-    p.set_width_pct(30);
-    assert_eq!(p.width(100, 35), 35, "what the view asks is capped");
-    assert_eq!(p.width(100, 20), 31, "and the cap does not take the user's columns");
 }

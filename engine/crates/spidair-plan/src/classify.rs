@@ -1,8 +1,6 @@
 //! Conservative bash classifier for plan mode: a command is read-only only when every simple command in it is on the
 //! read-only list with read-only arguments. Anything unknown is mutating.
 
-use spidair_bash::{Kind, Piece, Redirect, Script, Stage, SubstitutionKind, Target, Word};
-
 /// Whether a bash command may change files or state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -28,17 +26,6 @@ const KNOWN_MUTATING: &[&str] = &[
     "apt-get", "dnf", "yum", "pacman", "brew", "gem", "composer", "wget",
 ];
 
-/// Commands of [`READ_ONLY`] with an option that writes or runs something: each of their arguments must be readable in the
-/// text, so that none is such an option only once bash has made it.
-const HAVE_WRITING_OPTIONS: &[&str] = &["find", "sort", "uniq", "git", "curl", "rg", "date", "file"];
-
-/// Stands in a word for text that bash makes at run time: a variable, a substitution, a brace list, or a file pattern at the
-/// start of a word (a file may be named `-delete`).
-const RUNTIME: char = '\u{E000}';
-
-/// Variables that hold a folder, whatever the command did before: they are kept as they are written.
-const FOLDER_VARS: &[&str] = &["HOME", "PWD"];
-
 /// `find` actions that write files or run commands.
 const FIND_ACTIONS: &[&str] = &[
     "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
@@ -60,10 +47,6 @@ const CURL_LONG: &[&str] = &[
     "--stderr",
     "--post",
     "--put",
-    "--libcurl",
-    "--etag-save",
-    "--hsts",
-    "--expand-",
 ];
 
 /// `curl` short-option letters that write files or send data (`-o`, `-X`, `-d`, ...), also inside clusters (`-sO`).
@@ -83,9 +66,9 @@ const GIT_BRANCH_WRITE: &[&str] = &[
     "--edit-description",
 ];
 
-/// Classifies a bash command line, read by `spidair-bash`: each simple command in it, also in groups and substitutions. A
-/// redirection to a file is a write, `/dev/null` aside. What the reader is not sure about, a loop, a condition, a function, an
-/// assignment and `${..}` with an operator are refused.
+/// Classifies a bash command line. Splits on `;`, `&`, `|`, `(`, `)` and newlines outside quotes, checks each piece and
+/// each `$(..)`, `<(..)` or backtick substitution as a command of its own. Any `>` outside quotes is a write, except
+/// the descriptor duplications and `/dev/null` targets that [`harmless_redirect`] accepts.
 ///
 /// ```
 /// use spidair_plan::{Verdict, classify_bash};
@@ -93,103 +76,166 @@ const GIT_BRANCH_WRITE: &[&str] = &[
 /// assert!(matches!(classify_bash("ls; rm x"), Verdict::Mutating(_)));
 /// ```
 pub fn classify_bash(command: &str) -> Verdict {
-    match spidair_bash::parse(command) {
-        Ok(script) => match classify_script(&script) {
-            Ok(()) => Verdict::ReadOnly,
-            Err(reason) => Verdict::Mutating(reason),
-        },
-        Err(unread) => Verdict::Mutating(format!(
-            "it holds {unread}, so it cannot be checked: write it in a simpler way"
-        )),
+    let scan = scan(command);
+    if scan.redirect {
+        return Verdict::Mutating("output redirection (>) writes a file".into());
     }
-}
-
-/// `Err`: why the script is not read-only.
-fn classify_script(script: &Script) -> Result<(), String> {
-    let mut stages = script.pipelines.iter().flat_map(|pipeline| &pipeline.stages);
-    stages.try_for_each(classify_stage)
-}
-
-fn classify_stage(stage: &Stage) -> Result<(), String> {
-    match stage.kind {
-        // The commands of a group stand in the script by themselves.
-        Kind::Command | Kind::Compound("(" | "{") => {}
-        // `ls() { rm x; }; ls` runs the function.
-        Kind::Compound("function") => return Err("a function can change what a command runs".into()),
-        Kind::Compound(name) => return Err(format!("`{name}` is not on the read-only list")),
-        Kind::Test => return Err("`[[` is not on the read-only list".into()),
-        Kind::Arithmetic => return Err("`((` can set a variable".into()),
-    }
-    if !stage.redirects.iter().all(is_harmless) {
-        return Err("output redirection (>) writes a file".into());
-    }
-    for substitution in stage.substitutions() {
-        if substitution.kind == SubstitutionKind::Output {
-            return Err("output redirection (>) writes a file".into());
+    for nested in &scan.nested {
+        if let Verdict::Mutating(reason) = classify_bash(nested) {
+            return Verdict::Mutating(format!("command substitution: {reason}"));
         }
-        classify_script(&substitution.script).map_err(|reason| format!("command substitution: {reason}"))?;
     }
-    let argv = stage.words.iter().map(text).collect::<Result<Vec<String>, String>>()?;
-    match argv.first() {
-        None => Ok(()),
-        // It changes what the commands after it do (`PATH=.; ls`, `GIT_EXTERNAL_DIFF=x git diff`).
-        Some(word) if is_assignment(word) => {
-            Err("an assignment can change what a command runs: write the value where it is used".into())
+    for piece in &scan.pieces {
+        if let Verdict::Mutating(reason) = classify_piece(piece) {
+            return Verdict::Mutating(reason);
         }
-        Some(_) => match classify_argv(&argv) {
-            Verdict::ReadOnly => Ok(()),
-            Verdict::Mutating(reason) => Err(reason),
-        },
     }
+    Verdict::ReadOnly
 }
 
-/// Whether a redirection writes nothing: it reads, joins two descriptors (`2>&1`), or throws the output away.
-fn is_harmless(redirect: &Redirect) -> bool {
-    let word = match &redirect.target {
-        Target::Text(_) | Target::Heredoc { .. } => return true,
-        Target::Closed => return false,
-        Target::Word(word) => word,
-    };
-    let [Piece::Text { text, quoted: false }] = &word.pieces[..] else {
-        // Of what is made at run time only an input is harmless.
-        return redirect.operator == "<";
-    };
-    match redirect.operator.as_str() {
-        "<" => true,
-        ">&" | "<&" => !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()),
-        ">" => text == "/dev/null",
-        _ => false,
-    }
+/// What [`scan`] found: simple-command pieces, substitution bodies, and whether a `>` appeared.
+#[derive(Debug, Default)]
+struct Scan {
+    pieces: Vec<String>,
+    nested: Vec<String>,
+    redirect: bool,
 }
 
-/// A word as the command gets it, with [`RUNTIME`] for what bash makes of it at run time.
-fn text(word: &Word) -> Result<String, String> {
-    let mut out = String::new();
-    for (at, piece) in word.pieces.iter().enumerate() {
-        match piece {
-            Piece::Text { text, quoted } => {
-                if at == 0 && !quoted && text.starts_with(['*', '?', '[']) {
-                    out.push(RUNTIME);
+/// Splits a command line into simple-command pieces (quotes kept for `shlex`) and substitution bodies.
+fn scan(cmd: &str) -> Scan {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = Scan::default();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if in_single {
+            in_single = c != '\'';
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        // `$(` is a substitution inside double quotes too; `<(` and `>(` are text there.
+        if next == Some('(') && (c == '$' || (!in_double && matches!(c, '<' | '>'))) {
+            out.redirect |= c == '>';
+            let (inner, end) = paren_body(&chars, i + 1);
+            out.nested.push(inner);
+            cur.push('_');
+            i = end;
+            continue;
+        }
+        if c == '`' {
+            let (inner, end) = backtick_body(&chars, i + 1);
+            out.nested.push(inner);
+            cur.push('_');
+            i = end;
+            continue;
+        }
+        if c == '>'
+            && !in_double
+            && let Some(end) = harmless_redirect(&chars, i)
+        {
+            i = end;
+            continue;
+        }
+        // A `>` inside double quotes is text, as `;` and `|` are: `rg "->" src` writes nothing.
+        if c == '>' && !in_double {
+            out.redirect = true;
+        }
+        if c == '\\' {
+            cur.push(c);
+            if let Some(n) = next {
+                cur.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        if in_double {
+            in_double = c != '"';
+            cur.push(c);
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    cur.push(c);
                 }
-                out.push_str(text);
-            }
-            Piece::Variable { name, source, .. } if FOLDER_VARS.contains(&name.as_str()) => out.push_str(source),
-            // The name of a pipe, whatever is written to it.
-            Piece::Substitution(substitution) if substitution.kind == SubstitutionKind::Input => out.push('_'),
-            Piece::Variable { .. } | Piece::Array(_) | Piece::Substitution(_) => out.push(RUNTIME),
-            // `${x:=y}` sets a variable, and `${x@P}` runs what the variable holds.
-            Piece::Expansion { .. } => {
-                return Err("${..} with an operator cannot be checked: write the command without it".into());
-            }
-            Piece::Arithmetic { .. } => {
-                return Err("$((..)) arithmetic cannot be checked: write the number".into());
+                '"' => {
+                    in_double = true;
+                    cur.push(c);
+                }
+                ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => out.pieces.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
             }
         }
+        i += 1;
     }
-    if word.has_brace_list() {
-        out.push(RUNTIME);
+    out.pieces.push(cur);
+    out
+}
+
+/// The index after a `>` at `at` when the redirection only duplicates a file descriptor (`>&2`, `2>&1`) or discards
+/// its output to `/dev/null` (`>/dev/null`, `2>/dev/null`). `None` for any other target, `>>` included.
+fn harmless_redirect(chars: &[char], at: usize) -> Option<usize> {
+    let mut j = at + 1;
+    let target_end = if chars.get(j) == Some(&'&') {
+        j += 1;
+        let digits = chars[j..].iter().take_while(|c| c.is_ascii_digit()).count();
+        (digits > 0).then_some(j + digits)?
+    } else {
+        while matches!(chars.get(j), Some(' ' | '\t')) {
+            j += 1;
+        }
+        let dev_null: Vec<char> = "/dev/null".chars().collect();
+        (chars.get(j..j + dev_null.len()) == Some(dev_null.as_slice())).then_some(j + dev_null.len())?
+    };
+    let ends_word = chars
+        .get(target_end)
+        .is_none_or(|c| c.is_whitespace() || ";&|()<>".contains(*c));
+    ends_word.then_some(target_end)
+}
+
+/// The text inside `(` at `open` (exclusive of the parens) and the index after the matching `)`. Unclosed: to the end.
+fn paren_body(chars: &[char], open: usize) -> (String, usize) {
+    let mut depth = 0usize;
+    for (j, &ch) in chars.iter().enumerate().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (chars[open + 1..j].iter().collect(), j + 1);
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(out)
+    (chars[open + 1..].iter().collect(), chars.len())
+}
+
+/// The text of a backtick substitution starting after the opening backtick at `start`, and the index after the closing
+/// one. Unclosed: to the end.
+fn backtick_body(chars: &[char], start: usize) -> (String, usize) {
+    for (j, &ch) in chars.iter().enumerate().skip(start) {
+        if ch == '`' {
+            return (chars[start..j].iter().collect(), j + 1);
+        }
+    }
+    (chars[start..].iter().collect(), chars.len())
+}
+
+/// Classifies one simple command (no operators left in it).
+fn classify_piece(piece: &str) -> Verdict {
+    let Some(words) = shlex::split(piece) else {
+        return Verdict::Mutating("unbalanced quotes: cannot check the command".into());
+    };
+    let argv: Vec<String> = words.into_iter().skip_while(|w| is_assignment(w)).collect();
+    if argv.is_empty() {
+        return Verdict::ReadOnly;
+    }
+    classify_argv(&argv)
 }
 
 /// `NAME=value` (a shell assignment before the command).
@@ -200,20 +246,8 @@ fn is_assignment(word: &str) -> bool {
 
 /// Classifies a command by name and arguments.
 fn classify_argv(argv: &[String]) -> Verdict {
-    if argv[0].contains(RUNTIME) {
-        return Verdict::Mutating("the command's name is known at run time only".into());
-    }
-    let name = match argv[0].rsplit_once('/') {
-        None => argv[0].as_str(),
-        Some(("/bin" | "/usr/bin", name)) => name,
-        Some(_) => return Verdict::Mutating(format!("`{}` runs a program by its path", argv[0])),
-    };
+    let name = argv[0].rsplit('/').next().unwrap_or_default();
     let rest = &argv[1..];
-    if HAVE_WRITING_OPTIONS.contains(&name) && rest.iter().any(|a| a.contains(RUNTIME)) {
-        return Verdict::Mutating(format!(
-            "an argument of `{name}` is made at run time (a variable, $(..), {{..}} or a leading *) and may be an option that writes: write it out, or as ./*"
-        ));
-    }
     match name {
         "git" => classify_git(rest),
         "find" => match rest.iter().find(|a| FIND_ACTIONS.contains(&a.as_str())) {
@@ -223,28 +257,18 @@ fn classify_argv(argv: &[String]) -> Verdict {
         "sort"
             if rest
                 .iter()
-                .any(|a| writes_output(a, 'o', "--output") || is_long(a, "--compress-program")) =>
+                .any(|a| writes_output(a, 'o', "--output") || a.starts_with("--compress-program")) =>
         {
             Verdict::Mutating("sort -o writes a file".into())
         }
-        // A pattern may stand for two files, and the second is the output.
-        "uniq"
-            if rest.iter().filter(|a| *a == "-" || !a.starts_with('-')).count() > 1
-                || rest.iter().any(|a| a.contains(['*', '?', '['])) =>
-        {
+        "uniq" if rest.iter().filter(|a| !a.starts_with('-')).count() > 1 => {
             Verdict::Mutating("uniq with an output file writes a file".into())
         }
         "date" if rest.iter().any(|a| writes_output(a, 's', "--set")) => {
             Verdict::Mutating("date --set changes the system clock".into())
         }
-        "rg" if rest
-            .iter()
-            .any(|a| a == "--pre" || a.starts_with("--pre=") || a.starts_with("--hostname-bin")) =>
-        {
-            Verdict::Mutating("rg --pre and --hostname-bin run a command".into())
-        }
-        "file" if rest.iter().any(|a| writes_output(a, 'C', "--compile")) => {
-            Verdict::Mutating("file -C writes a magic file".into())
+        "rg" if rest.iter().any(|a| a == "--pre" || a.starts_with("--pre=")) => {
+            Verdict::Mutating("rg --pre runs a command".into())
         }
         // A directory change does not mutate anything; `cd` with no argument is read-only too.
         "cd" => Verdict::ReadOnly,
@@ -256,16 +280,10 @@ fn classify_argv(argv: &[String]) -> Verdict {
     }
 }
 
-/// True when `arg` is the long option `long`, also shortened as GNU programs take it (`--out=f`).
-fn is_long(arg: &str, long: &str) -> bool {
-    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-    name.len() > 2 && (name.starts_with(long) || long.starts_with(name))
-}
-
-/// True when `arg` is the long option `long` (see [`is_long`]) or a short cluster containing `letter`.
+/// True when `arg` is the long option `long` (or a prefix of it) or a short cluster containing `letter`.
 fn writes_output(arg: &str, letter: char, long: &str) -> bool {
     if arg.starts_with("--") {
-        return is_long(arg, long);
+        return arg.starts_with(long);
     }
     arg.strip_prefix('-').is_some_and(|s| s.contains(letter))
 }
@@ -289,8 +307,7 @@ fn classify_git(args: &[String]) -> Verdict {
     };
     let opts: Vec<&str> = rest.map(String::as_str).collect();
     let read_only = match sub {
-        // `--ext-diff` runs the program that the repository's own config names.
-        s if GIT_READ_ONLY.contains(&s) => !opts.iter().any(|a| is_long(a, "--output") || is_long(a, "--ext-diff")),
+        s if GIT_READ_ONLY.contains(&s) => !opts.iter().any(|a| a.starts_with("--output")),
         "branch" => branch_is_listing(&opts),
         _ => false,
     };
@@ -305,10 +322,9 @@ fn classify_git(args: &[String]) -> Verdict {
 fn branch_is_listing(opts: &[&str]) -> bool {
     opts.iter().all(|a| {
         if let Some(long) = a.strip_prefix("--") {
-            !GIT_BRANCH_WRITE.iter().any(|w| {
-                w.strip_prefix("--")
-                    .is_some_and(|w| long.starts_with(w) || w.starts_with(long))
-            })
+            !GIT_BRANCH_WRITE
+                .iter()
+                .any(|w| w.strip_prefix("--").is_some_and(|w| long.starts_with(w)))
         } else {
             a.strip_prefix('-')
                 .is_some_and(|s| !s.is_empty() && !s.contains(['d', 'D', 'm', 'M', 'c', 'C', 'f', 'u']))
@@ -319,12 +335,8 @@ fn branch_is_listing(opts: &[&str]) -> bool {
 /// `curl` with no option that saves a file, sends data or changes the method. A plain GET prints to stdout.
 fn classify_curl(args: &[String]) -> Verdict {
     let writes = args.iter().any(|a| {
-        // `-w '%output{file}'` writes a file.
-        if a.contains("%output") {
-            return true;
-        }
         if a.starts_with("--") {
-            a != "--cookie" && CURL_LONG.iter().any(|l| is_long(a, l))
+            CURL_LONG.iter().any(|l| a.starts_with(l))
         } else {
             a.strip_prefix('-')
                 .is_some_and(|s| s.contains(|c| CURL_SHORT.contains(&c)))
