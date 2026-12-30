@@ -381,3 +381,32 @@ async fn an_abort_of_an_idle_child_does_not_abort_its_next_run() {
     assert_eq!(sent(&mut lines), Vec::<Value>::new());
     drain(&mut events);
 }
+
+/// A forgotten job that prints progress every so often does not keep its report for ever: only a change of the jobs (or
+/// a new run) moves the 30-minute wait.
+#[tokio::test(start_paused = true)]
+async fn job_progress_lines_do_not_extend_the_wait() {
+    let (mut reader, _events, _commands, _lines) = held();
+    let until = lock(&reader.turn).held.as_ref().unwrap().until;
+    tokio::time::advance(Duration::from_mins(20)).await;
+    reader.handle(&json!({"type": "job_progress", "jobId": "job-1", "output": "GET /health 2"}));
+    let after = lock(&reader.turn).held.as_ref().unwrap().until;
+    assert_eq!(after, until, "a progress line does not move the wait");
+}
+
+/// One subtree node that does not read costs that node only: the others still update the tree.
+#[test]
+fn a_bad_subtree_node_does_not_drop_the_others() {
+    let (r, mut rx) = reader();
+    let good = json!({
+        "id": "run-1", "agent": "worker", "task": "t", "status": "running", "depth": 1,
+        "cwd": "/w", "output": "/o", "startedMs": 0, "turns": 0, "toolCalls": 0, "tokens": 0,
+        "activity": ""
+    });
+    r.subtree(&json!({"details": {"runs": [good, {"id": "run-2"}]}}));
+    let ChildEvent::Subtree(nodes) = rx.try_recv().unwrap() else {
+        panic!("expected a subtree");
+    };
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, "run-1");
+}

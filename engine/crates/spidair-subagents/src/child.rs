@@ -767,15 +767,28 @@ impl Reader {
         format!("background job {}", names.join(", "))
     }
 
-    /// Follows the child's jobs, and the wait for them.
+    /// Follows the child's jobs, and the wait for them. Only a change of the jobs or a new run moves the wait for a
+    /// held child: a job that prints progress lines (`job_progress` and the like) does not keep its report for ever.
     fn follow_jobs(&mut self, v: &Value) {
         let id = || v["jobId"].as_str().unwrap_or_default().to_owned();
-        match v["type"].as_str() {
-            Some("job_started") => drop(self.jobs.insert(id())),
-            Some("job_finished") => drop(self.jobs.remove(&id())),
+        let changed = match v["type"].as_str() {
+            Some("job_started") => {
+                self.jobs.insert(id());
+                true
+            }
+            Some("job_finished") => {
+                self.jobs.remove(&id());
+                true
+            }
             // The result of a job (or a steer) goes on with the conversation: a new report comes.
-            Some("agent_start") => self.run_began(),
-            _ => {}
+            Some("agent_start") => {
+                self.run_began();
+                true
+            }
+            _ => false,
+        };
+        if !changed {
+            return;
         }
         let mut turn = lock(&self.turn);
         let until = Instant::now() + self.silence(turn.steers);
@@ -887,9 +900,18 @@ impl Reader {
 
     /// Emits the run tree in the `details.runs` of a `subagent` tool result, if any.
     fn subtree(&self, result: &Value) {
-        if let Ok(runs) = Vec::<RunNode>::deserialize(&result["details"]["runs"]) {
-            self.emit(ChildEvent::Subtree(runs));
+        let Some(runs) = result["details"]["runs"].as_array() else {
+            return;
+        };
+        // One node that does not read (a field of a newer engine, a corrupt write) costs that node only, not the tree.
+        let mut nodes = Vec::with_capacity(runs.len());
+        for value in runs {
+            match serde_json::from_value::<RunNode>(value.clone()) {
+                Ok(node) => nodes.push(node),
+                Err(e) => spidair_types::log_line(&format!("subagent subtree node not read: {e}")),
+            }
         }
+        self.emit(ChildEvent::Subtree(nodes));
     }
 
     fn tool_start(&mut self, tool: &str, args: &Value) {

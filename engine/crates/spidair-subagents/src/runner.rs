@@ -969,8 +969,7 @@ impl Runner {
         // A run that never started makes its worktree now, as its first start would (see `start`). The worktree of one that
         // did was unlocked when it ended: it is locked again, so no pruning removes it under the new child.
         let (cwd, wt) = if fresh {
-            self.prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
-                .await?
+            self.fresh_place(id, &node).await?
         } else {
             if let Some(info) = &node.worktree {
                 let _ = worktree::relock(info, id).await;
@@ -989,6 +988,21 @@ impl Runner {
         let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
         spawn(async move { this.pump(&run, &id, round, child, rx).await });
         Ok(true)
+    }
+
+    /// Where a fresh revival works: the worktree the run already made when its folder exists (a run that failed after the
+    /// worktree was made has no session file, so it is fresh too), else a new worktree as its first start would make.
+    async fn fresh_place(&self, id: &str, node: &RunNode) -> Result<(PathBuf, Option<WorktreeInfo>)> {
+        if let Some(info) = node
+            .worktree
+            .clone()
+            .filter(|info| worktree::dir_in(info, &node.cwd).is_dir())
+        {
+            let _ = worktree::relock(&info, id).await;
+            return Ok((worktree::dir_in(&info, &node.cwd), Some(info)));
+        }
+        self.prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
+            .await
     }
 
     /// What a revived run is sent for the reply `text`, and whether that is its first start: a run that never had a child has no
@@ -1693,6 +1707,9 @@ mod ending_tests;
 #[cfg(test)]
 mod held_tests;
 
+#[cfg(test)]
+#[path = "runner/revive_worktree_tests.rs"]
+mod revive_worktree_tests;
 #[cfg(test)]
 #[path = "runner/timeout_tests.rs"]
 mod timeout_tests;

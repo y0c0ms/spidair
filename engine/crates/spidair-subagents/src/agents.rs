@@ -68,6 +68,11 @@ fn fields(front: &str) -> std::result::Result<Vec<(String, String)>, String> {
             .split_once(':')
             .ok_or_else(|| format!("line without ':': {trimmed}"))?;
         let value = unquote(value.trim()).to_owned();
+        if matches!(value.as_str(), ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            return Err(format!(
+                "{key}: block text ({value}) is not read; keep the value on one line"
+            ));
+        }
         if value.is_empty() {
             block = Some(out.len());
         }
@@ -142,11 +147,12 @@ fn set(def: &mut AgentDef, key: &str, value: &str) -> std::result::Result<(), St
     Ok(())
 }
 
-/// A comma-separated list, trimmed, without empty entries.
+/// A comma-separated or YAML block list (`- item` lines), trimmed, without empty entries.
 fn list(value: &str) -> Vec<String> {
     value
-        .split(',')
+        .split([',', '\n'])
         .map(str::trim)
+        .map(|s| s.strip_prefix("- ").unwrap_or(s).trim())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
@@ -210,6 +216,13 @@ pub fn discover(dirs: &[PathBuf]) -> (Vec<AgentDef>, Vec<Error>) {
     errors.extend(builtin_errors);
     let mut defs: BTreeMap<String, AgentDef> = builtin.into_iter().map(|d| (d.name.clone(), d)).collect();
     for def in found {
+        if def.runner.is_some() {
+            errors.push(Error::BadAgent {
+                path: def.source.clone().unwrap_or_else(|| PathBuf::from("<inline>")),
+                reason: format!("{}: {}", def.name, builtin::NO_EXTERNAL_CLI),
+            });
+            continue;
+        }
         defs.insert(def.name.clone(), def);
     }
     (defs.into_values().collect(), errors)
@@ -1189,3 +1202,7 @@ mod tests {
 #[cfg(test)]
 #[path = "agents/repo_tests.rs"]
 mod repo_tests;
+
+#[cfg(test)]
+#[path = "agents/yaml_tests.rs"]
+mod yaml_tests;
