@@ -1335,6 +1335,10 @@ impl Agent {
         }
         st.cfg.provider = provider;
         st.cfg.model = model;
+        // Under the lock, as the hooks must be fast and must not call the agent back (see `LifecycleHook`).
+        for hook in &st.cfg.lifecycle_hooks {
+            hook.model_changed(&st.cfg.model);
+        }
     }
 
     /// Sets the chosen thinking level. It does not change the request effort: a model that cannot change its effort

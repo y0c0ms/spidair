@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-30
+- subagents: a finished run delivered after a restart can be replied to, a run waiting for an answer no longer times out, a top-level budget with tasks or chain is refused loudly, and a model switch updates the cost limit's prices (engine/fix-m-subagents2)
+
 ## 2026-12-29
 - update: a release without notes or name no longer breaks the list; a slow download is not cut at two minutes (30 s of silence instead); a version still on disk after a rollback can be activated again without downloading; `/update check` only reports the release (engine/fix-m-update)
 - a job result or prompt that comes in while a switch holds the agent waits for the switch: it no longer starts a turn in the conversation being left, and a take-over that keeps the same conversation (like `/compact`) sends it after, once (engine/take-over-wish)

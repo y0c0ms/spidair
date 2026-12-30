@@ -7,8 +7,8 @@ use serde_json::json;
 use spidair_agent::{Agent, AgentConfig};
 use spidair_budget::{BudgetHook, Limits, Notifier};
 use spidair_types::{
-    AssistantAccumulator, AssistantEvent, CancelToken, Message, Model, Provider, StopReason, StreamRequest, ToolCall,
-    Usage, UserMessage,
+    AssistantAccumulator, AssistantEvent, CancelToken, Message, Model, ModelCost, Provider, StopReason, StreamRequest,
+    ToolCall, Usage, UserMessage,
 };
 use tokio::sync::mpsc;
 
@@ -252,4 +252,31 @@ async fn unknown_cost_is_reported_once_per_run_under_a_cost_limit() {
     let msgs = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!(msgs, ["budget: cost limit cannot be enforced: model has no price"; 2]);
     assert_eq!(last_error(&agent), None);
+}
+
+/// The session starts on an unpriced model, then switches to a priced one: the cost limit now counts that model's
+/// prices (before, the hook kept the first model's unknown price and could not enforce a cost limit).
+#[tokio::test]
+async fn a_model_switch_to_a_priced_model_makes_the_cost_limit_apply() {
+    let cost_limit = Limits {
+        max_cost_usd: Some(0.05),
+        ..Limits::NONE
+    };
+    let (hook, _seen) = hook(cost_limit, Limits::NONE);
+    let provider: Arc<dyn Provider> = Arc::new(Fixed {
+        steps: Mutex::new(VecDeque::from([(100, true), (1, false)])),
+    });
+    let mut cfg = AgentConfig::new(Arc::clone(&provider), model());
+    cfg.lifecycle_hooks = vec![hook.clone()];
+    let agent = Agent::new(cfg);
+    let mut priced = model();
+    priced.cost = ModelCost {
+        input: 1000.0,
+        output: 1000.0,
+        ..ModelCost::default()
+    };
+    agent.set_selection(provider, priced);
+    agent.prompt(UserMessage::new("go")).await;
+    let err = last_error(&agent).unwrap_or_default();
+    assert!(err.starts_with("run budget exceeded: cost"), "{err}");
 }

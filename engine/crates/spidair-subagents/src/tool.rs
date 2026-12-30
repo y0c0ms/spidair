@@ -612,6 +612,11 @@ impl SubagentTool {
                 "give a spawn's model as model (a marked model) or as unlisted_model, not both",
             ));
         }
+        if args.budget.is_some() && (args.tasks.is_some() || args.chain.is_some()) {
+            return Err(done_err(
+                "budget is per step with tasks or chain: give each step its own budget, not one at the top level",
+            ));
+        }
         let req = |s: Step| Spawn {
             unlisted: s.model.is_none() && s.unlisted_model.is_some(),
             req: LaunchRequest {
@@ -1006,7 +1011,7 @@ impl Tool for SubagentTool {
             "properties": {
                 "agent": {"type": "string"},
                 "task": {"type": "string", "description": "{previous} is replaced by the previous step's result"},
-                "model": model, "unlisted_model": unlisted, "thinking": thinking
+                "model": model, "unlisted_model": unlisted, "thinking": thinking, "budget": budget_property()
             },
             "required": ["task", "thinking"],
             "anyOf": names_model
@@ -3920,3 +3925,7 @@ mod progress_tests;
 #[cfg(test)]
 #[path = "tool/delivery_tests.rs"]
 mod delivery_tests;
+
+#[cfg(test)]
+#[path = "tool/budget_args_tests.rs"]
+mod budget_args_tests;

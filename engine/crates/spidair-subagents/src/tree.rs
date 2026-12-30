@@ -484,7 +484,9 @@ impl Registry {
             } else {
                 ToolOutput::text(text)
             };
-            let node = record.node;
+            let mut node = record.node;
+            // The record's status can lag behind a crash between the output write and the status write: the output says.
+            node.status = status;
             let mut remote = record.remote;
             stop_runs(&mut remote, now_ms());
             self.lock().insert(
@@ -1823,6 +1825,18 @@ mod tests {
             assert_eq!(spidair_types::blocks_text(&found[0].1.content), "how it ended");
             assert_eq!(found[0].1.is_error, is_error, "{status:?}");
         }
+    }
+
+    /// The record said running (the engine died between the output write and the status write): the delivered node
+    /// carries the status its output ends in.
+    #[test]
+    fn an_undelivered_run_is_listed_with_the_status_of_its_output() {
+        let (dir, r) = reg();
+        let node = finished_undelivered(&r, RunStatus::Done, "the report");
+        r.set_status(&node.id, RunStatus::Running).unwrap();
+        let found = later(&dir).undelivered("sess-a");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.status, RunStatus::Done);
     }
 
     #[cfg(unix)]

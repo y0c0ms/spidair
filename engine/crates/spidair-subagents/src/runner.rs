@@ -1170,12 +1170,17 @@ impl Runner {
         let node = self
             .registry
             .get(id)
-            .filter(|n| n.status == RunStatus::Interrupted)
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    RunStatus::Interrupted | RunStatus::Done | RunStatus::Failed | RunStatus::Stopped
+                )
+            })
             .ok_or_else(|| Error::UnknownRun(id.into()))?;
         let def = agents::find(&self.agents, &node.agent)?.clone();
         let end = Segment {
             id: id.to_owned(),
-            status: RunStatus::Interrupted,
+            status: node.status,
             text: node.activity,
         };
         let run = Arc::new(Run::new(def, node.model, node.thinking, Some(end)));
@@ -1319,15 +1324,20 @@ impl Runner {
         child: Arc<Child>,
         mut rx: mpsc::UnboundedReceiver<ChildEvent>,
     ) {
-        let deadline = self.timeout.map(|t| Instant::now() + t);
+        let mut timeout = RunningTimeout::new(self.timeout);
         let mut segment = run.segment.subscribe();
         loop {
+            let paused = self
+                .registry
+                .get(id)
+                .is_some_and(|n| matches!(n.status, RunStatus::Waiting | RunStatus::Interrupted));
+            let deadline = timeout.next_deadline(paused);
             // In this order, so that what a race test finds depends on its schedule only, and no flood of events holds up an end.
             let event = tokio::select! {
                 biased;
                 () = ended(&mut segment) => return,
                 () = expiry(deadline) => {
-                    let minutes = self.timeout.unwrap_or_default().as_secs() / 60;
+                    let minutes = timeout.minutes();
                     return self.halt(run, id, Some(round), &format!("timed out after {minutes} min")).await;
                 }
                 event = rx.recv() => event,
@@ -1624,6 +1634,48 @@ async fn ended(segment: &mut watch::Receiver<Option<Segment>>) {
         .await;
 }
 
+/// The work timeout of a run's pump: counts the time the child works, not the time the run waits for an answer (Waiting
+/// or Interrupted).
+struct RunningTimeout {
+    total: Option<Duration>,
+    left: Option<Duration>,
+    paused: bool,
+    since: Instant,
+}
+
+impl RunningTimeout {
+    fn new(total: Option<Duration>) -> Self {
+        Self {
+            total,
+            left: total,
+            paused: false,
+            since: Instant::now(),
+        }
+    }
+
+    /// Records the start of one pass of the pump: adds the time since the last pass to what is used while the run was
+    /// not paused, then returns when the timeout runs out (`None` while paused or without a timeout).
+    fn next_deadline(&mut self, paused: bool) -> Option<Instant> {
+        if !self.paused
+            && let Some(left) = self.left.as_mut()
+        {
+            *left = left.saturating_sub(self.since.elapsed());
+        }
+        self.paused = paused;
+        self.since = Instant::now();
+        if paused {
+            None
+        } else {
+            self.left.map(|left| self.since + left)
+        }
+    }
+
+    /// The timeout as whole minutes, for the message of a run timed out.
+    fn minutes(&self) -> u64 {
+        self.total.unwrap_or_default().as_secs() / 60
+    }
+}
+
 /// Sleeps until `deadline`, forever without one.
 async fn expiry(deadline: Option<Instant>) {
     match deadline {
@@ -1640,6 +1692,10 @@ mod race;
 mod ending_tests;
 #[cfg(test)]
 mod held_tests;
+
+#[cfg(test)]
+#[path = "runner/timeout_tests.rs"]
+mod timeout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3744,5 +3800,26 @@ mod tests {
         r.reply(&id, "again").await.unwrap_err();
         assert_eq!(wait(&r, &id).await.status, RunStatus::Failed, "its old end is back");
         assert!(!any_worktree_locked(&repo));
+    }
+
+    /// A finished run whose result was not delivered before the engine died is delivered by the next process and can be
+    /// replied to there: the reply revives it from its session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_run_delivered_after_a_restart_can_be_replied_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        r.set_session(Some("s1"));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        r.registry().expect_delivery(std::slice::from_ref(&id), "job-1");
+        orphan_all_runs(&dir.path().join("runs"));
+        let later = runner(dir.path(), 4, None);
+        later.set_session(Some("s1"));
+        assert_eq!(later.registry().undelivered("s1").len(), 1, "the result is owed");
+        later.reply(&id, "next").await.unwrap();
+        let seg = wait(&later, &id).await;
+        assert_eq!(seg.status, RunStatus::Done, "{}", seg.text);
+        assert!(seg.text.contains("done: next"), "{}", seg.text);
     }
 }

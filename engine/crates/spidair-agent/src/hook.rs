@@ -176,6 +176,9 @@ pub trait LifecycleHook: Send + Sync {
     fn turn_end(&self, _turn: u32, _usage: &Usage) {}
     /// The session ended (fired by the app layer, not by the agent).
     fn session_end(&self) {}
+    /// The model of the session changed to `model` (a `/model` switch or a switch the host made): a hook that depends on
+    /// the model's settings, such as the budget's prices, takes them from here.
+    fn model_changed(&self, _model: &spidair_types::Model) {}
     /// The request effort of the session, given the chosen level (`base`). Each hook maps it in order. For a model that
     /// takes mid-conversation effort it is called for every request; for any other model once, when the effort is fixed: the
     /// session's first request, and the first request after a compaction (see `Agent::request_thinking`). The default keeps `base`.
