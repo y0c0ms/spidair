@@ -11,7 +11,7 @@ use spidair_types::{
 };
 
 use crate::convert::{Prepared, clamp_level, compat_bool, mapped_level, system_text, transform};
-use crate::http::Cx;
+use crate::http::{Cx, stream_error_text};
 use crate::strict::{make_strict_json_schema, resolve_strict};
 
 /// Pi's `getGeminiMajorVersion`: the number after `gemini-` or `gemini-live-` anywhere in the id.
@@ -419,7 +419,7 @@ impl ChunkState {
     pub(crate) fn chunk(&mut self, chunk: &Value, cx: &mut Cx) -> Result<(), String> {
         self.chunks += 1;
         if let Some(err) = chunk.get("error").filter(|e| e.is_object()) {
-            return Err(err["message"].as_str().map_or_else(|| err.to_string(), str::to_owned));
+            return Err(stream_error_text(err));
         }
         if let Some(reason) = chunk["promptFeedback"]["blockReason"].as_str() {
             self.prompt_block

@@ -88,6 +88,9 @@ struct Log {
     /// Count of [`CacheStats::forget_previous`] calls.
     forgets: u64,
     previous: Option<PreviousRequest>,
+    /// The previous request that the newest request took out, with the seq of the request that took it: put back when
+    /// that request is refused and replaced, so its replacement is compared with the last request sent.
+    replaced: Option<(u64, Option<PreviousRequest>)>,
 }
 
 /// The cache accounting of a provider. Clone it into [`crate::CacheOptions`] and keep a copy to read the report.
@@ -137,6 +140,7 @@ impl CacheStats {
         let mut log = self.lock();
         log.forgets += 1;
         log.previous = None;
+        log.replaced = None;
     }
 
     /// Takes the previous request out, for the next request to compare with.
@@ -147,6 +151,23 @@ impl CacheStats {
     /// Keeps `request` as the one the next request is compared with.
     pub(crate) fn remember_previous(&self, request: PreviousRequest) {
         self.lock().previous = Some(request);
+    }
+
+    /// Keeps the previous request that request `seq` compared with and took out, so it is put back when `seq` is
+    /// refused and replaced (see [`CacheStats::restore_previous`]).
+    pub(crate) fn keep_replaced(&self, seq: u64, taken: Option<PreviousRequest>) {
+        self.lock().replaced = Some((seq, taken));
+    }
+
+    /// Puts back the previous request that request `seq` took out: its replacement is compared with the last request
+    /// sent, not with the refused one. Does nothing when `seq` did not take the newest one.
+    pub(crate) fn restore_previous(&self, seq: u64) {
+        let mut log = self.lock();
+        if log.replaced.as_ref().is_some_and(|(at, _)| *at == seq)
+            && let Some((_, taken)) = log.replaced.take()
+        {
+            log.previous = taken;
+        }
     }
 
     /// How many times [`CacheStats::forget_previous`] was called.
@@ -192,6 +213,7 @@ impl CacheStats {
     /// Takes back a request that was replaced before it was sent (its entry and its counts). An entry already pushed
     /// out of the recent list is left in the totals.
     fn withdraw(&self, seq: u64) {
+        self.restore_previous(seq);
         let mut log = self.lock();
         if let Some(pos) = log.recent.iter().position(|s| s.seq == seq)
             && let Some(stat) = log.recent.remove(pos)
@@ -215,6 +237,17 @@ impl CacheTicket {
     /// Records the usage of the response (an entry already pushed out of the recent list is left alone).
     pub(crate) fn finish(self, usage: CacheUsage) {
         self.stats.finish(self.seq, usage);
+    }
+
+    /// The request's number in the cache stats.
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Puts back the previous request the refused one took out (see [`CacheStats::restore_previous`]): the rebuilt
+    /// request is compared with the last request sent, not with the refused one.
+    pub(crate) fn restore_previous(&self) {
+        self.stats.restore_previous(self.seq);
     }
 
     /// Takes the request back: it was rejected and replaced by a rebuilt one, which records its own ticket.

@@ -88,6 +88,16 @@ pub fn rewrite_cost(model: &Model, tokens: u64, long_retention: bool) -> Option<
     write_usd(model, tokens, long_retention_for(model, long_retention))
 }
 
+/// The cache retention of `model`: 1 hour with long retention, unless the model does not take it
+/// (`supportsLongCacheRetention`), else 5 minutes.
+pub fn cache_ttl_for(model: &Model, long_retention: bool) -> std::time::Duration {
+    if long_retention_for(model, long_retention) {
+        crate::expiry::CACHE_TTL_LONG
+    } else {
+        crate::expiry::CACHE_TTL_SHORT
+    }
+}
+
 /// Whether a request of `model` asks for the 1 h cache: the host's retention (`long_retention`), unless the model does
 /// not take long retention (`supportsLongCacheRetention`). Anthropic's `ttl: 1h` breakpoints follow this.
 pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
@@ -99,6 +109,9 @@ pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
 fn write_price(model: &Model, long: bool) -> f64 {
     if long && model.api == "anthropic-messages" {
         2.0 * model.cost.input
+    } else if model.api != "anthropic-messages" && model.cost.cache_write <= 0.0 {
+        // An API without a cache-write price bills the re-sent prompt as input.
+        model.cost.input
     } else {
         model.cost.cache_write
     }
@@ -125,8 +138,13 @@ fn write_note(model: &Model, tokens: u64, long: bool) -> String {
         ("anthropic-messages", false) => ", 5m",
         _ => "",
     };
+    let rate = if model.api != "anthropic-messages" && model.cost.cache_write <= 0.0 {
+        "input"
+    } else {
+        "cache write"
+    };
     format!(
-        " (about {} at ${}/M cache write{ttl})",
+        " (about {} at ${}/M {rate}{ttl})",
         format_usd(usd),
         write_price(model, long)
     )
@@ -186,7 +204,7 @@ impl Control {
     pub(crate) fn apply(&self, body: &mut Value, session: Option<&str>, model: &Model) -> CacheTicket {
         limit_breakpoints(body, self.options.max_breakpoints.min(MAX_BREAKPOINTS));
         order_ttls(body);
-        let bust = self.check(session, model, fingerprint(body));
+        let (bust, taken) = self.check(session, model, fingerprint(body));
         if let Some(b) = &bust {
             tracing::warn!(
                 reason = %b.reason,
@@ -194,23 +212,26 @@ impl Control {
                 "prompt cache will be busted"
             );
         }
-        self.options.stats.begin(&model.id, bust)
+        let ticket = self.options.stats.begin(&model.id, bust);
+        self.options.stats.keep_replaced(ticket.seq(), taken);
+        ticket
     }
 
     /// Compares `next` with the previous request of the same session and keeps `next` for the following one. The
     /// reprocessed tokens of a bust are scaled as Node does (see [`scale_factor`]). The warning goes to the notifier,
     /// if there is one; a change of model is warned about only when its input is billed.
-    fn check(&self, session: Option<&str>, model: &Model, next: Fingerprint) -> Option<CacheBust> {
+    fn check(
+        &self,
+        session: Option<&str>,
+        model: &Model,
+        next: Fingerprint,
+    ) -> (Option<CacheBust>, Option<PreviousRequest>) {
         let estimate = next.estimate();
-        let previous = self
-            .options
-            .stats
-            .take_previous()
-            .filter(|p| p.session.as_deref() == session);
-        let bust = previous.as_ref().and_then(|p| self.bust_from(p, model, &next));
-        let switched = previous
-            .as_ref()
-            .is_some_and(|p| p.model != model.id || p.provider != model.provider);
+        // What was taken out is kept to be put back if this request is refused and replaced.
+        let taken = self.options.stats.take_previous();
+        let previous = taken.as_ref().filter(|p| p.session.as_deref() == session);
+        let bust = previous.and_then(|p| self.bust_from(p, model, &next));
+        let switched = previous.is_some_and(|p| p.model != model.id || p.provider != model.provider);
         self.options.stats.remember_previous(PreviousRequest {
             session: session.map(str::to_owned),
             api: self.api.clone(),
@@ -233,7 +254,7 @@ impl Control {
             };
             notify(&warning_text(b), cause);
         }
-        bust
+        (bust, taken)
     }
 
     /// The bust of a request against the previous request `prev`: a diff of the two prompts when both go to the same
@@ -932,6 +953,40 @@ mod tests {
             told.lock().unwrap().is_empty(),
             "the rewrite after a compaction is not a bust"
         );
+    }
+
+    #[test]
+    fn a_model_whose_cache_write_price_is_zero_is_priced_at_its_input_price() {
+        // A chat-completions API has no separate cache-write price: the re-sent prompt is billed as input.
+        let mut model = priced("openrouter", "glm-5.3", "openai-completions", 2.0);
+        model.cost.cache_write = 0.0;
+        assert_eq!(rewrite_cost(&model, 100_000, false), Some(0.2));
+        assert!(
+            write_note(&model, 100_000, false).contains("at $2/M input"),
+            "{}",
+            write_note(&model, 100_000, false)
+        );
+        // A free model stays free, and Anthropic's own write price is kept.
+        assert_eq!(rewrite_cost(&Model::default(), 100_000, false), None);
+        assert!(write_note(&opus_5_5(), 100_000, false).contains("at $5/M cache write"));
+        // A model that does not keep a long cache keeps 5 minutes though the host asked for 1 hour.
+        let mut short = opus_5_5();
+        short.compat = Some(json!({"supportsLongCacheRetention": false}));
+        assert_eq!(cache_ttl_for(&short, true), crate::CACHE_TTL_SHORT);
+        assert_eq!(cache_ttl_for(&opus_5_5(), true), crate::CACHE_TTL_LONG);
+    }
+
+    #[test]
+    fn a_non_anthropic_model_with_its_own_cache_write_price_is_priced_at_it() {
+        // A chat-completions model that states its own write price: billed at that price (not input), for either ttl,
+        // and the note names the cache write, not input.
+        let mut model = priced("openrouter", "glm-5.3", "openai-completions", 2.0);
+        model.cost.cache_write = 0.5;
+        assert_eq!(rewrite_cost(&model, 100_000, false), Some(0.05));
+        assert_eq!(rewrite_cost(&model, 100_000, true), Some(0.05));
+        let note = write_note(&model, 100_000, false);
+        assert!(note.contains("at $0.5/M cache write"), "{note}");
+        assert!(!note.contains("input"), "{note}");
     }
 
     #[test]

@@ -51,14 +51,15 @@ use spidair_types::{
 use tokio::sync::mpsc;
 
 pub use cache::{
-    BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, format_usd, model_switch_warning, rewrite_cost,
+    BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, cache_ttl_for, format_usd, model_switch_warning,
+    rewrite_cost,
 };
 pub use expiry::{
     CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_reason, should_ask_before_resend,
 };
 pub use http::MAX_RETRIES;
 pub use level_change::{CacheEffect, crosses_off, level_change, rereads_the_cache};
-pub use overflow::is_context_overflow;
+pub use overflow::{FAILURE_TEXTS, FailureKind, classify_error_text, is_context_overflow};
 pub use refusal::set_refusal_log_hook;
 pub use stats::{CacheStat, CacheStats, CacheTotals, CacheUsage, RECENT};
 pub use wait::sleep_until;

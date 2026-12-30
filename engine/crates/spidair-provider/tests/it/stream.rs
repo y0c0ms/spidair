@@ -739,6 +739,181 @@ async fn an_answer_after_a_retry_keeps_nothing_of_the_failed_attempt() {
     assert_eq!(msg.response_model, None);
 }
 
+/// A 200 whose body is a JSON error object or array, not an event stream: the error is shown once, with or without a
+/// JSON content type, and however the body is spaced.
+#[tokio::test]
+async fn a_200_json_error_body_is_the_error() {
+    type Headers = Vec<(&'static str, &'static str)>;
+    let cases: [(&str, Headers, &str); 4] = [
+        (
+            "with a json content type",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"message":"model not loaded"}}"#,
+        ),
+        (
+            "without one",
+            vec![("content-type", "text/plain")],
+            r#"{"error":{"message":"model not loaded"}}"#,
+        ),
+        (
+            "pretty-printed after a byte order mark",
+            vec![("content-type", "text/plain")],
+            "\u{feff}\n  {\n    \"error\": {\n      \"message\": \"model not loaded\"\n    }\n  }\n",
+        ),
+        (
+            "a json array",
+            vec![("content-type", "text/plain")],
+            r#"[{"error":{"message":"model not loaded"}}]"#,
+        ),
+    ];
+    for (what, headers, body) in cases {
+        let mock = Mock::start(
+            (0..4)
+                .map(|_| Reply::Status(200, headers.clone(), (*body).to_owned()))
+                .collect(),
+        )
+        .await;
+        let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+        let (msg, _) = last(&events);
+        assert_eq!(msg.stop_reason, StopReason::Error, "{what}");
+        let error = msg.error_message.clone().unwrap_or_default();
+        assert!(error.contains("model not loaded"), "{what}: {error}");
+        assert_eq!(
+            mock.seen().len(),
+            1,
+            "{what}: a real error is not retried as a truncated stream"
+        );
+    }
+}
+
+/// A JSON error body is read from what the body held before its first event, at most the first 8 KiB: white space
+/// up to that bound before the object changes nothing, white space beyond it pushes the object out of what was read.
+#[tokio::test]
+async fn a_json_error_body_is_read_up_to_the_first_8_kib_and_no_further() {
+    let json = r#"{"error":{"message":"model not loaded"}}"#;
+    // (white space in chunks before the object, whether it is read as the JSON error, attempts)
+    let cases = [
+        (
+            "white space within the peek",
+            vec![" ".repeat(2000), json.to_owned()],
+            true,
+            1,
+        ),
+        (
+            "white space beyond the peek",
+            vec![" ".repeat(2000), format!("{}{}", " ".repeat(7000), json)],
+            false,
+            4,
+        ),
+    ];
+    for (what, chunks, is_json, attempts) in cases {
+        let mock = Mock::start((0..attempts).map(|_| Reply::Sse(chunks.clone())).collect()).await;
+        let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+        let (msg, _) = last(&events);
+        assert_eq!(msg.stop_reason, StopReason::Error, "{what}");
+        let error = msg.error_message.clone().unwrap_or_default();
+        if is_json {
+            assert!(error.contains("model not loaded"), "{what}: {error}");
+        } else {
+            assert!(!error.contains("model not loaded"), "{what}: {error}");
+            assert!(
+                error.starts_with("Anthropic stream ended without a stop reason"),
+                "{what}: {error}"
+            );
+        }
+        assert_eq!(mock.seen().len(), attempts, "{what}");
+    }
+}
+
+/// A body that starts with a JSON-looking line followed by real events is read as an event stream (the event count is
+/// not zero), and the first JSON line before the events is not taken for a JSON error body.
+#[tokio::test]
+async fn a_json_looking_prefix_before_events_does_not_hide_the_stream() {
+    let prefix = "{\"error\":{\"message\":\"model not loaded\"}}\n\n";
+    let body = format!("{prefix}{}", text_stream("ok").concat());
+    let mock = Mock::start(vec![Reply::Sse(vec![body])]).await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+}
+
+/// The same for an event delivered only when the body ends (no closing blank line): the event count after
+/// `sse.finish` makes the stream an event stream, not a JSON error body.
+#[tokio::test]
+async fn an_event_at_the_end_after_a_json_looking_prefix_is_not_a_json_error() {
+    let prefix = "{\"error\":{\"message\":\"model not loaded\"}}\n\n";
+    let start =
+        json!({"type": "message_start", "message": {"id": "msg_1", "model": "m1", "usage": {"input_tokens": 10}}});
+    let body = format!("{prefix}event: message_start\ndata: {start}\n");
+    let mock = Mock::start((0..4).map(|_| Reply::Sse(vec![body.clone()])).collect()).await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    let error = msg.error_message.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("Anthropic stream ended before message_stop"),
+        "{error}"
+    );
+    assert!(!error.contains("model not loaded"), "{error}");
+}
+
+/// An event that ends the body without its closing blank line is still delivered when the body ends.
+#[tokio::test]
+async fn an_event_without_a_trailing_blank_line_at_the_end_is_delivered() {
+    let body = format!(
+        "event: message_start\ndata: {}\n",
+        json!({"type": "message_start", "message": {"id": "msg_1", "model": "m1", "usage": {"input_tokens": 10}}})
+    );
+    let mock = Mock::start(
+        (0..4)
+            .map(|_| Reply::Status(200, vec![("content-type", "text/event-stream")], body.clone()))
+            .collect(),
+    )
+    .await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    // message_start was applied, so the stream is known to have started and is said to have ended before message_stop.
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    let error = msg.error_message.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("Anthropic stream ended before message_stop"),
+        "{error}"
+    );
+}
+
+/// An event stream is read as a stream whatever its content type says: a gateway may label it `application/json`.
+#[tokio::test]
+async fn an_event_stream_under_a_json_content_type_is_read_as_a_stream() {
+    let mock = Mock::start(vec![Reply::Status(
+        200,
+        vec![("content-type", "application/json")],
+        text_stream("ok").concat(),
+    )])
+    .await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+    assert_eq!(mock.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn an_openai_stream_error_keeps_its_code_so_a_transient_one_is_retried() {
+    let failed = data(&json!({"error": {"code": 502, "message": "Provider returned error"}}));
+    let answer = data(&json!({"id": "chatcmpl-2", "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}));
+    let mock = Mock::start(vec![Reply::Sse(vec![failed]), Reply::Sse(vec![answer])]).await;
+    let provider = provider_for(&model(OPENAI, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(OPENAI, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+    assert_eq!(mock.seen().len(), 2, "the 502 in the chunk was retried");
+}
+
 /// Answers every request on `sock` until the client closes it.
 async fn serve_kept_alive(mut sock: tokio::net::TcpStream, reply: String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

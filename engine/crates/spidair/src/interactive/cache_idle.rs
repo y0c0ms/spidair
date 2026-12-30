@@ -5,7 +5,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::AWAY_STATUS;
-use spidair_provider::{bills_input, cache_ttl, expiry_reason, rewrite_cost, should_ask_before_resend};
+use spidair_provider::{bills_input, cache_ttl_for, expiry_reason, rewrite_cost, should_ask_before_resend};
 use spidair_types::{Message, Model};
 
 use super::money_question::{Answer, ask, compact_alone};
@@ -130,7 +130,7 @@ pub(super) async fn before_prompt(controls: &Controls, program: Option<&str>) ->
     };
     let model: Model = controls.agent.config().model.clone();
     let long_retention = controls.long_retention();
-    let ttl = cache_ttl(long_retention);
+    let ttl = cache_ttl_for(&model, long_retention);
     let idle = Duration::from_millis(now_ms().saturating_sub(timestamp));
     let asked = lock_state(&controls.state).idle_asked == Some(timestamp);
     let facts = PromptFacts {
@@ -200,6 +200,7 @@ fn first_words(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spidair_provider::cache_ttl;
     use spidair_tui::app::UiRequest;
 
     const MIN: u64 = 60;

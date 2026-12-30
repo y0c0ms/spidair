@@ -21,7 +21,7 @@ use crate::convert::{
     MIN_ANSWER_TOKENS, clamp_level, compat_bool, compat_str, mapped_level, output_limit, parse_arguments, safe_id,
     short_hash, thinking_budget,
 };
-use crate::http::{Cx, Handler, HttpRequest};
+use crate::http::{Cx, Handler, HttpRequest, stream_error_text};
 use crate::sse::SseEvent;
 use crate::strict::{make_strict_json_schema, resolve_strict};
 
@@ -482,7 +482,7 @@ impl Stream {
 
     fn chunk(&mut self, chunk: &Value, cx: &mut Cx) -> Result<(), String> {
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            return Err(err["message"].as_str().map_or_else(|| err.to_string(), str::to_owned));
+            return Err(stream_error_text(err));
         }
         let msg = cx.msg();
         if msg.response_id.is_none() {
