@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use super::ApprovalId;
 use super::user_shell::ShellUpdate;
-use crate::boot::welcome_data::{Activity, Recent};
+use crate::boot::welcome_data::Recent;
 use crate::commands::{CommandData, SwarmMode};
 use crate::footer::FooterData;
 use crate::panel::browser_feed::BrowserRequest;
@@ -490,8 +490,6 @@ pub enum UiRequest {
     SetModelState(Option<crate::prompt_frame::ModelState>),
     /// The earlier sessions of this folder for the welcome's Resume list, read by the caller in the background.
     SetRecent(Box<Recent>),
-    /// The use of each day, counted anew after the start, for the welcome's activity graph.
-    SetActivity(Box<Activity>),
     /// The `/resume` panel's data: this folder's sessions, the machine's, and sesync's (`None` when it is absent).
     SetResume(Box<crate::overlay::resume::ResumeData>),
     /// The `/skills` panel's data: the session's skills, the shop index, and a note from the last change.
@@ -564,8 +562,6 @@ pub enum UiRequest {
     ReturnPrompt(String),
     /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
     Dequeued(Vec<String>),
-    /// Open the `/login` list: nothing is connected yet.
-    OpenLogin,
     /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored
     /// before the host shuts the agent down.
     Stop,

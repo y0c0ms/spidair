@@ -33,7 +33,7 @@ use spidair_models::llama_swap::{PROBE_TIMEOUT, SavedLlamaSwap, connection_test,
 use spidair_models::models_dev::{self, Origin, Remote};
 use spidair_types::{Error, LONGEST_WAIT_HOURS, Model, Result, ThinkingLevel};
 
-pub use auth::{Access, AuthSource};
+pub use auth::AuthSource;
 pub use compaction::{
     CompactionSettings, PI_RESERVE_TOKENS, auto_threshold, headless_threshold, overflow_retry_allowed, parse_compaction,
 };
@@ -772,15 +772,6 @@ impl Config {
             || auth::configured(provider, &self.auth_file(), self.registry.provider(provider), &self.env)
     }
 
-    /// How `provider` is reached at `now_ms` (Unix milliseconds); `None` without credentials.
-    pub fn access(&self, provider: &str, now_ms: i64) -> Option<Access> {
-        if self.is_external(provider) {
-            return Some(Access::Open);
-        }
-        self.has_auth(provider)
-            .then(|| auth::access(provider, &self.auth_file(), now_ms))
-    }
-
     /// Models whose provider has credentials.
     pub fn available(&self) -> Vec<&Model> {
         self.models().iter().filter(|m| self.has_auth(&m.provider)).collect()
@@ -807,27 +798,6 @@ impl Config {
             model: model.clone(),
             auth,
             thinking,
-        })
-    }
-
-    /// What an interactive start stands on when no model has credentials: the model a start with all of them would pick,
-    /// without a key, until the first `/login`. `None` when a model has credentials ([`Config::resolve`] picks then) or none
-    /// is known.
-    pub fn unconnected(&self) -> Option<ResolvedModel> {
-        if !self.available().is_empty() {
-            return None;
-        }
-        let known: Vec<&Model> = self.models().iter().collect();
-        let model = resolve::first_choice(&known)?;
-        Some(ResolvedModel {
-            model: model.clone(),
-            auth: None,
-            auth_header: false,
-            thinking: if model.reasoning {
-                self.settings.thinking_level().unwrap_or(DEFAULT_THINKING_LEVEL)
-            } else {
-                ThinkingLevel::Off
-            },
         })
     }
 

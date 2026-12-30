@@ -732,14 +732,6 @@ fn default_model_like_a_new_node_session() {
     std::fs::remove_file(dir.0.join("models.json")).unwrap();
     let err = dir.config(&[]).resolve(None).unwrap_err().to_string();
     assert!(err.contains("no model has credentials"), "{err}");
-    // The interactive screen stands on the model a start with every key would pick, without a key.
-    let first = dir.config(&[]).unconnected().unwrap();
-    assert_eq!(first.model.provider, "anthropic");
-    assert!(first.auth.is_none());
-    assert!(
-        dir.config(&[("ANTHROPIC_API_KEY", "k")]).unconnected().is_none(),
-        "a key is there: an ordinary start"
-    );
 }
 
 #[test]
@@ -1307,25 +1299,4 @@ fn a_reserve_tokens_above_the_javascript_safe_integer_is_ignored() {
     assert_eq!(kept.reserve_tokens, Some(9_007_199_254_740_991));
     let refused = spidair_config::parse_compaction(Some(&json!({"reserveTokens": 9_007_199_254_740_992u64})));
     assert_eq!(refused.reserve_tokens, None);
-}
-
-#[test]
-fn access_says_how_a_connected_provider_is_reached() {
-    let dir = Dir::new();
-    dir.write(
-        "auth.json",
-        &json!({
-            "anthropic": {"type":"oauth","access":"a","refresh":"r","expires": 1},
-            "google-antigravity": {"type":"oauth","access":"a","refresh":"","expires": 1},
-            "opencode-go": {"type":"api_key","key": KEY}
-        }),
-    );
-    let cfg = dir.config(&[]);
-    assert_eq!(cfg.access("anthropic", 2), Some(spidair_config::Access::Login));
-    assert_eq!(
-        cfg.access("google-antigravity", 2),
-        Some(spidair_config::Access::ExpiredLogin)
-    );
-    assert_eq!(cfg.access("opencode-go", 2), Some(spidair_config::Access::Key));
-    assert_eq!(cfg.access("missing", 2), None, "nothing configured");
 }

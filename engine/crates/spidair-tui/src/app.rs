@@ -310,7 +310,6 @@ impl App {
     #[expect(clippy::too_many_lines, reason = "one line for each field of the app")]
     pub fn new(theme: Theme) -> Self {
         let keyboard = Keyboard::default();
-        let first_frame = FirstFrame::new(welcome_data::placeholder()).with_light(theme.light);
         Self {
             keyboard: keyboard.clone(),
             widgets: Widgets::new(&theme),
@@ -320,7 +319,7 @@ impl App {
             run_transcripts: HashMap::new(),
             plan_view: None,
             plan_draft: EditorDraft::default(),
-            first_frame,
+            first_frame: FirstFrame::new(welcome_data::placeholder()),
             boot: None,
             glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
@@ -525,7 +524,6 @@ impl App {
     /// Draws the whole screen with `theme` from now on; the widgets that keep colours of their own take it too.
     pub fn set_theme(&mut self, theme: Theme) {
         self.widgets.set_theme(&theme);
-        self.first_frame.set_light(theme.light);
         self.theme = theme;
         self.dirty = true;
     }

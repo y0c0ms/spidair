@@ -136,8 +136,6 @@ pub(crate) struct Links {
     /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
     /// `interactive::mcp_late`).
     pub(crate) mcp_late: bool,
-    /// Start without any credentials (interactive): the screen opens `/login`.
-    pub(crate) first_login: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).

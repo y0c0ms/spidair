@@ -92,7 +92,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             edit_baselines: None,
             notify: Some(stderr_notifier()),
             mcp_late: false,
-            first_login: false,
         },
     )?;
     subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);

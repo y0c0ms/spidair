@@ -96,7 +96,7 @@ fn recent() -> Recent {
             model: Some("claude-haiku-5-5".into()),
             mtime_ms: 1,
         }],
-        activity: None,
+        todo: None,
         extensions: 0,
         context_files: 0,
         usage: WelcomeUsage::empty(),
@@ -108,13 +108,13 @@ fn the_resume_list_comes_a_second_after_the_first_ui_tick() {
     let mut app = App::new(Theme::default());
     let t0 = Instant::now();
     assert!(
-        !text(&draw(&mut app)).contains("Resume"),
-        "nothing is said of the sessions before they are read"
+        text(&draw(&mut app)).contains("no earlier sessions"),
+        "the placeholder first"
     );
     // The reads finish during the boot: the boot's frames and the first UI frame keep the placeholder.
     app.handle_ui(UiRequest::SetRecent(Box::new(recent())), t0);
     assert!(
-        !text(&draw(&mut app)).contains("Resume"),
+        text(&draw(&mut app)).contains("no earlier sessions"),
         "no change before the first tick"
     );
     app.tick(t0);
