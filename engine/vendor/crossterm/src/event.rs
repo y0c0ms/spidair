@@ -1484,6 +1484,9 @@ pub(crate) enum InternalEvent {
     /// Attributes and architectural class of the terminal.
     #[cfg(unix)]
     PrimaryDeviceAttributes,
+    /// An APC sequence (ESC _ ... ST), e.g. a kitty graphics reply: consumed and never shown as keys.
+    #[cfg(unix)]
+    Ignored,
 }
 
 #[cfg(test)]

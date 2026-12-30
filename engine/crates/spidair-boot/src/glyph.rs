@@ -63,7 +63,11 @@ const WEB: Rgb = [0x2c, 0x33, 0x66];
 const WEB_NEW: Rgb = [0x6c, 0x8c, 0xff];
 
 // The π and the eyes win one of a cell's two colours, in this order.
-const MUST: [Rgb; 4] = [RED, GLINT, EYE_HI, EYE_IRIS];
+// The sheet strip's paper (the boot scene only) shares like those colours: a strip that touches four samples of a
+// quadrant pixel shows there (a deliberate difference from the Node renderer, where empty space could win it with
+// 12 * 0.4 = 4.8 > 4).
+const PAPER: Rgb = [0x5b, 0x6e, 0xe1];
+const MUST: [Rgb; 5] = [RED, GLINT, EYE_HI, EYE_IRIS, PAPER];
 const DARK: [Rgb; 4] = [BODY, EDGE, SPEC, EYE];
 const SILK: [Rgb; 3] = [THREAD, WEB, WEB_NEW];
 

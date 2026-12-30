@@ -111,15 +111,18 @@ impl KittyPath {
 }
 
 /// Whether the kitty path runs. Off when not a terminal or `SPIDAIR_BOOT_KITTY` is `0`, `off`, `false` or `no` (any
-/// case). On when [`kitty::kitty_hint`] names a kitty-protocol terminal (the probe is skipped). Otherwise the probe
-/// decides: only [`Support::Yes`] turns the path on; `No` and `Unknown` keep the text path.
+/// case). On when [`kitty::kitty_hint`] names a kitty-protocol terminal and `TMUX`/`STY` is not set (the probe is
+/// skipped). Otherwise the probe decides: only [`Support::Yes`] turns the path on; `No` and `Unknown` keep the text path.
 pub fn decide(tty: bool, env: impl Fn(&str) -> Option<String>, probe: impl FnOnce() -> Support) -> bool {
     let off = env("SPIDAIR_BOOT_KITTY")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
     if !tty || off {
         return false;
     }
-    kitty::kitty_hint(&env) || probe() == Support::Yes
+    // Inside tmux or screen the kitty variables are inherited from the terminal that started the server, while graphics
+    // are usually dropped: the probe decides there.
+    let multiplexer = env("TMUX").is_some_and(|v| !v.is_empty()) || env("STY").is_some_and(|v| !v.is_empty());
+    (!multiplexer && kitty::kitty_hint(&env)) || probe() == Support::Yes
 }
 
 /// [`decide`] for this process: the real environment, and the probe on the terminal ([`PROBE_TIMEOUT`]).

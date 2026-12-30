@@ -99,8 +99,9 @@ pub fn enabled_by_env(env: impl Fn(&str) -> Option<String>) -> Option<bool> {
 }
 
 /// True when the environment names a terminal that draws kitty graphics: `TERM=xterm-kitty`, `KITTY_WINDOW_ID` set,
-/// or `TERM_PROGRAM` is `ghostty`, `WezTerm` or `kitty`. The caller may then skip [`detect`] and assume `Yes`; a
-/// wrong hint only costs the probe, because a `No` from the probe still wins when the probe runs.
+/// or `TERM_PROGRAM` is `ghostty`, `WezTerm` or `kitty`. The caller may then skip [`detect`] and assume `Yes` (the boot
+/// does so only outside tmux and screen, whose variables are inherited); a wrong hint only costs the probe, because a
+/// `No` from the probe still wins when the probe runs.
 pub fn kitty_hint(env: impl Fn(&str) -> Option<String>) -> bool {
     env("TERM").as_deref() == Some("xterm-kitty")
         || env("KITTY_WINDOW_ID").is_some()

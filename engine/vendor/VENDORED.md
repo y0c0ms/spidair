@@ -56,6 +56,11 @@ external editor), so the next reader of the console gets every later key.
   `-D warnings` (CI job `deny, docs, machete`) on every branch. No behaviour change. It is not in `vendor/crossterm.patch`,
   so the reproduction check above also differs at that line.
 
+- 2026-12-30, `src/event/sys/unix/parse.rs` and `src/event.rs` (`InternalEvent::Ignored`): an APC sequence
+  (`ESC _ ... ESC \`, e.g. a kitty graphics reply) is consumed whole and ignored instead of becoming Alt+`_` and typed
+  characters when it arrives late at the prompt (`docs/engine/changes/2026-12-30-fix-m-ext.md`). Not in
+  `vendor/crossterm.patch`, so the reproduction check differs at that file too.
+
 ## How to drop it
 
 When an upstream crossterm release contains the fix (a release after 0.29.0 whose tty reader reads until empty before
