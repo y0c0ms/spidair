@@ -1120,6 +1120,69 @@ async fn refresh_models_names_each_source_that_failed() {
     assert!(models.iter().all(|m| m.provider != "openai"));
 }
 
+/// A refresh that fails keeps the models the provider had listed a moment before: one 401 does not empty it in
+/// `/model` (before, no test had earlier models to keep).
+#[tokio::test]
+async fn a_failed_discovery_refresh_keeps_the_models_the_provider_had() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let models = || Mock::given(method("GET")).and(path("/v1/models"));
+    models()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m1"}, {"id": "m2"}]})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    models().respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    let dir = Dir::new();
+    let mut config = dir.with_discovery(&server.uri(), "openai");
+    config.discover_models().await;
+    let before: Vec<spidair_types::Model> = config.available().into_iter().cloned().collect();
+    assert!(before.iter().any(|m| m.provider == "openai" && m.id == "m1"));
+    let (models, errors) = config.refresh_models(&before).await;
+    assert_eq!(errors, ["openai: 401"]);
+    let kept: Vec<&str> = models
+        .iter()
+        .filter(|m| m.provider == "openai")
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(kept, ["m1", "m2"], "the models the provider had are kept");
+}
+
+/// A cut model catalogue cache does not stop the start: it is a startup notice naming the file. A broken `models.json`
+/// or a bad override names the file and the model.
+#[test]
+fn a_broken_cache_is_a_notice_and_a_bad_override_names_the_file_and_model() {
+    use spidair_config::{AgentDir, Config, Env};
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("models-store.json"), "{\"anthropic\": {").unwrap();
+    let _cfg = Config::load(
+        AgentDir::new(&dir.0),
+        Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]),
+    )
+    .expect("a cut cache does not stop the start");
+    let notices = spidair_types::take_startup_notices();
+    assert!(notices.iter().any(|n| n.contains("models-store.json")), "{notices:?}");
+
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"local": {"api": "openai-completions", "baseUrl": "http://x",
+                 "models": [{"id": "m"}], "modelOverrides": {"m": {"contextWindow": "big"}}}}}),
+    );
+    let err = Config::load(
+        AgentDir::new(&dir.0),
+        Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("models.json") && err.contains("local") && err.contains('m'),
+        "{err}"
+    );
+}
+
 /// One bad answer does not empty a provider: the refresh names the failure and keeps the models the panel shows for it.
 #[tokio::test]
 async fn a_provider_that_fails_on_a_refresh_keeps_the_models_it_had() {

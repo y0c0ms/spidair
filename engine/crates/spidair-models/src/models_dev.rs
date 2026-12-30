@@ -30,7 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spidair_types::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelsConfig};
+use spidair_types::{
+    CostTier, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelsConfig,
+};
 
 /// The catalog source, as the Node harness reads it.
 pub const URL: &str = "https://models.dev/api.json";
@@ -169,12 +171,19 @@ fn with_template(mut model: Model, catalog: &[Model]) -> Model {
     model.thinking_level_map = template.thinking_level_map.clone();
     if let Some(base) = template.compat.clone() {
         let mut compat = base;
+        if let Some(switches) = compat.as_object_mut() {
+            // Measured on one model, not a property of the family: a new model is measured before it may switch levels
+            // without a question (docs/engine/THINKING-LEVELS.md), so these are not inherited.
+            for key in ["levelChangeKeepsCache", "offKeepsCache"] {
+                switches.remove(key);
+            }
+        }
         if let (Some(own), Some(merged)) = (model.compat.as_ref().and_then(Value::as_object), compat.as_object_mut()) {
             for (key, value) in own {
                 merged.insert(key.clone(), value.clone());
             }
         }
-        model.compat = Some(compat);
+        model.compat = (!compat.as_object().is_some_and(serde_json::Map::is_empty)).then_some(compat);
     }
     for key in ["promptCache", "inputLimits"] {
         if let Some(value) = template.extra.get(key) {
@@ -394,6 +403,9 @@ pub fn parse(url: &str, body: &Value, fetched_at: i64) -> Result<Remote, SourceE
         let mut listed: Vec<Listed> = models
             .into_iter()
             .flatten()
+            // A model that cannot chat (an embedding, speech, image or realtime model) or cannot call tools never runs
+            // the agent: it is no model of this catalogue.
+            .filter(|(_, entry)| can_chat(entry))
             .map(|(id, entry)| {
                 let mut listed = listed_model(id, entry);
                 if listed.npm.is_none() {
@@ -411,6 +423,50 @@ pub fn parse(url: &str, body: &Value, fetched_at: i64) -> Result<Remote, SourceE
         fetched_at,
         providers,
     })
+}
+
+/// Whether a models.dev entry is a chat model with tool calls: its `type`, when named, is `chat`, and `tool_call` is
+/// not false.
+fn can_chat(entry: &Value) -> bool {
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|kind| kind == "chat")
+        && entry.get("tool_call") != Some(&Value::Bool(false))
+}
+
+/// The price tiers of a models.dev `cost` object: entries whose `tier.type` is `context`, its `size` the input size
+/// above which the tier's prices apply.
+fn cost_tiers(cost: Option<&Value>) -> Option<Vec<CostTier>> {
+    let tiers = cost?.get("tiers")?.as_array()?;
+    let parsed: Vec<CostTier> = tiers
+        .iter()
+        .filter_map(|entry| {
+            let kind = entry.get("tier").unwrap_or(entry);
+            if kind.get("type").and_then(Value::as_str) != Some("context") {
+                return None;
+            }
+            let input_tokens_above = kind.get("size").and_then(Value::as_u64)?;
+            // A price the tier does not name is the base price of the model (only the fields a tier changes are listed:
+            // a missing cache_write above the tier is not free).
+            let base = |key: &str| cost.and_then(|c| c.get(key)).and_then(Value::as_f64);
+            let price = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .or_else(|| base(key))
+                    .unwrap_or(0.0)
+            };
+            Some(CostTier {
+                input: price("input"),
+                output: price("output"),
+                cache_read: price("cache_read"),
+                cache_write: price("cache_write"),
+                input_tokens_above,
+            })
+        })
+        .collect();
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 /// One entry of a provider's `models` object as [`Listed`] (`id` wins over the object key, as the Node harness reads
@@ -451,7 +507,7 @@ fn listed_model(key: &str, entry: &Value) -> Listed {
             output: cents("output"),
             cache_read: cents("cache_read"),
             cache_write: cents("cache_write"),
-            tiers: None,
+            tiers: cost_tiers(cost),
         },
         npm: provider
             .and_then(|p| p.get("npm"))
