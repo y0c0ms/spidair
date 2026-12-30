@@ -233,8 +233,15 @@ impl McpServer {
         match result {
             Ok(result) => {
                 self.clear_fault();
+                let mut content: Vec<ContentBlock> = result.content.into_iter().map(content_block).collect();
+                // Some servers put the answer only in `structuredContent`: it is the output as one JSON text block.
+                if content.is_empty()
+                    && let Some(value) = result.structured_content
+                {
+                    content.push(ContentBlock::text(cap_text(&value.to_string())));
+                }
                 Ok(CallResult {
-                    content: result.content.into_iter().map(content_block).collect(),
+                    content,
                     is_error: result.is_error.unwrap_or(false),
                 })
             }
@@ -315,7 +322,13 @@ impl McpServer {
 
     /// Forgets connection `number` when its transport is gone, so the next call reconnects.
     async fn end_if_broken(&self, number: u64, err: &ServiceError) {
-        if matches!(err, ServiceError::TransportClosed | ServiceError::TransportSend(_)) {
+        let broken = match &self.spec {
+            // The pipe to the child is gone for good.
+            ServerSpec::Stdio { .. } => matches!(err, ServiceError::TransportClosed | ServiceError::TransportSend(_)),
+            // One HTTP request failed (a 500, a 429, a lost connection); the server and the session go on.
+            ServerSpec::Http { .. } => matches!(err, ServiceError::TransportClosed),
+        };
+        if broken {
             self.connection.end(number).await;
         }
     }
@@ -362,10 +375,50 @@ fn without_token(word: &str) -> String {
 /// Starts the child with the spec's environment added to ours. Its stderr is discarded so it cannot disturb the
 /// protocol, and `kill_on_drop` kills it even if the connection task is aborted.
 fn spawn_child(command: &str, args: &[String], env: &BTreeMap<String, String>) -> std::io::Result<TokioChildProcess> {
-    let mut cmd = tokio::process::Command::new(command);
+    let mut cmd = tokio::process::Command::new(program_for(command));
     cmd.args(args).envs(env).kill_on_drop(true);
     let (transport, _stderr) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn()?;
     Ok(transport)
+}
+
+/// The program to start for `command`: on Windows a bare name (`npx`, `uvx`) is looked up on `PATH` with `PATHEXT`, so
+/// the `.cmd` shims of npm tools start; an explicit path or extension is left as given.
+fn program_for(command: &str) -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let Some(found) = std::env::var_os("PATH")
+        .and_then(|path| resolve_command(command, &path, std::env::var_os("PATHEXT").as_deref()))
+    {
+        return found.into_os_string();
+    }
+    std::ffi::OsString::from(command)
+}
+
+/// Resolves the bare command name `command` on `path` with the `pathext` extensions (Windows), the first existing file
+/// in `path` order. `None` for a name with a path or an extension (used as given) or one that is not found.
+#[cfg(any(windows, test))]
+fn resolve_command(command: &str, path: &std::ffi::OsStr, pathext: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if command.is_empty() || command.contains(['/', '\\']) || Path::new(command).extension().is_some() {
+        return None;
+    }
+    let exts: Vec<String> = pathext.map_or_else(
+        || [".com", ".exe", ".bat", ".cmd"].map(str::to_owned).to_vec(),
+        |p| {
+            p.to_string_lossy()
+                .split(';')
+                .filter(|e| !e.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        },
+    );
+    for dir in std::env::split_paths(path) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{command}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// The text of a failed handshake: a 401 that the token could not fix asks for a login.
@@ -428,13 +481,47 @@ fn remote_tool(tool: Tool) -> RemoteTool {
 /// Text and images map to their blocks. Other kinds (resource, audio, resource link) keep their JSON as text.
 fn content_block(block: McpContent) -> ContentBlock {
     match block {
-        McpContent::Text(text) => ContentBlock::text(text.text),
+        McpContent::Text(text) => ContentBlock::text(cap_text(&text.text)),
         McpContent::Image(image) => match spidair_image::fit_base64(&image.data, &image.mime_type) {
             Some((data, mime)) => ContentBlock::image(data, mime),
             None => ContentBlock::text("[Image omitted: it is over the size limit and could not be scaled.]"),
         },
-        other => ContentBlock::text(serde_json::to_string(&other).unwrap_or_default()),
+        McpContent::Audio(audio) => ContentBlock::text(format!(
+            "[Audio omitted: {} audio, {} bytes of base64 data.]",
+            audio.mime_type,
+            audio.data.len()
+        )),
+        McpContent::Resource(embedded) => match embedded.resource {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => ContentBlock::text(cap_text(&text)),
+            rmcp::model::ResourceContents::BlobResourceContents { blob, mime_type, .. } => ContentBlock::text(format!(
+                "[Binary resource omitted: {}, {} bytes of base64 data.]",
+                mime_type.as_deref().unwrap_or("unknown type"),
+                blob.len()
+            )),
+            _ => ContentBlock::text("[Resource omitted.]"),
+        },
+        other => ContentBlock::text(cap_text(&serde_json::to_string(&other).unwrap_or_default())),
     }
+}
+
+/// Longest text one MCP content block keeps, as a built-in tool's output is capped (50 KiB).
+const MAX_TEXT_BYTES: usize = 50 * 1024;
+
+/// `text` as it is when within [`MAX_TEXT_BYTES`], else its start up to a character boundary and a line that says how
+/// much the whole was.
+fn cap_text(text: &str) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[Output cut at {MAX_TEXT_BYTES} of {} bytes.]",
+        &text[..end],
+        text.len()
+    )
 }
 
 #[cfg(test)]
@@ -499,5 +586,49 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("SECRET-URL-9"), "{text}");
         assert!(text.contains("http://127.0.0.1:1/mcp today"), "{text}");
+    }
+
+    #[test]
+    fn a_bare_command_is_resolved_on_path_with_pathext() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("fake.cmd"), "").expect("write");
+        let path = dir.path().as_os_str();
+        assert_eq!(
+            resolve_command("fake", path, Some(std::ffi::OsStr::new(".EXE;.CMD"))),
+            Some(dir.path().join("fake.cmd"))
+        );
+        assert_eq!(resolve_command("missing", path, None), None);
+        assert_eq!(
+            resolve_command("fake.cmd", path, None),
+            None,
+            "an explicit extension is used as given"
+        );
+        assert_eq!(
+            resolve_command("bin/fake", path, None),
+            None,
+            "an explicit path is used as given"
+        );
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).expect("mkdir");
+        assert_eq!(
+            resolve_command("fake", empty.as_os_str(), Some(std::ffi::OsStr::new(".CMD"))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_lands_before_a_multibyte_char_that_crosses_the_boundary() {
+        let mut text = "a".repeat(MAX_TEXT_BYTES - 1);
+        text.push('\u{e9}');
+        text.push_str("tail");
+        let cut = cap_text(&text);
+        let first = cut.lines().next().unwrap_or_default();
+        assert_eq!(
+            first,
+            "a".repeat(MAX_TEXT_BYTES - 1),
+            "the boundary char is not split into the kept text"
+        );
+        assert!(!first.contains('\u{e9}'));
+        assert!(cut.contains(&format!("[Output cut at {MAX_TEXT_BYTES} of {} bytes.]", text.len())));
     }
 }

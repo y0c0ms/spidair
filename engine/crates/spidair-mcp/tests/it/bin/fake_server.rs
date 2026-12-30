@@ -42,7 +42,7 @@ fn schema(value: Value) -> Arc<JsonObject> {
 }
 
 fn tools() -> Vec<Tool> {
-    vec![
+    let mut out = vec![
         Tool::new(
             "echo",
             "Echo the text back",
@@ -80,7 +80,17 @@ fn tools() -> Vec<Tool> {
             "Return a small image",
             schema(json!({"type": "object", "properties": {}})),
         ),
-    ]
+    ];
+    if std::env::var_os("FAKE_MCP_EXTRA").is_some() {
+        for name in ["structured", "big", "audio", "blob", "resource"] {
+            out.push(Tool::new(
+                name,
+                "Extra tool",
+                schema(json!({"type": "object", "properties": {}})),
+            ));
+        }
+    }
+    out
 }
 
 fn text_result(text: impl Into<String>) -> CallToolResponse {
@@ -168,6 +178,37 @@ impl ServerHandler for FakeServer {
                 slow(ms, context.ct.cancelled()).await
             }
             "image" => Ok(CallToolResult::success(vec![ContentBlock::image(PNG_1X1, "image/png")]).into()),
+            "structured" => {
+                let mut result = CallToolResult::structured(json!({"n": 1}));
+                result.content.clear();
+                Ok(result.into())
+            }
+            "big" => Ok(text_result("x".repeat(1024 * 1024))),
+            "audio" => Ok(CallToolResult::success(vec![ContentBlock::audio("QUJDRA==", "audio/wav")]).into()),
+            "resource" => {
+                let resource: rmcp::model::ResourceContents = serde_json::from_value(json!({
+                    "uri": "file:///note.txt", "mimeType": "text/plain", "text": "the resource text"
+                }))
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(
+                    CallToolResult::success(vec![ContentBlock::Resource(rmcp::model::EmbeddedResource::new(
+                        resource,
+                    ))])
+                    .into(),
+                )
+            }
+            "blob" => {
+                let resource: rmcp::model::ResourceContents = serde_json::from_value(json!({
+                    "uri": "file:///report.pdf", "mimeType": "application/pdf", "blob": "QUJDRA=="
+                }))
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(
+                    CallToolResult::success(vec![ContentBlock::Resource(rmcp::model::EmbeddedResource::new(
+                        resource,
+                    ))])
+                    .into(),
+                )
+            }
             other => Err(ErrorData::invalid_params(format!("unknown tool `{other}`"), None)),
         }
     }
