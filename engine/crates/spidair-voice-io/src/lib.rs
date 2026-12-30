@@ -19,6 +19,7 @@ pub mod transcribe;
 mod canceller;
 mod dictate;
 mod dsp;
+mod ear;
 mod echo_path;
 mod gen_queue;
 mod live;

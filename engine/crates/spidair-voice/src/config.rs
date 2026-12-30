@@ -59,6 +59,8 @@ pub struct VoiceConfig {
     /// `voice.bargeInWithoutCanceller`: for headphones. The mic stays open while a reply plays and barge-in is armed
     /// without a passing probe; with speakers the answer interrupts itself.
     pub barge_in_without_canceller: bool,
+    /// `voice.ignoreOtherAudio`: what other programs play on the speakers is not taken for the user's words.
+    pub ignore_other_audio: bool,
     /// `voice.sttUrl`; `None` until set (VM-143).
     pub stt_url: Option<String>,
     /// `voice.sttModel`: the model name sent with each transcription to `stt_url`; `None` leaves the server's default.
@@ -119,6 +121,7 @@ impl Default for VoiceConfig {
             silence_ms: 2000,
             barge_in: true,
             barge_in_without_canceller: false,
+            ignore_other_audio: true,
             stt_url: None,
             stt_model: None,
             stt_fallback_url: None,
@@ -164,6 +167,7 @@ impl VoiceConfig {
                 "voice.bargeInWithoutCanceller",
                 defaults.barge_in_without_canceller,
             )?,
+            ignore_other_audio: flag(map, "voice.ignoreOtherAudio", defaults.ignore_other_audio)?,
             stt_url: text(map, "voice.sttUrl")?,
             stt_model: text(map, "voice.sttModel")?,
             stt_fallback_url: text(map, "voice.sttFallbackUrl")?,

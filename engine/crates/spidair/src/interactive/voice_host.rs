@@ -76,6 +76,8 @@ const VOICE_NO_THREAD: &str = "Voice is off: its threads could not be started";
 const NO_SPEAKER: &str = "No speaker found: answers stay as text";
 const DEVICE_LOST: &str = "The audio device was lost: the default is used";
 const HELPER_ERROR: &str = "The voice helper reported an error";
+/// What was heard came from another program.
+const OTHER_AUDIO: &str = "Heard other audio on this PC: not sent";
 /// Push to talk without a key of its own: the mute key does it.
 const PUSH_TO_TALK: &str = "Push to talk: the mic starts muted; alt+u opens and closes it";
 /// A restart by a build that does not carry voice over, after spoken messages.
@@ -625,6 +627,7 @@ fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String, agent_dir: &P
         tts_url: Some(tts_url),
         barge_in: Some(config.barge_in),
         barge_in_without_canceller: Some(config.barge_in_without_canceller),
+        ignore_other_audio: Some(config.ignore_other_audio),
         phrase_dir: Some(agent_dir.join(PHRASE_DIR).display().to_string()),
     }
 }
@@ -835,23 +838,32 @@ impl Live {
                     self.talk.heard(&text, voice, now, &mut acts);
                 }
             }
-            Event::Notice { kind, detail } => match kind.as_str() {
-                "push_to_talk" | "not_spoken" => self.link.notice(&detail),
-                "not_words" => self.talk.not_words(now, &mut acts),
-                "phrase_ready" => self.talk.phrase_ready(detail),
-                "stt_up" | "mic_back" => self.link.show(SpeechEvent::Recovered),
-                "half_duplex" => {
-                    self.talk.open_mic(false);
-                    self.link.show(SpeechEvent::Note(detail));
-                }
-                // With the mic closed over the replies, `half_duplex` follows.
-                "output" => self.talk.open_mic(true),
-                _ => {}
-            },
+            Event::Notice { kind, detail } => self.helper_notice(&kind, detail, now, &mut acts),
             Event::Error { kind, .. } => return self.error(&kind),
         }
         self.run(acts);
         false
+    }
+
+    /// What the helper reports besides the words and the playback.
+    fn helper_notice(&mut self, kind: &str, detail: String, now: Instant, acts: &mut Vec<Act>) {
+        match kind {
+            "push_to_talk" | "not_spoken" => self.link.notice(&detail),
+            "not_words" => self.talk.not_words(now, acts),
+            "other_audio" => {
+                self.talk.not_words(now, acts);
+                self.link.notice(OTHER_AUDIO);
+            }
+            "phrase_ready" => self.talk.phrase_ready(detail),
+            "stt_up" | "mic_back" => self.link.show(SpeechEvent::Recovered),
+            "half_duplex" => {
+                self.talk.open_mic(false);
+                self.link.show(SpeechEvent::Note(detail));
+            }
+            // With the mic closed over the replies, `half_duplex` follows.
+            "output" => self.talk.open_mic(true),
+            _ => {}
+        }
     }
 
     /// Carries out a control phrase: decided from the state of the run, with no model call.

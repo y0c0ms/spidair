@@ -12,13 +12,12 @@ use std::sync::OnceLock;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use super::activity::{self, Cell, Graph};
-use super::glyph::{Depth, GlyphTier};
+use super::glyph::GlyphTier;
 use super::welcome_data::{
-    Access, Activity, RESUME_SLOTS, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession, WelcomeUsage,
+    RESUME_SLOTS, UsageSlot, WelcomeData, WelcomeInfo, WelcomeSession, WelcomeTodo, WelcomeUsage,
 };
 use spidair_theme::{Theme, Token};
 
@@ -31,90 +30,18 @@ const SCENE_COLS: u16 = 34;
 const SCENE_ROWS: u16 = 15;
 /// The nerd tier's art column: one leading space, then the scene.
 const ART_COLS: usize = 1 + SCENE_COLS as usize;
-/// From this width the sections stand beside the spider.
-const WIDE_COLS: usize = 96;
+/// From this width the header and Usage sit beside the spider and Resume | Todo | Usage run in three columns.
+const WIDE_COLS: usize = 110;
+const TODO_ROWS: usize = 6;
 const USAGE_LABELS: [&str; 3] = ["5h", "wk", "mo"];
 const DOT: &str = "·";
 
-/// The colour of a run of text.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Ink {
-    /// A token of the theme.
-    Theme(Token),
-    /// A cell of the activity graph, by its level (0 to 4).
-    Level(u8),
-}
-
-/// One styled run of text, bold or not.
+/// One styled run of text: a theme token, bold or not.
 #[derive(Clone, Debug, PartialEq)]
 struct Seg {
     text: String,
-    ink: Ink,
+    token: Token,
     bold: bool,
-}
-
-/// How the colours of the activity graph are drawn: the terminal's depth (`None`: 16 colours or none) and whether the
-/// background is light.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Paint {
-    /// The colours the terminal has.
-    pub depth: Option<Depth>,
-    /// The theme is a light one.
-    pub light: bool,
-}
-
-/// The five steps of the graph from the web's blue, on a dark and on a light background.
-const STEPS_DARK: [[u8; 3]; 5] = [
-    [42, 45, 56],
-    [47, 57, 110],
-    [68, 84, 172],
-    [104, 128, 236],
-    [170, 190, 255],
-];
-const STEPS_LIGHT: [[u8; 3]; 5] = [
-    [230, 232, 240],
-    [190, 200, 246],
-    [134, 150, 234],
-    [82, 98, 208],
-    [42, 52, 140],
-];
-/// The same steps in the 256 colours.
-const STEPS_DARK_256: [u8; 5] = [237, 60, 62, 69, 153];
-const STEPS_LIGHT_256: [u8; 5] = [254, 189, 105, 62, 18];
-
-impl Paint {
-    /// The style of a cell of `level`: a colour of its own, or the text's where the cell's sign says the level.
-    fn level(self, level: u8) -> Style {
-        let at = usize::from(level.min(4));
-        match (self.depth, self.light) {
-            (Some(Depth::TrueColor), light) => {
-                let [r, g, b] = if light { STEPS_LIGHT[at] } else { STEPS_DARK[at] };
-                Style::new().fg(Color::Rgb(r, g, b))
-            }
-            (Some(Depth::Ansi256), light) => Style::new().fg(Color::Indexed(if light {
-                STEPS_LIGHT_256[at]
-            } else {
-                STEPS_DARK_256[at]
-            })),
-            (None, _) if level == 0 => Style::new().fg(theme().color(Token::Dim)),
-            (None, _) => Style::new().fg(theme().color(Token::Accent)),
-        }
-    }
-
-    /// The sign of a cell. Where a colour cannot say the level (16 colours, no colour, ascii), the sign does.
-    fn sign(self, cell: Cell, tier: GlyphTier) -> &'static str {
-        let level = match cell {
-            Cell::Outside => return " ",
-            Cell::Level(level) => usize::from(level.min(4)),
-        };
-        match (tier, self.depth) {
-            (GlyphTier::Ascii, _) => [".", "-", "+", "*", "#"][level],
-            (_, None) => ["-", "░", "▒", "▓", "█"][level],
-            // The fonts of a console have no small square.
-            (GlyphTier::Unicode, _) => "▄",
-            _ => "■",
-        }
-    }
 }
 
 type Line = Vec<Seg>;
@@ -122,7 +49,7 @@ type Line = Vec<Seg>;
 fn seg(text: impl Into<String>, token: Token) -> Seg {
     Seg {
         text: text.into(),
-        ink: Ink::Theme(token),
+        token,
         bold: false,
     }
 }
@@ -130,7 +57,7 @@ fn seg(text: impl Into<String>, token: Token) -> Seg {
 fn bold(text: impl Into<String>, token: Token) -> Seg {
     Seg {
         text: text.into(),
-        ink: Ink::Theme(token),
+        token,
         bold: true,
     }
 }
@@ -147,11 +74,7 @@ fn theme() -> &'static Theme {
 
 /// Paints the welcome into `area` of `buf` in the nerd tier, with the spider (see [`render_with`]).
 pub fn render(buf: &mut Buffer, area: Rect, data: &WelcomeData, spider: &dyn Fn(&mut Buffer, Rect)) {
-    let paint = Paint {
-        depth: Some(Depth::TrueColor),
-        light: false,
-    };
-    render_with(buf, area, data, GlyphTier::Nerd, paint, spider);
+    render_with(buf, area, data, GlyphTier::Nerd, spider);
 }
 
 /// Paints the welcome into `area` of `buf` in the glyph tier `tier` (the TUI's icon mode, see [`GlyphTier`]). `spider`
@@ -162,13 +85,13 @@ pub fn render_with(
     area: Rect,
     data: &WelcomeData,
     tier: GlyphTier,
-    paint: Paint,
     spider: &dyn Fn(&mut Buffer, Rect),
 ) {
+    let theme = theme();
     if area.width < WELCOME_MIN_COLS {
         spider(buf, Rect::new(area.x, area.y, 0, 0));
         let header = for_tier(&header_line(&data.info.version, usize::from(area.width)), tier);
-        draw(buf, area, area.x, area.y, &header, paint);
+        draw(buf, area, area.x, area.y, &header, theme);
         return;
     }
     let scene = if tier == GlyphTier::Nerd {
@@ -183,12 +106,20 @@ pub fn render_with(
     };
     spider(buf, scene);
 
-    let laid = layout(usize::from(area.width), usize::from(area.height), data, tier, paint);
-    for part in &laid.parts {
-        let x = area.x.saturating_add(u16::try_from(part.x).unwrap_or(u16::MAX));
-        for (i, row) in part.rows.iter().enumerate() {
-            draw(buf, area, x, row_y(area.y, part.y + i), &for_tier(row, tier), paint);
-        }
+    let laid = layout(usize::from(area.width), data, tier);
+    let side_x = area.x.saturating_add(u16::try_from(laid.side_x).unwrap_or(u16::MAX));
+    for (i, row) in laid.side.iter().enumerate() {
+        draw(buf, area, side_x, row_y(area.y, i), &for_tier(row, tier), theme);
+    }
+    for (i, row) in laid.below.iter().enumerate() {
+        draw(
+            buf,
+            area,
+            area.x,
+            row_y(area.y, laid.top_rows + i),
+            &for_tier(row, tier),
+            theme,
+        );
     }
 }
 
@@ -202,12 +133,8 @@ pub fn height_for_with(width: u16, data: &WelcomeData, tier: GlyphTier) -> u16 {
     if width < WELCOME_MIN_COLS {
         return 1;
     }
-    let paint = Paint {
-        depth: None,
-        light: false,
-    };
-    let laid = layout(usize::from(width), usize::MAX, data, tier, paint);
-    u16::try_from(laid.height()).unwrap_or(u16::MAX)
+    let laid = layout(usize::from(width), data, tier);
+    u16::try_from(laid.top_rows + laid.below.len()).unwrap_or(u16::MAX)
 }
 
 /// `y` plus `i` rows, saturating.
@@ -217,26 +144,19 @@ fn row_y(y: u16, i: usize) -> u16 {
 
 /// The line in the ascii tier: every character becomes one ASCII character of the same width (`─` a dash, `█` the bar's
 /// fill, `░` its gap, `·` and `…` a dot, `—` a dash), and any other non-ASCII character a `?`, so the columns keep their
-/// widths and the tier draws nothing but ASCII. The unicode tier has other marks for the providers; the nerd tier keeps all.
+/// widths and the tier draws nothing but ASCII. The unicode and nerd tiers keep their characters.
 fn for_tier(line: &[Seg], tier: GlyphTier) -> Line {
-    if tier == GlyphTier::Nerd {
+    if tier != GlyphTier::Ascii {
         return line.to_vec();
     }
-    let ascii = tier == GlyphTier::Ascii;
     line.iter()
         .map(|s| Seg {
             text: s
                 .text
                 .chars()
                 .map(|c| match c {
-                    '○' => '!',
-                    '●' if ascii => '*',
-                    '●' => '•',
-                    c if !ascii => c,
                     '─' | '—' => '-',
-                    // The two halves of a bar differ in colour only.
-                    '▄' if s.ink == Ink::Level(0) => '.',
-                    '█' | '▄' => '#',
+                    '█' => '#',
                     '░' | '·' | '…' => '.',
                     c if c.is_ascii() => c,
                     _ => '?',
@@ -248,8 +168,7 @@ fn for_tier(line: &[Seg], tier: GlyphTier) -> Line {
 }
 
 /// Writes one line at (`x`, `y`), clipped to `area` and to the buffer.
-fn draw(buf: &mut Buffer, area: Rect, x: u16, y: u16, line: &[Seg], paint: Paint) {
-    let theme = theme();
+fn draw(buf: &mut Buffer, area: Rect, x: u16, y: u16, line: &[Seg], theme: &Theme) {
     let right = area.right().min(buf.area.right());
     if y >= area.bottom().min(buf.area.bottom()) || x >= right {
         return;
@@ -259,10 +178,7 @@ fn draw(buf: &mut Buffer, area: Rect, x: u16, y: u16, line: &[Seg], paint: Paint
         if x >= right {
             break;
         }
-        let mut style = match s.ink {
-            Ink::Theme(token) => Style::new().fg(theme.color(token)),
-            Ink::Level(level) => paint.level(level),
-        };
+        let mut style = Style::new().fg(theme.color(s.token));
         if s.bold {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -271,296 +187,152 @@ fn draw(buf: &mut Buffer, area: Rect, x: u16, y: u16, line: &[Seg], paint: Paint
     }
 }
 
-/// A block of rows at a place of its own.
-struct Part {
-    x: usize,
-    y: usize,
-    rows: Vec<Line>,
-}
-
-/// The header and the sections, laid out for a width and a height.
+/// The header and the sections, laid out for `width` (`welcomeLayout` of welcome.ts): `side` runs at column `side_x`
+/// from the top row (right of the art in the nerd tier, column 0 otherwise), and `below` is the full-width rows under
+/// the top block, which is `top_rows` tall. All rows are complete.
 struct Layout {
-    parts: Vec<Part>,
-    /// The rows of the spider.
-    art_rows: usize,
+    side_x: usize,
+    side: Vec<Line>,
+    below: Vec<Line>,
+    top_rows: usize,
 }
 
-impl Layout {
-    fn height(&self) -> usize {
-        let ends = self
-            .parts
-            .iter()
-            .map(|p| if p.rows.is_empty() { 0 } else { p.y + p.rows.len() });
-        ends.max().unwrap_or(0).max(self.art_rows)
-    }
-}
-
-/// The columns of the left part: the spider's, or as many in the tiers without one.
-const LEFT_COLS: usize = SCENE_COLS as usize;
-/// The columns between the left part and the right one.
-const GAP: usize = 4;
-
-/// The sections with a blank row between them.
-fn stack(sections: Vec<Vec<Line>>) -> Vec<Line> {
-    let mut out: Vec<Line> = Vec::new();
-    for section in sections.into_iter().filter(|s| !s.is_empty()) {
-        if !out.is_empty() {
-            out.push(Vec::new());
-        }
-        out.extend(section);
-    }
-    out
-}
-
-/// What a screen too low for everything leaves out.
-#[derive(Clone, Copy)]
-struct Fit {
-    /// The graph: cut in half it says nothing, so it is there whole or not at all.
-    graph: bool,
-    /// The second row of a session, its age and model.
-    details: bool,
-}
-
-fn layout(width: usize, height: usize, data: &WelcomeData, tier: GlyphTier, paint: Paint) -> Layout {
-    let all = Fit {
-        graph: true,
-        details: true,
-    };
-    let no_graph = Fit { graph: false, ..all };
-    for what in [all, no_graph] {
-        let laid = layout_with(width, data, tier, paint, what);
-        if laid.height() <= height {
-            return laid;
-        }
-    }
-    let no_details = Fit {
-        details: false,
-        ..no_graph
-    };
-    let laid = layout_with(width, data, tier, paint, no_details);
-    if laid.height() <= height {
-        return laid;
-    }
-    low_layout(width, height, &Sections { data, tier })
-}
-
-/// The sections that every layout has, drawn for a width.
-struct Sections<'a> {
-    data: &'a WelcomeData,
-    tier: GlyphTier,
-}
-
-impl Sections<'_> {
-    /// The rows of the spider.
-    fn art_rows(&self) -> usize {
-        if self.tier == GlyphTier::Nerd {
-            usize::from(SCENE_ROWS)
-        } else {
-            0
-        }
-    }
-
-    /// Whether there are sessions to go on with.
-    fn earlier(&self) -> bool {
-        self.data.sessions.as_ref().is_some_and(|s| !s.is_empty())
-    }
-
-    fn resume(&self, w: usize, details: bool) -> Vec<Line> {
-        let sessions = self.data.sessions.as_deref();
-        let rows = |s| with_rule(rule("Resume", w, None), resume_rows(s, w, self.data.now_ms, details));
-        sessions.map(rows).unwrap_or_default()
-    }
-
-    fn providers(&self, w: usize) -> Vec<Line> {
-        let usage = self.data.usage.as_ref();
-        usage.map(|u| provider_rows(u, w, self.data.now_ms)).unwrap_or_default()
-    }
-
-    /// The header block in `w` columns; `room` as in [`text_block`].
-    fn head(&self, w: usize, room: usize) -> Vec<Line> {
-        let pad = if w < 46 { " " } else { "  " };
-        let rows = text_block(&self.data.info, pad, self.earlier(), w, room);
-        rows.into_iter().map(|line| cut(line, w)).collect()
-    }
-}
-
-/// A screen too low for the sessions under the spider (80 by 24): they stand beside it, then the providers where they still
-/// fit. What does not fit is left out whole; nothing is below the edge, where nobody sees it.
-fn low_layout(width: usize, height: usize, sections: &Sections<'_>) -> Layout {
-    let art_rows = sections.art_rows();
-    let nerd = art_rows > 0;
-    let x = if nerd { ART_COLS + 2 } else { 0 };
-    let w = width.saturating_sub(x + EDGE);
-    // The first step needs the whole width on a narrow screen: it goes under the spider there.
-    let step_below = nerd && width < WIDE_COLS;
-    let below = if step_below {
-        first_step(sections.earlier(), width.saturating_sub(1 + EDGE))
+/// The layout from its two parts: the side runs drawn only when they fit beside the art (or at column 0), and the top
+/// block is the scene's height in the nerd tier, or the side's height when that is taller.
+fn finish(width: usize, tier: GlyphTier, side_x: usize, side: Vec<Line>, below: Vec<Line>) -> Layout {
+    let side = if width >= side_x + 20 { side } else { Vec::new() };
+    let scene_rows = if tier == GlyphTier::Nerd {
+        usize::from(SCENE_ROWS)
     } else {
-        Vec::new()
+        0
     };
-    let mut side = sections.head(w, if step_below { 0 } else { w });
-    let room = height.saturating_sub(below.len());
-    let fits = |side: &[Line], section: &[Line]| side.len() + 1 + section.len() <= room;
-    let mut resume = sections.resume(w, true);
-    if !fits(&side, &resume) {
-        resume = sections.resume(w, false);
+    Layout {
+        side_x,
+        top_rows: scene_rows.max(side.len()),
+        side,
+        below,
     }
-    for section in [resume, sections.providers(w)] {
-        if fits(&side, &section) {
-            side = stack(vec![side, section]);
+}
+
+fn layout(width: usize, data: &WelcomeData, tier: GlyphTier) -> Layout {
+    let marks = todo_marks(tier);
+    let now = data.now_ms;
+    let todo_title = data
+        .todo
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|t| format!("{}/{} done", t.done, t.total));
+    let todo = data.todo.as_ref().map(Option::as_ref);
+
+    // The nerd tier's art column and the gap after it; the other tiers start the sections at column 0.
+    let wide_gap = 4;
+    let wide_side_x = if tier == GlyphTier::Nerd {
+        ART_COLS + wide_gap
+    } else {
+        0
+    };
+
+    // Wide: the header from row 1, then the three columns from row 8.
+    let cw = (width.saturating_sub(wide_side_x + 1 + 4) / 3).min(34);
+    if width >= WIDE_COLS && cw >= 22 {
+        let mut side: Vec<Line> = vec![Vec::new()];
+        side.extend(
+            text_block(&data.info, "  ")
+                .into_iter()
+                .map(|l| cut(l, width.saturating_sub(wide_side_x))),
+        );
+        let resume = data
+            .sessions
+            .as_deref()
+            .map(|s| with_rule(rule("Resume", cw, None), resume_rows(s, cw, now)))
+            .unwrap_or_default();
+        let todo_col = todo
+            .map(|t| {
+                with_rule(
+                    rule("Todo", cw, todo_title.as_deref()),
+                    todo_rows(t, cw, TODO_ROWS, marks),
+                )
+            })
+            .unwrap_or_default();
+        let usage = data
+            .usage
+            .as_ref()
+            .map(|u| usage_rows(u, cw, cw.saturating_sub(14).min(16), now, false))
+            .unwrap_or_default();
+        let body = columns(&[(resume, cw), (todo_col, cw), (usage, cw)], 2);
+        if !body.is_empty() {
+            side.push(Vec::new());
+            side.extend(body);
+        }
+        return finish(width, tier, wide_side_x, side, Vec::new());
+    }
+
+    // Narrow: the header from row 0 with Usage under it, beside the scene; Resume | Todo below both.
+    let narrow_side_x = if tier == GlyphTier::Nerd { ART_COLS + 3 } else { 0 };
+    let rw = width.saturating_sub(narrow_side_x + 1);
+    let pad = if rw < 46 { " " } else { "  " };
+    let mut side: Vec<Line> = text_block(&data.info, pad).into_iter().map(|l| cut(l, rw)).collect();
+    if let Some(u) = data.usage.as_ref().filter(|_| rw >= 26) {
+        side.push(Vec::new());
+        side.extend(usage_rows(u, rw, rw.saturating_sub(21).clamp(4, 14), now, true));
+    }
+    let inner = width.saturating_sub(5);
+    let half = inner / 2;
+    let left = data
+        .sessions
+        .as_deref()
+        .map(|s| with_rule(rule("Resume", half, None), resume_rows(s, half, now)))
+        .unwrap_or_default();
+    let right = todo
+        .map(|t| {
+            with_rule(
+                rule("Todo", inner.saturating_sub(half), todo_title.as_deref()),
+                todo_rows(t, inner.saturating_sub(half), TODO_ROWS, marks),
+            )
+        })
+        .unwrap_or_default();
+    let mut below = Vec::new();
+    if !left.is_empty() || !right.is_empty() {
+        for row in columns(&[(left, half), (right, inner.saturating_sub(half))], 3) {
+            let mut line = vec![dim(" ")];
+            line.extend(row);
+            below.push(line);
         }
     }
-    let y = art_rows.max(side.len());
-    Layout {
-        parts: vec![Part { x, y: 0, rows: side }, Part { x: 1, y, rows: below }],
-        art_rows,
-    }
+    finish(width, tier, narrow_side_x, side, below)
 }
 
-fn layout_with(width: usize, data: &WelcomeData, tier: GlyphTier, paint: Paint, what: Fit) -> Layout {
-    let sections = Sections { data, tier };
-    let nerd = tier == GlyphTier::Nerd;
-    let art_rows = sections.art_rows();
-    let earlier = sections.earlier();
-    let resume = |w: usize| sections.resume(w, what.details);
-    let providers = |w: usize| sections.providers(w);
-    let head = |w: usize, room: usize| sections.head(w, room);
-    let activity = |w: usize| {
-        if what.graph {
-            activity_rows(data.activity.as_ref(), w, tier, paint)
-        } else {
-            Vec::new()
-        }
-    };
-    let side_x = if nerd { ART_COLS + GAP } else { 0 };
-    let side_w = width.saturating_sub(side_x + EDGE);
-    // The blank column before the spider goes on under it.
-    let left_x = usize::from(nerd);
-    let full = width.saturating_sub(left_x + EDGE);
-    if width < WIDE_COLS {
-        // Narrow: the providers beside the spider where their figures fit, everything else under both.
-        let x = if nerd { ART_COLS + 2 } else { 0 };
-        let w = width.saturating_sub(x + EDGE);
-        let beside = nerd && data.usage.as_ref().is_some_and(|u| quotas_fit(u, w, data.now_ms));
-        let side = stack(vec![head(w, 0), if beside { providers(w) } else { Vec::new() }]);
-        let y = art_rows.max(side.len()) + usize::from(!nerd);
-        let own = if beside { Vec::new() } else { providers(full) };
-        let below = stack(vec![first_step(earlier, full), activity(full), own, resume(full)]);
-        return Layout {
-            parts: vec![
-                Part { x, y: 0, rows: side },
-                Part {
-                    x: left_x,
-                    y,
-                    rows: below,
-                },
-            ],
-            art_rows,
-        };
-    }
-    if !nerd {
-        // No spider to stand beside: one column, with the sessions and the providers next to each other in it.
-        let rest = full.saturating_sub(LEFT_COLS + GAP);
-        let two = columns(&[(resume(LEFT_COLS), LEFT_COLS), (providers(rest), rest)], GAP);
-        let rows = stack(vec![head(full, full), activity(full), two]);
-        return Layout {
-            parts: vec![Part { x: 0, y: 0, rows }],
-            art_rows,
-        };
-    }
-    // Wide: the header, the graph and the providers beside the spider, the sessions under it.
-    let right = stack(vec![head(side_w, side_w), activity(side_w), providers(side_w)]);
-    let left = resume(LEFT_COLS);
-    Layout {
-        parts: vec![
-            Part {
-                x: side_x,
-                y: 1,
-                rows: right,
-            },
-            Part {
-                x: 1,
-                y: art_rows + 1,
-                rows: left,
-            },
-        ],
-        art_rows,
-    }
-}
-
-/// The first step and the hints on rows of their own.
-fn first_step(earlier: bool, width: usize) -> Vec<Line> {
-    vec![
-        vec![seg(FIRST_STEP, Token::Text)],
-        hints(&format!(" {DOT} "), earlier, width),
-    ]
-}
-
-/// The header block: the wordmark, a rule, the version and model, the facts, what to do first, and the hotkey hints.
-/// `w`: the columns of the block. `earlier`: there are sessions to resume. `room`: the columns for the hints; 0 leaves them and the first step out.
-fn text_block(info: &WelcomeInfo, pad: &str, earlier: bool, w: usize, room: usize) -> Vec<Line> {
+/// The header block: the wordmark, a rule, the version and model, the facts, and the hotkey hints.
+fn text_block(info: &WelcomeInfo, pad: &str) -> Vec<Line> {
     let sep = format!("{pad}{DOT}{pad}");
-    let mut facts = plural(info.extensions, "extension");
-    // No context file is no news to somebody who has none.
-    if info.context_files > 0 {
-        facts = format!("{facts}{sep}{}", plural(info.context_files, "context file"));
-    }
+    let facts = format!(
+        "{}{sep}{}",
+        plural(info.extensions, "extension"),
+        plural(info.context_files, "context file")
+    );
     let mut head = vec![dim(format!("v{}", info.version))];
-    let mut facts = vec![dim(facts)];
     if let Some(model) = &info.model {
-        let model = seg(trunc(model, w), Token::Muted);
-        if line_width(&head) + sep.width() + model.text.width() <= w {
-            head.extend([dim(sep.clone()), model]);
-        } else {
-            // No room for both: the model has the row, and the version goes to the facts.
-            let version = std::mem::replace(&mut head, vec![model]);
-            let whole = [version.clone(), vec![dim(sep.clone())], facts].concat();
-            facts = if line_width(&whole) <= w { whole } else { version };
-        }
+        head.push(dim(sep.clone()));
+        head.push(seg(model.clone(), Token::Muted));
     }
-    let mut lines = vec![
+    vec![
         vec![bold("s p i d a i r", Token::Accent)],
         vec![seg("─────────────", Token::Border)],
         head,
-        facts,
-    ];
-    if room > 0 {
-        lines.extend([
-            Vec::new(),
-            vec![seg(FIRST_STEP, Token::Text)],
-            hints(&sep, earlier, room),
-        ]);
-    }
-    lines
-}
-
-/// The blank column at the right edge.
-const EDGE: usize = 1;
-
-/// What a person who has never seen the screen does first.
-const FIRST_STEP: &str = "Type a task and press enter to start.";
-
-/// The keys worth knowing before the first message, as many as fit in `room` columns; the resume key only with a session to
-/// resume.
-fn hints(sep: &str, earlier: bool, room: usize) -> Line {
-    let mut line = Line::new();
-    let resume = earlier.then_some("alt+1-3 resume");
-    for hint in ["/ commands", "/hotkeys", "ctrl+l model", "alt+\\ panel"]
-        .into_iter()
-        .chain(resume)
-    {
-        let mut next = line.clone();
-        if !next.is_empty() {
-            next.push(dim(sep.to_owned()));
-        }
-        next.push(seg(hint, Token::Muted));
-        // Whole hints only.
-        if line_width(&next) > room {
-            break;
-        }
-        line = next;
-    }
-    line
+        vec![dim(facts)],
+        Vec::new(),
+        vec![
+            seg("/hotkeys", Token::Muted),
+            dim(sep.clone()),
+            seg("ctrl+l model", Token::Muted),
+            dim(sep.clone()),
+            seg("esc interrupt", Token::Muted),
+            dim(sep.clone()),
+            seg("alt+\\ panel", Token::Muted),
+            dim(sep),
+            seg("alt+1-3 resume", Token::Muted),
+        ],
+    ]
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -585,7 +357,7 @@ fn header_line(version: &str, width: usize) -> Line {
     cut(head, width)
 }
 
-fn resume_rows(sessions: &[WelcomeSession], w: usize, now: u64, details: bool) -> Vec<Line> {
+fn resume_rows(sessions: &[WelcomeSession], w: usize, now: u64) -> Vec<Line> {
     if sessions.is_empty() {
         return vec![vec![dim("no earlier sessions")], vec![dim("(in this folder)")]];
     }
@@ -601,9 +373,6 @@ fn resume_rows(sessions: &[WelcomeSession], w: usize, now: u64, details: bool) -
         };
         let color = if s.named { Token::Text } else { Token::Muted };
         rows.push(vec![dim(hint), seg(title, color)]);
-        if !details {
-            continue;
-        }
         let when = age(s.mtime_ms, now);
         let model = s.model.as_deref().unwrap_or("—");
         let room = w.saturating_sub(9 + UnicodeWidthStr::width(when.as_str()));
@@ -615,339 +384,103 @@ fn resume_rows(sessions: &[WelcomeSession], w: usize, now: u64, details: bool) -
     rows
 }
 
-/// A square of the graph's legend and the words around it: `less ■■■■■ more`.
-fn legend(tier: GlyphTier, paint: Paint) -> Line {
-    let mut line = vec![dim("less ")];
-    line.extend((0..=4).map(|level| cell_seg(Cell::Level(level), tier, paint)));
-    line.push(dim(" more"));
-    line
-}
-
-fn cell_seg(cell: Cell, tier: GlyphTier, paint: Paint) -> Seg {
-    let sign = paint.sign(cell, tier);
-    match cell {
-        Cell::Level(level) => Seg {
-            text: sign.to_owned(),
-            ink: Ink::Level(level),
-            bold: false,
-        },
-        Cell::Outside => dim(sign),
+/// The marks of the todo list, in progress and pending. Nerd keeps the symbols; unicode uses `»` and `·`, which every
+/// console font has; ascii uses `>` and `-`.
+fn todo_marks(tier: GlyphTier) -> (&'static str, &'static str) {
+    match tier {
+        GlyphTier::Nerd => ("◐ ", "○ "),
+        GlyphTier::Unicode => ("» ", "· "),
+        GlyphTier::Ascii => ("> ", "- "),
     }
 }
 
-/// `n` with a comma between each three digits.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
+fn todo_rows(todo: Option<&WelcomeTodo>, w: usize, h: usize, marks: (&'static str, &'static str)) -> Vec<Line> {
+    let open: &[_] = todo.map_or(&[], |t| t.open.as_slice());
+    if open.is_empty() {
+        return vec![vec![dim("none open")], vec![dim("(newest session)")]];
     }
-    out
-}
-
-fn counted(n: u64, one: &str) -> String {
-    format!("{} {one}{}", grouped(n), if n == 1 { "" } else { "s" })
-}
-
-/// The Activity section, `w` columns wide: what a cell counts, the months, the week's seven rows, the totals and the
-/// legend.
-fn activity_rows(activity: Option<&Activity>, w: usize, tier: GlyphTier, paint: Paint) -> Vec<Line> {
-    // Not read yet: the section comes when it is.
-    let Some(activity) = activity else { return Vec::new() };
-    let room = w.saturating_sub("─ Activity".width() + 5);
-    let note = [
-        "answers of the models a day, with subagents",
-        "answers a day, with subagents",
-        "answers a day",
-    ];
-    let note = note.into_iter().find(|n| n.width() <= room);
-    let heading = rule("Activity", w, note);
-    if activity.days.is_empty() {
-        let text = if activity.counting {
-            "Counting your sessions for the first time."
-        } else {
-            "Each day you work with spidair fills a square here."
-        };
-        let mut out = vec![heading];
-        out.extend(wrapped(text, w).into_iter().map(|l| vec![dim(l)]));
-        return out;
-    }
-    let graph = Graph::new(activity, activity::weeks_in(w));
-    let mut months = String::new();
-    for &(week, name) in &graph.months {
-        let at = 4 + week * 2;
-        months.push_str(&" ".repeat(at.saturating_sub(months.len())));
-        months.push_str(name);
-    }
-    let mut out = vec![heading, vec![dim(months)]];
-    for (row, cells) in graph.rows.iter().enumerate() {
-        let label = ["Mon ", "    ", "Wed ", "    ", "Fri ", "    ", "    "][row];
-        let mut line = vec![dim(label)];
-        for (i, &cell) in cells.iter().enumerate() {
-            if i > 0 {
-                line.push(dim(" "));
-            }
-            line.push(cell_seg(cell, tier, paint));
-        }
-        out.push(trim_end(line));
-    }
-    let legend = legend(tier, paint);
-    let t = activity::totals(&graph.shown);
-    let mut facts = vec![counted(t.active as u64, "active day")];
-    if t.streak > 1 {
-        facts.push(format!("{} in a row", t.streak));
-    }
-    facts.extend([counted(t.sessions, "session"), counted(t.answers, "answer")]);
-    if t.cost >= 1.0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a positive amount for display"
-        )]
-        facts.push(format!("${} at API prices", grouped(t.cost.round() as u64)));
-    }
-    let mut totals = vec![seg(facts[0].clone(), Token::Text)];
-    for fact in &facts[1..] {
-        let next = format!(" {DOT} {fact}");
-        if line_width(&totals) + next.width() > w {
-            break;
-        }
-        totals.push(dim(next));
-    }
-    if line_width(&totals) + 3 + line_width(&legend) <= w {
-        let gap = w - line_width(&totals) - line_width(&legend);
-        totals.push(dim(" ".repeat(gap)));
-        totals.extend(legend);
-        out.push(totals);
+    let more = if open.len() > h {
+        open.len() - h.saturating_sub(1)
     } else {
-        out.push(cut(totals, w));
-        out.push(cut(legend, w));
-    }
-    out
-}
-
-/// `text` broken between words to `w` columns.
-fn wrapped(text: &str, w: usize) -> Vec<String> {
-    let mut out = vec![String::new()];
-    for word in text.split(' ') {
-        let last = out.last_mut().map_or(0, |l| l.width());
-        if last > 0 && last + 1 + word.width() > w {
-            out.push(word.to_owned());
-        } else if let Some(line) = out.last_mut() {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-    }
-    out
-}
-
-/// How the quota windows of a provider are written, from the widest to the narrowest.
-#[derive(Clone, Copy, PartialEq)]
-struct Windows {
-    /// On the provider's own row, not under it.
-    beside: bool,
-    /// The columns of a bar; 0 for none.
-    bar: usize,
-    /// With the time to the reset.
-    reset: bool,
-    /// The columns between two windows.
-    gap: usize,
-}
-
-const WINDOWS: [Windows; 7] = [
-    windows(true, 8, true, 3),
-    windows(true, 0, true, 3),
-    windows(false, 8, true, 3),
-    windows(false, 5, true, 3),
-    windows(false, 0, true, 3),
-    windows(false, 0, false, 2),
-    windows(false, 0, false, 1),
-];
-
-const fn windows(beside: bool, bar: usize, reset: bool, gap: usize) -> Windows {
-    Windows {
-        beside,
-        bar,
-        reset,
-        gap,
-    }
-}
-
-/// The columns that the windows of `providers` take in `style`, with what stands before them.
-fn widest(providers: &[&WelcomeProvider], style: Windows, name_w: usize, now: u64) -> usize {
-    let before = if style.beside { name_w + 14 } else { 2 };
-    let row = |p: &&WelcomeProvider| line_width(&windows_line(p, style, now)) + before;
-    providers.iter().map(row).max().unwrap_or(0)
-}
-
-/// Whether the quotas of `u` can stand in `w` columns without losing a figure.
-fn quotas_fit(u: &WelcomeUsage, w: usize, now: u64) -> bool {
-    let all: Vec<&WelcomeProvider> = u.providers.iter().collect();
-    widest(&all, WINDOWS[6], 0, now) <= w
-}
-
-/// The Providers section: how each is connected and, where its quota was read before, how much of it is used. Nothing is
-/// fetched for it: the heading says how old the numbers are.
-fn provider_rows(u: &WelcomeUsage, w: usize, now: u64) -> Vec<Line> {
-    if u.providers.is_empty() {
-        return vec![
-            rule("Providers", w, None),
-            vec![dim("none connected yet")],
-            vec![dim(trunc("/login connects one", w))],
-        ];
-    }
-    let (with_quota, others): (Vec<_>, Vec<_>) = u
-        .providers
-        .iter()
-        .partition(|p| p.access == Access::Expired || p.note.is_some() || p.slots.iter().any(Option::is_some));
-    let quota = with_quota.iter().any(|p| p.slots.iter().any(Option::is_some));
-    let name_w = with_quota.iter().map(|p| p.label.width()).max().unwrap_or(0).min(20);
-    let style = WINDOWS
-        .into_iter()
-        .find(|&style| widest(&with_quota, style, name_w, now) <= w)
-        .unwrap_or(WINDOWS[6]);
-    let note = u.fetched_at_ms.filter(|_| quota).and_then(|t| {
-        let when = format!("{} ago", age(t, now)).replace("now ago", "now");
-        let long = style.reset.then(|| format!("share used and time to the reset, {when}"));
-        [long, Some(format!("quota {when}")), Some(when)]
-            .into_iter()
-            .flatten()
-            .find(|note| "─ Providers  ".width() + note.width() + 2 <= w)
-    });
-    let mut out = vec![rule("Providers", w, note.as_deref())];
-    for p in &with_quota {
-        let windows = windows_line(p, style, now);
-        let mut line = name_line(p, if style.beside { name_w } else { 0 }, w);
-        if style.beside {
-            line.extend(windows);
-            out.push(cut(trim_end(line), w));
-        } else {
-            out.push(trim_end(line));
-            if !windows.is_empty() {
-                out.push(cut([vec![dim("  ")], windows].concat(), w));
-            }
-        }
-    }
-    // The rest have nothing but their names: they share rows.
-    let mut row: Line = Vec::new();
-    let mut rows: Vec<Line> = Vec::new();
-    for p in &others {
-        let item = vec![
-            seg("● ", Token::Success),
-            seg(trunc(&p.label, w.saturating_sub(2)), Token::Muted),
-            dim(access_word(p.access)),
-        ];
-        if !row.is_empty() && line_width(&row) + 3 + line_width(&item) > w {
-            rows.push(std::mem::take(&mut row));
-        }
-        if !row.is_empty() {
-            row.push(dim("   "));
-        }
-        row.extend(item);
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    out.extend(rows);
-    out
-}
-
-/// The word after a provider's name.
-fn access_word(access: Access) -> &'static str {
-    match access {
-        Access::SignedIn => " signed in",
-        Access::Key => " key",
-        Access::Open => "",
-        Access::Expired => " expired",
-    }
-}
-
-/// `● Anthropic  signed in`, the name padded to `name_w` columns.
-fn name_line(p: &WelcomeProvider, name_w: usize, w: usize) -> Line {
-    let expired = p.access == Access::Expired;
-    let label = trunc(&p.label, if name_w == 0 { w.saturating_sub(2) } else { name_w });
-    let pad = name_w.saturating_sub(label.width());
-    let mark = if expired {
-        seg("○ ", Token::Warning)
-    } else {
-        seg("● ", Token::Success)
+        0
     };
-    let word = access_word(p.access);
-    let fits = name_w > 0 || 2 + label.width() + word.width() <= w;
-    let mut line = vec![mark, seg(format!("{label}{}", " ".repeat(pad)), Token::Text)];
-    if fits {
-        let word = if name_w > 0 {
-            format!("{word:<12}")
-        } else {
-            word.to_owned()
-        };
-        line.push(seg(word, if expired { Token::Warning } else { Token::Dim }));
+    let shown = if more > 0 { &open[..h.saturating_sub(1)] } else { open };
+    let mut rows: Vec<Line> = shown
+        .iter()
+        .map(|it| {
+            let (mark, token) = if it.in_progress {
+                (marks.0, Token::Accent)
+            } else {
+                (marks.1, Token::Dim)
+            };
+            vec![seg(mark, token), seg(trunc(&it.text, w.saturating_sub(2)), Token::Text)]
+        })
+        .collect();
+    if more > 0 {
+        rows.push(vec![dim(format!("… {more} more · /todo"))]);
     }
-    line
+    rows
 }
 
-/// The quota windows of `p`, or what else is known of it.
-fn windows_line(p: &WelcomeProvider, style: Windows, now: u64) -> Line {
-    if p.access == Access::Expired {
-        return vec![dim(if style.gap == 1 {
-            "sign in: /login"
-        } else {
-            "sign in again with /login"
-        })];
+/// The Usage section: the rule with the cache age, then per provider its name and one 5h / wk / mo row with a bar.
+/// Full rows (the narrow side) say "rate-limited"; compact ones (the wide column) keep only the first part of the
+/// reset time.
+fn usage_rows(u: &WelcomeUsage, w: usize, bw: usize, now: u64, full: bool) -> Vec<Line> {
+    let cached = match u.fetched_at_ms {
+        None => "no cache · /usage".to_owned(),
+        Some(t) => format!("cached {}", age(t, now)),
+    };
+    let mut rows = vec![rule("Usage", w, Some(&cached))];
+    if u.providers.is_empty() {
+        rows.push(vec![dim("no provider connected")]);
     }
-    let mut line = Vec::new();
-    for (name, slot) in USAGE_LABELS.iter().zip(&p.slots) {
-        let Some(slot) = slot else { continue };
-        if !line.is_empty() {
-            line.push(dim(" ".repeat(style.gap)));
-        }
-        line.push(dim(format!("{name} ")));
-        // A window that has begun anew since it was read: the old share says nothing.
-        if slot.resets_at_ms.is_some_and(|at| at <= now) {
-            line.push(dim("reset"));
+    for p in &u.providers {
+        rows.push(vec![seg(trunc(&p.label, w), Token::Muted)]);
+        if p.slots.iter().all(Option::is_none) {
+            rows.push(vec![dim(trunc(p.note.as_deref().unwrap_or("no data · /usage"), w))]);
             continue;
         }
-        let pct = pct_of(slot.pct);
-        let color = if slot.limited || slot.pct >= 90.0 {
-            Token::Error
-        } else if slot.pct >= 70.0 {
-            Token::Warning
-        } else {
-            Token::Accent
-        };
-        if style.bar > 0 {
-            // Neither a used window looks empty nor one with something left looks full.
-            let filled = match pct {
-                0 => 0,
-                100 => style.bar,
-                _ => ((pct as usize * style.bar + 50) / 100).clamp(1, style.bar - 1),
-            };
-            line.push(seg("▄".repeat(filled), color));
-            line.push(Seg {
-                text: "▄".repeat(style.bar - filled),
-                ink: Ink::Level(0),
-                bold: false,
+        for (i, slot) in p.slots.iter().enumerate() {
+            let label = dim(format!("{} ", USAGE_LABELS[i]));
+            rows.push(match slot {
+                None => vec![label, seg("·".repeat(bw), Token::Border), dim("    —")],
+                Some(s) => usage_row(label, s, bw, now, full),
             });
-            line.push(seg(format!("{pct:>4}%"), color));
-        } else {
-            line.push(seg(format!("{pct}%"), color));
-        }
-        let when = until(slot.resets_at_ms, now, true);
-        if style.reset && !when.is_empty() {
-            line.push(dim(format!(" {when:<3}")));
         }
     }
-    if line.is_empty()
-        && let Some(note) = &p.note
-    {
-        line.push(dim(note.clone()));
-    }
-    trim_end(line)
+    rows
+}
+
+fn usage_row(label: Seg, s: &UsageSlot, bw: usize, now: u64, full: bool) -> Line {
+    let pct = pct_of(s.pct);
+    let filled = (pct as usize * bw + 50) / 100;
+    let color = if s.limited || s.pct >= 90.0 {
+        Token::Error
+    } else if s.pct >= 70.0 {
+        Token::Warning
+    } else {
+        Token::Accent
+    };
+    let when = if s.limited && full {
+        "rate-limited".to_owned()
+    } else {
+        until(s.resets_at_ms, now, !full)
+    };
+    let when_token = if s.limited && full { Token::Error } else { Token::Dim };
+    vec![
+        label,
+        seg("█".repeat(filled), color),
+        dim("░".repeat(bw.saturating_sub(filled))),
+        seg(format!("{pct:>4}%"), color),
+        seg(
+            if when.is_empty() {
+                String::new()
+            } else {
+                format!(" {when}")
+            },
+            when_token,
+        ),
+    ]
 }
 
 /// `Math.round` of a usage percentage, clamped to 0..=100.
@@ -1140,7 +673,7 @@ mod hostile {
     use spidair_testkit::hostile::{cases, hostile_text};
 
     use super::*;
-    use crate::welcome_data::{DayUse, UsageSlot};
+    use crate::welcome_data::{TodoItem, UsageSlot, WelcomeProvider, WelcomeTodo, WelcomeUsage};
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -1162,38 +695,35 @@ mod hostile {
             },
             now_ms: NOW,
             sessions: Some((0..sessions).map(session).collect()),
-            activity: Some(Activity {
-                first_day: 20_000,
-                today: 20_100,
-                days: vec![
-                    DayUse {
-                        answers: u64::from(u32::MAX),
-                        sessions: 1_000_000,
-                        runs: 1,
-                        cost_usd: 1e9,
-                    };
-                    101
+            todo: Some(Some(WelcomeTodo {
+                done: 1,
+                total: 3,
+                open: vec![
+                    TodoItem {
+                        text: t.to_owned(),
+                        in_progress: true,
+                    },
+                    TodoItem {
+                        text: format!("{t}{t}"),
+                        in_progress: false,
+                    },
                 ],
-                counting: false,
-            }),
+            })),
             usage: Some(WelcomeUsage {
                 fetched_at_ms: Some(NOW - 60_000),
-                providers: [Access::SignedIn, Access::Expired, Access::Key, Access::Open]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, access)| WelcomeProvider {
-                        label: t.to_owned(),
-                        access,
-                        slots: std::array::from_fn(|slot| {
-                            (i == 0 || (i == 2 && slot == 1)).then_some(UsageSlot {
-                                pct: 42.0,
-                                resets_at_ms: Some(NOW + 3_600_000),
-                                limited: slot == 2,
-                            })
+                providers: vec![WelcomeProvider {
+                    label: t.to_owned(),
+                    slots: [
+                        Some(UsageSlot {
+                            pct: 42.0,
+                            resets_at_ms: Some(NOW + 3_600_000),
+                            limited: false,
                         }),
-                        note: (i < 2).then(|| t.to_owned()),
-                    })
-                    .collect(),
+                        None,
+                        None,
+                    ],
+                    note: Some(t.to_owned()),
+                }],
             }),
         }
     }
@@ -1236,8 +766,9 @@ mod hostile {
             }
         }
 
-        /// The layout at every width the screen uses it (from [`WELCOME_MIN_COLS`]) in every tier: no row of a
-        /// part goes past the right edge. Narrower, the screen is the one-line header, which must fit too.
+        /// The layout at every width the screen uses it (from [`WELCOME_MIN_COLS`]) in every tier: the rows below the scene
+        /// are at most the width, the rows beside it at most the room left after the art and the gap (the whole width
+        /// without the art). Narrower, the screen is the one-line header, which must fit too.
         #[test]
         fn layout_rows_fit_the_width(t in hostile_text(), sessions in 0usize..=4, width in 0usize..=200) {
             prop_assert!(line_width(&header_line(&t, width)) <= width, "header wider than {width}");
@@ -1245,12 +776,13 @@ mod hostile {
                 return Ok(());
             }
             for tier in [GlyphTier::Nerd, GlyphTier::Unicode, GlyphTier::Ascii] {
-                let paint = Paint { depth: None, light: false };
-                for height in [usize::MAX, 20] {
-                    let laid = layout(width, height, &data(&t, sessions), tier, paint);
-                    for (part, row) in laid.parts.iter().flat_map(|part| part.rows.iter().map(move |row| (part, row))) {
-                        prop_assert!(part.x + line_width(row) <= width, "row {} at {} > {width}", line_width(row), part.x);
-                    }
+                let laid = layout(width, &data(&t, sessions), tier);
+                for row in &laid.below {
+                    prop_assert!(line_width(row) <= width, "below row {} > {width}", line_width(row));
+                }
+                let beside = width.saturating_sub(laid.side_x);
+                for row in &laid.side {
+                    prop_assert!(line_width(row) <= beside, "side row {} > {beside}", line_width(row));
                 }
             }
         }
@@ -1291,506 +823,5 @@ mod hostile {
         for part in ["»rename", "中", "ｆ"] {
             assert!(wide.contains(part), "{part} is not on the screen: {wide}");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests_mutants {
-    use super::*;
-    use crate::welcome_data::{Activity, DayUse, UsageSlot, placeholder};
-
-    const NOW: u64 = 1_800_000_000_000;
-
-    fn text(line: &Line) -> String {
-        line.iter().map(|s| s.text.as_str()).collect()
-    }
-
-    fn lines_text(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(text).collect()
-    }
-
-    fn provider(label: &str, access: Access) -> WelcomeProvider {
-        WelcomeProvider {
-            label: label.to_owned(),
-            access,
-            slots: [None, None, None],
-            note: None,
-        }
-    }
-
-    fn slot(pct: f64, limited: bool, resets_at_ms: Option<u64>) -> UsageSlot {
-        UsageSlot {
-            pct,
-            resets_at_ms,
-            limited,
-        }
-    }
-
-    fn act(answers: &[u64]) -> Activity {
-        let first = 20_000;
-        Activity {
-            first_day: first,
-            today: first + i32::try_from(answers.len()).unwrap_or(0) - 1,
-            days: answers
-                .iter()
-                .map(|&a| DayUse {
-                    answers: a,
-                    sessions: 1,
-                    runs: 1,
-                    cost_usd: 0.0,
-                })
-                .collect(),
-            counting: false,
-        }
-    }
-
-    fn data_with(sessions: usize, providers: usize) -> WelcomeData {
-        let sessions = (0..sessions)
-            .map(|i| WelcomeSession {
-                id: format!("s{i}"),
-                title: format!("session {i}"),
-                named: false,
-                model: Some("m".into()),
-                mtime_ms: NOW,
-            })
-            .collect();
-        let providers = (0..providers)
-            .map(|i| provider(&format!("P{i}"), Access::Key))
-            .collect();
-        WelcomeData {
-            info: WelcomeInfo {
-                version: "1.2.3".into(),
-                model: Some("model".into()),
-                extensions: 2,
-                context_files: 1,
-            },
-            now_ms: NOW,
-            sessions: Some(sessions),
-            activity: None,
-            usage: Some(WelcomeUsage {
-                fetched_at_ms: None,
-                providers,
-            }),
-        }
-    }
-
-    #[test]
-    fn paint_level_colours_every_grade_in_each_depth() {
-        let dark = theme().color(Token::Dim);
-        let accent = theme().color(Token::Accent);
-        for level in 0..=4u8 {
-            let at = usize::from(level);
-            let rgb = |steps: [[u8; 3]; 5]| Style::new().fg(Color::Rgb(steps[at][0], steps[at][1], steps[at][2]));
-            assert_eq!(
-                Paint {
-                    depth: Some(Depth::TrueColor),
-                    light: false
-                }
-                .level(level),
-                rgb(STEPS_DARK)
-            );
-            assert_eq!(
-                Paint {
-                    depth: Some(Depth::TrueColor),
-                    light: true
-                }
-                .level(level),
-                rgb(STEPS_LIGHT)
-            );
-            assert_eq!(
-                Paint {
-                    depth: Some(Depth::Ansi256),
-                    light: false
-                }
-                .level(level),
-                Style::new().fg(Color::Indexed(STEPS_DARK_256[at]))
-            );
-            assert_eq!(
-                Paint {
-                    depth: Some(Depth::Ansi256),
-                    light: true
-                }
-                .level(level),
-                Style::new().fg(Color::Indexed(STEPS_LIGHT_256[at]))
-            );
-        }
-        let none_dark = Paint {
-            depth: None,
-            light: false,
-        };
-        assert_eq!(
-            none_dark.level(0),
-            Style::new().fg(dark),
-            "level 0 is dim without colour depth"
-        );
-        assert_eq!(none_dark.level(1), Style::new().fg(accent), "a level above is accent");
-    }
-
-    #[test]
-    fn the_header_pad_is_one_space_before_46_columns_and_two_from_it() {
-        let mut d = placeholder();
-        d.info.extensions = 2;
-        d.info.context_files = 1;
-        d.info.model = None;
-        let sections = Sections {
-            data: &d,
-            tier: GlyphTier::Ascii,
-        };
-        let facts = |w: usize| -> String {
-            sections
-                .head(w, 0)
-                .iter()
-                .map(text)
-                .find(|l| l.contains("extensions"))
-                .expect("the facts row")
-        };
-        assert!(facts(45).contains(" · "), "{}", facts(45));
-        assert!(!facts(45).contains("  ·  "));
-        assert!(facts(46).contains("  ·  "), "{}", facts(46));
-    }
-
-    #[test]
-    fn a_low_screen_puts_the_facts_by_the_tier_and_the_width() {
-        let d = data_with(0, 0);
-        let ascii = low_layout(
-            80,
-            20,
-            &Sections {
-                data: &d,
-                tier: GlyphTier::Ascii,
-            },
-        );
-        assert_eq!(ascii.parts[0].x, 0, "no spider, no art column");
-        let nerd = |w: usize| {
-            low_layout(
-                w,
-                20,
-                &Sections {
-                    data: &d,
-                    tier: GlyphTier::Nerd,
-                },
-            )
-        };
-        for w in [96, 100] {
-            let laid = nerd(w);
-            assert!(
-                laid.parts[1].rows.is_empty(),
-                "wide beside the spider: the first step is in the column, not below ({w})"
-            );
-        }
-        let full = first_step(false, 100);
-        let hint_w = line_width(&full[1]);
-        let w = hint_w + 1;
-        assert!(w < WIDE_COLS);
-        let narrow = nerd(w);
-        assert!(!narrow.parts[1].rows.is_empty(), "below the spider");
-        let hints_below = text(&narrow.parts[1].rows[1]);
-        assert!(
-            !hints_below.contains("alt+\\ panel"),
-            "one column less than the hints: the last hint goes: {hints_below:?}"
-        );
-        let roomy = nerd(hint_w + 2);
-        assert_eq!(
-            line_width(&roomy.parts[1].rows[1]),
-            hint_w,
-            "one column more: all hints"
-        );
-    }
-
-    #[test]
-    fn a_low_screen_stacks_only_sections_that_fit_with_the_blank_row() {
-        let d = data_with(2, 3);
-        for height in 12usize..=60 {
-            let laid = low_layout(
-                80,
-                height,
-                &Sections {
-                    data: &d,
-                    tier: GlyphTier::Nerd,
-                },
-            );
-            let room = height.saturating_sub(laid.parts[1].rows.len());
-            assert!(
-                laid.parts[0].rows.len() <= room,
-                "height {height}: {} rows for room {room}",
-                laid.parts[0].rows.len()
-            );
-        }
-    }
-
-    #[test]
-    fn a_layout_at_96_columns_is_the_wide_one_and_uses_its_width_less_edge() {
-        let mut d = data_with(1, 0);
-        d.info.model = Some("m".repeat(100));
-        let paint = Paint {
-            depth: None,
-            light: false,
-        };
-        let all = Fit {
-            graph: true,
-            details: true,
-        };
-        let wide = layout_with(WIDE_COLS, &d, GlyphTier::Nerd, paint, all);
-        assert_eq!(
-            wide.parts[0].x,
-            ART_COLS + GAP,
-            "at 96 columns the sections stand beside the spider"
-        );
-        let narrow = layout_with(WIDE_COLS - 1, &d, GlyphTier::Nerd, paint, all);
-        assert_eq!(narrow.parts[0].x, ART_COLS + 2, "at 95 they do not");
-        let width = 70;
-        let laid = layout_with(width, &d, GlyphTier::Nerd, paint, all);
-        let edge = ART_COLS + 2 + EDGE;
-        let max = laid.parts[0].rows.iter().map(|r| line_width(r)).max().unwrap_or(0);
-        assert_eq!(
-            max,
-            width - edge,
-            "the side column ends one edge column before the screen edge"
-        );
-    }
-
-    #[test]
-    fn the_model_stays_on_the_version_row_only_when_the_three_fit() {
-        let info = WelcomeInfo {
-            version: "1".into(),
-            model: Some("abcd".into()),
-            extensions: 0,
-            context_files: 0,
-        };
-        // "v1" (2) + the dot (1) + "abcd" (4) = 7 columns; at 6 the version goes to the facts row.
-        let rows = text_block(&info, "", false, 6, 0);
-        let head = text(&rows[2]);
-        assert!(
-            !head.contains("v1") && head.contains("abcd"),
-            "split at one column too few: {head:?}"
-        );
-        assert!(
-            rows.iter().any(|r| text(r).contains("v1")),
-            "the version moved to another row"
-        );
-        let rows = text_block(&info, "", false, 7, 0);
-        let head = text(&rows[2]);
-        assert!(head.contains("v1") && head.contains("abcd"), "together at 7: {head:?}");
-    }
-
-    #[test]
-    fn a_hint_is_kept_whole_when_it_exactly_fills_the_room() {
-        let sep = format!(" {DOT} ");
-        let two = "/ commands".width() + sep.width() + "/hotkeys".width();
-        let line = hints(&sep, false, two);
-        let got = text(&line);
-        assert!(got.contains("/hotkeys"), "exactly the room: {got:?}");
-        assert_eq!(line_width(&line), two);
-        let short = text(&hints(&sep, false, two - 1));
-        assert!(!short.contains("/hotkeys"), "one column less: {short:?}");
-    }
-
-    #[test]
-    fn grouped_puts_commas_between_thousands_only() {
-        for (n, s) in [
-            (0u64, "0"),
-            (1, "1"),
-            (12, "12"),
-            (123, "123"),
-            (999, "999"),
-            (1000, "1,000"),
-            (12_345, "12,345"),
-            (123_456, "123,456"),
-            (1_234_567, "1,234,567"),
-        ] {
-            assert_eq!(grouped(n), s, "{n}");
-        }
-    }
-
-    #[test]
-    fn the_activity_note_needs_the_room_of_the_heading_and_its_margins() {
-        let a = act(&[1]);
-        let paint = Paint {
-            depth: None,
-            light: false,
-        };
-        let narrow = activity_rows(Some(&a), 27, GlyphTier::Ascii, paint);
-        let joined = lines_text(&narrow).join("\n");
-        assert!(!joined.contains("answers a day"), "no note in 12 columns: {joined}");
-        let wide = activity_rows(Some(&a), 37, GlyphTier::Ascii, paint);
-        assert!(
-            lines_text(&wide).join("\n").contains("answers a day"),
-            "22 columns hold the shortest note"
-        );
-    }
-
-    #[test]
-    fn the_totals_show_a_streak_from_two_and_keep_a_fact_that_exactly_fits() {
-        let paint = Paint {
-            depth: None,
-            light: false,
-        };
-        let one = lines_text(&activity_rows(Some(&act(&[1])), 80, GlyphTier::Ascii, paint)).join("\n");
-        assert!(one.contains("1 active day"), "{one}");
-        assert!(!one.contains("in a row"), "a streak of one is no streak: {one}");
-        let two = lines_text(&activity_rows(Some(&act(&[1, 2])), 80, GlyphTier::Ascii, paint)).join("\n");
-        assert!(two.contains("2 in a row"), "{two}");
-        // "1 active day" (12) + " · 1 session" (12) in exactly 24 columns keeps the session.
-        let narrow = activity_rows(Some(&act(&[1])), 24, GlyphTier::Ascii, paint);
-        let row = lines_text(&narrow)
-            .into_iter()
-            .find(|r| r.contains("active day"))
-            .expect("totals row");
-        assert!(
-            row.contains("1 session"),
-            "the fact that exactly fills the width stays: {row:?}"
-        );
-    }
-
-    #[test]
-    fn wrapped_breaks_between_words_at_the_column() {
-        let got = |text: &str, w: usize| -> Vec<String> { wrapped(text, w).into_iter().collect() };
-        assert_eq!(got("a bb cc", 4), vec!["a bb".to_owned(), "cc".to_owned()]);
-        assert_eq!(got("a bb", 4), vec!["a bb".to_owned()]);
-        assert_eq!(got("a bb", 5), vec!["a bb".to_owned()]);
-        assert_eq!(got("a bb", 3), vec!["a".to_owned(), "bb".to_owned()]);
-        assert_eq!(got("a", 1), vec!["a".to_owned()]);
-        assert_eq!(got("a b c d", 3), vec!["a b".to_owned(), "c d".to_owned()]);
-    }
-
-    #[test]
-    fn quotas_fit_only_when_the_longest_window_fits() {
-        let mut p = provider("P", Access::Key);
-        p.slots[0] = Some(slot(42.0, false, None));
-        let u = WelcomeUsage {
-            fetched_at_ms: None,
-            providers: vec![p],
-        };
-        assert!(quotas_fit(&u, 200, NOW), "room to spare");
-        assert!(!quotas_fit(&u, 5, NOW), "too narrow for a window");
-    }
-
-    #[test]
-    fn the_other_providers_share_a_row_only_while_the_whole_item_fits() {
-        let u = WelcomeUsage {
-            fetched_at_ms: None,
-            providers: vec![provider("Alpha", Access::Key), provider("Bravo", Access::Key)],
-        };
-        let item = 2 + "Alpha".width() + access_word(Access::Key).width();
-        let sum = item + 3 + item;
-        let has_both = |w: usize| {
-            lines_text(&provider_rows(&u, w, NOW))
-                .iter()
-                .any(|l| l.contains("Alpha") && l.contains("Bravo"))
-        };
-        assert!(!has_both(sum - 1), "one column less: a row each");
-        assert!(has_both(sum), "exactly: one row");
-        assert!(has_both(sum + 1), "one more: one row");
-    }
-
-    #[test]
-    fn the_provider_note_fits_the_heading_or_is_left_out() {
-        let mut p = provider("P", Access::Key);
-        p.slots[0] = Some(slot(42.0, false, Some(NOW + 3_600_000)));
-        let u = WelcomeUsage {
-            fetched_at_ms: Some(NOW - 3_600_000),
-            providers: vec![p],
-        };
-        let narrow = lines_text(&provider_rows(&u, 20, NOW)).join("\n");
-        assert!(
-            !narrow.contains("share") && !narrow.contains("quota"),
-            "no note fits a heading of 20 columns: {narrow}"
-        );
-        // 25 columns hold the short age ("1h ago": 13 + 6 + 2) but not the quota note ("quota 1h ago": 13 + 11 + 2).
-        let edge = lines_text(&provider_rows(&u, 25, NOW)).join("\n");
-        assert!(
-            edge.contains("1h ago") && !edge.contains("quota"),
-            "at 25 columns only the age fits: {edge}"
-        );
-        let wide = lines_text(&provider_rows(&u, 80, NOW)).join("\n");
-        assert!(
-            wide.contains("share used and time to the reset, 1h ago"),
-            "the note at 80 columns: {wide}"
-        );
-    }
-
-    #[test]
-    fn a_name_line_marks_an_expired_login_and_keeps_the_state_when_it_fits() {
-        let expired = name_line(&provider("A", Access::Expired), 0, 80);
-        assert_eq!(expired[0].text, "○ ", "an expired login has the open mark");
-        assert!(text(&expired).contains("expired"));
-        let signed = name_line(&provider("A", Access::SignedIn), 0, 80);
-        assert_eq!(signed[0].text, "● ");
-        let p = provider("Alpha", Access::Key);
-        assert!(
-            !text(&name_line(&p, 0, 10)).contains("key"),
-            "2 + 5 + 4 = 11 is over 10"
-        );
-        assert!(text(&name_line(&p, 0, 11)).contains("key"), "exactly 11");
-        assert!(!text(&name_line(&p, 0, 5)).contains("key"), "too narrow");
-        assert!(
-            text(&name_line(&p, 10, 10)).contains("key"),
-            "a named column keeps the state word"
-        );
-    }
-
-    fn pct_line(pct: f64, limited: bool, style: Windows, resets_at_ms: Option<u64>) -> Line {
-        let mut p = provider("P", Access::Key);
-        p.slots[0] = Some(slot(pct, limited, resets_at_ms));
-        windows_line(&p, style, NOW)
-    }
-
-    fn pct_token(pct: f64, limited: bool) -> Token {
-        let line = pct_line(pct, limited, WINDOWS[6], None);
-        line.iter()
-            .find_map(|s| match (&s.ink, s.text.contains('%')) {
-                (Ink::Theme(t), true) => Some(*t),
-                _ => None,
-            })
-            .expect("the share")
-    }
-
-    #[test]
-    fn the_window_colour_follows_the_share_and_the_limit() {
-        assert_eq!(pct_token(90.0, false), Token::Error);
-        assert_eq!(pct_token(89.9, false), Token::Warning);
-        assert_eq!(pct_token(70.0, false), Token::Warning);
-        assert_eq!(pct_token(69.9, false), Token::Accent);
-        assert_eq!(
-            pct_token(10.0, true),
-            Token::Error,
-            "a limited window is red at any share"
-        );
-        assert_eq!(pct_token(10.0, false), Token::Accent);
-    }
-
-    fn bar_counts(pct: f64, style: Windows) -> (usize, usize) {
-        let line = pct_line(pct, false, style, None);
-        let mut filled = 0;
-        let mut empty = 0;
-        for s in &line {
-            if s.text.is_empty() || !s.text.chars().all(|c| c == '▄') {
-                continue;
-            }
-            match s.ink {
-                Ink::Theme(_) => filled += s.text.chars().count(),
-                Ink::Level(0) => empty += s.text.chars().count(),
-                Ink::Level(_) => {}
-            }
-        }
-        (filled, empty)
-    }
-
-    #[test]
-    fn the_bar_thins_out_zero_and_full_and_clamps_the_other_shares() {
-        let style = windows(false, 8, false, 2);
-        assert_eq!(bar_counts(0.0, style), (0, 8), "nothing used: no filled cell");
-        assert_eq!(bar_counts(100.0, style), (8, 0), "full: every cell filled");
-        assert_eq!(bar_counts(50.0, style), (4, 4), "half");
-        assert_eq!(bar_counts(94.0, style), (7, 1), "never quite full");
-    }
-
-    #[test]
-    fn a_style_without_the_reset_time_does_not_add_it() {
-        let line = pct_line(42.0, false, WINDOWS[5], Some(NOW + 3_600_000));
-        let got = text(&line);
-        assert!(!got.contains("1h"), "no reset time in a style without it: {got:?}");
-        let with = pct_line(42.0, false, WINDOWS[0], Some(NOW + 3_600_000));
-        assert!(text(&with).contains("1h"), "a style with the time shows it");
     }
 }

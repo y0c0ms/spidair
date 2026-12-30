@@ -390,13 +390,15 @@ fn settings(line: &str) -> crate::protocol::Open {
 /// the devices opened again. Here no tool can be started, so that shows as an error.
 #[test]
 fn the_devices_are_opened_again_only_when_a_setting_of_theirs_changed() {
-    let settings = |device: Option<&str>, headphones: bool| {
+    let settings_of = |device: Option<&str>, headphones: bool, ignores: Option<bool>| {
         let mut open =
             settings(r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700}"#);
         open.device_out = device.map(str::to_owned);
         open.barge_in_without_canceller = Some(headphones);
+        open.ignore_other_audio = ignores;
         open
     };
+    let settings = |device, headphones| settings_of(device, headphones, None);
     let mut session = session();
     let mut reopens = |open| {
         let _ = emitted();
@@ -414,6 +416,32 @@ fn the_devices_are_opened_again_only_when_a_setting_of_theirs_changed() {
     assert_eq!(reopens(settings(Some("phones"), false)), (true, false));
     assert_eq!(reopens(settings(Some("phones"), true)), (true, true));
     assert_eq!(reopens(settings(Some("phones"), true)), (false, true));
+    assert_eq!(reopens(settings_of(Some("phones"), true, Some(false))), (true, true));
+    assert_eq!(reopens(settings_of(Some("phones"), true, Some(false))), (false, true));
+}
+
+/// The reply is on the speakers too: its words are told from the user's by rules of their own. And the plain mic is as
+/// closed as the other one.
+#[test]
+fn beside_the_mic_the_reply_is_left_out_and_a_closed_mic_keeps_nothing() {
+    let mut session = session();
+    session.aec = super::Aec::Ok;
+    session.turn.start(0, 0);
+    session.room_frame(&[7; FRAME]);
+    session.plain_frame(&[8; FRAME]);
+    session.queue.enqueue(1, vec![0.2; FRAME]);
+    session.frame(&[0; FRAME]);
+    session.room_frame(&[7; FRAME]);
+    for _ in 0..12 {
+        session.frame(&[0; FRAME]);
+    }
+    session.room_frame(&[7; FRAME]);
+    session.command(crate::protocol::Command::Mute { on: true });
+    session.frame(&[0; FRAME]);
+    session.plain_frame(&[9; FRAME]);
+    let (room, plain) = session.turn.beside();
+    assert_eq!(room, [[7; FRAME], [0; FRAME], [7; FRAME]].concat());
+    assert_eq!(plain, [8; FRAME]);
 }
 
 /// The room sounds of a reply for 300 ms after its last sample. What is heard then may still be the reply.
@@ -479,4 +507,51 @@ fn a_short_word_answers_a_reply_for_ten_seconds() {
     session.replied = Some(1000);
     assert!(session.answers(1000 + super::ANSWER_WITHIN - 1));
     assert!(!session.answers(1000 + super::ANSWER_WITHIN));
+}
+
+/// What a route makes of the canceller and the headphones, in each combination the route can arrive in.
+#[test]
+fn a_route_sets_headphones_and_convergence_from_the_canceller_and_the_output() {
+    let route = |kind: crate::route::Kind| crate::route::Route {
+        sink: Some("speakers".into()),
+        label: "Desk Speakers".into(),
+        kind,
+        source: Some("mic".into()),
+        heard: Some("speakers".into()),
+    };
+    let mut s = session();
+    s.unknown_is_headphones = true;
+    s.apply_route(&route(crate::route::Kind::Unknown), false);
+    assert_eq!((s.headphones, s.aec, s.converging), (true, super::Aec::Missing, 0));
+    s.apply_route(&route(crate::route::Kind::Unknown), true);
+    assert_eq!(
+        (s.headphones, s.aec, s.converging),
+        (false, super::Aec::Ok, super::CONVERGE)
+    );
+    // A speaker output with no canceller is no headphone, and nothing converges.
+    s.apply_route(&route(crate::route::Kind::Speakers), false);
+    assert_eq!((s.headphones, s.aec, s.converging), (false, super::Aec::Missing, 0));
+    // Headphones that were cancelled already: no convergence wait.
+    s.apply_route(&route(crate::route::Kind::Headphones), true);
+    assert_eq!((s.headphones, s.aec, s.converging), (true, super::Aec::Ok, 0));
+}
+
+/// Over music the plain mic is heard, but not while a reply sounds: the mic before the canceller hears the reply.
+#[test]
+fn the_plain_mic_counts_as_voice_over_music_and_not_over_a_reply() {
+    let mut s = session();
+    s.ear.hears_for_test(true);
+    s.sounds_until = 4096;
+    s.timeline = 0;
+    s.frame(&[0; FRAME]);
+    assert!(!s.was_voiced(), "a reply sounds: the plain mic is not his");
+    s.timeline = 8192;
+    s.frame(&[0; FRAME]);
+    assert!(
+        s.was_voiced(),
+        "no reply sounds and other audio plays: a voice in the plain mic is his"
+    );
+    s.ear.hears_for_test(false);
+    s.frame(&[0; FRAME]);
+    assert!(!s.was_voiced(), "nothing heard in the plain mic");
 }

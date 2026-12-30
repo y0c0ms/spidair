@@ -246,7 +246,6 @@ impl App {
                 edit_baselines: None,
                 notify: Some(stderr_notifier()),
                 mcp_late: false,
-                first_login: false,
             },
         )?;
         subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);

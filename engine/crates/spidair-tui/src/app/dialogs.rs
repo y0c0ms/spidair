@@ -388,10 +388,6 @@ impl App {
             UiRequest::HoldReady(ready) => self.set_hold_ready(ready),
             UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),
-            UiRequest::OpenLogin => self.open_overlay(crate::overlay::Overlay::Login(crate::overlay::LoginPanel::new(
-                &self.commands.login_signed_in,
-                &self.commands.login_external,
-            ))),
             UiRequest::SetUpdate(version) => self.set_update(version),
             UiRequest::ModelsRefreshed(refresh) => self.models_refreshed(*refresh),
             UiRequest::SetTodo(state) => self.show_todo(*state), // one arm; the state is computed by the host
@@ -415,7 +411,6 @@ impl App {
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),
-            UiRequest::SetActivity(activity) => self.first_frame.set_activity(*activity),
             UiRequest::SetResume(data) => self.set_resume(*data),
             UiRequest::SetSkills(data) => self.set_skills(*data),
             UiRequest::ResumeDeleted { path, result } => self.resume_deleted(&path, result),

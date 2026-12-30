@@ -51,31 +51,7 @@ enum Stored {
     OAuth {
         access: Secret,
         expires_ms: i64,
-        /// There is a refresh token: the login renews itself.
-        renews: bool,
     },
-}
-
-/// How a provider with credentials is reached, for a list of the connected ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// A stored login.
-    Login,
-    /// A stored login that is over and has nothing to renew itself with.
-    ExpiredLogin,
-    /// A key: stored, configured or from the environment.
-    Key,
-    /// A provider that spidair sends no credentials to.
-    Open,
-}
-
-/// How `provider` is reached at `now_ms`, once [`configured`] said that it is. No `!command` is run.
-pub(super) fn access(provider: &str, file: &AuthFile, now_ms: i64) -> Access {
-    match file.0.get(provider) {
-        Some(Stored::OAuth { expires_ms, renews, .. }) if !renews && *expires_ms <= now_ms => Access::ExpiredLogin,
-        Some(Stored::OAuth { .. }) => Access::Login,
-        _ => Access::Key,
-    }
 }
 
 /// `auth.json`, validated like Pi's `ReadOnlyAuthStorage`; errors name the provider, never a value.
@@ -121,14 +97,13 @@ fn parse_stored(value: &Value) -> Option<Stored> {
             Some(Stored::ApiKey { key, env })
         }
         "oauth" => {
-            let renews = !value.get("refresh")?.as_str()?.is_empty();
+            value.get("refresh")?.as_str()?;
             let expires = value.get("expires")?.as_f64().filter(|e| e.is_finite())?;
             #[expect(clippy::cast_possible_truncation, reason = "JS millisecond timestamp")]
             let expires_ms = expires as i64;
             Some(Stored::OAuth {
                 access: string(value.get("access")?)?,
                 expires_ms,
-                renews,
             })
         }
         _ => None,
@@ -239,13 +214,11 @@ fn resolve_own(
     env: &Env,
 ) -> Result<Option<AuthSource>> {
     match file.0.get(provider) {
-        Some(Stored::OAuth { access, expires_ms, .. }) if supports_oauth(provider) => {
-            Ok(Some(AuthSource::OAuthAccess {
-                token: access.clone(),
-                expires_ms: *expires_ms,
-                store: file.1.clone(),
-            }))
-        }
+        Some(Stored::OAuth { access, expires_ms }) if supports_oauth(provider) => Ok(Some(AuthSource::OAuthAccess {
+            token: access.clone(),
+            expires_ms: *expires_ms,
+            store: file.1.clone(),
+        })),
         Some(Stored::OAuth { .. }) => Ok(None),
         Some(Stored::ApiKey { key, env: extra }) => {
             let lookup = |n: &str| extra.get(n).map(|s| s.0.clone()).or_else(|| env.get(n));
@@ -392,67 +365,4 @@ fn run(command: &str) -> Option<String> {
     let out = reader.join().ok()?.ok()?;
     let out = out.trim();
     (status.success() && !out.is_empty()).then(|| out.to_owned())
-}
-
-#[cfg(test)]
-mod access_tests {
-    use super::*;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
-    fn file(provider: &str, stored: Stored) -> AuthFile {
-        AuthFile(BTreeMap::from([(provider.to_owned(), stored)]), PathBuf::new())
-    }
-
-    fn oauth(renews: bool, expires_ms: i64) -> Stored {
-        Stored::OAuth {
-            access: Secret("token".into()),
-            expires_ms,
-            renews,
-        }
-    }
-
-    #[test]
-    fn access_names_an_expired_login_a_renewing_one_and_a_key() {
-        for (renews, expires, now, want, why) in [
-            (false, 100, 200, Access::ExpiredLogin, "over with nothing to renew it"),
-            (false, 100, 100, Access::ExpiredLogin, "expiring at this moment"),
-            (false, 300, 200, Access::Login, "still valid"),
-            (true, 100, 200, Access::Login, "over but it renews"),
-            (true, 300, 200, Access::Login, "valid, renewing"),
-        ] {
-            let f = file("p", oauth(renews, expires));
-            assert_eq!(access("p", &f, now), want, "{why}");
-        }
-        let key = file(
-            "k",
-            Stored::ApiKey {
-                key: None,
-                env: BTreeMap::new(),
-            },
-        );
-        assert_eq!(access("k", &key, 200), Access::Key);
-        assert_eq!(
-            access("not-stored", &key, 200),
-            Access::Key,
-            "configured elsewhere is a key"
-        );
-    }
-
-    #[test]
-    fn parse_stored_reads_a_refresh_token_as_renews() {
-        for (refresh, renews) in [("", false), ("refresh-token", true)] {
-            let value = json!({"type":"oauth","access":"a","refresh":refresh,"expires":5.0});
-            let Some(Stored::OAuth {
-                renews: got,
-                expires_ms,
-                ..
-            }) = parse_stored(&value)
-            else {
-                panic!("an oauth entry: {value}");
-            };
-            assert_eq!((got, expires_ms), (renews, 5), "refresh {refresh:?}");
-        }
-    }
 }
