@@ -45,7 +45,7 @@ fn with_sessions(app: &mut App, ids: &[&str]) {
     app.handle_ui(
         UiRequest::SetRecent(Box::new(Recent {
             sessions,
-            todo: None,
+            activity: None,
             extensions: 0,
             context_files: 0,
             usage: WelcomeUsage::empty(),

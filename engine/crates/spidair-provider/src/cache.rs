@@ -8,14 +8,16 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use spidair_types::Model;
+use spidair_types::{Message, Model};
 
-use crate::convert::compat_bool;
+use crate::convert::{compat_bool, long_cache_retention};
 use crate::prefix::{Fingerprint, STABILITY_TAIL_TOKENS, find_bust, fingerprint};
-use crate::stats::{CacheStats, CacheTicket, PreviousRequest};
+use crate::stats::{CacheStats, CacheTicket, PreviousRequest, Rewind};
 
 /// Most `cache_control` breakpoints Anthropic accepts in one request.
 pub(crate) const MAX_BREAKPOINTS: usize = 4;
+/// How many content blocks before a breakpoint Anthropic looks back for a cached prefix.
+const LOOKBACK_BLOCKS: usize = 20;
 const CACHE_CONTROL: &str = "cache_control";
 /// Keys under which the body holds data, not parts the API takes a marker on: a tool call's arguments and a tool's
 /// schema. A `cache_control` key there is a name of the tool's or the model's own, and is left alone. (The top-level
@@ -88,6 +90,16 @@ pub fn rewrite_cost(model: &Model, tokens: u64, long_retention: bool) -> Option<
     write_usd(model, tokens, long_retention_for(model, long_retention))
 }
 
+/// The cache retention of `model`: 1 hour with long retention, unless the model does not take it
+/// (`supportsLongCacheRetention`), else 5 minutes.
+pub fn cache_ttl_for(model: &Model, long_retention: bool) -> std::time::Duration {
+    if long_retention_for(model, long_retention) {
+        crate::expiry::CACHE_TTL_LONG
+    } else {
+        crate::expiry::CACHE_TTL_SHORT
+    }
+}
+
 /// Whether a request of `model` asks for the 1 h cache: the host's retention (`long_retention`), unless the model does
 /// not take long retention (`supportsLongCacheRetention`). Anthropic's `ttl: 1h` breakpoints follow this.
 pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
@@ -99,6 +111,9 @@ pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
 fn write_price(model: &Model, long: bool) -> f64 {
     if long && model.api == "anthropic-messages" {
         2.0 * model.cost.input
+    } else if model.api != "anthropic-messages" && model.cost.cache_write <= 0.0 {
+        // An API without a cache-write price bills the re-sent prompt as input.
+        model.cost.input
     } else {
         model.cost.cache_write
     }
@@ -125,8 +140,13 @@ fn write_note(model: &Model, tokens: u64, long: bool) -> String {
         ("anthropic-messages", false) => ", 5m",
         _ => "",
     };
+    let rate = if model.api != "anthropic-messages" && model.cost.cache_write <= 0.0 {
+        "input"
+    } else {
+        "cache write"
+    };
     format!(
-        " (about {} at ${}/M cache write{ttl})",
+        " (about {} at ${}/M {rate}{ttl})",
         format_usd(usd),
         write_price(model, long)
     )
@@ -183,10 +203,20 @@ impl Control {
     /// Caps the breakpoints and orders their ttls in `body`, fingerprints it and checks it against the previous
     /// request of the same session (a new session starts with none). Records the request and returns the ticket for
     /// its usage.
-    pub(crate) fn apply(&self, body: &mut Value, session: Option<&str>, model: &Model) -> CacheTicket {
+    pub(crate) fn apply(
+        &self,
+        body: &mut Value,
+        session: Option<&str>,
+        model: &Model,
+        messages: &[Message],
+    ) -> CacheTicket {
         limit_breakpoints(body, self.options.max_breakpoints.min(MAX_BREAKPOINTS));
         order_ttls(body);
-        let bust = self.check(session, model, fingerprint(body));
+        let next = fingerprint(body);
+        self.options
+            .stats
+            .remember_header(crate::stats::digest(messages), next.leading_digest());
+        let (bust, taken) = self.check(session, model, next, messages);
         if let Some(b) = &bust {
             tracing::warn!(
                 reason = %b.reason,
@@ -194,23 +224,34 @@ impl Control {
                 "prompt cache will be busted"
             );
         }
-        self.options.stats.begin(&model.id, bust)
+        let ticket = self.options.stats.begin(&model.id, bust);
+        self.options.stats.keep_replaced(ticket.seq(), taken);
+        ticket
     }
 
     /// Compares `next` with the previous request of the same session and keeps `next` for the following one. The
     /// reprocessed tokens of a bust are scaled as Node does (see [`scale_factor`]). The warning goes to the notifier,
     /// if there is one; a change of model is warned about only when its input is billed.
-    fn check(&self, session: Option<&str>, model: &Model, next: Fingerprint) -> Option<CacheBust> {
+    fn check(
+        &self,
+        session: Option<&str>,
+        model: &Model,
+        next: Fingerprint,
+        messages: &[Message],
+    ) -> (Option<CacheBust>, Option<PreviousRequest>) {
         let estimate = next.estimate();
-        let previous = self
-            .options
-            .stats
-            .take_previous()
-            .filter(|p| p.session.as_deref() == session);
-        let bust = previous.as_ref().and_then(|p| self.bust_from(p, model, &next));
-        let switched = previous
-            .as_ref()
-            .is_some_and(|p| p.model != model.id || p.provider != model.provider);
+        let leading = next.leading_digest();
+        let rewind = self.options.stats.rewind();
+        // What was taken out is kept to be put back if this request is refused and replaced.
+        let taken = self.options.stats.take_previous();
+        let previous = taken.as_ref().filter(|p| p.session.as_deref() == session);
+        let mut bust = previous.and_then(|p| self.bust_from(p, model, &next));
+        if let (Some(r), Some(_), Some(_)) = (&rewind, &previous, &bust)
+            && self.rewind_keeps_cache(r, model, messages, leading)
+        {
+            bust = None;
+        }
+        let switched = previous.is_some_and(|p| p.model != model.id || p.provider != model.provider);
         self.options.stats.remember_previous(PreviousRequest {
             session: session.map(str::to_owned),
             api: self.api.clone(),
@@ -233,7 +274,28 @@ impl Control {
             };
             notify(&warning_text(b), cause);
         }
-        bust
+        (bust, taken)
+    }
+
+    /// Whether a move back to the kept messages `r` still has its cached prefix: the next request starts with the kept
+    /// messages unchanged, its cache mark is within the provider's lifetime and (on Anthropic) no more than its
+    /// look-back of blocks before the end of this request.
+    fn rewind_keeps_cache(&self, r: &Rewind, model: &Model, messages: &[Message], leading: [u8; 32]) -> bool {
+        if messages.len() < r.len
+            || crate::stats::digest(&messages[..r.len]) != r.digest
+            || r.leading != Some(leading)
+            || r.provider != model.provider
+            || r.model != model.id
+            || r.api != model.api
+        {
+            return false;
+        }
+        let ttl = cache_ttl_for(model, self.options.long_retention.unwrap_or_else(long_cache_retention));
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        if !within_lifetime(spidair_types::ids::now_ms(), r.marked_at, ttl_ms) {
+            return false;
+        }
+        model.api != "anthropic-messages" || block_count(&messages[r.after_mark..]) <= LOOKBACK_BLOCKS
     }
 
     /// The bust of a request against the previous request `prev`: a diff of the two prompts when both go to the same
@@ -262,6 +324,25 @@ fn switched_bust(from: &str, to: &str, previous_estimate: u64) -> Option<CacheBu
         reason: format!("switched from {from} to {to}: the new model has no cache of this conversation"),
         reprocessed_tokens: previous_estimate,
     })
+}
+
+/// Whether the cache mark at `marked_at` is no older than the provider's lifetime `ttl_ms` at `now`.
+fn within_lifetime(now: u64, marked_at: u64, ttl_ms: u64) -> bool {
+    now.saturating_sub(marked_at) <= ttl_ms
+}
+
+/// The content blocks of `messages` (a message counts its blocks; a type without blocks counts none).
+fn block_count(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::User(u) => u.content.to_blocks().len(),
+            Message::Assistant(a) => a.content.len(),
+            Message::System(s) => s.content.to_blocks().len(),
+            Message::ToolResult(r) => r.content.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The warning Node shows for a bust (`extensions/cache-control/index.ts`).
@@ -634,7 +715,7 @@ mod tests {
             "anthropic-messages",
         );
         let mut body = five_candidates();
-        let ticket = control.apply(&mut body, Some("s1"), &model_of("m1"));
+        let ticket = control.apply(&mut body, Some("s1"), &model_of("m1"), &[]);
         assert_eq!(markers(&body), 2);
         ticket.finish(CacheUsage::default());
         let stats = control.options.stats.recent();
@@ -679,8 +760,10 @@ mod tests {
         let raw = find_bust(&fingerprint(&a), &fingerprint(&b))
             .expect("raw bust")
             .reprocessed_tokens;
-        control.apply(&mut a, Some("s1"), &model_of("m1")).finish(first_usage);
-        control.apply(&mut b, Some("s1"), &model_of("m1"));
+        control
+            .apply(&mut a, Some("s1"), &model_of("m1"), &[])
+            .finish(first_usage);
+        control.apply(&mut b, Some("s1"), &model_of("m1"), &[]);
         let last = control.options.stats.recent().last().and_then(|s| s.bust.clone());
         (last, raw)
     }
@@ -734,12 +817,12 @@ mod tests {
         let mut a = five_candidates();
         a["system"] = json!(format!("{} sys", "s".repeat(12000)));
         control
-            .apply(&mut a, Some("s1"), &model_of("m1"))
+            .apply(&mut a, Some("s1"), &model_of("m1"), &[])
             .finish(CacheUsage::default());
         control.options.stats.forget_previous();
         let mut rewritten = a.clone();
         rewritten["system"] = json!(format!("{} rewritten", "s".repeat(12000)));
-        control.apply(&mut rewritten, Some("s1"), &model_of("m1"));
+        control.apply(&mut rewritten, Some("s1"), &model_of("m1"), &[]);
         assert_eq!(*told.lock().unwrap(), 0);
         assert!(control.options.stats.recent().last().is_some_and(|s| s.bust.is_none()));
     }
@@ -788,8 +871,14 @@ mod tests {
             &mut request_of("model-a"),
             Some("s1"),
             &model_of("model-a"),
+            &[],
         );
-        Control::new(options, "anthropic-messages").apply(&mut request_of("model-b"), Some("s1"), &model_of("model-b"));
+        Control::new(options, "anthropic-messages").apply(
+            &mut request_of("model-b"),
+            Some("s1"),
+            &model_of("model-b"),
+            &[],
+        );
         let told = told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
@@ -814,10 +903,11 @@ mod tests {
             &mut request_of("claude-a"),
             Some("s1"),
             &model_of("claude-a"),
+            &[],
         );
         let mut gpt = request_of("gpt-b");
         gpt["tools"] = json!([{"type": "function", "function": {"name": "read"}}]);
-        Control::new(options, "openai-completions").apply(&mut gpt, Some("s1"), &model_of("gpt-b"));
+        Control::new(options, "openai-completions").apply(&mut gpt, Some("s1"), &model_of("gpt-b"), &[]);
         let told = told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "{told:?}");
         let tokens = fingerprint_of(&request_of("claude-a")).estimate();
@@ -856,10 +946,10 @@ mod tests {
                 ..model_of("claude-a")
             };
             let mut body = request_of("claude-a");
-            Control::new(options.clone(), from_api).apply(&mut body, Some("s1"), &at("anthropic"));
+            Control::new(options.clone(), from_api).apply(&mut body, Some("s1"), &at("anthropic"), &[]);
             let second = Control::new(options, to_api);
-            second.apply(&mut body, Some("s1"), &at("opencode"));
-            second.apply(&mut body, Some("s1"), &at("opencode"));
+            second.apply(&mut body, Some("s1"), &at("opencode"), &[]);
+            second.apply(&mut body, Some("s1"), &at("opencode"), &[]);
             let causes = causes.lock().unwrap().clone();
             assert_eq!(causes.len(), 1, "{from_api} to {to_api}: {causes:?}");
             assert_eq!(causes[0].1, BustCause::ModelSwitch);
@@ -886,12 +976,12 @@ mod tests {
         let estimate = fingerprint_of(&body).estimate();
         let real = estimate / 2;
         Control::new(options.clone(), "anthropic-messages")
-            .apply(&mut body, Some("s1"), &at("anthropic"))
+            .apply(&mut body, Some("s1"), &at("anthropic"), &[])
             .finish(CacheUsage {
                 input: real,
                 ..CacheUsage::default()
             });
-        Control::new(options, "anthropic-messages").apply(&mut body, Some("s1"), &at("opencode"));
+        Control::new(options, "anthropic-messages").apply(&mut body, Some("s1"), &at("opencode"), &[]);
         let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("the switch");
         assert_eq!(bust.reprocessed_tokens, real, "not the estimate of {estimate}");
     }
@@ -904,11 +994,13 @@ mod tests {
             &mut request_of("claude-a"),
             Some("s1"),
             &model_of("claude-a"),
+            &[],
         );
         Control::new(options, "openai-completions").apply(
             &mut request_of("local-b"),
             Some("s1"),
             &model_of("free:local-b"),
+            &[],
         );
         assert!(told.lock().unwrap().is_empty(), "a free model reprocesses at no cost");
         assert!(
@@ -925,13 +1017,53 @@ mod tests {
             &mut request_of("model-a"),
             Some("s1"),
             &model_of("model-a"),
+            &[],
         );
         stats.forget_previous();
-        Control::new(options, "anthropic-messages").apply(&mut request_of("model-b"), Some("s1"), &model_of("model-b"));
+        Control::new(options, "anthropic-messages").apply(
+            &mut request_of("model-b"),
+            Some("s1"),
+            &model_of("model-b"),
+            &[],
+        );
         assert!(
             told.lock().unwrap().is_empty(),
             "the rewrite after a compaction is not a bust"
         );
+    }
+
+    #[test]
+    fn a_model_whose_cache_write_price_is_zero_is_priced_at_its_input_price() {
+        // A chat-completions API has no separate cache-write price: the re-sent prompt is billed as input.
+        let mut model = priced("openrouter", "glm-5.3", "openai-completions", 2.0);
+        model.cost.cache_write = 0.0;
+        assert_eq!(rewrite_cost(&model, 100_000, false), Some(0.2));
+        assert!(
+            write_note(&model, 100_000, false).contains("at $2/M input"),
+            "{}",
+            write_note(&model, 100_000, false)
+        );
+        // A free model stays free, and Anthropic's own write price is kept.
+        assert_eq!(rewrite_cost(&Model::default(), 100_000, false), None);
+        assert!(write_note(&opus_5_5(), 100_000, false).contains("at $5/M cache write"));
+        // A model that does not keep a long cache keeps 5 minutes though the host asked for 1 hour.
+        let mut short = opus_5_5();
+        short.compat = Some(json!({"supportsLongCacheRetention": false}));
+        assert_eq!(cache_ttl_for(&short, true), crate::CACHE_TTL_SHORT);
+        assert_eq!(cache_ttl_for(&opus_5_5(), true), crate::CACHE_TTL_LONG);
+    }
+
+    #[test]
+    fn a_non_anthropic_model_with_its_own_cache_write_price_is_priced_at_it() {
+        // A chat-completions model that states its own write price: billed at that price (not input), for either ttl,
+        // and the note names the cache write, not input.
+        let mut model = priced("openrouter", "glm-5.3", "openai-completions", 2.0);
+        model.cost.cache_write = 0.5;
+        assert_eq!(rewrite_cost(&model, 100_000, false), Some(0.05));
+        assert_eq!(rewrite_cost(&model, 100_000, true), Some(0.05));
+        let note = write_note(&model, 100_000, false);
+        assert!(note.contains("at $0.5/M cache write"), "{note}");
+        assert!(!note.contains("input"), "{note}");
     }
 
     #[test]
@@ -1022,6 +1154,581 @@ mod tests {
                  re-written to the cache on the next prompt (about $0.50 at $5/M cache write, 5m)."
             )
         );
+    }
+
+    /// A model with a provider and an API like the messages of the rewind tests.
+    fn rewind_model() -> Model {
+        Model {
+            id: "m1".into(),
+            provider: "p".into(),
+            api: "anthropic-messages".into(),
+            ..Model::default()
+        }
+    }
+
+    fn rewind_control(stats: &CacheStats, long: bool) -> Control {
+        Control::new(
+            CacheOptions {
+                stats: stats.clone(),
+                long_retention: Some(long),
+                ..CacheOptions::default()
+            },
+            "anthropic-messages",
+        )
+    }
+
+    fn user(text: &str) -> Message {
+        spidair_types::UserMessage::new(text).into()
+    }
+
+    fn assistant(blocks: usize, timestamp: u64) -> Message {
+        spidair_types::AssistantMessage {
+            content: vec![spidair_types::ContentBlock::text("ok"); blocks],
+            api: "anthropic-messages".into(),
+            provider: "p".into(),
+            model: "m1".into(),
+            stop_reason: spidair_types::StopReason::Stop,
+            usage: spidair_types::Usage {
+                input: 100,
+                ..spidair_types::Usage::default()
+            },
+            timestamp,
+            ..spidair_types::AssistantMessage::default()
+        }
+        .into()
+    }
+
+    fn wire_body(messages: &Value) -> Value {
+        json!({"model": "m1", "max_tokens": 100, "system": "s", "messages": messages})
+    }
+
+    fn wire_user(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+
+    fn wire_assistant(blocks: usize) -> Value {
+        let content = vec![json!({"type": "text", "text": "ok"}); blocks];
+        json!({"role": "assistant", "content": content})
+    }
+
+    /// Requests of one session: first `u1`, then `u1 a1 u2`; returns the kept prefix `u1 a1` and the stats.
+    fn after_two_prompts(blocks: usize) -> (CacheStats, Vec<Message>) {
+        let stats = CacheStats::default();
+        let timestamp = spidair_types::ids::now_ms();
+        after_two_prompts_at(stats, blocks, timestamp)
+    }
+
+    fn after_two_prompts_at(stats: CacheStats, blocks: usize, timestamp: u64) -> (CacheStats, Vec<Message>) {
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        let a1 = assistant(blocks, timestamp);
+        let u1 = user("u1");
+        control
+            .apply(
+                &mut wire_body(&json!([wire_user("u1")])),
+                Some("s1"),
+                &model,
+                std::slice::from_ref(&u1),
+            )
+            .finish(CacheUsage::default());
+        let kept = vec![u1, a1];
+        let second = json!([wire_user("u1"), wire_assistant(blocks), wire_user(&"x".repeat(8000))]);
+        control
+            .apply(&mut wire_body(&second), Some("s1"), &model, &kept)
+            .finish(CacheUsage::default());
+        (stats, kept)
+    }
+
+    #[test]
+    fn a_prompt_after_a_move_back_is_not_a_bust_while_the_prefix_is_cached() {
+        let (stats, kept) = after_two_prompts(1);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user(&"y".repeat(8000)));
+        let body = json!([wire_user("u1"), wire_assistant(1), wire_user(&"y".repeat(8000))]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_none()),
+            "the identity that was kept is still cached: {:?}",
+            stats.recent()
+        );
+    }
+
+    #[test]
+    fn a_changed_early_message_after_a_move_back_is_still_a_bust() {
+        let (stats, kept) = after_two_prompts(1);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let changed = "z".repeat(8000);
+        let next = vec![user(&changed), kept[1].clone(), user("u3")];
+        let body = json!([wire_user(&changed), wire_assistant(1), wire_user("u3")]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("bust");
+        assert!(
+            bust.reason.starts_with("message 0 of 3 (user) changed"),
+            "{}",
+            bust.reason
+        );
+    }
+
+    #[test]
+    fn a_changed_system_prompt_after_a_move_back_is_still_a_bust() {
+        let (stats, kept) = after_two_prompts(1);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user("u3"));
+        let mut body = wire_body(&json!([wire_user("u1"), wire_assistant(1), wire_user("u3")]));
+        body["system"] = json!("another system prompt");
+        control.apply(&mut body, Some("s1"), &model, &next);
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("bust");
+        assert!(bust.reason.starts_with("system prompt changed"), "{}", bust.reason);
+    }
+
+    #[test]
+    fn a_tree_to_a_point_at_the_look_back_limit_is_not_a_bust() {
+        let (stats, kept) = after_two_prompts(19);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user("u3"));
+        let body = json!([wire_user("u1"), wire_assistant(19), wire_user("u3")]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_none()),
+            "19 blocks and the new prompt are within the 20-block look-back: {:?}",
+            stats.recent()
+        );
+    }
+
+    #[test]
+    fn a_tree_to_a_point_past_the_look_back_of_blocks_shows_a_notice() {
+        let (stats, kept) = after_two_prompts(21);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&told);
+        let control = Control::new(
+            CacheOptions {
+                stats: stats.clone(),
+                long_retention: Some(false),
+                notify: Some(Arc::new(move |text: &str, _: BustCause| {
+                    sink.lock().unwrap().push(text.to_owned());
+                })),
+                ..CacheOptions::default()
+            },
+            "anthropic-messages",
+        );
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user("u3"));
+        let body = json!([wire_user("u1"), wire_assistant(21), wire_user("u3")]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_some()),
+            "the cache mark is more than 20 blocks behind the new breakpoint"
+        );
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "one notice: {told:?}");
+        assert!(told[0].starts_with("Prompt cache will be busted:"), "{told:?}");
+    }
+
+    #[test]
+    fn a_move_back_after_the_cache_lifetime_is_a_bust() {
+        let stats = CacheStats::default();
+        let now = spidair_types::ids::now_ms();
+        let old = now.saturating_sub(2 * 60 * 60 * 1000);
+        let (stats, kept) = after_two_prompts_at(stats, 1, old);
+        let control = rewind_control(&stats, true);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user("u3"));
+        let body = json!([wire_user("u1"), wire_assistant(1), wire_user("u3")]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_some()),
+            "the cache mark is older than the hour of long retention"
+        );
+    }
+
+    #[test]
+    fn a_move_back_with_no_cache_mark_at_or_before_it_is_a_bust() {
+        let stats = CacheStats::default();
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        control
+            .apply(
+                &mut wire_body(&json!([wire_user("u1")])),
+                Some("s1"),
+                &model,
+                &[user("u1")],
+            )
+            .finish(CacheUsage::default());
+        let long = "x".repeat(8000);
+        control
+            .apply(
+                &mut wire_body(&json!([wire_user("u1"), wire_user(&long)])),
+                Some("s1"),
+                &model,
+                &[user("u1"), user(&long)],
+            )
+            .finish(CacheUsage::default());
+        // Back to before the first prompt: nothing is kept, so no cache mark stands at or before the point.
+        stats.rewind_to(&[]);
+        control.apply(
+            &mut wire_body(&json!([wire_user("u3")])),
+            Some("s1"),
+            &model,
+            &[user("u3")],
+        );
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_some()),
+            "nothing kept means no cache mark at or before the point"
+        );
+    }
+
+    #[test]
+    fn only_an_answered_assistant_after_a_message_is_a_cache_mark() {
+        let now = spidair_types::ids::now_ms();
+        let no_mark = |message: Message| {
+            let stats = CacheStats::default();
+            stats.rewind_to(&[user("u1"), message]);
+            stats.rewind().is_none()
+        };
+        let mut error = assistant(1, now);
+        if let Message::Assistant(a) = &mut error {
+            a.stop_reason = spidair_types::StopReason::Error;
+        }
+        assert!(no_mark(error), "an errored answer wrote no cache mark");
+        let mut aborted = assistant(1, now);
+        if let Message::Assistant(a) = &mut aborted {
+            a.stop_reason = spidair_types::StopReason::Aborted;
+        }
+        assert!(no_mark(aborted), "an aborted answer wrote no cache mark");
+        assert!(no_mark(assistant(1, 0)), "no time of the cache mark");
+        let mut empty = assistant(1, now);
+        if let Message::Assistant(a) = &mut empty {
+            a.usage = spidair_types::Usage::default();
+        }
+        assert!(no_mark(empty), "no usage, no cached request");
+        assert!(
+            !no_mark(assistant(1, now)),
+            "a stopped answer with usage and time is a cache mark"
+        );
+        // The mark is the message before the answer: an answer first has none at or before it.
+        let stats = CacheStats::default();
+        stats.rewind_to(&[assistant(1, now), user("u2")]);
+        assert!(stats.rewind().is_none(), "no message before the answer");
+    }
+
+    #[test]
+    fn block_count_counts_the_blocks_of_every_message_kind() {
+        let custom = spidair_types::CustomMessage {
+            content: spidair_types::UserContent::Text("x".into()),
+            ..spidair_types::CustomMessage::default()
+        };
+        let tool = spidair_types::ToolResultMessage {
+            content: vec![
+                spidair_types::ContentBlock::text("a"),
+                spidair_types::ContentBlock::text("b"),
+            ],
+            ..spidair_types::ToolResultMessage::default()
+        };
+        let system = spidair_types::SystemMessage {
+            content: spidair_types::UserContent::Text("sys".into()),
+            ..spidair_types::SystemMessage::default()
+        };
+        let messages = vec![
+            user("u"),
+            assistant(2, 1),
+            Message::Custom(custom),
+            Message::ToolResult(tool),
+            Message::System(system),
+        ];
+        assert_eq!(block_count(&messages), 1 + 2 + 2 + 1);
+    }
+
+    #[test]
+    fn a_move_back_with_another_provider_model_or_api_is_a_bust() {
+        for field in ["provider", "model", "api"] {
+            let (stats, kept) = after_two_prompts(1);
+            let control = rewind_control(&stats, false);
+            let mut model = rewind_model();
+            match field {
+                "provider" => model.provider = "other".into(),
+                "model" => model.id = "other".into(),
+                "api" => model.api = "openai-completions".into(),
+                _ => unreachable!(),
+            }
+            stats.rewind_to(&kept);
+            let mut next = kept;
+            next.push(user("u3"));
+            let body = json!([wire_user("u1"), wire_assistant(1), wire_user("u3")]);
+            control.apply(&mut wire_body(&body), Some("s1"), &model, &next);
+            assert!(
+                stats.recent().last().is_some_and(|s| s.bust.is_some()),
+                "{field} changed: the kept prefix is not this model's cache: {:?}",
+                stats.recent()
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_back_shorter_than_the_kept_prefix_is_not_suppressed() {
+        let (stats, kept) = after_two_prompts(1);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        let next = vec![user("u3")];
+        control.apply(&mut wire_body(&json!([wire_user("u3")])), Some("s1"), &model, &next);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_some()),
+            "the kept messages are not a prefix of a shorter request"
+        );
+    }
+
+    #[test]
+    fn the_cache_mark_lifetime_includes_its_last_millisecond_and_not_the_next() {
+        assert!(within_lifetime(1_000, 500, 500), "age == lifetime is still live");
+        assert!(!within_lifetime(1_001, 500, 500), "one millisecond more is gone");
+        assert!(within_lifetime(500, 500, 500), "written now");
+        assert!(within_lifetime(100, 500, 500), "a clock that went back");
+    }
+
+    #[test]
+    fn a_move_back_with_the_same_message_count_is_not_a_bust() {
+        let (stats, kept) = after_two_prompts(1);
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        stats.rewind_to(&kept);
+        // The next request carries exactly the kept messages: the old tail after them is gone.
+        let body = json!([wire_user("u1"), wire_assistant(1)]);
+        control.apply(&mut wire_body(&body), Some("s1"), &model, &kept);
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_none()),
+            "a request that is the kept prefix itself is no bust: {:?}",
+            stats.recent()
+        );
+    }
+
+    #[test]
+    fn another_api_has_no_anthropic_block_look_back() {
+        let stats = CacheStats::default();
+        let now = spidair_types::ids::now_ms();
+        let model = Model {
+            api: "openai-completions".into(),
+            ..rewind_model()
+        };
+        let control = Control::new(
+            CacheOptions {
+                stats: stats.clone(),
+                long_retention: Some(false),
+                ..CacheOptions::default()
+            },
+            "openai-completions",
+        );
+        let long = "x".repeat(8000);
+        let u1 = user("u1");
+        control
+            .apply(
+                &mut wire_body(&json!([wire_user("u1")])),
+                Some("s1"),
+                &model,
+                std::slice::from_ref(&u1),
+            )
+            .finish(CacheUsage::default());
+        let mut a1 = assistant(21, now);
+        if let Message::Assistant(a) = &mut a1 {
+            a.api = "openai-completions".into();
+        }
+        let kept = vec![u1, a1];
+        control
+            .apply(
+                &mut wire_body(&json!([wire_user("u1"), wire_assistant(21), wire_user(&long)])),
+                Some("s1"),
+                &model,
+                &kept,
+            )
+            .finish(CacheUsage::default());
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user("u3"));
+        control.apply(
+            &mut wire_body(&json!([wire_user("u1"), wire_assistant(21), wire_user("u3")])),
+            Some("s1"),
+            &model,
+            &next,
+        );
+        assert!(
+            stats.recent().last().is_some_and(|s| s.bust.is_none()),
+            "21 blocks are fine on an API without Anthropic's block look-back: {:?}",
+            stats.recent()
+        );
+    }
+
+    #[test]
+    fn a_mark_from_an_earlier_process_does_not_borrow_a_current_header() {
+        let stats = CacheStats::default();
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        let big = "b".repeat(8000);
+        let x = "x".repeat(8000);
+        let y = "y".repeat(8000);
+        let u1 = user(&big);
+        let body_with_system = |system: &str, messages: Value| {
+            let mut body = wire_body(&messages);
+            body["system"] = json!(system);
+            body
+        };
+        // A current request built under the new system and never sent leaves a header for [u1].
+        let _pending = control.apply(
+            &mut body_with_system("new system", json!([wire_user(&big)])),
+            Some("s1"),
+            &model,
+            std::slice::from_ref(&u1),
+        );
+        // The mark came from an earlier process (before these stats existed).
+        let a1 = assistant(1, 1);
+        let kept = vec![u1, a1];
+        let mut discarded = kept.clone();
+        discarded.push(user(&x));
+        control
+            .apply(
+                &mut body_with_system("old system", json!([wire_user(&big), wire_assistant(1), wire_user(&x)])),
+                Some("s1"),
+                &model,
+                &discarded,
+            )
+            .finish(CacheUsage::default());
+        stats.rewind_to(&kept);
+        assert!(
+            stats.rewind().is_some_and(|r| r.leading.is_none()),
+            "a mark from an earlier process has no header of its own"
+        );
+        let mut next = kept;
+        next.push(user(&y));
+        control.apply(
+            &mut body_with_system("new system", json!([wire_user(&big), wire_assistant(1), wire_user(&y)])),
+            Some("s1"),
+            &model,
+            &next,
+        );
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("bust");
+        assert!(bust.reason.contains("changed"), "{}", bust.reason);
+    }
+
+    #[test]
+    fn a_stale_header_for_the_mark_prefix_does_not_hide_a_bust_after_a_move_back() {
+        let stats = CacheStats::default();
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        let now = spidair_types::ids::now_ms();
+        let big = "b".repeat(8000);
+        let x = "x".repeat(8000);
+        let y = "y".repeat(8000);
+        let u1 = user(&big);
+        let body_with_system = |system: &str, messages: Value| {
+            let mut body = wire_body(&messages);
+            body["system"] = json!(system);
+            body
+        };
+        // A request built under another system prompt and never sent leaves a stale header for [u1] first.
+        let _pending = control.apply(
+            &mut body_with_system("old system", json!([wire_user(&big)])),
+            Some("s1"),
+            &model,
+            std::slice::from_ref(&u1),
+        );
+        // Request A wrote the cache mark under the new system prompt.
+        control
+            .apply(
+                &mut body_with_system("new system", json!([wire_user(&big)])),
+                Some("s1"),
+                &model,
+                std::slice::from_ref(&u1),
+            )
+            .finish(CacheUsage::default());
+        let a1 = assistant(1, now);
+        let kept = vec![u1, a1];
+        // Request E was sent under the new system prompt after the kept prefix (the discarded tail).
+        let mut discarded = kept.clone();
+        discarded.push(user(&x));
+        control
+            .apply(
+                &mut body_with_system("new system", json!([wire_user(&big), wire_assistant(1), wire_user(&x)])),
+                Some("s1"),
+                &model,
+                &discarded,
+            )
+            .finish(CacheUsage::default());
+        stats.rewind_to(&kept);
+        // Request C goes back to the old system prompt, matching the stale header but not the mark writer.
+        let mut next = kept;
+        next.push(user(&y));
+        control.apply(
+            &mut body_with_system("old system", json!([wire_user(&big), wire_assistant(1), wire_user(&y)])),
+            Some("s1"),
+            &model,
+            &next,
+        );
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("bust");
+        assert!(bust.reason.contains("changed"), "{}", bust.reason);
+    }
+
+    #[test]
+    fn a_settings_change_in_the_discarded_tail_is_still_a_bust_after_a_move_back() {
+        let stats = CacheStats::default();
+        let now = spidair_types::ids::now_ms();
+        let control = rewind_control(&stats, false);
+        let model = rewind_model();
+        let big = "b".repeat(8000);
+        let x = "x".repeat(8000);
+        let y = "y".repeat(8000);
+        let u1 = user(&big);
+        let body_with_system = |system: &str, messages: Value| {
+            let mut body = wire_body(&messages);
+            body["system"] = json!(system);
+            body
+        };
+        // Request 1 wrote the cache mark under the old system prompt.
+        control
+            .apply(
+                &mut body_with_system("old system", json!([wire_user(&big)])),
+                Some("s1"),
+                &model,
+                std::slice::from_ref(&u1),
+            )
+            .finish(CacheUsage::default());
+        let a1 = assistant(1, now);
+        let kept = vec![u1, a1];
+        // Request 2 changed the system prompt (a bust) and was sent after the kept prefix.
+        let mut second = kept.clone();
+        second.push(user(&x));
+        control
+            .apply(
+                &mut body_with_system("new system", json!([wire_user(&big), wire_assistant(1), wire_user(&x)])),
+                Some("s1"),
+                &model,
+                &second,
+            )
+            .finish(CacheUsage::default());
+        assert!(stats.recent().last().is_some_and(|s| s.bust.is_some()));
+        stats.rewind_to(&kept);
+        let mut next = kept;
+        next.push(user(&y));
+        control.apply(
+            &mut body_with_system("new system", json!([wire_user(&big), wire_assistant(1), wire_user(&y)])),
+            Some("s1"),
+            &model,
+            &next,
+        );
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("bust");
+        assert!(bust.reason.contains("changed"), "{}", bust.reason);
     }
 
     /// Opus 5.5: input $4, cache write $5 (5 min) and $8 (1 h).

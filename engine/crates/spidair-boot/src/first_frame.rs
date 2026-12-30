@@ -16,7 +16,7 @@ use super::glyph::{self, GlyphTier};
 use super::model;
 use super::scene;
 use super::welcome;
-use super::welcome_data::{Recent, WelcomeData, WelcomeInfo};
+use super::welcome_data::{Activity, Recent, WelcomeData, WelcomeInfo};
 
 /// The Resume list of the session reads is shown this long after the first UI tick, unless the user types first
 /// (see [`FirstFrame::set_recent`]).
@@ -38,6 +38,8 @@ pub struct FirstFrame {
     env: fn(&str) -> Option<String>,
     /// The glyph tier of the spider (see [`FirstFrame::set_glyphs`]).
     glyphs: GlyphTier,
+    /// The theme is a light one (see [`FirstFrame::set_light`]).
+    light: bool,
     /// The spider as it was last drawn, with the tier it was drawn in (see [`FirstFrame::draw_spider`]).
     art: RefCell<Option<(GlyphTier, Buffer)>>,
 }
@@ -52,6 +54,7 @@ impl FirstFrame {
             due: None,
             env: process_env,
             glyphs: GlyphTier::Nerd,
+            light: false,
             art: RefCell::default(),
         }
     }
@@ -116,6 +119,26 @@ impl FirstFrame {
         self.glyphs = tier;
     }
 
+    /// Whether the theme is a light one: the steps of the activity graph are then the other way round.
+    pub fn set_light(&mut self, light: bool) {
+        self.light = light;
+    }
+
+    /// [`Self::set_light`], for a new one.
+    #[must_use]
+    pub fn with_light(mut self, light: bool) -> Self {
+        self.light = light;
+        self
+    }
+
+    /// The days were counted anew: the graph shows it now, or with the reads that still wait.
+    pub fn set_activity(&mut self, activity: Activity) {
+        match &mut self.pending {
+            Some(recent) => recent.activity = Some(activity),
+            None => self.data.set_activity(activity),
+        }
+    }
+
     /// The user has pressed a key or pasted: a Resume list still waiting shows now. The welcome itself stays until the
     /// transcript has something (the prompt sent, a session resumed), so a prompt being typed does not hide it.
     pub fn input_seen(&mut self) {
@@ -128,7 +151,11 @@ impl FirstFrame {
         if !transcript_empty {
             return;
         }
-        welcome::render_with(buf, area, &self.data, self.glyphs, &|buf, area| {
+        let paint = welcome::Paint {
+            depth: glyph::colour_depth(&self.env),
+            light: self.light,
+        };
+        welcome::render_with(buf, area, &self.data, self.glyphs, paint, &|buf, area| {
             self.draw_spider(buf, area);
         });
     }
@@ -196,7 +223,7 @@ mod tests {
                 model: None,
                 mtime_ms: 1,
             }],
-            todo: None,
+            activity: None,
             extensions: 0,
             context_files: 0,
             usage: WelcomeUsage {
@@ -314,6 +341,43 @@ mod tests {
             hidden,
             Buffer::empty(area),
             "a transcript with content shows no welcome"
+        );
+    }
+    #[test]
+    fn set_light_repaints_the_graph_in_the_light_steps_and_set_activity_keeps_the_counts() {
+        use crate::welcome_data::{Activity, DayUse};
+        let activity = Activity {
+            first_day: 20_000,
+            today: 20_000,
+            days: vec![DayUse {
+                answers: 3,
+                sessions: 1,
+                runs: 0,
+                cost_usd: 0.0,
+            }],
+            counting: false,
+        };
+        let mut data = placeholder();
+        data.activity = Some(activity.clone());
+        data.now_ms = 1_800_000_000_000;
+        let area = Rect::new(0, 0, 120, 40);
+        let mut frame = welcome_in(GlyphTier::Nerd);
+        frame.data = data;
+        let dark = drawn(&frame, area);
+        frame.set_light(true);
+        let light = drawn(&frame, area);
+        assert_ne!(dark, light, "the graph cells take the light steps");
+        let mut frame = FirstFrame::new(placeholder());
+        frame.set_activity(activity.clone());
+        assert_eq!(frame.data.activity, Some(activity.clone()));
+        let mut pending = FirstFrame::new(placeholder());
+        pending.set_recent(recent());
+        pending.set_activity(activity.clone());
+        pending.input_seen();
+        assert_eq!(
+            pending.data.activity,
+            Some(activity),
+            "the activity went with the pending reads"
         );
     }
 }

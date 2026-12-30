@@ -171,3 +171,54 @@ fn vm190_idle_with_voice_off() {
     child.wait().unwrap();
     assert_eq!(found, [child.id()], "a child named {} is seen", procfs::HELPER);
 }
+
+/// VM-190 in the terminal, where voice can be turned on: the thread and the helper the check looks for are there with
+/// voice on, so their absence with voice off means something (rpc mode never starts the voice host).
+#[cfg(target_os = "linux")]
+#[test]
+fn vm190_the_interactive_engine_has_no_voice_thread_until_voice_is_on() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    use crate::interactive_pty::Harness;
+
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join(procfs::HELPER);
+    // A shell that reads what it is told and says nothing: its command name stays the script's.
+    std::fs::write(&helper, "#!/bin/sh\nwhile read -r line; do :; done\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("SPIDAIR_VOICE_IO", helper.to_str().unwrap())];
+    let start = |on: bool| {
+        let h = Harness::new(Vec::new());
+        let path = h.agent.join("settings.json");
+        let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        settings["voice"] = serde_json::json!({
+            "startWithVoice": on, "sttUrl": "http://127.0.0.1:1/stt", "ttsUrl": "http://127.0.0.1:1/tts"
+        });
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let term = h.spawn_with(&["--no-session"], &env);
+        term.wait_for("alt+");
+        (h, term)
+    };
+
+    let (_h, term) = start(false);
+    std::thread::sleep(Duration::from_millis(1500));
+    procfs::assert_idle(term.pid().unwrap(), "voice off, on screen");
+    drop(term);
+
+    let (_h, term) = start(true);
+    let pid = term.pid().unwrap();
+    let begun = Instant::now();
+    while procfs::children_named(pid, procfs::HELPER).is_empty()
+        || procfs::threads_starting_with(pid, "voice-").is_empty()
+    {
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "with voice on: helper {:?}, threads {:?}\n{}",
+            procfs::children_named(pid, procfs::HELPER),
+            procfs::threads_starting_with(pid, "voice-"),
+            term.screen()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

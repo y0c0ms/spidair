@@ -51,6 +51,117 @@ async fn a_build_replaced_or_removed_after_its_check_is_not_started() {
     }
 }
 
+/// The stop before the hand-over takes time (a turn ending, a job halted): a rebuild or an install in place may replace
+/// the candidate meanwhile. The hand-over checks the file again after the stop: another build that passes the same
+/// preflight is handed over; one that fails it, or is gone, is not started: the engine ends with the session kept, and
+/// what it took is offered back at the next start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_build_replaced_while_the_engine_stops_is_checked_again() {
+    for (change, handed_over) in [(Change::Good, true), (Change::Broken, false), (Change::Gone, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = script(dir.path(), "next-spidair", "echo 'spidair 0.2.0 (0007)'; exit 0");
+        let (handle, shared) = attached(dir.path());
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        handle.request(candidate.to_str(), None, true, Who::Operator).unwrap();
+        assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host()));
+        // The stop starts with the hand-over's task: the file changes while it runs.
+        replace_candidate(dir.path(), &candidate, change);
+        let (handover, notices) = handover_or_stop(&mut rx).await;
+        assert_eq!(handover.is_some(), handed_over, "{change:?}: {notices:?}");
+        if let Some(handover) = handover {
+            assert_eq!(handover.program, candidate);
+            assert!(handle.failure().is_none());
+        } else {
+            assert!(
+                notices
+                    .iter()
+                    .any(|text| text.contains("changed, is gone, or failed its preflight")),
+                "{change:?}: {notices:?}"
+            );
+            assert!(
+                handle
+                    .failure()
+                    .is_some_and(|why| why.contains("changed, is gone, or failed its preflight")),
+                "{change:?}: {:?}",
+                handle.failure()
+            );
+            assert!(
+                queues_taken(&shared),
+                "{change:?}: the carried state stays in the session, to be offered at the next start"
+            );
+        }
+    }
+}
+
+/// Reads the UI requests until the hand-over starts or the engine stops: the hand-over, if one came, and the notices
+/// before it.
+#[cfg(unix)]
+async fn handover_or_stop(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (Option<Handover>, Vec<String>) {
+    let mut notices = Vec::new();
+    loop {
+        match next_within(rx).await {
+            UiRequest::Notify { text, .. } => notices.push(text),
+            UiRequest::Stop => return (None, notices),
+            UiRequest::Handover(handover) => return (Some(handover), notices),
+            _ => {}
+        }
+    }
+}
+
+/// A candidate that is broken when the engine stops, and replaced by a good build a moment later, is waited for and
+/// handed over: the check tries again, about a second apart (up to three times).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_build_that_becomes_good_while_the_engine_stops_is_waited_for_and_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let candidate = script(dir.path(), "next-spidair", "echo 'spidair 0.2.0 (0007)'; exit 0");
+    let (handle, shared) = attached(dir.path());
+    let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+    handle.request(candidate.to_str(), None, true, Who::Operator).unwrap();
+    assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host()));
+    // The stop starts: the file is a broken build for now, and the good one is installed 200 ms later.
+    script(dir.path(), "next-spidair", "echo 'another build'; exit 7");
+    let parent = dir.path().to_path_buf();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        script(&parent, "next-spidair", "echo 'spidair 0.2.1 (beef)'; exit 0");
+    });
+    let (handover, notices) = handover_or_stop(&mut rx).await;
+    let handover = handover.unwrap_or_else(|| panic!("the good build was not waited for and handed over: {notices:?}"));
+    assert_eq!(handover.program, candidate);
+}
+
+/// What becomes of the candidate while the engine stops before the hand-over.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    /// Another build is in its place, and it passes the preflight.
+    Good,
+    /// Another build is in its place, and it fails the preflight.
+    Broken,
+    /// The file is gone.
+    Gone,
+}
+
+/// Replaces (or removes) `candidate` with `change` after the candidate stamp was taken.
+#[cfg(unix)]
+fn replace_candidate(dir: &Path, candidate: &Path, change: Change) {
+    match change {
+        Change::Good => {
+            script(dir, "next-spidair", "echo 'spidair 0.2.1 (beef)'; exit 0");
+        }
+        Change::Broken => {
+            script(dir, "next-spidair", "echo 'another build'; exit 7");
+        }
+        Change::Gone => {
+            std::fs::remove_file(candidate).unwrap();
+        }
+    }
+}
+
 /// The check for running work ran when the restart was asked for: a job started in the rest of that turn was killed.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -83,7 +194,7 @@ fn messages_of_a_failed_restart_come_back_to_the_editor_once() {
     ));
     agent.steer(UserMessage::new("a steer"));
     agent.follow_up(UserMessage::new("a follow-up"));
-    write_carried(&shared, "aaaa", &host(), &agent).unwrap();
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
     let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
     offer_unsent(&shared, &ui);
     let (notices, editor) = told(&mut rx);
@@ -91,6 +202,28 @@ fn messages_of_a_failed_restart_come_back_to_the_editor_once() {
     assert!(notices[0].starts_with("The last restart failed"), "{notices:?}");
     offer_unsent(&shared, &ui);
     assert_eq!(told(&mut rx), (Vec::new(), Vec::new()), "once");
+}
+
+/// Voice was on, the engine restarted, and voice was off without a word (27 December).
+#[test]
+fn voice_goes_over_a_restart_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared: SharedSession = Arc::new(Mutex::new(session_on_disk(dir.path())));
+    let agent = Agent::new(spidair_agent::AgentConfig::new(
+        Arc::new(Silent),
+        spidair_types::Model::default(),
+    ));
+    let carried = |from: &str| carried_voice_of(&carried_entries(&lock(&shared)), from);
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::Off);
+    let muted = json!({"muted": true});
+    write_carried(&shared, "aaaa", &host(), &agent, Some(muted)).unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::On { muted: true });
+    assert_eq!(carried("bbbb"), VoiceBefore::Unknown, "another restart's");
+    lock(&shared)
+        .append_custom(ENTRY_TYPE, Some(json!({"from": "aaaa"})))
+        .unwrap();
+    assert_eq!(carried("aaaa"), VoiceBefore::Unknown, "a later start of the session");
 }
 
 /// A restart that worked has its marker behind the queues it carried: they were sent, and a later start leaves them alone.
@@ -103,7 +236,7 @@ fn messages_the_new_engine_sent_are_not_offered_again() {
         spidair_types::Model::default(),
     ));
     agent.steer(UserMessage::new("a steer"));
-    write_carried(&shared, "aaaa", &host(), &agent).unwrap();
+    write_carried(&shared, "aaaa", &host(), &agent, None).unwrap();
     lock(&shared)
         .append_custom(ENTRY_TYPE, Some(json!({"from": "aaaa"})))
         .unwrap();
@@ -201,6 +334,7 @@ async fn the_hand_over_carries_the_plan_mode_of_the_moment() {
     let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
     handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
     plan.set(true);
+    handle.follow_voice(|| Some(json!({"muted": false})));
     assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host()));
     let UiRequest::Handover(handover) = next_within(&mut rx).await else {
         panic!("the hand-over request")
@@ -210,4 +344,7 @@ async fn the_hand_over_carries_the_plan_mode_of_the_moment() {
         value.as_ref().map(|value| value.to_str().unwrap().to_owned())
     };
     assert_eq!(plan_at_start(read), Some(true));
+    let from = read("SPIDAIR_RESTARTED").unwrap();
+    let voice = carried_voice_of(&carried_entries(&lock(&shared)), &from);
+    assert_eq!(voice, VoiceBefore::On { muted: false });
 }

@@ -218,11 +218,11 @@ pub(crate) fn short_path(dir: &Path) -> String {
 /// The one-column mark of a change kind.
 fn mark(kind: ChangeKind) -> &'static str {
     match kind {
-        ChangeKind::Added => "+",
+        // A new file wears the status line's `+`, the same sign for added and untracked files everywhere.
+        ChangeKind::Added | ChangeKind::Untracked => "+",
         ChangeKind::Modified => "~",
         ChangeKind::Deleted => "-",
         ChangeKind::Renamed => ">",
-        ChangeKind::Untracked => "?",
         ChangeKind::Conflicted => "!",
     }
 }
@@ -1311,6 +1311,16 @@ mod look {
         for y in [2, 3] {
             assert_ne!(buf.cell((0, y)).expect("cell").bg, selected, "row {y} of another hit");
         }
+    }
+
+    #[test]
+    fn a_new_file_wears_the_status_lines_signs() {
+        assert_eq!(mark(ChangeKind::Added), "+");
+        assert_eq!(mark(ChangeKind::Untracked), "+", "one sign for a new file everywhere");
+        assert_eq!(mark(ChangeKind::Modified), "~");
+        assert_eq!(mark(ChangeKind::Deleted), "-");
+        assert_eq!(mark(ChangeKind::Renamed), ">");
+        assert_eq!(mark(ChangeKind::Conflicted), "!");
     }
 
     #[test]

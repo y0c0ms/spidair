@@ -365,6 +365,44 @@ fn a_three_line_paste_split_at_every_offset_is_one_editor_buffer() {
     );
 }
 
+/// The most time a paste of 100 KB may take with a release build on a free machine, from its first byte to its marker in the editor. On
+/// winvm1 it took 28 s when the console was asked for one key record at a time, and takes 1.4 s now.
+const PASTE_BUDGET: Duration = Duration::from_secs(3);
+
+/// Writes `paste` in one write to a new engine and returns how long it took to stand in the editor, where a long paste is drawn as
+/// its `marker`, not its text. The paste is one buffer there, nothing is sent before Enter, and the Enter sends it whole, as `prompt`.
+fn assert_big_paste_is_one_prompt(paste: &[u8], prompt: &str, marker: &str) -> Duration {
+    let mut engine = Conpty::start(vec![Reply::Text("big paste answer".into())]);
+    let agent = engine.agent();
+    wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
+    let written = Instant::now();
+    engine.write(paste);
+    wait_until("the paste's marker in the editor", &engine, || {
+        engine.screen().contains(marker)
+    });
+    let took = written.elapsed();
+    thread::sleep(SETTLE);
+    let sent = user_messages(&agent);
+    assert!(
+        sent.is_empty() && engine.mock.requests().is_empty(),
+        "the paste of {} bytes sent no prompt before Enter: {sent:?}\n{}",
+        paste.len(),
+        engine.report()
+    );
+    engine.write(b"\r");
+    wait_until("the paste's answer", &engine, || answered(&agent, "big paste answer"));
+    let users = user_messages(&agent);
+    assert!(
+        users.len() == 1 && users[0] == prompt,
+        "the paste is one prompt of {} bytes; the prompt sent has {} bytes\n{}",
+        prompt.len(),
+        users.first().map_or(0, String::len),
+        engine.report()
+    );
+    println!("{} bytes pasted in {took:?}", paste.len());
+    took
+}
+
 /// A 64 KB bracketed paste in one write, with a line end in it: the prompt holds all of it, nothing is sent before Enter, and
 /// the Enter sends it whole. The markers are what Windows Terminal and `WezTerm` send through `ConPTY`; the unix twin is
 /// `bracketed_paste_of_64k_arrives_in_full_without_more_keys` (`tty_input_pty.rs`).
@@ -372,30 +410,27 @@ fn a_three_line_paste_split_at_every_offset_is_one_editor_buffer() {
 fn a_64_kb_paste_is_one_editor_buffer() {
     let payload = format!("{}\nline two", "x".repeat(64 * 1024 - 9));
     assert_eq!(payload.len(), 64 * 1024);
-    let mut engine = Conpty::start(vec![Reply::Text("big paste answer".into())]);
-    let agent = engine.agent();
-    wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
-    engine.write(&[PASTE_START, payload.as_bytes(), PASTE_END].concat());
-    // A paste over 20 000 characters is drawn as its marker, not its text: the marker is the editor's one buffer.
-    let marker = format!("{} chars]", payload.len());
-    wait_until("the paste's marker in the editor", &engine, || {
-        engine.screen().contains(&marker)
-    });
-    thread::sleep(SETTLE);
-    let sent = user_messages(&agent);
-    assert!(
-        sent.is_empty() && engine.mock.requests().is_empty(),
-        "the 64 KB paste sent no prompt before Enter: {sent:?}\n{}",
-        engine.report()
+    let marker = format!("[paste #1 {} chars]", payload.len());
+    assert_big_paste_is_one_prompt(
+        &[PASTE_START, payload.as_bytes(), PASTE_END].concat(),
+        &payload,
+        &marker,
     );
-    engine.write(b"\r");
-    wait_until("the paste's answer", &engine, || answered(&agent, "big paste answer"));
-    let users = user_messages(&agent);
-    assert!(
-        users.len() == 1 && users[0] == payload,
-        "the paste is one prompt of {} bytes; the prompt sent has {} bytes\n{}",
-        payload.len(),
-        users.first().map_or(0, String::len),
-        engine.report()
-    );
+}
+
+/// Timing: 100 KB in 20 lines, and in one line with no line end in it (minified code), are in the editor within [`PASTE_BUDGET`], each as
+/// one paste that sends nothing. From 25 lines on a paste would be offered as a file first. Not in CI: a debug build takes 7 s, and on
+/// a loaded machine up to 54 s. Run this test program on Windows with `NEXTEST_BIN_EXE_spidair` set to a release `spidair.exe` and
+/// `--ignored --nocapture --test-threads 1 a_100_kb_paste`.
+#[test]
+#[ignore = "timing; run with a release spidair.exe on a free machine"]
+fn a_100_kb_paste_is_in_the_editor_within_its_budget() {
+    for lines in [20, 1] {
+        let lines = vec!["y".repeat(100 * 1024 / lines - 2); lines];
+        let prompt = lines.join("\n");
+        let paste = [PASTE_START, lines.join("\r\n").as_bytes(), PASTE_END].concat();
+        let marker = format!("[paste #1 {} chars]", prompt.len());
+        let took = assert_big_paste_is_one_prompt(&paste, &prompt, &marker);
+        assert!(took < PASTE_BUDGET, "100 KB in {} line(s) took {took:?}", lines.len());
+    }
 }

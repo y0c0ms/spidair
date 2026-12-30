@@ -2,9 +2,9 @@
 //! Each test is named for the requirement or failure it proves; the trace table is in the change record.
 
 use spidair_voice::ack::{self, AckLedger, PHRASES};
-use spidair_voice::answer::{REST_ON_SCREEN, ReplyParser};
+use spidair_voice::answer::ReplyParser;
 use spidair_voice::playback::{Accepted, Generation, Playback, SILENCE_LIMIT_MS};
-use spidair_voice::speech::{self, Cutter};
+use spidair_voice::speech;
 use spidair_voice::tts::{self, NOT_SPOKEN, Speaker};
 use spidair_voice::tts_check::{self, CHECK_SENTENCES};
 use spidair_voice::turn::{Event, Turn};
@@ -86,19 +86,24 @@ fn vm34_number_words() {
     assert_eq!(speech::number_words(1_000_005), "one million five");
 }
 
-// ---- Faster first audio: the first chunk of an answer ends at a clause mark after 20 characters ----
+// ---- Faster first audio: the first chunk of an answer ends at a clause mark after 12 characters ----
 
 #[test]
-fn first_chunk_ends_at_the_first_clause_mark_after_20_characters() {
+fn first_chunk_ends_at_the_first_clause_mark_after_12_characters() {
     assert_eq!(
         speech::first_chunks("Checking the failing pods in the staging namespace, then the logs."),
         ["Checking the failing pods in the staging namespace,", "then the logs."],
-        "the first comma after 20 characters ends the first chunk; the rest stays one chunk"
+        "the first comma after 12 characters ends the first chunk; the rest stays one chunk"
     );
     assert_eq!(
         speech::first_chunks("Sure, I can look at the pods in the staging namespace now."),
         ["Sure, I can look at the pods in the staging namespace now."],
-        "a comma within the first 20 characters does not split"
+        "a comma within the first 12 characters does not split"
+    );
+    assert_eq!(
+        speech::first_chunks("Two jobs ran, one for the tests and one for the song list."),
+        ["Two jobs ran,", "one for the tests and one for the song list."],
+        "as short as Agent Hub's first piece"
     );
 }
 
@@ -115,7 +120,7 @@ fn first_chunk_keeps_numbers_and_times_whole_and_splits_at_semicolons_and_colons
             "Three checks ran on the cluster today;",
             "two of them failed on staging."
         ],
-        "a semicolon after 20 characters ends the first chunk"
+        "a semicolon after 12 characters ends the first chunk"
     );
     assert_eq!(
         speech::first_chunks("Meeting notes for the release review: nothing is blocked."),
@@ -129,38 +134,28 @@ fn first_chunk_keeps_numbers_and_times_whole_and_splits_at_semicolons_and_colons
     );
 }
 
-// ---- VM-35 and F11: the cut ----
+// ---- VM-35 and F11: no cut (operator, 2026-12-28); a long sentence goes to the speech service in pieces ----
 
 #[test]
-fn vm35_cut_on_sentence_boundary() {
-    let sentences: Vec<String> = [
-        "One is here.",
-        "Two is here.",
-        "Three is here.",
-        "Four is here.",
-        "Five is here.",
-        "Six is here.",
-        "Seven is here.",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    assert_eq!(speech::cut(&sentences), &sentences[..6]);
-}
-
-#[test]
-fn f11_long_answer_cut_at_six_sentences_and_600_chars() {
-    let long = "a".repeat(250);
-    let sentences = vec![format!("{long}."), format!("{long}."), format!("{long}.")];
-    let kept = speech::cut(&sentences);
-    assert_eq!(kept.len(), 2, "the third sentence would pass 600 characters");
-    let total: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + 1;
-    assert!(total <= 600, "{total}");
-    let mut cutter = Cutter::new();
-    for n in 1..=6 {
-        assert!(cutter.accept("Short one."), "sentence {n}");
-    }
-    assert!(!cutter.accept("Short seven."));
+fn a_long_sentence_is_split_after_a_comma_or_between_two_words() {
+    let words = "seven words of a clause stand here ".repeat(9);
+    let of = |comma: usize| {
+        let mut text = words.clone();
+        text.replace_range(comma..=comma, ", ");
+        text
+    };
+    let at = |text: &str| -> Vec<usize> { speech::pieces(text).iter().map(String::len).collect() };
+    assert_eq!(at(&of(244)), [245, 69], "after the last comma");
+    assert_eq!(at(&of(104)), [105, 209]);
+    assert_eq!(at(&of(69)), [297, 17], "a comma so early makes too short a piece");
+    let most = "a".repeat(speech::PIECE_MAX_CHARS);
+    assert_eq!(
+        speech::pieces(&most),
+        std::slice::from_ref(&most),
+        "one of the longest pieces stays whole"
+    );
+    assert_eq!(at(&format!("{most}b")), [300, 1], "no space to split at");
+    assert_eq!(speech::pieces(" "), Vec::<String>::new());
 }
 
 // ---- The engine turns the reply into speech: no marker, no format (operator, 2026-12-22) ----
@@ -183,7 +178,7 @@ fn the_whole_reply_is_spoken_without_a_marker() {
         spoken,
         vec!["The tests pass.".to_owned(), "The build is green too.".to_owned()]
     );
-    assert_eq!(parser.full_answer(), text, "the whole answer stays on screen");
+    assert_eq!(parser.finish(), Vec::<String>::new(), "it is said once");
 }
 
 #[test]
@@ -234,15 +229,194 @@ fn the_first_clause_is_spoken_before_its_sentence_ends() {
     assert_eq!(parser.finish(), vec!["three tests failed.".to_owned()]);
 }
 
+/// Operator, 2026-12-28: six sentences and 600 characters were spoken, and the questions at the end were not heard.
 #[test]
-fn a_long_reply_ends_with_the_rest_is_on_screen() {
-    let text = (1..=9)
-        .map(|n| format!("Point {n} is plain. "))
-        .collect::<Vec<_>>()
-        .concat();
-    let spoken = one_push(&text);
-    assert_eq!(spoken.len(), 7, "{spoken:?}");
-    assert_eq!(spoken.last().map(String::as_str), Some(REST_ON_SCREEN));
+fn a_long_reply_is_spoken_to_its_last_sentence() {
+    let sentences: Vec<String> = (1..=200)
+        .map(|n| format!("Point {} is plain.", speech::number_words(n)))
+        .collect();
+    assert_eq!(one_push(&sentences.join(" ")), sentences);
+    assert_eq!(one_push(&sentences.join("\n\n")), sentences);
+}
+
+/// Each delta was read with everything before it: a reply of 300 KB took minutes of a core.
+#[test]
+fn a_very_long_reply_is_not_read_again_for_each_part_of_it() {
+    let code = "    let value = compute(first, second);\n".repeat(4000);
+    let items = "- one more point of the list\n".repeat(4000);
+    let prose = "This is one more sentence of the text. ".repeat(4000);
+    let text = format!("Here it is:\n```rust\n{code}```\nThe points:\n{items}\n{prose}That is all.");
+    let from = std::time::Instant::now();
+    let mut parser = ReplyParser::new();
+    let mut spoken = stream(&mut parser, &text, 8);
+    spoken.extend(parser.finish());
+    assert!(from.elapsed().as_secs() < 30, "{:?}", from.elapsed());
+    assert_eq!(spoken.len(), 8003);
+    assert_eq!(spoken[0], "Here it is see the code on screen.");
+    assert_eq!(spoken[1..3], ["The points", "one more point of the list."]);
+    assert_eq!(spoken[8002], "That is all.");
+}
+
+/// Text is settled sentence by sentence, but not inside what reads as one thing.
+#[test]
+fn a_full_stop_in_a_table_a_link_or_a_number_does_not_split_it() {
+    assert_eq!(
+        one_push("Look:\n| a. b | c |\n| d. e | f |\nThen [the docs. here](x) and `a. b` come. See 0.2. 10 is it! Yes"),
+        [
+            "Look a table,",
+            "see the screen.",
+            "Then a link and a.",
+            "b come.",
+            "See zero point two.",
+            "ten is it!",
+            "Yes"
+        ]
+    );
+}
+
+/// What stands in the brackets of a call is not read, however deep it goes; other brackets are read.
+#[test]
+fn the_arguments_of_a_call_are_not_read() {
+    for (written, spoken) in [
+        ("Now run(a, (b) c) and wait.", "Now run and wait."),
+        ("Now run(a. b) and wait. Go on.", "Now run and wait. Go on."),
+        ("Now run(\"a. b\") and wait. Go on.", "Now run and wait. Go on."),
+        ("Now run_(a. b) and wait. Go on.", "Now run and wait. Go on."),
+        ("It is run(a)ning now.", "It is running now."),
+        ("Now (as we said) it runs.", "Now as we said it runs."),
+        ("Now run(a and wait.", "Now run a and wait."),
+        ("Use a | b | run(c. D) now. Go on.", "Use a b run now. Go on."),
+    ] {
+        assert_eq!(speech::pass(written), spoken);
+        assert_eq!(one_push(written).join(" "), spoken, "sentence by sentence");
+    }
+}
+
+/// What is final is spoken at once: an open bracket holds back only what it can still change.
+#[test]
+fn a_sentence_is_not_held_back_by_what_cannot_change_it() {
+    let first = |text: &str| ReplyParser::new().push(text).join(" ");
+    assert_eq!(first("It is so (see a. Then b"), "It is so see a.");
+    assert_eq!(first("See run(a. Then b"), "", "the call may still end");
+    assert_eq!(
+        first("| run(a | c |\nIt is done. Then more"),
+        "a table, see the screen. It is done."
+    );
+    assert_eq!(first("Open main.rs now. Then stop"), "Open main dot r s now.");
+    assert_eq!(
+        first("1. One. Two of it\nAnd three. Then four"),
+        "One. Two of it. And three."
+    );
+}
+
+#[test]
+fn text_right_after_a_block_of_code_is_spoken() {
+    let spoken = one_push("Run this.\n```\nlet x = 1;\nlet y = 2;\n```\nIt is done.\nAll of it is.\n");
+    assert_eq!(
+        spoken.join(" "),
+        "Run this. see the code on screen. It is done. All of it is."
+    );
+}
+
+/// A model that never ends its sentence is heard while it writes, and a long table is still named once.
+#[test]
+fn a_sentence_without_an_end_is_spoken_while_it_is_written() {
+    let words = "and so it goes on ".repeat(400);
+    let mut parser = ReplyParser::new();
+    let spoken = stream(&mut parser, &words, 7);
+    assert!(spoken.concat().len() > 5000, "{}", spoken.concat().len());
+    let table = "| a. b | c |\n".repeat(400);
+    for text in [
+        words,
+        format!("Look:\n{table}Then\n{table}The end of it is near. Is it?"),
+    ] {
+        let mut parser = ReplyParser::new();
+        let mut streamed = stream(&mut parser, &text, 7);
+        streamed.extend(parser.finish());
+        assert_eq!(streamed, one_push(&text));
+        assert!(!streamed.concat().contains("b c"), "{streamed:?}");
+    }
+    // No word is lost or cut in two, whatever lines it is written in.
+    let lines = "and so it goes on and on\n".repeat(400);
+    let words: Vec<&str> = lines.split_whitespace().collect();
+    assert_eq!(one_push(&lines).join(" "), words.join(" "));
+}
+
+/// A paragraph that ends just before code is spoken at once, before the line that opens it ends.
+#[test]
+fn a_paragraph_before_code_is_spoken_while_the_code_line_is_still_written() {
+    let mut parser = ReplyParser::new();
+    assert_eq!(parser.push("Look\n\n```"), vec!["Look".to_owned()]);
+    assert_eq!(parser.finish(), vec!["see the code on screen.".to_owned()]);
+}
+
+/// The cut for a sentence that never ends is at its place in the text, after the lines before it.
+#[test]
+fn a_long_sentence_behind_other_lines_is_cut_at_its_own_place() {
+    let words: String = (0..600)
+        .map(|n| ["alpha ", "be ", "c ", "delta ", "echo ", "f "][n % 6])
+        .collect();
+    let normal = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        format!("A short first line.\n{words}\nThe end."),
+        format!("Title\n{words}\nThe end."),
+        format!("{}\n{}\nIt is done.", "one two three four ", words),
+    ] {
+        let mut parser = ReplyParser::new();
+        let mut streamed = stream(&mut parser, &text, 37);
+        streamed.extend(parser.finish());
+        assert_eq!(streamed, one_push(&text), "{text:.60}");
+        assert_eq!(normal(&streamed.join(" ")), normal(&text), "no word is cut: {text:.60}");
+    }
+    // A long table behind a heading stays one table, named once.
+    let table = format!("| a | b |\n{words}\nThe end. Is it?");
+    let mut parser = ReplyParser::new();
+    let mut streamed = stream(&mut parser, &table, 37);
+    streamed.extend(parser.finish());
+    assert_eq!(streamed.concat().matches("a table").count(), 1);
+    assert_eq!(streamed, one_push(&table));
+}
+
+/// The cut of a sentence on a later line is at its own place in the text, not at the start of the first line.
+#[test]
+fn a_sentence_on_a_later_line_is_cut_where_it_ends() {
+    let mut parser = ReplyParser::new();
+    let mut got = parser.push("alpha beta gamma delta \nOkay. Next");
+    got.extend(parser.finish());
+    assert_eq!(got, ["alpha beta gamma delta Okay.".to_owned(), "Next".to_owned()]);
+}
+
+/// A call still open on the line before holds back the sentence that follows; the cut is at its own line.
+#[test]
+fn an_open_call_holds_back_a_sentence_on_a_later_line() {
+    let mut parser = ReplyParser::new();
+    assert_eq!(
+        parser.push("call something big run(a\nOk. Next"),
+        Vec::<String>::new(),
+        "the call may still close"
+    );
+    let mut spoken = parser.push("). Done.");
+    spoken.extend(parser.finish());
+    assert_eq!(spoken, one_push("call something big run(a\nOk. Next). Done."));
+}
+
+/// An open bracket or a paragraph without a full stop does not reach into what follows.
+#[test]
+fn a_paragraph_ends_what_was_left_open_in_it() {
+    let spoken =
+        one_push("Call `run(a and wait\n\nThen look\n\n# Next\n1. first\n2. second\nand more\n~~~\nx\n~~~\nDone.");
+    assert_eq!(
+        spoken,
+        [
+            "Call run a and wait",
+            "Then look",
+            "Next.",
+            "first.",
+            "second.",
+            "and more see the code on screen.",
+            "Done."
+        ]
+    );
 }
 
 #[test]
@@ -273,6 +447,11 @@ fn every_split_point_gives_the_same_speech() {
         "0.2!a.b(- )~/x\n\n`f(a)",
         // A link closed before an unfinished one: going back to a space must not leave half of the first.
         "---[docs:.one. two:[a. b](https://x.io)[a. b](https://x.io)`x. y` three:",
+        // An item behind an empty line, and code behind the old label (found by the property test).
+        "\n- one. two and three ",
+        "SPOKEN:```\n\nlet x;",
+        "Look\n- one. two and three\n",
+        "Look at it.\n~~~ a. b\nlet x;\n~~~\nIt is done.",
     ];
     for text in samples {
         let whole = one_push(text);

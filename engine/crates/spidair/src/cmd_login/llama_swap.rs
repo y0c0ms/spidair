@@ -140,12 +140,26 @@ pub(crate) async fn run(
 }
 
 /// `/login llama-swap` on this machine: the roots of the saved config, the catalog and the local scan, plus the usual
-/// local ports. Runs in a task of its own; the dialogs come from the TUI.
+/// local ports. Runs in a task of its own; the dialogs come from the TUI. Returns at once: the local scan is a
+/// blocking read (on Windows a PowerShell listing can take up to 10 s) and runs on a blocking thread.
 pub(crate) fn start(ui: &UnboundedSender<UiRequest>, env: &Env, on_saved: super::OnStored) {
     let config_file = crate::skills::config_path(env);
-    let (roots, probes) = probing(&config_file, env);
+    let (env, path) = (env.clone(), config_file.clone());
+    start_scanned(ui, config_file, move || probing(&path, &env), on_saved);
+}
+
+/// [`start`] with the blocking scan given: it runs off the async workers, so the caller is not held up by it.
+fn start_scanned(
+    ui: &UnboundedSender<UiRequest>,
+    config_file: PathBuf,
+    scan: impl FnOnce() -> (Vec<String>, Vec<&'static str>) + Send + 'static,
+    on_saved: super::OnStored,
+) {
     let ui = ui.clone();
     tokio::spawn(async move {
+        let Ok((roots, probes)) = tokio::task::spawn_blocking(scan).await else {
+            return;
+        };
         let Some(_) = run(&ui, &config_file, &roots, &probes).await else {
             return;
         };
@@ -183,6 +197,66 @@ mod tests {
         fn read_text(&self, path: &Path) -> Option<String> {
             self.files.get(path).cloned()
         }
+    }
+
+    /// The scan is really run (an empty `start_scanned` would leave the channel silent).
+    #[tokio::test]
+    async fn start_scanned_runs_its_scan() {
+        let (done, mut scan_done) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ui, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        start_scanned(
+            &ui,
+            dir.path().join("config.json"),
+            move || {
+                let _ = done.send(());
+                (Vec::new(), Vec::new())
+            },
+            std::sync::Arc::new(|_: &str| {}),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), scan_done.recv())
+            .await
+            .expect("the scan runs")
+            .expect("the sender");
+    }
+
+    /// `start` builds the scan from the environment and runs the setup (it asks the UI; an empty `start` would not).
+    /// Unix only: the real machine scan of `start` lists processes, which is slow and platform-specific on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_runs_the_setup_and_asks_the_ui() {
+        let (ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().expect("utf8 home");
+        let env = Env::fixed([("HOME", home)]);
+        start(&ui, &env, std::sync::Arc::new(|_: &str| {}));
+        tokio::time::timeout(std::time::Duration::from_secs(10), ui_rx.recv())
+            .await
+            .expect("the setup asks the UI")
+            .expect("a request");
+    }
+
+    /// The local scan runs on a blocking thread: `start_scanned` comes back before a slow scan has finished.
+    #[tokio::test]
+    async fn start_returns_before_the_local_scan_has_finished() {
+        let (done, mut scan_done) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ui, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        start_scanned(
+            &ui,
+            dir.path().join("config.json"),
+            move || {
+                // A slow scan: the PowerShell listing on Windows can take seconds.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = done.send(());
+                (Vec::new(), Vec::new())
+            },
+            std::sync::Arc::new(|_: &str| {}),
+        );
+        assert!(
+            scan_done.try_recv().is_err(),
+            "start_scanned waited for the scan to finish"
+        );
     }
 
     #[test]

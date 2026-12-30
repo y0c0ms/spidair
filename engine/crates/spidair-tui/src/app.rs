@@ -27,6 +27,7 @@ mod focus;
 mod git_tab_tests;
 #[cfg(test)]
 mod glyph_tier_tests;
+mod hold;
 mod inbox;
 mod input;
 mod jobs;
@@ -43,7 +44,6 @@ mod mcp_tests;
 mod messages;
 #[cfg(test)]
 mod narrow_open_tests;
-mod notes;
 mod opening;
 mod overlay;
 mod paste;
@@ -56,6 +56,7 @@ mod prompt;
 mod queue;
 #[cfg(test)]
 mod refused_prompt_tests;
+mod reminders;
 mod resize;
 mod restart_draft;
 mod run;
@@ -71,6 +72,9 @@ mod term;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
+mod user_shell;
+#[cfg(test)]
+mod user_shell_tests;
 #[cfg(test)]
 mod view_keys_tests;
 pub mod view_names;
@@ -113,6 +117,7 @@ pub use self::restart_draft::RESTART_DRAFT_FILE_ENV;
 use self::restart_draft::RestartDraft;
 use self::side::SideMouse;
 pub use self::term::{GiveBackOnPanic, set_panic_log, terminal_taken};
+pub use self::user_shell::{SHELL_BUSY, ShellUpdate};
 use crate::boot::first_frame::FirstFrame;
 use crate::boot::glyph::GlyphTier;
 use crate::boot::welcome_data::{self, WelcomeInfo};
@@ -125,6 +130,7 @@ use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
 use crate::keyboard::Keyboard;
 use crate::keys::Keymap;
+use crate::mention::Mentions;
 use crate::panel::browser_feed::{BrowserFeed, Wake};
 use crate::panel::cell;
 use crate::panel::changes_local;
@@ -137,7 +143,6 @@ use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
 use crate::paste_file::PasteFileConfig;
@@ -178,6 +183,8 @@ pub struct App {
     editor: Editor,
     /// The text of the last prompt the run took: a refused prompt goes back to the editor (see `App::handle_agent`).
     submitted_prompt: Option<String>,
+    /// The user's own command (`!command`) that runs now, by its [`ShellUpdate`] id.
+    user_shell: Option<u64>,
     widgets: Widgets,
     footer: Footer,
     /// The prompt frame's values: run timer, tokens, timing, git status (see [`prompt`]).
@@ -225,7 +232,9 @@ pub struct App {
     /// read is dropped, since two of them may land in either order.
     models_generation: u64,
     completion: Completion,
-    /// The side panel: the Agents, Diagrams, Files, Git, Notes and Todo views, one shown at a time (see
+    /// The `@` list above the editor.
+    mentions: Mentions,
+    /// The side panel: the Agents, Diagrams, Files, Git and Todo views, one shown at a time (see
     /// [`side`]).
     side: SidePanel,
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
@@ -298,8 +307,10 @@ pub struct App {
 
 impl App {
     /// An empty, idle app drawn with `theme`.
+    #[expect(clippy::too_many_lines, reason = "one line for each field of the app")]
     pub fn new(theme: Theme) -> Self {
         let keyboard = Keyboard::default();
+        let first_frame = FirstFrame::new(welcome_data::placeholder()).with_light(theme.light);
         Self {
             keyboard: keyboard.clone(),
             widgets: Widgets::new(&theme),
@@ -309,11 +320,12 @@ impl App {
             run_transcripts: HashMap::new(),
             plan_view: None,
             plan_draft: EditorDraft::default(),
-            first_frame: FirstFrame::new(welcome_data::placeholder()),
+            first_frame,
             boot: None,
             glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
             submitted_prompt: None,
+            user_shell: None,
             footer: Footer::new(FooterData::default()),
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
@@ -344,6 +356,7 @@ impl App {
             commands: CommandData::default(),
             models_generation: 0,
             completion: Completion::default(),
+            mentions: Mentions::default(),
             side: side::side_panel(keyboard.clone()),
             edit: EditViews::sharing(keyboard),
             tabs: tabs::Tabs::new(),
@@ -512,6 +525,7 @@ impl App {
     /// Draws the whole screen with `theme` from now on; the widgets that keep colours of their own take it too.
     pub fn set_theme(&mut self, theme: Theme) {
         self.widgets.set_theme(&theme);
+        self.first_frame.set_light(theme.light);
         self.theme = theme;
         self.dirty = true;
     }
@@ -538,9 +552,6 @@ impl App {
         }
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.set_icon_mode(mode);
-        }
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_icon_mode(mode);
         }
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_icon_mode(mode);
@@ -760,6 +771,9 @@ impl App {
     /// Applies a terminal event at `now`; returns what to send to the agent, if anything.
     pub fn handle_terminal(&mut self, ev: Event, now: Instant) -> Option<AppCommand> {
         self.note_presence(&ev, now);
+        if let Some(command) = self.hold_event(&ev, now) {
+            return command;
+        }
         let out = match ev {
             // The browser in the Browser tab has every key while it is used: its own find bar, copy and tab keys. Nothing of
             // the app changes then, and a draw of it would hold back the browser's answer.
@@ -794,20 +808,29 @@ impl App {
         // The command list and the command highlight follow the editor text: refresh them after every event that may
         // have changed the text.
         let text = self.editor.text();
-        self.completion.set_text(&text, self.editor.cursor_offset());
+        let cursor = self.editor.cursor_offset();
+        // A `!command` is the shell's text: a `/` is a path in it, and an `@` whatever the program takes it for.
+        let shell = self.editor.is_shell_line();
+        self.completion
+            .set_text(if shell { "" } else { &text }, if shell { 0 } else { cursor });
+        let folder = self.session_cwd.as_deref().filter(|_| !shell);
+        self.mentions.set_text(&text, cursor, folder);
         // A command brought back from the history opens no list: it would take the Up and Down that browse on.
         if self.editor.is_browsing() {
             self.completion.hide();
+            self.mentions.hide();
         }
-        self.editor.set_command_mark(crate::commands::runnable_range(&text));
+        let mark = crate::commands::runnable_range(&text).filter(|_| !shell);
+        self.editor.set_command_mark(mark);
         out
     }
 
     /// A mouse event, in this order: the overlay panel over the chat takes all of it; a dialog in front takes what it
-    /// uses (a click on its row, the wheel over its list); a press on the frame's hint jumps to the end; the main area's
-    /// tab strip takes a click on a tab; the browser view takes what is in its picture; the side panel takes what is on
-    /// its column (its divider, header and body); the edit pane takes the wheel and its title's chips; otherwise a left
-    /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
+    /// uses (a click on its row, the wheel over its list); a side view's box takes a press; one on the frame's hint
+    /// jumps to the end; the main area's tab strip takes a click on a tab; the browser view takes what is in its
+    /// picture; the side panel takes what is on its column (its divider, header and body); the edit pane takes the
+    /// wheel and its title's chips; otherwise a left click opens a diagram or starts a text selection, and the wheel
+    /// scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -815,6 +838,9 @@ impl App {
             if self.selection.take().is_some() {
                 self.dirty = true;
             }
+        }
+        if let Some(command) = self.hold_mouse(m, now) {
+            return command;
         }
         if self.overlay_open() {
             return self.overlay_mouse(m);
@@ -831,7 +857,7 @@ impl App {
             self.dirty = true;
             return self.take_voice_command().map(AppCommand::Voice);
         }
-        if self.hint_click(m) {
+        if self.side_box_mouse(m) || self.hint_click(m) {
             self.dirty = true;
             return None;
         }
@@ -947,8 +973,11 @@ impl App {
             ("overlay-fade", self.overlay_fade.next_deadline()),
             ("first-frame", self.first_frame.next_deadline()),
             ("voice", self.voice_deadline(now)),
+            ("hold", self.voice.hold.deadline()),
             ("typing-hold", self.typing_held_until(now)),
+            ("mentions", self.mentions.next_deadline(now)),
             ("find-read", self.find_read_due().then_some(now)),
+            ("approval", self.countdown_deadline()),
         ]
         .into_iter()
         .chain(side)
@@ -979,8 +1008,11 @@ impl App {
         self.find_image_caps();
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
+        self.tick_hold(now);
         let abandoned = self.drop_abandoned();
+        let counted = self.count_down(now);
         let found = self.read_for_find(now);
+        let mentions = self.mentions.tick(now);
         let woke = [
             ("transcript", transcript),
             ("edit", edit),
@@ -994,7 +1026,9 @@ impl App {
             ("widgets", widgets),
             ("typing-hold", held),
             ("abandoned", abandoned),
+            ("approval", counted),
             ("find-read", found),
+            ("mentions", mentions),
             ("running", self.running),
             ("voice", self.voice_moved(now)),
         ]
@@ -1018,6 +1052,11 @@ impl App {
         if let Some(view) = self.side.view_mut::<LiveBrowser>() {
             view.set_carrier(crate::panel::image::carrier());
         }
+    }
+
+    /// Whether a picture (kitty or sixel) is on the terminal's screen: its rows must not be scrolled then.
+    pub(crate) fn shows_picture(&mut self) -> bool {
+        self.side.views_mut().any(|view| view.shows_picture())
     }
 
     /// The kitty escapes the side tabs queued while drawing: write them to the terminal after the frame is

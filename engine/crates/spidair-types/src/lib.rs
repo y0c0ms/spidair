@@ -58,7 +58,7 @@ pub use repair::{
     LOCAL_SUMMARY, NOTE_MARK, REFUSAL_KEY, REFUSED_PROMPT_KEY, Refusal, RepairSpec, block_of, is_content_refusal,
     is_note, note, replace_block,
 };
-pub use replace::{WriteLock, create_like, lock_for_write, open_shared, replace_file, temp_beside};
+pub use replace::{WriteLock, create_like, lock_for_write, open_shared, replace_file, temp_beside, try_lock_for_write};
 pub use startup_notice::{startup_notice, take_startup_notices};
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first, watch as watch_startup_marks};
 pub use stream::{AssistantAccumulator, AssistantEvent};
@@ -68,5 +68,8 @@ pub use tool::{
     ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
 };
 pub use usage::{Cost, StopReason, Usage};
-pub use voice::{VOICE_NOTE, VOICE_TAG, is_spoken, without_voice_note};
+pub use voice::{
+    VOICE_NOTE, VOICE_NOTE_ANEW, VOICE_OFF_NOTE, VOICE_TAG, is_spoken, voice_note_due, voice_off_due,
+    without_voice_note, without_voice_notes,
+};
 pub use wait::{LONGEST_WAIT_HOURS, RequestWait, WAIT_TOO_LONG_KEY, WaitReason};

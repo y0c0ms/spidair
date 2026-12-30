@@ -732,6 +732,14 @@ fn default_model_like_a_new_node_session() {
     std::fs::remove_file(dir.0.join("models.json")).unwrap();
     let err = dir.config(&[]).resolve(None).unwrap_err().to_string();
     assert!(err.contains("no model has credentials"), "{err}");
+    // The interactive screen stands on the model a start with every key would pick, without a key.
+    let first = dir.config(&[]).unconnected().unwrap();
+    assert_eq!(first.model.provider, "anthropic");
+    assert!(first.auth.is_none());
+    assert!(
+        dir.config(&[("ANTHROPIC_API_KEY", "k")]).unconnected().is_none(),
+        "a key is there: an ordinary start"
+    );
 }
 
 #[test]
@@ -1120,6 +1128,69 @@ async fn refresh_models_names_each_source_that_failed() {
     assert!(models.iter().all(|m| m.provider != "openai"));
 }
 
+/// A refresh that fails keeps the models the provider had listed a moment before: one 401 does not empty it in
+/// `/model` (before, no test had earlier models to keep).
+#[tokio::test]
+async fn a_failed_discovery_refresh_keeps_the_models_the_provider_had() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let models = || Mock::given(method("GET")).and(path("/v1/models"));
+    models()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m1"}, {"id": "m2"}]})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    models().respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    let dir = Dir::new();
+    let mut config = dir.with_discovery(&server.uri(), "openai");
+    config.discover_models().await;
+    let before: Vec<spidair_types::Model> = config.available().into_iter().cloned().collect();
+    assert!(before.iter().any(|m| m.provider == "openai" && m.id == "m1"));
+    let (models, errors) = config.refresh_models(&before).await;
+    assert_eq!(errors, ["openai: 401"]);
+    let kept: Vec<&str> = models
+        .iter()
+        .filter(|m| m.provider == "openai")
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(kept, ["m1", "m2"], "the models the provider had are kept");
+}
+
+/// A cut model catalogue cache does not stop the start: it is a startup notice naming the file. A broken `models.json`
+/// or a bad override names the file and the model.
+#[test]
+fn a_broken_cache_is_a_notice_and_a_bad_override_names_the_file_and_model() {
+    use spidair_config::{AgentDir, Config, Env};
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("models-store.json"), "{\"anthropic\": {").unwrap();
+    let _cfg = Config::load(
+        AgentDir::new(&dir.0),
+        Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]),
+    )
+    .expect("a cut cache does not stop the start");
+    let notices = spidair_types::take_startup_notices();
+    assert!(notices.iter().any(|n| n.contains("models-store.json")), "{notices:?}");
+
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"local": {"api": "openai-completions", "baseUrl": "http://x",
+                 "models": [{"id": "m"}], "modelOverrides": {"m": {"contextWindow": "big"}}}}}),
+    );
+    let err = Config::load(
+        AgentDir::new(&dir.0),
+        Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("models.json") && err.contains("local") && err.contains('m'),
+        "{err}"
+    );
+}
+
 /// One bad answer does not empty a provider: the refresh names the failure and keeps the models the panel shows for it.
 #[tokio::test]
 async fn a_provider_that_fails_on_a_refresh_keeps_the_models_it_had() {
@@ -1236,4 +1307,25 @@ fn a_reserve_tokens_above_the_javascript_safe_integer_is_ignored() {
     assert_eq!(kept.reserve_tokens, Some(9_007_199_254_740_991));
     let refused = spidair_config::parse_compaction(Some(&json!({"reserveTokens": 9_007_199_254_740_992u64})));
     assert_eq!(refused.reserve_tokens, None);
+}
+
+#[test]
+fn access_says_how_a_connected_provider_is_reached() {
+    let dir = Dir::new();
+    dir.write(
+        "auth.json",
+        &json!({
+            "anthropic": {"type":"oauth","access":"a","refresh":"r","expires": 1},
+            "google-antigravity": {"type":"oauth","access":"a","refresh":"","expires": 1},
+            "opencode-go": {"type":"api_key","key": KEY}
+        }),
+    );
+    let cfg = dir.config(&[]);
+    assert_eq!(cfg.access("anthropic", 2), Some(spidair_config::Access::Login));
+    assert_eq!(
+        cfg.access("google-antigravity", 2),
+        Some(spidair_config::Access::ExpiredLogin)
+    );
+    assert_eq!(cfg.access("opencode-go", 2), Some(spidair_config::Access::Key));
+    assert_eq!(cfg.access("missing", 2), None, "nothing configured");
 }

@@ -267,6 +267,10 @@ def idle_run(tb, tab, seconds, repo):
         tty.settle(limit=30.0)
         if not tty.alive():
             raise SystemExit(f"spidair exited at start (tab {tab})")
+        # The first screen has two approved updates after its settle: the Resume list at 1 s (FirstFrame::RECENT_DELAY)
+        # and the counted days at 2 s (spidair/src/welcome_recent.rs COUNT_AFTER). They are startup, not idle drawing:
+        # let them pass before the idle window opens, as a periodic wakeup every 5 s still reads 0.2 and is caught.
+        tty.run_for(2.5)
         need_trace(trace)
         ticks0, threads0 = proc_ticks(tty.pid)
         trace0 = trace.stat().st_size

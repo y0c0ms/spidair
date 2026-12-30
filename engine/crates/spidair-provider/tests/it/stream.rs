@@ -512,9 +512,31 @@ async fn until_closed(sock: &mut tokio::net::TcpStream) {
     while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
 }
 
-#[tokio::test]
-async fn dropped_receiver_and_bad_config() {
-    // A panic in the stream's task fails no test by itself: count the ones on this (current-thread) runtime.
+/// Reads the events until the first text delta arrives.
+async fn until_first_text(rx: &mut tokio::sync::mpsc::Receiver<AssistantEvent>) {
+    loop {
+        match rx.recv().await {
+            Some(AssistantEvent::TextDelta { .. }) => return,
+            Some(_) => {}
+            None => panic!("the stream ended before its first text"),
+        }
+    }
+}
+
+/// Writes a text delta every 50 ms over `sock`, like a working model streaming, then reads until the client closes it.
+async fn stream_deltas_until_closed(sock: &mut tokio::net::TcpStream) {
+    for i in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delta = block_delta(0, &json!({"type": "text_delta", "text": format!("more {i}")}));
+        if sock.write_all(delta.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    until_closed(sock).await;
+}
+
+/// Counts the panics on this thread: a panic in a spawned task on this current-thread runtime fails no test by itself.
+fn count_local_panics() -> Arc<AtomicUsize> {
     let panics = Arc::new(AtomicUsize::new(0));
     let (seen, thread, report) = (panics.clone(), std::thread::current().id(), std::panic::take_hook());
     std::panic::set_hook(Box::new(move |info| {
@@ -523,22 +545,123 @@ async fn dropped_receiver_and_bad_config() {
         }
         report(info);
     }));
+    panics
+}
+
+/// Accepts one connection, writes the SSE head when `head` (else nothing: the model has not answered yet), then says
+/// it was reached and reads until the client closes the connection.
+async fn accept_answered(
+    listener: tokio::net::TcpListener,
+    head: bool,
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    let Ok((mut sock, _)) = listener.accept().await else {
+        return;
+    };
+    if head {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        if sock.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    let _ = reached.send(());
+    until_closed(&mut sock).await;
+}
+
+/// A reader that goes before any event still ends the request: the provider's first event (`Start`) cannot be sent, so
+/// the connection closes; the same while the server has not sent its head yet (a long prefill).
+#[tokio::test]
+async fn a_dropped_reader_ends_the_request_before_any_event() {
+    let panics = count_local_panics();
+    for head_only in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let provider = provider_for(&model(ANTHROPIC, &url), key()).unwrap();
+        let rx = provider.stream(request(ANTHROPIC, &url), CancelToken::new());
+        let (reached, mut ready) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let server = tokio::spawn(accept_answered(listener, head_only, reached));
+        // The reader goes once the server is reached, so the request really is on its way.
+        ready.recv().await.expect("the server was reached");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("a stream nobody reads is ended")
+            .unwrap();
+        assert_eq!(panics.load(Ordering::SeqCst), 0, "the stream task ends without a panic");
+    }
+}
+
+/// A reader that goes while the model is silent (no further event arrives) ends the request at once: the connection
+/// closes although the server sends nothing more (it would go on thinking, and billing).
+#[tokio::test]
+async fn a_dropped_reader_ends_the_request_during_silence() {
+    let panics = count_local_panics();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let provider = provider_for(&model(ANTHROPIC, &url), key()).unwrap();
-    drop(provider.stream(request(ANTHROPIC, &url), CancelToken::new()));
-    let server = async {
+    let mut rx = provider.stream(request(ANTHROPIC, &url), CancelToken::new());
+    let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
-        // The answer stays open: only the client can end the connection.
         let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
         sock.write_all(head.as_bytes()).await.unwrap();
+        let first = [
+            message_start(&json!({"input_tokens": 10})),
+            block_start(0, &json!({"type": "text", "text": ""})),
+            block_delta(0, &json!({"type": "text_delta", "text": "one"})),
+        ]
+        .concat();
+        sock.write_all(first.as_bytes()).await.unwrap();
+        // Silence from here: the model thinks, and only the client can end the request.
         until_closed(&mut sock).await;
-    };
-    tokio::time::timeout(Duration::from_secs(10), server)
+    });
+    tokio::time::timeout(Duration::from_secs(10), until_first_text(&mut rx))
         .await
-        .expect("a stream nobody reads is ended");
+        .expect("the first delta reaches the reader");
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("a silent stream nobody reads is ended")
+        .unwrap();
     assert_eq!(panics.load(Ordering::SeqCst), 0, "the stream task ends without a panic");
+}
 
+/// A reader that goes after the first text ends the request at the next delta: the server answers like a working model
+/// (a delta every 50 ms) and sees the connection close.
+#[tokio::test]
+async fn a_dropped_reader_ends_the_request_at_the_next_delta() {
+    let panics = count_local_panics();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = provider_for(&model(ANTHROPIC, &url), key()).unwrap();
+    let mut rx = provider.stream(request(ANTHROPIC, &url), CancelToken::new());
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let first = [
+            message_start(&json!({"input_tokens": 10})),
+            block_start(0, &json!({"type": "text", "text": ""})),
+            block_delta(0, &json!({"type": "text_delta", "text": "one"})),
+        ]
+        .concat();
+        sock.write_all(first.as_bytes()).await.unwrap();
+        // The answer goes on like a working model, until the client closes the connection.
+        stream_deltas_until_closed(&mut sock).await;
+    });
+    tokio::time::timeout(Duration::from_secs(10), until_first_text(&mut rx))
+        .await
+        .expect("the first delta reaches the reader");
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("a stream nobody reads is ended")
+        .unwrap();
+    assert_eq!(panics.load(Ordering::SeqCst), 0, "the stream task ends without a panic");
+}
+
+/// A config that cannot be sent is reported before any request is made: an invalid header and an unknown API.
+#[tokio::test]
+async fn a_bad_config_is_an_error_before_any_request() {
     let mock = Mock::start(Vec::new()).await;
     let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
     let mut req = request(ANTHROPIC, &mock.url);
@@ -737,6 +860,181 @@ async fn an_answer_after_a_retry_keeps_nothing_of_the_failed_attempt() {
     assert_eq!(msg.error_message, None, "a good answer carries no error");
     assert_eq!(msg.response_id.as_deref(), Some("chatcmpl-2"));
     assert_eq!(msg.response_model, None);
+}
+
+/// A 200 whose body is a JSON error object or array, not an event stream: the error is shown once, with or without a
+/// JSON content type, and however the body is spaced.
+#[tokio::test]
+async fn a_200_json_error_body_is_the_error() {
+    type Headers = Vec<(&'static str, &'static str)>;
+    let cases: [(&str, Headers, &str); 4] = [
+        (
+            "with a json content type",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"message":"model not loaded"}}"#,
+        ),
+        (
+            "without one",
+            vec![("content-type", "text/plain")],
+            r#"{"error":{"message":"model not loaded"}}"#,
+        ),
+        (
+            "pretty-printed after a byte order mark",
+            vec![("content-type", "text/plain")],
+            "\u{feff}\n  {\n    \"error\": {\n      \"message\": \"model not loaded\"\n    }\n  }\n",
+        ),
+        (
+            "a json array",
+            vec![("content-type", "text/plain")],
+            r#"[{"error":{"message":"model not loaded"}}]"#,
+        ),
+    ];
+    for (what, headers, body) in cases {
+        let mock = Mock::start(
+            (0..4)
+                .map(|_| Reply::Status(200, headers.clone(), (*body).to_owned()))
+                .collect(),
+        )
+        .await;
+        let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+        let (msg, _) = last(&events);
+        assert_eq!(msg.stop_reason, StopReason::Error, "{what}");
+        let error = msg.error_message.clone().unwrap_or_default();
+        assert!(error.contains("model not loaded"), "{what}: {error}");
+        assert_eq!(
+            mock.seen().len(),
+            1,
+            "{what}: a real error is not retried as a truncated stream"
+        );
+    }
+}
+
+/// A JSON error body is read from what the body held before its first event, at most the first 8 KiB: white space
+/// up to that bound before the object changes nothing, white space beyond it pushes the object out of what was read.
+#[tokio::test]
+async fn a_json_error_body_is_read_up_to_the_first_8_kib_and_no_further() {
+    let json = r#"{"error":{"message":"model not loaded"}}"#;
+    // (white space in chunks before the object, whether it is read as the JSON error, attempts)
+    let cases = [
+        (
+            "white space within the peek",
+            vec![" ".repeat(2000), json.to_owned()],
+            true,
+            1,
+        ),
+        (
+            "white space beyond the peek",
+            vec![" ".repeat(2000), format!("{}{}", " ".repeat(7000), json)],
+            false,
+            4,
+        ),
+    ];
+    for (what, chunks, is_json, attempts) in cases {
+        let mock = Mock::start((0..attempts).map(|_| Reply::Sse(chunks.clone())).collect()).await;
+        let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+        let (msg, _) = last(&events);
+        assert_eq!(msg.stop_reason, StopReason::Error, "{what}");
+        let error = msg.error_message.clone().unwrap_or_default();
+        if is_json {
+            assert!(error.contains("model not loaded"), "{what}: {error}");
+        } else {
+            assert!(!error.contains("model not loaded"), "{what}: {error}");
+            assert!(
+                error.starts_with("Anthropic stream ended without a stop reason"),
+                "{what}: {error}"
+            );
+        }
+        assert_eq!(mock.seen().len(), attempts, "{what}");
+    }
+}
+
+/// A body that starts with a JSON-looking line followed by real events is read as an event stream (the event count is
+/// not zero), and the first JSON line before the events is not taken for a JSON error body.
+#[tokio::test]
+async fn a_json_looking_prefix_before_events_does_not_hide_the_stream() {
+    let prefix = "{\"error\":{\"message\":\"model not loaded\"}}\n\n";
+    let body = format!("{prefix}{}", text_stream("ok").concat());
+    let mock = Mock::start(vec![Reply::Sse(vec![body])]).await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+}
+
+/// The same for an event delivered only when the body ends (no closing blank line): the event count after
+/// `sse.finish` makes the stream an event stream, not a JSON error body.
+#[tokio::test]
+async fn an_event_at_the_end_after_a_json_looking_prefix_is_not_a_json_error() {
+    let prefix = "{\"error\":{\"message\":\"model not loaded\"}}\n\n";
+    let start =
+        json!({"type": "message_start", "message": {"id": "msg_1", "model": "m1", "usage": {"input_tokens": 10}}});
+    let body = format!("{prefix}event: message_start\ndata: {start}\n");
+    let mock = Mock::start((0..4).map(|_| Reply::Sse(vec![body.clone()])).collect()).await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    let error = msg.error_message.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("Anthropic stream ended before message_stop"),
+        "{error}"
+    );
+    assert!(!error.contains("model not loaded"), "{error}");
+}
+
+/// An event that ends the body without its closing blank line is still delivered when the body ends.
+#[tokio::test]
+async fn an_event_without_a_trailing_blank_line_at_the_end_is_delivered() {
+    let body = format!(
+        "event: message_start\ndata: {}\n",
+        json!({"type": "message_start", "message": {"id": "msg_1", "model": "m1", "usage": {"input_tokens": 10}}})
+    );
+    let mock = Mock::start(
+        (0..4)
+            .map(|_| Reply::Status(200, vec![("content-type", "text/event-stream")], body.clone()))
+            .collect(),
+    )
+    .await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    // message_start was applied, so the stream is known to have started and is said to have ended before message_stop.
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    let error = msg.error_message.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("Anthropic stream ended before message_stop"),
+        "{error}"
+    );
+}
+
+/// An event stream is read as a stream whatever its content type says: a gateway may label it `application/json`.
+#[tokio::test]
+async fn an_event_stream_under_a_json_content_type_is_read_as_a_stream() {
+    let mock = Mock::start(vec![Reply::Status(
+        200,
+        vec![("content-type", "application/json")],
+        text_stream("ok").concat(),
+    )])
+    .await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+    assert_eq!(mock.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn an_openai_stream_error_keeps_its_code_so_a_transient_one_is_retried() {
+    let failed = data(&json!({"error": {"code": 502, "message": "Provider returned error"}}));
+    let answer = data(&json!({"id": "chatcmpl-2", "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}));
+    let mock = Mock::start(vec![Reply::Sse(vec![failed]), Reply::Sse(vec![answer])]).await;
+    let provider = provider_for(&model(OPENAI, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(OPENAI, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "ok"));
+    assert_eq!(mock.seen().len(), 2, "the 502 in the chunk was retried");
 }
 
 /// Answers every request on `sock` until the client closes it.

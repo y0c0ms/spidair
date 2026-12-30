@@ -17,11 +17,12 @@ pub(crate) async fn new_session(cx: &Context, id: Option<&str>) {
         Ok(mut info) => {
             info.session_name = None;
             let session = info.session_id.clone();
+            let saved = info.session_file.is_some();
             cx.update_info(|current| *current = info);
             cx.agent.clear_queues();
             // The id every request names its session with (cache affinity, the provider's session header), with the
             // empty conversation in one step: a job that ends now stays with the session it was started in.
-            cx.agent.switch_conversation(Some(session), Vec::new());
+            cx.agent.switch_conversation(Some(session), Vec::new(), saved);
             cx.ok(id, "new_session", Some(json!({"cancelled": false})));
         }
         Err(message) => cx.fail(id, "new_session", &message),

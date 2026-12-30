@@ -63,8 +63,47 @@ fn inherited_among(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::f
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::process::Command;
 
-    use super::inherited_among;
+    use super::{IsolateState, MODELS_DEV, cut, inherited_among, portable_own};
+
+    fn set<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value)
+    }
+
+    #[test]
+    fn a_child_asks_no_real_models_dev_and_keeps_the_address_the_test_set() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut plain = Command::new("true");
+        plain.isolate_state(scratch.path());
+        assert_eq!(set(&plain, MODELS_DEV), Some("off".as_ref()));
+        let mut own = Command::new("true");
+        own.env(MODELS_DEV, "http://127.0.0.1:1").isolate_state(scratch.path());
+        assert_eq!(set(&own, MODELS_DEV), Some("http://127.0.0.1:1".as_ref()));
+    }
+
+    #[test]
+    fn a_variable_the_test_set_itself_is_not_cut_off() {
+        let inherited = ["SPIDAIR_AGENT_DIR", "PI_X"].map(OsString::from).to_vec();
+        assert_eq!(
+            cut(inherited, |key| key == "SPIDAIR_AGENT_DIR"),
+            [OsString::from("PI_X")]
+        );
+    }
+
+    /// A portable-pty builder starts with the process's environment: a value the test set is known by the builder's
+    /// own extra variables, even when it equals the process's value.
+    #[test]
+    fn a_portable_pty_variable_the_test_set_itself_is_not_cut_off() {
+        let mut builder = portable_pty::CommandBuilder::new("true");
+        let inherited = ["SPIDAIR_AGENT_DIR"].map(OsString::from).to_vec();
+        builder.env("SPIDAIR_AGENT_DIR", "same-as-inherited");
+        let own = |key: &std::ffi::OsStr| portable_own(&builder, key);
+        assert_eq!(cut(inherited, own), Vec::<OsString>::new());
+    }
 
     #[test]
     fn a_child_is_cut_off_from_the_engine_and_herdr_variables_of_the_test_process() {
@@ -85,10 +124,23 @@ mod tests {
     }
 }
 
+/// Where the engine asks for the model list. Unset it is the real models.dev, so a child of a test gets `off`.
+const MODELS_DEV: &str = "SPIDAIR_MODELS_DEV_URL";
+
+/// The inherited variables a child does not get: all of [`inherited_var_names`], but not one the test set on the command
+/// itself (`own`), which a removal would take away again.
+fn cut(inherited: Vec<std::ffi::OsString>, own: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<std::ffi::OsString> {
+    inherited.into_iter().filter(|key| !own(key)).collect()
+}
+
 impl IsolateState for Command {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        for key in inherited_var_names() {
+        let own = |command: &Self, key: &std::ffi::OsStr| command.get_envs().any(|(k, v)| k == key && v.is_some());
+        for key in cut(inherited_var_names(), |key| own(self, key)) {
             self.env_remove(key);
+        }
+        if !own(self, MODELS_DEV.as_ref()) {
+            self.env(MODELS_DEV, "off");
         }
         let (state, runtime) = scratch_state_dirs(scratch);
         self.env("XDG_STATE_HOME", state).env("XDG_RUNTIME_DIR", runtime)
@@ -97,18 +149,28 @@ impl IsolateState for Command {
 
 impl IsolateState for tokio::process::Command {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        for key in inherited_var_names() {
-            self.env_remove(key);
-        }
-        let (state, runtime) = scratch_state_dirs(scratch);
-        self.env("XDG_STATE_HOME", state).env("XDG_RUNTIME_DIR", runtime)
+        self.as_std_mut().isolate_state(scratch);
+        self
     }
+}
+
+/// Whether `key` is one the test set on a portable-pty builder itself (not one of the process environment it started
+/// with). The builder keeps the caller's variables apart from the base environment; a value that equals the process's
+/// spelling is still the test's own.
+fn portable_own(command: &portable_pty::CommandBuilder, key: &std::ffi::OsStr) -> bool {
+    let Some(key) = key.to_str() else {
+        return false;
+    };
+    command.iter_extra_env_as_str().any(|(name, _)| name == key)
 }
 
 impl IsolateState for portable_pty::CommandBuilder {
     fn isolate_state(&mut self, scratch: &Path) -> &mut Self {
-        for key in inherited_var_names() {
+        for key in cut(inherited_var_names(), |key| portable_own(self, key)) {
             self.env_remove(key);
+        }
+        if !portable_own(self, MODELS_DEV.as_ref()) {
+            self.env(MODELS_DEV, "off");
         }
         let (state, runtime) = scratch_state_dirs(scratch);
         self.env("XDG_STATE_HOME", state);

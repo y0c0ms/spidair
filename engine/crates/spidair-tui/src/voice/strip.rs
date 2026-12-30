@@ -39,6 +39,8 @@ pub enum SpeechEvent {
     AgentIdle,
     /// Agent text that will be read aloud, appended dim.
     Produced(String),
+    /// The last so many words that were [produced](Self::Produced) will not be read aloud: they go.
+    Unsaid(usize),
     /// The answer's speech starts.
     Speaking,
     /// The next word is played: it fills to normal white.
@@ -55,6 +57,10 @@ pub enum SpeechEvent {
     },
     /// The answer's speech ended.
     SpeechDone,
+    /// The user speaks over the reply: it waits.
+    Paused,
+    /// The reply goes on: what was heard was not the user.
+    Resumed,
     /// Speech was stopped or barged in on.
     Interrupted,
     /// A failure to show on the strip (F13, F16 texts, see [`super::status`]).
@@ -98,6 +104,8 @@ pub struct VoiceStrip {
     on: bool,
     /// The mic is muted (VM-97); the phase below is kept under it.
     muted: bool,
+    /// The talk key is down: the mic is open whatever the mute says.
+    talking: bool,
     /// Nothing the user says is heard: the mic or the transcription is down.
     deaf: bool,
     /// The phase while on and not muted: Listening, Heard, Thinking, Speaking or Interrupted.
@@ -140,6 +148,8 @@ struct Answer {
     interrupted: bool,
     /// The sentence playing now, if the host told its length.
     pace: Option<Pace>,
+    /// When it was held (see [`SpeechEvent::Paused`]).
+    paused: Option<Instant>,
 }
 
 /// A sentence in playback: when it started, how long its audio is and which words it covers.
@@ -169,10 +179,15 @@ impl VoiceStrip {
         self.on
     }
 
-    /// Whether the mic is muted.
+    /// Whether the mic is muted, and not opened by the talk key.
     #[must_use]
     pub fn muted(&self) -> bool {
-        self.muted
+        self.muted && !self.talking
+    }
+
+    /// The talk key went down or up.
+    pub fn set_talking(&mut self, talking: bool) {
+        self.talking = talking;
     }
 
     /// Whether nothing the user says is heard, because the mic or the transcription is down.
@@ -313,6 +328,10 @@ impl VoiceStrip {
                 self.answer.open = true;
                 self.answer.words.extend(text.split_whitespace().map(str::to_owned));
             }
+            SpeechEvent::Unsaid(words) => {
+                let left = self.answer.words.len().saturating_sub(words);
+                self.answer.words.truncate(left);
+            }
             SpeechEvent::SentenceStart { words, ms, ends } => {
                 if !self.answer.interrupted && ms > 0 {
                     self.answer.pace = Some(Pace {
@@ -338,10 +357,22 @@ impl VoiceStrip {
                     self.phase = Some(VoiceState::Listening);
                 }
             }
+            SpeechEvent::Paused => {
+                // The highlight waits with the sound.
+                self.answer.paused = self.answer.pace.is_some().then_some(now);
+                self.phase = Some(VoiceState::Listening);
+            }
+            SpeechEvent::Resumed => {
+                if let (Some(pace), Some(since)) = (self.answer.pace.as_mut(), self.answer.paused.take()) {
+                    pace.start += now.saturating_duration_since(since);
+                }
+                self.phase = Some(VoiceState::Speaking);
+            }
             SpeechEvent::Interrupted => {
                 // The words said so far stay said; the rest is cut.
                 self.answer.spoken = self.spoken_at(now);
                 self.answer.pace = None;
+                self.answer.paused = None;
                 self.filler = None;
                 self.phase = Some(VoiceState::Interrupted);
                 if self.answer.open {
@@ -357,7 +388,7 @@ impl VoiceStrip {
     pub fn state(&self) -> VoiceState {
         if !self.on {
             VoiceState::Off
-        } else if self.muted {
+        } else if self.muted() {
             VoiceState::Muted
         } else {
             self.turn()
@@ -460,6 +491,7 @@ impl VoiceStrip {
     #[must_use]
     pub fn spoken_at(&self, now: Instant) -> usize {
         let a = &self.answer;
+        let now = a.paused.unwrap_or(now);
         let Some(pace) = a.pace.as_ref().filter(|_| !a.interrupted) else {
             return a.spoken;
         };
@@ -495,10 +527,17 @@ impl VoiceStrip {
         a.spoken.max(pace.from + done)
     }
 
+    /// Whether a reply is being read out: a sentence of it plays, or waits for what the user says over it.
+    #[must_use]
+    pub fn is_reading(&self) -> bool {
+        let speaking = self.phase == Some(VoiceState::Speaking) && self.filler.is_none();
+        self.on && !self.answer.interrupted && (speaking || self.answer.pace.is_some())
+    }
+
     /// Whether a sentence is playing with a known pace: the panel then wakes up often to move the highlight.
     #[must_use]
     pub fn is_pacing(&self) -> bool {
-        self.answer.pace.is_some() && !self.answer.interrupted
+        self.answer.pace.is_some() && self.answer.paused.is_none() && !self.answer.interrupted
     }
 
     /// The last answer's words with their shades, then the mark when it was interrupted with an unspoken rest.

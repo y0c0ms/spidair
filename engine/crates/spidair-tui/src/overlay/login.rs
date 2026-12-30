@@ -133,6 +133,7 @@ impl LoginPanel {
             owner: theme.fg(Token::MdLink),
             border: theme.fg(Token::BorderAccent),
             muted: theme.fg(Token::Muted),
+            no_counts: true,
         }
     }
 
@@ -257,6 +258,14 @@ mod tests {
             press(panel, KeyCode::Down);
         }
         assert_eq!(cursor(panel).0, label);
+    }
+
+    #[test]
+    fn its_height_is_that_of_what_it_draws() {
+        let mut panel = LoginPanel::new(&[], &[]);
+        let drawn = panel.lines(80, &LoginPanel::options(&Theme::default())).len();
+        assert!(drawn > 10, "{drawn}");
+        assert_eq!(usize::from(panel.height(80)), drawn);
     }
 
     #[test]

@@ -101,8 +101,12 @@ pub struct FrameInput {
     pub cwd_label: String,
     /// Git branch, `None` outside a repository.
     pub branch: Option<String>,
-    /// Untracked file count of the branch.
-    pub dirty: usize,
+    /// Files changed in the worktree (modified, renamed or conflicted).
+    pub changed: usize,
+    /// New files (untracked or staged-new).
+    pub added: usize,
+    /// Files deleted.
+    pub deleted: usize,
     /// The live run, present only while the agent works.
     pub working: Option<Working>,
     /// Duration of the last finished answer, shown frozen until the next run starts.
@@ -150,6 +154,8 @@ pub struct FrameInput {
     /// The prompt is the feedback box of a plan's comment: the top border ends with [`FEEDBACK_HINT`], and the prompt
     /// has the keys (no owner).
     pub feedback: bool,
+    /// The prompt is a command the user runs themselves (`!command`): `Some(true)` when the model is not told of it (`!!`).
+    pub shell: Option<bool>,
     /// Provider usage text (the host's `footer_text`), a bottom border item. Not in Node's frame: shown only when set.
     pub usage: Option<String>,
     /// Note while the agent waits for a usage reset, a top border item after the state. Not in Node's frame: shown
@@ -192,6 +198,25 @@ pub const STOP_HINT: Hint = Hint {
 /// Shown while the prompt is a plan's feedback box: Enter sends it, Esc goes back to the plan's choice.
 pub const FEEDBACK_HINT: Hint = Hint {
     text: " feedback for the model · enter sends · esc back ",
+    warning: false,
+    dim: false,
+};
+/// Shown while the prompt is a command of the user's own (`!command`): Enter runs it. It names the form that keeps the output
+/// to the user.
+pub const SHELL_HINT: Hint = Hint {
+    text: " enter runs it here · !! hides it from the model ",
+    warning: false,
+    dim: false,
+};
+/// In place of [`SHELL_HINT`] for `!!command`.
+pub const SHELL_HIDDEN_HINT: Hint = Hint {
+    text: " enter runs it here · not sent to the model ",
+    warning: false,
+    dim: false,
+};
+/// In place of both on a frame too narrow for them.
+pub const SHELL_SHORT_HINT: Hint = Hint {
+    text: " enter runs it here ",
     warning: false,
     dim: false,
 };
@@ -258,6 +283,13 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
         Some(BROWSER_HINT)
     } else if input.keys_owner.is_some() {
         Some(ESC_HINT)
+    } else if let Some(hidden) = input.shell {
+        let full = if hidden { SHELL_HIDDEN_HINT } else { SHELL_HINT };
+        Some(if hint_fits(&full, width) {
+            full
+        } else {
+            SHELL_SHORT_HINT
+        })
     } else if input.scrolled_up {
         Some(SCROLL_HINT)
     } else {

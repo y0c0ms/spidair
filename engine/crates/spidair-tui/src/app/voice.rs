@@ -8,8 +8,8 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use super::App;
 use super::prompt::LOCAL_PROVIDERS;
+use super::{App, AppCommand};
 use crate::boot::glyph::GlyphTier;
 use crate::theme::Theme;
 use crate::voice::Speed;
@@ -32,6 +32,10 @@ pub(super) struct VoiceUi {
     pub(super) configured: bool,
     /// The second and the word of the reply the last frame showed.
     shown: Option<(u64, usize)>,
+    /// Hold to speak: the recording and its sign.
+    pub(super) hold: crate::voice::hold::Hold,
+    /// Hold to speak can work here: its button shows.
+    pub(super) hold_ready: bool,
     /// The command the last key or click asked of the host (taken by the caller at once, see `take_voice_command`).
     pub(super) outbox: Option<VoiceCommand>,
 }
@@ -107,7 +111,10 @@ impl App {
                 glyphs: render::PanelGlyphs::of(self.glyph_tier),
                 now: self.draw_clock.unwrap_or_else(Instant::now),
             };
-            render::panel_rows(view, &self.theme, width, height)
+            // The sign of hold to speak has two rows: the status line's, and one more.
+            render::panel_rows(view, &self.theme, width, height) + u16::from(self.voice.hold.shows())
+        } else if self.voice.hold.shows() {
+            crate::voice::hold_render::ROWS
         } else if self.voice.strip.has_notice() {
             NOTICE_ROWS
         } else {
@@ -224,6 +231,16 @@ impl App {
         self.voice.outbox = Some(VoiceCommand::Mute(muted));
     }
 
+    /// Esc while a reply is read out: one press ends the reading, and does nothing else (operator, 2026-12-28).
+    pub(super) fn end_reading(&mut self, now: Instant) -> Option<AppCommand> {
+        if !self.voice.strip.is_reading() {
+            return None;
+        }
+        self.last_escape = None;
+        self.voice_stop(now);
+        self.take_voice_command().map(AppCommand::Voice)
+    }
+
     /// Stop speaking: the strip shows "Interrupted", and the host drops the rest of the answer.
     fn voice_stop(&mut self, now: Instant) {
         self.voice_event(SpeechEvent::Interrupted, now);
@@ -240,6 +257,7 @@ impl App {
             return false;
         };
         match hit {
+            Hit::Hold => return false,
             Hit::Round => self.voice_toggle(now),
             Hit::Mute => self.voice_mute(now),
             Hit::Stop => self.voice_stop(now),
@@ -261,9 +279,10 @@ mod tests {
     use crossterm::event::KeyModifiers;
 
     use super::*;
-    use crate::app::{AppCommand, UiRequest};
+    use crate::app::UiRequest;
     use crate::commands::CommandData;
     use crate::overlay::{ModelPanel, Overlay};
+    use crate::voice::VoiceState;
     use crate::voice::status::remote_note_text;
 
     /// A state the test sets up on the app.
@@ -407,6 +426,50 @@ mod tests {
         app.voice_event(SpeechEvent::Speed(Speed::spoken(115)), t0);
         let screen = screen_text(&mut app, 100, 30);
         assert!(screen.contains("[1.15x]"), "{screen}");
+    }
+
+    /// A reply may be read out for minutes (operator, 2026-12-28): one Esc ends that, and the next ones do what they did.
+    #[test]
+    fn esc_ends_the_reading_of_a_reply_and_nothing_else() {
+        let t0 = Instant::now();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let stop = Some(AppCommand::Voice(VoiceCommand::Stop));
+        for (running, after) in [(true, Some(AppCommand::InterruptTools)), (false, None)] {
+            let mut app = drawn_app(t0, true, 100, 30);
+            app.running = running;
+            for event in [
+                SpeechEvent::NewAnswer,
+                SpeechEvent::Produced("one two three".into()),
+                SpeechEvent::Speaking,
+            ] {
+                app.voice_event(event, t0);
+            }
+            app.editor.set_text("a draft");
+            assert_eq!(app.handle_key(esc, t0), stop, "with a draft in the prompt too");
+            assert_eq!(app.editor.text(), "a draft");
+            assert_eq!(app.voice().state(), VoiceState::Interrupted);
+            app.editor.set_text("");
+            assert_eq!(app.handle_key(esc, t0), after, "running: {running}");
+        }
+    }
+
+    /// The Esc that leaves the side column is the column's: the reading ends with the next one.
+    #[test]
+    fn an_esc_that_gives_the_prompt_the_keys_back_leaves_the_reading_alone() {
+        let t0 = Instant::now();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut app = drawn_app(t0, true, 140, 30);
+        for event in [
+            SpeechEvent::NewAnswer,
+            SpeechEvent::Produced("one two three".into()),
+            SpeechEvent::Speaking,
+        ] {
+            app.voice_event(event, t0);
+        }
+        app.side.set_focused(true);
+        assert_eq!(app.handle_key(esc, t0), None);
+        assert_eq!(app.voice().state(), VoiceState::Speaking);
+        assert_eq!(app.handle_key(esc, t0), Some(AppCommand::Voice(VoiceCommand::Stop)));
     }
 
     /// Enter picked a speed in a picker nobody saw, and the prompt was not sent.

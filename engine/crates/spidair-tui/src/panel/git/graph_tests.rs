@@ -589,7 +589,9 @@ fn a_tick_keeps_the_picture_it_drew() {
         String::from_utf8_lossy(&view.take_graph_image_write().unwrap_or_default()).into_owned()
     };
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    assert!(!view.shows_picture());
     until_transmitted(|| frame(&mut view));
+    assert!(view.shows_picture());
     let key = view.graph_image_key;
 
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
@@ -603,6 +605,8 @@ fn a_tick_keeps_the_picture_it_drew() {
         after_tick.contains("a=p,"),
         "the picture is still placed after a tick: {after_tick}"
     );
+    view.hide_graph_image();
+    assert!(!view.shows_picture());
 }
 
 #[test]
@@ -867,8 +871,8 @@ fn the_changes_and_the_graph_are_exclusive_modes() {
     let mut view = view_with_graph();
     let changes = screen(&render_at(&mut view, 60, 30));
     assert!(
-        changes.contains("CHANGES ·"),
-        "the changes mode is labelled:\n{changes}"
+        changes.contains("5 files changed"),
+        "the changes mode says the state:\n{changes}"
     );
     assert!(
         changes.contains(&view.message_status()),
@@ -881,7 +885,7 @@ fn the_changes_and_the_graph_are_exclusive_modes() {
     assert!(graph.contains("GRAPH all"), "the graph mode is labelled:\n{graph}");
     assert!(graph.contains("merge feat"), "with its commits:\n{graph}");
     assert!(
-        !graph.contains("CHANGES ·") && !graph.contains("STAGED"),
+        !graph.contains("5 files changed") && !graph.contains("STAGED"),
         "no changes:\n{graph}"
     );
     assert!(!graph.contains(&view.message_status()), "no commit box:\n{graph}");
@@ -891,7 +895,7 @@ fn the_changes_and_the_graph_are_exclusive_modes() {
         "one key line, in the body:\n{graph}"
     );
     assert_eq!(
-        changes.matches("space stage").count(),
+        changes.matches("b branches · g history").count(),
         1,
         "one key line, in the body:\n{changes}"
     );

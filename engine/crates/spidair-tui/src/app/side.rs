@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use spidair_subagents::RunNode;
 use spidair_todo::TodoState;
 use spidair_types::ContentBlock;
@@ -30,7 +30,6 @@ use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::live_browser::LiveBrowser;
-use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{MouseOutcome, SidePanel, SideView, SlashRoute};
@@ -61,8 +60,8 @@ pub(super) enum SideMouse {
     Ended(AppCommand),
 }
 
-/// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Notes, Todo, Jobs,
-/// Board, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
+/// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Todo, Jobs,
+/// Board, Settings. The Files and Git views have no repository or folder until [`App::with_session_cwd`]. Jobs
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
 /// [`App::with_panel_settings`]).
@@ -72,7 +71,6 @@ pub(super) fn side_panel(keys: Keyboard) -> SidePanel {
         Box::new(DiagramsView::with_config(ViewerConfig::default())),
         Box::new(FilesView::new(PathBuf::new(), Baseline::default())),
         Box::new(GitView::new()),
-        Box::new(NotesView::new()),
         Box::new(TodoView::default()),
         Box::new(JobsView::new()),
         Box::new(BoardView::new()),
@@ -166,11 +164,13 @@ impl App {
         let collapsed = self.side.toggle_collapsed();
         self.dirty = true;
         if collapsed {
-            self.widgets.notify(
-                "Side panel hidden: click an icon or alt+\\ to bring it back",
-                Level::Info,
-                now,
-            );
+            let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
+            let said = if browser && self.side.current_id() == Some("browser") {
+                "The browser goes on: alt+\\ shows it, shift+f6 closes it"
+            } else {
+                "Side panel hidden: click an icon or alt+\\ to bring it back"
+            };
+            self.widgets.notify(said, Level::Info, now);
         } else {
             if self.side.current_id() == Some("files") {
                 self.refresh_files();
@@ -194,7 +194,7 @@ impl App {
     }
 
     /// The session's folder: the Files tab lists the changes made in it since this call (the baseline is captured
-    /// here), the Git tab reads the repository it sits in, and the Notes tab its `.spidair/notes/` folder. Outside a git
+    /// here) and the Git tab reads the repository it sits in. Outside a git
     /// repository the Files tab lists the files edit and write calls changed (see [`App::with_edit_baselines`]).
     #[must_use]
     pub fn with_session_cwd(self, cwd: PathBuf) -> Self {
@@ -241,10 +241,6 @@ impl App {
         if let Some(files) = self.side.view_mut::<FilesView>() {
             *files = view;
             files.set_icon_mode(icons);
-        }
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_cwd(cwd.clone());
-            notes.set_icon_mode(icons);
         }
         if let Some(board) = self.side.view_mut::<BoardView>() {
             board.set_cwd(cwd.clone());
@@ -358,7 +354,7 @@ impl App {
     }
 
     /// Whether the side column has something to show: a run, an opened diagram or a mermaid fence being drawn, a shown
-    /// browser stream, a changed file, the Files, Git or Notes tab (content the operator asked for by selecting it), the
+    /// browser stream, a changed file, the Files or Git tab or the reminders (content the operator asked for by selecting it), the
     /// panel holding the keys (a click on a tab, `alt+1`..`alt+9`) — a column that takes keys must be on screen, or what
     /// the operator types goes nowhere they can see — or the operator having asked for the column (see
     /// [`SidePanel::asked`]: a tab key or a click keeps it on screen, its empty state included, until it is collapsed).
@@ -377,7 +373,10 @@ impl App {
         let browser = self.side.current_id() == Some("browser")
             && self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::is_running);
         let files = self.side.view::<FilesView>().is_some_and(|f| f.count() > 0);
-        let content_tab = matches!(self.side.current_id(), Some("files" | "git" | "notes"));
+        let content_tab = matches!(self.side.current_id(), Some("files" | "git"))
+            // The reminders are content too; a Todo tab without their file has nothing of its own.
+            || (self.side.current_id() == Some("todo")
+                && self.side.view::<TodoView>().is_some_and(TodoView::has_reminders));
         agents || jobs || diagrams || browser || files || content_tab || self.side.focused() || self.side.asked()
     }
 
@@ -394,16 +393,21 @@ impl App {
         let available = self.side.view_ids();
         match super::view_names::resolve_view(name, &available) {
             Ok(id) => {
-                self.side.set_collapsed(false);
                 self.select_view(id);
+                let shown = self.side.expand_for_view();
                 self.dirty = true;
-                format!("Opened {}.", super::view_names::display_name(id))
+                let name = super::view_names::display_name(id);
+                if shown {
+                    format!("Opened {name}.")
+                } else {
+                    format!("{name} is selected on the side rail: the screen is too narrow to show it beside the chat.")
+                }
             }
             Err(message) => message,
         }
     }
 
-    /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for Notes).
+    /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for the reminders).
     pub(super) fn open_settings_tab(&mut self) {
         self.side.set_collapsed(false);
         self.select_view("settings");
@@ -693,9 +697,9 @@ impl App {
     }
 
     /// Advances the side panel to `now`: a diagram the cache rendered for the first time opens in the Diagrams view,
-    /// and the Agents, Git, Notes and Files views and the panel move on. Each view's name with whether the screen must be
+    /// and the Agents, Git and Files views and the panel move on. Each view's name with whether the screen must be
     /// drawn again for it.
-    pub(super) fn tick_side(&mut self, now: Instant) -> [(&'static str, bool); 8] {
+    pub(super) fn tick_side(&mut self, now: Instant) -> [(&'static str, bool); 7] {
         let mut opened = false;
         for id in viewer::take_new() {
             if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
@@ -719,12 +723,7 @@ impl App {
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
-        let notes_shown = self.view_shown("notes");
         let files_shown = self.view_shown("files");
-        let notes = self
-            .side
-            .view_mut::<NotesView>()
-            .is_some_and(|n| n.tick(now, notes_shown));
         // Files takes its workers' results here too, so a listing that lands while the column is collapsed (or on
         // another tab) ends the loading shimmer under its rail icon without a click.
         let files = self
@@ -741,7 +740,6 @@ impl App {
             ("jobs", jobs),
             ("views", views),
             ("git", git),
-            ("notes", notes),
             ("files", files),
             ("side-panel", panel),
         ]
@@ -762,9 +760,9 @@ impl App {
         self.shown_tab() == Some(id)
     }
 
-    /// Each side view's next deadline with its name (see [`App::next_wake`]): the Agents, Git, Notes and Files views' next
+    /// Each side view's next deadline with its name (see [`App::next_wake`]): the Agents, Git and Files views' next
     /// step or the panel's, or now when a diagram the transcript drew since the last tick waits to open its tab.
-    pub(super) fn side_deadlines(&self, now: Instant) -> [(&'static str, Option<Instant>); 7] {
+    pub(super) fn side_deadlines(&self, now: Instant) -> [(&'static str, Option<Instant>); 6] {
         if viewer::has_new() {
             return [
                 ("diagrams", Some(now)),
@@ -772,7 +770,6 @@ impl App {
                 ("jobs", None),
                 ("views", None),
                 ("git", None),
-                ("notes", None),
                 ("files", None),
             ];
         }
@@ -789,10 +786,6 @@ impl App {
             .side
             .view::<GitView>()
             .and_then(|g| g.next_deadline(now, self.view_shown("git")));
-        let notes = self
-            .side
-            .view::<NotesView>()
-            .and_then(|n| n.next_deadline(now, self.view_shown("notes")));
         let files = self
             .side
             .view::<FilesView>()
@@ -802,7 +795,6 @@ impl App {
             ("jobs", jobs),
             ("views", views),
             ("git", git),
-            ("notes", notes),
             ("files", files),
             ("side-panel", self.side.next_deadline(now)),
         ]
@@ -845,10 +837,6 @@ impl App {
             return false;
         }
         let before = self.side.current_id();
-        let unsaved: Vec<_> = self.edit.unsaved().map(Path::to_path_buf).collect();
-        if let Some(notes) = self.side.view_mut::<NotesView>() {
-            notes.set_unsaved(unsaved);
-        }
         let used = self.side.handle_key(key);
         self.after_view_change(before);
         self.save_side_layout();
@@ -862,6 +850,14 @@ impl App {
         if let Some(request) = self.side.take_request() {
             self.apply_view_request(request, now);
         }
+    }
+
+    /// A left press while a view's box is on the screen (the Git tab's push box): it lies over the chat too, so the press is
+    /// the box's wherever it lands. True when there was a box.
+    pub(super) fn side_box_mouse(&mut self, m: MouseEvent) -> bool {
+        self.side_area.width > 0
+            && m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.side.overlay_click(Position::new(m.column, m.row))
     }
 
     /// A mouse event on the side column (drawn last frame). [`SideMouse::Ignored`] when the column does not take it:
@@ -881,6 +877,7 @@ impl App {
             && crate::panel::side::divider_at(m.column, area);
         if !on_column && !on_divider && m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.side.set_focused(false);
+            self.side.press_at(None);
         }
         if self.side.shows_rail() {
             let outcome = self.rail_mouse(m, on_column);
@@ -888,6 +885,9 @@ impl App {
             return outcome;
         }
         if let Some(outcome) = self.view_drag_mouse(m, on_column, now) {
+            return outcome;
+        }
+        if let Some(outcome) = self.side_body_mouse(m, area, on_column, on_divider, now) {
             return outcome;
         }
         match m.kind {
@@ -923,12 +923,6 @@ impl App {
                 }
                 SideMouse::Ended(AppCommand::SetPanelWidth(self.side.width_pct()))
             }
-            // A press in the body with no drag is a click: the view gets it on the release (the text selection ends
-            // there, see `select_release`), and the column takes the keys (see [`App::side_body_click`]).
-            MouseEventKind::Up(MouseButton::Left) if on_column && m.row > area.y && self.panel_click() => {
-                self.side_body_click(m, now);
-                SideMouse::Ignored
-            }
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
@@ -942,6 +936,39 @@ impl App {
                 SideMouse::Used
             }
             _ => SideMouse::Ignored,
+        }
+    }
+
+    /// The body's press feedback and click: a left press lights what is under it until the button goes up (the
+    /// Settings tab, as path links do), a drag or a release clears it, and a release on the same cell is the click the
+    /// view gets (see [`App::side_body_click`]). Returns `Some` when the event is the body's and is to stop here.
+    fn side_body_mouse(
+        &mut self,
+        m: MouseEvent,
+        area: Rect,
+        on_column: bool,
+        on_divider: bool,
+        now: Instant,
+    ) -> Option<SideMouse> {
+        let on_body = on_column && !on_divider && m.row > area.y;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_body => {
+                self.side.press_at(Some(Position::new(m.column, m.row)));
+                Some(SideMouse::Ignored)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.side.press_at(None);
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.side.press_at(None);
+                if on_body && self.panel_click() {
+                    self.side_body_click(m, now);
+                    return Some(SideMouse::Ignored);
+                }
+                None
+            }
+            _ => None,
         }
     }
 

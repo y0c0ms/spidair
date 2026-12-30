@@ -103,7 +103,7 @@ impl Shared {
     /// Asks the program to stop: stdin closes, then its tree is killed after the grace period.
     pub(super) fn request_stop(&self) {
         lock(&self.tables).stopping = true;
-        let _ = self.stop.send(true);
+        self.stop.send_replace(true);
     }
 
     /// Resolves when the program has exited and its tables are cleared.
@@ -225,7 +225,7 @@ impl Shared {
             t.streams.clear();
             t.login_ui = None;
         }
-        let _ = self.closed.send(true);
+        self.closed.send_replace(true);
     }
 
     /// Stops the program when nothing was in flight for `idle`. Returns the time to wait before checking again.
@@ -235,14 +235,19 @@ impl Shared {
             return None;
         }
         let busy = !t.pending.is_empty() || !t.streams.is_empty();
+        if busy {
+            // A request or stream in flight is never idle, whatever the timeout says (a timeout of 0 stops the program
+            // as soon as nothing is in flight, never during its own request); asked again soon.
+            return Some(idle.max(Duration::from_millis(50)));
+        }
         let left = match t.last {
-            Some(last) if !busy => idle.saturating_sub(last.elapsed()),
-            _ => idle,
+            Some(last) => idle.saturating_sub(last.elapsed()),
+            None => idle,
         };
         if left.is_zero() {
             t.stopping = true;
             drop(t);
-            let _ = self.stop.send(true);
+            self.stop.send_replace(true);
             return None;
         }
         Some(left)
@@ -360,13 +365,17 @@ async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr) {
     }
 }
 
-/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 (a
-/// message in the system's code page) become replacement characters: `AsyncBufReadExt::lines` fails on them, which ended the
-/// reading for good while the program ran on.
+/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 are
+/// a message in the system's code page: `AsyncBufReadExt::lines` fails on them, which ended the reading for good while the
+/// program ran on.
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = Vec::new();
     let read = reader.read_until(b'\n', &mut line).await.ok()?;
-    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
+    (read > 0).then(|| {
+        spidair_proctree::output::decode(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+    })
 }
 
 fn dispatch(shared: &Arc<Shared>, line: &str) {

@@ -68,12 +68,23 @@ pub(super) fn builtin_providers() -> Vec<String> {
 impl Registry {
     pub(super) fn load(models_json: &Path, store_json: &Path) -> Result<Self> {
         let config = match spidair_types::open_shared(models_json).and_then(std::io::read_to_string) {
-            Ok(text) => ModelsConfig::parse(text.trim_start_matches('\u{feff}'))?,
+            Ok(text) => ModelsConfig::parse(text.trim_start_matches('\u{feff}'))
+                .map_err(|e| spidair_types::Error::Config(format!("{}: {e}", models_json.display())))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => ModelsConfig::default(),
             Err(e) => return Err(e.into()),
         };
         let store: serde_json::Map<String, Value> = match std::fs::read_to_string(store_json) {
-            Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))?,
+            Ok(text) => match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+                Ok(store) => store,
+                Err(e) => {
+                    // The stored catalogue is only a cache: a cut file is a notice, not a start that fails.
+                    spidair_types::startup_notice(&format!(
+                        "ignoring the model catalogue cache {}: {e}",
+                        store_json.display()
+                    ));
+                    serde_json::Map::new()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
             Err(e) => return Err(e.into()),
         };
@@ -289,7 +300,9 @@ fn compose(name: &str, mut models: Vec<Model>, config: Option<&ProviderConfig>) 
     models
         .into_iter()
         .map(|m| match config.model_overrides.get(&m.id) {
-            Some(o) => apply_override(m, o),
+            Some(o) => apply_override(m.clone(), o).map_err(|e| {
+                spidair_types::Error::Config(format!("{}: provider {name} model {}: {e}", crate::MODELS_JSON, m.id))
+            }),
             None => Ok(m),
         })
         .collect()

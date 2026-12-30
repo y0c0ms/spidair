@@ -48,6 +48,9 @@ impl Output for RpcOutput {
     }
 }
 
+/// Told the id of the session that took the place of the old one.
+pub(crate) type SessionSwitched = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Serves the model catalogue and builds the provider of a model with its credentials (see `spidair_rpc::Host`).
 pub(crate) struct RpcHost {
     config: Arc<Config>,
@@ -74,8 +77,8 @@ pub(crate) struct RpcHost {
     cache: Mutex<CacheOptions>,
     /// The run's budget, which the `budget` command sets (see `wiring::BudgetLink::set_parent_left`); `None` refuses it.
     budget: Option<BudgetLink>,
-    /// Told that a new session took the place of the old one (see `rpc_mode`).
-    switched: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Told that a new session took the place of the old one (see `rpc_mode`), with its id.
+    switched: Option<SessionSwitched>,
 }
 
 impl RpcHost {
@@ -145,8 +148,8 @@ impl RpcHost {
         self
     }
 
-    /// The same host, calling `switched` once a new session is in place.
-    pub(crate) fn with_session_switched(mut self, switched: Arc<dyn Fn() + Send + Sync>) -> Self {
+    /// The same host, calling `switched` once a new session is in place, with its id.
+    pub(crate) fn with_session_switched(mut self, switched: SessionSwitched) -> Self {
         self.switched = Some(switched);
         self
     }
@@ -231,7 +234,7 @@ impl spidair_rpc::Host for RpcHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone_from(&self.brief_cwd);
             if let Some(switched) = &self.switched {
-                switched();
+                switched(&identity.id);
             }
             Ok(ServeInfo {
                 session_id: identity.id,
@@ -289,6 +292,16 @@ impl spidair_rpc::Host for RpcHost {
         let changed = cache.long_retention != Some(long);
         cache.long_retention = Some(long);
         changed
+    }
+
+    fn expect_rewrite(&self) {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.stats.forget_previous();
+    }
+
+    fn rewind_cache(&self, kept: &[Message]) {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.stats.rewind_to(kept);
     }
 
     fn provider_for(&self, model: &Model) -> Result<Arc<dyn Provider>, String> {

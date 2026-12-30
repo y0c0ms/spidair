@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::cache::CacheBust;
 
@@ -74,6 +75,16 @@ impl Fingerprint {
     /// The estimated tokens of the whole request (Node's `estimateOf`).
     pub(crate) fn estimate(&self) -> u64 {
         self.components.iter().map(Component::tokens).sum()
+    }
+
+    /// SHA-256 of the leading components (settings, tools, system prompt, thinking): what a cache mark is written under.
+    pub(crate) fn leading_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        for c in self.components.iter().take_while(|c| c.kind != Kind::Message) {
+            h.update(c.text.as_bytes());
+            h.update([0]);
+        }
+        h.finalize().into()
     }
 }
 

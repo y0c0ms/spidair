@@ -10,7 +10,7 @@ use spidair_boot::glyph::{GlyphMode, GlyphTier, tier_glyph};
 use spidair_boot::pose::pose_at;
 use spidair_boot::scene::paint_with;
 use spidair_boot::welcome_data::{
-    self, Recent, TodoItem, UsageSlot, WelcomeProvider, WelcomeSession, WelcomeTodo, WelcomeUsage,
+    self, Access, Activity, DayUse, Recent, UsageSlot, WelcomeProvider, WelcomeSession, WelcomeUsage,
 };
 use spidair_testkit::repertoire::in_repertoire;
 use spidair_theme::Theme;
@@ -59,7 +59,7 @@ fn text(buf: &Buffer) -> String {
         .join("\n")
 }
 
-/// A welcome with a todo list (one item in progress, one pending) and a usage window, so every section draws.
+/// A welcome with ten days of use and a usage window, so every section draws.
 fn realistic() -> Recent {
     Recent {
         sessions: vec![WelcomeSession {
@@ -69,19 +69,19 @@ fn realistic() -> Recent {
             model: Some("claude-opus-4-1".into()),
             mtime_ms: 1,
         }],
-        todo: Some(WelcomeTodo {
-            done: 1,
-            total: 3,
-            open: vec![
-                TodoItem {
-                    text: "wire the welcome into the app".into(),
-                    in_progress: true,
-                },
-                TodoItem {
-                    text: "snapshot review".into(),
-                    in_progress: false,
-                },
+        activity: Some(Activity {
+            first_day: 20_000,
+            today: 20_009,
+            days: vec![
+                DayUse {
+                    answers: 12,
+                    sessions: 1,
+                    runs: 0,
+                    cost_usd: 0.4
+                };
+                10
             ],
+            counting: false,
         }),
         extensions: 3,
         context_files: 2,
@@ -89,6 +89,7 @@ fn realistic() -> Recent {
             fetched_at_ms: None,
             providers: vec![WelcomeProvider {
                 label: "Anthropic".into(),
+                access: Access::SignedIn,
                 slots: [
                     Some(UsageSlot {
                         pct: 40.0,
@@ -139,7 +140,7 @@ fn the_welcome_starts_at_column_zero_without_art() {
     );
 }
 
-/// The whole unicode-tier welcome, with its todo marks, usage bar and session list: every character is in the console
+/// The whole unicode-tier welcome, with its graph, usage bar and session list: every character is in the console
 /// repertoire.
 #[test]
 fn unicode_welcome_uses_only_the_console_repertoire() {
@@ -149,13 +150,8 @@ fn unicode_welcome_uses_only_the_console_repertoire() {
     first.input_seen();
     let screen = welcome(&first);
     assert!(
-        text(&screen).contains("wire the welcome"),
-        "the todo list is drawn:\n{}",
-        text(&screen)
-    );
-    assert!(
-        text(&screen).contains("» "),
-        "the in-progress mark is drawn:\n{}",
+        text(&screen).contains("Activity") && text(&screen).contains("Anthropic"),
+        "the graph and the providers are drawn:\n{}",
         text(&screen)
     );
     for ch in all_chars(&screen) {
@@ -167,7 +163,7 @@ fn unicode_welcome_uses_only_the_console_repertoire() {
     }
 }
 
-/// The ascii-tier welcome with the same realistic screen (todo list, usage bar, sessions): every character is ASCII, and
+/// The ascii-tier welcome with the same realistic screen (graph, usage bar, sessions): every character is ASCII, and
 /// the rules, bars and dots of the unicode tier are drawn with ASCII of the same width.
 #[test]
 fn ascii_welcome_is_pure_ascii() {
@@ -177,8 +173,8 @@ fn ascii_welcome_is_pure_ascii() {
     first.input_seen();
     let screen = welcome(&first);
     assert!(
-        text(&screen).contains("wire the welcome"),
-        "the todo list is drawn:\n{}",
+        text(&screen).contains("Activity") && text(&screen).contains("Anthropic"),
+        "the graph and the providers are drawn:\n{}",
         text(&screen)
     );
     for ch in all_chars(&screen) {

@@ -17,15 +17,18 @@ use std::time::Instant;
 
 /// `pactl` over files: the sinks and the default the test writes, the module it loads, and the events the test appends.
 const PACTL: &str = r#"#!/bin/sh
+pw_runs() { pid=$(cat "$FAKE/pw-cli.pid" 2>/dev/null); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 if [ -f "$FAKE/server_down" ] || [ -f "$FAKE/no_pactl" ]; then echo "$*" >> "$FAKE/asked"; exit 1; fi
 case "$*" in
   "-f json list sinks") cat "$FAKE/sinks.json" ;;
-  "list short sources") printf '1\tmic\n'; if [ -f "$FAKE/ec_source" ]; then printf '2\t%s\n' "$(cat "$FAKE/ec_source")"; fi ;;
+  "list short sources") printf '1\tmic\n'; if [ -f "$FAKE/ec_source" ]; then printf '2\t%s\n' "$(cat "$FAKE/ec_source")"; fi
+    if pw_runs; then printf '4\t%s\n' "$(cat "$FAKE/pw_source")"; fi ;;
   "list short sinks") if [ -f "$FAKE/ec_sink" ]; then printf '3\t%s\n' "$(cat "$FAKE/ec_sink")"; fi ;;
   "list short modules") printf '9\tmodule-echo-cancel\tsink_name=spidair_voice_ec_sink_999999999\n' ;;
   get-default-sink) cat "$FAKE/default_sink" ;;
   get-default-source) echo mic ;;
   load-module*)
+    if [ -f "$FAKE/no_ec" ]; then exit 1; fi
     for a in "$@"; do
       case "$a" in
         source_name=*) echo "${a#source_name=}" > "$FAKE/ec_source" ;;
@@ -38,12 +41,41 @@ case "$*" in
 esac
 "#;
 
+/// `pw-cli` with the canceller it loads, for as long as it runs.
+const PW_CLI: &str = r#"#!/bin/sh
+echo "pw-cli $*" >> "$FAKE/log"
+if [ -f "$FAKE/server_down" ] || [ -f "$FAKE/no_ec" ] || [ -f "$FAKE/no_pw" ]; then exit 1; fi
+printf '%s\n' "$*" | grep -o 'spidair_voice_ec_source_[0-9]*' | head -n 1 > "$FAKE/pw_source"
+echo $$ > "$FAKE/pw-cli.pid"
+exec cat > /dev/null
+"#;
+
 /// A capture that writes what the room says (`mic.raw`), then silence, at about the pace of a mic. It ends while the
 /// server is down.
 const PAREC: &str = r#"#!/bin/sh
+pw_runs() { pid=$(cat "$FAKE/pw-cli.pid" 2>/dev/null); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 echo "parec $*" >> "$FAKE/log"
 if [ -f "$FAKE/server_down" ]; then exit 1; fi
+# What is recorded beside the mic is silent, and not the one the tests stop.
+case "$*" in
+  *.monitor) exec sleep 1000 ;;
+  *--device=mic) if pw_runs; then exec sleep 1000; fi ;;
+esac
 echo $$ > "$FAKE/parec.pid"
+if [ -f "$FAKE/echo" ]; then
+  # The room: what the speaker plays now comes back while `loud` is there, and the user talks once `talk` is. The echo
+  # canceller's source holds only the user. It is the last frame played, not the next unread one: read in turn, a busy
+  # machine's echo fell further and further behind the reply, which no room does.
+  case "$*" in *spidair_voice_ec_source*) cancelled=1 ;; *) cancelled= ;; esac
+  exec 4< "$FAKE/mic.raw"
+  while :; do
+    if [ -f "$FAKE/talk" ]; then head -c 1024 <&4 > "$FAKE/frame"
+    elif [ -n "$cancelled" ] || [ ! -f "$FAKE/loud" ]; then : > "$FAKE/frame"
+    else tail -c 1024 "$FAKE/played" > "$FAKE/frame"; fi
+    if [ -s "$FAKE/frame" ]; then cat "$FAKE/frame" || exit 0; else head -c 1024 /dev/zero || exit 0; fi
+    sleep 0.03
+  done
+fi
 exec 3< "$FAKE/mic.raw"
 while :; do
   head -c 1024 <&3 > "$FAKE/frame"
@@ -57,6 +89,7 @@ const PAPLAY: &str = r#"#!/bin/sh
 echo "paplay $*" >> "$FAKE/log"
 if [ -f "$FAKE/paplay_fails" ] || [ -f "$FAKE/server_down" ]; then exit 1; fi
 echo $$ > "$FAKE/paplay.pid"
+if [ -f "$FAKE/echo" ]; then exec cat >> "$FAKE/played"; fi
 exec cat > /dev/null
 "#;
 
@@ -64,14 +97,19 @@ const SPEAKERS: &str =
     r#"{"name":"speakers","description":"Desk Speakers","properties":{"device.form_factor":"speaker"}}"#;
 const PHONES: &str = r#"{"name":"phones","description":"Head Set","properties":{"device.form_factor":"headset"}}"#;
 
-struct Fake {
+pub(super) struct Fake {
     dir: tempfile::TempDir,
 }
 
 impl Fake {
-    fn new(sinks: &[&str], default: &str) -> Self {
+    pub(super) fn new(sinks: &[&str], default: &str) -> Self {
         let dir = tempfile::tempdir().expect("a temp folder");
-        for (name, script) in [("pactl", PACTL), ("parec", PAREC), ("paplay", PAPLAY)] {
+        for (name, script) in [
+            ("pactl", PACTL),
+            ("pw-cli", PW_CLI),
+            ("parec", PAREC),
+            ("paplay", PAPLAY),
+        ] {
             let path = dir.path().join(name);
             std::fs::write(&path, script).expect("write a stand-in");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("make it runnable");
@@ -87,21 +125,21 @@ impl Fake {
         self.dir.path()
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub(super) fn file(&self, name: &str) -> PathBuf {
         self.path().join(name)
     }
 
-    fn write(&self, name: &str, text: &str) {
+    pub(super) fn write(&self, name: &str, text: &str) {
         std::fs::write(self.file(name), text).expect("write a stand-in's file");
     }
 
-    fn sinks(&self, sinks: &[&str], default: &str) {
+    pub(super) fn sinks(&self, sinks: &[&str], default: &str) {
         self.write("sinks.json", &format!("[{}]", sinks.join(",")));
         self.write("default_sink", default);
     }
 
     /// The server says a device changed.
-    fn changed(&self) {
+    pub(super) fn changed(&self) {
         let mut events = std::fs::OpenOptions::new()
             .append(true)
             .open(self.file("events"))
@@ -110,7 +148,7 @@ impl Fake {
     }
 
     /// What the room says from now on.
-    fn room(&self, parts: &[Vec<i16>]) {
+    pub(super) fn room(&self, parts: &[Vec<i16>]) {
         let bytes: Vec<u8> = concat(parts).iter().flat_map(|s| s.to_le_bytes()).collect();
         std::fs::write(self.file("mic.raw"), bytes).expect("write what the mic hears");
     }
@@ -156,7 +194,7 @@ impl Fake {
         std::fs::read_to_string(self.file("log")).unwrap_or_default()
     }
 
-    fn helper(&self) -> Rig {
+    pub(super) fn helper(&self) -> Rig {
         let path = format!("{}:/usr/bin:/bin", self.path().display());
         Rig::start_with_env(
             self.path(),
@@ -166,7 +204,7 @@ impl Fake {
 }
 
 /// The next event of kind `ev` that `wanted` accepts.
-fn wait(rig: &mut Rig, ev: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+pub(super) fn wait(rig: &mut Rig, ev: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + WAIT;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let Some(event) = rig.wait_for(ev, left) else { break };
@@ -177,7 +215,7 @@ fn wait(rig: &mut Rig, ev: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     panic!("no such {ev} event in time");
 }
 
-fn output_notice(rig: &mut Rig, detail: &str) {
+pub(super) fn output_notice(rig: &mut Rig, detail: &str) {
     wait(rig, "notice", |v| {
         v["kind"] == json!("output") && v["detail"] == json!(detail)
     });
@@ -185,17 +223,22 @@ fn output_notice(rig: &mut Rig, detail: &str) {
 
 /// A speech service that answers every sentence with a tone as long as its text needs.
 fn speech_service() -> String {
+    speech_service_with(|_, samples| vec![0x1010; samples])
+}
+
+/// A speech service that answers a sentence with the audio `voice` makes of its text and its length in samples.
+pub(super) fn speech_service_with(voice: fn(&str, usize) -> Vec<i16>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a port");
     let port = listener.local_addr().expect("the local address").port();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            std::thread::spawn(move || answer(stream));
+            std::thread::spawn(move || answer(stream, voice));
         }
     });
     format!("http://127.0.0.1:{port}")
 }
 
-fn answer(mut stream: TcpStream) {
+fn answer(mut stream: TcpStream, voice: fn(&str, usize) -> Vec<i16>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
     let body = loop {
@@ -221,12 +264,12 @@ fn answer(mut stream: TcpStream) {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
-    let chars = serde_json::from_str::<Value>(&body)
+    let text = serde_json::from_str::<Value>(&body)
         .ok()
-        .and_then(|v| v["input"].as_str().map(|t| t.chars().count()))
-        .unwrap_or(10);
+        .and_then(|v| v["input"].as_str().map(str::to_owned))
+        .unwrap_or_default();
     // 60 ms of 24 kHz audio a character.
-    let pcm = vec![0x10u8; chars * 1440 * 2];
+    let pcm = super::fixtures::pcm_bytes(&voice(&text, text.chars().count().max(1) * 1440));
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         pcm.len()
@@ -240,11 +283,75 @@ fn speak(rig: &mut Rig, generation: u64) {
     wait(rig, "played", |v| v["gen"] == json!(generation));
 }
 
+/// The canceller listens to all that the speakers play, and nothing is moved: speech goes to the device itself.
+#[test]
+fn speakers_get_a_canceller_for_what_every_program_plays() {
+    let fake = Fake::new(&[SPEAKERS, PHONES], "speakers");
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(&json!({"tts_url": speech_service()})));
+    output_notice(&mut rig, "Desk Speakers: speakers, echo canceller on");
+    speak(&mut rig, 1);
+    let log = fake.log();
+    let has = |start: &str, part: &str| log.lines().any(|l| l.starts_with(start) && l.contains(part));
+    assert!(
+        has("pw-cli -m load-module libpipewire-module-echo-cancel", "monitor.mode"),
+        "{log}"
+    );
+    assert!(has("parec ", "--device=spidair_voice_ec_source_"), "{log}");
+    assert!(
+        has("parec ", "--device=speakers.monitor") && has("parec ", "--device=mic"),
+        "{log}"
+    );
+    assert!(
+        has("paplay ", "--device=speakers") && !log.contains("\nload-module"),
+        "{log}"
+    );
+    let canceller = fake.pid_of("pw-cli.pid");
+    let runs = || Path::new(&format!("/proc/{}", canceller.trim())).exists();
+    assert!(runs());
+    // Speech goes to the headphones, and the others go on playing on the speakers: they are still taken out.
+    rig.send(&configure(
+        &json!({"tts_url": speech_service(), "device_out": "phones"}),
+    ));
+    output_notice(&mut rig, "Head Set: headphones, echo canceller on");
+    assert!(!runs(), "the one before is gone");
+    speak(&mut rig, 2);
+    fake.sinks(&[SPEAKERS, PHONES], "phones");
+    fake.changed();
+    output_notice(&mut rig, "Head Set: headphones, echo canceller off");
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// Without `pw-cli` the reply is still taken out.
+#[test]
+fn without_pw_cli_the_canceller_is_the_servers_own() {
+    let fake = Fake::new(&[SPEAKERS], "speakers");
+    fake.write("no_pw", "");
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(&json!({})));
+    output_notice(&mut rig, "Desk Speakers: speakers, echo canceller on");
+    assert!(
+        fake.log().contains("source_master=mic sink_master=speakers"),
+        "{}",
+        fake.log()
+    );
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// The settings of an open session.
+fn configure(settings: &Value) -> Value {
+    let mut command = open_cmd(settings);
+    command["cmd"] = json!("configure");
+    command
+}
+
 #[test]
 fn the_default_output_is_followed_and_speakers_get_the_canceller() {
     let fake = Fake::new(&[SPEAKERS, PHONES], "speakers");
     let mut rig = fake.helper();
-    rig.send(&open_cmd(&json!({"tts_url": speech_service()})));
+    rig.send(&open_cmd(
+        &json!({"tts_url": speech_service(), "ignore_other_audio": false}),
+    ));
     output_notice(&mut rig, "Desk Speakers: speakers, echo canceller on");
     let log = fake.log();
     assert!(
@@ -282,7 +389,7 @@ fn a_named_output_that_goes_is_waited_for_and_the_speech_goes_on_there() {
     let fake = Fake::new(&[SPEAKERS, PHONES], "speakers");
     let mut rig = fake.helper();
     rig.send(&open_cmd(&json!({"tts_url": speech_service(), "device_out": "phones"})));
-    output_notice(&mut rig, "Head Set: headphones, echo canceller off");
+    output_notice(&mut rig, "Head Set: headphones, echo canceller on");
     fake.sinks(&[SPEAKERS], "speakers");
     fake.changed();
     wait(&mut rig, "device", |v| {

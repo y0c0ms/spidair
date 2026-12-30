@@ -136,6 +136,8 @@ pub(crate) struct Links {
     /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
     /// `interactive::mcp_late`).
     pub(crate) mcp_late: bool,
+    /// Start without any credentials (interactive): the screen opens `/login`.
+    pub(crate) first_login: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).
@@ -346,6 +348,11 @@ const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
     {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
 
 impl Wiring {
+    /// The command guard, for the user's own commands: it hides the secrets in them.
+    pub(crate) fn guard(&self) -> Arc<spidair::guard::GuardHook> {
+        Arc::clone(&self.command)
+    }
+
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
         let slot = Arc::new(OnceLock::new());
@@ -429,6 +436,12 @@ impl Wiring {
         self.command.set_cwd(cwd);
         self.shell.set_cwd(cwd);
         self.verify.set_cwd(cwd);
+    }
+
+    /// Another session is in place: hook commands get its id, and the verify command is that session's.
+    pub(crate) fn session_changed(&self, id: &str) {
+        self.shell.set_session_id(id);
+        self.verify.session_changed();
     }
 
     /// The plan mode the agent and the TUI share.
@@ -733,6 +746,52 @@ mod tests {
         std::fs::write(other.path().join(".env"), "DB_PASSWORD=otherplainsecret\n").unwrap();
         let redacted = wiring.verify.redact("settings: otherplainsecret");
         assert!(!redacted.contains("otherplainsecret"), "{redacted}");
+    }
+
+    /// Another session is in place: hook commands hear its id, and the verify command is read from its first prompt.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_change_reaches_the_hook_commands_and_the_verify_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("hook-input.json");
+        let command = format!("cat > '{}'", seen.display());
+        let hooks = json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]});
+        let open = || spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        let shared: SharedSession = Arc::new(Mutex::new(open()));
+        let wiring = Wiring::new(Parts {
+            screen: None,
+            hooks: serde_json::from_value(hooks).unwrap(),
+            cwd: dir.path().to_path_buf(),
+            session_id: "first".into(),
+            plan_on: false,
+            guard: spidair::guard::guard_hook(dir.path()),
+            command: spidair::guard::guard_hook(dir.path()),
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: VerifyParts {
+                session: Some(Arc::clone(&shared)),
+                ..no_verify()
+            },
+        });
+        let prompt = |text: &str| {
+            for hook in &wiring.lifecycle {
+                hook.prompt_submit(text).unwrap();
+            }
+        };
+        let named = || {
+            let entries = lock(&shared).path_named(&[], &[PROMPT_ENTRY], false).unwrap();
+            entries.iter().filter(|e| matches!(e, Entry::Custom(_))).count()
+        };
+        prompt("Check with `pytest -q`");
+        assert_eq!(named(), 1);
+        *lock(&shared) = open();
+        wiring.session_changed("second");
+        prompt("Check with `cargo test`");
+        assert_eq!(named(), 1, "the new session's first prompt names its command");
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+        assert_eq!(input["session_id"], "second");
     }
 
     #[test]

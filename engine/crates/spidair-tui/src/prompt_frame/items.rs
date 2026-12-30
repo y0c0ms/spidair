@@ -128,6 +128,9 @@ fn folder_item(input: &FrameInput, g: &Glyphs) -> FrameItem {
     )
 }
 
+/// The branch, then its counts by kind in the order `~ + -`: changed, added, deleted. A count of 0 is left out, so a
+/// clean tree shows only the branch. All counts stay in this one item (they are dropped together when narrow):
+/// `~` in the change colour, `+` in the added colour, `-` in the removed colour.
 fn branch_items(input: &FrameInput, g: &Glyphs) -> Vec<FrameItem> {
     let Some(branch) = input.branch.as_deref().filter(|b| !b.is_empty()) else {
         return Vec::new();
@@ -137,12 +140,14 @@ fn branch_items(input: &FrameInput, g: &Glyphs) -> Vec<FrameItem> {
         seg(" ", Token::Text, false),
         seg(branch, Token::Text, false),
     ];
-    if input.dirty > 0 {
-        segs.push(seg(
-            format!(" {}{}", g.dirty_prefix, input.dirty),
-            Token::Warning,
-            false,
-        ));
+    for (sign, count, token) in [
+        ('~', input.changed, Token::Warning),
+        ('+', input.added, Token::ToolDiffAdded),
+        ('-', input.deleted, Token::ToolDiffRemoved),
+    ] {
+        if count > 0 {
+            segs.push(seg(format!(" {sign}{count}"), token, false));
+        }
     }
     vec![item(3, segs)]
 }

@@ -5,6 +5,7 @@
 use std::time::Instant;
 
 use ratatui::text::{Line, Span};
+use spidair_types::without_voice_note;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,9 +33,11 @@ impl App {
     /// Takes the queue the agent reported: a dim line per queued message (`Steering:` or `Follow-up:`) and the hint
     /// above the editor, laid out at the next draw ([`App::sync_queue`]). An empty queue removes them.
     pub(super) fn show_queue(&mut self, steering: &[String], follow_up: &[String]) {
+        // The voice note in front of a message is for the model, not for the screen.
+        let shown = |texts: &[String]| texts.iter().map(|t| without_voice_note(t).to_owned()).collect();
         self.queue = QueueView {
-            steering: steering.to_vec(),
-            follow_up: follow_up.to_vec(),
+            steering: shown(steering),
+            follow_up: shown(follow_up),
             laid_out_for: None,
         };
         self.dirty = true;

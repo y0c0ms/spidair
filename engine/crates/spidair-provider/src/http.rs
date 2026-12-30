@@ -166,6 +166,20 @@ pub(crate) trait Handler: Send {
     fn finish(&mut self, cx: &mut Cx) -> Result<(), String>;
 }
 
+/// The text of an error object inside a stream chunk: its message, with the object's code (or status) before it, so a
+/// transient failure is recognised and retried as one. A 400 keeps the message alone, as the refusal path reads it.
+pub(crate) fn stream_error_text(err: &serde_json::Value) -> String {
+    let message = err["message"].as_str().map_or_else(|| err.to_string(), str::to_owned);
+    let code = ["code", "status"]
+        .iter()
+        .find_map(|k| err.get(k).filter(|v| !v.is_null()))
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+    match code {
+        Some(c) if c != "400" && !message.starts_with(&c) => format!("{c} {message}"),
+        _ => message,
+    }
+}
+
 /// The message being built and the events not yet sent.
 pub(crate) struct Cx {
     acc: AssistantAccumulator,
@@ -342,6 +356,9 @@ pub(crate) async fn run<H: Handler + Clone>(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Some(Fail::aborted())),
+        // The reader is gone: the request ends here, whether it has an event, waits for the response head (a long
+        // prefill) or the provider is silent. Nothing is reported, and the ticket is finished below as for any stream.
+        () = tx.closed() => Err(None),
         r = stream(&client, &mut req, handler, &mut cx, &tx, limits) => r,
     };
     // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).
@@ -433,6 +450,9 @@ async fn read_body<H: Handler>(
     limits: StreamLimits,
 ) -> Result<(), Option<Fail>> {
     let mut sse = SseDecoder::default();
+    // What the body held until its first event: a JSON error without the JSON content type is still read as one.
+    let mut before_events = Vec::new();
+    let mut events = 0usize;
     // The deadline moves only when the handler emits an event: keep-alive comments and pings are bytes, not progress.
     // Until the body's first event, the allowance is the head's (a long prefill is silent).
     let mut progress = tokio::time::Instant::now();
@@ -444,7 +464,11 @@ async fn read_body<H: Handler>(
             Err(_) => return Err(Some(Fail::stalled(allowance))),
         };
         let Some(chunk) = chunk else { break };
+        if events == 0 && before_events.len() < 8 * 1024 {
+            before_events.extend_from_slice(&chunk[..chunk.len().min(8 * 1024 - before_events.len())]);
+        }
         for ev in sse.push(&chunk) {
+            events += 1;
             handler.on_event(ev, cx).map_err(Fail::stream)?;
             if !cx.out.is_empty() {
                 progress = tokio::time::Instant::now();
@@ -454,10 +478,27 @@ async fn read_body<H: Handler>(
         }
     }
     if let Some(ev) = sse.finish() {
+        events += 1;
         handler.on_event(ev, cx).map_err(Fail::stream)?;
+    }
+    if events == 0 {
+        // No event at all and a JSON object or array instead of an event stream: its text is the error. Decided by the
+        // body, whatever the content type says (a stream labelled `application/json` is read as before); a byte order
+        // mark or white space before it changes nothing.
+        let text = String::from_utf8_lossy(&before_events);
+        let body = text.trim_start_matches('\u{feff}').trim_start();
+        if body.starts_with('{') || body.starts_with('[') {
+            return Err(Some(Fail::stream(status_text(200, body))));
+        }
     }
     handler.finish(cx).map_err(Fail::stream)?;
     flush(cx, tx).await
+}
+
+/// `status` and the head of a failed response's body, as the error message reads.
+fn status_text(status: u16, body: &str) -> String {
+    let cut = body.char_indices().nth(MAX_ERROR_BODY).map_or(body.len(), |(i, _)| i);
+    format!("{status} {}", body[..cut].trim_end())
 }
 
 async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Option<Fail>> {
@@ -649,6 +690,11 @@ fn replace_rejected(req: &mut HttpRequest, status: u16, body: &str) -> bool {
     let Some(OnReject(hook)) = req.on_reject.as_mut() else {
         return false;
     };
+    // The refused request was never cached: the replacement is compared with the last request sent, and reports no
+    // bust against the one the API refused (the strict-tool fallback).
+    if let Some(ticket) = &req.cache {
+        ticket.restore_previous();
+    }
     let Some(mut next) = hook(status, body) else {
         return false;
     };

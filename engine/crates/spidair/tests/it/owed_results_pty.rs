@@ -106,9 +106,9 @@ fn a_report_put_off_does_not_go_to_the_session_opened_next() {
     let session = answered_session(&h, "owed", 40_000, 10_000, None);
     leave_a_finished_run(&h, "owed");
     let mut term = h.spawn_sized(&["--session", session.to_str().unwrap()], &[], 160, 40);
-    term.wait_for("Go ahead");
+    term.wait_for("Go on now");
     term.send(ESC);
-    term.wait_until_gone("Go ahead");
+    term.wait_until_gone("Go on now");
     term.type_line("/new");
     term.wait_for("New session started");
     term.type_line("fresh prompt");

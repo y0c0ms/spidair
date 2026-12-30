@@ -6,6 +6,8 @@
 //! and the STT and TTS clients (phases P2 to P5) send [`strip::SpeechEvent`]s to the app, and nothing here touches audio.
 
 pub mod controls;
+pub mod hold;
+pub mod hold_render;
 pub mod keys;
 pub mod render;
 pub mod status;
@@ -26,6 +28,8 @@ pub enum VoiceCommand {
     Mute(bool),
     /// Speech stops: the rest of the current answer is dropped.
     Stop,
+    /// Hold to speak: a recording whose words go into the prompt, with voice on or off.
+    Hold(hold::Ask),
     /// The speed picked in the panel: the host speaks the next sentence at it.
     Speed(Speed),
 }

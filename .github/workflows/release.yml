@@ -106,6 +106,19 @@ jobs:
           cat > notes.md <<EOF
           spidair $VERSION (release commit $GITHUB_SHA).
 
+          ## Install
+
+          1. Download the archive for your system and \`SHA384SUMS\` below. Compare the archive with its line in \`SHA384SUMS\`
+             (Windows: \`Get-FileHash -Algorithm SHA384 <file>\`; Linux: \`sha384sum <file>\`).
+          2. Unpack it into a new folder and open a terminal in that folder.
+          3. Windows: \`.\\spidair.exe install\`. Linux: \`./spidair install\`.
+
+          No script, no admin rights and no Developer Mode are needed, and a spidair that was copied by hand is taken over with its
+          settings and sessions. After that, new versions come with \`spidair update\`. The script \`engine/tools/install.sh\`
+          does the same with a download of its own.
+
+          ## Files
+
           - Linux x86_64, glibc 2.35 or newer: \`spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz\`
           - Windows x86_64 (gnu): \`spidair-$VERSION-x86_64-pc-windows-gnu.zip\`
           - \`SHA384SUMS\` and its ML-DSA-65 signature \`SHA384SUMS.mldsa\` (attached by the maintainer before publish). The

@@ -1,5 +1,5 @@
-//! The data of the welcome screen (`extensions/status-line/welcome-data.ts`): the recent sessions of this folder, the
-//! open todos of the newest one, the provider usage from the `/usage` cache, and the startup facts.
+//! The data of the welcome screen: the recent sessions of this folder, the connected providers with their quota from the
+//! `/usage` cache, the use of each day, and the startup facts.
 //!
 //! The TUI does not read files itself. The caller (the `spidair` crate, which owns the session store, the extension
 //! registry, the usage cache and the context files) reads them and passes the values in a [`Recent`]. Reading goes
@@ -9,9 +9,10 @@
 //!
 //! Sources, field by field (all from the caller):
 //! - `info.version`, `info.model`: the startup values; the version defaults to this crate's version in [`placeholder`].
-//! - `info.extensions`, `info.context_files`, `usage`: the background read ([`Recent`]); the placeholder shows 0 and
-//!   [`WelcomeUsage::empty`] ("no cache · /usage"), as Node does before its cache is read.
-//! - `sessions`, `todo`: the session folder listed, the head and a bounded tail of each file read.
+//! - `info.extensions`, `info.context_files`, `usage`: the background read ([`Recent`]); the placeholder shows 0 and no
+//!   providers.
+//! - `sessions`: the session folder listed, the head and a bounded tail of each file read.
+//! - `activity`: the days as they were last counted, then counted anew ([`WelcomeData::set_activity`]).
 
 /// Sessions shown in the Resume list (`RESUME_SLOTS` of welcome.ts).
 pub const RESUME_SLOTS: usize = 3;
@@ -44,26 +45,6 @@ pub struct WelcomeSession {
     pub mtime_ms: u64,
 }
 
-/// One open todo item.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TodoItem {
-    /// The item text.
-    pub text: String,
-    /// True for the item being worked on (`◐`), false for pending (`○`).
-    pub in_progress: bool,
-}
-
-/// The todo list of the newest earlier session (`WelcomeTodo` of welcome.ts).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WelcomeTodo {
-    /// Items done.
-    pub done: usize,
-    /// All items.
-    pub total: usize,
-    /// The items not done, in order.
-    pub open: Vec<TodoItem>,
-}
-
 /// One usage window of a provider (`UsageSlot` of welcome.ts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageSlot {
@@ -75,18 +56,34 @@ pub struct UsageSlot {
     pub limited: bool,
 }
 
+/// How a provider is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    /// A sign-in with an account.
+    #[default]
+    SignedIn,
+    /// A stored key, or one from the environment.
+    Key,
+    /// A provider that needs neither (a local server, a program).
+    Open,
+    /// A sign-in that is over and cannot renew itself.
+    Expired,
+}
+
 /// One connected provider (`WelcomeProvider` of welcome.ts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WelcomeProvider {
     /// Provider label.
     pub label: String,
+    /// How it is connected.
+    pub access: Access,
     /// The 5h, week and month windows; `None` when the provider has no such window.
     pub slots: [Option<UsageSlot>; 3],
     /// Shown instead of the rows when no window is known (a balance, or "run /usage").
     pub note: Option<String>,
 }
 
-/// The usage cache (`WelcomeUsage` of welcome.ts). Empty: no cache yet ("no cache · /usage").
+/// The connected providers and when their quota was last read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WelcomeUsage {
     /// Newest fetch time, Unix milliseconds; `None` when nothing was ever fetched.
@@ -96,7 +93,7 @@ pub struct WelcomeUsage {
 }
 
 impl WelcomeUsage {
-    /// No cache and no provider: the screen says "no cache · /usage" and "no provider connected".
+    /// No provider: the screen says so and how to connect one.
     pub fn empty() -> Self {
         Self {
             fetched_at_ms: None,
@@ -105,15 +102,41 @@ impl WelcomeUsage {
     }
 }
 
+/// What was done on one day.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DayUse {
+    /// Answers of the models, subagents included.
+    pub answers: u64,
+    /// Sessions whose first answer was on this day.
+    pub sessions: u64,
+    /// Subagent runs whose first answer was on this day.
+    pub runs: u64,
+    /// What the answers cost at the prices of the API, in dollars.
+    pub cost_usd: f64,
+}
+
+/// The use of every day since the first record. Days are counted from 1970-01-01, in local time.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Activity {
+    /// The day of `days[0]`.
+    pub first_day: i32,
+    /// Today.
+    pub today: i32,
+    /// One entry a day, from the first record to today; empty without any record.
+    pub days: Vec<DayUse>,
+    /// The sessions are being counted for the first time.
+    pub counting: bool,
+}
+
 /// What the caller read in the background: the newest earlier sessions of this folder (the current one left out,
-/// newest first, at most [`RESUME_SLOTS`] are shown), the todo list of the newest of them (`None`: no list), and the
+/// newest first, at most [`RESUME_SLOTS`] are shown), the use of the days so far, and the
 /// startup counts and usage cache, which the header and the Usage section show once they arrive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recent {
     /// Newest first.
     pub sessions: Vec<WelcomeSession>,
-    /// The open todos of `sessions[0]`, `None` when it has no list.
-    pub todo: Option<WelcomeTodo>,
+    /// The use of the days so far as it was last counted; `None` when it has never been.
+    pub activity: Option<Activity>,
     /// Extensions enabled and valid (the header's "N extensions").
     pub extensions: usize,
     /// Context files in the prompt (the header's "N context files").
@@ -132,8 +155,8 @@ pub struct WelcomeData {
     pub now_ms: u64,
     /// The Resume list; `None` while loading.
     pub sessions: Option<Vec<WelcomeSession>>,
-    /// The Todo list: `None` while loading, `Some(None)` when the newest session has no list.
-    pub todo: Option<Option<WelcomeTodo>>,
+    /// The use of each day; `None` while loading.
+    pub activity: Option<Activity>,
     /// The Usage section; `None` while loading.
     pub usage: Option<WelcomeUsage>,
 }
@@ -146,7 +169,7 @@ pub fn load(now_ms: u64, info: WelcomeInfo, recent: Option<Recent>, usage: Welco
         info,
         now_ms,
         sessions: None,
-        todo: None,
+        activity: None,
         usage: Some(usage),
     };
     if let Some(recent) = recent {
@@ -156,7 +179,7 @@ pub fn load(now_ms: u64, info: WelcomeInfo, recent: Option<Recent>, usage: Welco
 }
 
 impl WelcomeData {
-    /// The background reads have finished: the Resume list, the Todo list, the counts and the Usage section are shown
+    /// The background reads have finished: the Resume list, the counts, the providers and the days are shown
     /// from now on. The ages and reset times are computed for the time of arrival (the placeholder's `now_ms` is 0,
     /// not a time).
     pub fn set_recent(&mut self, recent: Recent) {
@@ -164,17 +187,24 @@ impl WelcomeData {
         self.apply_recent(recent);
     }
 
+    /// The days were counted anew.
+    pub fn set_activity(&mut self, activity: Activity) {
+        self.now_ms = unix_ms_now();
+        self.activity = Some(activity);
+    }
+
     fn apply_recent(&mut self, recent: Recent) {
         self.info.extensions = recent.extensions;
         self.info.context_files = recent.context_files;
         self.usage = Some(recent.usage);
         self.sessions = Some(recent.sessions.into_iter().take(RESUME_SLOTS).collect());
-        self.todo = Some(recent.todo);
+        self.activity = recent.activity.or_else(|| self.activity.take());
     }
 }
 
 /// The current time, Unix milliseconds (0 before the epoch).
-fn unix_ms_now() -> u64 {
+#[must_use]
+pub fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -182,8 +212,8 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The first frame's data, before any read has finished: the empty states of Node's welcome (no earlier sessions in
-/// this folder, no open todos, no usage cache, no provider). Its version is this crate's.
+/// The first frame's data, before any read has finished: the header alone. What is not known yet is not said ("no earlier
+/// sessions" was wrong for the moment until they were read). Its version is this crate's.
 pub fn placeholder() -> WelcomeData {
     WelcomeData {
         info: WelcomeInfo {
@@ -193,9 +223,9 @@ pub fn placeholder() -> WelcomeData {
             context_files: 0,
         },
         now_ms: 0,
-        sessions: Some(Vec::new()),
-        todo: Some(None),
-        usage: Some(WelcomeUsage::empty()),
+        sessions: None,
+        activity: None,
+        usage: None,
     }
 }
 
@@ -223,10 +253,10 @@ mod tests {
     }
 
     #[test]
-    fn load_keeps_three_sessions_and_the_todo() {
+    fn load_keeps_three_sessions() {
         let recent = Recent {
             sessions: (0..5).map(session).collect(),
-            todo: None,
+            activity: None,
             extensions: 0,
             context_files: 0,
             usage: WelcomeUsage::empty(),
@@ -234,7 +264,7 @@ mod tests {
         let d = load(100, info(), Some(recent), WelcomeUsage::empty());
         assert_eq!(d.now_ms, 100);
         assert_eq!(d.sessions.as_ref().map(Vec::len), Some(RESUME_SLOTS));
-        assert_eq!(d.todo, Some(None));
+        assert_eq!(d.activity, None);
         assert_eq!(d.usage, Some(WelcomeUsage::empty()));
     }
 
@@ -247,7 +277,7 @@ mod tests {
         };
         d.set_recent(Recent {
             sessions: Vec::new(),
-            todo: None,
+            activity: None,
             extensions: 4,
             context_files: 2,
             usage: usage.clone(),
@@ -261,16 +291,34 @@ mod tests {
     fn load_without_reads_leaves_sections_loading() {
         let d = load(0, info(), None, WelcomeUsage::empty());
         assert_eq!(d.sessions, None);
-        assert_eq!(d.todo, None);
+        assert_eq!(d.activity, None);
         assert!(d.usage.is_some());
     }
 
     #[test]
-    fn placeholder_is_the_empty_state() {
+    fn placeholder_says_nothing_of_what_is_not_read_yet() {
         let d = placeholder();
-        assert_eq!(d.sessions, Some(Vec::new()));
-        assert_eq!(d.todo, Some(None));
-        assert_eq!(d.usage, Some(WelcomeUsage::empty()));
-        assert_eq!(d.info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!((d.sessions, d.activity, d.usage), (None, None, None));
+        assert_eq!(placeholder().info.version, env!("CARGO_PKG_VERSION"));
+    }
+    #[test]
+    fn set_activity_stores_the_days() {
+        let mut d = placeholder();
+        let a = Activity {
+            first_day: 20_000,
+            today: 20_001,
+            days: vec![
+                DayUse {
+                    answers: 1,
+                    sessions: 1,
+                    runs: 0,
+                    cost_usd: 0.0,
+                };
+                2
+            ],
+            counting: false,
+        };
+        d.set_activity(a.clone());
+        assert_eq!(d.activity, Some(a));
     }
 }

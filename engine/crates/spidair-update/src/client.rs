@@ -16,6 +16,10 @@ const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
 /// The largest checksum manifest and signature accepted.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
+/// Longest wait for more data in a request: a link that keeps sending lasts as long as it takes (a 96 MiB archive at
+/// 1 Mbit/s is over ten minutes); a connection that has gone silent fails after this.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Talks to the release server.
 #[derive(Debug, Clone)]
 pub struct ReleaseClient {
@@ -24,13 +28,24 @@ pub struct ReleaseClient {
 }
 
 impl ReleaseClient {
-    /// A client for `config`.
+    /// A client for `config`: no total deadline (a slow link may take minutes for the archive), at most
+    /// [`READ_TIMEOUT`] without any data.
     pub fn new(config: UpdateConfig) -> Result<Self> {
+        Self::with_limits(config, None, READ_TIMEOUT)
+    }
+
+    /// [`ReleaseClient::new`] with a total deadline for a whole request (`None`: none) and the longest wait for more
+    /// data, for the tests of a slow link and of a silent server.
+    pub fn with_limits(config: UpdateConfig, total: Option<Duration>, read: Duration) -> Result<Self> {
         let http = spidair_http::build_client(|builder| {
-            builder
+            let builder = builder
                 .user_agent(format!("spidair/{RUNNING_VERSION}"))
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_mins(2))
+                .read_timeout(read);
+            match total {
+                Some(total) => builder.timeout(total),
+                None => builder,
+            }
         })
         .map_err(|e| UpdateError::Network(e.to_string()))?;
         Ok(Self { http, config })
@@ -124,5 +139,19 @@ mod tests {
         assert_eq!(MAX_LIST_BYTES, 8 * 1024 * 1024);
         assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
         assert_eq!(MAX_ASSET_BYTES, 96 * 1024 * 1024);
+    }
+
+    /// A release whose `name` or `body` is `null` (hand-made older releases on GitHub) still parses: one such release
+    /// must not break every update.
+    #[test]
+    fn a_release_with_null_name_or_notes_reads_as_empty() {
+        let list: Vec<Release> = serde_json::from_str(
+            r#"[{"tag_name":"v0.1.1","name":null,"body":null},{"tag_name":"v0.1.2","name":"x","body":"notes"}]"#,
+        )
+        .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].tag_name, "v0.1.1");
+        assert!(list[0].name.is_empty() && list[0].body.is_empty());
+        assert_eq!(list[1].body, "notes");
     }
 }

@@ -184,8 +184,14 @@ async fn ask_user_question_in_tools_is_offered_at_the_top_level() {
 #[tokio::test]
 async fn a_child_is_not_offered_ask_user_question() {
     let env = Env::new().await;
-    let tools = env.request_tools(&[], &[("SPIDAIR_SUBAGENT_DEPTH", "1")]).await;
-    assert!(!tools.contains(&"ask_user_question".to_owned()), "{tools:?}");
+    // Named in `--tools`, which keeps it at the top level: only the depth takes it away here.
+    let tools = env
+        .request_tools(
+            &["--tools", "read,ask_user_question"],
+            &[("SPIDAIR_SUBAGENT_DEPTH", "1")],
+        )
+        .await;
+    assert_eq!(tools, ["read"]);
 }
 
 #[tokio::test]
@@ -194,11 +200,11 @@ async fn a_lead_mode_child_is_not_offered_ask_user_question_either() {
     let cfg = config_file(&env.path("home"), &json!({"subagents": {"mode": "lead"}}));
     let tools = env
         .request_tools(
-            &[],
+            &["--tools", "read,ask_user_question"],
             &[("SPIDAIR_SUBAGENT_DEPTH", "2"), ("SPIDAIR_CONFIG", cfg.as_str())],
         )
         .await;
-    assert!(!tools.contains(&"ask_user_question".to_owned()), "{tools:?}");
+    assert_eq!(tools, ["read"]);
 }
 
 #[tokio::test]

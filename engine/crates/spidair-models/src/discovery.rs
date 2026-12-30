@@ -19,6 +19,7 @@ mod catalog;
 mod fetch;
 mod wire;
 
+use futures::future::join_all;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,24 +79,36 @@ impl Discovery {
     }
 
     /// The startup flow (step 2 of the module doc). Returns when every provider has its cached models or its one
-    /// cold-start fetch has ended; background refreshes run on tokio tasks afterwards.
-    pub async fn start(self: &Arc<Self>) {
-        for p in &self.providers {
-            self.start_provider(p).await;
-        }
+    /// cold-start fetch has ended, the providers being waited for together; background refreshes run on tokio tasks
+    /// afterwards. One message per provider whose cold-start fetch failed (a provider with a cache keeps its models).
+    pub async fn start(self: &Arc<Self>) -> Vec<String> {
+        join_all(self.providers.iter().map(|p| self.start_provider(p)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
-    async fn start_provider(self: &Arc<Self>, p: &DiscoveryProvider) {
+    /// One provider's cold start: its cache, or a fetch whose failure is returned (so the start can say so).
+    async fn start_provider(self: &Arc<Self>, p: &DiscoveryProvider) -> Option<String> {
         let key = stored_key(&self.agent_dir, &p.name);
         if let Some(cached) = read_cache(&self.agent_dir, &p.name, &p.base_url) {
             self.set_models(&p.name, cached);
             if let Some(key) = key {
                 self.spawn_refresh(p.clone(), key);
             }
-        } else {
-            let found = fetch(&p.base_url, key.as_ref(), LOAD_TIMEOUT).await.unwrap_or_default();
-            write_cache(&self.agent_dir, &p.name, &p.base_url, &found);
-            self.set_models(&p.name, found);
+            return None;
+        }
+        match fetch(&p.base_url, key.as_ref(), LOAD_TIMEOUT).await {
+            Ok(found) => {
+                write_cache(&self.agent_dir, &p.name, &p.base_url, &found);
+                self.set_models(&p.name, found);
+                None
+            }
+            Err(e) => {
+                self.set_models(&p.name, Vec::new());
+                Some(format!("models of {}: {e}", p.name))
+            }
         }
     }
 

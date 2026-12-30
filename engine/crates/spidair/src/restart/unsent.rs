@@ -26,7 +26,7 @@ fn unsent(entries: &[Entry]) -> Vec<String> {
     let messages = queued.steering.into_iter().chain(queued.follow_up);
     messages
         .filter_map(|message| match message {
-            Message::User(user) => Some(user.content.text()),
+            Message::User(user) => Some(spidair_types::without_voice_note(&user.content.text()).to_owned()),
             _ => None,
         })
         .collect()

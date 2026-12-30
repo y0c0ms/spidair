@@ -8,7 +8,9 @@
     "cwdLabel": "~/projects/spidair-dev",
     "git": {
       "branch": "main",
-      "dirty": 7
+      "changed": 7,
+      "added": 0,
+      "deleted": 0
     },
     "pulse": true,
     "totals": {
@@ -94,7 +96,7 @@
       "text"
     ],
     [
-      " ?7",
+      " ~7",
       "warning"
     ],
     [

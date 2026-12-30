@@ -533,3 +533,48 @@ fn the_catalog_keeps_only_discovery_providers_and_reads_a_bom() {
     std::fs::write(&file, "{ not json").unwrap();
     assert_eq!(catalog_providers(&file).len(), 0);
 }
+
+/// Two discovery providers, `one` at `one` and `two` at `two`.
+fn two_providers(one: &str, two: &str) -> Vec<DiscoveryProvider> {
+    parse_catalog(&json!({ "providers": {
+        "one": { "baseUrl": one, "api": "openai-completions", "discovery": true },
+        "two": { "baseUrl": two, "api": "openai-completions", "discovery": true },
+    }}))
+}
+
+/// A provider whose cold-start fetch fails is reported by the start (a wrong key or a gateway that is down is not
+/// silent any more), and the other provider still has its models.
+#[tokio::test]
+async fn a_start_reports_a_provider_whose_cold_fetch_failed() {
+    let bad = gateway(401, json!({ "error": "no" }), 1).await;
+    let good = gateway(200, json!({ "data": [{ "id": "m" }] }), 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Discovery::new(dir.path(), two_providers(&base(&bad), &base(&good))));
+    let errors = d.start().await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("one") && errors[0].contains("401"), "{errors:?}");
+    assert_eq!(ids(&d.models("two")), ["m"], "the other provider still has its models");
+}
+
+/// Two providers that do not answer are waited for together: one cold-fetch timeout, not one after the other.
+#[tokio::test]
+async fn two_hanging_cold_fetches_are_waited_for_together() {
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    for server in [&a, &b] {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_mins(1)))
+            .mount(server)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(Discovery::new(dir.path(), two_providers(&base(&a), &base(&b))));
+    let started = std::time::Instant::now();
+    let errors = d.start().await;
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the two 5 s timeouts ran one after the other ({:?})",
+        started.elapsed()
+    );
+}

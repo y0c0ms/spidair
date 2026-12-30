@@ -68,7 +68,7 @@ pub(super) async fn ask(controls: &Controls, question: &str, choices: &[&str], a
     let (reply, mut answer) = oneshot::channel();
     let shown = UiRequest::Select {
         title: format!(
-            "{question}\nIf no key is pressed for {}, {alone}.",
+            "{question}\n\nWithout a key for {}, {alone}.",
             attendance.patience_text()
         ),
         items: choices.iter().map(|c| (*c).to_owned()).collect(),
@@ -94,8 +94,9 @@ pub(super) async fn ask(controls: &Controls, question: &str, choices: &[&str], a
 /// Says in the transcript and in `spidair.log` what was done about `question` without the operator.
 pub(super) fn say(controls: &Controls, question: &str, done: &str) {
     let text = format!(
-        "No key pressed for {}, so {done}. The question was: {question}",
-        controls.attendance.patience_text()
+        "No key pressed for {}, so {done}. The question was: {}",
+        controls.attendance.patience_text(),
+        question.replace('\n', ". ")
     );
     log_line(&text);
     controls.ui.send(UiRequest::Notice { text }).ok();
@@ -282,7 +283,7 @@ mod tests {
         rig.send(AppCommand::Continuation("the engine restarted".into()));
         let (title, _, reply) = rig.question().await;
         assert!(
-            title.ends_with("\nIf no key is pressed for 0 s, it compacts first by itself."),
+            title.ends_with("\n\nWithout a key for 0 s, it compacts first by itself."),
             "{title}"
         );
         assert!(rig.controls.attendance.waits.any(), "herdr says blocked meanwhile");
@@ -291,7 +292,7 @@ mod tests {
         assert!(!rig.controls.attendance.waits.any());
         // The test's agent has no compaction: a large context is not sent without one.
         assert!(
-            said.contains("re-writes about 50000 tokens") && said.contains("that failed: nothing was sent"),
+            said.contains("about 50,000 tokens") && said.contains("that failed: nothing was sent"),
             "{said}"
         );
         assert!(rig.requests.try_recv().is_err());
@@ -333,10 +334,11 @@ mod tests {
     #[tokio::test]
     async fn a_level_change_nobody_confirms_is_not_made() {
         let mut rig = rig(50_000, Duration::ZERO, false);
-        assert_eq!(predicted_bust::ask_level(&rig.controls, "high").await, None);
+        let (effort, level) = (spidair_types::ThinkingLevel::Medium, spidair_types::ThinkingLevel::High);
+        assert_eq!(predicted_bust::ask_level(&rig.controls, effort, level).await, None);
         let said = rig.said().await;
         assert!(
-            said.contains("so the level stays as it is. The question was: anthropic does not"),
+            said.contains("so the level stays as it is. The question was: Changing the thinking level to high"),
             "{said}"
         );
     }
@@ -347,7 +349,10 @@ mod tests {
         let mut rig = idle_rig(50_000, LONG);
         rig.send(AppCommand::Prompt("one".into()));
         let (title, _, reply) = rig.question().await;
-        assert!(title.starts_with("The provider cache expired (idle 2.0 h"), "{title}");
+        assert!(
+            title.starts_with("The next message ") && title.contains("the last message was 2.0 h ago"),
+            "{title}"
+        );
         reply.send(None).unwrap();
         rig.send(AppCommand::Prompt("two".into()));
         let texts = next_request(&mut rig.requests).await;
@@ -383,11 +388,11 @@ mod tests {
         let mut rig = rig(50_000, LONG, false);
         rig.send(AppCommand::FromProgram("[wake] check".into()));
         let (_, choices, reply) = rig.question().await;
-        assert_eq!(choices[2], "Not now (it goes with my next message)");
+        assert_eq!(choices[2], "Not now\tit goes with your next message");
         reply.send(Some(2)).unwrap();
         rig.send(AppCommand::Prompt("go on".into()));
         let (_, choices, reply) = rig.question().await;
-        assert_eq!(choices[2], "Not now (keep the prompt in the editor)");
+        assert_eq!(choices[2], "Not now\tyour text stays in the prompt");
         reply.send(Some(0)).unwrap();
         let texts = next_request(&mut rig.requests).await;
         for text in ["[wake] check", "go on"] {

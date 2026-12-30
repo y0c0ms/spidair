@@ -106,7 +106,7 @@ impl Harness {
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let output = pair.master.try_clone_reader().unwrap();
         let (pump_screen, pump_input) = (Arc::clone(&screen), Arc::clone(&input));
-        thread::spawn(move || pump(output, &pump_screen, &pump_input));
+        thread::spawn(move || pump(crate::interactive_pty::whole_frames(output), &pump_screen, &pump_input));
         let term = Term {
             child,
             input,

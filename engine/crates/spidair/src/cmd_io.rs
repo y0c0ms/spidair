@@ -49,8 +49,9 @@ pub(crate) fn export(ui: &UnboundedSender<UiRequest>, session: Option<&SharedSes
 fn export_session(session: Option<&SharedSession>, path: &str) -> Result<(PathBuf, String), String> {
     let (file, session) = saved(session)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    if Path::new(path).extension().is_some_and(|e| e == "jsonl") {
-        let out = cwd.join(path);
+    let named = spidair_types::path::resolve(path, &cwd, &std::env::home_dir().unwrap_or_default());
+    if named.extension().is_some_and(|e| e == "jsonl") {
+        let out = named;
         refuse_own_file(&file, &out)?;
         std::fs::copy(&file, &out).map_err(|e| e.to_string())?;
         let left = lock(session).entries_off_path();
@@ -60,7 +61,7 @@ fn export_session(session: Option<&SharedSession>, path: &str) -> Result<(PathBu
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("session");
         cwd.join(format!("spidair-session-{stem}.html"))
     } else {
-        cwd.join(path)
+        named
     };
     refuse_own_file(&file, &out)?;
     let page = Page::of(&lock(session));
@@ -567,6 +568,12 @@ exit 2\n"
             written.contains("<pre class=\"text\">share-token-7h3q</pre>"),
             "{written}"
         );
+        // The home folder and a name with spaces.
+        let home = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let named = format!("~/{}/out ção.html", home.path().file_name().unwrap().display());
+        let (page, _) = export_session(Some(&session), &named).unwrap();
+        assert_eq!(page, home.path().join("out ção.html"));
+        assert!(page.is_file());
         let (copy, note) = export_session(Some(&session), "unit-copy.jsonl").unwrap();
         assert_eq!(
             note,

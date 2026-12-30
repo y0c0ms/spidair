@@ -46,6 +46,7 @@ use crate::args::Args;
 use crate::compact_host::{SharedSession, lock};
 use crate::ext_host::ExtHost;
 use crate::ext_screen::Ext;
+use crate::interactive::user_shell::UserShell;
 use crate::interactive::waiting::{TICK, seconds};
 
 mod argv;
@@ -80,6 +81,8 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the old engine waits, before the hand-over, for the jobs and the run it cancels to stop (see [`hand_over`]).
 /// Each wait is bounded: a job that does not stop in time does not hold the restart, the hand-over goes on.
 const HALT_GRACE: Duration = Duration::from_secs(5);
+/// How long the hand-over waits for the agent's event subscribers to pull the events emitted so far.
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// The prefix of the variables a hand-over sets for its candidate: `SPIDAIR_RESTARTED` and the `SPIDAIR_RESTART_*` ones.
 const RESTART_ENV_PREFIX: &str = "SPIDAIR_RESTART";
 /// The binary this process was started from, remembered once at startup (see [`remember_exe`]).
@@ -248,13 +251,19 @@ pub(crate) struct RestartStart {
     pub(crate) queued: CarriedQueues,
 }
 
+/// What asks for the state of voice mode (`None`: it is off).
+type CarriedVoice = Box<dyn Fn() -> Option<Value> + Send + Sync>;
+
 /// The accepted restart of one session: the session to resume, the command line to resume it with, the agent and runs
 /// the refusal reads, and the request waiting for the end of the turn.
 pub(crate) struct Handle {
     resume: OnceLock<Resume>,
+    /// The user's own command: it ends, and its result is saved, before the session is handed over.
+    shell: OnceLock<Arc<UserShell>>,
     agent: OnceLock<Agent>,
     runs: OnceLock<Arc<Registry>>,
     plan: OnceLock<PlanMode>,
+    voice: OnceLock<CarriedVoice>,
     pending: Mutex<Option<Pending>>,
     /// Why the hand-over could not start the new build, for the line the engine leaves on the normal screen.
     failed: OnceLock<String>,
@@ -264,9 +273,11 @@ impl Default for Handle {
     fn default() -> Self {
         Self {
             resume: OnceLock::new(),
+            shell: OnceLock::new(),
             agent: OnceLock::new(),
             runs: OnceLock::new(),
             plan: OnceLock::new(),
+            voice: OnceLock::new(),
             pending: Mutex::new(None),
             failed: OnceLock::new(),
         }
@@ -317,9 +328,19 @@ impl Handle {
         self.runs.set(runs).ok();
     }
 
+    /// Gives the handle the user's own commands (`!command`), which the hand-over stops.
+    pub(crate) fn follow_shell(&self, shell: Arc<UserShell>) {
+        self.shell.set(shell).ok();
+    }
+
     /// Gives the handle the plan mode of this run, which the new engine goes on with.
     pub(crate) fn follow_plan(&self, plan: PlanMode) {
         self.plan.set(plan).ok();
+    }
+
+    /// Gives the handle what asks for the state of voice mode, which the new engine goes on with.
+    pub(crate) fn follow_voice(&self, voice: impl Fn() -> Option<Value> + Send + Sync + 'static) {
+        self.voice.set(Box::new(voice)).ok();
     }
 
     /// The hand-over failed after this engine had stopped, so it ends (see [`Handle::failure`]).
@@ -706,11 +727,13 @@ fn write_carried(
     from: &str,
     host: &ExtHost,
     agent: &Agent,
+    voice: Option<Value>,
 ) -> std::result::Result<(), String> {
     let carried = host.carried_state();
     let (steering, follow_up) = agent.take_for_hand_over();
     let queued = CarriedQueues { steering, follow_up };
     let mut data = json!({"from": from, "extensions": carried});
+    data["voice"] = voice.unwrap_or_default();
     if !queued.is_empty() {
         match serde_json::to_value(&queued) {
             Ok(value) => data["queued"] = value,
@@ -763,7 +786,8 @@ pub(crate) fn hand_over(
         lock(session)
             .flush_pending()
             .map_err(|e| format!("restart cancelled: the session could not be flushed: {e}"))?;
-        write_carried(session, &pending.meta.from, host, agent)
+        let voice = handle.voice.get().and_then(|voice| voice());
+        write_carried(session, &pending.meta.from, host, agent, voice)
     });
     if let Err(why) = ready {
         cancel(agent, ui, why);
@@ -780,14 +804,92 @@ pub(crate) fn hand_over(
         args: pending.resumed.args,
         launcher_file: resume.launcher_file.clone(),
     };
+    let candidate = handover.program.clone();
+    let stamp = pending.stamp;
+    let fail = Arc::clone(handle);
     let agent = agent.clone();
     let session = session.cloned();
     let ui = ui.clone();
+    let shell = handle.shell.get().cloned();
     tokio::spawn(async move {
+        if let Some(shell) = shell {
+            shell.stop().await;
+        }
+        // The command's result went into the agent's events: let the subscriber that saves the session write it
+        // before the session file is handed over. A subscriber that never pulls (a slow extension, a hung screen)
+        // does not hold the restart: after the wait it is left behind, and what may be missing is logged.
+        if !agent.flush_subscribers_within(FLUSH_WAIT).await {
+            log_hand_over(
+                "hand-over: an agent event subscriber did not pull within 5 s; the session file is handed over without waiting: an event not yet written, such as a user command's result, may be missing from the new engine's conversation",
+            );
+        }
         stop_for_hand_over(&agent, session.as_ref()).await;
+        // The stop takes seconds when a turn or a job is ending: a rebuild or an install in place may have replaced the
+        // candidate since `still_valid` checked it. A file that is now another build is run through the same preflight
+        // and checked once more; a broken, missing or still changing file is never started unchecked. The engine had
+        // stopped for the restart, so then it ends with the session kept (as when the new build fails to start); the
+        // messages it took are offered again at the next start.
+        if !confirm_candidate(&candidate, stamp, &handover.args).await {
+            let text = format!(
+                "restart failed: {} changed, is gone, or failed its preflight before the hand-over; the engine had \
+                 stopped for the restart, so it ends here",
+                candidate.display()
+            );
+            log_hand_over(&text);
+            fail.set_failed(text.clone());
+            ui.send(UiRequest::Notify {
+                text,
+                level: Level::Error,
+            })
+            .ok();
+            ui.send(UiRequest::Stop).ok();
+            return;
+        }
         ui.send(UiRequest::Handover(handover)).ok();
     });
     true
+}
+
+/// The candidate checked again after the engine stopped: the same file `stamp` names, or another build that passes the
+/// same preflight (a rebuild or an install in place during the stop). A file that fails the preflight, is gone, or
+/// changes while the preflight reads it is tried up to three times, about a second apart. True only for a file whose
+/// stamp was checked after its preflight: the one started is the one checked.
+async fn confirm_candidate(candidate: &Path, stamp: Stamp, args: &[OsString]) -> bool {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let Ok(before) = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta)) else {
+            log_hand_over(&format!(
+                "hand-over: {} is gone after the stop; checking again",
+                candidate.display()
+            ));
+            continue;
+        };
+        if before == stamp {
+            return true;
+        }
+        let (path, given) = (candidate.to_path_buf(), args.to_vec());
+        let checked = tokio::task::spawn_blocking(move || preflight(&path, &given, PREFLIGHT_TIMEOUT))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = checked {
+            log_hand_over(&format!(
+                "hand-over: {} failed its preflight after the stop: {why}",
+                candidate.display()
+            ));
+            continue;
+        }
+        let now = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta));
+        if now.is_ok_and(|now| now == before) {
+            log_hand_over(&format!(
+                "hand-over: {} changed during the stop and passed its preflight",
+                candidate.display()
+            ));
+            return true;
+        }
+    }
+    false
 }
 
 /// What the old engine does before the new build takes over, in this order: the agent stops (no run starts from here on,
@@ -926,6 +1028,38 @@ fn carried_data_of<'a>(entries: &'a [Entry], from: &str) -> Option<&'a Value> {
 
 fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
     carried_data_of(entries, from)?.get("extensions").cloned()
+}
+
+/// Voice mode before the restart this process came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceBefore {
+    /// An ordinary start, or voice was off.
+    Off,
+    /// The engine before was a build that does not say.
+    Unknown,
+    /// It was on, and the mic muted or not.
+    On { muted: bool },
+}
+
+/// Voice mode before the restart this process came from. Read before [`after_restart`] writes its marker.
+pub(crate) fn carried_voice(session: Option<&SharedSession>) -> VoiceBefore {
+    let Some(report) = report() else {
+        return VoiceBefore::Off;
+    };
+    let entries = session
+        .map(|session| carried_entries(&lock(session)))
+        .unwrap_or_default();
+    carried_voice_of(&entries, &report.from)
+}
+
+pub(crate) fn carried_voice_of(entries: &[Entry], from: &str) -> VoiceBefore {
+    match carried_data_of(entries, from).and_then(|data| data.get("voice")) {
+        None => VoiceBefore::Unknown,
+        Some(Value::Null) => VoiceBefore::Off,
+        Some(voice) => VoiceBefore::On {
+            muted: voice["muted"].as_bool().unwrap_or(false),
+        },
+    }
 }
 
 /// The queues the hand-over of this restart carried, from the session entries; empty when none were carried or the

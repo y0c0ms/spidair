@@ -1,6 +1,6 @@
-//! The Git tab's rows and its drawing: the rows of the changes (three groups) and of the branch overlay, the top block
-//! (the branch and its ahead/behind), the commit message box, the red row of a failed write and the dim notes of a
-//! successful one: the body of `GitView::render`, which the side panel calls. The key hints are the side panel's foot.
+//! The Git tab's rows and its drawing: the rows of the changes (three groups, then the commits that wait) and of the branch
+//! overlay, the branch line, the commit message box, the red row of a failed write and the dim notes of a successful one
+//! (the next step's words and button are in `step.rs`): the body of `GitView::render`, which the side panel calls. The key hints are the side panel's foot.
 //! The state, the keys and the read and write plumbing are in `mod.rs`; the two are one `impl` of the same view, split
 //! so each file stays small.
 //!
@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+use super::step::Step;
 use super::{GitView, Group, MIN_LIST, MIN_PATH, Row, branches, status};
 use crate::overlay::git_commit::INLINE_ROWS;
 use crate::panel::side::ViewIcon;
@@ -54,7 +55,8 @@ impl GitView {
             .collect()
     }
 
-    /// Every row of the middle list, top to bottom: the changes, or the branch overlay while `b` has it open.
+    /// Every row of the middle list, top to bottom: the changes and the commits that wait, with the button of the next step
+    /// last; or the branch overlay while `b` has it open.
     pub(super) fn rows(&self) -> Vec<Row> {
         if self.repo_mode() {
             return self.repo_rows();
@@ -66,14 +68,22 @@ impl GitView {
             return self.overlay_rows();
         }
         let mut rows = Vec::new();
-        let filtering = !self.filter.trim().is_empty();
+        // STAGED keeps its row while a file is changed: with none there is nothing to stage.
+        let staged = self.filter.trim().is_empty() && self.count() > 0;
         for group in [Group::Staged, Group::Changed, Group::Untracked] {
             let shown = self.shown(group);
-            if shown.is_empty() && (filtering || group != Group::Staged) {
+            if shown.is_empty() && !(staged && group == Group::Staged) {
                 continue;
             }
             rows.push(Row::Header(group));
             rows.extend(shown.into_iter().map(|index| Row::File { group, index }));
+        }
+        rows.extend(self.waiting_rows(!rows.is_empty()));
+        if self
+            .step()
+            .is_some_and(|step| !step.commits() && step.button().is_some())
+        {
+            rows.push(Row::Step);
         }
         rows
     }
@@ -188,21 +198,59 @@ impl GitView {
         self.draw_foot(bottom, &mut canvas);
     }
 
-    /// Draws the changes mode in `body`: its label, the list of changes and, under it, the commit message box when there
-    /// is room for it beside the list.
+    /// Draws the changes mode in `body`: the state in words, the list and, under it, the button of the next step. The button
+    /// of a commit is in the commit message box, or stands alone where there is no room for the box beside the list.
     fn draw_changes(&mut self, body: Rect, canvas: &mut Canvas<'_>) {
         self.graph_area = Rect::default();
         self.graph_hits.clear();
-        let label = Rect::new(body.x, body.y, body.width, body.height.min(1));
-        self.draw_changes_label(label, canvas);
-        let rest = body.height - label.height;
-        let boxed = self.box_height(rest);
-        let list = Rect::new(body.x, body.y + label.height, body.width, rest - boxed);
+        self.button = Rect::default();
+        let state = self.draw_state(body, canvas);
+        let rest = body.height - state;
+        let boxed = if self.wants_box() { self.box_height(rest) } else { 0 };
+        let message = Rect::new(body.x, body.bottom() - boxed, body.width, boxed);
+        // Under the list while it is short, and always on screen when it is long.
+        let rows = self.rows();
+        let below = !self.lists_over() && self.step().and_then(Step::button).is_some() && boxed == 0;
+        // A blank row under the words, unless a row of the list would go for it.
+        let needs = rows.len() + if below { 2 } else { 0 };
+        let blank = u16::from(state > 0 && usize::from(rest - boxed) > needs);
+        let room = Rect::new(body.x, body.y + state + blank, body.width, rest - boxed - blank);
+        let gap = Self::list_gap(room.height, rows.len());
+        let list = if below {
+            let listed = rows.len() - usize::from(rows.last() == Some(&Row::Step));
+            let most = room.height.saturating_sub(1 + gap);
+            Rect {
+                height: u16::try_from(listed).unwrap_or(u16::MAX).min(most),
+                ..room
+            }
+        } else {
+            room
+        };
         self.list = list;
         self.draw_rows(list, canvas);
-        self.draw_menu(list, canvas);
-        let message = Rect::new(body.x, list.bottom(), body.width, boxed);
+        if below {
+            let button = Rect::new(room.x, list.bottom() + gap, room.width, 1).intersection(room);
+            self.draw_step(button, canvas);
+        }
+        // Over the button too: the menu opens under a row of the list.
+        self.draw_menu(room, canvas);
         self.draw_message(message, canvas);
+    }
+
+    /// The blank row between the list and its button: only when the room has more than three rows and the list more than
+    /// one, so the button never takes the only row of a short list.
+    fn list_gap(room_height: u16, rows: usize) -> u16 {
+        u16::from(room_height > 3 && rows > 1)
+    }
+
+    /// Whether another list (the branches, the picker) stands in the place of the changes.
+    fn lists_over(&self) -> bool {
+        self.picker.is_some() || self.branches_focus
+    }
+
+    /// Whether the commit box is wanted: there is something to commit, an amend was asked for, or the box has the keys.
+    pub(super) fn wants_box(&self) -> bool {
+        self.message_focus || self.message.options().0 || self.step().is_some_and(Step::commits)
     }
 
     /// Draws the open menu inside `area` and keeps the rectangle for its clicks.
@@ -222,23 +270,6 @@ impl GitView {
         }
         let wanted = if self.box_rows == 0 { BOX_HEIGHT } else { self.box_rows };
         wanted.clamp(BOX_HEIGHT, total - MIN_LIST)
-    }
-
-    /// The changes mode's label: `CHANGES` and how many files changed.
-    fn draw_changes_label(&self, rect: Rect, canvas: &mut Canvas<'_>) {
-        if rect.height == 0 {
-            return;
-        }
-        let count = self.count();
-        let files = if count == 1 { "file" } else { "files" };
-        let text = format!("CHANGES · {count} {files}");
-        canvas.buf.set_stringn(
-            rect.x,
-            rect.y,
-            &text,
-            usize::from(rect.width),
-            canvas.theme.fg(Token::Text),
-        );
     }
 }
 
@@ -269,8 +300,8 @@ impl GitView {
         y.saturating_sub(area.y).min(area.height)
     }
 
-    /// The header's branch chip: `⑂ shelf · main ▾  ↑2 ↓0`, the repository's folder (cut first) and the branch; the branch
-    /// picker's click target.
+    /// The header's branch chip: `⑂ shelf · main ▾`, the repository's folder (cut first) and the branch; the branch picker's
+    /// click target. Over the graph `↑2 ↓0` follows: the changes say it in words.
     fn draw_chip(&self, rect: Rect, canvas: &mut Canvas<'_>) {
         let Some(status) = &self.status else {
             self.draw_pending(rect, canvas);
@@ -284,17 +315,22 @@ impl GitView {
             |name| name.to_string_lossy().into_owned(),
         );
         let room = usize::from(rect.width);
-        let track = track_label(status.ahead, status.behind);
+        let track = if self.graph_focus {
+            track_label(status.ahead, status.behind)
+        } else {
+            String::new()
+        };
         // In a narrow column the folder gives way, then the end of a long branch: the branch and its ahead and behind
         // are what the row is for.
         let after = if track.is_empty() { 0 } else { track.width() + 2 };
         let fixed = mark.width() + 2 + caret(self.icons).width() + after;
         let branch = fit_right(&status.branch, room.saturating_sub(fixed));
         let branch = format!("{branch} {}", caret(self.icons));
-        let beside = [mark, " ", " · ", &branch, "  ", &track]
-            .iter()
-            .map(|part| part.width())
-            .sum::<usize>();
+        let beside = after
+            + [mark, " ", " · ", &branch]
+                .iter()
+                .map(|part| part.width())
+                .sum::<usize>();
         let folder = fit_right(&folder, room.saturating_sub(beside));
         let name = if folder.width() < 2 {
             format!("{mark} {branch}")
@@ -356,6 +392,8 @@ impl GitView {
         }
         let status = self.message_status();
         self.message.set_status(status);
+        let (label, key) = self.commit_button();
+        self.message.set_button(label, key);
         self.message
             .draw_inline(rect, self.message_focus, &mut *canvas.buf, canvas.theme);
     }
@@ -395,15 +433,31 @@ impl GitView {
         if area.height < 4 {
             return 0;
         }
-        let error = u16::try_from(self.error_lines(area.width).len()).unwrap_or(u16::MAX);
+        let error =
+            u16::try_from(self.error_lines(area.width).len() + self.foot_results(area.width).len()).unwrap_or(u16::MAX);
         let warning = u16::try_from(self.warning_lines(area.width).len()).unwrap_or(u16::MAX);
-        // The name prompt or the confirm box takes two rows; otherwise a body without the panel's keys keeps one key line.
+        // The name prompt or the confirm box takes two rows; otherwise the changes name the ways on, and another list keeps
+        // one key line while the panel's foot does not have it.
         let question = if self.confirm.is_some() || self.prompt.is_some() {
             2
         } else {
-            u16::from(!self.foot_keys)
+            u16::from(!self.foot_keys || self.shows_changes())
         };
         error + warning + question
+    }
+
+    /// Whether the changes have the body and the keys: no other list, no graph, no open commit box.
+    fn shows_changes(&self) -> bool {
+        !self.repo_mode() && !self.graph_focus && !self.lists_over() && !self.message_focus && self.status.is_some()
+    }
+
+    /// What the last action did, in the foot of the graph: the changes say it above their list.
+    fn foot_results(&self, width: u16) -> Vec<String> {
+        if self.graph_focus {
+            self.result_lines(width)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Draws the foot: the red row of a failed write, the dim notes of a successful one, then the name prompt or the
@@ -414,6 +468,10 @@ impl GitView {
         let mut y = area.y;
         for line in self.error_lines(area.width) {
             crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Error);
+            y = y.saturating_add(1);
+        }
+        for line in self.foot_results(area.width) {
+            crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Success);
             y = y.saturating_add(1);
         }
         for line in self.warning_lines(area.width) {
@@ -448,8 +506,14 @@ impl GitView {
         if let Some(confirm) = &self.confirm {
             let question = format!("╭ {}?", confirm.question);
             crate::panel::side::foot_row(area, y, buf, theme, &question, Token::Text);
-            let keys = confirm_keys(&confirm.options);
+            let keys = confirm_keys(&confirm.options, usize::from(area.width));
             crate::panel::side::foot_row(area, y.saturating_add(1), buf, theme, &keys, Token::Dim);
+            return;
+        }
+        if self.shows_changes() {
+            let fits = |line: &&&str| line.width() <= usize::from(area.width);
+            let line = WAYS_ON.iter().find(fits).unwrap_or(&WAYS_ON[1]);
+            crate::panel::side::foot_row(area, y, buf, theme, line, Token::Dim);
             return;
         }
         // The panel's foot draws the keys while the column has the focus; otherwise the body keeps one key line.
@@ -465,7 +529,9 @@ impl GitView {
         if area.height == 0 {
             return;
         }
-        let rows = self.rows();
+        let mut rows = self.rows();
+        // The button has a place of its own under the list.
+        rows.pop_if(|row| *row == Row::Step);
         let visible = usize::from(area.height);
         if self.follow {
             reveal(&mut self.scroll, self.cursor, visible);
@@ -500,7 +566,10 @@ impl GitView {
             Row::Origin { remote } => self.draw_origin(remote, rect, base, canvas),
             Row::Remote { remote, index } => self.draw_remote(remote, index, rect, base, canvas),
             Row::Repo(index) => self.draw_repo(index, rect, base, canvas),
-            Row::Blank => {}
+            Row::Waiting(side) => self.draw_side(side, rect, base, canvas),
+            Row::Commit { side, index } => self.draw_commit(side, index, rect, base, canvas),
+            Row::More(side) => self.draw_more(side, rect, canvas),
+            Row::Blank | Row::Step => {}
         }
     }
 
@@ -737,6 +806,9 @@ impl GitView {
 
 /// The commit message box's height: its rows and the two borders.
 pub(super) const BOX_HEIGHT: u16 = INLINE_ROWS + 2;
+/// The last line of the changes, and the same for a narrow column: the two other parts of the tab, and the list of every
+/// key.
+const WAYS_ON: [&str; 2] = ["b branches · g history · ? all keys", "b branches · g history · ?"];
 /// Most rows the notes of a write take in the foot; the note that does not fit is counted in a `… N more` row.
 const WARNING_ROWS: usize = 4;
 /// Most rows one note takes in the foot: a longer note ends in `…`.
@@ -761,16 +833,20 @@ fn counts_label(entry: &status::Entry) -> Option<String> {
     }
 }
 
-/// `↑a ↓b`, or nothing when the branch is level with its upstream.
 /// The caret after a name that opens a list: `▾`, or `v` in the ASCII set.
 pub(super) fn caret(mode: IconMode) -> &'static str {
     glyphs(mode).open
 }
 
-/// The confirm box's keys: a single question takes `y` or `enter`; a question with choices names each key.
-fn confirm_keys(options: &[super::Choice]) -> String {
+/// The confirm box's keys in `room` columns: a single question takes `y` or `enter` (the shorter form names one key for
+/// each answer); a question with choices names each key.
+fn confirm_keys(options: &[super::Choice], room: usize) -> String {
     if let [only] = options {
-        return format!("╰ {} / enter {} · n / esc cancels", only.key, only.label);
+        let all = format!("╰ {} / enter {} · n / esc cancels", only.key, only.label);
+        if all.width() <= room {
+            return all;
+        }
+        return format!("╰ {} {} · n cancels", only.key, only.label);
     }
     let mut parts: Vec<String> = options
         .iter()
@@ -780,6 +856,7 @@ fn confirm_keys(options: &[super::Choice]) -> String {
     format!("╰ {}", parts.join(" · "))
 }
 
+/// `↑a ↓b`, or nothing when the branch is level with its upstream.
 fn track_label(ahead: u32, behind: u32) -> String {
     if ahead == 0 && behind == 0 {
         String::new()
@@ -810,7 +887,7 @@ fn fit_left(path: &str, max: usize) -> String {
 }
 
 /// `text` cut from the right to at most `max` columns with a trailing `…`, so the end of what was typed shows.
-fn fit_right(text: &str, max: usize) -> String {
+pub(super) fn fit_right(text: &str, max: usize) -> String {
     if text.width() <= max {
         return text.to_owned();
     }
@@ -889,5 +966,106 @@ mod hostile {
             prop_assert!(UnicodeWidthStr::width(fit_right(&text, max).as_str()) <= max);
         }
 
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::super::tests::{sample_view, settle};
+    use super::*;
+    use crate::panel::git::waiting::Waiting;
+
+    fn canvas<'a>(buf: &'a mut Buffer, theme: &'a Theme) -> Canvas<'a> {
+        Canvas { buf, theme }
+    }
+
+    #[test]
+    fn a_commit_step_has_no_step_row_and_a_level_step_has_none_either() {
+        let mut commit = sample_view();
+        commit.status.as_mut().expect("status").staged = vec![status::Entry {
+            letter: 'M',
+            path: "a.txt".into(),
+            from: None,
+            added: Some(1),
+            removed: Some(0),
+        }];
+        assert!(commit.step().is_some_and(Step::commits));
+        assert!(!commit.rows().contains(&Row::Step), "the commit button is in the box");
+        let mut level = sample_view();
+        {
+            let status = level.status.as_mut().expect("status");
+            status.changed.clear();
+            status.untracked.clear();
+            status.staged.clear();
+            status.ahead = 0;
+            status.behind = 0;
+        }
+        level.waiting = Waiting::default();
+        assert_eq!(level.step(), Some(Step::Level));
+        assert!(!level.rows().contains(&Row::Step), "nothing to run: no button row");
+    }
+
+    #[test]
+    fn the_list_gap_needs_more_than_three_rows_and_more_than_one_row_of_list() {
+        assert_eq!(GitView::list_gap(3, 2), 0, "three rows: no gap");
+        assert_eq!(GitView::list_gap(4, 2), 1);
+        assert_eq!(GitView::list_gap(4, 1), 0, "a single row: no gap");
+        assert_eq!(GitView::list_gap(4, 0), 0);
+        assert_eq!(GitView::list_gap(10, 5), 1);
+    }
+
+    #[test]
+    fn a_pending_tab_with_no_state_takes_no_blank_row_under_its_words() {
+        let mut view = GitView::new();
+        let theme = Theme::default();
+        let body = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(body);
+        view.draw_changes(body, &mut canvas(&mut buf, &theme));
+        assert_eq!(view.list.y, body.y, "no words above: the list starts at the top");
+    }
+
+    #[test]
+    fn the_room_ends_above_the_box_and_at_the_bottom() {
+        let theme = Theme::default();
+        let body = Rect::new(0, 0, 40, 20);
+        // With the commit box open, the list ends above the box.
+        let mut boxed = sample_view();
+        boxed.status.as_mut().expect("status").staged = vec![status::Entry {
+            letter: 'M',
+            path: "a.txt".into(),
+            from: None,
+            added: Some(1),
+            removed: Some(0),
+        }];
+        let mut buf = Buffer::empty(body);
+        boxed.draw_changes(body, &mut canvas(&mut buf, &theme));
+        assert!(boxed.message_area.height > 0, "the commit box is drawn");
+        assert!(
+            boxed.list.y + boxed.list.height <= body.bottom() - boxed.message_area.height,
+            "the list ends above the box: list {:?}, box {:?}",
+            boxed.list,
+            boxed.message_area
+        );
+        // With no box, the list ends at the bottom whatever the blank row did.
+        let mut plain = sample_view();
+        {
+            let status = plain.status.as_mut().expect("status");
+            status.changed.clear();
+            status.untracked.clear();
+            status.staged.clear();
+            status.ahead = 0;
+            status.behind = 0;
+        }
+        plain.waiting = Waiting::default();
+        let mut buf = Buffer::empty(body);
+        plain.draw_changes(body, &mut canvas(&mut buf, &theme));
+        assert_eq!(plain.message_area.height, 0);
+        assert!(
+            plain.list.y + plain.list.height <= body.bottom(),
+            "the list ends at the bottom: {:?}",
+            plain.list
+        );
+        // A read that is not shown changes nothing on screen.
+        settle(&mut plain);
     }
 }

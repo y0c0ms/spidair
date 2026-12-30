@@ -58,8 +58,26 @@ impl Controls {
     pub(super) fn session_switched(&self, messages: &[Message]) {
         crate::cmd_rewind::follow_session(self);
         // The id and the conversation in one step: a job that ends now stays with the session it was started in.
+        // Without a session file there is still an id: the providers key on it (OpenCode refuses a request without), and
+        // a job's result finds its conversation by it.
         let id = self.session.as_ref().map(|s| lock(s).id().to_owned());
-        self.agent.switch_conversation(id, messages.to_vec());
+        let saved = id.is_some();
+        let id = id.unwrap_or_else(spidair_session::new_session_id);
+        // The id, the conversation and whether it has a session file in one step: a job of this conversation that ends
+        // now is told of it as it is, and stays with the session it was started in.
+        self.agent
+            .switch_conversation(Some(id.clone()), messages.to_vec(), saved);
+        {
+            let prompts = self.prompts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wiring) = &prompts.wiring {
+                wiring.session_changed(&id);
+            }
+            // The welcome's Resume list (and alt+N) is of now, not of when this process started.
+            if let Some(reads) = &prompts.welcome {
+                let current = self.session.as_ref().map(|s| lock(s).path().to_owned());
+                crate::welcome_recent::spawn(reads.clone().with_current(current), self.ui.clone());
+            }
+        }
         crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref(), Some(&self.ui));
         let state = self
             .session
@@ -81,6 +99,16 @@ impl Controls {
     pub(super) fn adopt_session_mode(&self) {
         let leads = self.session.as_ref().is_some_and(|s| lock(s).leads_mode());
         lock_state(&self.state).leads = leads;
+        // The runs' depth limit is the runner's flag: the screen and the children speak of the same mode.
+        if let Some(runner) = &self.runner {
+            runner.swarm_leads().store(leads, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Tells the cache stats the conversation now in place: a move back keeps its cached prefix when its messages are
+    /// still there (`/revert`, `/tree`, `/fork`, `/rewind`, a dropped prompt).
+    pub(crate) fn remember_cache_prefix(&self) {
+        self.host.rewind_cache(&self.agent.messages());
     }
 
     /// The reset `/new`, `/fork` and `/clone` share: `session` (when there is one) becomes the session the conversation
@@ -100,6 +128,7 @@ impl Controls {
         // The cache lifetime is the session's choice, else the setting: the provider was built with the one before.
         self.apply_retention();
         self.conversation_replaced(cut_from);
+        self.host.rewind_cache(messages);
         self.show_conversation(messages, events);
     }
 
@@ -113,6 +142,7 @@ impl Controls {
 
     async fn start_new_session(&self) {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
             Ok(fresh) => fresh,
@@ -173,6 +203,7 @@ impl Controls {
 
     async fn write_copy(&self) {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let messages = self.agent.messages();
         if messages.is_empty() {
@@ -201,6 +232,7 @@ impl Controls {
     /// Puts the branch in place and returns the text it wants in the editor.
     async fn show_branch(&self, branch: Branch) -> Option<String> {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
@@ -280,6 +312,7 @@ impl Controls {
     /// that ended while another was open, and by an earlier process.
     async fn put_in_place(&self, shared: &SharedSession, session: Session) -> Result<Vec<Message>> {
         loop_host::leave_session(self);
+        self.shell.stop().await;
         let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
         let context = session.build_context()?;
@@ -304,6 +337,7 @@ impl Controls {
         self.session_switched(&context.messages);
         self.replace_conversation(&context);
         self.conversation_replaced(None);
+        self.host.rewind_cache(&[]);
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
         self.show_conversation(&context.messages, Vec::new());
@@ -413,14 +447,15 @@ impl Controls {
         let Some(level) = recorded.and_then(|l| l.parse::<ThinkingLevel>().ok()) else {
             return;
         };
-        // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
-        // chosen level becomes the request effort, which is what the requests send.
-        if spidair_rpc::set_thinking(&self.agent, level).is_ok() {
-            // The session's level is the operator's choice, also on a model that sends another for it.
-            let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
-            self.agent.set_thinking_as(level, sent);
-        } else if let Some(effort) = self.agent.request_thinking() {
-            self.agent.set_thinking(effort);
+        // The session's level is the operator's choice, also on a model that sends another for it.
+        let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
+        match self.agent.request_thinking() {
+            // The conversation was sent with thinking off, or on: the requests go on so, and the level says it.
+            Some(effort) if spidair_provider::crosses_off(effort, sent) => self.agent.set_thinking(effort),
+            _ => {
+                spidair_rpc::set_thinking(&self.agent, level);
+                self.agent.set_thinking_as(level, sent);
+            }
         }
     }
 
@@ -554,6 +589,7 @@ impl Controls {
         self.replace_conversation(&context);
         let cut_from = (!context.messages.is_empty()).then(|| lock(shared).id().to_owned());
         self.conversation_replaced(cut_from);
+        self.host.rewind_cache(&context.messages);
         self.show_conversation(&context.messages, replay_messages(context.messages.clone()));
         Some(text)
     }

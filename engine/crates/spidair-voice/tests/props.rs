@@ -284,13 +284,10 @@ proptest! {
     }
 
     #[test]
-    fn proptest_cut_rules_hold(sentences in proptest::collection::vec("[A-Za-z ]{1,140}[.!?]", 0..12)) {
-        let kept = speech::cut(&sentences);
-        prop_assert!(kept.len() <= 6);
-        prop_assert!(kept.len() <= sentences.len());
-        prop_assert_eq!(&kept[..], &sentences[..kept.len()], "a prefix, cut on a sentence boundary");
-        let total: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + kept.len().saturating_sub(1);
-        prop_assert!(total <= 600, "{total}");
+    fn proptest_pieces_lose_no_word(sentence in "([a-z]{1,23}(, | )){0,120}[a-z]{1,23}[.!?]") {
+        let pieces = speech::pieces(&sentence);
+        prop_assert!(pieces.iter().all(|p| (1..=speech::PIECE_MAX_CHARS).contains(&p.chars().count())), "{:?}", pieces);
+        prop_assert_eq!(pieces.join(" "), sentence);
     }
 
     #[test]

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+encoding_rs.workspace = true
 globset.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
@@ -18,6 +19,7 @@ ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+spidair-bash.workspace = true
 spidair-proctree.workspace = true
 spidair-types.workspace = true
 spidair-image.workspace = true

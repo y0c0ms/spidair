@@ -30,12 +30,25 @@ pub fn subagent(path: &Path, provider: &str, id: &str) -> Option<bool> {
 /// not a JSON object is an error and is left alone. Mode 0600 on unix.
 pub fn set_subagent(path: &Path, provider: &str, id: &str, subagent: Option<bool>) -> Result<()> {
     settings_file::change_object(path, FileKind::Secret, |root| {
+        // A model of the file's own `models` list may say `subagent: true` itself: clearing the override alone would
+        // leave it marked, so an explicit `false` is written then, and the panel shows "not marked".
+        let own_marked = root
+            .get("providers")
+            .and_then(|p| p.get(provider))
+            .and_then(|p| p.get("models"))
+            .and_then(Value::as_array)
+            .is_some_and(|models| {
+                models.iter().any(|m| {
+                    m.get("id").and_then(Value::as_str) == Some(id) && m.get("subagent") == Some(&Value::Bool(true))
+                })
+            });
         let mut providers = child(root, "providers");
         let mut entry = child(&providers, provider);
         let mut overrides = child(&entry, "modelOverrides");
         let mut model = child(&overrides, id);
         match subagent {
             Some(flag) => model.insert("subagent".to_owned(), Value::Bool(flag)),
+            None if own_marked => model.insert("subagent".to_owned(), Value::Bool(false)),
             None => model.remove("subagent"),
         };
         put_or_remove(&mut overrides, id, model);
@@ -84,6 +97,45 @@ mod tests {
             Some(true),
             "the flag round-trips"
         );
+    }
+
+    /// A model whose own definition says `subagent: true` stays marked unless an explicit `false` is written.
+    #[test]
+    fn taking_the_mark_off_a_model_that_says_it_itself_writes_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        std::fs::write(
+            &file,
+            json!({"providers": {"acme": {"api": "openai-completions", "baseUrl": "http://acme", "apiKey": "k",
+                     "models": [{"id": "m", "subagent": true}]}}})
+            .to_string(),
+        )
+        .unwrap();
+        set_subagent(&file, "acme", "m", None).unwrap();
+        assert_eq!(
+            subagent(&file, "acme", "m"),
+            Some(false),
+            "an explicit false overrides the model's own true"
+        );
+    }
+
+    /// Another model of the file that says `subagent: true` does not make clearing this model's override write an
+    /// explicit `false`: only a model of that id that says so is kept marked against itself.
+    #[test]
+    fn clearing_another_model_writes_no_false_because_a_different_model_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        std::fs::write(
+            &file,
+            json!({"providers": {"acme": {"api": "openai-completions", "baseUrl": "http://acme", "apiKey": "k",
+                     "models": [{"id": "other", "subagent": true}]}}})
+            .to_string(),
+        )
+        .unwrap();
+        set_subagent(&file, "acme", "m", None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("\"subagent\":false"), "{text}");
+        assert_eq!(subagent(&file, "acme", "m"), None);
     }
 
     #[test]

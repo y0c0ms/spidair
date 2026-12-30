@@ -70,3 +70,65 @@ async fn an_archive_over_the_limit_is_refused() {
     server.await.unwrap();
     assert!(error.contains("larger than"), "{error}");
 }
+
+/// One connection: a JSON body of two bytes 200 ms apart, or silence when `silent`.
+async fn answer(mut stream: tokio::net::TcpStream, silent: bool) {
+    let mut request = [0; 4096];
+    let _ = stream.read(&mut request).await;
+    if silent {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        return;
+    }
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    for byte in b"[]" {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if stream.write_all(&[*byte]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Answers every connection on `listener` as [`answer`] does.
+async fn serve_each(listener: std::sync::Arc<tokio::net::TcpListener>, silent: bool) {
+    while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(answer(stream, silent));
+    }
+}
+
+/// A link that keeps sending lasts as long as it takes: a small total deadline cuts a slow-but-steady download, while
+/// a client with no total deadline (what the updater uses) reads it; a server that goes silent fails on the read
+/// timeout.
+#[tokio::test]
+async fn a_slow_but_steady_download_is_not_cut_and_a_silent_server_fails() {
+    let listener = std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let steady = tokio::spawn(serve_each(std::sync::Arc::clone(&listener), false));
+    let config = || UpdateConfig::new(base.clone(), "y0c0ms/spidair", None);
+    // The whole request takes 400 ms: a 200 ms total deadline cuts it; with none and a 300 ms read timeout it is read.
+    let cut = ReleaseClient::with_limits(
+        config(),
+        Some(std::time::Duration::from_millis(200)),
+        std::time::Duration::from_millis(300),
+    )
+    .unwrap();
+    assert!(cut.releases().await.is_err(), "a total deadline cuts it");
+    let client = ReleaseClient::with_limits(config(), None, std::time::Duration::from_millis(300)).unwrap();
+    assert!(client.releases().await.unwrap().is_empty());
+    steady.abort();
+
+    // A server that accepts and then sends nothing fails after the read timeout.
+    let listener = std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let silent = tokio::spawn(serve_each(std::sync::Arc::clone(&listener), true));
+    let client = ReleaseClient::with_limits(
+        UpdateConfig::new(base, "y0c0ms/spidair", None),
+        None,
+        std::time::Duration::from_millis(200),
+    )
+    .unwrap();
+    assert!(client.releases().await.is_err(), "silence fails on the read timeout");
+    silent.abort();
+}

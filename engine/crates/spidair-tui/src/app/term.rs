@@ -30,6 +30,10 @@ pub use self::panic::{GiveBackOnPanic, set_panic_log};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Keyboard enhancement flags were pushed and must be popped.
 static ENHANCED: AtomicBool = AtomicBool::new(false);
+/// The key releases are wanted (hold to speak is set up): they are asked for with the enhancement flags.
+static RELEASES: AtomicBool = AtomicBool::new(false);
+/// The focus is reported (while hold to speak records) and must be switched off.
+static FOCUS: AtomicBool = AtomicBool::new(false);
 /// The window title was pushed on the terminal's title stack and must be popped.
 static TITLED: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +55,11 @@ impl<W: Write> Term<W> {
     /// One frame inside a synchronized update, so the terminal shows it at once.
     pub(super) fn draw(&mut self, app: &mut App) -> io::Result<()> {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        self.terminal.draw(|frame| app.draw(frame))?;
+        let pictures = self.terminal.backend().pictures();
+        self.terminal.draw(|frame| {
+            app.draw(frame);
+            pictures.set(app.shows_picture());
+        })?;
         // A sixel picture that moved or was removed leaves its old cells behind (they are blank in both frames), so the
         // screen is cleared and drawn once more, before the synchronized update ends.
         if app.take_full_repaint() {
@@ -61,12 +69,33 @@ impl<W: Write> Term<W> {
         }
         // Kitty images go out after the frame, placed at the cells the frame left blank.
         if let Some(bytes) = app.take_kitty_write() {
+            let last = |escape: &[u8]| bytes.windows(escape.len()).rposition(|part| part == escape);
+            debug_assert!(
+                app.shows_picture() || last(b"\x1b_Ga=p,") <= last(b"\x1b_Ga=d,"),
+                "a view places a picture and does not say so (`SideView::shows_picture`): a scroll would move it"
+            );
             self.terminal.backend_mut().write_all(&bytes)?;
         }
         // Clipboard sequences of a copied selection (OSC 52), queued by the app's mouse handling.
         let copied = app.take_terminal_bytes();
         self.terminal.backend_mut().write_all(&copied)?;
         execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)
+    }
+
+    /// Pushes the keyboard enhancement flags to the terminal when it says it has them (`supported`), and marks them on.
+    pub(super) fn ask_keyboard(&mut self, supported: bool) -> io::Result<()> {
+        enhance_keyboard(self.terminal.backend_mut(), supported)
+    }
+
+    /// Takes the terminal back after [`Term::suspend`]: app mode again, and the ratatui buffer is cleared so the next
+    /// frame paints everything.
+    pub(super) fn resume(&mut self) -> io::Result<()> {
+        terminal::enable_raw_mode()?;
+        ACTIVE.store(true, Ordering::SeqCst);
+        enter_screen(self.terminal.backend_mut())?;
+        let supported = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        self.ask_keyboard(supported)?;
+        self.terminal.clear()
     }
 
     /// The boot animation's frame: `render` draws it, in a synchronized update like [`Self::draw`]. The cursor is hidden
@@ -101,7 +130,8 @@ impl Term {
     /// Takes the terminal. A terminal that never says what its keyboard can do holds this for 2 s (crossterm's limit).
     pub(super) fn enter() -> io::Result<Self> {
         let mut term = Self::enter_unasked()?;
-        term.ask_keyboard()?;
+        let supported = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        term.ask_keyboard(supported)?;
         Ok(term)
     }
 
@@ -123,25 +153,10 @@ impl Term {
         Ok(term)
     }
 
-    /// Asks the terminal for the keyboard enhancement flags and turns them on when it has them.
-    pub(super) fn ask_keyboard(&mut self) -> io::Result<()> {
-        enhance_keyboard(self.terminal.backend_mut())
-    }
-
     /// Gives the terminal back to the normal screen and cooked mode, for an external program (the editor) that runs
     /// in the foreground. [`Term::resume`] takes it back.
     pub(super) fn suspend() {
         restore();
-    }
-
-    /// Takes the terminal back after [`Term::suspend`]: app mode again, and the ratatui buffer is cleared so the next
-    /// frame paints everything.
-    pub(super) fn resume(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        ACTIVE.store(true, Ordering::SeqCst);
-        enter_screen(self.terminal.backend_mut())?;
-        self.ask_keyboard()?;
-        self.terminal.clear()
     }
 
     /// Hands the terminal and this process over to `handover`: the terminal is given back first, then the program
@@ -210,18 +225,37 @@ fn enter_screen(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// The keyboard enhancement flags, when the terminal says it has them. Raw mode is on.
-fn enhance_keyboard(out: &mut impl Write) -> io::Result<()> {
+/// The keyboard enhancement flags, when the terminal says it has them (`supported`). Raw mode is on.
+fn enhance_keyboard(out: &mut impl Write, supported: bool) -> io::Result<()> {
     // Pushed twice they would have to be popped twice.
-    if !ENHANCED.load(Ordering::SeqCst) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
+    if !ENHANCED.load(Ordering::SeqCst) && supported {
         // Disambiguated escape codes report Shift+Enter and Alt+Enter apart from Enter.
-        execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
+        let mut flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        flags.set(
+            KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+            RELEASES.load(Ordering::SeqCst),
+        );
+        execute!(out, PushKeyboardEnhancementFlags(flags))?;
         ENHANCED.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// From now on the terminal is asked to report a key's release. The sequence that asks it now, for a terminal that has its
+/// flags already.
+pub(super) fn want_releases() -> &'static [u8] {
+    let asked = RELEASES.swap(true, Ordering::SeqCst);
+    if asked || !ENHANCED.load(Ordering::SeqCst) {
+        return b"";
+    }
+    // Kitty's protocol: set the bits of 2 (event types), leave the others.
+    b"\x1b[=2;2u"
+}
+
+/// The sequence that has the terminal report its focus, or no longer.
+pub(super) fn report_focus(on: bool) -> &'static [u8] {
+    FOCUS.store(on, Ordering::SeqCst);
+    if on { b"\x1b[?1004h" } else { b"\x1b[?1004l" }
 }
 
 /// The window title: `spidair - <cwd>`, without control characters, at most [`TITLE_MAX`] characters.
@@ -284,6 +318,9 @@ fn restore() {
     let enhanced = ENHANCED.swap(false, Ordering::SeqCst);
     let titled = TITLED.swap(false, Ordering::SeqCst);
     let mut out = io::stdout();
+    if FOCUS.swap(false, Ordering::SeqCst) {
+        out.write_all(b"\x1b[?1004l").ok();
+    }
     write_restore(&mut out, enhanced, titled);
     terminal::disable_raw_mode().ok();
 }
@@ -304,6 +341,127 @@ fn write_restore(out: &mut impl Write, enhanced: bool, titled: bool) {
         write_title_restore(out).ok();
     }
     out.flush().ok();
+}
+
+// Unix only: on Windows crossterm's keyboard enhancement push writes nothing to the terminal, so there are no bytes for a
+// test to see there. Two attributes: clippy's `allow-unwrap-in-tests` knows `cfg(test)`, not `cfg(all(test, unix))`.
+#[cfg(test)]
+#[cfg(unix)]
+mod release_tests {
+    use super::{ENHANCED, Ordering, RELEASES, ScrollBackend, Term, enhance_keyboard, want_releases};
+
+    /// One test for the statics: a terminal that takes the flags is sent the push once, with the release reporting when
+    /// it is wanted; one that does not is sent nothing; releases are added to flags pushed after they were asked for.
+    #[test]
+    fn the_flags_and_the_releases_are_asked_for_once() {
+        ENHANCED.store(false, Ordering::SeqCst);
+        RELEASES.store(false, Ordering::SeqCst);
+        // A terminal that does not say it has them gets nothing and is not marked.
+        let mut out = Vec::new();
+        enhance_keyboard(&mut out, false).unwrap();
+        assert!(out.is_empty() && !ENHANCED.load(Ordering::SeqCst), "{out:?}");
+        // One that has them is sent the disambiguated escape codes, once.
+        let mut out = Vec::new();
+        enhance_keyboard(&mut out, true).unwrap();
+        assert_eq!(out, b"\x1b[>1u");
+        assert!(ENHANCED.load(Ordering::SeqCst));
+        let mut out = Vec::new();
+        enhance_keyboard(&mut out, true).unwrap();
+        assert!(out.is_empty(), "pushed twice they would need two pops: {out:?}");
+        // The key releases are asked for once, and added to flags pushed after that.
+        assert_eq!(want_releases(), b"\x1b[=2;2u");
+        assert_eq!(want_releases(), b"", "once");
+        ENHANCED.store(false, Ordering::SeqCst);
+        let mut out = Vec::new();
+        enhance_keyboard(&mut out, true).unwrap();
+        assert_eq!(out, b"\x1b[>3u");
+        RELEASES.store(false, Ordering::SeqCst);
+        ENHANCED.store(false, Ordering::SeqCst);
+
+        // Term::ask_keyboard writes the push to its own terminal: nothing when the terminal says it has no flags, the
+        // push once when it says it has them.
+        let seen = Seen::default();
+        let mut term = term_over(seen.clone());
+        term.ask_keyboard(false).unwrap();
+        assert!(
+            seen.take().is_empty() && !ENHANCED.load(Ordering::SeqCst),
+            "nothing without support"
+        );
+        term.ask_keyboard(true).unwrap();
+        assert_eq!(seen.take(), b"\x1b[>1u");
+        assert!(ENHANCED.load(Ordering::SeqCst));
+        term.ask_keyboard(true).unwrap();
+        assert!(seen.take().is_empty(), "pushed once");
+        ENHANCED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn ask_once_asks_the_terminal_once_and_a_resume_takes_it_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
+        let seen = Seen::default();
+        let mut term = term_over(seen.clone());
+        let mut asked = false;
+        let calls = AtomicUsize::new(0);
+        crate::app::opening::ask_once_with(&mut term, &mut asked, || {
+            calls.fetch_add(1, Atomic::SeqCst);
+            false
+        })
+        .unwrap();
+        assert_eq!(calls.load(Atomic::SeqCst), 1, "one question");
+        assert!(asked, "marked asked");
+        crate::app::opening::ask_once_with(&mut term, &mut asked, || {
+            calls.fetch_add(1, Atomic::SeqCst);
+            false
+        })
+        .unwrap();
+        assert_eq!(calls.load(Atomic::SeqCst), 1, "never asked twice");
+        // The question the start makes marks the terminal asked, even when it says it has no flags.
+        let mut asked = false;
+        crate::app::opening::ask_once(&mut term, &mut asked).unwrap();
+        assert!(asked, "ask_once marks the terminal asked");
+        // A resume that succeeds puts the terminal on the screen; one that fails says so.
+        if term.resume().is_ok() {
+            assert!(!seen.take().is_empty(), "resume enters the screen");
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Seen {
+        fn take(&self) -> Vec<u8> {
+            std::mem::take(&mut *self.0.lock().expect("buffer"))
+        }
+    }
+
+    impl std::io::Write for Seen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `Term` whose terminal is the buffer `seen`, never entered: asking for the keyboard flags writes there.
+    fn term_over(seen: Seen) -> Term<Seen> {
+        use ratatui::Terminal;
+        use ratatui::TerminalOptions;
+        use ratatui::Viewport;
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Rect;
+        let size = Rect::new(0, 0, 80, 24);
+        let options = TerminalOptions {
+            viewport: Viewport::Fixed(size),
+        };
+        let backend = ScrollBackend::new(CrosstermBackend::new(seen), size);
+        Term {
+            terminal: Terminal::with_options(backend, options).expect("a terminal over a buffer"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +489,8 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+
+    mod pictures;
 
     /// Output the test can take the bytes of, frame by frame.
     #[derive(Clone, Default)]
@@ -399,7 +559,8 @@ mod tests {
         s
     }
 
-    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC) and text.
+    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC), text, and the pictures
+    /// (see [`pictures`]), which a scroll moves with the rows they are on.
     struct Screen {
         w: usize,
         h: usize,
@@ -407,6 +568,9 @@ mod tests {
         row: usize,
         col: usize,
         region: (usize, usize),
+        saved: (usize, usize),
+        /// What of which picture each cell shows, the one on top last.
+        under: Vec<Vec<Vec<pictures::Part>>>,
         /// Cells written a second time within one [`Screen::feed`], over all feeds.
         rewritten: usize,
     }
@@ -420,6 +584,8 @@ mod tests {
                 row: 0,
                 col: 0,
                 region: (0, h - 1),
+                saved: (0, 0),
+                under: vec![vec![Vec::new(); w]; h],
                 rewritten: 0,
             }
         }
@@ -448,7 +614,20 @@ mod tests {
                         }
                         i = j + 1;
                     }
-                    '\x1b' => i += 2,
+                    '\x1b' if matches!(cs.get(i + 1), Some('_' | 'P')) => {
+                        let end = (i + 2..cs.len()).find(|&j| cs[j] == '\x1b').unwrap_or(cs.len());
+                        let body: String = cs[i + 2..end].iter().collect();
+                        self.picture(cs[i + 1], &body);
+                        i = end + 2;
+                    }
+                    '\x1b' => {
+                        match cs.get(i + 1) {
+                            Some('7') => self.saved = (self.row, self.col),
+                            Some('8') => (self.row, self.col) = self.saved,
+                            _ => {}
+                        }
+                        i += 2;
+                    }
                     '\r' => {
                         self.col = 0;
                         i += 1;
@@ -459,6 +638,7 @@ mod tests {
                             self.rows[self.row][self.col] = c;
                             let again = std::mem::replace(&mut written[self.row * self.w + self.col], true);
                             self.rewritten += usize::from(again);
+                            self.write_over();
                         }
                         self.col += 1;
                         i += 1;
@@ -496,10 +676,10 @@ mod tests {
                     let n = p1.max(1);
                     let (top, bottom) = self.region;
                     for y in top..=bottom {
-                        self.rows[y] = if y + n <= bottom {
-                            self.rows[y + n].clone()
+                        (self.rows[y], self.under[y]) = if y + n <= bottom {
+                            (self.rows[y + n].clone(), self.under[y + n].clone())
                         } else {
-                            self.blank_row()
+                            (self.blank_row(), vec![Vec::new(); self.w])
                         };
                     }
                 }
@@ -605,6 +785,16 @@ mod tests {
             }
         }
 
+        /// Draws the app as it is; returns the frame's bytes.
+        fn draw(&mut self, screen: &mut Screen) -> Vec<u8> {
+            self.app.tick(self.now);
+            self.app.fix_draw_clock(Some(self.now));
+            self.term.draw(&mut self.app).unwrap();
+            let bytes = self.sink.take();
+            screen.feed(&bytes);
+            bytes
+        }
+
         /// Draws the next frame (16 ms later); returns the frame's bytes and whether the screen matches ratatui's.
         fn step(&mut self, screen: &mut Screen) -> Split {
             while self.next < self.deltas.len() && self.next * 10 <= self.frame * 16 {
@@ -618,11 +808,7 @@ mod tests {
                 self.app.handle_agent(&ev, self.now);
                 self.next += 1;
             }
-            self.app.tick(self.now);
-            self.app.fix_draw_clock(Some(self.now));
-            self.term.draw(&mut self.app).unwrap();
-            let bytes = self.sink.take();
-            screen.feed(&bytes);
+            let bytes = self.draw(screen);
             let mut expected = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
             expected.draw(|f| self.app.draw(f)).unwrap();
             screen.assert_shows(expected.backend().buffer(), self.frame);

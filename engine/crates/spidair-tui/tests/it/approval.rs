@@ -118,12 +118,12 @@ async fn a_dialog_nobody_answers_refuses_with_no_answer_within_the_wait() {
     asked(&mut app, &mut gate).await;
     assert!(shows(&mut app, "Allow bash?"), "the dialog is open");
     let refusal = pending.await.unwrap().unwrap_err();
-    assert!(refusal.starts_with("no answer within 30 s: bash `rm a`"), "{refusal}");
+    assert!(refusal.starts_with("no answer within 60 s: bash `rm a`"), "{refusal}");
     assert!(!refusal.contains("Denied by the user"), "{refusal}");
     let expiry = gate.ui.recv().await.expect("the dialog is told to go");
     app.handle_ui(expiry, Instant::now());
     assert!(!shows(&mut app, "Allow bash?"), "the dialog closed");
-    assert!(shows(&mut app, "no answer within 30 s"), "the screen says why");
+    assert!(shows(&mut app, "no answer within 60 s"), "the screen says why");
     assert!(!shows(&mut app, "Denied by the user"), "nobody denied it");
 }
 

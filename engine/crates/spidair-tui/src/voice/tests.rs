@@ -366,7 +366,7 @@ fn alt_s_toggles_the_picker() {
 #[test]
 fn round_button_glyph_is_the_mic_off_and_the_square_on() {
     // VM-48: the microphone (Nerd Font nf-fa-microphone) when voice is off, the square end icon when on.
-    assert_eq!(render::round_glyph(false), "\u{f130}");
+    assert_eq!(render::round_glyph(false), "\u{f147d}");
     assert_eq!(render::round_glyph(true), "■");
 }
 
@@ -926,6 +926,8 @@ fn event() -> impl Strategy<Value = SpeechEvent> {
         Just(SpeechEvent::Speaking),
         Just(SpeechEvent::WordSpoken),
         Just(SpeechEvent::SpeechDone),
+        Just(SpeechEvent::Paused),
+        Just(SpeechEvent::Resumed),
         Just(SpeechEvent::Interrupted),
         any::<bool>().prop_map(SpeechEvent::Muted),
         "[a-zA-Z ]{0,30}".prop_map(SpeechEvent::Notice),
@@ -1124,4 +1126,83 @@ fn the_end_of_a_run_ends_thinking_and_nothing_else() {
     s.apply(SpeechEvent::Speaking, t);
     s.apply(SpeechEvent::AgentIdle, t);
     assert_eq!(s.state(), VoiceState::Speaking);
+}
+
+/// The user coughs over a reply: the highlight waits with the sound, and goes on with it.
+#[test]
+fn a_held_reply_keeps_its_place_on_the_panel() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut s = VoiceStrip::new();
+    s.apply(SpeechEvent::Power(true), t);
+    s.apply(SpeechEvent::NewAnswer, t);
+    s.apply(SpeechEvent::Produced("aaaa bbbb cccc dddd".into()), t);
+    let start = SpeechEvent::SentenceStart {
+        words: 4,
+        ms: 4000,
+        ends: None,
+    };
+    s.apply(start, t);
+    s.apply(SpeechEvent::Speaking, t);
+    assert_eq!(s.spoken_at(t + ms(1100)), 1);
+    s.apply(SpeechEvent::Paused, t + ms(1100));
+    assert_eq!((s.spoken_at(t + ms(3900)), s.is_pacing()), (1, false));
+    assert_ne!(s.status(t), "Interrupted");
+    s.apply(SpeechEvent::Resumed, t + ms(3100));
+    assert_eq!(s.spoken_at(t + ms(3900)), 1);
+    assert_eq!(s.spoken_at(t + ms(4100)), 2);
+    assert!(s.is_pacing() && s.answer().iter().all(|word| word.shade != Shade::Mark));
+    s.apply(SpeechEvent::Paused, t + ms(4200));
+    s.apply(SpeechEvent::Interrupted, t + ms(5000));
+    assert_eq!(s.spoken_at(t + ms(9000)), 2);
+    assert!(s.answer().iter().any(|word| word.shade == Shade::Mark));
+}
+
+#[test]
+fn a_reply_is_read_out_from_its_first_sound_to_its_end_or_a_stop() {
+    let t = Instant::now();
+    let start = SpeechEvent::SentenceStart {
+        words: 2,
+        ms: 1000,
+        ends: None,
+    };
+    let reading = |events: &[SpeechEvent]| {
+        let mut s = VoiceStrip::new();
+        s.apply(SpeechEvent::Power(true), t);
+        s.apply(SpeechEvent::NewAnswer, t);
+        s.apply(SpeechEvent::Produced("one two".into()), t);
+        for event in events {
+            s.apply(event.clone(), t);
+        }
+        s.is_reading()
+    };
+    let speaking = SpeechEvent::Speaking;
+    assert!(!reading(&[]), "nothing sounds yet");
+    assert!(
+        !reading(&[SpeechEvent::Filler("Checking.".into())]),
+        "the engine's word"
+    );
+    assert!(reading(std::slice::from_ref(&speaking)));
+    assert!(
+        reading(&[start.clone(), speaking.clone(), SpeechEvent::Paused]),
+        "it waits"
+    );
+    assert!(reading(&[start.clone(), SpeechEvent::Heard("Faster.".into())]));
+    assert!(reading(&[speaking.clone(), SpeechEvent::Muted(true)]));
+    assert!(!reading(&[start.clone(), speaking.clone(), SpeechEvent::Interrupted]));
+    assert!(!reading(&[start.clone(), speaking.clone(), SpeechEvent::SpeechDone]));
+    assert!(!reading(&[start, speaking, SpeechEvent::Power(false)]));
+}
+
+#[test]
+fn words_that_will_not_be_read_out_leave_the_panel() {
+    let t = Instant::now();
+    let mut s = VoiceStrip::new();
+    s.apply(SpeechEvent::NewAnswer, t);
+    s.apply(SpeechEvent::Produced("one two three four".into()), t);
+    s.apply(SpeechEvent::Unsaid(3), t);
+    let words: Vec<String> = s.answer().into_iter().map(|segment| segment.text).collect();
+    assert_eq!(words, ["one"]);
+    s.apply(SpeechEvent::Unsaid(3), t);
+    assert_eq!(s.answer(), []);
 }

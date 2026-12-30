@@ -96,10 +96,7 @@ impl Limit {
 /// The error text when `message` ended a run on a usage limit and the wait is on; `None` otherwise.
 pub(crate) fn limit_of(st: &State, message: &AssistantMessage) -> Option<String> {
     // A reset past the longest wait was reported as such: the user was told that nothing waits.
-    if !st.cfg.usage_wait
-        || message.extra.contains_key(WAIT_TOO_LONG_KEY)
-        || !is_usage_limit(message, st.cfg.model.context_window)
-    {
+    if !st.cfg.usage_wait || message.extra.contains_key(WAIT_TOO_LONG_KEY) || !is_usage_limit(message) {
         return None;
     }
     message.error_message.clone()

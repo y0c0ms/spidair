@@ -390,6 +390,11 @@ fn prompt_submit_is_refused_by_block_and_gets_the_prompt() {
     assert_eq!(h.prompt_submit("deploy now"), Err("not today".to_owned()));
     let input: Value = serde_json::from_str(&fs::read_to_string(&seen).unwrap()).unwrap();
     assert_eq!(input["prompt"], "deploy now");
+    // After a switch to another session the hook hears of that one.
+    h.set_session_id("another-session");
+    let _ = h.prompt_submit("again");
+    let after: Value = serde_json::from_str(&fs::read_to_string(&seen).unwrap()).unwrap();
+    assert_eq!(after["session_id"], "another-session");
     assert_eq!(input["hook_event_name"], "UserPromptSubmit");
 }
 
@@ -726,4 +731,24 @@ fn the_inputs_of_the_latest_calls_are_kept_and_older_ones_go() {
     h.before_call("c1024", "bash", &json!({"n": 1024})).unwrap();
     assert_eq!(input_of("c0", "bash"), Value::Null);
     assert_eq!(input_of("c1", "bash"), json!({"n": 1}));
+}
+
+/// Windows PowerShell and `cmd` print in the code page of their console.
+#[cfg(windows)]
+#[test]
+fn a_reason_from_a_windows_program_keeps_its_accents() {
+    let dir = tmp();
+    for program in [
+        "powershell -NoProfile -Command \"[Console]::Error.WriteLine('não: ação €'); exit 2\"",
+        "cmd //c \"echo não: ação €>&2 & exit 2\"",
+    ] {
+        // Without Git Bash the hook's own shell is `cmd`.
+        let command = match flavor() {
+            Flavor::Sh => program.to_owned(),
+            Flavor::Cmd => program.replace("//c", "/c"),
+        };
+        let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[command]));
+        let reason = h.before("bash", &json!({})).unwrap_err();
+        assert_eq!(reason.trim(), "não: ação €", "{program}");
+    }
 }

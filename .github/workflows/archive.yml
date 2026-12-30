@@ -176,6 +176,21 @@ jobs:
         run: |
           $got = (& $env:SPIDAIR_SMOKE_BINARY --version).Split(' ')[1]
           if ($got -ne $env:VERSION) { throw "--version says $got, the workspace is $env:VERSION" }
+      # `spidair install` from the unpacked archive, in a home of its own: what the release notes tell a user to do.
+      - name: the unpacked archive installs itself (both OSes)
+        run: |
+          set -eu
+          binary="${SPIDAIR_SMOKE_BINARY//\\//}"
+          home="${RUNNER_TEMP//\\//}/install-home"
+          mkdir -p "$home"
+          HOME="$home" USERPROFILE="$home" "$binary" install
+          for file in "$(dirname "$binary")"/spidair*; do
+            cmp "$file" "$home/.local/lib/spidair/current/$(basename "$file")"
+          done
+          launcher="$home/.local/bin/spidair"
+          [ -e "$launcher" ] || launcher="$launcher.cmd"
+          got=$("$launcher" --version | cut -d' ' -f2)
+          test "$got" = "$VERSION" || { echo "the installed launcher says $got, the workspace is $VERSION" >&2; exit 1; }
       - name: the PDF helper is in the archive and answers its protocol (both OSes)
         run: |
           set -eu
