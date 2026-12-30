@@ -1,0 +1,40 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: "t.frame(30, 18)"
+---
+| Reminders     2 open · 1 done|
+:aaaaaaaaaatttttddddddddddddddd:
+|  + add a reminder            |
+:ttddddddddddddddddtttttttttttt:
+|  o buy milk                  |
+:ttmttttttttttttttttttttttttttt:
+|  o water the plants          |
+:ttmttttttttttttttttttttttttttt:
+|▎ x Call the bank about the   |
+:ATSTXXXXXXXXXXXXXXXXXXXXXXXTTT:
+|▎   new card before Friday and|
+:ATTTXXXXXXXXXXXXXXXXXXXXXXXXXX:
+|▎   ask about the old one     |
+:ATTTXXXXXXXXXXXXXXXXXXXXXTTTTT:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|─ Agent ──────────────────────|
+:dmmmmmmmdddddddddddddddddddddd:
+|Todo 0/3                      |
+:aaaaammmtttttttttttttttttttttt:
+|  · step 1                    |
+:ddddmmmmmmtttttttttttttttttttt:
+|  · step 2                    |
+:ddddmmmmmmtttttttttttttttttttt:
+|  · step 3                    |
+:ddddmmmmmmtttttttttttttttttttt:
+|a add · space done · e edit   |
+:dddddddddddddddddddddddddddttt:
