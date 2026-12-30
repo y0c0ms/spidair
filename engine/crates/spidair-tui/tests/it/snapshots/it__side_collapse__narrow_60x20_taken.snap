@@ -2,11 +2,11 @@
 source: crates/spidair-tui/tests/it/side_collapse.rs
 expression: taken
 ---
- 2·D Diagrams                     A2 D  F  G  T  J2 K  C  »
+ 2·◇ Diagrams                     ◉2 ◇  ▤  ⑂  ✎  ☐  ❯2 ✉  »
 ────────────────────────────────────────────────────────────
-no diagrams yet
-a mermaid diagram or an image in an answer opens here: ask
-the agent to draw one
+no diagrams yet · a mermaid fence in an answer opens here
+
+
 
 
 
@@ -19,6 +19,6 @@ the agent to draw one
 
 ────────────────────────────────────────────────────────────
 esc back to chat · alt+1-9 tabs · alt+\ hide
-╭─ keys: side panel · Diagrams | no-model ─ esc to prompt ─╮
+╭─ keys: side panel · Diagrams › no-model ─ esc to prompt ─╮
 │                                                          │
-╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────╯
+╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────╯

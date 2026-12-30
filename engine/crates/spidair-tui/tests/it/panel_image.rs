@@ -10,19 +10,17 @@ use image::{ImageFormat, Rgb, RgbImage};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView, Plan, env_hint, plan};
+use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView, Plan, env_hint, parse_reply, plan};
 
 const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 const TRUECOLOR: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 
 fn encode(img: &RgbImage, format: ImageFormat) -> Vec<u8> {
@@ -56,15 +54,6 @@ fn settle(view: &mut ImageView, area: Rect) -> Buffer {
     }
 }
 
-/// A buffer with an `x` in every cell, so a test sees which cells a render blanked.
-fn filled(area: Rect) -> Buffer {
-    let mut buf = Buffer::empty(area);
-    for cell in &mut buf.content {
-        cell.set_symbol("x");
-    }
-    buf
-}
-
 fn rgb(c: Color) -> (u8, u8, u8) {
     match c {
         Color::Rgb(r, g, b) => (r, g, b),
@@ -78,13 +67,24 @@ fn near(actual: (u8, u8, u8), want: (u8, u8, u8), tol: u8) -> bool {
 }
 
 #[test]
+fn capability_replies_parse() {
+    let kitty_and_sixel = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c");
+    assert!(kitty_and_sixel.kitty && kitty_and_sixel.sixel);
+    let sixel = parse_reply(b"\x1b[?62;4c");
+    assert!(!sixel.kitty && sixel.sixel);
+    let none = parse_reply(b"\x1b[?62;22c");
+    assert_eq!(none, Caps::default());
+    assert_eq!(parse_reply(b""), Caps::default());
+}
+
+#[test]
 fn environment_hints_and_modes() {
     let env = |pairs: &'static [(&'static str, &'static str)]| {
         move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
     };
-    assert!(env_hint(env(&[("TERM", "xterm-kitty")]), false).kitty);
-    assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")]), false).kitty);
-    assert!(!env_hint(env(&[("TERM", "xterm-256color")]), false).kitty);
+    assert!(env_hint(env(&[("TERM", "xterm-kitty")])).kitty);
+    assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")])).kitty);
+    assert!(!env_hint(env(&[("TERM", "xterm-256color")])).kitty);
 
     assert_eq!(ImageMode::parse("auto"), Some(ImageMode::Auto));
     assert_eq!(ImageMode::parse("on"), Some(ImageMode::On));
@@ -187,7 +187,7 @@ fn kitty_transmission_is_zlib_chunked_then_placed_out_of_band() {
     let mut view = ImageView::with_caps(ImageMode::On, KITTY);
     view.set_source(png(&frame), Format::Png);
     let area = Rect::new(3, 2, 40, 10);
-    let _ = settle(&mut view, area);
+    let buf = settle(&mut view, area);
     let inner = take_wrapped(&mut view, 3, 2);
     let all = escapes(&inner);
     let (place, chunks) = all.split_last().expect("escapes");
@@ -209,17 +209,10 @@ fn kitty_transmission_is_zlib_chunked_then_placed_out_of_band() {
     assert_eq!(place.0, format!("a=p,i={id},p=1,c=20,r=10,C=1,q=2"));
     assert_eq!(place.1, "");
 
-    assert_image_cells(&mut view, area);
-}
-
-/// Cells of the image are blank and not skipped; cells outside it are untouched.
-fn assert_image_cells(view: &mut ImageView, area: Rect) {
-    let mut buf = filled(area);
-    assert!(view.render(area, &mut buf));
+    // Cells of the image are blank and not skipped; cells outside it are untouched.
     for y in 2..12 {
-        for x in 3..43 {
-            let want = if x < 23 { " " } else { "x" };
-            assert_eq!(buf[(x, y)].symbol(), want, "cell {x},{y}");
+        for x in 3..23 {
+            assert_eq!(buf[(x, y)].symbol(), " ");
             assert_ne!(buf[(x, y)].diff_option, CellDiffOption::Skip);
         }
     }
@@ -569,13 +562,11 @@ fn plan_order_is_kitty_then_sixel_then_halfblock_then_text() {
         kitty: false,
         sixel: true,
         color: true,
-        truecolor: true,
     };
     let both = Caps {
         kitty: true,
         sixel: true,
         color: true,
-        truecolor: true,
     };
     assert_eq!(plan(ImageMode::On, both), Plan::Kitty);
     assert_eq!(plan(ImageMode::Auto, both), Plan::Kitty);
@@ -592,7 +583,6 @@ fn sixel_frame_is_drawn_at_the_panel_pixels_with_a_sixel_escape() {
         kitty: false,
         sixel: true,
         color: true,
-        truecolor: true,
     };
     // 120x40 cells of 10x20 px: the picture is 1200x800 px, sent as sixel at the area's top-left.
     let frame = halves(1200, 800, [12, 34, 56], [200, 100, 50]);
@@ -605,10 +595,9 @@ fn sixel_frame_is_drawn_at_the_panel_pixels_with_a_sixel_escape() {
     assert!(out.starts_with("\x1b7\x1b[1;1H\x1bPq\"1;1;1200;800#"), "{out:.80}");
     assert!(out.ends_with("\x1b\\\x1b8"), "cursor restored after the picture");
     // Drawn once for this frame and area: a repaint queues nothing more.
-    let mut again = filled(area);
+    let mut again = Buffer::empty(area);
     assert!(view.render(area, &mut again));
     assert!(view.take_pending_write().is_none());
-    assert_eq!(again[(0, 0)].symbol(), " ", "the repaint blanks the picture's cells");
 }
 
 /// A 40x3 area: a 200x200 picture scrolls in it as 40x20 cells of 10x20 px (a 400x400 picture).
@@ -771,7 +760,6 @@ fn sixel_window_is_encoded_for_its_rows_and_a_move_asks_for_a_repaint() {
         kitty: false,
         sixel: true,
         color: true,
-        truecolor: true,
     };
     // 80x160 px at 10x20 px cells: 8 natural rows. Red above row 4, blue from it on (the halves split at 80 px).
     let mut view = ImageView::with_caps(ImageMode::On, sixel);
@@ -814,44 +802,5 @@ fn kitty_window_in_the_frame_still_places_the_same_id() {
     assert!(
         text.starts_with(&format!("\x1b_Ga=p,i={id},p=1,c=40,r=3,x=0,y=100,")),
         "{text:.120}"
-    );
-    // A second draw with nothing changed writes the same placement again.
-    let mut again = Buffer::empty(area);
-    assert!(view.render(area, &mut again));
-    assert_eq!(take_wrapped(&mut view, 0, 0), text);
-}
-
-/// A new view takes over from one that drew a sixel picture in the same place (a zoom or a pan of a PDF page): its own
-/// picture is sent, though both are their view's first.
-#[test]
-fn a_sixel_view_that_takes_over_sends_its_picture() {
-    let sixel = Caps {
-        kitty: false,
-        sixel: true,
-        color: true,
-        truecolor: true,
-    };
-    let area = Rect::new(0, 0, 8, 3);
-    let view_of = |colour| {
-        let mut view = ImageView::with_caps(ImageMode::On, sixel);
-        view.set_source(png(&halves(80, 60, colour, colour)), Format::Png);
-        view
-    };
-    let mut old = view_of([255, 0, 0]);
-    settle(&mut old, area);
-    assert!(old.take_pending_write().is_some(), "the first picture");
-
-    let mut new = view_of([0, 0, 255]);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !new.prepare(area) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    new.take_over(&mut old);
-    let mut buf = Buffer::empty(area);
-    new.render(area, &mut buf);
-    let sent = new.take_pending_write().expect("the new picture is sent");
-    assert!(
-        String::from_utf8_lossy(&sent).contains("#5;2;0;0;100"),
-        "it is the blue one"
     );
 }

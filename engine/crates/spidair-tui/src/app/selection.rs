@@ -25,7 +25,7 @@ use crate::panel::tabs;
 use crate::widgets::Level;
 
 /// Box-drawing characters of the rules and frames a table or a divider is drawn with.
-const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═┃";
+const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═║";
 
 /// Which pane a selection lies in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +87,13 @@ impl PanelText {
     /// Reads the cells of `area` from `buf` (an empty area clears the copy: no panel is shown).
     pub(super) fn capture(&mut self, buf: &Buffer, area: Rect) {
         self.area = area;
-        self.rows = (area.y..area.bottom()).map(|y| symbols(buf, area, y)).collect();
+        self.rows = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect();
     }
 
     /// The symbol at relative `(column, row)`, `""` outside.
@@ -97,21 +103,6 @@ impl PanelText {
             .and_then(|r| r.get(column))
             .map_or("", String::as_str)
     }
-}
-
-/// The symbols of row `y` across `area`. A wide character covers the cells after it: they add nothing to the text.
-fn symbols(buf: &Buffer, area: Rect, y: u16) -> Vec<String> {
-    let mut covered = 0;
-    let symbol = |x| {
-        if covered > 0 {
-            covered -= 1;
-            return String::new();
-        }
-        let symbol = buf[(x, y)].symbol();
-        covered = crate::text::width(symbol).saturating_sub(1);
-        symbol.to_owned()
-    };
-    (area.x..area.right()).map(symbol).collect()
 }
 
 impl App {
@@ -130,8 +121,7 @@ impl App {
             return;
         }
         let pos = Position::new(m.column, m.row);
-        // With a file on show the transcript is not on screen, though its area is the pane's: nothing there is selected.
-        let at = if self.transcript_area.contains(pos) && !self.edit.is_open() {
+        let at = if self.transcript_area.contains(pos) {
             let row = m.row - self.transcript_area.y;
             self.shown_transcript()
                 .row_key(row)
@@ -156,23 +146,17 @@ impl App {
         });
     }
 
-    /// Moves the agent's chat selection by the blocks history added in front of the transcript since it was last right
-    /// (or dropped from there): its rows are the same rows after the blocks move, so the text it covers and the copy of it
-    /// do not change. A selection of history that was dropped goes with it.
+    /// Moves the agent's chat selection by the blocks history added in front of the transcript since it was last right:
+    /// its rows are the same rows after the blocks move, so the text it covers and the copy of it do not change.
     pub(super) fn sync_selection(&mut self) {
         let prepended = self.transcript.prepended();
         let Some(sel) = self.selection.as_mut() else {
             return;
         };
         if sel.agent_chat && sel.seen != prepended {
-            // Where a block that was at `block` is now; `None` when it was dropped.
-            let moved = |block: usize| (block + prepended).checked_sub(sel.seen);
-            let (Some(anchor), Some(focus)) = (moved(sel.anchor.0), moved(sel.focus.0)) else {
-                self.selection = None;
-                return;
-            };
-            sel.anchor.0 = anchor;
-            sel.focus.0 = focus;
+            let shift = prepended - sel.seen;
+            sel.anchor.0 += shift;
+            sel.focus.0 += shift;
         }
         sel.seen = prepended;
     }
@@ -389,11 +373,6 @@ impl App {
         std::mem::take(&mut self.clipboard.pending)
     }
 
-    /// Queues a sequence for the terminal; it goes out after the next frame.
-    pub(super) fn queue_terminal_bytes(&mut self, bytes: &[u8]) {
-        self.clipboard.pending.extend_from_slice(bytes);
-    }
-
     /// Sets whether a copy also goes to `wl-copy` (the host's `WAYLAND_DISPLAY`).
     pub(super) fn set_wayland_copy(&mut self) {
         self.clipboard.wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
@@ -450,7 +429,6 @@ mod tests {
 
     use super::*;
     use crate::Theme;
-    use crate::app::UiRequest;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -517,62 +495,5 @@ mod tests {
         );
         draw(&mut app);
         assert_eq!(copied(&mut app), before, "the copy after the prepend takes other text");
-    }
-
-    /// Stored history in pieces of 100 turns, for the drop at the bottom.
-    #[derive(Debug)]
-    struct Stored(Vec<AgentEvent>);
-
-    impl crate::transcript::OlderHistory for Stored {
-        fn end(&self) -> usize {
-            self.0.len()
-        }
-
-        fn read_before(&mut self, end: usize) -> crate::transcript::OlderPiece {
-            let start = end.saturating_sub(200);
-            crate::transcript::OlderPiece {
-                start,
-                events: self.0[start..end].to_vec(),
-                missing: 0,
-            }
-        }
-    }
-
-    /// History read from the store is dropped again at the bottom: a selection in the rows that stay keeps its text, and
-    /// one in the rows that are dropped goes with them.
-    #[test]
-    fn a_selection_follows_the_drop_of_stored_history() {
-        let mut app = App::new(Theme::default());
-        let mut older = history(1500);
-        let tail = older.split_off(2 * 1400);
-        app.load_history(tail, Instant::now());
-        app.handle_ui(UiRequest::OlderHistory(Box::new(Stored(older))), Instant::now());
-        draw(&mut app);
-        app.transcript.scroll_by(-700);
-        draw(&mut app);
-        let loaded = app.transcript.len();
-        assert!(app.transcript.prepended() > 0);
-        // In the dropped rows.
-        app.transcript.scroll_to_top();
-        draw(&mut app);
-        app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
-        app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
-        assert!(app.selection.is_some());
-        app.transcript.scroll_to_bottom();
-        draw(&mut app);
-        assert!(app.transcript.len() < loaded, "the stored history was dropped");
-        assert!(app.selection.is_none(), "its selection went with it");
-        // In the rows that stay: selected while history above is loaded, then dropped.
-        app.transcript.scroll_to_top();
-        app.transcript.scroll_to_bottom();
-        app.select_press(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
-        app.select_drag(mouse(MouseEventKind::Drag(MouseButton::Left), 40, 9));
-        // Copied before the frame that drops the history, so the two copies are from either side of the drop.
-        let before = copied(&mut app);
-        assert!(before.contains("reply"), "{before:?}");
-        let held = app.transcript.len();
-        draw(&mut app);
-        assert!(app.transcript.len() < held, "the stored history was dropped");
-        assert_eq!(copied(&mut app), before, "the copy after the drop takes other text");
     }
 }

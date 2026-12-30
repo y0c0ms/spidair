@@ -14,47 +14,35 @@
 //! bodies are read when needed. For large files the index is saved next to the session as `<file>.idx`, so the
 //! next open reads only that and the lines appended since.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod branch;
-mod cache_retention;
 mod context;
 mod entry;
 mod inbox;
 mod index;
 mod lock;
+mod log_hook;
 mod migrate;
 mod name;
-mod older;
-mod outline;
 mod saver;
 mod session;
 mod session_id;
 mod stats;
 mod swarm;
 mod tree;
-mod voice_entry;
 
-pub use context::{AfterReply, Context, ModelRef, messages_of_path};
+pub use context::{Context, ModelRef, messages_of_path};
 pub use entry::{
     BranchSummaryEntry, CURRENT_VERSION, CompactionEntry, ContextEditEntry, CustomEntry, CustomMessageEntry, Entry,
-    InboxEntry, MessageEntry, ModelChangeEntry, RepairEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
+    InboxEntry, MessageEntry, ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };
 pub use inbox::{
-    ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, RunRef,
-    Speaker, Thread, ThreadLine, unread_counts,
+    ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, Speaker,
+    Thread, ThreadLine, unread_counts,
 };
 pub use lock::{Claim, claim, remove_lock_file};
-pub use older::OlderEntries;
-pub use saver::{
-    EventSource, Identity, SaveNotice, SaveWatch, Saver, SaverHandle, SharedSession, save_event, save_history,
-};
-pub use session::{
-    DETACHED_MESSAGE, LoadObserver, NewCompaction, OPEN_ELSEWHERE_MESSAGE, PathReader, Session, SessionInfo,
-    check_opens, default_session_dir, entries_loaded_on_this_thread, replace_session_file, with_load_progress,
-    write_new_file,
-};
+pub use log_hook::set_log_hook;
+pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
+pub use session::{DETACHED_MESSAGE, NewCompaction, PathReader, Session, SessionInfo, default_session_dir};
 pub use session_id::new_session_id;
 pub use stats::SessionStats;
 pub use tree::UserEntry;
-pub use voice_entry::{VOICE_MARKER, is_spoken, spoken_prompt};

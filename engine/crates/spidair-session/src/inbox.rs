@@ -134,16 +134,6 @@ pub struct ThreadLine {
     pub explicit: bool,
 }
 
-/// The subagent run a question or milestone came from: its run id and agent name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunRef {
-    /// The run id.
-    pub id: String,
-    /// The agent's name.
-    pub agent: String,
-}
-
 /// A question the agent asked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,9 +142,6 @@ pub struct Question {
     pub id: String,
     /// The question.
     pub text: String,
-    /// The subagent run that asked it: answering replies to the run. `None` for the session's own agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunRef>,
     /// The options, in order (empty for a free-text question).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
@@ -178,10 +165,6 @@ pub struct Question {
     /// True once the operator dismissed it or it was answered in a dialog (it moves to the seen list).
     #[serde(default, skip_serializing_if = "is_false")]
     pub done: bool,
-    /// True when the session's own agent asked the same question with `ask` after the subagent run asked it: one item
-    /// with both sources, so the run's question is not listed twice.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub also_asked: bool,
 }
 
 /// A progress milestone.
@@ -195,9 +178,6 @@ pub struct Progress {
     /// The track it belongs to (a free label), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
-    /// The subagent run that reported it. `None` for the session's own agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunRef>,
     /// Unix time in ms.
     pub at: u64,
     /// True once the operator has seen it.
@@ -285,20 +265,6 @@ fn str_list(args: &Value, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether two question texts are the same question: case, runs of white space and the final punctuation do not count.
-fn same_question(a: &str, b: &str) -> bool {
-    let key = |text: &str| {
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-            .trim_end_matches(['?', '.', '!'])
-            .trim_end()
-            .to_owned()
-    };
-    key(a) == key(b)
-}
-
 /// The thread that `target` names (its id, or the id of a message among its lines); with no target, the latest one
 /// that is not done.
 fn thread_for_answer(threads: Vec<Thread>, target: Option<&str>) -> Option<Thread> {
@@ -361,80 +327,6 @@ impl Session {
                 self.put_item(InboxItem::Progress(p))
             }
             _ => Err(Error::Session(format!("inbox item {id} is not progress"))),
-        }
-    }
-
-    /// Records a question that subagent run `run` asked its supervisor (its `contact_supervisor` need or its `ask` tool).
-    /// The operator's answer replies to the run (see [`Session::question_run`]).
-    pub fn record_run_question(
-        &mut self,
-        run: RunRef,
-        text: String,
-        options: Vec<String>,
-        default: Option<String>,
-        recommended: Option<String>,
-    ) -> Result<()> {
-        self.append_inbox(|id| {
-            InboxItem::Question(Question {
-                id,
-                text,
-                run: Some(run),
-                options,
-                default,
-                recommended,
-                answer: None,
-                by_default: false,
-                asked_at: now_ms(),
-                answered_at: None,
-                done: false,
-                also_asked: false,
-            })
-        })
-        .map(|_| ())
-    }
-
-    /// Records a question the session's own agent could not put to the operator (the command guard, in away mode, where
-    /// nobody can answer): an unanswered Question with no run and no options.
-    pub fn record_question(&mut self, text: String) -> Result<()> {
-        self.append_inbox(|id| {
-            InboxItem::Question(Question {
-                id,
-                text,
-                run: None,
-                options: Vec::new(),
-                default: None,
-                recommended: None,
-                answer: None,
-                by_default: false,
-                asked_at: now_ms(),
-                answered_at: None,
-                done: false,
-                also_asked: false,
-            })
-        })
-        .map(|_| ())
-    }
-
-    /// Records a milestone that subagent run `run` reported (its `progress_update` or its `progress` tool).
-    pub fn record_run_progress(&mut self, run: RunRef, text: String, track: Option<String>) -> Result<()> {
-        self.append_inbox(|id| {
-            InboxItem::Progress(Progress {
-                id,
-                text,
-                track,
-                run: Some(run),
-                at: now_ms(),
-                seen: false,
-            })
-        })
-        .map(|_| ())
-    }
-
-    /// The subagent run question `id` came from, when it came from one.
-    pub fn question_run(&self, id: &str) -> Result<Option<RunRef>> {
-        match self.inbox_item(id)? {
-            InboxItem::Question(q) => Ok(q.run),
-            _ => Err(Error::Session(format!("inbox item {id} is not a question"))),
         }
     }
 
@@ -676,20 +568,10 @@ impl Session {
         let Some(text) = str_arg(args, "question") else {
             return Ok(());
         };
-        if let Some(run_question) = self.open_run_question(&text)? {
-            if !run_question.also_asked {
-                self.put_item(InboxItem::Question(Question {
-                    also_asked: true,
-                    ..run_question
-                }))?;
-            }
-            return Ok(());
-        }
         let question = self.append_inbox(|question_id| {
             InboxItem::Question(Question {
                 id: question_id,
                 text,
-                run: None,
                 options: str_list(args, "options"),
                 default: str_arg(args, "default"),
                 recommended: str_arg(args, "recommended"),
@@ -698,29 +580,12 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at: None,
                 done: false,
-                also_asked: false,
             })
         })?;
         if args.get("default").is_some() {
             self.inbox.asked.push(question);
         }
         Ok(())
-    }
-
-    /// The open question a subagent run asked whose text is `text` (compared with [`same_question`]), if any: the
-    /// session's agent asking it again links to that item instead of adding a second one.
-    fn open_run_question(&self, text: &str) -> Result<Option<Question>> {
-        Ok(self
-            .inbox_items(Some(ItemKind::Question))?
-            .into_iter()
-            .find_map(|i| match i {
-                InboxItem::Question(q)
-                    if q.run.is_some() && q.answer.is_none() && !q.done && same_question(&q.text, text) =>
-                {
-                    Some(q)
-                }
-                _ => None,
-            }))
     }
 
     /// The `progress` tool: a milestone.
@@ -733,7 +598,6 @@ impl Session {
                 id,
                 text,
                 track: str_arg(args, "track"),
-                run: None,
                 at: now_ms(),
                 seen: false,
             })
@@ -768,7 +632,6 @@ impl Session {
             self.put_item(InboxItem::Question(Question {
                 id: question_id,
                 text,
-                run: None,
                 options,
                 default: None,
                 recommended: None,
@@ -777,7 +640,6 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at,
                 done: true,
-                also_asked: false,
             }))?;
         }
         Ok(())

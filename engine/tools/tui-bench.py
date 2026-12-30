@@ -7,10 +7,7 @@ CPU, flicker (synchronized updates, full clears, bytes per frame), resize safety
 
 Boot timing (--only boot, with --app): spawn to the first UI frame, the gaps between output chunks until then, and
 blank frames before it, with the boot animation on (SPIDAIR_BOOT unset) and off (SPIDAIR_BOOT=0). --strict exits 1
-when a gap during boot is over 16.6 ms, when a run did not reach the UI, and when boot was not measured at all.
-
-A row that does not measure what its name says (no sample, a reply that did not stream, a dialog over the editor) is
-listed under "Not measured" at the end, and the exit code is 1.
+when a gap during boot is over 16.6 ms.
 
 Without --bin the demo is looked up in the cargo target directory (cargo metadata: honours CARGO_TARGET_DIR, so the
 slot dirs of eb work too).
@@ -66,10 +63,6 @@ BOOT_GAP_BUDGET = 0.0166
 # Enter after such a paste picks its first option (attach), so nothing is sent and no reply streams (0 frames, 2026-12-14).
 # The bench's server replies the same way whatever the prompt says.
 STREAM_PROMPT = "Stream a long markdown reply."
-# The streamed reply: a delta every STREAM_DELAY seconds, so a reply of N seconds is N / STREAM_DELAY deltas.
-STREAM_DELAY = 0.01
-REPLY_SEED = 7
-SYLLABLES = ["ka", "lo", "mi", "ter", "su", "ren", "pa", "dio", "vex", "ul", "gar", "tesh", "no", "qui", "bra", "zen"]
 
 
 class Tty:
@@ -80,12 +73,7 @@ class Tty:
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             env = {**os.environ, "TERM": "xterm-256color", **(env or {})}
-            try:
-                os.execvpe(argv[0], argv, env)
-            except OSError as error:
-                print(f"{argv[0]}: {error}", flush=True)
-            finally:
-                os._exit(127)  # this is still a copy of the bench: its cleanup is the parent's to run
+            os.execvpe(argv[0], argv, env)
         self.pid, self.fd = pid, fd
         self.out = bytearray()
         self.chunks = []  # (arrival time, end offset in out) of every read
@@ -254,34 +242,24 @@ def cpu_window(tty, seconds):
 
 
 def markdown_reply(chars):
-    """Markdown of about `chars` characters, ASCII only, that does not repeat itself. The app's loop guard
-    (engine/crates/ext/loop-guard, a text loop: a 50-character chunk seen ten times, or a sentence four times in forty)
-    aborts a reply that repeats, so every paragraph is drawn fresh from a seeded vocabulary and carries its own numbers.
-    Code blocks and table rows are not watched by the guard; the code here is only for the renderer."""
-    rng = random.Random(REPLY_SEED)
-    words = ["".join(rng.choice(SYLLABLES) for _ in range(rng.randint(1, 3))) for _ in range(400)]
-
-    def sentence():
-        return " ".join(rng.choice(words) for _ in range(rng.randint(8, 16))).capitalize() + "."
-
-    parts, n, k = [], 0, 0
+    """Long markdown (headings, paragraphs, lists, code, inline code) of about `chars` characters, ASCII only."""
+    parts, n = [], 0
     while n < chars:
+        k = len(parts)
         part = (
-            f"## Section {k}: {sentence()}\n\n"
-            f"{sentence()} {sentence()} {sentence()}\n\n"
-            f"- {sentence()}\n- {sentence()} `{rng.choice(words)}-{k}`\n- {sentence()}\n\n"
-            f"```rust\nfn step_{k}(x: u32) -> u32 {{\n    x * {rng.randint(2, 99)} + {k}\n}}\n```\n\n"
+            f"## Section {k}\n\nThe **parser** reads `input-{k}.json`, checks every field and writes the result; "
+            f"errors go to the log with their line number, so a broken file is easy to find.\n\n"
+            f"- first item of {k}\n- second item with `code`\n- third item, a longer one that wraps on narrow "
+            f"terminals\n\n```rust\nfn step_{k}(x: u32) -> u32 {{\n    x * 2 + {k}\n}}\n```\n\n"
         )
         parts.append(part)
         n += len(part)
-        k += 1
     return "".join(parts)
 
 
 class SseServer:
     """A local Anthropic Messages endpoint: every POST to .../messages streams the same markdown reply in small
-    text deltas, `delay` seconds apart. Other paths get 404. counts() tells how the streams ended: a stream that was
-    `cut` was closed by the app before the reply's last event, which is what a streaming row must not see."""
+    text deltas, `delay` seconds apart. Other paths get 404."""
 
     CHUNK = 32
 
@@ -289,14 +267,8 @@ class SseServer:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
         self.httpd.daemon_threads = True
         self.httpd.reply, self.httpd.delay = reply, delay
-        self.httpd.lock = threading.Lock()
-        self.httpd.counts = {"posts": 0, "finished": 0, "cut": 0}
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-
-    def counts(self):
-        with self.httpd.lock:
-            return dict(self.httpd.counts)
 
     def close(self):
         self.httpd.shutdown()
@@ -313,16 +285,11 @@ class _SseHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def count(self, name):
-        with self.server.lock:
-            self.server.counts[name] += 1
-
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if not self.path.split("?")[0].endswith("/messages"):
             self.send_error(404)
             return
-        self.count("posts")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -354,9 +321,7 @@ class _SseHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
         except (BrokenPipeError, ConnectionResetError):
-            self.count("cut")  # the app closed the stream before the reply ended
-            return
-        self.count("finished")
+            pass  # the app quit mid-reply
 
 
 def app_env(agent_dir, url):
@@ -364,8 +329,7 @@ def app_env(agent_dir, url):
     with open(os.path.join(agent_dir, "models.json"), "w") as f:
         json.dump({"providers": {"anthropic": {"baseUrl": url}}}, f)
     with open(os.path.join(agent_dir, "settings.json"), "w") as f:
-        # paste-file off: its dialog opens over a paste of 25 lines, and the editor row then typed into the dialog's filter.
-        json.dump({"defaultProvider": "anthropic", "defaultModel": MODEL, "paste-file": {"enabled": False}}, f)
+        json.dump({"defaultProvider": "anthropic", "defaultModel": MODEL}, f)
     # Empty counts as unset for spidair; a dummy key is enough, the bench server ignores it.
     return {
         "SPIDAIR_AGENT_DIR": agent_dir,
@@ -374,22 +338,6 @@ def app_env(agent_dir, url):
     }
 
 
-def stream_problem(counts):
-    """Why the server's counts at the end of a window do not show a reply streaming through all of it; None when they do."""
-    if not counts["posts"]:
-        return "no request was sent, so nothing streamed"
-    if counts["cut"]:
-        return "the app cut the stream short: the numbers cover a reply that ended early"
-    if counts["finished"]:
-        return "the reply ended before the window did"
-    return None
-
-
-def ended_at_start(tty):
-    return f"the app ended at its start: {bytes(tty.out[-300:]).decode(errors='replace').strip()}"
-
-
-PROBLEMS = []  # what was not measured (listed at the end; the exit code is then 1)
 SPIDAIR_NICE = set()  # nice values seen on the spidair children (printed once at the end of the run)
 
 
@@ -400,8 +348,7 @@ def start(args, extra, cols=None, rows=None):
         argv, env = [args.bin, *extra], None
     tty = Tty(argv, cols or args.cols, rows or args.rows, env)
     tty.settle()
-    if tty.alive():
-        SPIDAIR_NICE.add(os.getpriority(os.PRIO_PROCESS, tty.pid))
+    SPIDAIR_NICE.add(os.getpriority(os.PRIO_PROCESS, tty.pid))
     return tty
 
 
@@ -422,12 +369,6 @@ def bench_echo(args):
         if args.match not in name or (args.app and not in_app) or (setup == "stream" and not args.app):
             continue
         tty = start(args, extra)
-        if not tty.alive():
-            print(f"| {name} | 0 | the app ended at its start | | | | | | |")
-            PROBLEMS.append(f"echo, {name}: no sample, {ended_at_start(tty)}")
-            tty.close()
-            continue
-        before = args.server.counts() if args.app else None
         if setup == "stream":
             tty.paste(STREAM_PROMPT)
             tty.write(b"\r")
@@ -437,14 +378,6 @@ def bench_echo(args):
             tty.settle()
         lat, missed, at, cpu, wait = echo_latency(tty, args.samples)
         f = frame_report(tty, at)
-        if not lat:
-            PROBLEMS.append(f"echo, {name}: no sample, no key was shown")
-        if setup == "editor" and b"Attach as a file?" in tty.out:
-            PROBLEMS.append(f"echo, {name}: a dialog took the paste, so the keys were not typed into the editor")
-        if setup == "stream":
-            counts = args.server.counts()  # before tty.close(): the bench's own close is not an app cut
-            if why := stream_problem({k: counts[k] - before[k] for k in counts}):
-                PROBLEMS.append(f"echo, {name}: {why}")
         print(
             f"| {name} | {len(lat)} | {stats_ms(lat)} | {missed} | {cpu * 1000:.3f} ms | {wait * 1000:.3f} ms | "
             f"{f['frames']} | "
@@ -460,10 +393,6 @@ def bench_anim(args):
     print("|---|---|---|---|---|---|---|---|")
     rows = []
     tty = start(args, ["--no-script"])
-    if not tty.alive():
-        PROBLEMS.append(f"anim: {ended_at_start(tty)}")
-        tty.close()
-        return
     rows.append(("idle", args.seconds / 2, *cpu_window(tty, args.seconds / 2)))
     tty.close()
     if not args.app:
@@ -472,14 +401,10 @@ def bench_anim(args):
         tty.close()
     if args.app:  # the stream is the app's reply (see STREAM_PROMPT)
         tty = start(args, ["--no-script"])
-        before = args.server.counts()
         tty.paste(STREAM_PROMPT)
         tty.write(b"\r")
         tty.run_for(0.5)
-        cpu, streaming = cpu_window(tty, args.seconds)
-        counts = args.server.counts()  # before tty.close(): the bench's own close is not an app cut
-        counts = {k: counts[k] - before[k] for k in counts}
-        rows.append(("streaming a long markdown reply", args.seconds, cpu, streaming))
+        rows.append(("streaming a long markdown reply", args.seconds, *cpu_window(tty, args.seconds)))
         tty.close()
     if not args.app:
         tty = start(args, ["--no-script", "--fill", "5000", "--hold"])
@@ -489,16 +414,6 @@ def bench_anim(args):
         print(
             f"| {name} | {secs:.0f} | {cpu:.2f} | {f['fps']:.1f} | {f['gap_p50'] * 1000:.1f} / {f['gap_p95'] * 1000:.1f} "
             f"/ {f['gap_max'] * 1000:.1f} | {f['bytes_p50']} / {f['bytes_max']} | {f['clears']} | {f['unsynced_bytes']} |"
-        )
-    if args.app:
-        why = stream_problem(counts)
-        if why:
-            PROBLEMS.append(f"anim, streaming: {why}")
-        verdict = why or "the reply streamed through the whole window"
-        print(
-            f"\n- streaming frame time: p50 {streaming['gap_p50'] * 1000:.1f} ms, p95 {streaming['gap_p95'] * 1000:.1f} ms "
-            f"over {streaming['frames']} frames in {args.seconds:.0f} s; {counts['posts']} request(s), "
-            f"{counts['cut']} cut by the app: {verdict}"
         )
 
 
@@ -551,7 +466,7 @@ class Screen:
 
 def boot_run(args, cols, rows, env):
     """One spidair start in a pty. The first UI frame is the first synchronized frame whose replayed screen shows the
-    editor rule ("────") and the footer's model id: the same two things pty_commands_e2e.rs waits for. Returns the first byte
+    editor rule ("────") and the footer's model id: the same two things pty_e2e.rs waits for. Returns the first byte
     (s), the first UI frame (s, None when not reached), the gaps between chunks up to it (s), and the blank frames
     before it (None when the stream had no synchronized frame)."""
     saved = os.environ.pop("SPIDAIR_BOOT", None)  # the child copies the environment at fork
@@ -591,8 +506,6 @@ def bench_boot(args):
     print("\n## Boot: spawn to the first UI frame (SPIDAIR_BOOT unset, then 0)\n")
     if not args.app:
         print("- skipped without --app: this check needs a real spidair (the boot animation)")
-        if args.strict:
-            PROBLEMS.append("boot: skipped without --app")
         return 0.0
     print("| boot | size | runs | first byte p50 | first UI frame p50 / max | gaps during boot p50 / p95 / max "
           "| max gap over 16.6 ms | blank frames before UI p50 / max |")
@@ -606,8 +519,6 @@ def bench_boot(args):
             gaps = [g for r in runs for g in r["gaps"]]
             blanks = [r["blank"] for r in runs if r["blank"] is not None]
             worst = max(worst, max(gaps, default=0.0))
-            if args.strict and len(ui) < len(runs):
-                PROBLEMS.append(f"boot, {name}, {cols}x{rows}: {len(runs) - len(ui)} of {len(runs)} runs did not reach the UI")
             ms = {p: pct(gaps, p) * 1000 for p in (50, 95)}
             print(
                 f"| {name} | {cols}x{rows} | {len(ui)}/{len(runs)} reached | "
@@ -713,7 +624,7 @@ def main():
     p.add_argument("--app", metavar="PATH", help="a real spidair binary, measured with no demo flags (see above)")
     p.add_argument("app_args", nargs="*", metavar="ARG", help="with --app: extra spidair arguments, after `--`")
     p.add_argument("--only", default="echo,anim,resize", help="comma list of echo, anim, resize, boot (boot: --app)")
-    p.add_argument("--strict", action="store_true", help="exit 1 when a gap during boot is over 16.6 ms, or boot was not measured")
+    p.add_argument("--strict", action="store_true", help="exit 1 when a gap during boot is over 16.6 ms")
     p.add_argument("--samples", type=int, default=300)
     p.add_argument("--seconds", type=float, default=20.0, help="animation and streaming window")
     p.add_argument("--cols", type=int, default=120)
@@ -727,64 +638,40 @@ def main():
                    help="nice value of the --busy loops (default 10: eb runs builds, and anything started under eb, "
                         "at nice 10, so the loops compete like real builds)")
     args = p.parse_args()
-    if args.app is None and args.bin is None:
+    if args.bin is None:
         args.bin = os.path.join(target_dir(os.path.join(here, "..")), "release", "examples", "demo")
-    program = args.app or args.bin
-    if not (os.path.isfile(program) and os.access(program, os.X_OK)):
-        print(f"tui-bench: no program at {program}", file=sys.stderr)
-        sys.exit(2)
-    if args.strict and "boot" not in args.only.split(","):
-        PROBLEMS.append("boot: --strict is about boot, and --only leaves it out")
     random.seed(args.seed)
-    args.app_env, args.server = None, None
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the cleanup below runs
-    busy, dirs = [], []
-    worst_gap = 0.0
-    try:
-        worst_gap = run_parts(args, busy, dirs)
-    finally:
-        if args.server:
-            args.server.close()
-        for path in dirs:
-            shutil.rmtree(path, ignore_errors=True)
-        for proc in busy:
-            proc.kill()
-            proc.wait()
-    if PROBLEMS:
-        print("\n## Not measured\n\n" + "\n".join(f"- {problem}" for problem in PROBLEMS))
-    if PROBLEMS or (args.strict and worst_gap > BOOT_GAP_BUDGET):
-        sys.exit(1)
-
-
-# A busy loop of --busy. It looks for the bench now and then, so it also ends when the bench was killed.
-BUSY = "while kill -0 $1 2>/dev/null; do i=0; while [ $i -lt 100000 ]; do i=$((i + 1)); done; done"
-
-
-def run_parts(args, busy, dirs):
-    """Runs the parts of --only; returns the longest gap during boot. What it starts goes into `busy` and `dirs` at once: main
-    cleans them up."""
-    for _ in range(args.busy):
-        busy.append(subprocess.Popen(["nice", "-n", str(args.busy_nice), "sh", "-c", BUSY, "busy", str(os.getpid())]))
+    args.app_env, server, agent_dir = None, None, None
+    busy = [subprocess.Popen(["nice", "-n", str(args.busy_nice), "sh", "-c", "while :; do :; done"])
+            for _ in range(args.busy)]
     if args.app:
-        # The reply streams through the longest streaming case: the animation window, or the echo samples at about
-        # 0.1 s each, and a margin of 10 s.
-        seconds = max(args.seconds, args.samples * 0.1) + 10
-        args.server = SseServer(markdown_reply(int(seconds / STREAM_DELAY) * SseServer.CHUNK), delay=STREAM_DELAY)
-        dirs.append(tempfile.mkdtemp(prefix="tui-bench-agent-"))
-        args.app_env = app_env(dirs[0], args.server.url)
+        # The reply is long enough to keep streaming through a whole measurement window (about 30 s at 10 ms).
+        server = SseServer(markdown_reply(120_000), delay=0.01)
+        agent_dir = tempfile.mkdtemp(prefix="tui-bench-agent-")
+        args.app_env = app_env(agent_dir, server.url)
     model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
     load = open("/proc/loadavg").read().split()[0]
     print(f"# tui-bench: {os.path.basename(args.app or args.bin)} at {args.cols}x{args.rows}, {os.cpu_count()} CPUs, "
           f"{model}, load {load}")
-    print(f"# nice: bench {os.getpriority(os.PRIO_PROCESS, 0)}, busy loops {args.busy} at nice {args.busy_nice}", flush=True)
+    print(f"# nice: bench {os.getpriority(os.PRIO_PROCESS, 0)}, busy loops {args.busy} at nice {args.busy_nice}")
     worst_gap = 0.0
-    for part in args.only.split(","):
-        worst = {"echo": bench_echo, "anim": bench_anim, "resize": bench_resize, "boot": bench_boot}[part](args)
-        worst_gap = max(worst_gap, worst or 0.0)
-        sys.stdout.flush()
-    if SPIDAIR_NICE:
-        print(f"# nice: spidair {','.join(str(n) for n in sorted(SPIDAIR_NICE))} (children started this run)")
-    return worst_gap
+    try:
+        for part in args.only.split(","):
+            worst = {"echo": bench_echo, "anim": bench_anim, "resize": bench_resize, "boot": bench_boot}[part](args)
+            worst_gap = max(worst_gap, worst or 0.0)
+            sys.stdout.flush()
+    finally:
+        if SPIDAIR_NICE:
+            print(f"# nice: spidair {','.join(str(n) for n in sorted(SPIDAIR_NICE))} (children started this run)")
+        if server:
+            server.close()
+        if agent_dir:
+            shutil.rmtree(agent_dir, ignore_errors=True)
+        for proc in busy:
+            proc.kill()
+            proc.wait()
+    if args.strict and worst_gap > BOOT_GAP_BUDGET:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

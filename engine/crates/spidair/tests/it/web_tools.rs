@@ -30,13 +30,7 @@ fn names(tools: &[std::sync::Arc<dyn Tool>]) -> Vec<String> {
 
 /// The web tools registered by default; `gemini_answer` joins them only under the `gemini` feature.
 fn expected_names() -> Vec<&'static str> {
-    let mut expected = vec![
-        "web_search",
-        "fetch_content",
-        "get_search_content",
-        "codex_answer",
-        "source_check",
-    ];
+    let mut expected = vec!["web_search", "fetch_content", "get_search_content", "codex_answer"];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer");
     }
@@ -246,11 +240,7 @@ async fn web_search_job_result_is_stored_and_get_search_content_reads_it() {
         panic!("get_search_content is inline");
     };
     let found = blocks_text(&found.content);
-    assert!(found.contains("Text matches (case-insensitive): 1 matches."), "{found}");
-    assert!(
-        found.contains("Markdown in Rust https://example.test/markdown-in-rust A guide."),
-        "{found}"
-    );
+    assert!(found.contains("Markdown in Rust"), "{found}");
 
     // An id the store does not hold is an error the model can read.
     let ToolOutcome::Done(missing) = get

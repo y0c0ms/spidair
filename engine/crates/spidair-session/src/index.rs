@@ -19,7 +19,7 @@ use crate::entry::SessionHeader;
 
 /// Session files smaller than this get no index file: scanning them is as fast as reading one.
 pub(crate) const INDEX_MIN_BYTES: u64 = 1 << 20;
-const INDEX_VERSION: u32 = 9;
+const INDEX_VERSION: u32 = 7;
 
 /// What an entry contributes to the context settings and compaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +66,6 @@ pub(crate) struct Record {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "is_other")]
     pub kind: Kind,
-    /// A message entry with a message: the entries `#N` refs count (`spidair_compact::counted_entry`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub counted: bool,
 }
 
 fn is_other(k: &Kind) -> bool {
@@ -152,15 +149,13 @@ pub(crate) fn parse_line(bytes: &[u8], off: u64) -> Option<Line> {
     let Some(id) = stem.id else {
         return Some(Line::Unknown);
     };
-    let mut counted = false;
     let kind = match stem.kind.as_str() {
-        "context_edit" | "repair" => Kind::ContextEdit,
+        "context_edit" => Kind::ContextEdit,
         "inbox" => Kind::Inbox,
         "message" | "model_change" | "thinking_level_change" | "compaction" | "session_info" => {
             let Ok(head) = serde_json::from_slice::<Head>(bytes) else {
                 return Some(Line::Unknown);
             };
-            counted = stem.kind == "message" && head.message.is_some();
             known_kind(&stem.kind, head)
         }
         // A custom entry is never unknown (see `Line::Unknown`): when its fields do not read, it has no name to find.
@@ -176,7 +171,6 @@ pub(crate) fn parse_line(bytes: &[u8], off: u64) -> Option<Line> {
         id,
         parent: stem.parent_id,
         kind,
-        counted,
     }))
 }
 
@@ -270,20 +264,13 @@ pub(crate) fn scan(path: &Path, from: u64) -> Result<Scan> {
 /// Scans the open `file` from byte `from`. The append path scans through the handle it holds locked: on Windows a locked
 /// byte range cannot be read through another handle. Leaves the position at the end of what was read.
 pub(crate) fn scan_file(file: &mut File, from: u64) -> Result<Scan> {
-    // What ends at `from` may be a whole entry whose newline was cut off (it is covered, see below). When nothing follows
-    // it, the scan reads no line, and the next append must still start one.
-    let unterminated = from > 0 && {
-        let mut last = [0];
-        file.seek(SeekFrom::Start(from - 1))?;
-        file.read(&mut last)? == 1 && last != *b"\n"
-    };
     file.seek(SeekFrom::Start(from))?;
     let mut reader = BufReader::with_capacity(1 << 20, file.by_ref());
     let mut out = Scan {
         header: None,
         records: Vec::new(),
         covered: from,
-        partial: unterminated,
+        partial: false,
         garbage: 0,
         unknown: 0,
     };
@@ -295,7 +282,6 @@ pub(crate) fn scan_file(file: &mut File, from: u64) -> Result<Scan> {
         if n == 0 {
             break;
         }
-        crate::session::report_load(n);
         let complete = line.last() == Some(&b'\n');
         let body = if complete { &line[..line.len() - 1] } else { &line[..] };
         let mut entry = false;
@@ -315,7 +301,9 @@ pub(crate) fn scan_file(file: &mut File, from: u64) -> Result<Scan> {
         if complete || entry {
             out.covered = off;
         }
-        out.partial = !complete;
+        if !complete {
+            out.partial = true;
+        }
     }
     Ok(out)
 }
@@ -447,10 +435,12 @@ pub(crate) fn save(
         unknown,
     };
     let target = index_path(path);
-    let tmp = spidair_types::temp_beside(&target);
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     let result = serde_json::to_vec(&idx)
         .map_err(std::io::Error::from)
-        .and_then(|bytes| std::io::Write::write_all(&mut spidair_types::create_like(&tmp, path)?, &bytes))
+        .and_then(|bytes| fs::write(&tmp, bytes))
         .and_then(|()| replace_file(&tmp, &target));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -528,7 +518,7 @@ mod tests {
             json!({"input": 0, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
         ));
         assert!(counts(
-            json!({"input": 0, "output": 0, "cacheRead": 3, "cacheWrite": 0, "totalTokens": 0})
+            json!({"input": 3, "output": 0, "cacheRead": 3, "cacheWrite": 0, "totalTokens": 0})
         ));
         assert!(counts(
             json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 3, "totalTokens": 0})
@@ -611,7 +601,6 @@ mod tests {
             id: "i1".into(),
             parent: None,
             kind: Kind::Other,
-            counted: false,
         };
         let json = serde_json::to_value(&plain).unwrap();
         assert!(json.get("kind").is_none(), "{json}");
@@ -649,7 +638,6 @@ mod tests {
             id: id.into(),
             parent: None,
             kind: Kind::Other,
-            counted: false,
         };
         let covered = 100;
         let kept = line(0, "a");
@@ -659,120 +647,6 @@ mod tests {
             saved.records,
             vec![kept],
             "a record at the covered offset is a partial line"
-        );
-    }
-
-    #[test]
-    fn a_save_never_writes_the_temp_name_another_writer_may_hold() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
-        let header: SessionHeader = serde_json::from_value(json!({
-            "type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/work"
-        }))
-        .unwrap();
-        // Another engine's save of this session, in progress: its temp file holds bytes the saver must not touch.
-        let mut other = index_path(&path).into_os_string();
-        other.push(".tmp");
-        let other = PathBuf::from(other);
-        fs::write(&other, b"another writer's partial index").unwrap();
-        save(&path, &header, &[], 0, 0, 0).unwrap();
-        assert_eq!(
-            fs::read(&other).unwrap(),
-            b"another writer's partial index",
-            "the other writer's temp file is left as it was"
-        );
-        let saved: IndexFile = serde_json::from_slice(&fs::read(index_path(&path)).unwrap()).unwrap();
-        assert_eq!(saved.covered, 0);
-    }
-
-    /// 50 saves of one session's index from one thread (see `concurrent_index_saves_of_one_session_all_succeed`).
-    fn save_rounds(path: &Path, header: &SessionHeader, barrier: &std::sync::Barrier) -> std::io::Result<()> {
-        let mut first = Ok(());
-        for _ in 0..50 {
-            barrier.wait();
-            let saved = save(path, header, &[], 0, 0, 0);
-            if first.is_ok() {
-                first = saved;
-            }
-        }
-        first
-    }
-
-    #[cfg(unix)]
-    /// 50 writes of the index file by the fixed-name shape from writer `i`, each renamed over the index. The shape pauses at
-    /// `seam` between its write and its rename, so the four writers all write before any renames.
-    fn fixed_temp_saves(
-        path: &Path,
-        i: usize,
-        barrier: &std::sync::Barrier,
-        seam: &std::sync::Barrier,
-    ) -> std::io::Result<()> {
-        let target = index_path(path);
-        let mut tmp = target.clone().into_os_string();
-        tmp.push(".tmp");
-        let mut first = Ok(());
-        for round in 0..50 {
-            barrier.wait();
-            let written = fs::write(&tmp, format!("writer {i} round {round}"));
-            seam.wait();
-            let saved = written.and_then(|()| replace_file(Path::new(&tmp), &target));
-            if first.is_ok() {
-                first = saved;
-            }
-        }
-        first
-    }
-
-    /// Four threads save the index of one session at once, 50 times each. Every save must succeed: a temp name that two
-    /// saves share lets one rename move the other's file away, and the second save then fails.
-    #[test]
-    fn concurrent_index_saves_of_one_session_all_succeed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
-        let header: SessionHeader = serde_json::from_value(json!({
-            "type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/work"
-        }))
-        .unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let mut savers = Vec::new();
-        for _ in 0..4 {
-            let (path, header, barrier) = (path.clone(), header.clone(), barrier.clone());
-            savers.push(std::thread::spawn(move || save_rounds(&path, &header, &barrier)));
-        }
-        for saver in savers {
-            saver.join().unwrap().expect("every save succeeds");
-        }
-        let saved: IndexFile = serde_json::from_slice(&fs::read(index_path(&path)).unwrap()).unwrap();
-        assert_eq!(saved.covered, 0);
-    }
-
-    /// The fixed temp name of the index (one name for every saver) is found by the same race: a save fails when another
-    /// saver renamed the temp file it was about to rename.
-    // The naive shape fails by ENOENT on the second rename, a Unix behaviour; Windows renames differently, so the proof runs on Unix only (the real-code race test runs everywhere).
-    #[cfg(unix)]
-    #[test]
-    #[should_panic(expected = "the race found the fixed temp name")]
-    fn the_fixed_temp_name_of_the_index_is_found_by_the_race() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let mut savers = Vec::new();
-        for i in 0..4 {
-            let (path, barrier, seam) = (path.clone(), barrier.clone(), seam.clone());
-            savers.push(std::thread::spawn(move || fixed_temp_saves(&path, i, &barrier, &seam)));
-        }
-        let failures = savers
-            .into_iter()
-            .map(|s| s.join().unwrap())
-            .filter(Result::is_err)
-            .count();
-        assert_eq!(
-            failures, 0,
-            "the race found the fixed temp name: {failures} saves failed"
         );
     }
 

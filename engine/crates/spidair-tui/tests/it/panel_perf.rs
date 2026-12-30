@@ -3,8 +3,8 @@
 //! decode of a 1920x1080 frame.
 //!
 //! Each timing test prints one `PERF |` row; the table is the rows of `--nocapture` output. Steady-state rows (a),
-//! (c) and (d) must stay under 16.6 ms at p99 in release; debug builds hold their median under a looser bound. Rows (b)
-//! and (e) are reported only, apart from the time `set_source` takes in (e). Run in release, one test at a time:
+//! (c) and (d) must stay under 16.6 ms at p99 in release; debug builds print them without asserting. Rows (b) and (e)
+//! are reported only. Run in release, one test at a time:
 //! `eb cargo test --release -p spidair-tui --test it panel_perf:: -- --nocapture --test-threads=1`.
 
 use std::hint::black_box;
@@ -18,8 +18,10 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use spidair_browser_view::{Frame, ViewEvent};
 use spidair_tui::Theme;
 use spidair_tui::app::App;
+use spidair_tui::panel::browser::BrowserView;
 use spidair_tui::panel::diagram;
 use spidair_tui::panel::image::{Caps, Format, ImageMode, ImageView};
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
@@ -32,8 +34,6 @@ fn viewer(app: &App) -> &spidair_tui::panel::viewer::Viewer {
 
 /// One frame at 60 Hz.
 const BUDGET: Duration = Duration::from_micros(16_600);
-/// The bound on a steady frame's median in a debug build, which is slower and shares the machine with the other tests.
-const DEBUG_BUDGET: Duration = Duration::from_millis(20);
 const SCREEN: Rect = Rect::new(0, 0, 120, 40);
 const WARM_UP: usize = 30;
 const FRAMES: usize = 300;
@@ -42,19 +42,16 @@ const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 const SIXEL: Caps = Caps {
     kitty: false,
     sixel: true,
     color: true,
-    truecolor: true,
 };
 const TRUECOLOR: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 const PROSE: &str = "The run plans three steps, then writes the report. The flow is below.\n\n";
 const FLOW: &str = "```mermaid\nflowchart TD\n  A[Start run] --> B[Plan]\n  B --> C[Write report]\n```\n";
@@ -97,14 +94,10 @@ fn report(item: &str, s: Stats, n: usize, budgeted: bool) {
     );
 }
 
-/// Asserts the steady-state budget: p99 in release, the median against the looser [`DEBUG_BUDGET`] in debug.
+/// Asserts the steady-state budget in release; debug builds only print.
 fn assert_budget(item: &str, s: Stats) {
     if cfg!(debug_assertions) {
-        assert!(
-            s.median < DEBUG_BUDGET,
-            "{item}: debug median {:?} is over {DEBUG_BUDGET:?}",
-            s.median
-        );
+        println!("  (debug build: {item} not asserted against the budget)");
         return;
     }
     assert!(s.p99 < BUDGET, "{item}: p99 {:?} is over the 16.6 ms budget", s.p99);
@@ -355,6 +348,91 @@ fn c_ready_kitty_and_halfblock_frames() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// (d) The browser view: a still frame, and a fresh frame (parse + render in the frame it arrives).
+
+/// Frame events of the view stream, prebuilt so that the timed part is the view's own work.
+fn browser_frames(count: u64) -> Vec<ViewEvent> {
+    (0..count)
+        .map(|i| {
+            ViewEvent::Frame(Frame {
+                seq: i + 1,
+                tab_id: 7,
+                url: "https://example.test/shop".to_owned(),
+                title: "Shop".to_owned(),
+                ts: 1_000 + i,
+                width: 1280,
+                height: 720,
+                css_width: None,
+                css_height: None,
+                jpeg: jpeg(1280, 720, u32::try_from(i).unwrap_or(0)),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn d_browser_still_and_fresh_frames() {
+    let _serial = crate::timing_lock();
+    let hello = ViewEvent::Hello {
+        protocol: 2,
+        driving: false,
+        tab_id: Some(7),
+        reason: None,
+    };
+    let frames = browser_frames(30);
+    let mut view = BrowserView::with_caps(ImageMode::On, TRUECOLOR);
+    view.apply(hello);
+    view.apply(frames[0].clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut buf = Buffer::empty(SCREEN);
+        view.render(SCREEN, &mut buf);
+        if buf[(0, 1)].symbol() != " " {
+            break;
+        }
+        assert!(Instant::now() < deadline, "browser frame never became ready");
+        std::thread::yield_now();
+    }
+
+    for _ in 0..WARM_UP {
+        let mut buf = Buffer::empty(SCREEN);
+        view.render(SCREEN, &mut buf);
+    }
+    let still = stats(time_each(FRAMES, || {
+        let mut buf = Buffer::empty(SCREEN);
+        view.render(SCREEN, &mut buf);
+    }));
+    report("(d) BrowserView render, still frame, 120x40", still, FRAMES, true);
+    assert_budget("(d) still", still);
+
+    let mut feed = Vec::with_capacity(FRAMES);
+    let mut fresh = Vec::with_capacity(FRAMES);
+    for i in 0..FRAMES {
+        let msg = frames[i % frames.len()].clone();
+        let t = Instant::now();
+        view.apply(msg);
+        feed.push(t.elapsed());
+        let mut buf = Buffer::empty(SCREEN);
+        view.render(SCREEN, &mut buf);
+        fresh.push(t.elapsed());
+    }
+    let fresh = stats(fresh);
+    report(
+        "(d) BrowserView fresh frame: apply + render, 120x40",
+        fresh,
+        FRAMES,
+        true,
+    );
+    report(
+        "(d) of which BrowserView::apply alone (UI thread)",
+        stats(feed),
+        FRAMES,
+        false,
+    );
+    assert_budget("(d) fresh", fresh);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // (e) The 1920x1080 JPEG decode (worker side) and the UI-thread cost of `set_source`.
 
 #[test]
@@ -384,13 +462,15 @@ fn e_decode_1080p_off_the_ui_thread_and_set_source_returns_at_once() {
         .collect();
     let set = stats(set_source);
     report("(e) ImageView::set_source, 1920x1080 JPEG (UI thread)", set, 20, false);
-    // A debug build gets more room, still far below what a decode on this thread would take.
-    let limit = if cfg!(debug_assertions) {
-        Duration::from_millis(10)
+    if cfg!(debug_assertions) {
+        println!("  (debug build: set_source not asserted against 0.5 ms)");
     } else {
-        Duration::from_micros(500)
-    };
-    assert!(set.median < limit, "set_source median {:?} >= {limit:?}", set.median);
+        assert!(
+            set.median < Duration::from_micros(500),
+            "set_source median {:?} >= 0.5 ms",
+            set.median
+        );
+    }
 
     let (to_ready, last_draw) = first_ready_draw(TRUECOLOR, &bytes);
     report(

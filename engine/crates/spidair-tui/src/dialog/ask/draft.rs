@@ -82,16 +82,14 @@ impl Draft {
     /// The first byte to show and the cursor's column, for a window `width` columns wide: the text before the cursor
     /// is cut from the front until the cursor fits.
     pub(super) fn window(&self, width: usize) -> (usize, usize) {
-        // Walked back from the cursor over what fits: a long paste is measured once, not once per character cut.
-        let (mut start, mut used) = (self.cursor, 0);
-        for grapheme in slice_or_empty(&self.text, 0..self.cursor).graphemes(true).rev() {
-            let next = used + grapheme.width();
-            if next >= width {
-                break;
-            }
-            (start, used) = (start - grapheme.len(), next);
+        let mut start = 0;
+        while start < self.cursor && slice_or_empty(&self.text, start..self.cursor).width() >= width {
+            start += slice_or_empty(&self.text, start..)
+                .graphemes(true)
+                .next()
+                .map_or(1, str::len);
         }
-        (start, used)
+        (start, slice_or_empty(&self.text, start..self.cursor).width())
     }
 
     /// The text from `start` on (the window's text, before the cursor and after it).
@@ -163,24 +161,5 @@ mod tests {
         d.home();
         assert_eq!(d.window(4), (0, 0));
         assert_eq!(d.split_at_cursor(0), ("", "abcdefghij"));
-    }
-
-    /// The window is the longest end of the text before the cursor that leaves the cursor a column, and a long paste
-    /// is measured in one walk.
-    #[test]
-    fn the_window_of_a_long_draft_is_found_without_measuring_it_again_and_again() {
-        let mut d = Draft::default();
-        d.paste(&"中a".repeat(100_000));
-        let started = std::time::Instant::now();
-        for _ in 0..20 {
-            assert_eq!(d.window(6).1, 4, "中a fits, 中a中a does not");
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(d.window(7), (d.cursor - "中a中a".len(), 6));
-        assert_eq!(d.window(1), (d.cursor, 0));
     }
 }

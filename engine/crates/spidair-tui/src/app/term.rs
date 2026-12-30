@@ -2,8 +2,9 @@
 
 use std::env;
 use std::io::{self, Stdout, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -21,25 +22,21 @@ use ratatui::layout::Rect;
 use super::{App, Handover};
 use scroll::ScrollBackend;
 
-mod panic;
 mod scroll;
 
-pub use self::panic::{GiveBackOnPanic, set_panic_log};
-
-/// The terminal is in app mode; [`restore`] does something only then.
+/// The terminal is in app mode; the panic hook restores it only then.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Keyboard enhancement flags were pushed and must be popped.
 static ENHANCED: AtomicBool = AtomicBool::new(false);
-/// The key releases are wanted (hold to speak is set up): they are asked for with the enhancement flags.
-static RELEASES: AtomicBool = AtomicBool::new(false);
-/// The focus is reported (while hold to speak records) and must be switched off.
-static FOCUS: AtomicBool = AtomicBool::new(false);
 /// The window title was pushed on the terminal's title stack and must be popped.
 static TITLED: AtomicBool = AtomicBool::new(false);
+static HOOK: Once = Once::new();
+/// Where a panic's report also goes (`spidair.log`), set by the host before the UI starts.
+static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
 
-/// Whether the app or the start's loading screen has the terminal now: a line printed then would land in its picture.
-pub fn terminal_taken() -> bool {
-    ACTIVE.load(Ordering::SeqCst)
+/// Sets the file a UI-thread panic appends its report to (see [`report_panic`]). The first call wins.
+pub fn set_panic_log(path: PathBuf) {
+    PANIC_LOG.set(path).ok();
 }
 
 /// Longest title, in characters: a long path must not make the title bar unreadable.
@@ -55,47 +52,21 @@ impl<W: Write> Term<W> {
     /// One frame inside a synchronized update, so the terminal shows it at once.
     pub(super) fn draw(&mut self, app: &mut App) -> io::Result<()> {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        let pictures = self.terminal.backend().pictures();
-        self.terminal.draw(|frame| {
-            app.draw(frame);
-            pictures.set(app.shows_picture());
-        })?;
+        self.terminal.draw(|frame| app.draw(frame))?;
         // A sixel picture that moved or was removed leaves its old cells behind (they are blank in both frames), so the
         // screen is cleared and drawn once more, before the synchronized update ends.
         if app.take_full_repaint() {
-            self.terminal.backend_mut().write_all(b"\x1b[2J")?;
             self.terminal.clear()?;
             self.terminal.draw(|frame| app.draw(frame))?;
         }
         // Kitty images go out after the frame, placed at the cells the frame left blank.
         if let Some(bytes) = app.take_kitty_write() {
-            let last = |escape: &[u8]| bytes.windows(escape.len()).rposition(|part| part == escape);
-            debug_assert!(
-                app.shows_picture() || last(b"\x1b_Ga=p,") <= last(b"\x1b_Ga=d,"),
-                "a view places a picture and does not say so (`SideView::shows_picture`): a scroll would move it"
-            );
             self.terminal.backend_mut().write_all(&bytes)?;
         }
         // Clipboard sequences of a copied selection (OSC 52), queued by the app's mouse handling.
         let copied = app.take_terminal_bytes();
         self.terminal.backend_mut().write_all(&copied)?;
         execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)
-    }
-
-    /// Pushes the keyboard enhancement flags to the terminal when it says it has them (`supported`), and marks them on.
-    pub(super) fn ask_keyboard(&mut self, supported: bool) -> io::Result<()> {
-        enhance_keyboard(self.terminal.backend_mut(), supported)
-    }
-
-    /// Takes the terminal back after [`Term::suspend`]: app mode again, and the ratatui buffer is cleared so the next
-    /// frame paints everything.
-    pub(super) fn resume(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        ACTIVE.store(true, Ordering::SeqCst);
-        enter_screen(self.terminal.backend_mut())?;
-        let supported = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        self.ask_keyboard(supported)?;
-        self.terminal.clear()
     }
 
     /// The boot animation's frame: `render` draws it, in a synchronized update like [`Self::draw`]. The cursor is hidden
@@ -110,35 +81,11 @@ impl<W: Write> Term<W> {
     }
 }
 
-#[cfg(all(test, unix))]
 impl Term {
-    /// A terminal that was never taken, for a test of what needs one to hand over. A fixed viewport: nothing is asked of
-    /// a terminal, so it is built where there is none (CI).
-    pub(super) fn unentered() -> io::Result<Self> {
-        let size = Rect::new(0, 0, 80, 24);
-        let options = ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(size),
-        };
-        let backend = ScrollBackend::new(CrosstermBackend::new(io::stdout()), size);
-        Ok(Self {
-            terminal: Terminal::with_options(backend, options)?,
-        })
-    }
-}
-
-impl Term {
-    /// Takes the terminal. A terminal that never says what its keyboard can do holds this for 2 s (crossterm's limit).
     pub(super) fn enter() -> io::Result<Self> {
-        let mut term = Self::enter_unasked()?;
-        let supported = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        term.ask_keyboard(supported)?;
-        Ok(term)
-    }
-
-    /// [`Term::enter`] without the question to the terminal: for a first picture that waits for nothing. [`Term::ask_keyboard`]
-    /// comes after it.
-    pub(super) fn enter_unasked() -> io::Result<Self> {
-        panic::hook();
+        HOOK.call_once(|| {
+            std::panic::set_hook(Box::new(report_panic));
+        });
         terminal::enable_raw_mode()?;
         ACTIVE.store(true, Ordering::SeqCst);
         let (cols, rows) = terminal::size()?;
@@ -159,44 +106,42 @@ impl Term {
         restore();
     }
 
+    /// Takes the terminal back after [`Term::suspend`]: app mode again, and the ratatui buffer is cleared so the next
+    /// frame paints everything.
+    pub(super) fn resume(&mut self) -> io::Result<()> {
+        terminal::enable_raw_mode()?;
+        ACTIVE.store(true, Ordering::SeqCst);
+        enter_screen(self.terminal.backend_mut())?;
+        self.terminal.clear()
+    }
+
     /// Hands the terminal and this process over to `handover`: the terminal is given back first, then the program
     /// starts in this process's place.
     ///
     /// Unix uses `exec`: the new engine keeps this pid and this terminal, and this function does not return when the
-    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does.
-    ///
-    /// Windows has no `exec`, and the engine does not wait for a child: the hand-over is written to the launcher's file
-    /// (the prompt's draft is in it by now), the terminal is given back, and this process exits with
-    /// [`HANDOVER_EXIT_CODE`](super::HANDOVER_EXIT_CODE). The launcher that started this engine then starts the candidate once this process has
-    /// gone, so the console is never read by two engines.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_self,
-            reason = "on Windows the hand-over ends the process: this terminal is given back by `restore`"
-        )
-    )]
+    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does. Windows
+    /// has no `exec`: the candidate runs as a child that inherits this console, this engine waits for it and exits
+    /// with its code, so the old engine is a thin parent for the whole new session (its memory stays allocated while
+    /// the child runs). Either way the child inherits the environment, the parent's `MALLOC_*` tuning included.
     pub(super) fn hand_over(&mut self, handover: &Handover) -> io::Result<()> {
+        let mut command = handover.command();
+        restore();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let mut command = handover.command();
-            restore();
             let error = command.exec();
             self.resume()?;
             Err(error)
         }
         #[cfg(not(unix))]
         {
-            use super::HANDOVER_EXIT_CODE;
-            // The terminal is untouched when the file cannot be written: the caller keeps the engine running on it.
-            let written = match handover.launcher_file.as_deref() {
-                Some(file) => handover.save(file),
-                None => Err(io::Error::other("this engine was not started by the spidair launcher")),
-            };
-            written?;
-            restore();
-            std::process::exit(i32::from(HANDOVER_EXIT_CODE));
+            match command.status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(e) => {
+                    self.resume()?;
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -212,50 +157,25 @@ pub(super) fn write_escapes(bytes: &[u8]) -> io::Result<()> {
 impl<W: Write> Drop for Term<W> {
     fn drop(&mut self) {
         restore();
-        panic::say();
     }
 }
 
-/// The alternate screen, the window title, mouse and paste reporting. Raw mode is already on.
+/// The alternate screen, the window title, mouse and paste reporting, and the keyboard enhancement flags (when
+/// supported). Raw mode is already on.
 fn enter_screen(out: &mut impl Write) -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableBracketedPaste, cursor::Hide)?;
     write_mouse(out, true)?;
+    if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        // Disambiguated escape codes report Shift+Enter and Alt+Enter apart from Enter.
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        ENHANCED.store(true, Ordering::SeqCst);
+    }
     write_title_enter(out, &title_for(env::current_dir().ok().as_deref()))?;
     TITLED.store(true, Ordering::SeqCst);
     Ok(())
-}
-
-/// The keyboard enhancement flags, when the terminal says it has them (`supported`). Raw mode is on.
-fn enhance_keyboard(out: &mut impl Write, supported: bool) -> io::Result<()> {
-    // Pushed twice they would have to be popped twice.
-    if !ENHANCED.load(Ordering::SeqCst) && supported {
-        // Disambiguated escape codes report Shift+Enter and Alt+Enter apart from Enter.
-        let mut flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
-        flags.set(
-            KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
-            RELEASES.load(Ordering::SeqCst),
-        );
-        execute!(out, PushKeyboardEnhancementFlags(flags))?;
-        ENHANCED.store(true, Ordering::SeqCst);
-    }
-    Ok(())
-}
-
-/// From now on the terminal is asked to report a key's release. The sequence that asks it now, for a terminal that has its
-/// flags already.
-pub(super) fn want_releases() -> &'static [u8] {
-    let asked = RELEASES.swap(true, Ordering::SeqCst);
-    if asked || !ENHANCED.load(Ordering::SeqCst) {
-        return b"";
-    }
-    // Kitty's protocol: set the bits of 2 (event types), leave the others.
-    b"\x1b[=2;2u"
-}
-
-/// The sequence that has the terminal report its focus, or no longer.
-pub(super) fn report_focus(on: bool) -> &'static [u8] {
-    FOCUS.store(on, Ordering::SeqCst);
-    if on { b"\x1b[?1004h" } else { b"\x1b[?1004l" }
 }
 
 /// The window title: `spidair - <cwd>`, without control characters, at most [`TITLE_MAX`] characters.
@@ -284,29 +204,7 @@ fn write_title_restore(out: &mut impl Write) -> io::Result<()> {
 /// would wake the UI thread for each one; crossterm's `EnableMouseCapture` sets it, so it is not used.
 fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     let set = if on { 'h' } else { 'l' };
-    if !on {
-        // The Browser tab may have had every move reported (see `LiveBrowser`).
-        write!(out, "\x1b[?1003l")?;
-    }
     write!(out, "\x1b[?1000{set}\x1b[?1002{set}\x1b[?1006{set}")?;
-    // Pixel positions (1016) where the terminal knows them and reports its window size in pixels: the pen of the PDF tab
-    // draws where the pointer is, not at the middle of a cell. The app turns each position back into a cell for the rest.
-    if on {
-        // The probe runs once (raw mode is on): the terminal's reply to the pixel-mouse request and its cell size. Only a
-        // terminal the environment says draws kitty graphics is asked: the pen needs those pictures, and the probe reads
-        // the terminal's input for up to 300 ms, which would swallow keys typed at a terminal that does not answer.
-        if crate::panel::image::env_hint(|key| env::var(key).ok(), cfg!(windows)).kitty {
-            let _ = crate::panel::image::detect();
-        }
-        let pixels = crate::panel::image::pixel_mouse_supported() && crate::panel::cell::cell_px_known().is_some();
-        crate::panel::cell::set_pixel_mouse(pixels);
-        if pixels {
-            write!(out, "\x1b[?1016h")?;
-        }
-    } else if crate::panel::cell::pixel_mouse_on() {
-        write!(out, "\x1b[?1016l")?;
-        crate::panel::cell::set_pixel_mouse(false);
-    }
     out.flush()
 }
 
@@ -318,11 +216,40 @@ fn restore() {
     let enhanced = ENHANCED.swap(false, Ordering::SeqCst);
     let titled = TITLED.swap(false, Ordering::SeqCst);
     let mut out = io::stdout();
-    if FOCUS.swap(false, Ordering::SeqCst) {
-        out.write_all(b"\x1b[?1004l").ok();
-    }
     write_restore(&mut out, enhanced, titled);
     terminal::disable_raw_mode().ok();
+}
+
+/// The UI's panic hook: the terminal goes back to the normal screen, then the report goes to stderr and the panic log.
+fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
+    restore();
+    let report = panic_report(info);
+    eprintln!("{report}");
+    if let Some(path) = PANIC_LOG.get() {
+        append_report(path, &report);
+    }
+}
+
+/// The report of a panic: the thread, the location, the message and a backtrace (forced, so the log has it without
+/// `RUST_BACKTRACE`). Written after the terminal is restored, so it reaches the normal screen.
+fn panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+    let location = info
+        .location()
+        .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+    let message = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned());
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    format!("spidair: panic in thread '{thread}' at {location}: {message}\n{backtrace}")
+}
+
+/// Appends a panic report to `path`; a log that cannot be written is skipped (the report is on stderr).
+fn append_report(path: &Path, report: &str) {
+    spidair_types::append_log_line(path, report).ok();
 }
 
 /// The sequences that give the terminal back, in the order they must run: the keyboard flags, paste reporting, mouse
@@ -343,136 +270,25 @@ fn write_restore(out: &mut impl Write, enhanced: bool, titled: bool) {
     out.flush().ok();
 }
 
-// Unix only: on Windows crossterm's keyboard enhancement push writes nothing to the terminal, so there are no bytes for a
-// test to see there. Two attributes: clippy's `allow-unwrap-in-tests` knows `cfg(test)`, not `cfg(all(test, unix))`.
-#[cfg(test)]
-#[cfg(unix)]
-mod release_tests {
-    use super::{ENHANCED, Ordering, RELEASES, ScrollBackend, Term, enhance_keyboard, want_releases};
-
-    /// One test for the statics: a terminal that takes the flags is sent the push once, with the release reporting when
-    /// it is wanted; one that does not is sent nothing; releases are added to flags pushed after they were asked for.
-    #[test]
-    fn the_flags_and_the_releases_are_asked_for_once() {
-        ENHANCED.store(false, Ordering::SeqCst);
-        RELEASES.store(false, Ordering::SeqCst);
-        // A terminal that does not say it has them gets nothing and is not marked.
-        let mut out = Vec::new();
-        enhance_keyboard(&mut out, false).unwrap();
-        assert!(out.is_empty() && !ENHANCED.load(Ordering::SeqCst), "{out:?}");
-        // One that has them is sent the disambiguated escape codes, once.
-        let mut out = Vec::new();
-        enhance_keyboard(&mut out, true).unwrap();
-        assert_eq!(out, b"\x1b[>1u");
-        assert!(ENHANCED.load(Ordering::SeqCst));
-        let mut out = Vec::new();
-        enhance_keyboard(&mut out, true).unwrap();
-        assert!(out.is_empty(), "pushed twice they would need two pops: {out:?}");
-        // The key releases are asked for once, and added to flags pushed after that.
-        assert_eq!(want_releases(), b"\x1b[=2;2u");
-        assert_eq!(want_releases(), b"", "once");
-        ENHANCED.store(false, Ordering::SeqCst);
-        let mut out = Vec::new();
-        enhance_keyboard(&mut out, true).unwrap();
-        assert_eq!(out, b"\x1b[>3u");
-        RELEASES.store(false, Ordering::SeqCst);
-        ENHANCED.store(false, Ordering::SeqCst);
-
-        // Term::ask_keyboard writes the push to its own terminal: nothing when the terminal says it has no flags, the
-        // push once when it says it has them.
-        let seen = Seen::default();
-        let mut term = term_over(seen.clone());
-        term.ask_keyboard(false).unwrap();
-        assert!(
-            seen.take().is_empty() && !ENHANCED.load(Ordering::SeqCst),
-            "nothing without support"
-        );
-        term.ask_keyboard(true).unwrap();
-        assert_eq!(seen.take(), b"\x1b[>1u");
-        assert!(ENHANCED.load(Ordering::SeqCst));
-        term.ask_keyboard(true).unwrap();
-        assert!(seen.take().is_empty(), "pushed once");
-        ENHANCED.store(false, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn ask_once_asks_the_terminal_once_and_a_resume_takes_it_back() {
-        use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
-        let seen = Seen::default();
-        let mut term = term_over(seen.clone());
-        let mut asked = false;
-        let calls = AtomicUsize::new(0);
-        crate::app::opening::ask_once_with(&mut term, &mut asked, || {
-            calls.fetch_add(1, Atomic::SeqCst);
-            false
-        })
-        .unwrap();
-        assert_eq!(calls.load(Atomic::SeqCst), 1, "one question");
-        assert!(asked, "marked asked");
-        crate::app::opening::ask_once_with(&mut term, &mut asked, || {
-            calls.fetch_add(1, Atomic::SeqCst);
-            false
-        })
-        .unwrap();
-        assert_eq!(calls.load(Atomic::SeqCst), 1, "never asked twice");
-        // The question the start makes marks the terminal asked, even when it says it has no flags.
-        let mut asked = false;
-        crate::app::opening::ask_once(&mut term, &mut asked).unwrap();
-        assert!(asked, "ask_once marks the terminal asked");
-        // A resume that succeeds puts the terminal on the screen; one that fails says so.
-        if term.resume().is_ok() {
-            assert!(!seen.take().is_empty(), "resume enters the screen");
-            let _ = crossterm::terminal::disable_raw_mode();
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct Seen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl Seen {
-        fn take(&self) -> Vec<u8> {
-            std::mem::take(&mut *self.0.lock().expect("buffer"))
-        }
-    }
-
-    impl std::io::Write for Seen {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A `Term` whose terminal is the buffer `seen`, never entered: asking for the keyboard flags writes there.
-    fn term_over(seen: Seen) -> Term<Seen> {
-        use ratatui::Terminal;
-        use ratatui::TerminalOptions;
-        use ratatui::Viewport;
-        use ratatui::backend::CrosstermBackend;
-        use ratatui::layout::Rect;
-        let size = Rect::new(0, 0, 80, 24);
-        let options = TerminalOptions {
-            viewport: Viewport::Fixed(size),
-        };
-        let backend = ScrollBackend::new(CrosstermBackend::new(seen), size);
-        Term {
-            terminal: Terminal::with_options(backend, options).expect("a terminal over a buffer"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod gone_tests;
-
 #[cfg(test)]
 #[expect(
     clippy::excessive_nesting,
     reason = "the test screen is a small VT parser; its loops and matches nest"
 )]
 mod tests {
+    #[test]
+    fn a_panic_report_is_appended_to_the_log_after_earlier_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("spidair.log");
+        std::fs::write(&log, "spidair: earlier line\n").unwrap();
+        append_report(&log, "spidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            text,
+            "spidair: earlier line\nspidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom\n"
+        );
+    }
+
     use std::fmt::Write as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -481,7 +297,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::TerminalOptions;
     use ratatui::Viewport;
-    use ratatui::backend::{Backend, ClearType, CrosstermBackend, TestBackend};
+    use ratatui::backend::{CrosstermBackend, TestBackend};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use spidair_types::{AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message};
@@ -489,8 +305,6 @@ mod tests {
 
     use super::*;
     use crate::Theme;
-
-    mod pictures;
 
     /// Output the test can take the bytes of, frame by frame.
     #[derive(Clone, Default)]
@@ -559,8 +373,7 @@ mod tests {
         s
     }
 
-    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC), text, and the pictures
-    /// (see [`pictures`]), which a scroll moves with the rows they are on.
+    /// A minimal VT screen: the sequences the backend writes (CUP, SGR, DECSTBM, SU, ED, EL, OSC) and text.
     struct Screen {
         w: usize,
         h: usize,
@@ -568,11 +381,6 @@ mod tests {
         row: usize,
         col: usize,
         region: (usize, usize),
-        saved: (usize, usize),
-        /// What of which picture each cell shows, the one on top last.
-        under: Vec<Vec<Vec<pictures::Part>>>,
-        /// Cells written a second time within one [`Screen::feed`], over all feeds.
-        rewritten: usize,
     }
 
     impl Screen {
@@ -584,16 +392,12 @@ mod tests {
                 row: 0,
                 col: 0,
                 region: (0, h - 1),
-                saved: (0, 0),
-                under: vec![vec![Vec::new(); w]; h],
-                rewritten: 0,
             }
         }
 
         fn feed(&mut self, bytes: &[u8]) {
             let text = String::from_utf8_lossy(bytes);
             let cs: Vec<char> = text.chars().collect();
-            let mut written = vec![false; self.w * self.h];
             let mut i = 0;
             while i < cs.len() {
                 match cs[i] {
@@ -614,20 +418,7 @@ mod tests {
                         }
                         i = j + 1;
                     }
-                    '\x1b' if matches!(cs.get(i + 1), Some('_' | 'P')) => {
-                        let end = (i + 2..cs.len()).find(|&j| cs[j] == '\x1b').unwrap_or(cs.len());
-                        let body: String = cs[i + 2..end].iter().collect();
-                        self.picture(cs[i + 1], &body);
-                        i = end + 2;
-                    }
-                    '\x1b' => {
-                        match cs.get(i + 1) {
-                            Some('7') => self.saved = (self.row, self.col),
-                            Some('8') => (self.row, self.col) = self.saved,
-                            _ => {}
-                        }
-                        i += 2;
-                    }
+                    '\x1b' => i += 2,
                     '\r' => {
                         self.col = 0;
                         i += 1;
@@ -636,9 +427,6 @@ mod tests {
                     c => {
                         if self.row < self.h && self.col < self.w {
                             self.rows[self.row][self.col] = c;
-                            let again = std::mem::replace(&mut written[self.row * self.w + self.col], true);
-                            self.rewritten += usize::from(again);
-                            self.write_over();
                         }
                         self.col += 1;
                         i += 1;
@@ -676,10 +464,10 @@ mod tests {
                     let n = p1.max(1);
                     let (top, bottom) = self.region;
                     for y in top..=bottom {
-                        (self.rows[y], self.under[y]) = if y + n <= bottom {
-                            (self.rows[y + n].clone(), self.under[y + n].clone())
+                        self.rows[y] = if y + n <= bottom {
+                            self.rows[y + n].clone()
                         } else {
-                            (self.blank_row(), vec![Vec::new(); self.w])
+                            self.blank_row()
                         };
                     }
                 }
@@ -785,16 +573,6 @@ mod tests {
             }
         }
 
-        /// Draws the app as it is; returns the frame's bytes.
-        fn draw(&mut self, screen: &mut Screen) -> Vec<u8> {
-            self.app.tick(self.now);
-            self.app.fix_draw_clock(Some(self.now));
-            self.term.draw(&mut self.app).unwrap();
-            let bytes = self.sink.take();
-            screen.feed(&bytes);
-            bytes
-        }
-
         /// Draws the next frame (16 ms later); returns the frame's bytes and whether the screen matches ratatui's.
         fn step(&mut self, screen: &mut Screen) -> Split {
             while self.next < self.deltas.len() && self.next * 10 <= self.frame * 16 {
@@ -808,7 +586,11 @@ mod tests {
                 self.app.handle_agent(&ev, self.now);
                 self.next += 1;
             }
-            let bytes = self.draw(screen);
+            self.app.tick(self.now);
+            self.app.fix_draw_clock(Some(self.now));
+            self.term.draw(&mut self.app).unwrap();
+            let bytes = self.sink.take();
+            screen.feed(&bytes);
             let mut expected = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
             expected.draw(|f| self.app.draw(f)).unwrap();
             screen.assert_shows(expected.backend().buffer(), self.frame);
@@ -848,23 +630,6 @@ mod tests {
             sum(|s| s.other_csi),
             sum(|s| s.text)
         );
-        // A frame's bytes hold each changed cell once: a second write of a cell is bytes for nothing.
-        assert_eq!(screen.rewritten, 0, "cells written twice in one frame");
-    }
-
-    #[test]
-    fn a_resize_clears_the_text_and_keeps_the_pictures() {
-        let mut stream = Stream::new(80, 20, 4);
-        let backend = stream.term.terminal.backend_mut();
-        backend.clear_region(ClearType::All).unwrap();
-        Backend::flush(backend).unwrap();
-        let bytes = stream.sink.take();
-        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-        assert!(has(b"\x1b[H\x1b[J"), "the screen is erased: {bytes:?}");
-        assert!(
-            !has(b"\x1b[2J"),
-            "and not with the sequence that frees the pictures: {bytes:?}"
-        );
     }
 
     #[test]
@@ -895,8 +660,7 @@ mod tests {
         assert_eq!(out, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         let mut out = Vec::new();
         write_mouse(&mut out, false).unwrap();
-        // The moves go off too: the Browser tab turns them on while it shows a page.
-        assert_eq!(out, b"\x1b[?1003l\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+        assert_eq!(out, b"\x1b[?1000l\x1b[?1002l\x1b[?1006l");
     }
 
     #[test]

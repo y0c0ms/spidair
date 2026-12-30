@@ -5,10 +5,9 @@
 //! and a server starts when its cache is missing or stale and when one of its tools is called. HTTP servers with a
 //! stored OAuth token read it from `mcp-auth/`. A subagent child never starts a server: its parent binds a broker for
 //! it (see `subagents.rs`) and passes the socket in `SPIDAIR_MCP_BROKER`, and the child's MCP tools are that broker's.
-//! A subagent child without a broker has no MCP tools. Each server or tool that fails is a startup notice (see
-//! `spidair_types::startup_notice`) and the run goes on without it. Messages name servers and tools only; they never hold values.
+//! A subagent child without a broker has no MCP tools. Each server or tool that fails is printed to stderr as one line
+//! and the run goes on without it. Messages name servers and tools only; they never hold values.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +17,6 @@ use spidair_mcp::bundle::{McpBundle, bundles};
 use spidair_mcp::config::McpConfig;
 use spidair_subagents::settings::{DEPTH_ENV, MCP_BROKER_ENV};
 use spidair_types::Tool;
-use spidair_types::startup_steps::waiting;
 
 use crate::config::Env;
 
@@ -94,86 +92,43 @@ pub async fn setup(env: &Env, agent_dir: &Path) -> Mcp {
     }
 }
 
-/// The servers of a main session that shows its screen before they answer: the tools of every server with a fresh cache, by its
-/// name, and the servers that have to be asked (see `interactive::mcp_late`).
-pub struct Asked {
-    /// Every server of `mcp.json`, as [`Mcp::bundles`].
-    pub bundles: Vec<McpBundle>,
-    /// The tools of the servers with a cache.
-    pub known: BTreeMap<String, Vec<Arc<dyn Tool>>>,
-    /// The servers without one. A disabled server is not here: it is not started.
-    pub late: Vec<McpBundle>,
-}
-
-/// The [`Asked`] of this process, without starting a server. `None` for a subagent child, whose tools are its parent's.
-pub fn setup_late(env: &Env, agent_dir: &Path) -> Option<Asked> {
-    if route(env.get(MCP_BROKER_ENV).as_deref(), env.get(DEPTH_ENV).is_some()) != Route::OwnServers {
-        return None;
-    }
-    let bundles = own_bundles(
-        &agent_dir.join(MCP_FILE),
-        &agent_dir.join(MCP_CACHE_DIR),
-        &agent_dir.join(AUTH_DIR),
-    );
-    let (mut known, mut late) = (BTreeMap::new(), Vec::new());
-    for bundle in bundles.iter().filter(|bundle| bundle.server().enabled()) {
-        match bundle.cached() {
-            Some(tools) => {
-                known.insert(bundle.name().to_owned(), tools);
-            }
-            None => late.push(bundle.clone()),
-        }
-    }
-    Some(Asked { bundles, known, late })
-}
-
-/// The tools the broker at `socket` allows this child. A broker that cannot be reached gives none, with a startup notice.
+/// The tools the broker at `socket` allows this child. A broker that cannot be reached gives none, with one line.
 async fn from_broker(socket: &Path) -> Vec<Arc<dyn Tool>> {
-    let _step = waiting("the MCP tools of the session that started this one");
     match broker_tools(socket).await {
         Ok(tools) => tools,
         Err(e) => {
-            spidair_types::startup_notice(&e.to_string());
+            eprintln!("spidair: {e}");
             Vec::new()
         }
     }
 }
 
-/// One bundle per server of the `mcp.json` at `path`. A file that cannot be read gives none, with a startup notice.
+/// One bundle per server of the `mcp.json` at `path`. A file that cannot be read gives none, with one line.
 pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBundle> {
     match McpConfig::load(path) {
         Ok(config) => bundles(&config, cache_dir, auth_dir),
         Err(e) => {
-            spidair_types::startup_notice(&e.to_string());
+            eprintln!("spidair: {e}");
             Vec::new()
         }
     }
 }
 
 /// The tools of the bundles, loaded with `refresh = false`, so a server starts only when its cache is missing or
-/// stale. The bundles load concurrently; a bundle that fails is a startup notice. A disabled server is skipped: it
-/// starts nothing and offers no tool.
+/// stale. The bundles load concurrently; a bundle that fails is one line on stderr.
 pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     // A stale cache costs one server start per bundle, so they start together.
     let tasks: Vec<_> = list
         .iter()
-        .filter(|bundle| bundle.server().enabled())
         .cloned()
-        .map(|bundle| {
-            tokio::spawn(async move {
-                let step = waiting(format!("the MCP server {} (its list of tools)", bundle.name()));
-                let loaded = bundle.load(false).await;
-                drop(step);
-                (bundle.name().to_owned(), loaded)
-            })
-        })
+        .map(|bundle| tokio::spawn(async move { (bundle.name().to_owned(), bundle.load(false).await) }))
         .collect();
     let mut tools = Vec::new();
     for task in tasks {
         match task.await {
             Ok((_, Ok(mut more))) => tools.append(&mut more),
-            Ok((_, Err(e))) => spidair_types::startup_notice(&e.to_string()),
-            Err(_) => spidair_types::startup_notice("mcp server load task failed"),
+            Ok((_, Err(e))) => eprintln!("spidair: {e}"),
+            Err(_) => eprintln!("spidair: mcp server load task failed"),
         }
     }
     tools
@@ -253,39 +208,6 @@ mod tests {
         let mcp = setup(&env, dir.path()).await;
         assert!(mcp.tools.is_empty(), "no broker is listening there: no tools");
         assert!(mcp.bundles.is_empty(), "a child owns no servers");
-
-        #[cfg(unix)]
-        {
-            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
-            let broker = tokio::spawn(list_one_tool(listener));
-            let mcp = setup(&env, dir.path()).await;
-            let names: Vec<String> = mcp.tools.iter().map(|t| t.definition().name).collect();
-            assert_eq!(names, ["mcp__srv__echo"], "the tools the broker lists");
-            assert!(mcp.bundles.is_empty(), "a child owns no servers");
-            broker.await.expect("broker task");
-        }
-    }
-
-    /// A broker that answers one `list` request with the tool `echo` of the server `srv`.
-    #[cfg(unix)]
-    async fn list_one_tool(listener: tokio::net::UnixListener) {
-        use spidair_mcp::broker_proto::{Reply, Request, WireTool, reply_line};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let (stream, _) = listener.accept().await.expect("accept");
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        stream.read_line(&mut line).await.expect("read");
-        let request: Request = serde_json::from_str(&line).expect("a request");
-        assert_eq!(request.op, "list");
-        let tool = WireTool {
-            server: "srv".into(),
-            name: "echo".into(),
-            description: String::new(),
-            input_schema: serde_json::json!({"type": "object"}),
-        };
-        let reply = reply_line(&Reply::tools(request.id.expect("an id"), vec![tool]));
-        stream.get_mut().write_all(reply.as_bytes()).await.expect("write");
     }
 
     #[tokio::test]
@@ -305,24 +227,6 @@ mod tests {
             .map(|t| t.definition().name)
             .collect();
         assert!(names.contains(&"mcp__fake__echo".to_owned()), "{names:?}");
-    }
-
-    /// The cache an earlier process left for the server of [`write_mcp_json`]: its fingerprint is the SHA-256 the file format
-    /// fixes for that entry. The server does not exist, so its tool can only come from the cache.
-    #[tokio::test]
-    async fn a_server_with_a_fresh_cache_offers_its_tools_without_being_started() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_mcp_json(dir.path(), "/nonexistent/never-run");
-        let cache = dir.path().join(MCP_CACHE_DIR);
-        std::fs::create_dir(&cache).expect("cache dir");
-        let listed = serde_json::json!({
-            "fingerprint": "3aac20b77773acda97af416d4abdc9af45e49e218166b472ea4f6c7f0c2ea6a1",
-            "tools": [{"name": "echo", "description": "Echo.", "input_schema": {"type": "object"}}],
-        });
-        std::fs::write(cache.join("fake.json"), listed.to_string()).expect("cache");
-        let mcp = setup(&Env::fixed::<&str, &str>([]), dir.path()).await;
-        let names: Vec<String> = mcp.tools.iter().map(|t| t.definition().name).collect();
-        assert_eq!(names, ["mcp__fake__echo"]);
     }
 
     #[tokio::test]

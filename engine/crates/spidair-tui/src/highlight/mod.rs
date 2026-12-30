@@ -17,7 +17,6 @@ use ratatui::text::Span;
 use tree_sitter::{InputEdit, Node, Parser, Point, QueryCursor, QueryMatch, StreamingIterator, Tree};
 
 pub(crate) use self::file::{Plain, Syntax, language_of};
-pub(crate) use self::grammars::Shades;
 use crate::text::slice_or_empty;
 use grammars::Config;
 
@@ -166,28 +165,16 @@ impl Engine {
         Some(rows_of(text, start, end, |at| colour[at - start]))
     }
 
-    /// Parses `text` with the bytes that the grammar can take. Where they are not its own, they are as many.
-    fn parse(&mut self, text: &str, old: Option<&Tree>) -> Option<Tree> {
-        if !self.config.ascii_only || text.is_ascii() {
-            return self.parser.parse(text, old);
-        }
-        let plain: Vec<u8> = text
-            .bytes()
-            .map(|byte| if byte.is_ascii() { byte } else { 1 })
-            .collect();
-        self.parser.parse(plain, old)
-    }
-
     /// Parses `new`, which differs from `old` (the text of the last parse) in one edit: the tree is edited and parsed
     /// again from the old one. Returns the first byte whose syntax may have changed. `None`: the parser gave up.
     fn reparse(&mut self, old: &str, new: &str) -> Option<usize> {
         let Some(mut tree) = self.tree.take() else {
-            self.tree = Some(self.parse(new, None)?);
+            self.tree = Some(self.parser.parse(new, None)?);
             return Some(0);
         };
         let (start, edit) = edit_between(old, new);
         tree.edit(&edit);
-        let next = self.parse(new, Some(&tree))?;
+        let next = self.parser.parse(new, Some(&tree))?;
         let first = tree
             .changed_ranges(&next)
             .map(|r| r.start_byte)
@@ -204,9 +191,9 @@ impl Engine {
         let parsed = match self.tree.take() {
             Some(mut tree) => {
                 tree.edit(&edit_between(old, new).1);
-                self.parse(new, Some(&tree))
+                self.parser.parse(new, Some(&tree))
             }
-            None => self.parse(new, None),
+            None => self.parser.parse(new, None),
         };
         let Some(tree) = parsed else {
             return false;
@@ -225,13 +212,12 @@ fn paint_match(config: &Config, m: &QueryMatch<'_, '_>, colour: &mut [Option<Col
     }
 }
 
-/// Colours the bytes of `node` that lie in the painted window: from `start` for as long as `colour` is.
+/// Colours the bytes of `node` that lie at or after `start` (the first byte painted).
 fn paint_node(colour: &mut [Option<Color>], start: usize, node: Node<'_>, c: Color) {
     let from = node.start_byte().max(start) - start;
-    // A comment or a code block can run past the window's last row, too.
-    let to = (node.end_byte().max(start) - start).min(colour.len());
-    if let Some(bytes) = colour.get_mut(from..to) {
-        bytes.fill(Some(c));
+    let to = node.end_byte().max(start) - start;
+    if from < to {
+        colour[from..to].fill(Some(c));
     }
 }
 

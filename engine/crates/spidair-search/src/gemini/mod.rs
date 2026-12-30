@@ -11,7 +11,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -125,22 +125,10 @@ impl GeminiPool {
         Self::with_opts(Opts::from_cfg(cfg))
     }
 
-    /// The browser the pool would drive for `configured` (`SPIDAIR_BROWSER` or the config's `browser`), or `None`. Starts
-    /// nothing and logs nothing; `ext doctor` reports it.
-    pub fn browser_path(configured: Option<&Path>) -> Option<PathBuf> {
-        platform::lookup(configured)
-    }
-
     /// True when the browser this pool would drive is not installed: the check `gemini_answer` makes before the tool
     /// set offers it. Looks the binary up and starts nothing.
     pub(crate) fn browser_missing(&self) -> bool {
         platform::find_browser(self.inner.opts.browser.as_deref()).is_none()
-    }
-
-    /// Why the tool cannot run: `None` when its browser is there.
-    pub(crate) fn browser_unavailable(&self) -> Option<String> {
-        self.browser_missing()
-            .then(|| platform::missing_reason(self.inner.opts.browser.as_deref()))
     }
 
     pub(crate) fn with_opts(opts: Opts) -> Self {
@@ -224,12 +212,6 @@ impl GeminiPool {
         let st = self.inner.lock();
         (st.pid, st.backoff.active(), st.timings.clone())
     }
-}
-
-/// Ends every browser this process runs, with all of its processes. The engine calls it as it exits (see
-/// [`browser::stop_all`]); a pool that was shut down has none left.
-pub fn stop_browsers() {
-    browser::stop_all();
 }
 
 /// How an ask joins the cache and the asks already running.
@@ -360,12 +342,6 @@ impl Inner {
             () = cancel.cancelled() => return Err(SearchError::Cancelled),
             p = Arc::clone(&self.slots).acquire_owned() => p.map_err(|_| SearchError::Unavailable("pool closed".into()))?,
         };
-        if let Some(left) = self.lock().cooldown.remaining(Instant::now()) {
-            return Err(SearchError::Blocked(format!(
-                "Gemini paused for {} s after a limit message",
-                left.as_secs()
-            )));
-        }
         let mut lease = Lease::new(self, permit);
         self.ask_on_tab(&mut lease, key, question, cancel, start).await
     }
@@ -497,9 +473,9 @@ impl Inner {
     }
 
     async fn launch(self: &Arc<Self>) -> Result<Running, SearchError> {
-        let configured = self.opts.browser.as_deref();
-        let exe = platform::find_browser(configured)
-            .ok_or_else(|| SearchError::Unavailable(platform::missing_reason(configured)))?;
+        let exe = platform::find_browser(self.opts.browser.as_deref()).ok_or_else(|| {
+            SearchError::Unavailable("no Chrome or Chromium found (set `browser` or SPIDAIR_BROWSER)".into())
+        })?;
         let session = browser::launch(&exe, &self.opts.profile, self.opts.launch_timeout).await?;
         let url = self.app_url();
         let open = (0..self.opts.tabs).map(|_| tokio::time::timeout(TAB_OPEN, session.open_tab(&url)));

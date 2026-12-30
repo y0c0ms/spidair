@@ -56,13 +56,7 @@ pub(super) fn initial<'a>(settings: &Settings, available: &[&'a Model]) -> Resul
         .find_map(|(p, id)| available.iter().find(|m| m.provider == *p && m.id == *id))
         .or_else(|| available.first())
         .map(|m| (*m, None))
-        .ok_or_else(|| {
-            Error::Config(
-                "no model has credentials, and spidair needs one to start. Set the API key of a provider and start again, \
-                 for example: ANTHROPIC_API_KEY=... spidair. More sign-ins are under /login once it runs"
-                    .into(),
-            )
-        })
+        .ok_or_else(|| Error::Config("no model has credentials; log in or add a key with Node spidair first".into()))
 }
 
 /// Pi's `resolveModelScopeFromModels`: each pattern adds its matches (all of them when ambiguous).

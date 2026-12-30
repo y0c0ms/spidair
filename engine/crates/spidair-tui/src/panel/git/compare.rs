@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use super::branches;
 use super::status::{self, TIMEOUT};
 
 /// One commit of a side of the compare.
@@ -56,9 +55,8 @@ pub(crate) struct Compare {
 pub(crate) fn read(repo: &Path, branch: &str, current: &str) -> Result<Compare, String> {
     let top =
         PathBuf::from(status::git(repo, &["rev-parse", "--show-toplevel"], TIMEOUT)?.trim_end_matches(['\n', '\r']));
-    let (from, to) = (branches::revision(repo, current), branches::revision(repo, branch));
-    let ahead = list(repo, &format!("{from}..{to}"))?;
-    let behind = list(repo, &format!("{to}..{from}"))?;
+    let ahead = list(repo, &format!("{current}..{branch}"))?;
+    let behind = list(repo, &format!("{branch}..{current}"))?;
     let stat = status::git(
         repo,
         &[
@@ -67,9 +65,7 @@ pub(crate) fn read(repo: &Path, branch: &str, current: &str) -> Result<Compare, 
             "--no-ext-diff",
             "--no-renames",
             "--numstat",
-            // A name with a quote, a tab or a line break comes as it is, not as git's quoted form.
-            "-z",
-            &format!("{from}...{to}"),
+            &format!("{current}...{branch}"),
         ],
         TIMEOUT,
     )?;
@@ -106,14 +102,14 @@ pub(crate) fn parse_log(out: &str) -> Vec<Listed> {
         .collect()
 }
 
-/// Parses `git diff --numstat -z`: `added<TAB>removed<TAB>path` records ended by NUL, with `-` counts for a binary file.
+/// Parses `git diff --numstat`: `added<TAB>removed<TAB>path`, with `-` counts for a binary file.
 pub(crate) fn parse_numstat(out: &str) -> Vec<FileStat> {
-    out.split('\0')
-        .filter_map(|record| {
-            let mut fields = record.splitn(3, '\t');
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
             let added = fields.next()?;
             let removed = fields.next()?;
-            let path = fields.next()?;
+            let path = fields.next()?.trim_end();
             (!path.is_empty()).then(|| FileStat {
                 path: path.to_owned(),
                 added: added.parse().ok(),
@@ -142,7 +138,7 @@ mod tests {
 
     #[test]
     fn numstat_counts_each_file_and_marks_a_binary_one_without_counts() {
-        let files = parse_numstat("3\t1\tsrc/a.rs\0-\t-\timg/logo.png\0");
+        let files = parse_numstat("3\t1\tsrc/a.rs\n-\t-\timg/logo.png\n");
         assert_eq!(files[0].path, "src/a.rs");
         assert_eq!((files[0].added, files[0].removed), (Some(3), Some(1)));
         assert_eq!((files[1].added, files[1].removed), (None, None));

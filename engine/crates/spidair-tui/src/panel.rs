@@ -10,6 +10,7 @@
 //! How the panel looks is its [`Design`]; every design draws the same state and registers the same mouse targets
 //! (select, collapse, scroll), so a new design is one render function.
 
+pub mod browser;
 pub mod browser_feed;
 pub mod cell;
 pub mod changes;
@@ -23,6 +24,7 @@ mod inline;
 mod label;
 pub mod motion;
 mod nav;
+pub mod notes;
 mod rail;
 pub mod settings;
 pub mod side;
@@ -30,7 +32,6 @@ mod spark;
 pub mod tabs;
 pub mod viewer;
 pub mod wheel;
-pub mod zoom;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -198,8 +199,6 @@ pub(crate) struct State {
     ticker: Ticker,
     spinner: Option<AnimId>,
     clock: (Instant, u64),
-    /// A test or a replay set the clock: the system's is not read.
-    fixed_clock: bool,
     pub(crate) now: Instant,
     last_frame: Option<Instant>,
     seconds: u64,
@@ -210,7 +209,9 @@ impl RunPanel {
     /// An empty panel drawn as `design`; elapsed times use the system clock.
     pub fn new(design: Design) -> Self {
         let now = Instant::now();
-        let unix = unix_ms();
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Self {
             design,
             width_pct: RAIL_WIDTH_PCT,
@@ -230,7 +231,6 @@ impl RunPanel {
                 ticker: Ticker::new(),
                 spinner: None,
                 clock: (now, unix),
-                fixed_clock: false,
                 now,
                 last_frame: None,
                 seconds: 0,
@@ -242,7 +242,6 @@ impl RunPanel {
     /// Pins the clock: `at` is unix time `unix_ms` (tests, replays).
     pub fn set_clock(&mut self, at: Instant, unix_ms: u64) {
         self.st.clock = (at, unix_ms);
-        self.st.fixed_clock = true;
     }
 
     /// The current design.
@@ -465,24 +464,8 @@ impl RunPanel {
     }
 }
 
-/// The system clock now, in unix milliseconds.
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 impl State {
-    /// Takes `wall`, the system clock at `at`, when the time counted with `Instant` has left it behind by more than a
-    /// second: that one stands still while the machine sleeps.
-    fn follow_wall(&mut self, at: Instant, wall: u64) {
-        if !self.fixed_clock && wall.abs_diff(self.wall_ms(at)) > 1000 {
-            self.clock = (at, wall);
-        }
-    }
-
     fn set_runs(&mut self, runs: &[RunNode], now: Instant) {
-        self.follow_wall(now, unix_ms());
         let mut seen = HashSet::new();
         let mut changes = Vec::new();
         walk(runs, &mut |n| {
@@ -568,7 +551,6 @@ impl State {
         if self.last_frame.is_some_and(|last| now < last + FRAME_CAP) {
             return false;
         }
-        self.follow_wall(now, unix_ms());
         let mut moved = self.ticker.tick(now);
         let before = self.now;
         self.transitions.retain(|_, t| {
@@ -851,36 +833,12 @@ mod tests {
 
     #[test]
     fn designs_cycle_and_parse() {
-        assert_eq!(Design::Rail.next(), Design::Inline);
-        assert_eq!(Design::Inline.next(), Design::Spark);
-        assert_eq!(Design::Spark.next(), Design::Rail);
+        assert_eq!(Design::Rail.next().next().next(), Design::Rail);
         assert_eq!(Design::default(), Design::Rail);
         assert_eq!(Design::parse("b"), Some(Design::Inline));
         assert_eq!(Design::parse("spark"), Some(Design::Spark));
         assert_eq!(Design::parse("x"), None);
         assert_eq!(Effect::Flash.step_at(0), Some(0));
         assert_eq!(Effect::Flash.step_at(600), None);
-    }
-
-    /// The elapsed times follow the system clock after a sleep, which `Instant` does not count.
-    #[test]
-    fn the_clock_follows_the_system_clock_after_a_sleep() {
-        let mut panel = RunPanel::new(Design::Rail);
-        let start = panel.st.clock;
-        panel.st.follow_wall(start.0, start.1 + 1_000);
-        assert_eq!(panel.st.clock, start, "a second is no drift");
-        panel.st.follow_wall(start.0, start.1 + 7_200_000);
-        assert_eq!(panel.st.wall_ms(start.0), start.1 + 7_200_000);
-        panel.st.follow_wall(start.0, start.1);
-        assert_eq!(panel.st.wall_ms(start.0), start.1, "also when the clock was set back");
-        panel.set_clock(start.0, 0);
-        panel.st.follow_wall(start.0, start.1);
-        assert_eq!(panel.st.wall_ms(start.0), 0, "a pinned clock stays");
-    }
-
-    #[test]
-    fn a_new_panel_counts_from_the_system_clock() {
-        let panel = RunPanel::new(Design::Rail);
-        assert!(panel.st.wall_ms(panel.st.clock.0) > 1_700_000_000_000);
     }
 }

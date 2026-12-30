@@ -6,14 +6,10 @@
 //! [`crate::paste_file`].
 
 use std::io;
-use std::path::PathBuf;
 use std::time::Instant;
 
-use spidair_image::Fit;
-
 use super::{App, AppCommand, Reply};
-use crate::clipboard_image::{self, ClipboardImage};
-use crate::clipboard_paste::{Contents, FileAction, file_actions};
+use crate::clipboard_image;
 use crate::commands;
 use crate::component::Component;
 use crate::dialog::{Dialog, DialogOutcome, Select, SelectItem};
@@ -52,83 +48,31 @@ fn prompt_command(text: String, running: bool, follow_up: bool) -> AppCommand {
 }
 
 impl App {
-    /// Ctrl+V (and an empty paste, the terminal's answer to a clipboard that holds no text) pastes what the clipboard
-    /// holds. Files copied in Explorer: an image is attached, another file is inserted as its quoted path. An image is
+    /// Ctrl+V (and an empty paste, the terminal's answer to a clipboard that holds no text): an image on the clipboard is
     /// saved to a file and the prompt gets an `[image #N]` marker for it, which the message sends as that image (Node's
-    /// clipboard paste). Text is inserted as a bracketed paste is (see [`Self::paste_into_prompt`]). Nothing to paste,
-    /// or no reader on this system, is a notice.
-    pub(super) fn paste_clipboard(&mut self, now: Instant) {
-        match self.clipboard_reader.contents() {
-            Ok(Contents::Files(paths)) => self.paste_files(&paths, now),
-            Ok(Contents::Image(image)) => self.attach_clipboard_image(&image, now),
-            Ok(Contents::Text(text)) => self.paste_into_prompt(&text, now),
-            Ok(Contents::Nothing) => self
-                .widgets
-                .notify("Nothing on the clipboard to paste", Level::Info, now),
+    /// clipboard paste). Nothing to paste, or no reader on this system, is a notice.
+    pub(super) fn paste_clipboard_image(&mut self, now: Instant) {
+        match (self.read_clipboard_image)() {
+            Ok(Some(image)) => match clipboard_image::save(&image) {
+                Ok(path) => {
+                    self.editor.insert_image(&path.display().to_string());
+                }
+                Err(e) => self
+                    .widgets
+                    .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
+            },
+            Ok(None) => self.widgets.notify("No image on the clipboard", Level::Info, now),
             Err(e) => self
                 .widgets
-                .notify(format!("Clipboard unavailable: {e}"), Level::Error, now),
+                .notify(format!("Clipboard image unavailable: {e}"), Level::Error, now),
         }
         self.dirty = true;
-    }
-
-    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice. An image over
-    /// the attach limits is scaled first (the marker says so); one that cannot be scaled is not attached.
-    pub(super) fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
-        let (image, note) = match spidair_image::fit(&image.bytes, spidair_image::ATTACH) {
-            Fit::Unchanged => (image.clone(), None),
-            Fit::Scaled(scaled) => {
-                let note = scaled.label();
-                let image = ClipboardImage {
-                    bytes: scaled.bytes,
-                    mime: scaled.kind.mime().into(),
-                };
-                (image, Some(note))
-            }
-            Fit::Unscalable => {
-                self.widgets.notify(
-                    "Image not attached: it is over the size limit and only PNG and JPEG are scaled to it",
-                    Level::Error,
-                    now,
-                );
-                return;
-            }
-        };
-        match clipboard_image::save(&image) {
-            Ok(path) => self.editor.insert_image(&path.display().to_string(), note.as_deref()),
-            Err(e) => self
-                .widgets
-                .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
-        }
-    }
-
-    /// The files copied in Explorer, in order: an image is attached (read from its file), any other file is inserted as
-    /// its quoted path followed by a space.
-    fn paste_files(&mut self, paths: &[PathBuf], now: Instant) {
-        for action in file_actions(paths) {
-            match action {
-                FileAction::Image { path, mime } => match std::fs::read(&path) {
-                    Ok(bytes) => self.attach_clipboard_image(
-                        &ClipboardImage {
-                            bytes,
-                            mime: mime.to_owned(),
-                        },
-                        now,
-                    ),
-                    Err(e) => self
-                        .widgets
-                        .notify(format!("Could not read {}: {e}", path.display()), Level::Error, now),
-                },
-                FileAction::Quoted(quoted) => self.editor.insert_text(&format!("{quoted} ")),
-            }
-        }
     }
 
     /// A paste into the prompt (the editor, not a dialog). A big one is not inserted yet: it is offered as a file, and
     /// the answer inserts it (see [`Self::answer_paste`]). Any other paste is inserted at once.
     pub(super) fn paste_into_prompt(&mut self, text: &str, now: Instant) {
-        // A plan's feedback box takes a paste as it is: a question about a file would wait unseen behind the plan's dialog.
-        if self.plan_feedback() || !self.offers_paste(text) {
+        if !self.offers_paste(text) {
             self.editor.handle_paste(text);
         } else if !self.paste_file.ask {
             self.attach_paste(text, now);
@@ -205,6 +149,14 @@ impl App {
         follow_up: bool,
         now: Instant,
     ) -> Option<AppCommand> {
+        // The reply chip's thread takes the message: the host links it and sends the text with the question.
+        if let Some(chip) = self.reply.take() {
+            self.sync_reply_chip();
+            return Some(AppCommand::ReplyThread {
+                thread: chip.thread,
+                text,
+            });
+        }
         let cfg = &self.paste_file;
         let skip = !cfg.enabled || commands::is_command_line(&text);
         let blocks = if skip {
@@ -213,11 +165,11 @@ impl App {
             paste_file::find_blocks(&text, pastes, cfg.min_lines)
         };
         if blocks.is_empty() {
-            return Some(self.typed_prompt(text, follow_up));
+            return Some(prompt_command(text, self.running, follow_up));
         }
         if !self.paste_file.ask {
             let text = self.attached_text(&text, &blocks, now);
-            return Some(self.typed_prompt(text, follow_up));
+            return Some(prompt_command(text, self.running, follow_up));
         }
         let items = [ATTACH_OPTION, INLINE_OPTION].map(|label| SelectItem {
             label: label.to_owned(),
@@ -237,19 +189,13 @@ impl App {
     /// The attach dialog's answer: Attach (item 0) saves the blocks; anything else (Send inline, Esc) sends the prompt
     /// as it is.
     pub(super) fn answer_attach(&mut self, offer: Offer, outcome: &DialogOutcome, now: Instant) -> AppCommand {
+        self.transcript.scroll_to_bottom();
         let text = if *outcome == DialogOutcome::Selected(0) {
             self.attached_text(&offer.text, &offer.blocks, now)
         } else {
             offer.text
         };
-        self.typed_prompt(text, offer.follow_up)
-    }
-
-    /// The command that sends a message the operator typed. It is the one thing that takes a scrolled-up chat to its end:
-    /// a program's line, a slash command and whatever the agent or the host adds leave the view where it is.
-    fn typed_prompt(&mut self, text: String, follow_up: bool) -> AppCommand {
-        self.transcript.scroll_to_bottom();
-        prompt_command(text, self.running, follow_up)
+        prompt_command(text, self.running, offer.follow_up)
     }
 
     /// The prompt with the blocks saved and replaced by their reference lines. A save that fails notes the error and

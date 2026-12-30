@@ -271,11 +271,8 @@ fn no_design_prints_an_agent_name_or_a_tick() {
             for tick in ['✓', '✕', '✗'] {
                 assert!(!text.contains(tick), "{design:?} at {width} has {tick}:\n{text}");
             }
-            assert!(text.contains('+'), "the lead's role glyph at {width}:\n{text}");
-            assert!(
-                text.contains('>'),
-                "a nested worker's glyph (unicode: >) at {width}:\n{text}"
-            );
+            assert!(text.contains('◆'), "the lead's role glyph at {width}:\n{text}");
+            assert!(text.contains('▸'), "a nested worker's glyph at {width}:\n{text}");
             assert!(text.contains("design"), "the lead's label at {width}:\n{text}");
         }
     }
@@ -483,7 +480,7 @@ fn inline_draws_the_selected_activity_below_the_tree() {
     );
     // No border column on the left of the header, the divider or the activity.
     for y in [0, 10, 11] {
-        assert!(!row_text(&buf, y).starts_with('┃'), "row {y}: {}", row_text(&buf, y));
+        assert!(!row_text(&buf, y).starts_with('║'), "row {y}: {}", row_text(&buf, y));
     }
 }
 
@@ -568,7 +565,7 @@ fn spark_strip_shows_one_glyph_per_worker() {
     // Lead with a failed and a queued worker: the `!`, then the hollow circle.
     assert_eq!(buf[(STRIP, 2)].symbol(), "!", "{}", row_text(&buf, 2));
     assert_eq!(buf[(STRIP, 2)].fg, theme.fg(Token::Error).fg.unwrap());
-    assert_eq!(buf[(STRIP + 1, 2)].symbol(), ".");
+    assert_eq!(buf[(STRIP + 1, 2)].symbol(), "◌");
     assert_eq!(buf[(STRIP + 1, 2)].fg, theme.fg(Token::Dim).fg.unwrap());
     // A lead without workers has an empty strip and no count, only its elapsed.
     assert!(!row_text(&buf, 3).contains("0/0"), "{}", row_text(&buf, 3));
@@ -734,7 +731,7 @@ fn body_has_no_header_and_no_border() {
             let line = row_text(&buf, y);
             assert!(!line.contains("Manager"), "no header at {w}: {line}");
             assert!(!line.contains("SIMPLE") && !line.contains("LEADS"), "no badge: {line}");
-            assert_ne!(buf[(0, y)].symbol(), "┃", "no border at {w}, row {y}");
+            assert_ne!(buf[(0, y)].symbol(), "║", "no border at {w}, row {y}");
         }
         // Two running runs, then the separator (the failed run is finished), and no divider with a border join.
         assert!(row_text(&buf, 2).starts_with("── finished"), "{}", row_text(&buf, 2));

@@ -1,10 +1,8 @@
 //! The effort ladder's state and on/off rule. Pure.
 //!
-//! The model starts at `low` thinking. After the first failed verify it moves to `medium`, once. The level is read when
-//! the request effort is fixed (the session's first request, and the first after a compaction), not per request: a
-//! request effort that changed mid-session would bust the prompt cache. So the switch reaches the requests at the next
-//! compaction, and the failed verify is recorded at once. A request with thinking off is left alone (Node rewrote only a
-//! payload that already carried a reasoning effort).
+//! The model starts at `low` thinking. After the first failed verify it moves to `medium`, once, for the rest of the
+//! session: a second change would bust the prompt cache again. A request with thinking off is left alone (Node rewrote
+//! only a payload that already carried a reasoning effort).
 
 use spidair_types::ThinkingLevel;
 
@@ -155,5 +153,14 @@ mod tests {
         assert_eq!(l.thinking(ThinkingLevel::Off), ThinkingLevel::Off);
         l.verify(false);
         assert_eq!(l.thinking(ThinkingLevel::High), ThinkingLevel::Medium);
+    }
+
+    #[test]
+    fn reset_by_a_new_session_is_a_new_ladder() {
+        let mut l = Ladder::new(true);
+        l.verify(false);
+        let fresh = Ladder::new(true);
+        assert_eq!(fresh.level(), ThinkingLevel::Low);
+        assert!(fresh.enabled());
     }
 }

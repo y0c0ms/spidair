@@ -13,13 +13,10 @@
 //!    model the catalog has keeps its own api/base URL/overrides, and a model the remote no longer lists is MARKED
 //!    [`stale`](spidair_types::Model::stale), never deleted.
 //!
-//! The providers the engine takes from models.dev are [`PROVIDERS`]: the two opencode gateways and the direct providers
-//! (anthropic, google), so a model released today shows after Ctrl+R without a new build. The built-in catalog is the
-//! offline snapshot (no cache and no network) and the template for what models.dev does not carry: a NEW model gets its
-//! `compat`, `thinkingLevelMap`, `promptCache` and `inputLimits` from the catalog row of the same provider and api that
-//! shares the longest id prefix with it ([`template_for`]). [`derive`](fn@derive) takes the mapping (which api, which base
-//! URL) from the models the catalog already has for that provider, so a provider with no model in the catalog gets the
-//! remote's own URL and may route wrongly.
+//! The merge table is deliberately two entries ([`PROVIDERS`]): the opencode gateways, whose 45/146 models the operator
+//! could not find in the built-in snapshot. Adding a third is one more name there, plus its api/base URL example in
+//! the catalog: [`derive`](fn@derive) takes the mapping (which api, which base URL) from the models the catalog already has for
+//! that provider, so a provider with no model in the catalog gets the remote's own URL and may route wrongly.
 //!
 //! Nothing here prints, panics or keeps a credential: models.dev takes no key.
 
@@ -30,9 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spidair_types::{
-    CostTier, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelsConfig,
-};
+use spidair_types::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelsConfig};
 
 /// The catalog source, as the Node harness reads it.
 pub const URL: &str = "https://models.dev/api.json";
@@ -41,16 +36,10 @@ pub const CACHE_FILE: &str = "models-dev.json";
 /// How long a fetch may take (the same 15 s discovery gives a refresh).
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The providers whose models the engine takes from models.dev: the two opencode gateways and the direct providers
-/// anthropic and google (operator, 2026-12-22: a new model must not need a new build). A catalog row keeps what it has
-/// (see [`merge`]); a model models.dev lists and the catalog lacks is added with the template's fields
-/// ([`template_for`]). To add a provider, add its name here; [`derive`](fn@derive) then maps its models from the
-/// same-provider models the catalog already has.
-pub const PROVIDERS: [&str; 4] = ["opencode", "opencode-go", "anthropic", "google"];
-
-/// Providers models.dev does not list that carry another provider's models: `anthropic-api` is the Anthropic models on an
-/// API key (the registry copies the catalog's rows to it), so Ctrl+R gives it the new ones too.
-const MIRRORS: [(&str, &str); 1] = [("anthropic-api", "anthropic")];
+/// The providers whose models the engine takes from models.dev: the two opencode gateways. Deliberately two entries:
+/// a models.dev rename must not reshape the direct providers (anthropic, google) underneath the engine. To add one,
+/// add its name here; [`derive`](fn@derive) then maps its models from the same-provider models the catalog already has.
+pub const PROVIDERS: [&str; 2] = ["opencode", "opencode-go"];
 
 /// What went wrong reading models.dev, as the panel's source line says it: `models.dev: offline`, `models.dev: 503`,
 /// `models.dev: parse`, `models.dev: bad url`.
@@ -143,62 +132,9 @@ impl Listed {
                 DEFAULT_MAX_TOKENS
             },
             cost: self.cost.clone(),
-            compat: mid_convo_effort(provider, self).then(|| serde_json::json!({"supportsMidConvoEffort": true})),
             ..Model::default()
         })
-        .map(|model| with_template(model, catalog))
     }
-}
-
-/// The catalog row a NEW model takes the fields models.dev does not carry from: a row of the same provider and api, not
-/// stale, whose id shares the longest prefix with `model`'s (`claude-opus-5-5` for `claude-opus-5-6`); on a tie the
-/// greatest id, which is the newest of a family. `None` when the catalog has no row of that provider and api.
-fn template_for<'a>(model: &Model, catalog: &'a [Model]) -> Option<&'a Model> {
-    let shared = |m: &Model| m.id.chars().zip(model.id.chars()).take_while(|(a, b)| a == b).count();
-    catalog
-        .iter()
-        .filter(|m| m.provider == model.provider && m.api == model.api && !m.stale && m.id != model.id)
-        .max_by(|a, b| shared(a).cmp(&shared(b)).then_with(|| a.id.cmp(&b.id)))
-}
-
-/// `model` with the template row's `compat`, `thinkingLevelMap`, `promptCache` and `inputLimits` (the fields models.dev
-/// does not list): a new model of a known provider and api inherits what the family needs, so it works without a catalog
-/// edit. Switches the model already has (the GPT-6 effort default) win over the template's.
-fn with_template(mut model: Model, catalog: &[Model]) -> Model {
-    let Some(template) = template_for(&model, catalog) else {
-        return model;
-    };
-    model.thinking_level_map = template.thinking_level_map.clone();
-    if let Some(base) = template.compat.clone() {
-        let mut compat = base;
-        if let Some(switches) = compat.as_object_mut() {
-            // Measured on one model, not a property of the family: a new model is measured before it may switch levels
-            // without a question (docs/engine/THINKING-LEVELS.md), so these are not inherited.
-            for key in ["levelChangeKeepsCache", "offKeepsCache"] {
-                switches.remove(key);
-            }
-        }
-        if let (Some(own), Some(merged)) = (model.compat.as_ref().and_then(Value::as_object), compat.as_object_mut()) {
-            for (key, value) in own {
-                merged.insert(key.clone(), value.clone());
-            }
-        }
-        model.compat = (!compat.as_object().is_some_and(serde_json::Map::is_empty)).then_some(compat);
-    }
-    for key in ["promptCache", "inputLimits"] {
-        if let Some(value) = template.extra.get(key) {
-            model.extra.insert(key.to_owned(), value.clone());
-        }
-    }
-    model
-}
-
-/// Whether a models.dev row takes its thinking level as configuration updates (`supportsMidConvoEffort`): the GPT-6
-/// family on the `@ai-sdk/openai` package, on `OpenCode` Go only (measured live). `OpenCode` Zen's rows are unmeasured and
-/// get no default. The `OpenCode` gateway passes the updates through, so a level change keeps the cached prompt; a
-/// `models.json` override can turn it off.
-fn mid_convo_effort(provider: &str, listed: &Listed) -> bool {
-    provider == "opencode-go" && listed.npm.as_deref() == Some("@ai-sdk/openai") && listed.id.starts_with("gpt-6")
 }
 
 /// The wire API and base URL of one remote model: the mapping the catalog already uses for that provider.
@@ -206,7 +142,6 @@ fn mid_convo_effort(provider: &str, listed: &Listed) -> bool {
 /// - `@ai-sdk/anthropic` (or an `.../anthropic/...` URL) is the anthropic messages API, whose base URL the catalog
 ///   keeps without the trailing `/v1` (`https://opencode.ai/inference/go/anthropic`);
 /// - `@ai-sdk/google` (or an `.../google/...` URL) is the Gemini API, whose base URL keeps its `/v1beta`;
-/// - `@ai-sdk/openai` is the `OpenAI` Responses API (`openai-responses`), as Pi's catalog maps every such model;
 /// - everything else is `openai-completions` on the URL as models.dev gives it.
 ///
 /// The base URL is the one the catalog has for a model of this provider on that api (so the two providers' mapping
@@ -220,24 +155,13 @@ fn derive(listed: &Listed, provider: &str, catalog: &[Model]) -> Option<(String,
         "anthropic-messages"
     } else if google {
         "google-generative-ai"
-    } else if npm == "@ai-sdk/openai" {
-        "openai-responses"
     } else {
         "openai-completions"
     };
-    // The base the catalog has for this provider on this api; a Responses model without one of its own shares the
-    // chat completions base (the same OpenAI-compatible URL on the gateways).
-    let candidates: &[&str] = if api == "openai-responses" {
-        &["openai-responses", "openai-completions"]
-    } else {
-        &[api]
-    };
-    let known = candidates.iter().find_map(|a| {
-        catalog
-            .iter()
-            .find(|m| m.provider == provider && m.api == *a)
-            .map(|m| m.base_url.clone())
-    });
+    let known = catalog
+        .iter()
+        .find(|m| m.provider == provider && m.api == api)
+        .map(|m| m.base_url.clone());
     let base_url = known.or_else(|| {
         let url = (!url.is_empty()).then(|| url.to_owned())?;
         Some(if api == "anthropic-messages" {
@@ -276,8 +200,8 @@ impl Remote {
     }
 
     /// How many of `provider`'s listed models route to each wire API, in catalog terms ([`derive`](fn@derive)): the check that a
-    /// models.dev change did not quietly re-route a provider (the opencode-go split is 30 openai-completions, 6
-    /// openai-responses, 7 anthropic-messages, 2 google-generative-ai).
+    /// models.dev change did not quietly re-route a provider (the opencode-go split is 36 openai-completions, 7
+    /// anthropic-messages, 2 google-generative-ai).
     #[must_use]
     pub fn api_split(&self, provider: &str, catalog: &[Model]) -> BTreeMap<String, usize> {
         let mut out: BTreeMap<String, usize> = BTreeMap::new();
@@ -397,22 +321,10 @@ pub fn parse(url: &str, body: &Value, fetched_at: i64) -> Result<Remote, SourceE
     let mut providers = BTreeMap::new();
     for name in PROVIDERS {
         let models = root.get(name).and_then(|p| p.get("models")).and_then(Value::as_object);
-        // models.dev names the package once per provider (`@ai-sdk/anthropic` on anthropic): a model without its own
-        // `provider.npm` takes it, so the direct providers' models map to their wire API.
-        let default_npm = root.get(name).and_then(|p| p.get("npm")).and_then(Value::as_str);
         let mut listed: Vec<Listed> = models
             .into_iter()
             .flatten()
-            // A model that cannot chat (an embedding, speech, image or realtime model) or cannot call tools never runs
-            // the agent: it is no model of this catalogue.
-            .filter(|(_, entry)| can_chat(entry))
-            .map(|(id, entry)| {
-                let mut listed = listed_model(id, entry);
-                if listed.npm.is_none() {
-                    listed.npm = default_npm.map(str::to_owned);
-                }
-                listed
-            })
+            .map(|(id, entry)| listed_model(id, entry))
             .collect();
         // models.dev's object order is not stable; the panel and the cache are.
         listed.sort_by(|a, b| a.id.cmp(&b.id));
@@ -423,50 +335,6 @@ pub fn parse(url: &str, body: &Value, fetched_at: i64) -> Result<Remote, SourceE
         fetched_at,
         providers,
     })
-}
-
-/// Whether a models.dev entry is a chat model with tool calls: its `type`, when named, is `chat`, and `tool_call` is
-/// not false.
-fn can_chat(entry: &Value) -> bool {
-    entry
-        .get("type")
-        .and_then(Value::as_str)
-        .is_none_or(|kind| kind == "chat")
-        && entry.get("tool_call") != Some(&Value::Bool(false))
-}
-
-/// The price tiers of a models.dev `cost` object: entries whose `tier.type` is `context`, its `size` the input size
-/// above which the tier's prices apply.
-fn cost_tiers(cost: Option<&Value>) -> Option<Vec<CostTier>> {
-    let tiers = cost?.get("tiers")?.as_array()?;
-    let parsed: Vec<CostTier> = tiers
-        .iter()
-        .filter_map(|entry| {
-            let kind = entry.get("tier").unwrap_or(entry);
-            if kind.get("type").and_then(Value::as_str) != Some("context") {
-                return None;
-            }
-            let input_tokens_above = kind.get("size").and_then(Value::as_u64)?;
-            // A price the tier does not name is the base price of the model (only the fields a tier changes are listed:
-            // a missing cache_write above the tier is not free).
-            let base = |key: &str| cost.and_then(|c| c.get(key)).and_then(Value::as_f64);
-            let price = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(Value::as_f64)
-                    .or_else(|| base(key))
-                    .unwrap_or(0.0)
-            };
-            Some(CostTier {
-                input: price("input"),
-                output: price("output"),
-                cache_read: price("cache_read"),
-                cache_write: price("cache_write"),
-                input_tokens_above,
-            })
-        })
-        .collect();
-    (!parsed.is_empty()).then_some(parsed)
 }
 
 /// One entry of a provider's `models` object as [`Listed`] (`id` wins over the object key, as the Node harness reads
@@ -507,7 +375,7 @@ fn listed_model(key: &str, entry: &Value) -> Listed {
             output: cents("output"),
             cache_read: cents("cache_read"),
             cache_write: cents("cache_write"),
-            tiers: cost_tiers(cost),
+            tiers: None,
         },
         npm: provider
             .and_then(|p| p.get("npm"))
@@ -525,7 +393,7 @@ fn listed_model(key: &str, entry: &Value) -> Listed {
 #[must_use]
 pub fn user_defined(config: &ModelsConfig) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for provider in PROVIDERS.into_iter().chain(MIRRORS.map(|(mirror, _)| mirror)) {
+    for provider in PROVIDERS {
         let Some(entry) = config.providers.get(provider) else {
             continue;
         };
@@ -552,27 +420,10 @@ pub fn user_defined(config: &ModelsConfig) -> BTreeSet<String> {
 pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<String>) -> usize {
     let catalog = models.clone();
     let mut added: Vec<Model> = Vec::new();
-    // Each provider of the catalog with the models.dev list that feeds it: its own, and for a [`MIRRORS`] provider the
-    // one it mirrors.
-    let mirrored = MIRRORS
-        .iter()
-        .filter(|(mirror, _)| catalog.iter().any(|m| m.provider == *mirror));
-    let feeds: Vec<(&str, &str)> = remote
-        .providers
-        .keys()
-        .map(|p| (p.as_str(), p.as_str()))
-        .chain(
-            mirrored
-                .copied()
-                .filter(|(_, source)| remote.providers.contains_key(*source)),
-        )
-        .collect();
-    for &(provider, source) in &feeds {
-        for entry in remote.providers.get(source).into_iter().flatten() {
-            match models.iter_mut().find(|m| m.provider == provider && m.id == entry.id) {
-                Some(existing) => mark_listed(existing, entry),
-                // Built from the provider's own rows (api, base URL and template): a mirror's `baseUrl` may differ from
-                // its source's, and its key must go nowhere else. Without a row on that api the model is left out.
+    for (provider, listed) in &remote.providers {
+        for entry in listed {
+            match models.iter_mut().find(|m| &m.provider == provider && m.id == entry.id) {
+                Some(existing) => existing.stale = false,
                 None => added.extend(entry.to_model(provider, &catalog)),
             }
         }
@@ -580,10 +431,10 @@ pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<S
     models.extend(added);
     let mut stale = 0;
     for model in models.iter_mut() {
-        let Some(&(_, source)) = feeds.iter().find(|(provider, _)| *provider == model.provider) else {
+        if !remote.providers.contains_key(&model.provider) {
             continue;
-        };
-        let listed = remote.ids(source).contains(model.id.as_str());
+        }
+        let listed = remote.ids(&model.provider).contains(model.id.as_str());
         let untouched = user_defined.contains(&model.full_id());
         model.stale = !listed && !untouched;
         if model.stale {
@@ -591,23 +442,6 @@ pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<S
         }
     }
     stale
-}
-
-/// A catalog row models.dev lists: it is not stale, and a GPT-6 row gets the effort switch unless it has a value.
-fn mark_listed(model: &mut Model, listed: &Listed) {
-    model.stale = false;
-    if mid_convo_effort(&model.provider, listed) {
-        set_compat_default(model, "supportsMidConvoEffort");
-    }
-}
-
-/// Sets `key` to true in a row's `compat` unless the row has a value for it: a catalog row keeps its own switches, and
-/// only one that does not say gets the models.dev default.
-fn set_compat_default(model: &mut Model, key: &str) {
-    let compat = model.compat.get_or_insert_with(|| serde_json::json!({}));
-    if let Some(switches) = compat.as_object_mut() {
-        switches.entry(key).or_insert(Value::Bool(true));
-    }
 }
 
 /// The cache file of `agent_dir`.
@@ -692,7 +526,7 @@ mod tests {
                                           "api": "https://opencode.ai/inference/go/google/v1beta"}}
             }},
             "opencode": {"models": {"big-pickle": {"id": "big-pickle", "name": "Big Pickle"}}},
-            "anthropic": {"models": {"keep": {"id": "keep"}, "claude": {"id": "claude"}}}
+            "anthropic": {"models": {"claude": {"id": "claude"}}}
         })
     }
 
@@ -710,7 +544,7 @@ mod tests {
                 .and_then(|m| m.to_model("opencode-go", &catalog))
         };
         let grok = listed("grok-4.7").unwrap();
-        assert_eq!(grok.api, "openai-responses", "@ai-sdk/openai is the Responses API");
+        assert_eq!(grok.api, "openai-completions");
         assert_eq!(grok.base_url, "https://opencode.ai/inference/go/openai/v1");
         assert_eq!((grok.context_window, grok.max_tokens), (500_000, 500_000));
         assert!((grok.cost.input - 2.0).abs() < 1e-9 && (grok.cost.cache_read - 0.5).abs() < 1e-9);
@@ -721,8 +555,8 @@ mod tests {
         let gemini = listed("gemini-x").unwrap();
         assert_eq!(gemini.api, "google-generative-ai");
         assert_eq!(gemini.base_url, "https://opencode.ai/inference/go/google/v1beta");
-        // The direct providers are read too: a model released today must show after Ctrl+R without a new build.
-        assert!(remote.providers.contains_key("anthropic") && remote.providers.contains_key("google"));
+        // Only the two providers are read; anthropic's models are models.dev's business, not this merge's.
+        assert!(!remote.providers.contains_key("anthropic"));
     }
 
     /// The merge adds what the remote lists, keeps every field of what the catalog already has, and marks what the
@@ -731,12 +565,6 @@ mod tests {
     fn the_merge_adds_marks_and_never_deletes() {
         let mut models = catalog();
         models[0].cost.input = 42.0;
-        models.push(Model {
-            id: "local".into(),
-            provider: "llama-swap".into(),
-            api: "openai-completions".into(),
-            ..Model::default()
-        });
         let remote = parse(URL, &body(), 1).unwrap();
         let stale = merge(&mut models, &remote, &BTreeSet::new());
         let go: Vec<&Model> = models.iter().filter(|m| m.provider == "opencode-go").collect();
@@ -755,8 +583,8 @@ mod tests {
         );
         assert!(!go[0].stale);
         assert!(
-            !models.iter().any(|m| m.provider == "llama-swap" && m.stale),
-            "a provider models.dev does not feed does not change"
+            !models.iter().any(|m| m.provider == "anthropic" && m.stale),
+            "other providers do not change"
         );
     }
 
@@ -790,11 +618,11 @@ mod tests {
         );
         assert_eq!(
             source_lines(Some(&remote), Origin::Fetched, 1_000, &models),
-            ["models.dev: fetched now (opencode 1, opencode-go 4, anthropic 2, google 0) · 1 stale"]
+            ["models.dev: fetched now (opencode 1, opencode-go 4) · 1 stale"]
         );
         assert_eq!(
             source_lines(Some(&remote), Origin::Cache, 1_000 + 12 * 60_000, &models),
-            ["models.dev: cache from 12m ago (opencode 1, opencode-go 4, anthropic 2, google 0) · 1 stale"]
+            ["models.dev: cache from 12m ago (opencode 1, opencode-go 4) · 1 stale"]
         );
         assert_eq!(age(600), "just now");
         assert_eq!(age(3 * 86_400_000), "3d ago");
@@ -831,16 +659,13 @@ mod tests {
         assert_eq!(SourceError::Parse.to_string(), "parse");
         assert_eq!(SourceError::BadUrl.to_string(), "bad url");
         // A provider models.dev dropped entirely is an empty list: every one of its rows is stale, none is removed,
-        // and a provider the merge does not cover (llama-swap) is not marked at all.
+        // and a provider the merge does not cover (anthropic) is not marked at all.
         let empty = parse(URL, &json!({}), 0).unwrap();
         let mut models = catalog();
         let stale = merge(&mut models, &empty, &BTreeSet::new());
-        assert_eq!(stale, 3, "the two opencode-go rows and the anthropic one");
+        assert_eq!(stale, 2, "the two opencode-go rows");
         assert_eq!(models.len(), 3, "nothing was deleted");
-        assert!(
-            models.iter().all(|m| m.stale),
-            "every row of a merged provider is marked"
-        );
+        assert!(!models.iter().any(|m| m.provider == "anthropic" && m.stale));
     }
 
     /// A write goes through a temp file in the same folder and a rename: the cache folder holds the cache and nothing
@@ -933,8 +758,7 @@ mod tests {
             )]),
         };
         let split = remote.api_split("opencode-go", &catalog);
-        assert_eq!(split.get("openai-responses"), Some(&2), "{split:?}");
-        assert_eq!(split.get("openai-completions"), None, "{split:?}");
+        assert_eq!(split.get("openai-completions"), Some(&2), "{split:?}");
         assert_eq!(split.get("anthropic-messages"), Some(&1), "{split:?}");
         assert_eq!(split.get("google-generative-ai"), Some(&1), "{split:?}");
     }
@@ -987,74 +811,6 @@ mod tests {
         assert_eq!(listed_model("m", &json!({"limit": {"context": 1500.4}})).context, 1500);
     }
 
-    /// The GPT-6 family on `@ai-sdk/openai` takes the effort switch; the other `OpenAI` rows and other packages do not.
-    #[test]
-    fn a_gpt6_row_on_the_openai_package_takes_the_effort_switch_and_no_other_does() {
-        let catalog = catalog();
-        let row = |id: &str, npm: &str| {
-            listed(json!({"id": id, "npm": npm, "api": "https://opencode.ai/inference/go/openai/v1"}))
-                .to_model("opencode-go", &catalog)
-                .unwrap()
-        };
-        let luna = row("gpt-6-luna", "@ai-sdk/openai");
-        assert_eq!(luna.api, "openai-responses");
-        assert_eq!(luna.base_url, "https://opencode.ai/inference/go/openai/v1");
-        assert_eq!(luna.compat, Some(json!({"supportsMidConvoEffort": true})));
-        assert_eq!(row("grok-4.7", "@ai-sdk/openai").api, "openai-responses");
-        assert_eq!(row("grok-4.7", "@ai-sdk/openai").compat, None, "not the GPT-6 family");
-        assert_eq!(
-            row("gpt-5.6-luna", "@ai-sdk/openai").compat,
-            None,
-            "not the GPT-6 family"
-        );
-        let other = row("gpt-6-luna", "@ai-sdk/openai-compatible");
-        assert_eq!((other.api.as_str(), other.compat), ("openai-completions", None));
-        let zen = listed(json!({"id": "gpt-6-luna", "npm": "@ai-sdk/openai", "api": "https://opencode.ai/zen/v1"}))
-            .to_model("opencode", &catalog)
-            .unwrap();
-        assert_eq!(zen.compat, None, "OpenCode Zen is unmeasured: no default");
-    }
-
-    /// A merge adds the effort switch to a catalog's GPT-6 row that has no value of its own, keeps the row's other
-    /// switches, and keeps a value the row has (an explicit `false` stays).
-    #[test]
-    fn a_merge_gives_a_stored_gpt6_row_the_switch_unless_it_says_otherwise() {
-        let stored = |id: &str, compat: Option<Value>| Model {
-            id: id.into(),
-            api: "openai-responses".into(),
-            provider: "opencode-go".into(),
-            compat,
-            ..Model::default()
-        };
-        let mut models = vec![
-            stored("gpt-6-luna", Some(json!({"sessionAffinityFormat": "openai-nosession"}))),
-            stored("gpt-6-sol", Some(json!({"supportsMidConvoEffort": false}))),
-            stored("grok-4.7", None),
-        ];
-        let remote = Remote {
-            url: URL.into(),
-            fetched_at: 0,
-            providers: BTreeMap::from([(
-                "opencode-go".to_owned(),
-                vec![
-                    listed(json!({"id": "gpt-6-luna", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
-                    listed(json!({"id": "gpt-6-sol", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
-                    listed(json!({"id": "grok-4.7", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
-                ],
-            )]),
-        };
-        merge(&mut models, &remote, &BTreeSet::new());
-        assert_eq!(
-            models[0].compat,
-            Some(json!({"sessionAffinityFormat": "openai-nosession", "supportsMidConvoEffort": true}))
-        );
-        assert_eq!(models[1].compat, Some(json!({"supportsMidConvoEffort": false})));
-        assert_eq!(
-            models[2].compat, None,
-            "a row the family rule does not reach gets nothing"
-        );
-    }
-
     #[test]
     fn a_listed_entry_reads_its_id_reasoning_and_images() {
         let by_key = listed_model("key-name", &json!({"id": ""}));
@@ -1091,145 +847,7 @@ mod tests {
             derive(&google, "opencode-go", &catalog).unwrap().0,
             "google-generative-ai"
         );
-        let responses = listed(json!({"id": "x", "npm": "@ai-sdk/openai"}));
-        assert_eq!(
-            derive(&responses, "opencode-go", &catalog).unwrap().0,
-            "openai-responses"
-        );
-        let plain = listed(json!({"id": "x"}));
+        let plain = listed(json!({"id": "x", "npm": "@ai-sdk/openai"}));
         assert_eq!(derive(&plain, "opencode-go", &catalog).unwrap().0, "openai-completions");
-    }
-
-    fn anthropic_row(id: &str, compat: Value, level: &str, cache_short: u64) -> Model {
-        let mut row = Model {
-            id: id.into(),
-            name: id.into(),
-            provider: "anthropic".into(),
-            api: "anthropic-messages".into(),
-            base_url: "https://api.anthropic.com".into(),
-            compat: Some(compat),
-            thinking_level_map: Some([("high".to_owned(), Some(level.to_owned()))].into_iter().collect()),
-            ..Model::default()
-        };
-        row.extra.insert("promptCache".into(), json!({"short": cache_short}));
-        row.extra
-            .insert("inputLimits".into(), json!({"maxRequestBytes": 33_554_432}));
-        row
-    }
-
-    /// A model released after the catalog snapshot: models.dev lists it, the catalog has no row, Ctrl+R adds it with the
-    /// fields models.dev does not carry taken from the same family's row (the longest shared id prefix), and the base URL
-    /// and api of the provider.
-    #[test]
-    fn a_new_direct_provider_model_is_added_with_the_templates_fields() {
-        let mut models = vec![
-            anthropic_row(
-                "claude-opus-5-5",
-                json!({"supportsMidConvoEffort": true, "supportsTemperature": false}),
-                "high",
-                300,
-            ),
-            anthropic_row("claude-sonnet-5-5", json!({"supportsTemperature": true}), "med", 60),
-        ];
-        let body = json!({"anthropic": {"npm": "@ai-sdk/anthropic", "models": {
-            "claude-opus-5-5": {"id": "claude-opus-5-5"},
-            "claude-sonnet-5-5": {"id": "claude-sonnet-5-5"},
-            "claude-opus-5-6": {"id": "claude-opus-5-6", "name": "Claude Opus 5.6", "reasoning": true,
-                "attachment": true, "limit": {"context": 1_000_000, "output": 128_000},
-                "cost": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5}}
-        }}});
-        let remote = parse(URL, &body, 1).unwrap();
-        let stale = merge(&mut models, &remote, &BTreeSet::new());
-        assert_eq!(stale, 0);
-        let new = models
-            .iter()
-            .find(|m| m.id == "claude-opus-5-6")
-            .expect("the new model is added");
-        assert_eq!(
-            (new.provider.as_str(), new.api.as_str()),
-            ("anthropic", "anthropic-messages")
-        );
-        assert_eq!(new.base_url, "https://api.anthropic.com");
-        assert_eq!((new.context_window, new.max_tokens), (1_000_000, 128_000));
-        assert!(new.reasoning && new.supports_images());
-        assert_eq!(
-            new.compat,
-            Some(json!({"supportsMidConvoEffort": true, "supportsTemperature": false})),
-            "the opus row, not the sonnet one"
-        );
-        assert_eq!(
-            new.thinking_level_map.as_ref().unwrap()["high"],
-            Some("high".to_owned())
-        );
-        assert_eq!(new.extra["promptCache"], json!({"short": 300}));
-        assert_eq!(new.extra["inputLimits"], json!({"maxRequestBytes": 33_554_432}));
-    }
-
-    /// A catalog id models.dev no longer lists stays, marked stale (claude-sonnet-4-5 left models.dev's anthropic list).
-    #[test]
-    fn a_catalog_only_direct_provider_id_becomes_stale_and_stays() {
-        let mut models = vec![anthropic_row("claude-sonnet-4-5", json!({}), "high", 300)];
-        let remote = parse(
-            URL,
-            &json!({"anthropic": {"npm": "@ai-sdk/anthropic", "models": {"claude-opus-5-6": {"id": "claude-opus-5-6"}}}}),
-            1,
-        )
-        .unwrap();
-        let stale = merge(&mut models, &remote, &BTreeSet::new());
-        assert_eq!(stale, 1);
-        let old = models.iter().find(|m| m.id == "claude-sonnet-4-5").expect("kept");
-        assert!(old.stale);
-        assert!(
-            models.iter().any(|m| m.id == "claude-opus-5-6"),
-            "and the new one is added"
-        );
-    }
-
-    /// With no row of the provider and api in the catalog there is no template: the model keeps what models.dev gave it.
-    #[test]
-    fn a_new_model_with_no_template_row_keeps_only_what_the_remote_lists() {
-        // The other api's row has every template field, so that taking it as the template would show.
-        let mut models = vec![Model {
-            api: "openai-completions".into(),
-            ..anthropic_row("keep", json!({"supportsTemperature": false}), "high", 300)
-        }];
-        let remote = parse(
-            URL,
-            &json!({"anthropic": {"models": {"claude-x": {"id": "claude-x", "provider": {"npm": "@ai-sdk/anthropic",
-                "api": "https://api.anthropic.com/v1"}}}}}),
-            1,
-        )
-        .unwrap();
-        merge(&mut models, &remote, &BTreeSet::new());
-        let x = models.iter().find(|m| m.id == "claude-x").expect("added");
-        assert!(x.compat.is_none() && x.thinking_level_map.is_none() && x.extra.is_empty());
-    }
-
-    /// The API-key provider carries the Anthropic models: a new one is added to it too, with its own provider name.
-    #[test]
-    fn a_new_anthropic_model_reaches_the_api_key_provider_too() {
-        let row = anthropic_row("claude-opus-5-5", json!({"supportsTemperature": false}), "high", 300);
-        let mut models = vec![
-            row.clone(),
-            Model {
-                provider: "anthropic-api".into(),
-                base_url: "https://gateway.example.test".into(),
-                ..row
-            },
-        ];
-        let remote = parse(
-            URL,
-            &json!({"anthropic": {"npm": "@ai-sdk/anthropic", "models": {"claude-opus-5-6": {"id": "claude-opus-5-6"}}}}),
-            1,
-        )
-        .unwrap();
-        let stale = merge(&mut models, &remote, &BTreeSet::new());
-        assert_eq!(stale, 2, "the dropped id is marked on both");
-        let new = models
-            .iter()
-            .find(|m| m.provider == "anthropic-api" && m.id == "claude-opus-5-6")
-            .expect("added for the API key too");
-        assert_eq!(new.base_url, "https://gateway.example.test", "the mirror's own address");
-        assert_eq!(new.compat, Some(json!({"supportsTemperature": false})));
     }
 }

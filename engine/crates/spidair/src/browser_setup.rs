@@ -22,7 +22,7 @@ use std::process::{Command, ExitCode, Stdio};
 use crate::browser_lookup::{built_paths, fork_dir, join};
 
 /// The fork commit the setup checks out: `forgejo/main` of `y0c0ms/browsermcp-spidair`. Bump it here.
-pub(crate) const FORK_COMMIT: &str = "02ca4baa0ed00b8d863e4d6a0d8eca7c2b488bfa";
+pub(crate) const FORK_COMMIT: &str = "286ed482c1546bf74202b1e430bd2455a30ec853";
 /// The environment variable that names the fork's clone URL. No repository is built in: a missing checkout needs one.
 pub(crate) const REPO_ENV: &str = "SPIDAIR_BROWSERMCP_REPO";
 /// What a missing checkout needs when no clone URL is given.
@@ -555,13 +555,6 @@ mod tests {
         let bin = tools.join("node_modules").join(".bin");
         assert_eq!(plan.steps[3].program, bin.join("pnpm"));
         assert!(plan.steps.iter().all(|s| s.path_extra == [bin.clone()]));
-
-        // With pnpm installed too, pnpm is used and npm installs nothing.
-        let f = Fixture::new(false, LIN, &["/usr/bin/git", "/usr/bin/pnpm", "/usr/bin/npm"]);
-        let plan = f.plan(DirState::Missing).unwrap();
-        assert_eq!(commands(&plan)[2], "pnpm install --frozen-lockfile");
-        assert_eq!(plan.steps[2].program, PathBuf::from("/usr/bin/pnpm"));
-        assert_eq!(plan.tools_dir, None);
     }
 
     #[test]
@@ -739,13 +732,6 @@ mod tests {
             error.contains(&format!("git clone {FORK_REPO} '{}'", dir.display())),
             "{error}"
         );
-        // The extension alone is not a finished build: the daemon is checked too.
-        let extension = built_paths(false, &dir).0.display().to_string();
-        let f = Fixture::new(false, LIN, &["/usr/bin/git", "/usr/bin/pnpm", &extension]);
-        let error = f
-            .with(|env| setup(env, &Options::default(), &mut fake("", None)))
-            .unwrap_err();
-        assert!(error.contains("daemon.js is missing"), "{error}");
     }
 
     #[test]

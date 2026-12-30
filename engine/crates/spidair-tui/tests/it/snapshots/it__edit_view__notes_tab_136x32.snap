@@ -1,0 +1,36 @@
+---
+source: crates/spidair-tui/tests/it/edit_view.rs
+expression: redacted
+---
+                                                                                         ║  5·✎ Notes         ◉1 ◇  ▤  ⑂  ✎  ☐  ❯1 ✉  »
+ the conversation beside the notes                                                       ║ ─────────────────────────────────────────────
+                                                                                         ║ <the notes file>
+                                                                                         ║ ─────────────────────────────────────────────
+                                                                                         ║ + new note
+                                                                                         ║ today
+                                                                                         ║ ▎☐ ship the edit view                 now 0/1
+                                                                                         ║    ship the edit view
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║
+                                                                                         ║ n new · enter open · d delete · r rename
+                                                                                         ║ / filter · j/k move · g/G ends
+                                                                                         ║ ─────────────────────────────────────────────
+                                                                                         ║ esc back to prompt · alt+1-9 tabs · alt+\ hi…
+╭─ keys: side panel · Notes › no-model › ⌂  › $0.000 ────────────────────────────────────────────────────────────────── esc to prompt ─╮
+│                                                                                                                                      │
+╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────────────────────────────────────────╯

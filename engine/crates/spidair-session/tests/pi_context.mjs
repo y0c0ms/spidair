@@ -2,19 +2,15 @@
 // and the Node side of the resume measurement.
 //   node pi_context.mjs <session.jsonl>          JSON on stdout
 //   node pi_context.mjs <session.jsonl> --time   only "open+build_context <ms> ms, <n> messages" on stderr
-// The Pi build is the reference package of engine/tools/pi-ref (`npm ci` there), else $SPIDAIR_PI_ROOT (a
-// node_modules directory), else that of the operator's checkout, else what the removed Node harness installed at the
-// checkout's root.
-import { existsSync } from "node:fs";
+// The Pi build is taken from $SPIDAIR_HARNESS (default ~/projects/spidair-dev). spidair's in-memory slimming of
+// old entries is turned off so the context is Pi's own.
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
-const own = fileURLToPath(new URL("../../../tools/pi-ref/node_modules", import.meta.url));
-const checkout = join(homedir(), "projects/spidair-dev");
-const places = [own, join(checkout, "engine/tools/pi-ref/node_modules"), join(checkout, "node_modules")];
-const root = process.env.SPIDAIR_PI_ROOT ?? places.find((place) => existsSync(place)) ?? own;
-const module = join(root, "@earendil-works/pi-coding-agent/dist/core/session-manager.js");
+process.env.SPIDAIR_SESSION_SLIM = "0";
+const harness = process.env.SPIDAIR_HARNESS ?? join(homedir(), "projects/spidair-dev");
+const module = join(harness, "node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js");
 const { SessionManager } = await import(pathToFileURL(module).href);
 const t0 = performance.now();
 const context = SessionManager.open(process.argv[2]).buildSessionContext();

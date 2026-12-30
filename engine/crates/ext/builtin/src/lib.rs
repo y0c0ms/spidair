@@ -4,9 +4,6 @@
 //! This crate sits above `spidair-ext` and the ext crates, because those crates depend on `spidair-ext` and
 //! `spidair-ext` cannot depend back on them.
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
-use serde_json::{Map, Value};
 use spidair_ext::registry::Extension;
 
 /// away's one-line prompt snippet for `afk` (`pi.registerTool`'s `promptSnippet`), so the system prompt names the tool
@@ -62,13 +59,13 @@ pub const SOURCES: [Source; 5] = [
     },
 ];
 
-/// Builds every default-on extension whose name is not in `disabled`, with the settings `saved` holds for it by its name, in [`DEFAULT_ON`] order, with each crate's
+/// Builds every default-on extension whose name is not in `disabled`, in [`DEFAULT_ON`] order, with each crate's
 /// default constructor. Names in `disabled` that are not default-on are ignored here; see [`unknown_names`].
-pub fn builtin_extensions(disabled: &[String], saved: &Value) -> Vec<Box<dyn Extension>> {
+pub fn builtin_extensions(disabled: &[String]) -> Vec<Box<dyn Extension>> {
     DEFAULT_ON
         .iter()
         .filter(|name| !disabled.iter().any(|d| d == *name))
-        .filter_map(|name| construct(name, saved.get(name).and_then(Value::as_object)))
+        .filter_map(|name| construct(name))
         .collect()
 }
 
@@ -82,13 +79,11 @@ pub fn unknown_names(disabled: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn construct(name: &str, saved: Option<&Map<String, Value>>) -> Option<Box<dyn Extension>> {
-    let none = Map::new();
-    let saved = saved.unwrap_or(&none);
+fn construct(name: &str) -> Option<Box<dyn Extension>> {
     Some(match name {
         "away" => Box::new(ext_away::PortedExt::new()),
-        "thinking-guard" => Box::new(ext_thinking_guard::PortedExt::with_settings(saved)),
-        "loop-guard" => Box::new(ext_loop_guard::PortedExt::with_settings(saved)),
+        "thinking-guard" => Box::new(ext_thinking_guard::PortedExt::new()),
+        "loop-guard" => Box::new(ext_loop_guard::PortedExt::new()),
         "feedback" => Box::new(ext_feedback::PortedExt::new()),
         "herdr" => Box::new(ext_herdr::PortedExt::new(
             |key| std::env::var(key).ok(),
@@ -119,20 +114,20 @@ mod tests {
             DEFAULT_ON,
             ["away", "thinking-guard", "loop-guard", "feedback", "herdr"]
         );
-        let built = builtin_extensions(&[], &Value::Null);
+        let built = builtin_extensions(&[]);
         assert_eq!(built.len(), 5);
     }
 
     #[test]
     fn each_extension_name_matches_its_entry() {
-        let built = builtin_extensions(&[], &Value::Null);
+        let built = builtin_extensions(&[]);
         let got: Vec<&str> = built.iter().map(|e| e.name()).collect();
         assert_eq!(got, DEFAULT_ON);
     }
 
     #[test]
     fn disabling_one_drops_only_that_one() {
-        let built = builtin_extensions(&owned(&["loop-guard"]), &Value::Null);
+        let built = builtin_extensions(&owned(&["loop-guard"]));
         let got: Vec<&str> = built.iter().map(|e| e.name()).collect();
         assert_eq!(got, ["away", "thinking-guard", "feedback", "herdr"]);
     }
@@ -140,7 +135,7 @@ mod tests {
     #[test]
     fn disabling_all_builds_none() {
         let all = owned(&DEFAULT_ON);
-        assert!(builtin_extensions(&all, &Value::Null).is_empty());
+        assert!(builtin_extensions(&all).is_empty());
         assert_eq!(unknown_names(&all), Vec::<String>::new());
     }
 
@@ -148,23 +143,8 @@ mod tests {
     fn unknown_name_is_reported_not_ignored() {
         let disabled = owned(&["herdrr", "away", "subagents"]);
         assert_eq!(unknown_names(&disabled), ["herdrr", "subagents"]);
-        let built = builtin_extensions(&disabled, &Value::Null);
+        let built = builtin_extensions(&disabled);
         let got: Vec<&str> = built.iter().map(|e| e.name()).collect();
         assert_eq!(got, ["thinking-guard", "loop-guard", "feedback", "herdr"]);
-    }
-
-    /// Each extension is built with the settings saved under its own name.
-    #[test]
-    fn the_saved_settings_go_to_the_extension_they_name() {
-        let handles_calls = |saved: &Value| {
-            let built = builtin_extensions(&[], saved);
-            let guard = built.iter().find(|ext| ext.name() == "loop-guard").expect("loop-guard");
-            guard.handles(spidair_ext::event::EventName::ToolCall)
-        };
-        assert!(!handles_calls(&serde_json::json!({"loop-guard": {"enabled": false}})));
-        assert!(handles_calls(&serde_json::json!({
-            "loop-guard": {"enabled": true},
-            "thinking-guard": {"enabled": false},
-        })));
     }
 }

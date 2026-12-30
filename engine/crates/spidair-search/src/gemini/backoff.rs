@@ -98,27 +98,17 @@ impl Cooldown {
             .filter(|d| !d.is_zero())
     }
 
-    /// Starts the next, longer pause at `now` and returns its length. A pause already running is kept, so several
-    /// refusals from one limit event do not double it.
+    /// Starts the next, longer pause at `now` and returns its length.
     pub(crate) fn strike(&mut self, now: Instant) -> Duration {
-        if let Some(left) = self.remaining(now) {
-            return left;
-        }
         let pause = self.base.saturating_mul(1 << self.strikes.min(16)).min(MAX_COOLDOWN);
         self.strikes += 1;
         self.until = Some(now + pause);
         pause
     }
 
-    /// A good answer resets the doubling. A running pause stays: the answer may be from a question sent before the limit.
+    /// A good answer resets the doubling.
     pub(crate) fn clear(&mut self) {
         self.strikes = 0;
-    }
-
-    /// How many limit strikes the current pause followed.
-    #[cfg(test)]
-    pub(crate) fn strikes(&self) -> u32 {
-        self.strikes
     }
 }
 
@@ -161,8 +151,8 @@ mod tests {
 
     #[test]
     fn fast_again_restores_one_tab_at_a_time() {
-        let mut b = Backoff::new(3);
-        for s in [4.0, 4.0, 4.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0] {
+        let mut b = Backoff::new(2);
+        for s in [4.0, 4.0, 4.0, 25.0, 25.0, 25.0] {
             b.record(s);
         }
         assert_eq!(b.active(), 1);
@@ -170,10 +160,6 @@ mod tests {
         b.record(5.0);
         assert_eq!(b.record(5.0), Change::Grow);
         assert_eq!(b.active(), 2);
-        b.record(5.0);
-        b.record(5.0);
-        assert_eq!(b.record(5.0), Change::Grow);
-        assert_eq!(b.active(), 3);
         for _ in 0..3 {
             assert_eq!(b.record(5.0), Change::Keep, "already at max");
         }
@@ -195,27 +181,13 @@ mod tests {
         assert_eq!(c.remaining(t0), None);
         assert_eq!(c.strike(t0), Duration::from_mins(1));
         assert_eq!(c.remaining(t0 + Duration::from_secs(10)), Some(Duration::from_secs(50)));
-        assert_eq!(
-            c.strike(t0 + Duration::from_secs(10)),
-            Duration::from_secs(50),
-            "a strike during a pause keeps it"
-        );
         assert_eq!(c.remaining(t0 + Duration::from_mins(1)), None);
-        let mut now = t0 + Duration::from_mins(1);
-        assert_eq!(c.strike(now), Duration::from_mins(2));
+        assert_eq!(c.strike(t0), Duration::from_mins(2));
         for _ in 0..20 {
-            now += Duration::from_mins(31);
-            c.strike(now);
+            c.strike(t0);
         }
-        now += Duration::from_mins(31);
-        assert_eq!(c.strike(now), MAX_COOLDOWN);
+        assert_eq!(c.strike(t0), MAX_COOLDOWN);
         c.clear();
-        assert_eq!(
-            c.remaining(now),
-            Some(MAX_COOLDOWN),
-            "a late good answer does not end the pause"
-        );
-        now += Duration::from_mins(31);
-        assert_eq!(c.strike(now), Duration::from_mins(1));
+        assert_eq!(c.strike(t0), Duration::from_mins(1));
     }
 }

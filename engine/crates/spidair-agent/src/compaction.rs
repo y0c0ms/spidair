@@ -1,7 +1,7 @@
 //! Compaction hook: when the agent shrinks its conversation (automatically when idle over a threshold, or by
 //! [`crate::Agent::compact`]). The host implements [`Compaction`]: it writes the entry and returns the replacement.
 
-use spidair_types::{BoxFuture, CancelToken, Message, Model, Result, StopReason};
+use spidair_types::{BoxFuture, CancelToken, Message, Model, Result};
 
 /// The result of one compaction.
 #[derive(Debug, Clone)]
@@ -36,17 +36,10 @@ pub trait Compaction: Send + Sync {
     fn overflow_retry(&self, _model: &Model) -> bool {
         true
     }
-    /// Whether the overflow retry's compaction always finds a cut in the run's conversation (the headless guard's does).
-    /// Then a request whose input leaves no room for an answer is refused as an overflow, so the retry is the one that
-    /// runs (see `StreamRequest::overflow_recovery`); otherwise it is sent as before. False by default.
-    fn recovers_overflow(&self) -> bool {
-        false
-    }
 }
 
 /// Context tokens of a conversation: the usage of its last assistant message (input + output + cache read + cache
-/// write). A response that failed or was aborted before it reported any usage says nothing about the size and is passed
-/// over. 0 when there is no other assistant message.
+/// write). 0 when there is no assistant message.
 pub fn context_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
@@ -54,9 +47,7 @@ pub fn context_tokens(messages: &[Message]) -> u64 {
         .find_map(|m| match m {
             Message::Assistant(a) => {
                 let u = &a.usage;
-                let total = u.input + u.output + u.cache_read + u.cache_write;
-                let unreported = total == 0 && matches!(a.stop_reason, StopReason::Error | StopReason::Aborted);
-                (!unreported).then_some(total)
+                Some(u.input + u.output + u.cache_read + u.cache_write)
             }
             _ => None,
         })

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{Mock, Reply, collect, data, event, last, model};
 use serde_json::{Value, json};
-use spidair_provider::{Auth, BustCause, CacheBust, CacheOptions, CacheStats, CacheUsage, provider_with_cache};
+use spidair_provider::{Auth, CacheBust, CacheOptions, CacheStats, CacheUsage, provider_with_cache};
 use spidair_types::{
     AssistantMessage, ContentBlock, Message, Secret, StopReason, StreamRequest, ThinkingLevel, ToolDef, UserMessage,
 };
@@ -378,15 +378,8 @@ async fn a_change_inside_the_tail_tolerance_is_not_reported() {
 #[tokio::test]
 async fn max_tokens_sampling_and_effort_are_not_busts() {
     let (_, busts) = run(ANTHROPIC, key(), 4, |url| {
-        // An effort model: the level is `output_config.effort`, and `thinking` is the same at every level.
-        let effort_request = |level: ThinkingLevel| {
-            let mut req = request(ANTHROPIC, url, conversation(&long('x')));
-            req.model.compat = Some(json!({"forceAdaptiveThinking": true}));
-            req.thinking = level;
-            req
-        };
-        let first = effort_request(ThinkingLevel::Low);
-        let mut second = effort_request(ThinkingLevel::High);
+        let first = request(ANTHROPIC, url, conversation(&long('x')));
+        let mut second = request(ANTHROPIC, url, conversation(&long('x')));
         second.max_tokens = Some(100);
         second.temperature = Some(0.7);
         vec![first, second]
@@ -513,9 +506,7 @@ async fn notified(api: &str, make: impl FnOnce(&str) -> Vec<StreamRequest>) -> (
     let texts = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&texts);
     let options = CacheOptions {
-        notify: Some(Arc::new(move |text: &str, _: BustCause| {
-            sink.lock().unwrap().push(text.to_owned());
-        })),
+        notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
         ..CacheOptions::default()
     };
     let stats = options.stats.clone();
@@ -561,9 +552,7 @@ async fn forgetting_the_previous_request_after_a_compaction_is_not_a_bust() {
     let texts = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&texts);
     let options = CacheOptions {
-        notify: Some(Arc::new(move |text: &str, _: BustCause| {
-            sink.lock().unwrap().push(text.to_owned());
-        })),
+        notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
         ..CacheOptions::default()
     };
     let stats = options.stats.clone();

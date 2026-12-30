@@ -239,14 +239,6 @@ impl AskDialog {
         if !tab.checked.remove(&index) {
             tab.checked.insert(index);
         }
-        self.sync_multi();
-    }
-
-    /// The answer of a multi-select question follows what is checked and typed now.
-    fn sync_multi(&mut self) {
-        if !self.is_multi_select() {
-            return;
-        }
         let selected = self.checked_labels();
         let text = self.draft_text();
         if selected.is_empty() && text.is_none() {
@@ -355,10 +347,6 @@ impl AskDialog {
             KeyCode::End => self.tab_mut().draft.end(),
             _ => return Handled::Ignored,
         }
-        // A key that changes the text changes the answer: leaving the row by an arrow records nothing otherwise.
-        if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete) {
-            self.sync_multi();
-        }
         Handled::Consumed
     }
 
@@ -399,8 +387,8 @@ impl Component for AskDialog {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let built = self.build(view::inner(area.width), theme).fitted(area.height);
-        paint(area, buf, &built.lines, &[]);
+        let built = self.build(view::inner(area.width), theme);
+        paint(area, buf, &built.lines);
         self.area = area;
         self.hits = built.hits.into_iter().map(|(y, hit)| (area.y + y, hit)).collect();
         // One column of padding, as `paint` gives every body line.
@@ -416,7 +404,6 @@ impl Component for AskDialog {
             return Handled::Ignored;
         }
         self.tab_mut().draft.paste(text);
-        self.sync_multi();
         Handled::Consumed
     }
 
@@ -784,121 +771,5 @@ mod tests {
         assert_eq!(d.choice, 1);
         d.handle_mouse(mouse(down, 5, cancel));
         assert_eq!(d.outcome(), Some(DialogOutcome::Cancelled));
-    }
-
-    /// The dialog as drawn in `width` by `height`, one line per row.
-    fn drawn(d: &mut AskDialog, width: u16, height: u16) -> String {
-        let area = Rect::new(0, 0, width, height);
-        let mut buf = Buffer::empty(area);
-        d.render(area, &mut buf, &Theme::default());
-        let row = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
-        (0..height).map(row).collect::<Vec<_>>().join("\n")
-    }
-
-    /// Whatever has the keys is on screen, with the key hints, in a window shorter than the dialog.
-    #[test]
-    fn a_dialog_taller_than_the_screen_shows_what_has_the_keys() {
-        let long = |name: &str| OptionItem {
-            label: name.into(),
-            description: "a description that goes on ".repeat(4),
-            preview: Some("p\n".repeat(12)),
-        };
-        let mut d = AskDialog::new(&questionnaire(&[question(
-            &"Which one should it be, of all of them? ".repeat(4),
-            false,
-            vec![long("first"), long("second"), long("third"), long("fourth")],
-        )]));
-        assert!(d.height(60) > 16);
-        let shown = drawn(&mut d, 60, 16);
-        assert!(shown.contains("first") && shown.contains("enter select"), "{shown}");
-        for (name, downs) in [("second", 1), ("fourth", 2)] {
-            for _ in 0..downs {
-                d.key(key(KeyCode::Down));
-            }
-            let shown = drawn(&mut d, 60, 16);
-            assert!(shown.contains(&format!("{name} ")), "{name}:\n{shown}");
-            assert!(shown.contains("enter select") && shown.starts_with('─'), "{shown}");
-            // A click lands on the row drawn under it.
-            let y = shown.lines().position(|line| line.contains(name)).unwrap();
-            let y = u16::try_from(y).unwrap();
-            assert!(d.hits.iter().any(|(row, _)| *row == y), "{name} at {y}: {:?}", d.hits);
-        }
-        // The typed row and its cursor.
-        d.key(key(KeyCode::Down));
-        d.key(ch('z'));
-        let shown = drawn(&mut d, 60, 16);
-        let cursor = d.cursor(Rect::new(0, 0, 60, 16)).expect("a cursor");
-        assert!(
-            shown.lines().nth(usize::from(cursor.y)).unwrap().contains('z'),
-            "{cursor:?}\n{shown}"
-        );
-    }
-
-    /// The Submit tab wraps a long answer instead of cutting it at the edge.
-    #[test]
-    fn a_long_answer_is_whole_on_the_submit_tab() {
-        let mut d = two_questions();
-        press(&mut d, &[key(KeyCode::Right), ch('3')]);
-        d.handle_paste(&format!("{} END", "word ".repeat(30)));
-        press(&mut d, &[key(KeyCode::Enter)]);
-        assert!(d.on_submit());
-        let shown = drawn(&mut d, 60, 30);
-        assert!(shown.contains("END"), "{shown}");
-    }
-
-    /// With the preview beside the list (a wide screen) the focused row is followed too.
-    #[test]
-    fn a_tall_dialog_with_a_preview_beside_the_list_follows_the_focus() {
-        let option = |name: &str| opt(name, Some("p"));
-        let mut d = AskDialog::new(&questionnaire(&[question(
-            &"Which one? ".repeat(60),
-            false,
-            vec![option("first"), option("second"), option("third"), option("fourth")],
-        )]));
-        press(&mut d, &[key(KeyCode::Down), key(KeyCode::Down), key(KeyCode::Down)]);
-        let shown = drawn(&mut d, 120, 12);
-        assert!(shown.contains("fourth"), "{shown}");
-    }
-
-    /// Typed text is part of the answer however the row is left, and goes from it when it is cleared.
-    #[test]
-    fn the_typed_text_of_a_multi_select_question_follows_the_answer() {
-        let mut d = two_questions();
-        let answer = |d: &AskDialog| {
-            d.tabs[1]
-                .answer
-                .as_ref()
-                .map(|a| (a.answer.clone(), a.selected.clone()))
-        };
-        press(
-            &mut d,
-            &[
-                key(KeyCode::Right),
-                ch('1'),
-                ch('3'),
-                ch('s'),
-                ch('3'),
-                key(KeyCode::Up),
-            ],
-        );
-        assert_eq!(answer(&d), Some((Some("s3".into()), vec!["disk".into()])));
-        press(&mut d, &[key(KeyCode::Down), key(KeyCode::Backspace)]);
-        assert_eq!(answer(&d), Some((Some("s".into()), vec!["disk".into()])));
-        press(&mut d, &[key(KeyCode::Home), key(KeyCode::Delete)]);
-        assert_eq!(
-            answer(&d),
-            Some((None, vec!["disk".into()])),
-            "nothing typed, one checked"
-        );
-        d.handle_paste("tape");
-        assert_eq!(answer(&d), Some((Some("tape".into()), vec!["disk".into()])));
-        press(&mut d, &[KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)]);
-        assert_eq!(answer(&d), Some((None, vec!["disk".into()])));
-        // Unchecking the last one unanswers it.
-        press(&mut d, &[key(KeyCode::Up), key(KeyCode::Up), ch(' ')]);
-        assert_eq!(answer(&d), None);
-        // Typed text in a single-select question is no answer until Enter.
-        press(&mut d, &[key(KeyCode::Left), ch('3'), ch('x')]);
-        assert!(d.tabs[0].answer.is_none());
     }
 }

@@ -1,0 +1,9 @@
+Open-source Node.js projects that implement HTTP retries with backoff:
+
+1. https://github.com/sindresorhus/p-retry
+2. https://github.com/tim-kos/node-retry.git
+3. https://github.com/topics/retry
+4. https://github.com/search?q=retry+backoff
+5. Also see https://github.com/orgs/nodejs/people and https://github.com/marketplace/actions/retry.
+6. Bare form: lifeomic/attempt, Sindresorhus/P-Retry (duplicate, different case).
+7. The example at https://example.com/foo/bar is not GitHub.

@@ -11,11 +11,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Map, Value};
 use spidair_agent::{CompactOutcome, Compaction};
-use spidair_provider::{BustCause, BustNotifier, CacheStats};
+use spidair_provider::{BustNotifier, CacheStats};
 use spidair_tui::app::UiRequest;
 use spidair_types::{BoxFuture, CancelToken, Message, Model, Result};
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,9 +26,6 @@ use crate::skills::config_path;
 const NAMESPACE: &str = "cache-control";
 const WARN: &str = "warn";
 const ASK_AFTER_IDLE: &str = "askAfterIdle";
-const UNATTENDED_MINUTES: &str = "unattendedMinutes";
-/// `cache-control.unattendedMinutes` when it is not set.
-const UNATTENDED_DEFAULT: Duration = Duration::from_mins(5);
 
 /// The notifier that shows each bust as a warning notice on the TUI, or `None` when `cache-control.warn` is false.
 pub(crate) fn warning(env: &Env, ui: &UnboundedSender<UiRequest>) -> Option<BustNotifier> {
@@ -37,7 +33,7 @@ pub(crate) fn warning(env: &Env, ui: &UnboundedSender<UiRequest>) -> Option<Bust
         return None;
     }
     let ui = ui.clone();
-    Some(Arc::new(move |text: &str, _: BustCause| {
+    Some(Arc::new(move |text: &str| {
         ui.send(UiRequest::CacheBust { text: text.to_owned() }).ok();
     }))
 }
@@ -53,16 +49,10 @@ pub(crate) const AGENT_NOTICE_TYPE: &str = "cache_bust";
 /// ([`spidair_agent::Agent::notice`]): it never causes a request of its own, and it sits after the busted prefix. The queueing runs on a task: the provider calls
 /// the notifier while it builds a request, inside the agent's run, and steering from there could wait on the agent's
 /// own lock.
-///
-/// A model switch is not told to the agent (operator, 2026-12-17: a new model always starts a new cache, which the
-/// operator expects): its warning stays on the screen only. Only a bust of the prefix under the same model is.
 pub(crate) fn with_agent_notice(notify: Option<BustNotifier>, slot: AgentSlot) -> Option<BustNotifier> {
     let notify = notify?;
-    Some(Arc::new(move |text: &str, cause: BustCause| {
-        notify(text, cause);
-        if cause == BustCause::ModelSwitch {
-            return;
-        }
+    Some(Arc::new(move |text: &str| {
+        notify(text);
         let (Some(agent), Ok(runtime)) = (slot.get().cloned(), tokio::runtime::Handle::try_current()) else {
             return;
         };
@@ -102,29 +92,11 @@ pub(crate) fn ask_after_idle_enabled(env: &Env) -> bool {
     setting_enabled(env, NAMESPACE, ASK_AFTER_IDLE)
 }
 
-/// `cache-control.unattendedMinutes` (default 5; a part of a minute is allowed): with no key pressed for so long nobody is
-/// there, and a question whose answer only saves money is answered with its cheap choice (see
-/// `interactive::money_question`). A value that is no positive number is the default.
-pub(crate) fn unattended_after(env: &Env) -> Duration {
-    setting(env, NAMESPACE, UNATTENDED_MINUTES)
-        .and_then(|value| value.as_f64())
-        .filter(|minutes| *minutes > 0.0)
-        .and_then(|minutes| Duration::try_from_secs_f64(minutes * 60.0).ok())
-        .unwrap_or(UNATTENDED_DEFAULT)
-}
-
 /// A boolean of `namespace_name` in the user settings, else in the config file, else true; as [`warn_enabled`] reads it.
 pub(crate) fn setting_enabled(env: &Env, namespace_name: &str, key: &str) -> bool {
-    setting(env, namespace_name, key)
-        .as_ref()
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
-/// The value of `namespace_name`'s `key` in the user settings, else in the config file.
-fn setting(env: &Env, namespace_name: &str, key: &str) -> Option<Value> {
     let user = namespace(&user_settings_path(env), namespace_name).and_then(|mut m| m.remove(key));
-    user.or_else(|| namespace(&config_path(env), namespace_name)?.remove(key))
+    let value = user.or_else(|| namespace(&config_path(env), namespace_name)?.remove(key));
+    value.as_ref().and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// `compaction` as the agent calls it, with the previous request forgotten in `stats` after each compaction that
@@ -145,10 +117,6 @@ impl Compaction for ForgetAfterCompaction {
 
     fn overflow_retry(&self, model: &Model) -> bool {
         self.inner.overflow_retry(model)
-    }
-
-    fn recovers_overflow(&self) -> bool {
-        self.inner.recovers_overflow()
     }
 
     // Both must be forwarded: the trait defaults would drop the headless guard's per-response check and its count.
@@ -211,36 +179,8 @@ mod tests {
         Env::fixed(vars)
     }
 
-    /// Keeps each request's messages as JSON and answers "ok" at once.
-    #[derive(Default)]
-    struct Recording(std::sync::Mutex<Vec<String>>);
-
-    impl spidair_types::Provider for Recording {
-        fn stream(
-            &self,
-            req: spidair_types::StreamRequest,
-            _cancel: CancelToken,
-        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(serde_json::to_string(&req.messages).unwrap());
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let message = spidair_types::AssistantMessage {
-                content: vec![spidair_types::ContentBlock::text("ok")],
-                ..spidair_types::AssistantMessage::default()
-            };
-            tx.try_send(spidair_types::AssistantEvent::Done {
-                reason: spidair_types::StopReason::Stop,
-                message: Box::new(message),
-            })
-            .unwrap();
-            rx
-        }
-    }
-
-    #[tokio::test]
-    async fn a_bust_tells_the_agent_what_busted_and_asks_for_the_cause() {
+    #[test]
+    fn a_bust_tells_the_agent_what_busted_and_asks_for_the_cause() {
         let text = "Prompt cache will be busted: tool list changed (added a). About 9 tokens will be reprocessed.";
         let Message::Custom(m) = agent_notice(text) else {
             panic!("a custom message");
@@ -255,23 +195,6 @@ mod tests {
         };
         assert!(body.contains(text), "{body}");
         assert!(body.contains("critical") && body.contains("propose a fix"), "{body}");
-
-        // The notifier hands the same notice to the agent, which sends it with its next request.
-        let provider = Arc::new(Recording::default());
-        let slot = AgentSlot::default();
-        let agent = spidair_agent::Agent::new(spidair_agent::AgentConfig::new(provider.clone(), Model::default()));
-        assert!(slot.set(agent.clone()).is_ok());
-        let warn: BustNotifier = Arc::new(|_: &str, _: BustCause| {});
-        let notify = with_agent_notice(Some(warn), slot).expect("a notifier");
-        notify(text, BustCause::PrefixChange);
-        // The notice is queued by a task the notifier spawned.
-        tokio::task::yield_now().await;
-        agent.prompt(Message::User(spidair_types::UserMessage::new("go"))).await;
-        let requests = provider.0.lock().unwrap();
-        assert!(
-            requests[0].contains("[engine notice]") && requests[0].contains(text),
-            "{requests:?}"
-        );
     }
 
     #[test]
@@ -284,11 +207,10 @@ mod tests {
     fn the_notifier_still_warns_before_the_agent_exists() {
         let told = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&told);
-        let warn: BustNotifier = Arc::new(move |t: &str, _: BustCause| sink.lock().unwrap().push(t.to_owned()));
+        let warn: BustNotifier = Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_owned()));
         let notify = with_agent_notice(Some(warn), Arc::default()).expect("a notifier");
-        notify("busted", BustCause::PrefixChange);
-        notify("switched", BustCause::ModelSwitch);
-        assert_eq!(*told.lock().unwrap(), vec!["busted".to_owned(), "switched".to_owned()]);
+        notify("busted");
+        assert_eq!(*told.lock().unwrap(), vec!["busted".to_owned()]);
     }
 
     #[test]
@@ -305,29 +227,6 @@ mod tests {
             Some(r#"{"cache-control":{"warn":true}}"#),
             None
         )));
-    }
-
-    #[test]
-    fn nobody_is_there_after_five_minutes_unless_a_file_says_otherwise() {
-        let dir = tempfile::tempdir().unwrap();
-        let after = |config: Option<&str>, user: Option<&str>| {
-            let text = |minutes: &str| format!(r#"{{"cache-control":{{"unattendedMinutes":{minutes}}}}}"#);
-            unattended_after(&env_with(
-                dir.path(),
-                config.map(text).as_deref(),
-                user.map(text).as_deref(),
-            ))
-        };
-        assert_eq!(after(None, None), Duration::from_mins(5));
-        assert_eq!(after(Some("10"), None), Duration::from_mins(10));
-        assert_eq!(
-            after(Some("10"), Some("0.5")),
-            Duration::from_secs(30),
-            "the user's file wins"
-        );
-        for bad in ["0", "-1", "\"soon\"", "1e300"] {
-            assert_eq!(after(None, Some(bad)), Duration::from_mins(5), "{bad}");
-        }
     }
 
     #[test]
@@ -455,10 +354,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let notify = warning(&env_with(dir.path(), None, None), &tx).unwrap();
-        notify(
-            "Prompt cache will be busted: x. About 5 tokens will be reprocessed.",
-            BustCause::PrefixChange,
-        );
+        notify("Prompt cache will be busted: x. About 5 tokens will be reprocessed.");
         match rx.try_recv() {
             Ok(UiRequest::CacheBust { text }) => {
                 assert_eq!(

@@ -56,11 +56,9 @@ the spidair engine's `ExtHost` (`crates/spidair/src/ext_host.rs`), which answers
    never faked.
 2. **Watchdog timer** (`schedule`, `stopTicks`). Resolved: `Extension::tick` is the host's timer, and `ExtHost` ticks
    every `TICK` (5 min) while the session runs (`ExtHost::spawn_tick`).
-3. **Bus** (`pi.events.on` for `spidair:jobs`, `spidair:swarm-count`, `spidair:usage-wait`). Resolved without a bus: `ExtHost`
-   gives the running background jobs (async subagents are jobs too) and the provider wait before each settle and each tick
-   (`Extension::set_running_jobs`, `Extension::set_usage_waiting`). A settle is held while a job runs that ends by itself. A
-   `bash` job may be a server, so the agent is asked once per state of the list, and held after that. The three
-   `pi.events.on` effects stay `Unsupported`, as the converter emits them.
+3. **Bus** (`pi.events.on` for `spidair:jobs`, `spidair:swarm-count`, `spidair:usage-wait`). The host calls `on_bus(channel, data)`.
+   Still unread by the engine: no bus carries those three counts, so a settle while a job or a subagent runs is not held.
+   The three `pi.events.on` effects stay `Unsupported`, as the converter emits them.
 4. **Dialog hook** (`globalThis.__spidairAway`, read by tools/patch-pi/away-dialogs.mjs). The port exposes
    `dialog_hook_active()` and `record_dialog(kind, title)`. The dialog patch itself is outside the port, and the engine
    has no equivalent yet: `ask_user_question` is refused by the tool call, but an approval dialog still waits.
@@ -72,7 +70,7 @@ the spidair engine's `ExtHost` (`crates/spidair/src/ext_host.rs`), which answers
    The host must set `has_ui` from its handler context; the port cannot read it.
 7. **`ctx.isIdle`** in the stall reminder. Taken as idle (the TypeScript's own `?? true` fallback). So `deliverAs: "steer"`
    is never used. `Effect::SendMessage` has no delivery field.
-8. **`ctx.cwd`** (`watchCwd`). Resolved: the `cwd` of `Extension::set_session`.
+8. **`ctx.cwd`** (`watchCwd`). Unknown, so the git heads are read only for `watchRepos`.
 9. **Message type and display.** `pi.sendMessage` takes `customType: "spidair-away"` and `display: true`; `Effect::SendMessage`
    has neither field, so the custom type is lost.
 10. **`ctx.ui.notify`.** Pushed as `Effect::Notify` unconditionally: the handler context is assumed to have a UI.
@@ -82,10 +80,8 @@ the spidair engine's `ExtHost` (`crates/spidair/src/ext_host.rs`), which answers
 The engine restarts itself into a rebuilt binary with an `exec` (`crates/spidair/src/restart.rs`), so nothing in memory
 survives it. Away is one run across that: `PortedExt::carried_state` writes away on, `since`, the report's events and
 the watchdog/stall counters as JSON, the old engine puts it in the session entry `engine_restart_state` before the
-`exec` (every restart writes one, away off included: `awayOff`, with the report the agent has not had yet), and the new
-engine hands it back through `Extension::restore_carried` before its first event. Only that restart's entry is read: the
-newest one of the session, when no `engine_restart` marker comes after it, and `SPIDAIR_RESTARTED` names the commit that
-wrote it. An older "on" state is never restored. The report at the end then counts the
+`exec`, and the new engine hands it back through `Extension::restore_carried` before its first event (only when the
+entry is that restart's: `SPIDAIR_RESTARTED` names the commit that wrote it). The report at the end then counts the
 work of both engines. `Extension::note` brings the host's own events into the same report (`host: engine restarted …`,
 `host: restart failed: …`), and a failed hand-over also starts a turn, so an unattended run goes on instead of
 stopping.
@@ -113,7 +109,7 @@ replay too. Branch names are those of `scenarios/README.md`, away section.
 
 - **Config.** `readAwayConfig` runs at load and again on a watchdog look when `away.watchPaths`, `watchRepos` or
   another key of the two files changed (mtime or length of each file; `config.rs`, `ConfigFiles`).
-- **Running background jobs.** The host hands them over on each settle and tick (`Extension::set_running_jobs`, `ExtHost::tick`).
+- **Running background jobs.** The host hands them over on each tick (`Extension::set_running_jobs`, `ExtHost::tick`).
   A job's progress is the total size of its files (`Job::logs`: a bash command's output log, a subagent run's session
   file). A job that is no longer running drops out of the watch. The reminder lists the running jobs before the wording.
 - **Model provider.** An assistant reply that ends with `stopReason: "error"` is a failed request; a reply that ends

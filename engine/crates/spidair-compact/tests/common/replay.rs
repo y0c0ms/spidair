@@ -186,7 +186,6 @@ fn timed(dropped: &[Source<'_>], previous_summary: Option<&str>) -> (String, f64
         compact(&CompactInput {
             dropped,
             previous_summary,
-            todo: None,
         })
     }));
     let ms = start.elapsed().as_secs_f64() * 1000.0;

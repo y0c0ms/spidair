@@ -25,6 +25,7 @@ const CHECKED: &str = "[✔] ";
 const UNCHECKED: &str = "[ ] ";
 const CONFIRMED: &str = " ✔";
 pub(super) const NUMBER_SEPARATOR: &str = ". ";
+const SEPARATOR: &str = " · ";
 
 /// Lines of a laid-out part: the lines, the clickable lines (relative row) and the cursor (relative column, row).
 #[derive(Debug, Default)]
@@ -32,8 +33,6 @@ pub(super) struct Built {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) hits: Vec<(u16, Hit)>,
     pub(super) cursor: Option<(u16, u16)>,
-    /// The last row of what has the keys, so a dialog taller than the screen shows it.
-    pub(super) focus: Option<u16>,
 }
 
 impl Built {
@@ -50,41 +49,7 @@ impl Built {
         let base = self.y();
         self.hits.extend(part.hits.into_iter().map(|(y, hit)| (base + y, hit)));
         self.cursor = part.cursor.map(|(x, y)| (x, base + y)).or(self.cursor);
-        self.focus = part.focus.map(|y| base + y).or(self.focus);
         self.lines.extend(part.lines);
-    }
-}
-
-/// The rows that stay at the foot of a window: the blank row, the key hints and the closing rule.
-const FOOT: usize = 3;
-
-impl Built {
-    /// The dialog in `height` rows: when it is taller, the top rule and the foot stay and the rows between them scroll to
-    /// what has the keys, with a row of what follows it.
-    pub(super) fn fitted(mut self, height: u16) -> Self {
-        let height = usize::from(height);
-        if self.lines.len() <= height || height <= FOOT + 1 {
-            return self;
-        }
-        let view = height - FOOT - 1;
-        let body = self.lines.len() - FOOT - 1;
-        // Rows counted from the first one under the top rule.
-        let focus = self.focus.map_or(0, |y| usize::from(y).saturating_sub(1));
-        let top = (focus + 2).saturating_sub(view).min(body - view);
-        let skip = u16::try_from(top).unwrap_or(u16::MAX);
-        let shown = |y: u16| {
-            let row = usize::from(y).checked_sub(top + 1)?;
-            (row < view).then(|| y - skip)
-        };
-        self.lines.drain(1..=top);
-        self.lines.drain(view + 1..self.lines.len() - FOOT);
-        self.hits = self
-            .hits
-            .into_iter()
-            .filter_map(|(y, hit)| Some((shown(y)?, hit)))
-            .collect();
-        self.cursor = self.cursor.and_then(|(x, y)| Some((x, shown(y)?)));
-        self
     }
 }
 
@@ -133,9 +98,9 @@ pub(super) fn highlight(theme: &Theme) -> Style {
     theme.bg(Token::SelectedBg).patch(theme.fg(Token::Text))
 }
 
-/// The key hints, drawn as the other dialogs draw theirs.
-pub(super) fn hint_line(parts: &[(&'static str, &'static str)], theme: &Theme) -> Line<'static> {
-    crate::dialog::hints(parts, theme)
+/// Dim text joined with the separator: the key hints.
+pub(super) fn hint_line(parts: &[&str], theme: &Theme) -> Line<'static> {
+    Line::styled(parts.join(SEPARATOR), theme.fg(Token::Dim))
 }
 
 /// The checkbox of a multi-select row.
@@ -198,7 +163,7 @@ impl AskDialog {
         let mut out = Built::default();
         out.push(rule.clone());
         if self.on_submit() {
-            out.append(self.submit_body(width, theme));
+            out.append(self.submit_body(theme));
         } else {
             out.append(self.question_body(width, theme));
         }
@@ -290,7 +255,6 @@ impl AskDialog {
         let right = preview_box(preview, width - left - PREVIEW_GAP, theme);
         let mut out = Built {
             hits: list.hits.clone(),
-            focus: list.focus,
             ..Built::default()
         };
         let gap = Span::raw(" ".repeat(PREVIEW_GAP));
@@ -342,9 +306,6 @@ impl AskDialog {
                 out.lines.extend(indented(lines, Vec::new(), indent));
             }
             out.hits.extend((start..out.y()).map(|y| (y, Hit::Row(row))));
-            if active {
-                out.focus = Some(out.y().saturating_sub(1));
-            }
         }
         out
     }
@@ -427,67 +388,17 @@ impl AskDialog {
 
     fn question_hints(&self, question: &Question, theme: &Theme) -> Line<'static> {
         let typing = self.on_other();
-        let mut parts = vec![("↑↓", "navigate"), ("enter", "select")];
+        let mut parts = vec!["Enter to select", "↑/↓ to navigate"];
         if question.multi_select {
-            parts.push(("space", "toggle"));
+            parts.push("Space to toggle");
         }
         if self.multi_question() {
-            parts.push(("tab", "next question"));
+            parts.push("Tab to switch questions");
         }
         if typing {
-            parts.push(("ctrl+u", "clear"));
+            parts.push("Ctrl+U to clear");
         }
-        parts.push(("esc", "cancel"));
+        parts.push("Esc to cancel");
         hint_line(&parts, theme)
-    }
-}
-
-#[cfg(test)]
-mod fitted_tests {
-    use super::*;
-
-    /// A top rule, the body rows `1` to `7`, the three rows of the foot; the focus on `focus`, a click target and the
-    /// cursor on every row.
-    fn tall(focus: u16) -> Built {
-        let rows = ["rule", "1", "2", "3", "4", "5", "6", "7", "blank", "hints", "end"];
-        Built {
-            lines: rows.iter().map(|row| Line::raw(*row)).collect(),
-            hits: (0..11).map(|y| (y, Hit::Choice(usize::from(y)))).collect(),
-            cursor: Some((2, focus)),
-            focus: Some(focus),
-        }
-    }
-
-    fn shown(built: &Built) -> Vec<String> {
-        built.lines.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn a_dialog_that_fits_is_left_whole() {
-        assert_eq!(shown(&tall(7).fitted(11)).len(), 11);
-        assert_eq!(shown(&tall(7).fitted(4)).len(), 11, "no room to scroll in");
-    }
-
-    #[test]
-    fn the_rows_between_the_rule_and_the_foot_scroll_to_the_focus_and_the_row_after_it() {
-        // Seven rows of body in three: the focused row is the second to last, so the one after it shows.
-        let built = tall(5).fitted(7);
-        assert_eq!(shown(&built), ["rule", "4", "5", "6", "blank", "hints", "end"]);
-        assert_eq!(built.cursor, Some((2, 2)), "the cursor moves with its row");
-        let choice = |y, was| (y, Hit::Choice(was));
-        assert_eq!(
-            built.hits,
-            [choice(1, 4), choice(2, 5), choice(3, 6)],
-            "and so do the targets"
-        );
-        assert_eq!(
-            shown(&tall(1).fitted(7)),
-            ["rule", "1", "2", "3", "blank", "hints", "end"]
-        );
-        assert_eq!(
-            shown(&tall(7).fitted(7)),
-            ["rule", "5", "6", "7", "blank", "hints", "end"]
-        );
-        assert_eq!(shown(&tall(7).fitted(5)), ["rule", "7", "blank", "hints", "end"]);
     }
 }

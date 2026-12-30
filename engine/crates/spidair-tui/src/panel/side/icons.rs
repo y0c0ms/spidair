@@ -1,8 +1,8 @@
 //! The icons of the side panel's views: one single-colour line glyph per [`ViewIcon`], in the three [`IconMode`]s.
 //!
 //! Nerd Font glyphs ([`IconMode::Nerd`]) are the default look; the unicode set uses plain single-cell symbols that
-//! no terminal draws as colour emoji; ascii is for fonts without either. Every glyph is one cell wide; the ascii
-//! button (`>>`, `<<`) is two.
+//! no terminal draws as colour emoji; ascii is for fonts without either. Nerd and unicode glyphs are one cell wide,
+//! ascii ones up to three.
 
 use unicode_width::UnicodeWidthStr;
 
@@ -25,27 +25,27 @@ pub enum ViewIcon {
     Tests,
     /// Git log and diff (extension).
     Git,
+    /// The operator's notes (`<cwd>/.spidair/notes/`, one file per note).
+    Notes,
     /// Quota windows and cost (extension).
     Usage,
     /// Job and tool output (extension).
     Logs,
     /// Everything running in the session: background jobs and subagent runs (the Jobs tab).
     Jobs,
-    /// The cards of the repository by state (the Board tab).
-    Board,
+    /// What the agent asked, answered and reported: answers, questions and progress (the Inbox tab).
+    Inbox,
     /// Health of a set of servers, such as a cluster's nodes and alerts (an extension tab).
     Server,
-    /// The settings of the harness and of the session (the Settings tab, always the last one).
-    Settings,
 }
 
-/// The glyph of `icon` in `mode`: one cell wide, no emoji. Nerd draws the icon. Unicode and ascii draw the view's
-/// initial ([`initial`]), since a font without the Nerd symbols shows the view's name beside it (see the header).
+/// The glyph of `icon` in `mode`: one cell wide, no emoji.
 #[must_use]
 pub fn glyph(icon: ViewIcon, mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => nerd(icon),
-        IconMode::Unicode | IconMode::Ascii => initial(icon),
+        IconMode::Unicode => unicode(icon),
+        IconMode::Ascii => ascii(icon),
     }
 }
 
@@ -95,12 +95,12 @@ pub const ALL: [ViewIcon; 13] = [
     ViewIcon::Todo,
     ViewIcon::Tests,
     ViewIcon::Git,
+    ViewIcon::Notes,
     ViewIcon::Usage,
     ViewIcon::Logs,
     ViewIcon::Jobs,
-    ViewIcon::Board,
+    ViewIcon::Inbox,
     ViewIcon::Server,
-    ViewIcon::Settings,
 ];
 
 /// Nerd Font glyphs (Material Design set `nf-md-*`, plus `nf-dev-git_branch`). Each code point is the one the Nerd
@@ -109,40 +109,56 @@ pub const ALL: [ViewIcon; 13] = [
 /// been wrong.
 fn nerd(icon: ViewIcon) -> &'static str {
     match icon {
-        ViewIcon::Agents => "\u{F06A9}",   // nf-md-robot
-        ViewIcon::Browser => "\u{F059F}",  // nf-md-web
-        ViewIcon::Files => "\u{F0256}",    // nf-md-folder_outline
-        ViewIcon::Diagram => "\u{F1049}",  // nf-md-graph
-        ViewIcon::Todo => "\u{F0135}",     // nf-md-checkbox_marked_outline
-        ViewIcon::Tests => "\u{F0096}",    // nf-md-flask_outline
-        ViewIcon::Git => "\u{F02A2}",      // nf-md-git
-        ViewIcon::Usage => "\u{F0128}",    // nf-md-chart_bar
-        ViewIcon::Logs => "\u{F021A}",     // nf-md-text_box
-        ViewIcon::Jobs => "\u{F018D}",     // nf-md-console
-        ViewIcon::Board => "\u{F0A1D}",    // nf-md-view_dashboard_outline
-        ViewIcon::Server => "\u{F048B}",   // nf-md-server
-        ViewIcon::Settings => "\u{F0493}", // nf-md-cog
+        ViewIcon::Agents => "\u{F06A9}",  // nf-md-robot
+        ViewIcon::Browser => "\u{F059F}", // nf-md-web
+        ViewIcon::Files => "\u{F0256}",   // nf-md-folder_outline
+        ViewIcon::Diagram => "\u{F1049}", // nf-md-graph
+        ViewIcon::Todo => "\u{F0135}",    // nf-md-checkbox_marked_outline
+        ViewIcon::Tests => "\u{F0096}",   // nf-md-flask_outline
+        ViewIcon::Git => "\u{F02A2}",     // nf-md-git
+        ViewIcon::Notes => "\u{F11D7}",   // nf-md-note_text_outline
+        ViewIcon::Usage => "\u{F0128}",   // nf-md-chart_bar
+        ViewIcon::Logs => "\u{F021A}",    // nf-md-text_box
+        ViewIcon::Jobs => "\u{F018D}",    // nf-md-console
+        ViewIcon::Inbox => "\u{F01EE}",   // nf-md-email
+        ViewIcon::Server => "\u{F048B}",  // nf-md-server
     }
 }
 
-/// The view's initial, a letter every font draws: its name's first letter, except Tests (`R`, for runs) since Todo has
-/// the `T`. Unicode and ascii use the same letters.
-fn initial(icon: ViewIcon) -> &'static str {
+/// Plain single-cell symbols, none of them an emoji by default.
+fn unicode(icon: ViewIcon) -> &'static str {
     match icon {
-        ViewIcon::Agents => "A",
-        ViewIcon::Diagram => "D",
-        ViewIcon::Browser => "B",
-        ViewIcon::Files => "F",
-        ViewIcon::Todo => "T",
-        ViewIcon::Tests => "R",
-        ViewIcon::Git => "G",
-        ViewIcon::Usage => "U",
-        ViewIcon::Logs => "L",
-        ViewIcon::Jobs => "J",
-        ViewIcon::Board => "K",
-        ViewIcon::Server => "S",
-        // Settings takes C: Server has the S.
-        ViewIcon::Settings => "C",
+        ViewIcon::Agents => "◉",
+        ViewIcon::Browser => "⊕",
+        ViewIcon::Files => "▤",
+        ViewIcon::Diagram => "◇",
+        ViewIcon::Todo => "☐",
+        ViewIcon::Tests => "◈",
+        ViewIcon::Git => "⑂",
+        ViewIcon::Notes => "✎",
+        ViewIcon::Usage => "▥",
+        ViewIcon::Logs => "≡",
+        ViewIcon::Jobs => "❯",
+        ViewIcon::Inbox => "✉",
+        ViewIcon::Server => "▦",
+    }
+}
+
+/// Plain ASCII.
+fn ascii(icon: ViewIcon) -> &'static str {
+    match icon {
+        ViewIcon::Agents | ViewIcon::Inbox => "@",
+        ViewIcon::Browser => "#",
+        ViewIcon::Files => "/",
+        ViewIcon::Diagram => "<>",
+        ViewIcon::Todo => "[x]",
+        ViewIcon::Tests => "T",
+        ViewIcon::Git => "Y",
+        ViewIcon::Notes => "N",
+        ViewIcon::Usage => "%",
+        ViewIcon::Logs => "=",
+        ViewIcon::Jobs => ">_",
+        ViewIcon::Server => "[]",
     }
 }
 
@@ -159,6 +175,7 @@ mod tests {
         assert_eq!(glyph(ViewIcon::Todo, IconMode::Nerd), "\u{F0135}");
         assert_eq!(glyph(ViewIcon::Tests, IconMode::Nerd), "\u{F0096}");
         assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
         assert_eq!(glyph(ViewIcon::Usage, IconMode::Nerd), "\u{F0128}");
         assert_eq!(glyph(ViewIcon::Logs, IconMode::Nerd), "\u{F021A}");
         assert_eq!(glyph(ViewIcon::Jobs, IconMode::Nerd), "\u{F018D}");
@@ -177,8 +194,8 @@ mod tests {
         // nf-md-git (the Material range like the other tabs: the Devicons git_branch U+E725 is outside it and blank in
         // the operator's font)
         assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
-        // nf-md-cog
-        assert_eq!(glyph(ViewIcon::Settings, IconMode::Nerd), "\u{F0493}");
+        // nf-md-note_text_outline
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
         // nf-md-text_box (not nf-md-text, U+F09A8)
         assert_eq!(glyph(ViewIcon::Logs, IconMode::Nerd), "\u{F021A}");
         assert_eq!(glyph(ViewIcon::Jobs, IconMode::Nerd), "\u{F018D}");
@@ -233,34 +250,29 @@ mod tests {
         assert_eq!(cell_width(IconMode::Unicode), 1);
     }
 
-    /// The unicode and ascii tabs are one letter each, every view a different one (the narrow strip is clicked by it).
     #[test]
-    fn unicode_and_ascii_tabs_are_distinct_initials() {
-        let mut seen = std::collections::HashSet::new();
+    fn unicode_glyphs_are_monochrome_symbols_not_emoji() {
         for icon in ALL {
-            for mode in [IconMode::Unicode, IconMode::Ascii] {
-                let g = glyph(icon, mode);
-                assert_eq!(g.len(), 1, "{icon:?} {mode:?}: one ASCII letter");
-                assert!(g.chars().all(|c| c.is_ascii_uppercase()), "{icon:?} {mode:?}: {g}");
+            for c in glyph(icon, IconMode::Unicode).chars() {
+                let n = u32::from(c);
+                assert!((0x2000..0x1F000).contains(&n), "{icon:?}: {c:?} is not a text symbol");
+                assert_ne!(c, '\u{FE0F}', "{icon:?}: no emoji presentation selector");
             }
-            assert!(
-                seen.insert(glyph(icon, IconMode::Unicode)),
-                "{icon:?} shares its initial"
-            );
         }
     }
 
     #[test]
     fn ascii_glyphs_are_plain_ascii_and_fit_the_slot() {
-        assert_eq!(glyph(ViewIcon::Agents, IconMode::Ascii), "A");
-        assert_eq!(glyph(ViewIcon::Browser, IconMode::Ascii), "B");
-        assert_eq!(glyph(ViewIcon::Files, IconMode::Ascii), "F");
-        assert_eq!(glyph(ViewIcon::Diagram, IconMode::Ascii), "D");
-        assert_eq!(glyph(ViewIcon::Todo, IconMode::Ascii), "T");
-        assert_eq!(glyph(ViewIcon::Tests, IconMode::Ascii), "R");
-        assert_eq!(glyph(ViewIcon::Git, IconMode::Ascii), "G");
-        assert_eq!(glyph(ViewIcon::Usage, IconMode::Ascii), "U");
-        assert_eq!(glyph(ViewIcon::Logs, IconMode::Ascii), "L");
+        assert_eq!(glyph(ViewIcon::Agents, IconMode::Ascii), "@");
+        assert_eq!(glyph(ViewIcon::Browser, IconMode::Ascii), "#");
+        assert_eq!(glyph(ViewIcon::Files, IconMode::Ascii), "/");
+        assert_eq!(glyph(ViewIcon::Diagram, IconMode::Ascii), "<>");
+        assert_eq!(glyph(ViewIcon::Todo, IconMode::Ascii), "[x]");
+        assert_eq!(glyph(ViewIcon::Tests, IconMode::Ascii), "T");
+        assert_eq!(glyph(ViewIcon::Git, IconMode::Ascii), "Y");
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Ascii), "N");
+        assert_eq!(glyph(ViewIcon::Usage, IconMode::Ascii), "%");
+        assert_eq!(glyph(ViewIcon::Logs, IconMode::Ascii), "=");
         for icon in ALL {
             let g = glyph(icon, IconMode::Ascii);
             assert!(g.is_ascii(), "{icon:?} is ASCII");
@@ -269,6 +281,6 @@ mod tests {
                 "{icon:?} fits the slot"
             );
         }
-        assert_eq!(cell_width(IconMode::Ascii), 1);
+        assert_eq!(cell_width(IconMode::Ascii), 3);
     }
 }

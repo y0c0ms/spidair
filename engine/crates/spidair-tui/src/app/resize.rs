@@ -15,6 +15,8 @@ const STEP_PCT: u16 = 4;
 pub(super) struct RailWidth {
     /// Called with the width the user set (percent of the screen).
     save: Option<Box<dyn Fn(u16)>>,
+    /// Who holds the keyboard: the panel's own keys (j, k, space, Esc) work only while it does (see [`super::run_keys`]).
+    pub(super) focus: super::run_keys::Focus,
 }
 
 impl App {
@@ -52,8 +54,8 @@ impl App {
         }
     }
 
-    /// Alt+< and Alt+- (shrink), Alt+> and Alt+= (grow) move the side panel by a step, and save the width when it changed,
-    /// while it is drawn and no dialog is open. True when the key was one of them.
+    /// Alt+< (shrink) and Alt+> (grow) move the side panel by a step, while it is drawn and no dialog is open. True when
+    /// the key was one of them.
     pub(super) fn rail_key(&mut self, key: KeyEvent) -> bool {
         let KeyCode::Char(c) = key.code else {
             return false;
@@ -61,10 +63,15 @@ impl App {
         if !key.modifiers.contains(KeyModifiers::ALT) || !self.dialogs.is_empty() || self.side_area.width == 0 {
             return false;
         }
-        let pct = match c {
-            '>' | '=' | '+' => self.rail_pct().saturating_add(STEP_PCT),
-            '<' | '-' => self.rail_pct().saturating_sub(STEP_PCT),
+        let grow = match c {
+            '>' => true,
+            '<' => false,
             _ => return false,
+        };
+        let pct = if grow {
+            self.rail_pct().saturating_add(STEP_PCT)
+        } else {
+            self.rail_pct().saturating_sub(STEP_PCT)
         };
         if self.set_rail_pct(pct) {
             self.save_rail_pct();

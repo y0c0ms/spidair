@@ -1,16 +1,17 @@
 //! The role-bash policy: the pure decision of which bash command a restricted child role may run.
 //!
 //! Restricted roles: `spidair-lead` and `spidair-manager`. Every other role (workers, the main session, unknown) gets
-//! no change. A command line passes only if EVERY simple command in it passes. The line is read by `spidair-bash`. What that is
-//! not sure about is refused (fail closed): nobody can be asked here, the role runs without a screen.
+//! no change. A command line passes only if EVERY simple command in it passes. The line is split on `;` `&&` `||` `|`
+//! `&` and newlines (quotes respected). Anything the lexer cannot read is refused (fail closed).
 //!
 //! Rules (the rule name is part of the refusal text): syntax, substitution, subshell, brace, heredoc, redirect,
-//! assignment, expansion, program, git, git-config, push-main, push-all, push-no-refspec, push-head, push-exec, branch-main,
+//! assignment, program, git, git-config, push-main, push-all, push-no-refspec, push-head, push-exec, branch-main,
 //! eb, cargo, node-test, find, rg, date, tee.
+//!
+//! Node indexed UTF-16 code units; this port scans `char`s. The two agree on every construct the policy looks at (all
+//! of them are ASCII), so the verdicts are the same.
 
 use std::fmt;
-
-use spidair_bash::{Kind, Piece, Stage, Target};
 
 /// The roles whose bash is restricted.
 pub const RESTRICTED_ROLES: &[&str] = &["spidair-lead", "spidair-manager"];
@@ -63,13 +64,10 @@ fn is_js_space(c: char) -> bool {
 pub struct Word {
     /// Quotes removed, backslashes resolved.
     pub value: String,
-    /// It holds a variable (the shell would expand it).
+    /// An unquoted or double-quoted `$` (the shell would expand it).
     pub expandable: bool,
     /// An unquoted `*`, `?` or `[` (the shell would expand it).
     pub glob: bool,
-    /// It holds a text that the line itself can make: `$_` is the last word of the command before, and `${x@P}` runs what `x`
-    /// holds. No list of options sees it.
-    pub made: bool,
 }
 
 /// A redirection: the operator and its target word.
@@ -136,91 +134,248 @@ fn refuse<T>(rule: &str, detail: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal::new(rule, detail))
 }
 
+/// A word still being read: its value so far and whether it was quoted (a quoted number is a word, not an fd).
+#[derive(Default)]
+struct OpenWord {
+    value: String,
+    expandable: bool,
+    glob: bool,
+    quoted: bool,
+}
+
+impl OpenWord {
+    fn finish(self) -> Word {
+        Word {
+            value: self.value,
+            expandable: self.expandable,
+            glob: self.glob,
+        }
+    }
+}
+
+/// The redirect operators, longest first (the Node regex alternation order).
+const REDIRECT_OPS: &[&str] = &["&>>", "&>", ">>", ">|", ">&", ">", "<<<", "<<", "<>", "<&", "<"];
+
+/// The lexer state: the characters, the cursor, and the words and segments read so far.
+struct Lexer {
+    chars: Vec<char>,
+    pos: usize,
+    segments: Vec<Segment>,
+    seg: Segment,
+    word: Option<OpenWord>,
+    /// A redirect operator waits for its target word.
+    awaiting_target: bool,
+}
+
+impl Lexer {
+    fn new(src: &str) -> Self {
+        Self {
+            chars: src.chars().collect(),
+            pos: 0,
+            segments: Vec::new(),
+            seg: Segment::default(),
+            word: None,
+            awaiting_target: false,
+        }
+    }
+
+    fn peek(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn open_word(&mut self) -> &mut OpenWord {
+        self.word.get_or_insert_with(OpenWord::default)
+    }
+
+    /// A backslash-escaped character in double quotes: kept, except the line continuation (a newline), which is dropped.
+    fn push_escaped(&mut self, c: char) {
+        if c != '\n' {
+            self.open_word().value.push(c);
+        }
+    }
+
+    fn flush_word(&mut self) {
+        let Some(word) = self.word.take() else { return };
+        let done = word.finish();
+        if self.awaiting_target {
+            if let Some(last) = self.seg.redirects.last_mut() {
+                last.target = done;
+            }
+            self.awaiting_target = false;
+        } else {
+            self.seg.words.push(done);
+        }
+    }
+
+    fn end_segment(&mut self) -> Check {
+        self.flush_word();
+        if self.awaiting_target {
+            return refuse("redirect", "a redirection has no target");
+        }
+        let seg = std::mem::take(&mut self.seg);
+        if !seg.words.is_empty() || !seg.redirects.is_empty() {
+            self.segments.push(seg);
+        }
+        Ok(())
+    }
+
+    fn add_redirect(&mut self, op: &str) {
+        self.seg.redirects.push(Redirect {
+            op: op.to_owned(),
+            target: Word::default(),
+        });
+        self.awaiting_target = true;
+    }
+
+    fn single_quote(&mut self) -> Check {
+        let rest = self.chars.get(self.pos + 1..).unwrap_or_default();
+        let body: Vec<char> = rest.iter().copied().take_while(|&d| d != '\'').collect();
+        if body.len() == rest.len() {
+            return refuse("syntax", "unterminated single quote");
+        }
+        let w = self.open_word();
+        w.value.extend(body.iter());
+        w.quoted = true;
+        self.pos += body.len() + 2;
+        Ok(())
+    }
+
+    fn double_quote(&mut self) -> Check {
+        self.open_word().quoted = true;
+        self.pos += 1;
+        loop {
+            let Some(d) = self.peek(0) else {
+                return refuse("syntax", "unterminated double quote");
+            };
+            if d == '"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            let escape = self
+                .peek(1)
+                .filter(|&n| d == '\\' && ['"', '\\', '$', '`', '\n'].contains(&n));
+            if let Some(n) = escape {
+                self.push_escaped(n);
+                self.pos += 2;
+                continue;
+            }
+            if d == '`' {
+                return refuse("substitution", "backticks run a command");
+            }
+            if d == '$' && self.peek(1) == Some('(') {
+                return refuse("substitution", "$( ) runs a command");
+            }
+            if d == '$' {
+                self.open_word().expandable = true;
+            }
+            self.open_word().value.push(d);
+            self.pos += 1;
+        }
+    }
+
+    fn backslash(&mut self) -> Check {
+        let Some(n) = self.peek(1) else {
+            return refuse("syntax", "a trailing backslash");
+        };
+        if n != '\n' {
+            let w = self.open_word();
+            w.value.push(n);
+            w.quoted = true;
+        }
+        self.pos += 2;
+        Ok(())
+    }
+
+    fn dollar(&mut self) -> Check {
+        if self.peek(1) == Some('(') {
+            return refuse("substitution", "$( ) runs a command");
+        }
+        if self.peek(1) == Some('\'') {
+            return refuse("syntax", "$'...' quoting is not allowed");
+        }
+        let w = self.open_word();
+        w.expandable = true;
+        w.value.push('$');
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn redirect(&mut self, c: char) -> Check {
+        // A bare fd number right before the operator (2>file) is not a word.
+        let fd_number = self.word.as_ref().is_some_and(|w| !w.quoted && is_digits(&w.value));
+        if fd_number {
+            self.word = None;
+        } else {
+            self.flush_word();
+        }
+        if self.awaiting_target {
+            return refuse("redirect", "two redirections in a row");
+        }
+        let rest: String = self.chars.iter().skip(self.pos).take(4).collect();
+        let op = REDIRECT_OPS
+            .iter()
+            .find(|op| rest.starts_with(**op))
+            .map_or_else(|| c.to_string(), |op| (*op).to_owned());
+        if op == "<<" || op == "<<<" {
+            return refuse("heredoc", "heredocs are not allowed");
+        }
+        if op == "<>" {
+            return refuse("redirect", "<> opens a file for writing");
+        }
+        self.add_redirect(&op);
+        self.pos += op.len();
+        Ok(())
+    }
+
+    /// One step of the scan: reads the token at the cursor and advances past it.
+    fn step(&mut self, c: char) -> Check {
+        let next = self.peek(1);
+        match c {
+            '\'' => return self.single_quote(),
+            '"' => return self.double_quote(),
+            '\\' => return self.backslash(),
+            '`' => return refuse("substitution", "backticks run a command"),
+            '$' => return self.dollar(),
+            _ => {}
+        }
+        match c {
+            ' ' | '\t' | '\r' => self.flush_word(),
+            '\n' | ';' | '|' => self.end_segment()?,
+            '&' if next != Some('>') => self.end_segment()?,
+            '(' | ')' => return refuse("subshell", "( ) groups and subshells are not allowed"),
+            // A bare {} is literal in bash (find -exec's placeholder). Any other unquoted brace may expand into words.
+            '{' if next == Some('}') => {
+                self.open_word().value.push_str("{}");
+                self.pos += 2;
+                return Ok(());
+            }
+            '{' | '}' => return refuse("brace", "unquoted { or } is not allowed (brace expansion)"),
+            '>' | '<' | '&' => return self.redirect(c),
+            _ => {
+                let w = self.open_word();
+                if c == '*' || c == '?' || c == '[' {
+                    w.glob = true;
+                }
+                w.value.push(c);
+            }
+        }
+        self.pos += 1;
+        Ok(())
+    }
+}
+
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Reads a command line (`spidair-bash`) into its simple commands. Refuses what a role may not use at all: substitutions,
-/// here-documents, groups, loops, and a text the reader is not sure about.
+/// Splits a command line into simple commands. Refuses constructs that cannot be checked safely.
 pub fn lex(src: &str) -> Result<Vec<Segment>, Refusal> {
-    let script = match spidair_bash::parse(src) {
-        Ok(script) => script,
-        Err(_) if src.trim_end().ends_with(['>', '<']) => return refuse("redirect", "a redirection has no target"),
-        Err(unread) => return refuse("syntax", format!("it holds {unread}")),
-    };
-    let stages = script.pipelines.iter().flat_map(|pipeline| &pipeline.stages);
-    stages.map(segment).collect()
-}
-
-fn segment(stage: &Stage) -> Result<Segment, Refusal> {
-    match stage.kind {
-        Kind::Command => {}
-        Kind::Compound("(") | Kind::Arithmetic => {
-            return refuse("subshell", "( ) groups and subshells are not allowed");
-        }
-        Kind::Compound("{") => return refuse("brace", "a { } group is not allowed"),
-        Kind::Compound(name) => return refuse("program", format!("{name} is not an allowed command")),
-        Kind::Test => return refuse("program", "[[ is not an allowed command"),
+    let mut lexer = Lexer::new(src);
+    while let Some(c) = lexer.peek(0) {
+        lexer.step(c)?;
     }
-    let mut out = Segment::default();
-    for redirect in &stage.redirects {
-        let target = match &redirect.target {
-            Target::Heredoc { .. } | Target::Text(_) => return refuse("heredoc", "heredocs are not allowed"),
-            Target::Closed => Word {
-                value: "-".to_owned(),
-                ..Word::default()
-            },
-            Target::Word(word) => read_word(word)?,
-        };
-        out.redirects.push(Redirect {
-            op: redirect.operator.trim_end_matches('-').to_owned(),
-            target,
-        });
-    }
-    out.words = stage.words.iter().map(read_word).collect::<Result<_, _>>()?;
-    Ok(out)
-}
-
-/// Whether the line can make the value of a variable (see [`Word::made`]). Assignments are refused, so the value of any other one
-/// comes from outside.
-fn is_made(source: &str) -> bool {
-    let inner = source.trim_start_matches(['$', '{']);
-    let end = inner
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(inner.len());
-    let status = matches!(source, "$?" | "$#" | "$$" | "$!" | "${?}" | "${#}");
-    let (name, operator) = inner.split_at(end);
-    let sets_or_runs = operator.starts_with(['@', '=']) || operator.starts_with(":=");
-    // One in the other: `${x:-${_}}`.
-    !status && (name.is_empty() || name == "_" || sets_or_runs || operator.contains('$'))
-}
-
-fn read_word(word: &spidair_bash::Word) -> Result<Word, Refusal> {
-    if !word.substitutions().is_empty() {
-        return refuse("substitution", "$( ), <( ) and backticks run a command");
-    }
-    let mut out = Word::default();
-    for piece in &word.pieces {
-        match piece {
-            Piece::Text { text, quoted } => {
-                out.glob |= !quoted && text.contains(['*', '?', '[']);
-                out.value.push_str(text);
-            }
-            Piece::Variable { source, .. } | Piece::Expansion { source, .. } => {
-                out.expandable = true;
-                out.made |= is_made(source);
-                out.value.push_str(source);
-            }
-            Piece::Array(_) => return refuse("assignment", "an array is not allowed"),
-            Piece::Arithmetic { .. } | Piece::Substitution(_) => {
-                return refuse("substitution", "$(( )) is not allowed");
-            }
-        }
-    }
-    if word.has_brace_list() {
-        return refuse("brace", "an unquoted { is not allowed (brace expansion)");
-    }
-    Ok(out)
+    lexer.end_segment()?;
+    Ok(lexer.segments)
 }
 
 /// A redirect may write only to /tmp/... or /dev/null. Expansions and globs are refused (the target is unknown).
@@ -308,8 +463,6 @@ const GIT_SUBCOMMANDS: &[&str] = &[
 /// one of these is refused.
 const GIT_CONFIG_EXEC: &[&str] = &[
     "command",
-    "cmd",
-    "protocol",
     "program",
     "pager",
     "editor",
@@ -347,62 +500,6 @@ fn check_output_path(value: &str) -> Check {
     Ok(())
 }
 
-/// Long options that name a program git runs, or open an editor whose program the environment names. Git takes a long option
-/// by any beginning that names only it.
-const GIT_EXEC_OPTIONS: &[&str] = &[
-    "--exec",
-    "--upload-pack",
-    "--receive-pack",
-    "--interactive",
-    "--ext-diff",
-    "--textconv",
-];
-
-/// Refuses an option of `git SUB` that runs a program, and an address that names one (`ext::sh -c ...`).
-fn check_git_exec(sub: &str, arg: &str) -> Check {
-    let name = before_eq(arg);
-    let long = name.len() > 2 && GIT_EXEC_OPTIONS.iter().any(|option| option.starts_with(name));
-    // `-x CMD`, `-i`, also in a group.
-    let letters = arg.strip_prefix('-').filter(|letters| !letters.starts_with('-'));
-    let short = sub == "rebase" && letters.is_some_and(|letters| letters.contains(['x', 'i']));
-    if (long && sub != "push") || short {
-        return refuse("git", format!("git {sub} {arg} runs a program"));
-    }
-    if matches!(sub, "fetch" | "push") && arg.contains("::") {
-        return refuse("git", format!("{arg} names a program as the remote"));
-    }
-    Ok(())
-}
-
-/// The options of `git push` a role may use, `=value` aside. Any other is refused: git takes a long option by its first
-/// letters (`--mirr`), and the value of an option not known here (`-o x`) would count as the remote.
-const PUSH_OPTIONS: &[&str] = &[
-    "--set-upstream",
-    "--force",
-    "--force-with-lease",
-    "--force-if-includes",
-    "--dry-run",
-    "--quiet",
-    "--verbose",
-    "--delete",
-    "--atomic",
-    "--porcelain",
-    "--progress",
-    "--no-progress",
-    "--no-verify",
-];
-/// The same as letters (`-fu`).
-const PUSH_LETTERS: &str = "ufnqvd";
-
-fn is_push_option(option: &str) -> bool {
-    if option.starts_with("--") {
-        let name = option.split_once('=').map_or(option, |(name, _)| name);
-        return PUSH_OPTIONS.contains(&name);
-    }
-    let letters = option.strip_prefix('-').unwrap_or_default();
-    !letters.is_empty() && letters.chars().all(|c| PUSH_LETTERS.contains(c))
-}
-
 fn check_push(rest: &[Word]) -> Check {
     let mut positional: Vec<&str> = Vec::new();
     for w in rest {
@@ -414,12 +511,6 @@ fn check_push(rest: &[Word]) -> Check {
             return refuse("push-exec", format!("{v} runs a remote program"));
         }
         if v.starts_with('-') {
-            if !is_push_option(v) {
-                return refuse(
-                    "push-option",
-                    format!("git push {v} is not one of the options a role may use"),
-                );
-            }
             continue;
         }
         if w.glob {
@@ -446,14 +537,7 @@ fn check_refspec(spec: &str) -> Check {
         None => (spec, None),
     };
     let src_name = src.strip_prefix('+').unwrap_or(src);
-    if dst.is_some_and(str::is_empty) {
-        return refuse(
-            "push-main",
-            format!("'{spec}' names no destination, so it can reach main"),
-        );
-    }
-    // `@` is git's short name of HEAD.
-    if dst.is_none() && (src_name == "HEAD" || src_name == "@" || src_name.starts_with("@{")) {
+    if dst.is_none() && src_name == "HEAD" {
         return refuse(
             "push-head",
             "git push origin HEAD can reach main: name the branch, e.g. git push origin HEAD:<branch>",
@@ -529,13 +613,9 @@ fn check_git(args: &[Word]) -> Check {
         if w.expandable {
             return refuse("git", "git arguments must be literal: $ is not expanded here");
         }
-        check_git_exec(sub, &w.value)?;
         if w.value == "--output" {
             check_output_path(rest.get(j + 1).map_or("", |next| next.value.as_str()))?;
-        } else if let Some((name, path)) = w.value.split_once('=')
-            && name.starts_with("--")
-            && "--output".starts_with(name)
-        {
+        } else if let Some(path) = w.value.strip_prefix("--output=") {
             check_output_path(path)?;
         }
     }
@@ -569,9 +649,6 @@ fn check_cargo(args: &[Word]) -> Check {
         if w.value == "--config" || w.value.starts_with("--config=") {
             return refuse("cargo", "--config can run a program");
         }
-        if w.value == "--fix" {
-            return refuse("cargo", "--fix edits files: delegate it to a worker");
-        }
     }
     Ok(())
 }
@@ -587,27 +664,14 @@ const NODE_TEST_OPTIONS: &[&str] = &[
     "--test-reporter",
 ];
 
-/// The reporters node has itself; another name is a module that it loads.
-const NODE_REPORTERS: &[&str] = &["spec", "tap", "dot", "junit", "lcov"];
-
 fn check_node_test(args: &[Word]) -> Check {
-    for (at, w) in args.iter().enumerate() {
+    for w in args {
         if !w.value.starts_with('-') {
             continue;
         }
         let name = before_eq(&w.value);
         if !NODE_TEST_OPTIONS.contains(&name) {
             return refuse("node-test", format!("node --test option {name} is not allowed"));
-        }
-        if name == "--test-reporter" {
-            let next = || args.get(at + 1).map_or("", |next| next.value.as_str());
-            let reporter = w.value.split_once('=').map_or_else(next, |(_, value)| value);
-            if !NODE_REPORTERS.contains(&reporter) {
-                return refuse(
-                    "node-test",
-                    format!("the reporter {reporter} is a module that node would load"),
-                );
-            }
         }
     }
     Ok(())
@@ -730,14 +794,7 @@ fn check_segment(seg: &Segment) -> Check {
     if seg.words.is_empty() {
         return refuse("program", "a redirection without a command");
     }
-    check_argv(&seg.words)?;
-    match seg.words.iter().find(|w| w.made) {
-        Some(w) => refuse(
-            "expansion",
-            format!("{} is made by the shell at run time: write the value", w.value),
-        ),
-        None => Ok(()),
-    }
+    check_argv(&seg.words)
 }
 
 fn check_command(command: &str) -> Check {

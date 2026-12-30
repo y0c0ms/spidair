@@ -11,7 +11,7 @@ use spidair_types::UserMessage;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -26,7 +26,7 @@ use spidair_tui::panel::side::agents::AgentsView;
 use spidair_tui::panel::side::files::FilesView;
 use spidair_tui::panel::side::icons::{self, ViewIcon};
 use spidair_tui::prompt_frame::icons::IconMode;
-use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, ImageContent, Message, ToolResultMessage};
+use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
 
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 30;
@@ -250,10 +250,7 @@ fn a_diagram_rendered_for_the_first_time_opens_the_diagrams_tab() {
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     let header = rows(&draw(&mut app))[0].clone();
-    assert!(
-        header.contains("Diagra") || header.contains("D…"),
-        "the Diagrams tab is current in the header: {header:?}"
-    );
+    assert!(header.contains("Diagra"), "{header:?}");
 }
 
 #[test]
@@ -294,23 +291,15 @@ fn alt_digits_pick_a_view_and_alt_arrows_stay_the_editors() {
     alt(&mut app, '4');
     assert_eq!(app.side().current_id(), Some("git"), "alt+4 is Git");
     alt(&mut app, '5');
-    assert_eq!(app.side().current_id(), Some("todo"), "alt+5 is Todo");
+    assert_eq!(app.side().current_id(), Some("notes"), "alt+5 is Notes");
+    alt(&mut app, '6');
+    assert_eq!(app.side().current_id(), Some("todo"), "alt+6 is Todo");
     // Alt+Left/Right are the editor's word movement (the operator's daily keys), not a tab step.
     key(&mut app, KeyCode::Right, KeyModifiers::ALT);
     draw(&mut app);
     assert_eq!(app.side().current_id(), Some("todo"), "alt+right leaves the tab alone");
     key(&mut app, KeyCode::Left, KeyModifiers::ALT);
     assert_eq!(app.side().current_id(), Some("todo"), "alt+left too");
-
-    // With the keys back in the prompt, alt+left moves the cursor a word back.
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    assert!(!app.side().focused());
-    for c in "aa bb".chars() {
-        key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
-    }
-    key(&mut app, KeyCode::Left, KeyModifiers::ALT);
-    key(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
-    assert_eq!(app.editor_mut().text(), "aa Xbb");
 }
 
 /// The divider is the panel's left edge: it stays in one column whichever tab is on show, so cycling the tabs does not
@@ -328,7 +317,7 @@ fn the_divider_is_in_the_same_column_on_every_tab_at_120_columns() {
             term.backend().buffer().clone()
         };
         let x = (0..120)
-            .find(|&x| buf[(x, 1)].symbol() == "┃")
+            .find(|&x| buf[(x, 1)].symbol() == "║")
             .expect("the divider is drawn");
         columns.push((digit, app.side().current_id(), x));
     }
@@ -371,7 +360,7 @@ fn a_divider_press_and_drag_resize_the_panel_and_the_release_reports_the_width()
     // The divider is a double line in its left column, the right column is blank.
     assert_eq!(
         (buf[(73, 1)].symbol(), buf[(74, 1)].symbol()),
-        ("┃", " "),
+        ("║", " "),
         "the divider moved to the new column"
     );
 }
@@ -385,14 +374,14 @@ fn a_divider_drag_draws_the_divider_lit_until_the_release() {
     let accent = Theme::default().color(spidair_tui::theme::Token::Accent);
     // Row 5 is the body: only the divider's double line (its left column) is drawn in the accent there.
     let lit: Vec<u16> = (0..WIDTH)
-        .filter(|&x| buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)
+        .filter(|&x| buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)
         .collect();
     assert_eq!(lit.len(), 1, "the double line is lit while the drag runs: {lit:?}");
     assert_eq!(buf[(lit[0] + 1, 5)].fg, accent, "the blank right column is lit too");
     release(&mut app, DIVIDER_X, 3);
     let buf = draw(&mut app);
     assert!(
-        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)),
+        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)),
         "the divider is plain again after the release"
     );
 }
@@ -475,7 +464,11 @@ fn a_click_on_a_files_row_gives_the_column_the_keys() {
         before,
         "j moved the Files selection: the key went to the column, not the prompt"
     );
-    assert_eq!(app.editor_mut().text(), "", "nothing was typed into the prompt");
+    assert!(
+        !prompt_top(&after).contains('j'),
+        "nothing was typed into the prompt: {}",
+        prompt_top(&after)
+    );
 }
 
 /// The divider is grabbable from the column left of it too (a one-cell target is a cell nobody hits on the first try),
@@ -530,16 +523,6 @@ fn a_drag_over_the_body_selects_text_and_does_not_select_a_row() {
     assert!(!queued_copy(&mut app).is_empty(), "the dragged text was copied");
 }
 
-/// Ticks the app until the Files tab's scan, which runs on a thread, has landed.
-fn git_answers(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while app.side().view::<FilesView>().is_some_and(FilesView::is_scanning) {
-        assert!(Instant::now() < deadline, "git answered in time");
-        std::thread::sleep(Duration::from_millis(5));
-        app.tick(Instant::now());
-    }
-}
-
 #[test]
 fn a_changed_file_after_a_run_marks_the_files_tab_until_it_is_visited() {
     let repo = Repo::new();
@@ -547,7 +530,6 @@ fn a_changed_file_after_a_run_marks_the_files_tab_until_it_is_visited() {
     // The change comes after the baseline of the session start.
     fs::write(repo.path().join("a.txt"), "two\n").expect("edit a.txt");
     app.handle_agent(&AgentEvent::AgentEnd { messages: vec![] }, Instant::now());
-    git_answers(&mut app);
     assert_eq!(app.side().view::<FilesView>().map(FilesView::count), Some(1));
     assert!(
         app.side().is_unseen("files"),
@@ -568,7 +550,7 @@ fn low_motion_switches_at_once_with_nothing_left_to_animate() {
     assert!(header.contains("Diagra"), "{header:?}");
     let body: Vec<String> = rows(&draw(&mut app));
     assert!(
-        body.iter().any(|r| r.contains("no diagrams yet")),
+        body.iter().any(|r| r.contains("no diagrams yet · a mermai")),
         "the new view is drawn whole, not sliding in: {body:#?}"
     );
     assert!(app.side().next_deadline(Instant::now()).is_none(), "nothing moves");
@@ -577,30 +559,14 @@ fn low_motion_switches_at_once_with_nothing_left_to_animate() {
 #[test]
 fn motion_on_slides_a_switch_and_asks_for_frames_until_it_ends() {
     let mut app = App::new(Theme::default());
-    // A finished run: a running one pulses a dot, which asks for frames of its own.
     app.handle_ui(
-        UiRequest::SetRuns(vec![run("scout", "map the crate", RunStatus::Done)]),
+        UiRequest::SetRuns(vec![run("scout", "map the crate", RunStatus::Running)]),
         Instant::now(),
     );
     leave_welcome(&mut app);
     draw(&mut app);
     alt(&mut app, '2');
-    let sliding = draw(&mut app);
     assert!(app.side().next_deadline(Instant::now()).is_some(), "the switch slides");
-
-    // Past the end of the slide the view is at rest and nothing asks for a frame.
-    let later = Instant::now() + Duration::from_millis(250);
-    app.tick(later);
-    let rest = draw(&mut app);
-    let text_column = |buf: &Buffer| {
-        let y = row_of(buf, "no diag").expect("the empty Diagrams view");
-        col_of(buf, y, "no diag")
-    };
-    assert!(
-        text_column(&sliding) > text_column(&rest),
-        "the new view comes in from the right"
-    );
-    assert!(app.side().next_deadline(later).is_none(), "the slide has ended");
 }
 
 /// The side column's first column on the test screen, as the app drew it (`App::draw` passes the panel's own ceiling
@@ -705,7 +671,7 @@ fn the_run_panel_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "┃",
+                "║",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }
@@ -721,7 +687,7 @@ fn draw_until(app: &mut App, text: &str) -> Buffer {
         if rows(&buf).iter().any(|r| r.contains(text)) {
             return buf;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     panic!("the screen never showed {text:?}");
 }
@@ -741,7 +707,6 @@ fn the_files_view_re_derives_its_rect_when_the_side_width_changes() {
         app.handle_agent(&AgentEvent::AgentEnd { messages: vec![] }, Instant::now());
         draw(&mut app);
         alt(&mut app, '3');
-        git_answers(&mut app);
         let before = draw_until(&mut app, "a.txt");
         let side_before = column_x(&app);
         let row = row_of(&before, "a.txt").expect("the file's row is drawn");
@@ -789,7 +754,7 @@ fn the_files_view_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "┃",
+                "║",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }
@@ -804,22 +769,52 @@ fn run_command(app: &mut App, text: &str) {
     key(app, KeyCode::Enter, KeyModifiers::NONE);
 }
 
+/// The left border column of a centred overlay: the leftmost `╭` above the prompt frame.
+fn overlay_left(buf: &Buffer) -> u16 {
+    let frame = frame_top(buf);
+    (1..WIDTH)
+        .find(|&x| (0..frame).any(|y| buf[(x, y)].symbol() == "╭"))
+        .expect("the overlay's frame is drawn")
+}
+
 #[test]
-fn settings_is_a_column_tab_at_every_width_and_not_an_overlay() {
+fn an_open_overlay_is_the_screens_and_the_column_steps_aside_at_every_width() {
     for steps in [0i8, 3, -1] {
         let mut app = two_runs();
         draw(&mut app);
         resize_by_keys(&mut app, steps);
-        draw(&mut app);
-        // `/settings` shows the Settings side tab in the column: no centred overlay, and the tab is the current one.
-        run_command(&mut app, "/settings");
-        assert!(!app.overlay_open(), "/settings is a side tab (steps {steps})");
-        assert_eq!(app.side().current_id(), Some("settings"), "steps {steps}");
-        let buf = draw(&mut app);
-        let glyph = icons::glyph(ViewIcon::Settings, IconMode::Unicode);
+        let wide = draw(&mut app);
         assert!(
-            rows(&buf)[0].contains(glyph),
-            "the column's header carries the Settings tab's icon (steps {steps})"
+            rows(&wide)[0].contains("Agents"),
+            "the column is drawn before the overlay (steps {steps})"
+        );
+        let side = column_x(&app);
+        assert_eq!(side, WIDTH - app.side().width(WIDTH, 60));
+        let row = row_of(&wide, "└──").expect("the builder's row");
+        let offset = col_of(&wide, row, "└──").saturating_sub(side);
+        // `/settings` opens the centred overlay: the column steps aside so nothing of it can be squeezed by the panel
+        // behind it, and the overlay is the screen's rect, not the body's minus a column.
+        run_command(&mut app, "/settings");
+        assert!(app.overlay_open(), "the settings overlay is open (steps {steps})");
+        let buf = draw(&mut app);
+        assert!(
+            !rows(&buf)[0].contains("Agents"),
+            "the column stepped aside for the overlay (steps {steps})"
+        );
+        assert_eq!(
+            overlay_left(&buf),
+            10,
+            "the overlay keeps the screen's own rect whatever the column's width was (steps {steps})"
+        );
+        // Closing it brings the column back at the width it has, with its view laid out for it.
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.overlay_open(), "esc closes the overlay");
+        let after = draw(&mut app);
+        let row_after = row_of(&after, "└──").expect("the builder's row is back");
+        assert_eq!(
+            col_of(&after, row_after, "└──").saturating_sub(column_x(&app)),
+            offset,
+            "the run panel is laid out for the column's width after the overlay (steps {steps})"
         );
     }
 }
@@ -833,39 +828,15 @@ fn diagrams_images_get_the_terminal_caps_without_a_browser_feed() {
             kitty: true,
             sixel: false,
             color: true,
-            truecolor: true,
         })
         .with_panel_settings(settings);
-    app.tick(Instant::now());
+    app.detect_terminal();
     let (mode, caps) = app.diagrams().expect("the diagrams view").images();
     assert_eq!(mode, ImageMode::Auto);
     assert!(
         caps.kitty,
         "the images of a terminal with kitty graphics are drawn, not listed as text"
     );
-
-    // An image that arrives gives the view the caps again: forget them first, so only that can bring them back.
-    app.diagrams_mut()
-        .expect("the diagrams view")
-        .set_images(ImageMode::Auto, Caps::default());
-    let image = ContentBlock::Image(ImageContent {
-        data: "AAAA".into(),
-        mime_type: "image/png".into(),
-    });
-    app.handle_agent(
-        &AgentEvent::MessageEnd {
-            message: Box::new(Message::ToolResult(ToolResultMessage {
-                tool_call_id: "call-1".into(),
-                tool_name: "read".into(),
-                content: vec![image],
-                ..ToolResultMessage::default()
-            })),
-        },
-        Instant::now(),
-    );
-    app.tick(Instant::now());
-    let (_, caps) = app.diagrams().expect("the diagrams view").images();
-    assert!(caps.kitty, "the image's arrival gave the view the terminal's caps");
 }
 
 /// A conversation is open: the welcome screen's alt+1 to alt+3 are the side tabs' keys again (they resume sessions on

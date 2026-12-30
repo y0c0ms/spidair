@@ -82,10 +82,10 @@ fn draw(app: &mut App) -> Buffer {
     term.backend().buffer().clone()
 }
 
-/// The column of the run panel's border: the column with the most `┃` cells (the divider's double line).
+/// The column of the run panel's border: the column with the most `║` cells (the divider's double line).
 fn border_column(buf: &Buffer) -> u16 {
     let area = buf.area;
-    let count = |x: u16| (area.y..area.bottom()).filter(|&y| buf[(x, y)].symbol() == "┃").count();
+    let count = |x: u16| (area.y..area.bottom()).filter(|&y| buf[(x, y)].symbol() == "║").count();
     // The divider is a double line in its left column, the right column is blank: the panel's border is the left one.
     let most = (area.x..area.right()).map(count).max().unwrap_or(0);
     (area.x..area.right())
@@ -219,17 +219,6 @@ fn width_changes_are_handed_to_the_save_hook() {
     release(&mut app, 60, 5, now);
     alt(&mut app, '>', now);
     assert_eq!(*saved.lock().expect("lock"), vec![39, 43]);
-}
-
-#[test]
-fn alt_minus_and_equals_are_handed_to_the_save_hook_like_the_angle_keys() {
-    let now = Instant::now();
-    let (saved, save) = recorder();
-    let mut app = app_with_panel(now).with_rail_width(28, save);
-    draw(&mut app);
-    alt(&mut app, '=', now);
-    alt(&mut app, '-', now);
-    assert_eq!(*saved.lock().expect("lock"), vec![32, 28]);
 }
 
 #[test]

@@ -71,8 +71,6 @@ pub(crate) struct PreviousRequest {
     pub(crate) session: Option<String>,
     /// The model's API (`model.api`).
     pub(crate) api: String,
-    /// The model's provider: each one has its own cache, also of a model that others serve under the same id.
-    pub(crate) provider: String,
     /// The model id.
     pub(crate) model: String,
     pub(crate) fingerprint: Fingerprint,

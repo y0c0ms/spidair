@@ -2,15 +2,14 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize as _, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use spidair_types::ids::parse_iso_timestamp;
 use spidair_types::{
-    BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, StopReason, SystemMessage, Usage,
-    UserContent, replace_block,
+    BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, SystemMessage, UserContent,
 };
 
-use crate::entry::{Entry, RepairEntry};
+use crate::entry::Entry;
 
 /// The model of the active path: the last model change or assistant message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,74 +34,33 @@ pub struct Context {
     pub model: Option<ModelRef>,
 }
 
-/// What the active path of a session did after its last assistant message: whether the request effort that message was sent
-/// with still holds for the next request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AfterReply {
-    /// A compaction rewrote the conversation: nothing of it is cached.
-    pub compacted: bool,
-    /// The thinking level was changed: the next request sends the new one.
-    pub level_changed: bool,
-}
-
 /// Unix ms of an ISO entry timestamp (0 when it does not parse).
 pub(crate) fn iso_ms(ts: &str) -> u64 {
     parse_iso_timestamp(ts).unwrap_or(0)
 }
 
 /// A message entry as stored, with `null` content repaired like Pi does for hand-edited files.
-/// A field that is missing is filled in too: Pi sends such messages as they are, and one that does not parse here would
-/// never reach the model (a session of 176 messages of `role` and `content` alone resumed with no history at all).
-/// `at` is the entry's own time.
-pub(crate) fn stored_message(message: &Message, at: u64) -> Message {
+fn stored_message(message: &Message) -> Message {
     let Message::Other(v) = message else {
         return message.clone();
     };
-    let role = v.get("role").and_then(Value::as_str);
-    let empty = match role {
+    let empty = match v.get("role").and_then(Value::as_str) {
         Some("system") => Value::String(String::new()),
         Some("user" | "assistant" | "toolResult") => Value::Array(Vec::new()),
         _ => return message.clone(),
     };
-    let Value::Object(mut fixed) = v.clone() else {
+    if v.get("content").is_some_and(|c| !c.is_null()) {
         return message.clone();
-    };
-    if fixed.get("content").is_none_or(Value::is_null) {
-        fixed.insert("content".into(), empty);
     }
-    if !fixed.get("timestamp").is_some_and(Value::is_u64) {
-        fixed.insert("timestamp".into(), at.into());
-    }
-    let named: &[&str] = match role {
-        Some("assistant") => &["api", "provider", "model"],
-        // Not `toolCallId`: without it the result answers no call.
-        Some("toolResult") => &["toolName"],
-        _ => &[],
-    };
-    for key in named {
-        if !fixed.get(*key).is_some_and(Value::is_string) {
-            fixed.insert((*key).into(), "".into());
-        }
-    }
-    if role == Some("assistant") {
-        // A reason a newer Pi wrote, or none: the answer is still the answer.
-        let known = fixed
-            .get("stopReason")
-            .is_some_and(|r| StopReason::deserialize(r).is_ok());
-        if !known {
-            fixed.insert("stopReason".into(), "stop".into());
-        }
-        if fixed.get("usage").is_some_and(|u| Usage::deserialize(u).is_err()) {
-            fixed.remove("usage");
-        }
-    }
-    serde_json::from_value(Value::Object(fixed)).unwrap_or_else(|_| message.clone())
+    let mut fixed = v.clone();
+    fixed["content"] = empty;
+    serde_json::from_value(fixed).unwrap_or_else(|_| message.clone())
 }
 
 /// The messages one entry contributes (Pi's `sessionEntryToContextMessages`).
 pub(crate) fn entry_messages(entry: &Entry) -> Vec<Message> {
     match entry {
-        Entry::Message(e) => vec![stored_message(&e.message, iso_ms(&e.timestamp))],
+        Entry::Message(e) => vec![stored_message(&e.message)],
         Entry::CustomMessage(e) => vec![Message::Custom(CustomMessage {
             custom_type: e.custom_type.clone(),
             content: e.content.clone().unwrap_or(UserContent::Blocks(Vec::new())),
@@ -197,16 +155,6 @@ pub fn messages_of_path(path: &[Entry]) -> Vec<Message> {
 }
 
 pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
-    project_sourced(entries)
-        .into_iter()
-        .map(|(_, _, message)| message)
-        .collect()
-}
-
-/// The context of `entries`, each message with the id of its entry and its index among that entry's messages. A
-/// `context_edit` replaces the messages of its target, then a `repair` replaces the block it names in the target's
-/// message (the one a repaired request was built from: see `spidair_types::repair`).
-pub(crate) fn project_sourced<'a>(entries: &[&'a Entry]) -> Vec<(&'a str, usize, Message)> {
     let edits: HashMap<&str, Option<&Value>> = entries
         .iter()
         .filter_map(|e| match e {
@@ -214,28 +162,16 @@ pub(crate) fn project_sourced<'a>(entries: &[&'a Entry]) -> Vec<(&'a str, usize,
             _ => None,
         })
         .collect();
-    let mut repairs: HashMap<&str, Vec<&RepairEntry>> = HashMap::new();
-    for entry in entries {
-        if let Entry::Repair(r) = entry {
-            repairs.entry(r.target_id.as_str()).or_default().push(r);
-        }
-    }
     let mut out = Vec::new();
-    for (i, &entry) in entries.iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate() {
         if i > 0 && matches!(entry, Entry::Compaction(_)) {
             continue;
         }
-        let mut messages = entry_messages(entry);
-        if let Some(replacement) = edits.get(entry.id()) {
-            messages = apply_edit(messages, *replacement);
+        let messages = entry_messages(entry);
+        match edits.get(entry.id()) {
+            Some(rep) => out.extend(apply_edit(messages, *rep)),
+            None => out.extend(messages),
         }
-        if let (Some(list), Some(first)) = (repairs.get(entry.id()), messages.first_mut()) {
-            for repair in list {
-                replace_block(first, repair.block, repair.replacement.clone());
-            }
-        }
-        let id = entry.id();
-        out.extend(messages.into_iter().enumerate().map(|(at, message)| (id, at, message)));
     }
     out
 }

@@ -1,8 +1,8 @@
 //! [`ShellHooks`]: the configured commands, run at the agent's tool and lifecycle points.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -11,7 +11,7 @@ use spidair_types::{ContentBlock, ToolOutput, Usage};
 
 use crate::config::{Group, HookCommand, HooksConfig};
 use crate::process;
-use crate::reply::{self, Problem, Reply};
+use crate::reply::{self, Reply};
 
 /// Receives the problems that do not stop a turn: a hook that fails, times out or prints bad output.
 pub type Notifier = Arc<dyn Fn(String) + Send + Sync>;
@@ -54,9 +54,8 @@ impl Event {
         }
     }
 
-    /// Events a hook can refuse: a blocking hook ends the list (the hooks after it do not run), and a hook whose answer cannot
-    /// be read refuses.
-    fn refusable(self) -> bool {
+    /// Events where a blocking hook ends the list: the hooks after it do not run.
+    fn halts(self) -> bool {
         matches!(self, Self::PreToolUse | Self::UserPromptSubmit)
     }
 }
@@ -65,19 +64,14 @@ impl Event {
 /// a no-op: nothing is spawned.
 pub struct ShellHooks {
     config: HooksConfig,
-    cwd: RwLock<PathBuf>,
-    session_id: RwLock<String>,
+    cwd: PathBuf,
+    session_id: String,
     notifier: Notifier,
     /// Set by a `continue: false` at a tool event: the run ends before its next request.
     stop: Mutex<Option<String>>,
-    /// The call id, tool and input of the latest calls that have a `PostToolUse` hook, oldest first: the result comes
-    /// without the arguments, and calls of one tool run at the same time.
-    inputs: Mutex<VecDeque<(String, String, Value)>>,
+    /// The last `PreToolUse` input per tool name, for `PostToolUse` (the tool hook gets no arguments).
+    inputs: Mutex<HashMap<String, Value>>,
 }
-
-/// The inputs kept for `PostToolUse`: enough for the calls of a turn and the background jobs that outlive it. The oldest go
-/// first, and a result without its input gets `null`.
-const KEPT_INPUTS: usize = 1024;
 
 impl ShellHooks {
     /// Hooks from `config`, run with `cwd` as their working directory and `session_id` in their input.
@@ -89,26 +83,12 @@ impl ShellHooks {
     ) -> Self {
         Self {
             config,
-            cwd: RwLock::new(cwd.into()),
-            session_id: RwLock::new(session_id.into()),
+            cwd: cwd.into(),
+            session_id: session_id.into(),
             notifier,
             stop: Mutex::new(None),
-            inputs: Mutex::new(VecDeque::new()),
+            inputs: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Another session is in place: the hooks' input names it from the next event on.
-    pub fn set_session_id(&self, id: impl Into<String>) {
-        *self.session_id.write().unwrap_or_else(PoisonError::into_inner) = id.into();
-    }
-
-    /// Moves the hooks to `cwd`: the commands run there from the next event on, and their input names it.
-    pub fn set_cwd(&self, cwd: impl Into<PathBuf>) {
-        *self.cwd.write().unwrap_or_else(PoisonError::into_inner) = cwd.into();
-    }
-
-    fn cwd(&self) -> PathBuf {
-        self.cwd.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Runs the `SessionStart` hooks. The app layer calls it when the session starts (the same as
@@ -124,13 +104,12 @@ impl ShellHooks {
     }
 
     /// Runs the commands of `event` (those whose matcher selects `tool`) with `fields` added to the input. Returns
-    /// the replies in order; an event that can be refused stops at its first refusing reply.
+    /// the replies in order; a halting event stops at its first blocking reply.
     fn fire(&self, event: Event, tool: Option<&str>, fields: Value) -> Vec<Reply> {
         let mut input = Map::new();
-        let session_id = self.session_id.read().unwrap_or_else(PoisonError::into_inner).clone();
-        input.insert("session_id".to_owned(), json!(session_id));
+        input.insert("session_id".to_owned(), json!(self.session_id));
         input.insert("transcript_path".to_owned(), json!(""));
-        input.insert("cwd".to_owned(), json!(self.cwd().display().to_string()));
+        input.insert("cwd".to_owned(), json!(self.cwd.display().to_string()));
         input.insert("hook_event_name".to_owned(), json!(event.name()));
         if let Value::Object(fields) = fields {
             input.extend(fields);
@@ -144,7 +123,7 @@ impl ShellHooks {
         let mut replies = Vec::new();
         for hook in hooks {
             let reply = self.run_one(event, hook, &bytes);
-            let halt = event.refusable() && reply.refuses();
+            let halt = event.halts() && (reply.block.is_some() || reply.stop.is_some());
             replies.push(reply);
             if halt {
                 break;
@@ -153,38 +132,31 @@ impl ShellHooks {
         replies
     }
 
-    /// Runs one command. A problem is reported; when the hook's answer is not known because of it, the reply refuses an event
-    /// that can be refused.
+    /// Runs one command; a problem is reported and yields an empty reply.
     fn run_one(&self, event: Event, hook: &HookCommand, input: &[u8]) -> Reply {
         if hook.kind != "command" {
             self.report(event, &format!("type \"{}\" is not supported; skipped", hook.kind));
             return Reply::default();
         }
-        if hook.command.trim().is_empty() {
-            self.report(event, "a hook has no \"command\"; skipped");
+        let timeout = Duration::from_secs(hook.timeout.max(1));
+        let done = match process::run(&hook.command, &self.cwd, input, timeout) {
+            Ok(done) => done,
+            Err(e) => {
+                self.report(event, &format!("could not start: {e}"));
+                return Reply::default();
+            }
+        };
+        if done.timed_out {
+            self.report(
+                event,
+                &format!("timed out after {} s and was killed", timeout.as_secs()),
+            );
             return Reply::default();
         }
-        let timeout = Duration::from_secs(hook.timeout.max(1));
-        let reply = match process::run(&hook.command, &self.cwd(), input, timeout) {
-            Ok(done) => reply::read(&done, timeout),
-            Err(e) => Err(Problem::Unreadable(format!("could not start: {e}"))),
-        };
-        let (problem, unreadable) = match reply {
-            Ok(reply) => return reply,
-            Err(Problem::Failed(problem)) => (problem, false),
-            Err(Problem::Unreadable(problem)) => (problem, true),
-        };
-        self.report(event, &problem);
-        let block = (unreadable && event.refusable()).then(|| {
-            format!(
-                "refused: the answer of a {} hook could not be read ({problem})",
-                event.name()
-            )
-        });
-        Reply {
-            block,
-            ..Reply::default()
-        }
+        reply::read(&done).unwrap_or_else(|problem| {
+            self.report(event, &problem);
+            Reply::default()
+        })
     }
 
     fn report(&self, event: Event, problem: &str) {
@@ -210,20 +182,9 @@ impl ShellHooks {
     }
 }
 
-impl ShellHooks {
-    /// The `PreToolUse` hooks of the call `call` (empty when the caller names none), whose input is kept for its result.
-    fn check(&self, call: &str, tool: &str, args: &Value) -> Result<(), String> {
-        let answered = Event::PostToolUse
-            .groups(&self.config)
-            .iter()
-            .any(|g| g.selects(Some(tool)));
-        if answered {
-            let mut inputs = locked(&self.inputs);
-            if inputs.len() == KEPT_INPUTS {
-                inputs.pop_front();
-            }
-            inputs.push_back((call.to_owned(), tool.to_owned(), args.clone()));
-        }
+impl ToolHook for ShellHooks {
+    fn before(&self, tool: &str, args: &Value) -> Result<(), String> {
+        locked(&self.inputs).insert(tool.to_owned(), args.clone());
         let replies = self.fire(
             Event::PreToolUse,
             Some(tool),
@@ -232,14 +193,8 @@ impl ShellHooks {
         self.refusal(replies).map_or(Ok(()), Err)
     }
 
-    /// The `PostToolUse` hooks of a result of the call `call`, with that call's input. The tool is compared too: a tool that
-    /// runs another one (`use_tool`) asks about both under one id.
-    fn answer(&self, call: &str, tool: &str, mut out: ToolOutput) -> ToolOutput {
-        let input = locked(&self.inputs)
-            .iter()
-            .rev()
-            .find(|(id, name, _)| id == call && name == tool)
-            .map_or(Value::Null, |(_, _, input)| input.clone());
+    fn after(&self, tool: &str, mut out: ToolOutput) -> ToolOutput {
+        let input = locked(&self.inputs).get(tool).cloned().unwrap_or(Value::Null);
         let response = serde_json::to_value(&out).unwrap_or(Value::Null);
         let fields = json!({"tool_name": tool, "tool_input": input, "tool_response": response});
         for reply in self.fire(Event::PostToolUse, Some(tool), fields) {
@@ -254,24 +209,6 @@ impl ShellHooks {
             }
         }
         out
-    }
-}
-
-impl ToolHook for ShellHooks {
-    fn before(&self, tool: &str, args: &Value) -> Result<(), String> {
-        self.check("", tool, args)
-    }
-
-    fn before_call(&self, tool_call_id: &str, tool: &str, args: &Value) -> Result<(), String> {
-        self.check(tool_call_id, tool, args)
-    }
-
-    fn after(&self, tool: &str, out: ToolOutput) -> ToolOutput {
-        self.answer("", tool, out)
-    }
-
-    fn after_result(&self, tool_call_id: &str, tool: &str, out: ToolOutput) -> ToolOutput {
-        self.answer(tool_call_id, tool, out)
     }
 }
 

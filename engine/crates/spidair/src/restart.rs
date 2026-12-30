@@ -14,8 +14,8 @@
 //!   them;
 //! - the hand-over: the request waits for the end of the turn (the tool's result is saved first), then the session is
 //!   flushed and the UI thread restores the terminal and `exec`s the candidate with this session, the same arguments
-//!   and the restart variables ([`restart_env`]). Windows has no `exec`: the engine writes the hand-over to its
-//!   launcher's file and exits, and the launcher starts the candidate on the same console (see `launcher`);
+//!   and the restart variables ([`restart_env`]). Windows has no `exec`; there the candidate runs as a child and the
+//!   old engine is a thin parent (see `spidair_tui::app::term::Term::hand_over`);
 //! - the new engine: [`after_restart`] writes the `engine_restart` session entry, shows the line and, when the agent
 //!   asked, starts the continuation run with the reason.
 //!
@@ -27,41 +27,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spidair_agent::{Agent, JobInfo, JobStatus};
 use spidair_approve::Approver;
 use spidair_ext::registry::NOTE_RESTART;
-use spidair_plan::PlanMode;
-use spidair_session::{Entry, Session};
+use spidair_session::Entry;
 use spidair_subagents::model::RunNode;
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::{Handover, UiRequest};
 use spidair_tui::widgets::Level;
-use spidair_types::{BoxFuture, Message, Result, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
+use spidair_types::{BoxFuture, Result, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
 
 use crate::args::Args;
 use crate::compact_host::{SharedSession, lock};
 use crate::ext_host::ExtHost;
 use crate::ext_screen::Ext;
-use crate::interactive::user_shell::UserShell;
-use crate::interactive::waiting::{TICK, seconds};
 
 mod argv;
-mod cancel;
 mod preflight;
-#[cfg(test)]
-mod race;
-mod unsent;
 
-pub(crate) use self::argv::{folder_at_start, plan_at_start};
 use self::argv::{launch_args, restart_env, resume_args};
-use self::cancel::{cancel, still_valid};
 pub(crate) use self::preflight::preflight_startup;
 use self::preflight::{candidate, preflight};
-pub(crate) use self::unsent::offer_unsent;
 
 /// Name of the tool the model calls, and of the standard bundle that carries it.
 pub(crate) const TOOL_NAME: &str = "restart_engine";
@@ -78,17 +66,8 @@ const CARRIED_FROM: &str = "from";
 /// How long the candidate may take to answer the preflight. It loads a large session and a provider, so it is not
 /// short; a hung or interactive candidate is refused at the deadline and the old engine keeps running.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
-/// How long the old engine waits, before the hand-over, for the jobs and the run it cancels to stop (see [`hand_over`]).
-/// Each wait is bounded: a job that does not stop in time does not hold the restart, the hand-over goes on.
-const HALT_GRACE: Duration = Duration::from_secs(5);
-/// How long the hand-over waits for the agent's event subscribers to pull the events emitted so far.
-const FLUSH_WAIT: Duration = Duration::from_secs(5);
-/// The prefix of the variables a hand-over sets for its candidate: `SPIDAIR_RESTARTED` and the `SPIDAIR_RESTART_*` ones.
-const RESTART_ENV_PREFIX: &str = "SPIDAIR_RESTART";
 /// The binary this process was started from, remembered once at startup (see [`remember_exe`]).
 static ORIGINAL: OnceLock<Option<Original>> = OnceLock::new();
-/// The restart variables this process was started with, taken out of its environment at start (see [`take_start_env`]).
-static START_ENV: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
 
 /// The binary this process was started from and the file identity it had then.
 struct Original {
@@ -144,27 +123,6 @@ fn original_exe() -> std::result::Result<(&'static Path, Stamp), String> {
     }
 }
 
-/// Takes the restart variables out of this process's environment, once, at its start, before any thread exists and before
-/// any child is spawned. This engine reads them from here (see [`start_value`]); no child of it (a bash command, a subagent,
-/// an external provider, a spidair started from the agent's shell) inherits them, so none of those can take itself for the
-/// restart this engine came from (#72). A restart's engine also tells the subagents it is one.
-pub(crate) fn take_start_env() {
-    START_ENV.get_or_init(|| spidair_proctree::take_env_prefix(RESTART_ENV_PREFIX));
-    if report().is_some() {
-        spidair_subagents::settings::mark_restarted();
-    }
-}
-
-/// The value of the restart variable `key` this process was started with (see [`take_start_env`]); `None` when it was not
-/// given one, and always `None` in a process that did not take them (a test).
-pub(crate) fn start_value(key: &str) -> Option<String> {
-    START_ENV
-        .get()?
-        .iter()
-        .find(|(name, _)| name.to_str() == Some(key))
-        .and_then(|(_, value)| value.to_str().map(str::to_owned))
-}
-
 /// The line the preflight child prints: `spidair` and the build's version string (see `build_identity`).
 pub(crate) fn version_line() -> String {
     format!("spidair {}", crate::build_identity::version_string())
@@ -183,11 +141,8 @@ pub(crate) enum Who {
 /// hand-over happens then.
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
-    /// The candidate the preflight accepted, and the file it was then: another build may have replaced it since.
+    /// The candidate the preflight accepted.
     candidate: PathBuf,
-    stamp: Stamp,
-    /// The restart may stop running work.
-    force: bool,
     meta: Meta,
     /// What the preflight resumed: the hand-over cancels the restart when the live engine has moved since.
     resumed: Resumed,
@@ -200,9 +155,6 @@ struct Meta {
     from: String,
     /// The commit the preflight read from the candidate.
     to: String,
-    /// The version the old engine runs (`0.2.7`), and the one the candidate reports; what the operator reads.
-    from_version: String,
-    to_version: String,
     /// How long the preflight took.
     preflight: Duration,
     reason: Option<String>,
@@ -216,8 +168,6 @@ pub(crate) struct Report {
     pub(crate) from: String,
     /// The new build's commit (the preflight's answer).
     pub(crate) to: String,
-    /// The old build's version, when the old engine said it (`SPIDAIR_RESTART_FROM_VERSION`).
-    pub(crate) from_version: Option<String>,
     /// The preflight duration in seconds.
     pub(crate) preflight_secs: f64,
     /// Why the restart was asked for, when the caller said.
@@ -226,71 +176,31 @@ pub(crate) struct Report {
     pub(crate) agent: bool,
 }
 
-/// The messages the engine's queues held when it handed the session over: the steering queue and the follow-up
-/// queue, in their order, written into the carried state entry so the new engine sends them again.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CarriedQueues {
-    #[serde(default)]
-    pub(crate) steering: Vec<Message>,
-    #[serde(default)]
-    pub(crate) follow_up: Vec<Message>,
-}
-
-impl CarriedQueues {
-    /// Whether the old engine had no queued message to carry.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.steering.is_empty() && self.follow_up.is_empty()
-    }
-}
-
-/// What the new engine starts with after a restart that just happened: the agent's continuation when the model asked
-/// for the restart, and the messages the old engine had queued at the hand-over.
-pub(crate) struct RestartStart {
-    pub(crate) continuation: Option<String>,
-    pub(crate) queued: CarriedQueues,
-}
-
-/// What asks for the state of voice mode (`None`: it is off).
-type CarriedVoice = Box<dyn Fn() -> Option<Value> + Send + Sync>;
-
 /// The accepted restart of one session: the session to resume, the command line to resume it with, the agent and runs
 /// the refusal reads, and the request waiting for the end of the turn.
 pub(crate) struct Handle {
     resume: OnceLock<Resume>,
-    /// The user's own command: it ends, and its result is saved, before the session is handed over.
-    shell: OnceLock<Arc<UserShell>>,
     agent: OnceLock<Agent>,
     runs: OnceLock<Arc<Registry>>,
-    plan: OnceLock<PlanMode>,
-    voice: OnceLock<CarriedVoice>,
     pending: Mutex<Option<Pending>>,
-    /// Why the hand-over could not start the new build, for the line the engine leaves on the normal screen.
-    failed: OnceLock<String>,
 }
 
 impl Default for Handle {
     fn default() -> Self {
         Self {
             resume: OnceLock::new(),
-            shell: OnceLock::new(),
             agent: OnceLock::new(),
             runs: OnceLock::new(),
-            plan: OnceLock::new(),
-            voice: OnceLock::new(),
             pending: Mutex::new(None),
-            failed: OnceLock::new(),
         }
     }
 }
 
-/// The live engine's session (the shared handle an in-process switch replaces the contents of), the arguments of
-/// this run that a resume keeps (see [`launch_args`]), and on Windows the launcher's hand-over file (see `launcher`).
+/// The live engine's session (the shared handle an in-process switch replaces the contents of) and the arguments of
+/// this run that a resume keeps (see [`launch_args`]).
 struct Resume {
     session: SharedSession,
     launch: Vec<OsString>,
-    /// The launcher's hand-over file (`--launcher-handover`), where a Windows hand-over is written.
-    launcher_file: Option<PathBuf>,
 }
 
 /// What a restart resumes: the session file the running engine writes, its model and thinking level now, and the
@@ -306,7 +216,7 @@ struct Resumed {
 
 /// What the tool reports back to the model.
 #[derive(Debug)]
-pub(crate) struct Accepted {
+struct Accepted {
     candidate: PathBuf,
     resumed: Resumed,
     meta: Meta,
@@ -321,41 +231,15 @@ impl Handle {
             .set(Resume {
                 session,
                 launch: launch_args(args),
-                launcher_file: args.launcher_handover.clone(),
             })
             .ok();
         self.agent.set(agent).ok();
         self.runs.set(runs).ok();
     }
 
-    /// Gives the handle the user's own commands (`!command`), which the hand-over stops.
-    pub(crate) fn follow_shell(&self, shell: Arc<UserShell>) {
-        self.shell.set(shell).ok();
-    }
-
-    /// Gives the handle the plan mode of this run, which the new engine goes on with.
-    pub(crate) fn follow_plan(&self, plan: PlanMode) {
-        self.plan.set(plan).ok();
-    }
-
-    /// Gives the handle what asks for the state of voice mode, which the new engine goes on with.
-    pub(crate) fn follow_voice(&self, voice: impl Fn() -> Option<Value> + Send + Sync + 'static) {
-        self.voice.set(Box::new(voice)).ok();
-    }
-
-    /// The hand-over failed after this engine had stopped, so it ends (see [`Handle::failure`]).
-    pub(crate) fn set_failed(&self, text: String) {
-        self.failed.set(text).ok();
-    }
-
-    /// What [`Handle::set_failed`] got: the engine quits with it, so the screen that would show it is gone.
-    pub(crate) fn failure(&self) -> Option<&str> {
-        self.failed.get().map(String::as_str)
-    }
-
     /// Checks, preflights and records a restart; the caller hands it over when the turn ends. Blocking: the caller
     /// runs it off the async workers.
-    pub(crate) fn request(
+    fn request(
         &self,
         path: Option<&str>,
         reason: Option<&str>,
@@ -366,11 +250,6 @@ impl Handle {
             .resume
             .get()
             .ok_or("restart refused: this run has no session file to resume (--no-session)")?;
-        // Windows: the engine hands over through its launcher's file, so an engine started without a launcher cannot restart.
-        #[cfg(windows)]
-        if resume.launcher_file.is_none() {
-            return Err("restart refused: this engine was not started by the spidair launcher".to_owned());
-        }
         let agent = self
             .agent
             .get()
@@ -384,10 +263,10 @@ impl Handle {
             return Err(refusal(&blockers));
         }
         if self.lock_pending().is_some() {
-            return Err(ALREADY_SCHEDULED.to_owned());
+            return Err("restart refused: a restart is already scheduled for the end of this turn".to_owned());
         }
         let cfg = agent.config();
-        let resumed = resume_of(resume, &cfg.model.provider, &cfg.model.id, agent.chosen_thinking())?;
+        let resumed = resume_of(resume, &cfg.model.provider, &cfg.model.id, cfg.thinking)?;
         let (candidate, same) = candidate(path)?;
         if same && !force {
             return Err(format!(
@@ -396,35 +275,20 @@ impl Handle {
                 candidate.display()
             ));
         }
-        // Read before the preflight: a file replaced while it runs is not the one it checked.
-        let stamp = std::fs::metadata(&candidate)
-            .map(|meta| Stamp::of(&meta))
-            .map_err(|e| format!("restart refused: {}: {e}", candidate.display()))?;
         let started = Instant::now();
-        let answer = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
+        let preflight = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
         let meta = Meta {
             from: crate::build_identity::build_commit().to_owned(),
-            from_version: env!("CARGO_PKG_VERSION").to_owned(),
-            to: answer.commit,
-            to_version: answer.version,
+            to: preflight,
             preflight: started.elapsed(),
             reason: reason.map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned),
             who,
         };
-        // The check above ran before the preflight: another request may have stored its restart meanwhile.
-        let stored = store_once(
-            &self.pending,
-            Pending {
-                candidate: candidate.clone(),
-                stamp,
-                force,
-                meta: meta.clone(),
-                resumed: resumed.clone(),
-            },
-        );
-        if !stored {
-            return Err(ALREADY_SCHEDULED.to_owned());
-        }
+        *self.lock_pending() = Some(Pending {
+            candidate: candidate.clone(),
+            meta: meta.clone(),
+            resumed: resumed.clone(),
+        });
         // The run ends with this turn's tool results (no request the hand-over would cut off): the hand-over then
         // happens at the run's end, with nothing in flight.
         agent.stop_after_turn();
@@ -445,34 +309,6 @@ impl Handle {
     }
 }
 
-/// The refusal of a request while another restart of this turn is scheduled.
-const ALREADY_SCHEDULED: &str = "restart refused: a restart is already scheduled for the end of this turn";
-
-/// A slot a value is stored in under its lock. [`store_once`] runs on it; the exploration tests (`restart/race.rs`)
-/// run the same function on a model-checked lock.
-trait Slot<T> {
-    fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R;
-}
-
-impl<T> Slot<T> for Mutex<T> {
-    fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
-        change(&mut self.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-}
-
-/// Stores `value` in an empty slot, and says whether it did. The check and the store are one critical section: a request
-/// that found the slot empty before its preflight (which takes seconds) does not overwrite the restart another request
-/// stored meanwhile.
-fn store_once<V>(slot: &impl Slot<Option<V>>, value: V) -> bool {
-    slot.update(|current| {
-        if current.is_some() {
-            return false;
-        }
-        *current = Some(value);
-        true
-    })
-}
-
 impl Accepted {
     /// The model's answer: the restart is scheduled, and what the new engine will do.
     fn tool_text(&self, force: bool) -> String {
@@ -481,10 +317,10 @@ impl Accepted {
             "restart scheduled: {} (preflight {:.1}s, {} -> {})\n\
              It happens when this turn ends, in the same terminal (the run ends there, so no model request is \
              cut off): the new engine resumes this session ({}) on {}/{} (thinking {}).",
-            display_path(&self.candidate),
+            self.candidate.display(),
             meta.preflight.as_secs_f64(),
-            meta.from_version,
-            meta.to_version,
+            meta.from,
+            meta.to,
             self.resumed.session.display(),
             self.resumed.provider,
             self.resumed.model,
@@ -503,11 +339,11 @@ impl Accepted {
     /// The operator's notice: now, or at the end of the run.
     fn operator_text(&self) -> String {
         format!(
-            "restarting into spidair {} ({} -> {}, preflight {:.1}s)",
-            self.meta.to_version,
-            self.meta.from_version,
-            self.meta.to_version,
-            self.meta.preflight.as_secs_f64()
+            "restarting into {} (preflight {:.1}s, {} -> {})",
+            self.candidate.display(),
+            self.meta.preflight.as_secs_f64(),
+            self.meta.from,
+            self.meta.to
         )
     }
 }
@@ -606,81 +442,16 @@ impl Tool for RestartTool {
     }
 }
 
-/// A path as the operator reads it: the Windows extended-length prefix that `canonicalize` adds (`\\?\`, or `\\?\UNC\`
-/// for a share) is dropped.
-fn display_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
-    } else if let Some(plain) = text.strip_prefix(r"\\?\") {
-        plain.to_owned()
-    } else {
-        text
-    }
-}
-
-/// What the status line names while the candidate is checked: its path as the operator reads it. The version is only
-/// known once the candidate has answered, so the line names the path.
-fn candidate_target(path: &str) -> String {
-    match candidate((!path.is_empty()).then_some(path)) {
-        Ok((candidate, _)) => display_path(&candidate),
-        Err(_) => "the new build".to_owned(),
-    }
-}
-
-/// The footer's status line while a candidate is checked: `Restarting into <target>: checking the new build… 1.2 s`, its
-/// time redrawn every [`TICK`]. Dropping it ends the line: the task that draws it removes the line as its
-/// last message, so no tick can land after the removal.
-struct Checking {
-    _stop: oneshot::Sender<()>,
-}
-
-impl Checking {
-    fn start(ui: UnboundedSender<UiRequest>, target: String) -> Self {
-        let started = Instant::now();
-        let (stop, mut stopped) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(TICK);
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => {
-                        ui.send(UiRequest::RestartCheck { text: None }).ok();
-                        return;
-                    }
-                    _ = tick.tick() => {
-                        let text = format!(
-                            "Restarting into {target}: checking the new build\u{2026} {}",
-                            seconds(started.elapsed())
-                        );
-                        ui.send(UiRequest::RestartCheck { text: Some(text) }).ok();
-                    }
-                }
-            }
-        });
-        Self { _stop: stop }
-    }
-}
-
 /// `/restart [path]`: the operator asks for the same checks, without a continuation and with no way to force.
 /// Answers whether a restart is now waiting for the end of the turn (or the caller's immediate hand-over).
 pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>, path: String) -> bool {
     let candidate = path.trim().to_owned();
-    // The status line is drawn at once: the check of the candidate takes seconds on a long session.
-    let target = candidate_target(&candidate);
-    let checking = Checking::start(ui.clone(), target);
     let asked = Arc::clone(&handle);
     let result = tokio::task::spawn_blocking(move || {
         let path = (!candidate.is_empty()).then_some(candidate.as_str());
-        // No path on the running build: there is nothing to hand over, so it is a notice, not a refusal.
-        if path.is_none() && running_default() {
-            return Err((Level::Info, already_running_text()));
-        }
-        asked
-            .request(path, None, false, Who::Operator)
-            .map_err(|message| (Level::Error, message))
+        asked.request(path, None, false, Who::Operator)
     })
     .await;
-    drop(checking);
     match result {
         Ok(Ok(accepted)) => {
             ui.send(UiRequest::Notify {
@@ -690,8 +461,12 @@ pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>
             .ok();
             true
         }
-        Ok(Err((level, text))) => {
-            ui.send(UiRequest::Notify { text, level }).ok();
+        Ok(Err(message)) => {
+            ui.send(UiRequest::Notify {
+                text: message,
+                level: Level::Error,
+            })
+            .ok();
             false
         }
         Err(e) => {
@@ -705,64 +480,10 @@ pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>
     }
 }
 
-/// Whether the default candidate (what a `/restart` with no path runs) is the build this engine is running.
-fn running_default() -> bool {
-    matches!(candidate(None), Ok((_, true)))
-}
-
-/// The notice a `/restart` with no path gets on the running build: the way to run another one.
-fn already_running_text() -> String {
-    format!(
-        "already running this build ({}); /restart <path> runs another one",
-        crate::build_identity::version_string()
-    )
-}
-
-/// Writes the carried state entry before the hand-over: the extensions' state and the messages the queues held, under
-/// the commit that wrote them. The new engine restores the extensions' state only when its `SPIDAIR_RESTARTED` is that
-/// commit and no restart marker follows it (see `carried_state_of`), so a state an earlier restart left in the session
-/// is never picked up. On failure the taken queues are put back and the error text is returned for the notice.
-fn write_carried(
-    session: &SharedSession,
-    from: &str,
-    host: &ExtHost,
-    agent: &Agent,
-    voice: Option<Value>,
-) -> std::result::Result<(), String> {
-    let carried = host.carried_state();
-    let (steering, follow_up) = agent.take_for_hand_over();
-    let queued = CarriedQueues { steering, follow_up };
-    let mut data = json!({"from": from, "extensions": carried});
-    data["voice"] = voice.unwrap_or_default();
-    if !queued.is_empty() {
-        match serde_json::to_value(&queued) {
-            Ok(value) => data["queued"] = value,
-            Err(e) => {
-                agent.keep_running(queued.steering, queued.follow_up);
-                return Err(format!(
-                    "restart cancelled: the queued messages could not be saved ({e}); the engine keeps running with \
-                     this session"
-                ));
-            }
-        }
-    }
-    if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
-        agent.keep_running(queued.steering, queued.follow_up);
-        return Err(format!(
-            "restart cancelled: the restart's state could not be saved ({e}); the engine keeps running with this \
-             session"
-        ));
-    }
-    Ok(())
-}
-
 /// Hands a waiting request over: the session is flushed first (a new session's first lines may still be pending), then
-/// the extensions' state is written into it. Then this engine stops: no run starts again, its background jobs and
-/// subagent runs are cancelled and have stopped, and the session file is given to the new build (see [`stop_for_hand_over`]).
-/// Only then the UI thread restores the terminal and starts the candidate (on Windows, the launcher starts it once this
-/// engine has exited). The writes above come first, so a failure there still leaves the engine running.
-/// Answers whether a hand-over was asked for (false when no request waits, or when it had to be cancelled: the run the restart
-/// ended then goes on), so the caller can stop feeding the run that is about to end. Must run on the tokio runtime: the stop is a task of its own.
+/// the extensions' state is written into it, then the UI thread restores the terminal and starts the candidate.
+/// Answers whether a hand-over was asked for (false when no request waits, or when it had to be cancelled), so the
+/// caller can stop feeding the run that is about to end.
 ///
 /// What goes with the candidate before the `exec` is what lets an operator who is away leave the restart to the agent:
 /// the extensions' state in the session (the new engine finds away mode on, with the same `since` and events) and the
@@ -781,200 +502,69 @@ pub(crate) fn hand_over(
     let (Some(resume), Some(agent)) = (handle.resume.get(), handle.agent.get()) else {
         return false;
     };
-    let ready = still_valid(&pending, resume, agent, handle.runs.get()).and_then(|()| {
-        let Some(session) = session else { return Ok(()) };
-        lock(session)
-            .flush_pending()
-            .map_err(|e| format!("restart cancelled: the session could not be flushed: {e}"))?;
-        let voice = handle.voice.get().and_then(|voice| voice());
-        write_carried(session, &pending.meta.from, host, agent, voice)
-    });
-    if let Err(why) = ready {
-        cancel(agent, ui, why);
-        return false;
-    }
-    let handover = Handover {
-        env: restart_env(
-            &pending.meta,
-            Some(approver),
-            handle.plan.get().map(PlanMode::enabled),
-            std::env::current_dir().ok().as_deref(),
-        ),
-        program: pending.candidate,
-        args: pending.resumed.args,
-        launcher_file: resume.launcher_file.clone(),
-    };
-    let candidate = handover.program.clone();
-    let stamp = pending.stamp;
-    let fail = Arc::clone(handle);
-    let agent = agent.clone();
-    let session = session.cloned();
-    let ui = ui.clone();
-    let shell = handle.shell.get().cloned();
-    tokio::spawn(async move {
-        if let Some(shell) = shell {
-            shell.stop().await;
+    let cfg = agent.config();
+    match resume_of(resume, &cfg.model.provider, &cfg.model.id, cfg.thinking) {
+        Ok(now) if now == pending.resumed => {}
+        Ok(_) => {
+            ui.send(UiRequest::Notify {
+                text:
+                    "restart cancelled: the session or its model changed after the preflight; ask for the restart again"
+                        .to_owned(),
+                level: Level::Error,
+            })
+            .ok();
+            return false;
         }
-        // The command's result went into the agent's events: let the subscriber that saves the session write it
-        // before the session file is handed over. A subscriber that never pulls (a slow extension, a hung screen)
-        // does not hold the restart: after the wait it is left behind, and what may be missing is logged.
-        if !agent.flush_subscribers_within(FLUSH_WAIT).await {
-            log_hand_over(
-                "hand-over: an agent event subscriber did not pull within 5 s; the session file is handed over without waiting: an event not yet written, such as a user command's result, may be missing from the new engine's conversation",
-            );
-        }
-        stop_for_hand_over(&agent, session.as_ref()).await;
-        // The stop takes seconds when a turn or a job is ending: a rebuild or an install in place may have replaced the
-        // candidate since `still_valid` checked it. A file that is now another build is run through the same preflight
-        // and checked once more; a broken, missing or still changing file is never started unchecked. The engine had
-        // stopped for the restart, so then it ends with the session kept (as when the new build fails to start); the
-        // messages it took are offered again at the next start.
-        if !confirm_candidate(&candidate, stamp, &handover.args).await {
-            let text = format!(
-                "restart failed: {} changed, is gone, or failed its preflight before the hand-over; the engine had \
-                 stopped for the restart, so it ends here",
-                candidate.display()
-            );
-            log_hand_over(&text);
-            fail.set_failed(text.clone());
+        Err(text) => {
             ui.send(UiRequest::Notify {
                 text,
                 level: Level::Error,
             })
             .ok();
-            ui.send(UiRequest::Stop).ok();
-            return;
+            return false;
         }
-        ui.send(UiRequest::Handover(handover)).ok();
-    });
+    }
+    if let Some(session) = session {
+        if let Err(e) = lock(session).flush_pending() {
+            ui.send(UiRequest::Notify {
+                text: format!("restart cancelled: the session could not be flushed: {e}"),
+                level: Level::Error,
+            })
+            .ok();
+            return false;
+        }
+        // The extensions' own state, under the commit that wrote it: the new engine restores it only when its
+        // `SPIDAIR_RESTARTED` is that commit, so a later resume of this session does not resurrect away mode.
+        let carried = host.carried_state();
+        if !carried.as_object().is_none_or(serde_json::Map::is_empty) {
+            let data = json!({"from": pending.meta.from, "extensions": carried});
+            if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
+                ui.send(UiRequest::Notify {
+                    text: format!(
+                        "restart cancelled: the extensions' state could not be saved ({e}); the engine keeps running \
+                         with this session"
+                    ),
+                    level: Level::Error,
+                })
+                .ok();
+                return false;
+            }
+        }
+    }
+    let handover = Handover {
+        program: pending.candidate,
+        args: pending.resumed.args.clone(),
+        env: restart_env(&pending.meta, Some(approver)),
+    };
+    // The new engine execs over this process: the subagent runs' children go first, so none writes the session it resumes.
+    spidair_subagents::runner::kill_children_for_restart();
+    ui.send(UiRequest::Handover(handover)).ok();
     true
 }
 
-/// The candidate checked again after the engine stopped: the same file `stamp` names, or another build that passes the
-/// same preflight (a rebuild or an install in place during the stop). A file that fails the preflight, is gone, or
-/// changes while the preflight reads it is tried up to three times, about a second apart. True only for a file whose
-/// stamp was checked after its preflight: the one started is the one checked.
-async fn confirm_candidate(candidate: &Path, stamp: Stamp, args: &[OsString]) -> bool {
-    for attempt in 0..3 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        let Ok(before) = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta)) else {
-            log_hand_over(&format!(
-                "hand-over: {} is gone after the stop; checking again",
-                candidate.display()
-            ));
-            continue;
-        };
-        if before == stamp {
-            return true;
-        }
-        let (path, given) = (candidate.to_path_buf(), args.to_vec());
-        let checked = tokio::task::spawn_blocking(move || preflight(&path, &given, PREFLIGHT_TIMEOUT))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(why) = checked {
-            log_hand_over(&format!(
-                "hand-over: {} failed its preflight after the stop: {why}",
-                candidate.display()
-            ));
-            continue;
-        }
-        let now = std::fs::metadata(candidate).map(|meta| Stamp::of(&meta));
-        if now.is_ok_and(|now| now == before) {
-            log_hand_over(&format!(
-                "hand-over: {} changed during the stop and passed its preflight",
-                candidate.display()
-            ));
-            return true;
-        }
-    }
-    false
-}
-
-/// What the old engine does before the new build takes over, in this order: the agent stops (no run starts from here on,
-/// so no job result, queued message or typed prompt starts a turn), its background jobs are cancelled and have stopped
-/// (see `Agent::halt`), the subagent runs' children are killed, and the session file is handed over (this engine writes
-/// nothing more to it, and the new build opens it). The engine then waits on nothing, and reads no console input (the UI
-/// thread parks it before the hand-over starts).
-async fn stop_for_hand_over(agent: &Agent, session: Option<&SharedSession>) {
-    let running: Vec<String> = agent
-        .jobs()
-        .into_iter()
-        .filter(|job| job.status == JobStatus::Running)
-        .map(|job| job.id)
-        .collect();
-    let busy = !agent.is_idle();
-    log_hand_over(&format!(
-        "hand-over: stopping: agent loop {}, {} running job(s) {:?}",
-        if busy { "running a turn" } else { "idle" },
-        running.len(),
-        running
-    ));
-    agent.halt(HALT_GRACE).await;
-    // The exec that follows ends the tasks that would send a cancelled job's group its SIGKILL.
-    tokio::task::spawn_blocking(spidair_tools::process::finish_group_kills)
-        .await
-        .ok();
-    log_hand_over(
-        "hand-over: agent loop stopped: no run starts from here on; running jobs cancelled and their tools awaited",
-    );
-    let subagents = spidair_subagents::runner::kill_children_for_restart();
-    log_hand_over(&format!(
-        "hand-over: subagent runs: {subagents} child process(es) killed"
-    ));
-    let providers = spidair_provider::external::names();
-    spidair_provider::external::shutdown_all().await;
-    log_hand_over(&format!(
-        "hand-over: external providers stopped: {} ({:?}); they start again on the next request",
-        providers.len(),
-        providers
-    ));
-    // After the agent: no tool call starts a browser from here on. The new build could neither show nor stop this one, and the
-    // profile it holds would keep the new build from starting its own.
-    tokio::task::spawn_blocking(crate::stop_browsers).await.ok();
-    log_hand_over("hand-over: browsers stopped; they start again on the next request");
-    log_hand_over("hand-over: MCP servers: not stopped (this build has no MCP shutdown hook)");
-    if let Some(session) = session {
-        lock(session).release_hold();
-        log_hand_over("hand-over: session writer released: this engine writes nothing more to the session file");
-    }
-    log_hand_over(&threads_line("hand-over: threads the old engine leaves"));
-}
-
-/// One line of the hand-over's log: the old engine's steps, the threads it leaves, and the new engine's start (see
-/// [`after_restart_from`]), in `spidair.log`.
-pub(crate) fn log_hand_over(line: &str) {
-    spidair_types::log_line(line);
-}
-
-/// The threads of this process as the log names them: the count, and each name with how many threads carry it.
-pub(crate) fn threads_line(label: &str) -> String {
-    match spidair_proctree::thread_names() {
-        None => format!("{label}: threads not listed on this platform"),
-        Some(names) => {
-            let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-            for name in &names {
-                *counts.entry(name.as_str()).or_default() += 1;
-            }
-            let listed: Vec<String> = counts
-                .iter()
-                .map(|(name, count)| {
-                    if *count == 1 {
-                        (*name).to_owned()
-                    } else {
-                        format!("{name} x{count}")
-                    }
-                })
-                .collect();
-            format!("{label}: {} thread(s): {}", names.len(), listed.join(", "))
-        }
-    }
-}
-
 /// Hands the new engine the extensions' state the old one wrote before the hand-over, and records the restart in the
-/// extensions that keep one (away). Only for a restart this process came from: the state must be the one that restart
-/// wrote (see [`carried_state_of`]), so an ordinary start of the session restores nothing.
+/// extensions that keep one (away). Only for a restart this process came from: the entry's `from` must be the commit
+/// named by `SPIDAIR_RESTARTED`, so an ordinary start of the session restores nothing.
 pub(crate) fn restore_carried_state(ext: &Ext, agent: &Agent) {
     let Some(report) = report() else {
         return;
@@ -982,7 +572,7 @@ pub(crate) fn restore_carried_state(ext: &Ext, agent: &Agent) {
     let Some(session) = ext.session.as_ref() else {
         return;
     };
-    let entries = carried_entries(&lock(session));
+    let entries = lock(session).path_entries().unwrap_or_default();
     let Some(state) = carried_state_of(&entries, &report.from) else {
         return;
     };
@@ -999,76 +589,17 @@ pub(crate) fn restart_event(report: &Report) -> String {
     }
 }
 
-/// The restart entries of the session's active path, the only ones the hand-over reads: picked through the index, so a
-/// long session's other entries are not parsed.
-fn carried_entries(session: &Session) -> Vec<Entry> {
-    session
-        .path_named(&[], &[CARRIED_ENTRY, ENTRY_TYPE], false)
-        .unwrap_or_default()
-}
-
-/// The extensions' state the restart this process came from wrote: the newest [`CARRIED_ENTRY`] of the session, if it is
-/// the newest of the restart entries (no [`ENTRY_TYPE`] marker comes after it) and its `from` is the commit named by
-/// `SPIDAIR_RESTARTED`. The marker of this restart is written by the new engine after this read, so the newest marker is
-/// the one of the restart before: a state older than it was restored by that restart's engine, and a state of another
-/// commit is not this restart's. Anything else restores nothing.
-fn carried_data_of<'a>(entries: &'a [Entry], from: &str) -> Option<&'a Value> {
-    let newest = entries.iter().rev().find_map(|entry| match entry {
-        Entry::Custom(custom) if custom.custom_type == CARRIED_ENTRY || custom.custom_type == ENTRY_TYPE => {
-            Some(custom)
+/// The extensions' state of the [`CARRIED_ENTRY`] the engine built from `from` wrote, if there is one: the last such
+/// entry wins, and an entry of another build (or of the same build after a restart that failed before the `exec`) is
+/// not this restart's and is ignored.
+fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
+    entries.iter().rev().find_map(|entry| match entry {
+        Entry::Custom(custom) if custom.custom_type == CARRIED_ENTRY => {
+            let data = custom.data.as_ref()?;
+            (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from)).then(|| data.get("extensions").cloned())?
         }
         _ => None,
-    })?;
-    if newest.custom_type != CARRIED_ENTRY {
-        return None;
-    }
-    let data = newest.data.as_ref()?;
-    (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from)).then_some(data)
-}
-
-fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
-    carried_data_of(entries, from)?.get("extensions").cloned()
-}
-
-/// Voice mode before the restart this process came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VoiceBefore {
-    /// An ordinary start, or voice was off.
-    Off,
-    /// The engine before was a build that does not say.
-    Unknown,
-    /// It was on, and the mic muted or not.
-    On { muted: bool },
-}
-
-/// Voice mode before the restart this process came from. Read before [`after_restart`] writes its marker.
-pub(crate) fn carried_voice(session: Option<&SharedSession>) -> VoiceBefore {
-    let Some(report) = report() else {
-        return VoiceBefore::Off;
-    };
-    let entries = session
-        .map(|session| carried_entries(&lock(session)))
-        .unwrap_or_default();
-    carried_voice_of(&entries, &report.from)
-}
-
-pub(crate) fn carried_voice_of(entries: &[Entry], from: &str) -> VoiceBefore {
-    match carried_data_of(entries, from).and_then(|data| data.get("voice")) {
-        None => VoiceBefore::Unknown,
-        Some(Value::Null) => VoiceBefore::Off,
-        Some(voice) => VoiceBefore::On {
-            muted: voice["muted"].as_bool().unwrap_or(false),
-        },
-    }
-}
-
-/// The queues the hand-over of this restart carried, from the session entries; empty when none were carried or the
-/// entry is not this restart's.
-fn carried_queue_of(entries: &[Entry], from: &str) -> CarriedQueues {
-    carried_data_of(entries, from)
-        .and_then(|data| data.get("queued"))
-        .and_then(|queued| serde_json::from_value(queued.clone()).ok())
-        .unwrap_or_default()
+    })
 }
 
 /// Refuses a restart while things run: one line per running job and subagent run.
@@ -1151,16 +682,15 @@ fn resume_of(
     })
 }
 
-/// What the new engine was started with: `None` for an ordinary start.
+/// What the new engine reads from its environment: `None` for an ordinary start.
 pub(crate) fn report() -> Option<Report> {
-    report_from(start_value)
+    report_from(|key| std::env::var(key).ok())
 }
 
 pub(crate) fn report_from(env: impl Fn(&str) -> Option<String>) -> Option<Report> {
     let from = env("SPIDAIR_RESTARTED").filter(|value| !value.trim().is_empty())?;
     Some(Report {
         from,
-        from_version: env("SPIDAIR_RESTART_FROM_VERSION").filter(|value| !value.trim().is_empty()),
         to: env("SPIDAIR_RESTART_TO")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| crate::build_identity::build_commit().to_owned()),
@@ -1172,56 +702,20 @@ pub(crate) fn report_from(env: impl Fn(&str) -> Option<String>) -> Option<Report
     })
 }
 
-/// The line the new engine shows and carries into the continuation: the versions the operator reads (a commit when the
-/// old engine did not say its version).
+/// The line the new engine shows and carries into the continuation.
 pub(crate) fn line(report: &Report) -> String {
     format!(
         "engine restarted: {} -> {} (preflight {:.1}s)",
-        report.from_version.as_deref().unwrap_or(&report.from),
-        env!("CARGO_PKG_VERSION"),
-        report.preflight_secs
+        report.from, report.to, report.preflight_secs
     )
 }
 
 /// The new engine's start: the session entry and the line on screen. Answers the continuation the agent's request
 /// deserves (`None` for an operator restart): the caller starts that run once the relay is subscribed, so no event of
 /// it is lost.
-pub(crate) fn after_restart(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) -> Option<RestartStart> {
+pub(crate) fn after_restart(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) -> Option<String> {
     let report = report()?;
-    Some(after_restart_from(session, ui, &report))
-}
-
-/// [`after_restart`] with the report given (tests), writing the marker, saying the line and reading back what the
-/// hand-over carried: the agent's continuation (when it asked) and the queues' messages (in order).
-pub(crate) fn after_restart_from(
-    session: Option<&SharedSession>,
-    ui: &UnboundedSender<UiRequest>,
-    report: &Report,
-) -> RestartStart {
-    let text = line(report);
-    let queued = session
-        .map(|shared| carried_queue_of(&carried_entries(&lock(shared)), &report.from))
-        .unwrap_or_default();
-    let draft = start_value(spidair_tui::app::RESTART_DRAFT_ENV);
-    log_hand_over(&format!(
-        "restart: new engine started: from {} to {} ({}); draft: {}; queued steering: {}; queued follow-ups: {}",
-        report.from,
-        report.to,
-        report.from_version.as_deref().unwrap_or("version unknown"),
-        draft.as_deref().map_or_else(
-            || start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV)
-                .map_or_else(|| "none".to_owned(), |file| format!("in {file}")),
-            |text| format!("{} chars {:?}", text.chars().count(), clip(text))
-        ),
-        queued.steering.iter().map(message_line).collect::<Vec<_>>().join(" | "),
-        queued
-            .follow_up
-            .iter()
-            .map(message_line)
-            .collect::<Vec<_>>()
-            .join(" | "),
-    ));
-    log_hand_over(&threads_line("restart: new engine threads"));
+    let text = line(&report);
     if let Some(session) = session {
         let details = json!({
             "from": report.from,
@@ -1243,30 +737,7 @@ pub(crate) fn after_restart_from(
         level: Level::Info,
     })
     .ok();
-    RestartStart {
-        continuation: report.agent.then(|| continuation(&text, report)),
-        queued,
-    }
-}
-
-/// `text` cut to the length a log line shows.
-fn clip(text: &str) -> String {
-    let head: String = text.chars().take(60).collect();
-    if text.chars().count() > 60 {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-/// A queued message as a log line: its role and the start of its text.
-fn message_line(message: &Message) -> String {
-    let text = match message {
-        Message::User(user) => user.content.text(),
-        Message::Custom(custom) => custom.content.text(),
-        other => other.role().to_owned(),
-    };
-    format!("{}: {:?}", message.role(), clip(&text))
+    report.agent.then(|| continuation(&text, &report))
 }
 
 /// The continuation message: the model asked for the restart, so the new engine resumes the run itself.
@@ -1284,12 +755,10 @@ fn continuation(text: &str, report: &Report) -> String {
 mod tests {
     #[cfg(unix)]
     use super::preflight::managed_default;
-    use super::preflight::{Answer, parse_version};
+    use super::preflight::parse_version;
     use super::*;
     use spidair_session::Session;
     use spidair_subagents::model::RunStatus;
-
-    mod hand_over;
 
     fn args(text: &[&str]) -> Args {
         use clap::Parser as _;
@@ -1307,17 +776,10 @@ mod tests {
 
     #[test]
     fn the_version_line_parses_and_garbage_does_not() {
-        let answer = |version: &str, commit: &str| {
-            Some(Answer {
-                version: version.to_owned(),
-                commit: commit.to_owned(),
-            })
-        };
-        assert_eq!(parse_version("spidair 0.1.0 (abc123)\n"), answer("0.1.0", "abc123"));
+        assert_eq!(parse_version("spidair 0.1.0 (abc123)\n").as_deref(), Some("abc123"));
         assert_eq!(
-            parse_version("warning: x\nspidair 0.2.9 (abc123, dirty, 2026-12-17)\n"),
-            answer("0.2.9", "abc123"),
-            "the version is the word after `spidair`, the commit the first of the brackets"
+            parse_version("warning: x\nspidair 0.1.0 (abc123)\n").as_deref(),
+            Some("abc123")
         );
         assert_eq!(parse_version("spidair 0.1.0\n"), None);
         assert_eq!(parse_version("garbage\n"), None);
@@ -1364,46 +826,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_preflight_child_has_no_terminal_to_ask_on() {
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
-
-        // The preflight runs in a second process of this test binary whose stdin holds a line: an inherited stdin would
-        // hand that line to the candidate, whatever this process's own stdin is.
-        const SECOND_PROCESS: &str = "SPIDAIR_TEST_PREFLIGHT_ASKER";
-        if std::env::var_os(SECOND_PROCESS).is_none() {
-            let module = module_path!().split_once("::").expect("a module in the crate").1;
-            let name = format!("{module}::the_preflight_child_has_no_terminal_to_ask_on");
-            let mut second = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name.as_str()])
-                .env(SECOND_PROCESS, "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            second.stdin.take().unwrap().write_all(b"yes\n").unwrap();
-            let out = second.wait_with_output().unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success(),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(stdout.contains("1 passed"), "the second process ran the test: {stdout}");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let asker = script(
             dir.path(),
             "asks",
-            "if read -r answer; then echo \"read an answer: $answer\" >&2; exit 9; fi\n\
-             if [ -t 0 ]; then echo 'stdin is a terminal' >&2; exit 9; fi\n\
+            "cat > /dev/null\nif [ -t 0 ]; then echo 'stdin is a terminal' >&2; exit 9; fi\n\
              echo 'spidair 0.1.0 (feedface)'; exit 0",
         );
-        assert_eq!(
-            preflight(&asker, &[], Duration::from_secs(10)).unwrap().commit,
-            "feedface"
-        );
+        assert_eq!(preflight(&asker, &[], Duration::from_secs(10)).unwrap(), "feedface");
     }
 
     #[cfg(unix)]
@@ -1411,9 +841,7 @@ mod tests {
     fn the_preflight_child_answers_with_the_version_line() {
         let dir = tempfile::tempdir().unwrap();
         let candidate = script(dir.path(), "good", "echo 'spidair 0.1.0 (deadbeef)'; exit 0");
-        let answer = preflight(&candidate, &[], Duration::from_secs(5)).unwrap();
-        assert_eq!(answer.commit, "deadbeef");
-        assert_eq!(answer.version, "0.1.0");
+        assert_eq!(preflight(&candidate, &[], Duration::from_secs(5)).unwrap(), "deadbeef");
     }
 
     #[test]
@@ -1453,7 +881,8 @@ mod tests {
         .collect();
         let joined = line.join(" ");
         for expected in [
-            "--model openai/gpt-live",
+            "--provider openai",
+            "--model gpt-live",
             "--thinking low",
             "--tools read,bash",
             "--plan",
@@ -1509,14 +938,13 @@ mod tests {
         let resume = Resume {
             session: Arc::clone(&shared),
             launch: launch_args(&args(&["--model", "haiku", "--thinking", "off", "--tools", "read"])),
-            launcher_file: None,
         };
         let at_start = resume_of(&resume, "anthropic", "opus", ThinkingLevel::High).unwrap();
         assert_eq!(
             flag(&at_start.args, "--session"),
             Some(first_path.to_string_lossy().into_owned())
         );
-        assert_eq!(flag(&at_start.args, "--model").as_deref(), Some("anthropic/opus"));
+        assert_eq!(flag(&at_start.args, "--model").as_deref(), Some("opus"));
 
         // `/resume`, `/new`, `/fork`, `/clone` and `/tree` replace what the shared handle holds.
         *lock(&shared) = second;
@@ -1527,9 +955,10 @@ mod tests {
             flag(argv, "--session"),
             Some(second_path.to_string_lossy().into_owned())
         );
+        assert_eq!(flag(argv, "--provider").as_deref(), Some("anthropic"));
         assert_eq!(
             flag(argv, "--model").as_deref(),
-            Some("anthropic/opus"),
+            Some("opus"),
             "the live model, not the launch's haiku"
         );
         assert_eq!(flag(argv, "--thinking").as_deref(), Some("medium"));
@@ -1553,7 +982,6 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(fresh)),
             launch: Vec::new(),
-            launcher_file: None,
         };
         let resumed = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap();
         assert_eq!(resumed.session, path);
@@ -1572,7 +1000,6 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(session)),
             launch: Vec::new(),
-            launcher_file: None,
         };
         let error = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap_err();
         assert!(error.contains("does not exist"), "{error}");
@@ -1584,15 +1011,13 @@ mod tests {
     fn the_restart_variables_carry_the_line_the_reason_and_the_requester() {
         let meta = Meta {
             from: "aaaa".into(),
-            from_version: "0.2.7".into(),
             to: "bbbb".into(),
-            to_version: "0.2.9".into(),
             preflight: Duration::from_millis(1234),
             reason: Some("the parser fix is built".into()),
             who: Who::Agent,
         };
         let env = |key: &str| {
-            restart_env(&meta, None, None, None)
+            restart_env(&meta, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1600,7 +1025,6 @@ mod tests {
         };
         assert_eq!(env("SPIDAIR_RESTARTED").as_deref(), Some("aaaa"));
         assert_eq!(env("SPIDAIR_RESTART_TO").as_deref(), Some("bbbb"));
-        assert_eq!(env("SPIDAIR_RESTART_FROM_VERSION").as_deref(), Some("0.2.7"));
         assert_eq!(env("SPIDAIR_RESTART_PREFLIGHT").as_deref(), Some("1.2"));
         assert_eq!(
             env("SPIDAIR_RESTART_REASON").as_deref(),
@@ -1613,7 +1037,7 @@ mod tests {
             ..meta.clone()
         };
         let report = report_from(|key| {
-            restart_env(&operator, None, None, None)
+            restart_env(&operator, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1622,53 +1046,21 @@ mod tests {
         .unwrap();
         assert!(!report.agent);
         assert_eq!(report.reason, None);
-        assert_eq!(
-            line(&report),
-            format!(
-                "engine restarted: 0.2.7 -> {} (preflight 1.2s)",
-                env!("CARGO_PKG_VERSION")
-            ),
-            "the restart variables carry the old version"
-        );
-        let commit_only = report_from(|key| (key == "SPIDAIR_RESTARTED").then(|| "aaaa".to_owned())).unwrap();
-        assert_eq!(
-            line(&commit_only),
-            format!(
-                "engine restarted: aaaa -> {} (preflight 0.0s)",
-                env!("CARGO_PKG_VERSION")
-            ),
-            "no version from the old engine: its commit names it"
-        );
-        let versioned = report_from(|key| match key {
-            "SPIDAIR_RESTARTED" => Some("aaaa".to_owned()),
-            "SPIDAIR_RESTART_FROM_VERSION" => Some("0.2.7".to_owned()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(
-            line(&versioned),
-            format!(
-                "engine restarted: 0.2.7 -> {} (preflight 0.0s)",
-                env!("CARGO_PKG_VERSION")
-            ),
-            "the versions the operator reads, not the commits"
-        );
+        assert_eq!(line(&report), "engine restarted: aaaa -> bbbb (preflight 1.2s)");
     }
 
     #[test]
     fn the_restart_variables_carry_the_live_approval_mode_and_the_session_grants() {
         let meta = Meta {
             from: "aaaa".into(),
-            from_version: "0.2.7".into(),
             to: "bbbb".into(),
-            to_version: "0.2.9".into(),
             preflight: Duration::from_millis(10),
             reason: None,
             who: Who::Agent,
         };
         let approver = Approver::new("/w", spidair_approve::Mode::Write);
         approver.restore_grants(&[("bash".into(), "cargo".into())]);
-        let env = restart_env(&meta, Some(&approver), None, None);
+        let env = restart_env(&meta, Some(&approver));
         let value = |key: &str| {
             env.iter()
                 .find(|(name, _)| name == key)
@@ -1682,7 +1074,7 @@ mod tests {
             "the session's grants, in the shape `inherited_grants` reads"
         );
         // Without an approver (a test, or a mode that has none) neither variable is set.
-        let bare = restart_env(&meta, None, None, None);
+        let bare = restart_env(&meta, None);
         assert!(
             bare.iter()
                 .all(|(name, _)| name != crate::approve::INHERITED_MODE_ENV && name != crate::approve::GRANTS_ENV)
@@ -1775,11 +1167,11 @@ mod tests {
         assert!(error.contains("no session file"), "{error}");
     }
 
-    /// A session entry of `custom_type` with `data`, as the engine writes it.
-    fn custom_entry(custom_type: &str, data: Value) -> Entry {
+    /// The session entry the hand-over writes before the `exec`, as the old engine writes it.
+    fn carried_entry(from: &str, away: &Value) -> Entry {
         Entry::Custom(spidair_session::CustomEntry {
-            custom_type: custom_type.to_owned(),
-            data: Some(data),
+            custom_type: CARRIED_ENTRY.to_owned(),
+            data: Some(json!({"from": from, "extensions": {"away": away}})),
             id: "entry".to_owned(),
             parent_id: None,
             timestamp: String::new(),
@@ -1787,62 +1179,47 @@ mod tests {
         })
     }
 
-    /// The session entry the hand-over writes before the `exec`, as the old engine writes it.
-    fn carried_entry(from: &str, away: &Value) -> Entry {
-        custom_entry(CARRIED_ENTRY, json!({"from": from, "extensions": {"away": away}}))
-    }
-
-    /// The `engine_restart` marker the new engine writes once it is up (`after_restart`).
-    fn marker_entry(from: &str) -> Entry {
-        custom_entry(ENTRY_TYPE, json!({"from": from}))
+    fn a_message_entry() -> Entry {
+        Entry::Custom(spidair_session::CustomEntry {
+            custom_type: "engine_restart".to_owned(),
+            data: Some(json!({"from": "aaaa"})),
+            id: "other".to_owned(),
+            parent_id: None,
+            timestamp: String::new(),
+            extra: spidair_types::Extra::new(),
+        })
     }
 
     #[test]
     fn the_carried_state_is_restored_only_by_the_restart_that_wrote_it() {
+        let entries = vec![
+            a_message_entry(),
+            carried_entry("aaaa", &json!({"since": 1.0})),
+            carried_entry("cccc", &json!({"since": 3.0})),
+        ];
+        // The restart this process came from: `SPIDAIR_RESTARTED` is the commit that wrote the entry.
         assert_eq!(
-            carried_state_of(
-                &[marker_entry("zzzz"), carried_entry("aaaa", &json!({"since": 1.0}))],
-                "aaaa"
-            ),
+            carried_state_of(&entries, "aaaa"),
             Some(json!({"away": {"since": 1.0}})),
-            "the state written after the last marker is this restart's"
+            "the last entry of that build wins"
         );
         assert_eq!(
-            carried_state_of(&[carried_entry("aaaa", &json!({"since": 1.0}))], "bbbb"),
+            carried_state_of(&entries, "bbbb"),
             None,
             "an entry of another build is not this restart's"
         );
         assert_eq!(carried_state_of(&[], "aaaa"), None);
         assert_eq!(
-            carried_state_of(&[marker_entry("aaaa")], "aaaa"),
+            carried_state_of(&[a_message_entry()], "aaaa"),
             None,
-            "a marker alone carries no extension state"
+            "the restart's own entry carries no extension state"
         );
-    }
-
-    /// A state older than the newest marker belongs to an earlier restart, which its own engine restored. A restart that
-    /// wrote no state (an engine from before the state was always written) must not bring that one back: away turned
-    /// off since would be on again.
-    #[test]
-    fn a_state_older_than_the_last_restart_marker_restores_nothing() {
-        let entries = vec![
-            carried_entry("aaaa", &json!({"awayOff": false, "since": 1.0})),
-            marker_entry("aaaa"),
-            custom_entry("message", json!({})),
+        // A later entry of this build wins over an earlier one: two restarts of the same build in a row.
+        let twice = vec![
+            carried_entry("aaaa", &json!({"since": 1.0})),
+            carried_entry("aaaa", &json!({"since": 2.0})),
         ];
-        assert_eq!(
-            carried_state_of(&entries, "aaaa"),
-            None,
-            "the on state of the earlier restart is not restored by a later one"
-        );
-        // The same state with no marker after it is this restart's, and a later state of this build replaces it.
-        let mut written = entries[..1].to_vec();
-        written.push(carried_entry("aaaa", &json!({"awayOff": true})));
-        assert_eq!(
-            carried_state_of(&written, "aaaa"),
-            Some(json!({"away": {"awayOff": true}})),
-            "the newest state wins"
-        );
+        assert_eq!(carried_state_of(&twice, "aaaa"), Some(json!({"away": {"since": 2.0}})));
     }
 
     #[test]
@@ -1852,136 +1229,6 @@ mod tests {
             custom.data = Some(json!({"from": "aaaa"}));
         }
         assert_eq!(carried_state_of(&[entry], "aaaa"), None);
-    }
-
-    /// The hand-over of the engine `host` (the one running now) into `candidate`: it writes the restart's state, then
-    /// the `exec` (the new engine is the caller's next step).
-    #[cfg(unix)]
-    fn hand_over_into(
-        handle: &Arc<Handle>,
-        ui: &UnboundedSender<UiRequest>,
-        shared: &SharedSession,
-        approver: &Approver,
-        host: &ExtHost,
-        candidate: &Path,
-    ) {
-        handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
-        assert!(
-            hand_over(handle, ui, Some(shared), approver, host),
-            "the restart hands over"
-        );
-    }
-
-    /// The new engine's marker, written once it is up: after it restored the state (`after_restart` runs during the
-    /// session's setup, after `restore_carried_state`).
-    #[cfg(unix)]
-    fn new_engine_starts(shared: &SharedSession) {
-        lock(shared)
-            .append_custom(ENTRY_TYPE, Some(json!({"from": crate::build_identity::build_commit()})))
-            .unwrap();
-    }
-
-    /// What the new engine restores into `host` from the session, as `restore_carried_state` reads it.
-    #[cfg(unix)]
-    fn restore_into(shared: &SharedSession, host: &ExtHost, from: &str) {
-        let entries = lock(shared).path_entries().unwrap_or_default();
-        if let Some(state) = carried_state_of(&entries, from) {
-            host.restore_state(&state);
-        }
-    }
-
-    /// A hand-over writes its state entry even when no extension has state: the entry is then the restart's own, and an
-    /// older state of the session is never the one the new engine reads.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hand_over_writes_its_state_entry_even_when_no_extension_has_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let candidate = script(dir.path(), "empty-state-spidair", "echo 'spidair 0.2.0 (0e00)'; exit 0");
-        let (handle, shared) = attached(dir.path());
-        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
-        let host = ExtHost::new(Arc::new(Allow), &["away".to_owned()], Vec::new());
-        hand_over_into(&handle, &ui, &shared, &approver, &host, &candidate);
-        let entries = lock(&shared).path_entries().unwrap();
-        assert_eq!(
-            carried_state_of(&entries, crate::build_identity::build_commit()),
-            Some(json!({})),
-            "the restart wrote its (empty) state"
-        );
-    }
-
-    /// Away is on across a restart: the new engine restores it with the same `since`.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_restart_with_away_on_restores_it_in_the_new_engine() {
-        let dir = tempfile::tempdir().unwrap();
-        let candidate = script(dir.path(), "away-on-spidair", "echo 'spidair 0.2.0 (a0a0)'; exit 0");
-        let (handle, shared) = attached(dir.path());
-        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
-        let old = ExtHost::new(Arc::new(Allow), &[], Vec::new());
-        old.command("afk", "");
-        let since = old.carried_state()["away"]["since"].clone();
-        hand_over_into(&handle, &ui, &shared, &approver, &old, &candidate);
-        let new = ExtHost::new(Arc::new(Allow), &[], Vec::new());
-        restore_into(&shared, &new, crate::build_identity::build_commit());
-        assert_eq!(
-            new.carried_state()["away"]["awayOff"],
-            json!(false),
-            "away is on in the new engine"
-        );
-        assert_eq!(new.carried_state()["away"]["since"], since, "the same since");
-    }
-
-    /// The regression: away on, the operator turns it off by typing and the agent has the report; the next restart writes
-    /// that off state, so the engine after it stays off. Before the fix the restart after the turn-off wrote nothing (the
-    /// off state was empty), and the `engine_restart_state` of the earlier restart, away on, was restored instead.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_away_turned_off_by_the_operator_stays_off_across_a_later_restart() {
-        use spidair_ext::event::EventName;
-        let dir = tempfile::tempdir().unwrap();
-        let first_candidate = script(dir.path(), "away-off-first", "echo 'spidair 0.2.0 (0f01)'; exit 0");
-        let second_candidate = script(dir.path(), "away-off-second", "echo 'spidair 0.2.0 (0f02)'; exit 0");
-        let (handle, shared) = attached(dir.path());
-        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
-        let build = crate::build_identity::build_commit();
-
-        // The first restart: away is on.
-        let first = ExtHost::new(Arc::new(Allow), &[], Vec::new());
-        first.command("afk", "");
-        hand_over_into(&handle, &ui, &shared, &approver, &first, &first_candidate);
-
-        // The new engine is a process of its own: it opens the session file with a handle of its own (the old engine's
-        // handle is given away by the hand-over). It has away on; the operator is back and types, so away is off and the
-        // report reaches the agent.
-        let path = lock(&shared).path().to_path_buf();
-        let (next_handle, next_shared) = attached_to(Session::open(&path).unwrap());
-        let second = ExtHost::new(Arc::new(Allow), &[], Vec::new());
-        restore_into(&next_shared, &second, build);
-        new_engine_starts(&next_shared);
-        assert_eq!(second.carried_state()["away"]["awayOff"], json!(false));
-        second.emit(EventName::Input, json!({"text": "back", "source": "interactive"}));
-        let report = second.carried_state()["away"]["reportNotice"]
-            .as_str()
-            .expect("the report waits for the agent")
-            .to_owned();
-        second.emit(
-            EventName::MessageEnd,
-            json!({"message": {"role": "custom", "customType": "system_notice", "content": report}}),
-        );
-        assert_eq!(second.carried_state()["away"]["awayOff"], json!(true));
-
-        // The second restart, with away off: the engine after it restores off, not the on state of the first restart.
-        hand_over_into(&next_handle, &ui, &next_shared, &approver, &second, &second_candidate);
-        let third = ExtHost::new(Arc::new(Allow), &[], Vec::new());
-        restore_into(&next_shared, &third, build);
-        assert_eq!(
-            third.carried_state()["away"]["awayOff"],
-            json!(true),
-            "away stays off across the restart"
-        );
     }
 
     #[cfg(unix)]
@@ -2040,86 +1287,20 @@ mod tests {
     /// The handle of a run whose live session is on disk in `dir`, with an agent that never answers: what a restart
     /// is requested through.
     fn attached(dir: &Path) -> (Arc<Handle>, SharedSession) {
-        attached_to(session_on_disk(dir))
-    }
-
-    /// [`attached`] for the session given: the engine that runs it, with its own handle on the session file.
-    fn attached_to(session: Session) -> (Arc<Handle>, SharedSession) {
         // The running binary is the test binary: a candidate script is then another build, as a rebuild would be.
         remember_exe();
-        let shared: SharedSession = Arc::new(Mutex::new(session));
+        let shared: SharedSession = Arc::new(Mutex::new(session_on_disk(dir)));
         let agent = Agent::new(spidair_agent::AgentConfig::new(
             Arc::new(Silent),
             spidair_types::Model::default(),
         ));
         let handle = Arc::new(Handle::default());
-        handle.attach(
-            &args(&[]),
-            agent,
-            Registry::new(shared_dir(&shared).join("runs")),
-            Arc::clone(&shared),
-        );
+        handle.attach(&args(&[]), agent, Registry::new(dir.join("runs")), Arc::clone(&shared));
         (handle, shared)
-    }
-
-    /// The folder of a shared session's file (its runs folder is next to it in these tests).
-    fn shared_dir(shared: &SharedSession) -> PathBuf {
-        lock(shared).path().parent().map(Path::to_path_buf).unwrap_or_default()
     }
 
     fn host() -> ExtHost {
         ExtHost::new(Arc::new(Allow), &[], Vec::new())
-    }
-
-    /// The first line a job's command prints.
-    #[cfg(unix)]
-    async fn first_line(progress: &mut tokio::sync::mpsc::UnboundedReceiver<spidair_types::JobProgress>) -> String {
-        loop {
-            match progress.recv().await.unwrap() {
-                spidair_types::JobProgress::LastLine(line) if !line.is_empty() => return line,
-                _ => {}
-            }
-        }
-    }
-
-    /// The exec of a restart ends every task of this engine: a process group that ignores its SIGTERM gets the SIGKILL
-    /// before it.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_hand_over_ends_a_command_that_ignores_sigterm() {
-        use spidair_types::{Tool as _, ToolContext, ToolOutcome};
-        let dir = tempfile::tempdir().unwrap();
-        let (_handle, _shared) = attached(dir.path());
-        let agent = Agent::new(spidair_agent::AgentConfig::new(
-            Arc::new(Silent),
-            spidair_types::Model::default(),
-        ));
-        let ctx = ToolContext {
-            cwd: dir.path().to_path_buf(),
-            ..ToolContext::default()
-        };
-        let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
-        let args = json!({"command": command, "background": true});
-        let outcome = spidair_tools::BashTool::default().execute("c".into(), args, ctx).await;
-        let Ok(ToolOutcome::Pending(mut job)) = outcome else {
-            panic!("expected a job");
-        };
-        let mut progress = job.progress.take().unwrap();
-        let sleeper = first_line(&mut progress).await;
-        stop_for_hand_over(&agent, None).await;
-        // The SIGKILL is the last thing the hand-over does to it, and the kernel ends the process a moment later. Without one
-        // it would sleep for 30 s.
-        let runs = || {
-            std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim())).is_ok_and(|stat| !stat.contains(") Z"))
-        };
-        let sent = Instant::now();
-        while runs() {
-            assert!(
-                sent.elapsed() < Duration::from_secs(5),
-                "the job's process {sleeper} still runs"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 
     /// The text of a tool result, for substring checks (its blocks' debug form).
@@ -2141,7 +1322,7 @@ mod tests {
         assert_eq!(accepted.candidate, std::fs::canonicalize(&candidate).unwrap());
         let text = accepted.tool_text(false);
         assert!(
-            text.starts_with("restart scheduled:") && text.contains("-> 0.2.0"),
+            text.starts_with("restart scheduled:") && text.contains("-> cafe"),
             "{text}"
         );
         assert!(!text.contains("force was set"), "{text}");
@@ -2157,30 +1338,14 @@ mod tests {
         assert!(handle.take_pending().is_none(), "taken once");
     }
 
-    /// Two requests race through their preflights (each takes half a second): the production `request`, not the model.
-    /// One is scheduled and the other is refused; the scheduled one is the one handed over.
     #[cfg(unix)]
     #[test]
-    fn two_restart_requests_racing_through_their_preflights_schedule_one() {
+    fn a_forced_restart_says_that_running_work_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
-        let first = script(dir.path(), "race-a", "sleep 0.5; echo 'spidair 0.2.0 (aaaa)'; exit 0");
-        let second = script(dir.path(), "race-b", "sleep 0.5; echo 'spidair 0.2.0 (bbbb)'; exit 0");
+        let candidate = script(dir.path(), "forced", "echo 'spidair 0.2.0 (beef)'; exit 0");
         let (handle, _shared) = attached(dir.path());
-        let mut requests = Vec::new();
-        for candidate in [first, second] {
-            let handle = Arc::clone(&handle);
-            requests.push(std::thread::spawn(move || {
-                handle
-                    .request(candidate.to_str(), None, false, Who::Agent)
-                    .map(|a| a.meta.to)
-            }));
-        }
-        let answers: Vec<_> = requests.into_iter().map(|r| r.join().unwrap()).collect();
-        let scheduled: Vec<&String> = answers.iter().filter_map(|a| a.as_ref().ok()).collect();
-        assert_eq!(scheduled.len(), 1, "one restart is scheduled: {answers:?}");
-        let pending = handle.take_pending().expect("the scheduled restart");
-        assert_eq!(&pending.meta.to, scheduled[0], "the hand-over is the scheduled restart");
-        assert!(handle.take_pending().is_none(), "handed over once");
+        let accepted = handle.request(candidate.to_str(), None, true, Who::Agent).unwrap();
+        assert!(accepted.tool_text(true).contains("force was set"));
     }
 
     #[cfg(unix)]
@@ -2247,23 +1412,12 @@ mod tests {
         assert!(out.is_error && text_of(&out).contains("no session file"), "{out:?}");
     }
 
-    /// The next notice, past the status lines of a restart check (they come and go with the check, in any order against
-    /// the notice).
-    async fn next_notice(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> UiRequest {
-        loop {
-            let message = rx.recv().await.expect("a message");
-            if !matches!(message, UiRequest::RestartCheck { .. }) {
-                return message;
-            }
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_operator_restart_notices_its_refusal_or_its_schedule() {
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let bare = Arc::new(Handle::default());
         assert!(!command(&ui, bare, String::new()).await);
-        let UiRequest::Notify { text, level, .. } = next_notice(&mut rx).await else {
+        let UiRequest::Notify { text, level, .. } = rx.recv().await.expect("a notice") else {
             panic!("a notice")
         };
         assert_eq!(level, Level::Error);
@@ -2278,12 +1432,12 @@ mod tests {
         let candidate = script(dir.path(), "op-spidair", "echo 'spidair 0.2.0 (abcd)'; exit 0");
         let (handle, _shared) = attached(dir.path());
         assert!(command(&ui, Arc::clone(&handle), candidate.display().to_string()).await);
-        let UiRequest::Notify { text, level, .. } = next_notice(&mut rx).await else {
+        let Some(UiRequest::Notify { text, level, .. }) = rx.recv().await else {
             panic!("a notice")
         };
         assert_eq!(level, Level::Info);
         assert!(
-            text.starts_with("restarting into spidair 0.2.0 ") && text.contains("-> 0.2.0"),
+            text.starts_with("restarting into ") && text.contains("-> abcd"),
             "{text}"
         );
         assert!(
@@ -2292,58 +1446,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_windows_path_is_shown_without_its_extended_length_prefix() {
-        assert_eq!(
-            display_path(Path::new(r"\\?\C:\Users\rt\spidair.exe")),
-            r"C:\Users\rt\spidair.exe"
-        );
-        assert_eq!(
-            display_path(Path::new(r"\\?\UNC\share\rt\spidair.exe")),
-            r"\\share\rt\spidair.exe"
-        );
-        assert_eq!(display_path(Path::new("/usr/bin/spidair")), "/usr/bin/spidair");
-    }
-
-    /// The next message of a test's channel, within five seconds.
-    async fn next_within(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> UiRequest {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("a message in time")
-            .expect("a message")
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_check_status_is_drawn_at_once_and_removed_last() {
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let checking = Checking::start(ui, "/srv/spidair".to_owned());
-        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the first status comes at once")
-            .expect("a status");
-        let UiRequest::RestartCheck { text: Some(text) } = first else {
-            panic!("a status line")
-        };
-        let counted = text.strip_prefix("Restarting into /srv/spidair: checking the new build\u{2026} ");
-        assert!(
-            counted.is_some_and(|t| t.starts_with("0.") && t.ends_with(" s")),
-            "{text}"
-        );
-        drop(checking);
-        let mut message = next_within(&mut rx).await;
-        while matches!(message, UiRequest::RestartCheck { text: Some(_) }) {
-            message = next_within(&mut rx).await;
-        }
-        assert!(
-            matches!(message, UiRequest::RestartCheck { text: None }),
-            "the status line is removed last"
-        );
-        assert!(rx.try_recv().is_err(), "nothing after the removal");
-    }
-
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hand_over_needs_a_scheduled_restart_and_passes_the_candidate_on() {
+    #[test]
+    fn a_hand_over_needs_a_scheduled_restart_and_passes_the_candidate_on() {
         let dir = tempfile::tempdir().unwrap();
         let candidate = script(dir.path(), "handover-spidair", "echo 'spidair 0.2.0 (d00d)'; exit 0");
         let (handle, shared) = attached(dir.path());
@@ -2357,44 +1462,11 @@ mod tests {
         );
         handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
         assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host));
-        let UiRequest::Handover(handover) = next_within(&mut rx).await else {
+        let Ok(UiRequest::Handover(handover)) = rx.try_recv() else {
             panic!("the hand-over request")
         };
         assert_eq!(handover.program, std::fs::canonicalize(&candidate).unwrap());
         assert!(handover.args.iter().any(|a| a == "--session"));
-    }
-
-    /// The cut-over of a hand-over (#33): the agent stops and the session is given away before the new build is handed
-    /// over. Afterwards no run starts and nothing is appended to the session.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hand_over_stops_the_agent_and_gives_the_session_away_before_the_new_build_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let candidate = script(dir.path(), "cutover-spidair", "echo 'spidair 0.2.0 (5707)'; exit 0");
-        let (handle, shared) = attached(dir.path());
-        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
-        handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
-        assert!(hand_over(&handle, &ui, Some(&shared), &approver, &host()));
-        let UiRequest::Handover(_) = next_within(&mut rx).await else {
-            panic!("the hand-over request")
-        };
-        assert!(
-            lock(&shared).is_detached(),
-            "the session is given away before the new build starts"
-        );
-        assert!(
-            lock(&shared).append_custom("after the hand-over", None).is_err(),
-            "nothing is appended after the hand-over"
-        );
-        let agent = handle.agent.get().expect("the agent of the run");
-        // The silent provider fails a run at once, so being idle later does not show that none started.
-        assert!(agent.is_stopped(), "the agent is stopped before the hand-over");
-        agent.start(Message::User(spidair_types::UserMessage::new(
-            "typed after the hand-over",
-        )));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(agent.is_idle(), "no run starts after the hand-over");
     }
 
     #[cfg(unix)]

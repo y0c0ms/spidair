@@ -6,10 +6,6 @@
 //! scrolls that band with DECSTBM and SU, then writes only the cells that still differ. Rows outside the band are
 //! not touched.
 //!
-//! The scroll moves whole rows, and a terminal moves the pictures on them too: a page in the side column went up with the
-//! transcript and stayed there, cut (operator, 2026-12-27). So nothing is scrolled while a picture is on the screen
-//! ([`Pictures`]): the changed cells are written, and no picture is ever moved.
-//!
 //! The sequences are VT100 and xterm: SGR reset (the rows the terminal inserts take the default background), DECSTBM
 //! to the band, SU by the shift, and DECSTBM reset (which also homes the cursor; ratatui moves before each run of cells).
 //! Ghostty, `WezTerm`, xterm and tmux implement them. Terminals without them would show scrolled rows wrong; the
@@ -17,8 +13,6 @@
 
 use std::cell::Cell as Slot;
 use std::io::{self, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
@@ -105,30 +99,6 @@ pub(super) struct ScrollBackend<W: Write> {
     /// what `get_cursor_position` answers: asking the terminal (`ESC [6n`) blocked up to 2 s on each clear and ended
     /// the session with "The cursor position could not be read" on a terminal that does not answer.
     cursor: Position,
-    pictures: Pictures,
-}
-
-/// Whether a picture is on the screen, told by who draws the frame while it is drawn. A clone tells the same backend.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Pictures(Arc<Shown>);
-
-#[derive(Debug, Default)]
-struct Shown {
-    now: AtomicBool,
-    before: AtomicBool,
-}
-
-impl Pictures {
-    /// Says whether the frame being drawn has a picture. The one before it counts too: its pictures leave the terminal only
-    /// after the frame is written.
-    pub(super) fn set(&self, shown: bool) {
-        let before = self.0.now.swap(shown, Ordering::Relaxed);
-        self.0.before.store(before, Ordering::Relaxed);
-    }
-
-    fn any(&self) -> bool {
-        self.0.now.load(Ordering::Relaxed) || self.0.before.load(Ordering::Relaxed)
-    }
 }
 
 impl<W: Write> ScrollBackend<W> {
@@ -140,13 +110,7 @@ impl<W: Write> ScrollBackend<W> {
             area: Slot::new(area),
             cursor_visible: false,
             cursor: Position::ORIGIN,
-            pictures: Pictures::default(),
         }
-    }
-
-    /// Where the drawer of a frame says whether it has a picture.
-    pub(super) fn pictures(&self) -> Pictures {
-        self.pictures.clone()
     }
 }
 
@@ -165,11 +129,7 @@ impl<W: Write> Backend for ScrollBackend<W> {
             next[(x, y)] = cell.clone();
         }
         let mut prev = std::mem::replace(&mut self.shown, next);
-        let band = if self.pictures.any() {
-            None
-        } else {
-            find_band(&prev, &self.shown)
-        };
+        let band = find_band(&prev, &self.shown);
         if let Some(band) = band {
             shift_up(&mut prev, band);
             write_scroll(&mut self.inner, band)?;
@@ -187,11 +147,7 @@ impl<W: Write> Backend for ScrollBackend<W> {
 
     fn show_cursor(&mut self) -> io::Result<()> {
         self.cursor_visible = true;
-        // A terminal that is gone is found by the flush of the same frame. Here an error would reach ratatui's `Drop`, which
-        // prints it to the same dead terminal: that print panics, and the panic report ended the engine with an abort
-        // before its clean-up (two core dumps, 2026-12-24).
-        self.inner.show_cursor().ok();
-        Ok(())
+        self.inner.show_cursor()
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
@@ -207,15 +163,12 @@ impl<W: Write> Backend for ScrollBackend<W> {
         self.clear_region(ClearType::All)
     }
 
-    /// The whole screen is erased from its first cell on, not with `ESC [2J`: that one also frees the kitty pictures on the
-    /// screen with their data (Ghostty, and herdr, which has its terminal model), and a view that then places the picture it
-    /// has sent places nothing. ratatui clears at every resize, so the page of an open PDF went blank with it.
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        if !matches!(clear_type, ClearType::All) {
-            return self.inner.clear_region(clear_type);
+        self.inner.clear_region(clear_type)?;
+        if matches!(clear_type, ClearType::All) {
+            self.shown = Buffer::empty(self.area.get());
         }
-        self.shown = Buffer::empty(self.area.get());
-        write!(self.inner, "\x1b[0m\x1b[H\x1b[J")
+        Ok(())
     }
 
     fn size(&self) -> io::Result<Size> {

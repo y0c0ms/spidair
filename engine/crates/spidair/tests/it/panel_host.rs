@@ -9,7 +9,6 @@ use spidair::config::Settings;
 use spidair::panel_host::{browser_feed, panel_settings};
 use spidair_tui::panel::diagram::PROMPT_HINT;
 use spidair_tui::panel::image::ImageMode;
-use spidair_tui::panel::settings::PanelSettings;
 
 use crate::support::Env;
 use crate::support::mock::Reply;
@@ -38,7 +37,7 @@ fn panel_block_in_settings_reaches_panel_settings() {
 fn absent_panel_block_gives_the_defaults() {
     let (_dir, loaded) = load(&json!({"defaultModel": "m"}));
     let panel = panel_settings(&loaded.unwrap()).unwrap();
-    assert_eq!(panel, PanelSettings::default());
+    assert_eq!(panel, spidair_tui::panel::settings::PanelSettings::default());
     assert_eq!(panel.max_width_pct, 60);
     assert!(panel.auto_open_browser);
 }
@@ -64,15 +63,10 @@ fn panel_block_that_is_not_an_object_is_an_error() {
     assert!(err.contains("panel"), "{err:?}");
 }
 
-/// The panel settings with the Browser tab on.
-fn with_tab() -> PanelSettings {
-    PanelSettings::default().with_browser_tab(true)
-}
-
 #[test]
 fn absent_daemon_file_gives_no_browser_feed() {
     let home = tempfile::Builder::new().prefix("panel-home").tempdir().unwrap();
-    assert!(browser_feed(home.path(), &with_tab()).is_none());
+    assert!(browser_feed(home.path()).is_none());
 }
 
 #[cfg(unix)]
@@ -86,7 +80,7 @@ fn unreadable_daemon_file_gives_no_browser_feed() {
     std::fs::write(&file, json!({"port": 1, "viewToken": "t"}).to_string()).unwrap();
     // Group- and world-readable: refused, so no feed.
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(browser_feed(home.path(), &with_tab()).is_none());
+    assert!(browser_feed(home.path()).is_none());
 }
 
 #[cfg(unix)]
@@ -100,9 +94,7 @@ fn private_daemon_file_gives_a_browser_feed() {
     // Nothing listens on port 1: the feed's thread fails to connect and the feed just ends.
     std::fs::write(&file, json!({"port": 1, "viewToken": "t"}).to_string()).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(browser_feed(home.path(), &with_tab()).is_some());
-    // Without the Browser tab nothing shows it: no connection is made.
-    assert!(browser_feed(home.path(), &PanelSettings::default()).is_none());
+    assert!(browser_feed(home.path()).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

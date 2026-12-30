@@ -14,8 +14,7 @@ use spidair_types::{BoxFuture, Message, UserMessage, ids};
 use tokio::sync::Notify;
 
 const RATE_LIMIT: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
-/// An overflow that reads like a limit too.
-const OVERFLOW: &str = "429 prompt is too long: 213462 tokens > 200000 maximum";
+const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
 const MIN: Duration = Duration::from_mins(1);
 const HOUR: Duration = Duration::from_hours(1);
 /// The slack the wall clock needs against the paused tokio clock.
@@ -367,37 +366,4 @@ async fn a_reset_past_the_eight_hour_cap_is_reported_and_never_resumed() {
     tokio::time::sleep(10 * HOUR).await;
     assert_eq!(mock.count(), 1, "no resume was sent");
     assert_eq!(resume_turns(&mock), 0);
-}
-
-/// Away mode does not report the work as done while a resume may come.
-#[tokio::test(start_paused = true)]
-async fn work_is_pending_from_the_limit_until_the_resume_is_cancelled() {
-    let gate = Arc::new(Notify::new());
-    let source: Arc<dyn UsageSource> = Arc::new(Gated(gate.clone(), vec![exhausted_until(now_ms() + 3_600_000)]));
-    let mock = Mock::new(vec![Reply::Fail(RATE_LIMIT.into())]);
-    let agent = agent(&mock, Some(source));
-    agent.prompt(user("go")).await;
-    assert!(agent.is_idle() && agent.pending_resume().is_none());
-    assert!(agent.work_pending(), "the reset is being looked up");
-    gate.notify_one();
-    pending(&agent).await;
-    assert!(agent.work_pending(), "the resume is scheduled");
-    assert!(agent.cancel_usage_wait());
-    assert!(!agent.work_pending(), "nothing comes any more");
-}
-
-/// The user opens another session while a resume waits: "continue the previous task" must not be said to that one.
-#[tokio::test(start_paused = true)]
-async fn a_pending_resume_does_not_follow_into_another_session() {
-    let mock = Mock::new(vec![Reply::Fail(RATE_LIMIT.into()), text("resumed")]);
-    let windows: Arc<dyn UsageSource> = Arc::new(Windows(vec![exhausted_until(now_ms() + 15 * 60_000)]));
-    let agent = agent(&mock, Some(windows));
-    agent.set_session_id(Some("one".into()));
-    agent.prompt(user("work")).await;
-    pending(&agent).await;
-    agent.switch_conversation(Some("two".into()), Vec::new(), true);
-    assert!(agent.pending_resume().is_none());
-    tokio::time::sleep(HOUR).await;
-    assert_eq!(mock.count(), 1, "nothing was sent into the other session");
-    assert!(!agent.work_pending());
 }

@@ -1,19 +1,19 @@
 ---
 source: crates/spidair-tui/src/panel/side/collapsed.rs
-expression: "snapshot_with(mode, 12, &main, current)"
+expression: "snapshot_with(IconMode::Unicode, 12, &main, 0)"
 ---
 │« 
-│A2
-│D•
-│B 
-│F+
-│T 
+│◉2
+│◇•
+│⊕ 
+│▤+
+│☐ 
 │  
 │  
 │  
-│A 
-│F•
-│R 
+│✳ 
+│▤●
+│◉ 
 --
    
  ^^

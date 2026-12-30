@@ -1,6 +1,5 @@
 //! Tests of the Git tab's commit graph: the reads of a real fixture (refs, the page on scroll), the keys (`g`, `enter`,
-//! `F`, `/`), the commit menu, the wheel over the graph, the two modes of the tab, and the commit box's `+`/`-` and rule
-//! drag in the changes mode.
+//! `F`, `/`, `+`/`-`), the commit menu, the rule drag and the wheel over the pane.
 
 use std::path::Path;
 
@@ -8,7 +7,7 @@ use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use super::graph::{self, Commit, Filter, Ref};
-use super::tests::{ch, git, key, render_at, sample_view, screen, settle, view_of, write};
+use super::tests::{ch, git, key, sample_view, screen, settle, view_of, write};
 use super::view::Canvas;
 use super::*;
 use crate::panel::settings::GitGraph;
@@ -110,10 +109,6 @@ fn the_graph_pages_on_scroll_and_a_refresh_keeps_the_commits_already_loaded() {
         view.graph_commits.len(),
         "the lanes cover every loaded commit"
     );
-
-    view.refresh();
-    settle(&mut view);
-    assert_eq!(view.graph_commits.len(), graph::PAGE + 5, "a refresh keeps both pages");
 }
 
 #[test]
@@ -128,7 +123,7 @@ fn g_focuses_the_graph_and_enter_opens_the_commit_in_the_main_view() {
     assert_eq!(view.graph_cursor, 1);
     assert!(view.on_key(key(KeyCode::Enter)));
     match view.take_request() {
-        Some(ViewRequest::OpenCommit { hash, subject, .. }) => {
+        Some(ViewRequest::OpenCommit { hash, subject }) => {
             assert_eq!(hash, "2222222bbbb");
             assert_eq!(subject, "main one");
         }
@@ -147,7 +142,6 @@ fn f_cycles_the_filter_and_a_branch_click_lights_that_branch() {
     assert_eq!(view.graph_filter, Filter::Mine);
     assert!(view.on_key(ch('F')));
     assert_eq!(view.graph_filter, Filter::All);
-    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(key(KeyCode::Enter)));
     assert_eq!(view.graph_lit.as_deref(), Some("feat/edit-view"), "the branch is lit");
@@ -158,27 +152,6 @@ fn f_cycles_the_filter_and_a_branch_click_lights_that_branch() {
         view.graph_lit, None,
         "a second click on the lit branch puts the graph back to plain"
     );
-
-    assert_a_click_lights_the_branch(&mut view);
-}
-
-fn assert_a_click_lights_the_branch(view: &mut GitView) {
-    // The mouse does the same.
-    render_at(view, 52, 40);
-    let row = view
-        .hits
-        .iter()
-        .find(|(_, drawn)| *drawn == Row::Branch(1))
-        .map(|(y, _)| *y)
-        .expect("the branch row is drawn");
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 6,
-        row,
-        modifiers: crossterm::event::KeyModifiers::NONE,
-    };
-    assert!(view.on_mouse(click, Rect::new(0, 0, 52, 40), Wheel::default()));
-    assert_eq!(view.graph_lit.as_deref(), Some("feat/edit-view"), "a click lights it");
 }
 
 #[test]
@@ -220,8 +193,6 @@ fn a_lit_branch_flags_its_history_and_leaves_the_other_commits_plain() {
 #[test]
 fn slash_searches_the_loaded_commits_by_subject_and_author() {
     let mut view = view_with_graph();
-    view.graph_commits[1].author = "Grace".to_owned();
-    view.graph = graph::layout(&view.graph_commits);
     view.graph_focus = true;
     assert!(view.on_key(ch('/')));
     for c in "keys".chars() {
@@ -233,11 +204,6 @@ fn slash_searches_the_loaded_commits_by_subject_and_author() {
         view.graph_search.is_empty() && !view.graph_typing,
         "esc drops the search"
     );
-    assert!(view.on_key(ch('/')));
-    for c in "grace".chars() {
-        assert!(view.on_key(ch(c)));
-    }
-    assert_eq!(view.graph_shown(), vec![1], "the author matches too");
 }
 
 #[test]
@@ -308,34 +274,22 @@ fn checkout_detached_refuses_a_dirty_tree_and_branch_here_names_the_branch_at_th
 }
 
 #[test]
-fn plus_and_minus_resize_the_commit_box_within_its_bounds() {
+fn plus_and_minus_resize_the_graph_pane_within_its_bounds() {
     let mut view = view_with_graph();
-    view.box_rows = 10;
+    view.graph_rows = 10;
     assert!(view.on_key(ch('+')));
-    assert_eq!(view.box_height(40), 11, "+ makes the box one row taller");
+    assert_eq!(view.graph_height(40), 11, "+ makes the pane one row taller");
     for _ in 0..40 {
         view.on_key(ch('-'));
     }
-    assert_eq!(
-        view.box_height(40),
-        view::BOX_HEIGHT,
-        "the box never shrinks below its minimum"
-    );
-    assert_eq!(
-        view.box_height(7),
-        0,
-        "and takes no rows where the list would be left under three"
-    );
-    for _ in 0..60 {
-        view.on_key(ch('+'));
-    }
-    assert_eq!(view.box_height(40), 40 - MIN_LIST, "the box leaves the list its rows");
+    assert_eq!(view.graph_height(40), 5, "the pane never shrinks below its minimum");
+    assert_eq!(view.graph_height(12), 0, "and takes no rows where there is no room");
 }
 
 #[test]
-fn a_drag_of_the_rule_sets_the_box_height_from_the_pointer() {
+fn a_drag_of_the_rule_sets_the_pane_height_from_the_pointer() {
     let mut view = view_with_graph();
-    view.message_area = Rect::new(0, 20, 52, 10);
+    view.graph_area = Rect::new(0, 20, 52, 10);
     let at = |kind, row| MouseEvent {
         kind,
         column: 3,
@@ -344,11 +298,11 @@ fn a_drag_of_the_rule_sets_the_box_height_from_the_pointer() {
     };
     let area = Rect::new(0, 0, 52, 40);
     assert!(view.on_mouse(at(MouseEventKind::Down(MouseButton::Left), 20), area, Wheel::default()));
-    assert!(view.dragging, "the box's top rule takes the drag");
+    assert!(view.dragging, "the rule takes the drag");
     assert!(view.on_mouse(at(MouseEventKind::Drag(MouseButton::Left), 15), area, Wheel::default()));
     assert_eq!(
-        view.box_rows, 15,
-        "the box is as tall as the pointer's distance to its bottom"
+        view.graph_rows, 15,
+        "the pane is as tall as the pointer's distance to its bottom"
     );
     assert!(view.on_mouse(at(MouseEventKind::Up(MouseButton::Left), 15), area, Wheel::default()));
     assert!(!view.dragging);
@@ -374,16 +328,12 @@ fn the_wheel_over_the_graph_moves_its_cursor_by_the_wheel_step() {
 #[test]
 fn a_click_on_a_commit_row_opens_it_and_a_drawn_row_is_found_by_its_screen_row() {
     let mut view = view_with_graph();
-    view.focus_graph();
-    let drawn = screen(&render_at(&mut view, 52, 40));
-    let line = drawn
-        .lines()
-        .position(|line| line.contains("main one"))
-        .unwrap_or_else(|| panic!("the second commit is drawn:\n{drawn}"));
+    view.graph_area = Rect::new(0, 20, 52, 10);
+    view.graph_hits = vec![(22, 0), (23, 1)];
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 6,
-        row: u16::try_from(line).expect("a screen row"),
+        row: 23,
         modifiers: crossterm::event::KeyModifiers::NONE,
     };
     assert!(view.on_mouse(click, Rect::new(0, 0, 52, 40), Wheel::default()));
@@ -411,7 +361,6 @@ fn a_missing_repository_is_an_error_not_an_empty_graph() {
 /// The tab drawn at `width` columns with the graph loaded, in one icon set: the screen as text.
 fn tab_at(width: u16, icons: IconMode) -> String {
     let mut view = view_with_graph();
-    view.focus_graph();
     let theme = Theme::default();
     let area = Rect::new(0, 0, width, 30);
     let mut buf = Buffer::empty(area);
@@ -428,7 +377,6 @@ fn tab_at(width: u16, icons: IconMode) -> String {
 #[test]
 fn the_lit_branch_keeps_its_commits_bright_and_dims_the_others() {
     let mut view = view_with_graph();
-    view.focus_graph();
     // What the read flags for `main`: its two commits and the fork point, not the feature commit.
     view.graph_commits = view
         .graph_commits
@@ -491,8 +439,10 @@ fn the_tab_with_its_graph_draws_in_the_ascii_set_without_box_or_symbol_glyphs() 
         picked.contains("* ") || picked.contains('|'),
         "the graph's dots and lines are ASCII:\n{picked}"
     );
-    // The commit box above the graph draws its border in box characters; the graph's own marks must be ASCII.
-    assert!(!picked.contains('●') && !picked.contains('═'), "{picked}");
+    assert!(
+        !picked.contains('●') && !picked.contains('│') && !picked.contains('═'),
+        "{picked}"
+    );
 }
 
 /// The terminal's capabilities of a kitty terminal, and of one without any picture protocol.
@@ -501,7 +451,6 @@ fn kitty_caps() -> crate::panel::image::Caps {
         kitty: true,
         sixel: false,
         color: true,
-        truecolor: true,
     }
 }
 
@@ -551,16 +500,11 @@ fn herdr_is_a_picture_terminal_for_the_graph() {
         "TERM_PROGRAM" => Some("herdr".to_owned()),
         _ => None,
     };
-    let EnvHint {
-        kitty,
-        color,
-        truecolor,
-    } = env_hint(herdr, false);
+    let EnvHint { kitty, color } = env_hint(herdr);
     let caps = crate::panel::image::Caps {
         kitty,
         sixel: false,
         color,
-        truecolor,
     };
     let mut view = view_with_graph();
     view.graph_env = None;
@@ -589,9 +533,7 @@ fn a_tick_keeps_the_picture_it_drew() {
         String::from_utf8_lossy(&view.take_graph_image_write().unwrap_or_default()).into_owned()
     };
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
-    assert!(!view.shows_picture());
     until_transmitted(|| frame(&mut view));
-    assert!(view.shows_picture());
     let key = view.graph_image_key;
 
     view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
@@ -605,8 +547,6 @@ fn a_tick_keeps_the_picture_it_drew() {
         after_tick.contains("a=p,"),
         "the picture is still placed after a tick: {after_tick}"
     );
-    view.hide_graph_image();
-    assert!(!view.shows_picture());
 }
 
 #[test]
@@ -776,8 +716,6 @@ fn holding_j_for_200_steps_sends_one_picture_per_encode() {
         bytes += written.len();
     }
     eprintln!("holding j, 200 steps: {encodes} picture encodes, {transmits} transmits, {bytes} bytes written");
-    assert_eq!(view.graph_cursor, 200, "every step moved the cursor");
-    assert!(encodes > 0, "scrolling encodes new pictures");
     assert_eq!(transmits, encodes, "each encoded picture is transmitted once");
 }
 
@@ -803,135 +741,4 @@ fn every_branch_leaves_stashes_out() {
         commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>()
     );
     assert_eq!(commits.len(), 2, "init and c1, and nothing of the stash");
-}
-
-#[test]
-fn the_graph_columns_fill_the_row_with_a_gap_and_give_way_to_long_refs_and_authors() {
-    for total in 40..=140 {
-        let cols = graph_view::columns(total, 60);
-        let cells = cols.hash + cols.refs + cols.subject + cols.author + cols.age;
-        assert_eq!(
-            cells + 4,
-            total,
-            "{total} cells: four gaps between five columns, no cell past the row"
-        );
-        assert!(cols.author <= 16, "the author column is capped: {cols:?}");
-        assert!(cols.refs <= 60, "the refs take what they want at most: {cols:?}");
-    }
-    let wide = graph_view::columns(100, 4);
-    assert_eq!(wide.refs, 4, "short refs keep their natural width");
-    assert_eq!(wide.author, 16, "a wide row shows a whole author up to the cap");
-}
-
-#[test]
-fn a_graph_row_with_long_refs_and_an_author_keeps_a_gap_between_its_cells() {
-    let mut view = view_with_graph();
-    view.focus_graph();
-    view.graph_commits[0].author = "Bartholomew Maximilian Ferdinand-Vasquez-Holloway".to_owned();
-    view.graph_commits[0].refs = vec![
-        Ref::Head,
-        Ref::Local("feature/very-long-branch-name".to_owned()),
-        Ref::Remote("origin/feature/very-long-branch-name".to_owned()),
-    ];
-    view.graph = graph::layout(&view.graph_commits);
-    for width in [36u16, 60, 100] {
-        let area = Rect::new(0, 0, width, 30);
-        let mut buf = Buffer::empty(area);
-        let theme = Theme::default();
-        let cx = RenderCtx {
-            theme: &theme,
-            low_motion: true,
-            now: Instant::now(),
-            icons: IconMode::Unicode,
-        };
-        view.render(area, &mut buf, &cx);
-        let text = screen(&buf);
-        let row = text
-            .lines()
-            .find(|line| line.contains("1111111"))
-            .unwrap_or_else(|| panic!("the first commit is drawn at {width} columns:\n{text}"));
-        assert!(
-            !row.contains("origin/feature/very-long-branch-nameBar"),
-            "no glued cells: {row:?}"
-        );
-        assert!(
-            row.contains('…'),
-            "a long author or ref is cut with an ellipsis: {row:?}"
-        );
-        // The cut author, the gap, and the age at the right of its four cells.
-        assert!(row.ends_with("…  now"), "a gap before the age: {row:?}");
-        if width >= 60 {
-            assert!(row.contains("Bartho"), "the author starts its column: {row:?}");
-        }
-    }
-}
-
-#[test]
-fn the_changes_and_the_graph_are_exclusive_modes() {
-    let mut view = view_with_graph();
-    let changes = screen(&render_at(&mut view, 60, 30));
-    assert!(
-        changes.contains("5 files changed"),
-        "the changes mode says the state:\n{changes}"
-    );
-    assert!(
-        changes.contains(&view.message_status()),
-        "with the commit box:\n{changes}"
-    );
-    assert!(!changes.contains("GRAPH"), "and no graph:\n{changes}");
-
-    assert!(view.focus_graph());
-    let graph = screen(&render_at(&mut view, 60, 30));
-    assert!(graph.contains("GRAPH all"), "the graph mode is labelled:\n{graph}");
-    assert!(graph.contains("merge feat"), "with its commits:\n{graph}");
-    assert!(
-        !graph.contains("5 files changed") && !graph.contains("STAGED"),
-        "no changes:\n{graph}"
-    );
-    assert!(!graph.contains(&view.message_status()), "no commit box:\n{graph}");
-    assert_eq!(
-        graph.matches("j k move").count(),
-        1,
-        "one key line, in the body:\n{graph}"
-    );
-    assert_eq!(
-        changes.matches("b branches · g history").count(),
-        1,
-        "one key line, in the body:\n{changes}"
-    );
-    view.set_foot_keys(true);
-    let foot = screen(&render_at(&mut view, 60, 30));
-    assert!(
-        !foot.contains("j k move"),
-        "the panel's foot shows the keys, so the body draws none:\n{foot}"
-    );
-}
-
-#[test]
-fn g_opens_the_graph_and_g_or_esc_brings_the_changes_back() {
-    let mut view = view_with_graph();
-    assert!(view.on_key(ch('g')));
-    assert!(view.graph_focus);
-    assert!(
-        !view.on_key(ch('a')),
-        "stage all has nothing on screen to act on in the graph"
-    );
-    assert!(!view.on_key(ch('c')), "and the commit box does not open");
-    assert!(!view.message_focus);
-    assert!(view.on_key(key(KeyCode::Esc)));
-    assert!(!view.graph_focus, "esc goes back to the changes");
-    assert!(view.on_key(ch('g')));
-    assert!(view.on_key(ch('g')));
-    assert!(!view.graph_focus, "g again goes back too");
-}
-
-#[test]
-fn a_note_is_cleared_when_the_mode_changes() {
-    let mut view = view_with_graph();
-    view.warning = Some("warning: in the working copy of 'a.txt'".to_owned());
-    assert!(view.on_key(ch('g')));
-    assert_eq!(view.warning, None, "the note of the changes is not kept for the graph");
-    view.warning = Some("warning: later".to_owned());
-    assert!(view.on_key(key(KeyCode::Esc)));
-    assert_eq!(view.warning, None, "and not for the changes either");
 }

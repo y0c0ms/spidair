@@ -46,26 +46,22 @@ pub(crate) async fn run(ui: &UnboundedSender<UiRequest>, rewind: Option<&Rewind>
         return cancelled(ui);
     };
     let turn = &turns[i];
-    let plan = match lock(&rewind.store).plan(turn.id) {
-        Ok(plan) => plan,
-        Err(e) => return notify(ui, format!("rewind failed: {e}"), Level::Error),
-    };
-    if plan.is_empty() {
+    if turn.files.is_empty() {
         return notify(
             ui,
             format!(
-                "rewind: turn {} and the later ones touched no files, so there is nothing to restore",
+                "rewind: turn {} touched no files, so there is nothing to restore",
                 turn.id
             ),
             Level::Info,
         );
     }
-    let restore = crate::rewind::restore_question(turn, &plan);
+    let restore = format!("Restore {} files", turn.files.len());
     let title = format!("Turn #{}: {}", turn.id, turn_prompt(turn));
     loop {
         match choose(ui, title.clone(), vec![restore.clone(), "Show the diff".into()]).await {
             Some(0) => break,
-            Some(1) => show_diff(ui, rewind, turn, &plan).await,
+            Some(1) => show_diff(ui, rewind, turn).await,
             _ => return cancelled(ui),
         }
     }
@@ -75,8 +71,7 @@ pub(crate) async fn run(ui: &UnboundedSender<UiRequest>, rewind: Option<&Rewind>
 /// `/rewind` from the UI: the answer in progress ends first (as `/tree` does), then the dialogs run in a task of their own.
 pub(crate) fn spawn_rewind(controls: Controls) {
     tokio::spawn(async move {
-        // Kept while the dialogs run: a prompt queued behind the answer waits until the rewind is done.
-        let _held = controls.settle().await;
+        controls.settle().await;
         run(&controls.ui, controls.rewind.as_deref()).await;
     });
 }
@@ -87,7 +82,7 @@ pub(crate) fn follow_session(controls: &Controls) {
         return;
     };
     let path = lock_session(shared).path().to_owned();
-    if let Err(e) = follow(rewind, &path, &controls.cwd()) {
+    if let Err(e) = follow(rewind, &path, &controls.cwd) {
         notify(
             &controls.ui,
             format!("checkpoints not moved to the session: {e}"),
@@ -129,18 +124,18 @@ async fn restore_turn(ui: &UnboundedSender<UiRequest>, rewind: &Rewind, id: u64)
     outcome(ui, &report);
 }
 
-/// The diff of every file of `plan` (the restore to before `turn`) against its state now, one line per item of a select (scrolled and closed with
+/// The diff of every file of `turn` against its state now, one line per item of a select (scrolled and closed with
 /// Esc; Enter just closes it too).
-async fn show_diff(ui: &UnboundedSender<UiRequest>, rewind: &Rewind, turn: &TurnInfo, plan: &[(String, u64)]) {
+async fn show_diff(ui: &UnboundedSender<UiRequest>, rewind: &Rewind, turn: &TurnInfo) {
     let title = format!("Diff of turn #{} (esc to close)", turn.id);
-    choose(ui, title, diff_lines(&rewind.store, plan)).await;
+    choose(ui, title, diff_lines(&rewind.store, turn)).await;
 }
 
-fn diff_lines(store: &SharedCheckpoints, plan: &[(String, u64)]) -> Vec<String> {
+fn diff_lines(store: &SharedCheckpoints, turn: &TurnInfo) -> Vec<String> {
     let store = lock(store);
     let mut lines = Vec::new();
-    for (file, turn) in plan {
-        match store.diff(*turn, file) {
+    for file in &turn.files {
+        match store.diff(turn.id, file) {
             Ok(text) if text.is_empty() => lines.push(format!("{file}: no change since the turn")),
             Ok(text) => lines.extend(text.lines().map(str::to_owned)),
             Err(e) => lines.push(format!("{file}: {e}")),
@@ -224,11 +219,7 @@ async fn choose(ui: &UnboundedSender<UiRequest>, title: impl Into<String>, items
 
 /// Asks yes or no with "No" highlighted first (Enter cancels), `message` below the title. Only a yes is true: Esc and a
 /// closed app are no.
-pub(crate) async fn confirm(
-    ui: &UnboundedSender<UiRequest>,
-    title: impl Into<String>,
-    message: impl Into<String>,
-) -> bool {
+async fn confirm(ui: &UnboundedSender<UiRequest>, title: impl Into<String>, message: impl Into<String>) -> bool {
     let (reply, answer) = oneshot::channel();
     let sent = ui.send(UiRequest::ConfirmDefaultNo {
         title: title.into(),
@@ -312,33 +303,6 @@ mod tests {
         assert!(dir.path().join("second/checkpoints/turns/1.json").exists());
     }
 
-    /// A restore takes the later turns back too, and the question named the files of the chosen turn only.
-    #[test]
-    fn the_question_and_the_diff_name_every_file_a_restore_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let rewind = open_at(dir.path(), "session.jsonl");
-        let work = dir.path().join("work");
-        for (prompt, file) in [("first", "a.txt"), ("second", "new.txt")] {
-            rewind.begin_turn(prompt).unwrap();
-            rewind.hook.before("write", &json!({"path": file})).unwrap();
-            fs::write(work.join(file), "changed\n").unwrap();
-            rewind.finish_turn().unwrap();
-        }
-        let turns = lock(&rewind.store).list();
-        let first = turns.iter().find(|t| t.id == 1).unwrap();
-        let plan = lock(&rewind.store).plan(1).unwrap();
-        assert_eq!(plan, [("a.txt".to_owned(), 1), ("new.txt".to_owned(), 2)]);
-        let question = crate::rewind::restore_question(first, &plan);
-        assert_eq!(question, "Restore 2 files, 1 of them of later turns");
-        let lines = diff_lines(&rewind.store, &plan).join("\n");
-        assert!(
-            lines.contains("before a.txt") && lines.contains("before new.txt"),
-            "{lines}"
-        );
-        let restored = lock(&rewind.store).restore(1, false).unwrap().restored;
-        assert_eq!(restored, ["a.txt", "new.txt"], "what the question named");
-    }
-
     #[test]
     fn a_long_diff_is_cut_with_a_line_saying_how_many_are_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -352,11 +316,10 @@ mod tests {
             .concat();
         fs::write(work.join("a.txt"), after).unwrap();
         rewind.finish_turn().unwrap();
-        let plan = lock(&rewind.store).plan(1).unwrap();
-        let lines = diff_lines(&rewind.store, &plan);
+        let turn = lock(&rewind.store).list().remove(0);
+        let lines = diff_lines(&rewind.store, &turn);
         assert_eq!(lines.len(), DIFF_LINES + 1);
-        // The whole diff is two header lines, the hunk line, the removed "one" and the added lines: 54 past the cut.
-        assert_eq!(lines[DIFF_LINES], "… 54 more lines");
+        assert!(lines[DIFF_LINES].starts_with("… "), "{:?}", lines.last());
         assert!(lines[0].starts_with("--- before a.txt"), "{lines:?}");
     }
 }

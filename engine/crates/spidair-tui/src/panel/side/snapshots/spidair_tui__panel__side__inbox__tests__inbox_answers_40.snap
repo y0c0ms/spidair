@@ -1,0 +1,20 @@
+---
+source: crates/spidair-tui/src/panel/side/inbox_tests.rs
+expression: "list_at(List::Answers, 40)"
+---
+answers¹  questions²  progress¹
+━━━━━━━━  ──────────  ─────────
+  you 20:14 look for better models
+  [reply] [done]
+────────────────────────────────────────
+● you 20:11 what model does my
+            transcription use?
+  me  20:12 whisper large-v3-turbo q5_0
+            on the GPU
+────────────────────────────────────────
+
+
+
+
+· 1 thread done — f to show
+enter reply · d done thread · f done

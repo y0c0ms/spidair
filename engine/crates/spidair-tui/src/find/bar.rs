@@ -3,10 +3,9 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::prompt_frame::icons::IconMode;
-use crate::text::{self, slice_or_empty};
+use crate::text;
 use crate::theme::{Theme, Token};
 
 /// Columns between the field and the right group, and between its parts.
@@ -36,13 +35,8 @@ pub struct Bar {
     query: String,
     /// The caret's index into the query, in `char`s.
     caret: usize,
-    /// The view is still reading what it searches: the counter says so (see [`Bar::set_reading`]).
-    reading: bool,
     /// The query field's cells at the last render.
     field: Rect,
-    /// The columns of the query scrolled out on the field's left at the last render: a query wider than the field shows the
-    /// part its caret is in.
-    scrolled: usize,
     /// Where the steps and `Done` were drawn (an empty rect when the row was too narrow for them).
     prev: Rect,
     next: Rect,
@@ -58,12 +52,6 @@ impl Bar {
     /// The query as typed.
     pub fn text(&self) -> &str {
         &self.query
-    }
-
-    /// Whether the counter says `reading history…` instead of a count: the view has to read older history before it can
-    /// search it, and that takes a moment on a long session.
-    pub fn set_reading(&mut self, on: bool) {
-        self.reading = on;
     }
 
     /// Inserts `c` at the caret, which moves past it. True: the query changed.
@@ -141,7 +129,6 @@ impl Bar {
         );
         let (current, total) = found;
         let counter = match (self.query.is_empty(), total) {
-            _ if self.reading => "reading history…".to_owned(),
             (true, _) => "0/0".to_owned(),
             (false, 0) => "no matches".to_owned(),
             (false, _) => format!("{current}/{total}"),
@@ -171,8 +158,7 @@ impl Bar {
         let field = Rect::new(area.x + left, area.y, room.saturating_sub(group + between), 1);
         self.field = field;
         let query = Style::new().fg(theme.color(Token::Text));
-        let shown = self.visible(usize::from(field.width)).to_owned();
-        buf.set_stringn(field.x, field.y, shown, usize::from(field.width), query);
+        buf.set_stringn(field.x, field.y, &self.query, usize::from(field.width), query);
         let muted = Style::new().fg(theme.color(Token::Muted));
         let mut x = area.x + area.width;
         for (label, button) in parts.into_iter().take(keep).rev() {
@@ -181,7 +167,7 @@ impl Bar {
             let cells = Rect::new(x, area.y, width, 1);
             let style = match (button, total) {
                 (Some(Button::Done), _) => Style::new().fg(theme.color(Token::Accent)),
-                (None, 0) if !self.reading => Style::new().fg(theme.color(Token::Error)),
+                (None, 0) => Style::new().fg(theme.color(Token::Error)),
                 _ => muted,
             };
             buf.set_stringn(cells.x, cells.y, label, usize::from(width), style);
@@ -200,8 +186,8 @@ impl Bar {
         if self.field.width == 0 {
             return None;
         }
-        let column = text::width(slice_or_empty(&self.query, ..self.byte_caret())).saturating_sub(self.scrolled);
-        let column = u16::try_from(column).unwrap_or(u16::MAX);
+        let before: String = self.query.chars().take(self.caret).collect();
+        let column = u16::try_from(text::width(&before)).unwrap_or(u16::MAX);
         Some(Position::new(
             self.field.x + column.min(self.field.width - 1),
             self.field.y,
@@ -219,18 +205,6 @@ impl Bar {
         .find_map(|(cells, button)| cells.contains(pos).then_some(button))
     }
 
-    /// The query from the first character shown in a field `width` columns wide: the start is cut until the caret has a cell.
-    fn visible(&mut self, width: usize) -> &str {
-        let caret = self.byte_caret();
-        let start = slice_or_empty(&self.query, ..caret)
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .find(|&at| text::width(slice_or_empty(&self.query, at..caret)) < width)
-            .unwrap_or(caret);
-        self.scrolled = text::width(slice_or_empty(&self.query, ..start));
-        slice_or_empty(&self.query, start..)
-    }
-
     /// The byte offset of the caret in the query.
     fn byte_caret(&self) -> usize {
         self.query
@@ -244,7 +218,7 @@ impl Bar {
 fn icon(mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => "\u{f0349}", // nf-md-magnify
-        IconMode::Unicode => crate::prompt_frame::icons::glyphs(mode).find,
+        IconMode::Unicode => "⌕",
         IconMode::Ascii => "?",
     }
 }
@@ -290,14 +264,9 @@ mod tests {
             bar.type_char(c);
         }
         assert_eq!(row(&mut bar, 30, (2, 7)), "? fix          2/7  ^  v  Done");
-        assert_eq!(row(&mut bar, 27, (2, 7)), "? fix       2/7  ^  v  Done");
-        assert_eq!(row(&mut bar, 26, (2, 7)), "? fix            2/7  ^  v");
         assert_eq!(row(&mut bar, 20, (2, 7)), "? fix         2/7  ^");
         assert_eq!(row(&mut bar, 14, (2, 7)), "? fix");
         assert_eq!(row(&mut bar, 10, (2, 7)), "? fix");
-        // Two cells: the end of the query and its caret.
-        assert_eq!(row(&mut bar, 4, (2, 7)), "? x");
-        bar.home();
         assert_eq!(row(&mut bar, 4, (2, 7)), "? fi");
     }
 
@@ -319,11 +288,6 @@ mod tests {
         assert_eq!(bar.cursor(), Some(Position::new(3, 0)));
         assert!(!bar.home());
         assert_eq!(bar.cursor(), Some(Position::new(2, 0)));
-        for x in [3, 4, 4] {
-            assert!(!bar.right(), "a caret move is no new search");
-            assert_eq!(bar.cursor(), Some(Position::new(x, 0)));
-        }
-        assert!(!bar.home());
         assert!(!bar.end());
         assert_eq!(bar.cursor(), Some(Position::new(4, 0)));
     }
@@ -366,67 +330,12 @@ mod tests {
         let area = Rect::new(0, 0, 20, 1);
         for (mode, glyph) in [
             (IconMode::Nerd, "\u{f0349}"),
-            (IconMode::Unicode, "?"),
+            (IconMode::Unicode, "⌕"),
             (IconMode::Ascii, "?"),
         ] {
             let mut buf = Buffer::empty(area);
             Bar::new().render(area, &mut buf, &Theme::default(), mode, (0, 0));
             assert_eq!(buf[(0, 0)].symbol(), glyph);
         }
-    }
-
-    /// A query longer than its field shows the part the caret is in, cut before the gap, with the caret on the field's
-    /// last cell.
-    #[test]
-    fn a_long_query_leaves_the_gap_before_the_counter() {
-        let mut bar = bar_with("abcdefghijklmnop");
-        assert_eq!(row(&mut bar, 30, (2, 7)), "? ghijklmnop   2/7  ^  v  Done");
-        assert_eq!(bar.cursor(), Some(Position::new(12, 0)));
-    }
-
-    #[test]
-    fn the_bar_says_it_is_reading_until_it_is_done() {
-        let mut bar = bar_with("fix");
-        bar.set_reading(true);
-        assert_eq!(row(&mut bar, 40, (0, 0)), "? fix       reading history…  ^  v  Done");
-        bar.set_reading(false);
-        assert_eq!(row(&mut bar, 40, (0, 0)), "? fix             no matches  ^  v  Done");
-    }
-
-    /// Only a search that found nothing is an error; one still reading is not. `Done` stands out from the steps.
-    #[test]
-    fn the_colours_of_the_counter_and_the_buttons() {
-        let theme = Theme::default();
-        let area = Rect::new(0, 0, 40, 1);
-        // The last cell of the counter, whatever it says, then `^` and `Done`.
-        for (reading, found, counter) in [
-            (false, (0, 0), Token::Error),
-            (false, (1, 25), Token::Muted),
-            (true, (0, 0), Token::Muted),
-        ] {
-            let mut bar = bar_with("fix");
-            bar.set_reading(reading);
-            let mut buf = Buffer::empty(area);
-            bar.render(area, &mut buf, &theme, IconMode::Ascii, found);
-            let drawn = [27_u16, 30, 36].map(|x| buf[(x, 0)].fg);
-            let expected = [counter, Token::Muted, Token::Accent].map(|token| theme.color(token));
-            assert_eq!(drawn, expected, "reading: {reading}, found: {found:?}");
-        }
-    }
-
-    #[test]
-    fn a_bar_without_a_row_draws_nothing_over_the_row_below() {
-        let mut bar = bar_with("fix");
-        let row = Rect::new(0, 0, 20, 1);
-        let mut buf = Buffer::empty(row);
-        bar.render(
-            Rect::new(0, 0, 20, 0),
-            &mut buf,
-            &Theme::default(),
-            IconMode::Ascii,
-            (0, 0),
-        );
-        assert_eq!(buf, Buffer::empty(row));
-        assert_eq!(bar.cursor(), None);
     }
 }

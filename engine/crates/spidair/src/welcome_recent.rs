@@ -30,11 +30,10 @@ use spidair_tui::boot::welcome_data::{
 };
 use spidair_types::Model;
 use spidair_types::ids::parse_iso_timestamp;
-use spidair_types::settings_file;
 use spidair_usage::{ProviderUsage, connected, load_auth, read_cache};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ext_cli::{extensions_dir, host_version, scanned_id};
+use crate::ext_cli::{extensions_dir, host_version, read_root, scanned_id};
 use crate::prompt::load_context_files;
 
 /// Bytes read from the head of a session file (Node's `HEAD_BYTES`).
@@ -71,14 +70,6 @@ pub struct Reads {
     pub no_context_files: bool,
     /// `--append-system-prompt` was given. Node counts that launcher file as a context file too.
     pub append_system_prompt: bool,
-}
-
-impl Reads {
-    /// These reads with `current` as the session this run writes (it changes with a session switch).
-    pub(crate) fn with_current(mut self, current: Option<PathBuf>) -> Self {
-        self.current = current;
-        self
-    }
 }
 
 /// Reads everything of [`Reads`] on a thread of its own and sends it to `ui` as [`UiRequest::SetRecent`]. Nothing
@@ -148,7 +139,7 @@ fn canonical(p: &Path) -> PathBuf {
 /// `ext_dir`, resolved as `spidair ext list` resolves them (active or validated; disabled and refused ones are not
 /// counted). Node counts the extensions the launcher loads with `-e`.
 pub fn extension_count(agent_dir: &Path, ext_dir: &Path) -> usize {
-    let root = settings_file::read_object(&agent_dir.join("settings.json")).unwrap_or_default();
+    let root = read_root(&agent_dir.join("settings.json")).unwrap_or_default();
     let config = ExtConfig::from_settings_value(&Value::Object(root)).unwrap_or_default();
     let builtin = builtin_manifests();
     let user = discover_user(ext_dir).unwrap_or_default();
@@ -479,8 +470,7 @@ fn message_text(v: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    let shown = spidair_types::without_voice_note(&raw);
-    Some(shown.split_whitespace().collect::<Vec<_>>().join(" "))
+    Some(raw.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// A todo mark: the clear entry, or a `todo` tool result (`toolResult` role, with or without a list).

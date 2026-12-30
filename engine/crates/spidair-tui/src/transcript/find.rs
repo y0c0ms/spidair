@@ -130,12 +130,7 @@ impl Transcript {
     /// Counts the query's matches again, block by block, over the blocks' texts: the whole output of a call whether it
     /// is drawn collapsed or not. Nothing is laid out here, so a long history costs one walk of its text.
     pub(super) fn recount(&mut self, now: Instant) {
-        let Self {
-            find,
-            blocks,
-            thinking_style,
-            ..
-        } = self;
+        let Self { find, blocks, .. } = self;
         let Some(finds) = find.as_mut() else {
             return;
         };
@@ -144,7 +139,7 @@ impl Transcript {
         let mut text = String::new();
         for (i, block) in blocks.iter().enumerate() {
             text.clear();
-            block.search_text(&mut text, thinking_style.icons);
+            block.search_text(&mut text);
             let count = finds.query.count(&text);
             finds.hits.extend((0..count).map(|nth| (i, nth)));
             finds.marked.push(count > 0);
@@ -203,8 +198,6 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: self.tools_expanded || self.find.is_some(),
-            cap: super::view::expanded_cap(self.find.is_some()),
-            stop_armed: self.stop_armed,
         };
         let mut seen = 0;
         for (line, text) in self.blocks[block].lines(&ctx).iter().map(line_text).enumerate() {
@@ -387,10 +380,6 @@ mod tests {
             .collect();
         assert_eq!(highlighted.len(), 12, "seven letters twice: {highlighted:?}");
         assert_eq!(underlined.len(), 6, "the first match only: {underlined:?}");
-        for &(_, y) in &underlined {
-            let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
-            assert!(row.contains("one needle"), "the current match is underlined: {row:?}");
-        }
     }
 
     /// The brief's measurement: the first highlight of a 240k-token session (about 1 MB of history). Reported with

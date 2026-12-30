@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use common::temp_dir;
 use serde_json::{Value, json};
-use spidair_session::{AfterReply, NewCompaction, Session};
+use spidair_session::{NewCompaction, Session};
 use spidair_types::{AssistantMessage, Message, StopReason, Usage, UserMessage};
 
 const TS: &str = "2026-11-28T00:00:01.000Z";
@@ -107,41 +107,31 @@ fn aborted_and_failed_answers_are_not_usage() {
 
 #[test]
 fn an_answer_without_tokens_is_not_usage() {
-    let mut empty = answer("a", None, "stop", 0);
+    let mut empty = answer("a", Some("u"), "stop", 0);
     empty["message"]["usage"] = json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0});
-    empty["id"] = json!("b");
-    empty["parentId"] = json!("e");
-    let path = write_session(&[
-        user_entry("u", None),
-        answer("a", Some("u"), "stop", 100),
-        edit("e", "a", "u"),
-        empty,
-    ]);
+    let path = write_session(&[user_entry("u", None), empty, edit("e", "a", "u")]);
     assert!(
         Session::open(&path).unwrap().context_edit_follows_usage(),
-        "the answer without tokens does not restart the count after the edit"
+        "no usable usage, and an edit exists: the context is estimated whole either way"
     );
 }
 
 #[test]
 fn a_usage_without_total_counts_its_parts() {
-    let mut parts = answer("a", Some("e"), "stop", 0);
+    let mut parts = answer("a", None, "stop", 0);
     parts["message"]["usage"] = json!({"input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "totalTokens": 0});
-    let path = write_session(&[user_entry("u", None), edit("e", "u", "u"), parts]);
-    assert!(
-        !Session::open(&path).unwrap().context_edit_follows_usage(),
-        "the parts are a usage, and it follows the edit"
-    );
+    let path = write_session(&[parts, edit("e", "a", "a")]);
+    assert!(Session::open(&path).unwrap().context_edit_follows_usage());
 }
 
 #[test]
 fn only_the_active_path_counts() {
-    // The edit is written after the usage, but on a branch that is not the leaf's path.
+    // The edit is on a branch that is not the leaf's path: it does not follow the usage on the leaf's path.
     let path = write_session(&[
         user_entry("u", None),
         answer("a", Some("u"), "stop", 100),
-        edit("e", "a", "u"),
-        user_entry("v", Some("a")),
+        edit("e", "u", "u"),
+        answer("b", Some("a"), "stop", 200),
     ]);
     assert!(!Session::open(&path).unwrap().context_edit_follows_usage());
 }
@@ -179,76 +169,5 @@ fn appended_entries_give_the_same_answer_as_read_ones() {
     assert!(
         !reopened.context_edit_follows_usage(),
         "the same answer on the next open"
-    );
-}
-
-fn level(id: &str, parent: &str) -> Value {
-    json!({"type": "thinking_level_change", "id": id, "parentId": parent, "timestamp": TS, "thinkingLevel": "high"})
-}
-
-/// A resume sends the effort of the last answer again unless something after that answer ended it: a wrong word here makes the
-/// provider read the whole cached prompt again.
-#[test]
-fn what_came_after_the_last_answer_decides_whether_its_effort_holds() {
-    let after = |entries: &[Value]| Session::open(&write_session(entries)).unwrap().after_last_reply();
-    let chat = [user_entry("u", None), answer("a", Some("u"), "stop", 100)];
-    let with = |more: &[Value]| after(&[&chat, more].concat());
-    let (compacted, level_changed) = (true, true);
-    assert_eq!(with(&[user_entry("v", Some("a"))]), AfterReply::default());
-    assert_eq!(
-        with(&[level("l", "a")]),
-        AfterReply {
-            level_changed,
-            ..AfterReply::default()
-        }
-    );
-    assert_eq!(
-        with(&[compaction("c", "a", "u")]),
-        AfterReply {
-            compacted,
-            ..AfterReply::default()
-        }
-    );
-    assert_eq!(
-        with(&[level("l", "a"), compaction("c", "l", "u"), user_entry("v", Some("c"))]),
-        AfterReply {
-            compacted,
-            level_changed
-        }
-    );
-    assert_eq!(
-        with(&[
-            level("l", "a"),
-            compaction("c", "l", "u"),
-            answer("b", Some("c"), "stop", 100)
-        ]),
-        AfterReply::default(),
-        "the next answer was sent with what came before it"
-    );
-}
-
-/// The compaction pairs each message with its entry by this list: an entry out of place cuts the conversation at another one.
-#[test]
-fn each_message_of_the_context_comes_with_its_entry_and_a_dropped_one_not_at_all() {
-    let path = write_session(&[
-        user_entry("old", None),
-        user_entry("u", Some("old")),
-        answer("a", Some("u"), "stop", 100),
-        compaction("c", "a", "u"),
-        user_entry("refused", Some("c")),
-        edit("e", "refused", "refused"),
-        user_entry("v", Some("e")),
-    ]);
-    let session = Session::open(&path).unwrap();
-    let sourced = session.sourced_messages(&session.path_entries().unwrap(), 0);
-    let ids: Vec<(&str, &str)> = sourced.iter().map(|(id, m)| (id.as_str(), m.role())).collect();
-    assert_eq!(
-        ids,
-        [
-            ("c", "compactionSummary"),
-            ("u", "user"),
-            ("a", "assistant"),
-            ("v", "user")
-        ]
     );
 }

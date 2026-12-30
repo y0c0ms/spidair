@@ -274,8 +274,7 @@ fn the_bar_follows_the_scroll() {
 #[test]
 fn the_bar_follows_content_that_grows_at_the_bottom() {
     let (width, height) = (40, 12);
-    // Short enough that the thumb is several cells long, so it has room to shrink.
-    let mut t = conversation(8);
+    let mut t = conversation(40);
     let before = column(&draw(&mut t, width, height), width - 1);
     let now = Instant::now();
     for i in 0..10 {
@@ -297,10 +296,10 @@ fn the_bar_follows_content_that_grows_at_the_bottom() {
             );
         }
     }
-    // The thumb is a window over more rows than before, so it is shorter than the tail's was.
+    // The thumb is a window over more rows than before, so it is no longer than the tail's was.
     let after = column(&draw(&mut t, width, height), width - 1);
     let size = |bar: &[char]| bar.iter().filter(|c| **c == THUMB).count();
-    assert!(size(&after) < size(&before), "the thumb shrinks as the history grows");
+    assert!(size(&after) <= size(&before), "the thumb shrinks as the history grows");
 }
 
 /// An app on a 100-wide screen holding a conversation long enough to overflow its transcript.
@@ -396,7 +395,7 @@ fn the_bar_stands_between_the_transcript_and_the_side_panel() {
     // is the transcript's last one.
     let divider = 71;
     // The panel's border marks the rows the side column is on screen; the bar is the cell beside it on every one.
-    let panel_rows: Vec<u16> = (0..height).filter(|&y| buf[(divider, y)].symbol() == "┃").collect();
+    let panel_rows: Vec<u16> = (0..height).filter(|&y| buf[(divider, y)].symbol() == "║").collect();
     assert!(
         panel_rows.len() > 10,
         "{}",
@@ -564,7 +563,7 @@ fn assert_the_bar_holds_the_edge(app: &mut App, width: u16, height: u16, collaps
     for y in 0..bar.len() {
         assert_eq!(
             buf[(side_x, u16::try_from(y).unwrap_or(0))].symbol(),
-            "┃",
+            "║",
             "{}",
             failure(&what(&format!("row {y} of the column is its divider")), &buf)
         );

@@ -26,30 +26,23 @@
 //! # }
 //! ```
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod agent;
 mod compaction;
 mod config;
-mod effort;
 mod events;
-mod heal;
 mod hook;
 mod jobs;
 mod lazy;
-mod level_gate;
-mod sanitize;
 mod turn;
 mod usage_limit;
 mod usage_wait;
 
-pub use agent::{Agent, Held, RequestBarrier};
+pub use agent::{Agent, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
-pub use config::{AgentConfig, ContextHook, JobDelivered, Notifier};
-pub use effort::fixed_request_thinking;
+pub use config::{AgentConfig, ContextHook};
 pub use events::{AgentEvents, TryRecvError};
 pub use hook::{HookChain, LifecycleHook, ToolHook};
-pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, job_tool, recovered_result};
+pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, job_tool};
 pub use lazy::{LAZY_TOOLS_TYPE, declares_mid_conversation};
 pub use usage_limit::{ResumeSource, UsageWindow};
 pub use usage_wait::{PendingResume, UsageSource};

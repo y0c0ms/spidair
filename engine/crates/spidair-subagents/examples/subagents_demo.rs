@@ -3,7 +3,7 @@
 //! * `child` — a minimal Rust RPC child on stdin/stdout JSON lines: `prompt` answers with `message_end` (text
 //!   `done: <prompt>`, usage) and `agent_end`; the prompt `ask` calls `contact_supervisor` first, so the run waits.
 //!   `get_state` gets a response line. Exits on EOF. It is the floor of a Rust child until `spidair --mode rpc` exists.
-//! * `run [--child-command CMD] [--agent-dir DIR] [--model M] (--task T | --tasks T.. | --chain T..)` —
+//! * `run [--child-command CMD] [--agent-dir DIR] [--model M] [--async] (--task T | --tasks T.. | --chain T..)` —
 //!   calls the `subagent` tool like an agent would and prints each progress tree and the result.
 //! * `bench N [--child-command CMD]` (hidden) — N times spawn a child, prompt it and wait for idle; prints the median
 //!   and p90 in ms and the `VmRSS` of one idle child.
@@ -32,6 +32,7 @@ struct Opts {
     child_command: Vec<String>,
     agent_dirs: Vec<PathBuf>,
     model: Option<String>,
+    background: bool,
     runner: bool,
     /// `task`, `tasks` or `chain`, with the texts given.
     shape: Option<(String, Vec<String>)>,
@@ -47,6 +48,7 @@ fn parse(args: &[String]) -> Res<Opts> {
             "--child-command" => o.child_command = value()?.split_whitespace().map(str::to_owned).collect(),
             "--agent-dir" => o.agent_dirs.push(value()?.into()),
             "--model" => o.model = Some(value()?),
+            "--async" => o.background = true,
             "--runner" => o.runner = true,
             "--task" | "--tasks" | "--chain" => o.shape.get_or_insert((arg[2..].to_owned(), vec![])).1.push(value()?),
             n => o.count = n.parse().map_err(|_| format!("unknown argument {n}"))?,
@@ -113,6 +115,7 @@ async fn run(o: Opts) -> Res<()> {
         "task" => json!({"task": texts.join(" ")}),
         _ => json!({ shape: texts.iter().map(|t| json!({"task": t})).collect::<Vec<_>>() }),
     };
+    args["async"] = json!(o.background);
     args["model"] = json!(o.model);
     let repo_agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../config/agents");
     let (defs, errors) = agents::discover(&[vec![repo_agents], o.agent_dirs].concat());
@@ -122,14 +125,7 @@ async fn run(o: Opts) -> Res<()> {
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     println!("agents: {}", names.join(" "));
     let settings = Settings::from_json(&json!({ "childCommand": o.child_command }));
-    let tool = SubagentTool::new(Runner::new(
-        settings,
-        defs,
-        runs_dir()?,
-        std::env::current_dir()?,
-        0,
-        None,
-    ));
+    let tool = SubagentTool::new(Runner::new(settings, defs, runs_dir()?, 0, None));
     let (updates, mut rx) = ToolUpdates::channel();
     let ctx = ToolContext {
         cwd: std::env::current_dir()?,
@@ -215,7 +211,7 @@ async fn hold(o: &Opts) -> Res<()> {
         return report(before, o.count);
     }
     let settings = Settings::from_json(&json!({ "childCommand": o.child_command, "maxActiveRuns": 0 }));
-    let runner = Runner::new(settings, vec![], runs_dir()?, std::env::current_dir()?, 0, None);
+    let runner = Runner::new(settings, vec![], runs_dir()?, 0, None);
     let req = LaunchRequest {
         agent: None,
         task: "ask".into(),

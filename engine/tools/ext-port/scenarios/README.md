@@ -68,9 +68,6 @@ Copied from `engine/crates/spidair-session/tests/scrub.mjs`, with changes noted:
 3. Structural names stay: `type, role, customType, provider, model, modelId, api, stopReason, toolName, name,
    thinkingLevel, level, previous, kind, source, messageType, reason, mimeType, version, timestamp, isError, aborted`.
    A kept value must match `^[A-Za-z0-9_.:/+-]{1,64}$`; otherwise it is scrubbed (counted as `keepRejected`).
-   Not inside a tool call's `input` or `arguments` and not in a message's `content`: `name` and `source` are the user's
-   words there. All that stays of a content block is its `type` and, for a tool call, the tool's `name` and the hashed `id`.
-   A key in there that is not a plain word (a letter or `_`, then up to 39 letters, digits, `_`, `-`) becomes `key-` + 12 hex.
 4. Id fields are replaced by `id-` + 12 hex of sha256 (scrub.mjs renumbered them as `id1`, `id2`; the hash is stable
    across runs and does not depend on order). Fields: id, parentId, toolCallId, firstKeptEntryId, targetId, fromId,
    responseId, providerPromptCacheKey, parentSession.
@@ -80,12 +77,12 @@ Copied from `engine/crates/spidair-session/tests/scrub.mjs`, with changes noted:
    must be `""`, a placeholder `x{1,8}`, a hash, a kept identifier under a KEEP key, or a literal the extractor writes
    (`event`, `cwd`, `text` as a command word, `reason`, `source`, `messageType`, `previous`). Anything else is a
    leftover. The writer refuses to write when the count is above zero. The report field `leftover` is that count and
-   is 0 in every run used here. Tool arguments and message content are checked with the stricter rule of point 3.
+   is 0 in every run used here.
 
 Report fields: `scrubbedStrings`, `keptIdentifiers`, `keepRejected`, `hashedIds`, `arrayItemsDropped`,
 `deepObjectsDropped`, `leftover`. Counts cover the whole mapped session, before the extension filter and the cap.
 
-Not scrubbed, by design: object keys that are plain words (they are tool schema names), the event names, and numbers (durations, counts).
+Not scrubbed, by design: object keys (they are tool schema names), the event names, and numbers (durations, counts).
 Hand-written streams are authored for the test (synthetic text, no session content). They use `x` runs for thinking
 length, which is longer than 8. thinking-guard reads only the length, for its note.
 
@@ -327,5 +324,5 @@ Earlier extensions:
 6. Mapping choices: file order (branches and `parentId` are not followed); one `input` per user message; no
    `message_update` text deltas; `tool_result` has no `structuredContent`; `custom_message` (extension messages) is not
    replayed, so an extension's own messages do not reach the stream.
-7. Object keys that are plain words are not scrubbed (they are tool schema names): a one-word key that is itself private
-   would pass.
+7. Object keys are not scrubbed (they are tool schema names). A session key that is itself free text would pass. The
+   measured sessions use fixed schema keys, but this is not proven for every session.

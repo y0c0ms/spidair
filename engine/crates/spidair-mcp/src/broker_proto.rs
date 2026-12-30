@@ -234,18 +234,4 @@ mod tests {
         assert!(!back.ok);
         assert!(back.error.unwrap_or_default().contains("16 MiB"));
     }
-
-    /// A reply of exactly 16 MiB is the longest line the client reads, so it is sent.
-    #[test]
-    fn a_reply_may_be_16_mib_long_and_no_longer() {
-        let empty = reply_line(&Reply::content(7, vec![ContentBlock::text("")], false));
-        let reply = |len: usize| {
-            let text = "x".repeat(len + 1 - empty.len());
-            let line = reply_line(&Reply::content(7, vec![ContentBlock::text(text)], false));
-            let reply: Reply = serde_json::from_str(&line).unwrap();
-            (line.trim_end().len(), reply.ok)
-        };
-        assert_eq!(reply(16_777_216), (16_777_216, true));
-        assert!(!reply(16_777_217).1, "one byte more is refused");
-    }
 }

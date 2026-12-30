@@ -122,14 +122,12 @@ async fn play(script: Script, speed: f64, tx: &UnboundedSender<AgentEvent>) {
 }
 
 /// The fake agent's answer to `cmd`; `false` on quit.
-#[expect(clippy::too_many_lines, reason = "one arm per command: a list, not logic")]
 fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<UiRequest>) -> bool {
     match cmd {
         AppCommand::Prompt(t) | AppCommand::Steer(t) | AppCommand::FollowUp(t) | AppCommand::Continuation(t) => {
             command(&t, runs, ui);
         }
-        AppCommand::InterruptTools | AppCommand::Abort | AppCommand::EndWait => notify(ui, "no stop in the demo"),
-        AppCommand::Shell { .. } | AppCommand::StopShell => notify(ui, "no commands in the demo"),
+        AppCommand::Abort => notify(ui, "abort requested (the demo agent cannot stop)"),
         AppCommand::Dequeue => {
             // The demo keeps no queue: nothing to take back.
             ui.send(UiRequest::Dequeued(Vec::new())).ok();
@@ -143,23 +141,16 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         }
         AppCommand::NewSession
         | AppCommand::Resume(_)
-        | AppCommand::ResumeFile(_)
         | AppCommand::ResumeData
         | AppCommand::DeleteSession { .. }
         | AppCommand::RenameSession { .. }
         | AppCommand::DeleteSesyncSession { .. }
         | AppCommand::ResumePreview { .. }
         | AppCommand::ResumeImport { .. }
-        | AppCommand::SkillsData
-        | AppCommand::SkillsSet { .. }
-        | AppCommand::SkillsRefresh
-        | AppCommand::SkillsInstall { .. }
         | AppCommand::Tree
-        | AppCommand::TreeTo(_)
-        | AppCommand::Revert => {
+        | AppCommand::TreeTo(_) => {
             notify(ui, "the demo has no sessions: nothing changed");
         }
-        AppCommand::Voice(_) => notify(ui, "the demo has no voice helper: nothing changed"),
         AppCommand::Compact => notify(ui, "the demo has nothing to compact"),
         AppCommand::Rewind => notify(ui, "the demo has no files to rewind"),
         AppCommand::Usage => notify(ui, "the demo has no providers to report usage for"),
@@ -191,7 +182,6 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::SetSubagentCapability { .. }
         | AppCommand::ImportProviders(_)
         | AppCommand::OpenBrowser(_)
-        | AppCommand::CloseBrowser
         | AppCommand::Restart(_)
         | AppCommand::RestartFailed(_)
         | AppCommand::CancelJob(_)
@@ -199,13 +189,8 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ReplyRun { .. }
         | AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
-        | AppCommand::StartQueued
-        | AppCommand::OpenSettingsTab
-        | AppCommand::McpData
-        | AppCommand::McpSetEnabled { .. }
-        | AppCommand::McpReconnect(_)
-        | AppCommand::McpSignIn(_)
-        | AppCommand::FromProgram(_)
+        | AppCommand::InboxSeen(_)
+        | AppCommand::ReplyThread { .. }
         | AppCommand::OpenEditView { .. } => notify(ui, "the demo does not have this command yet"),
     }
     true

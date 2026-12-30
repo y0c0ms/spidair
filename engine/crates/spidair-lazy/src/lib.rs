@@ -45,8 +45,6 @@
 //! # let _ = (declared, notice, Settings::default());
 //! ```
 
-#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
-
 mod alias;
 mod dispatch;
 mod registry;
@@ -56,7 +54,7 @@ mod tools;
 mod triggers;
 
 pub use alias::engine_tool;
-pub use dispatch::{ENABLE_TOOL, TOOL_SEARCH, USE_TOOL, announced, argument_problems};
+pub use dispatch::{ENABLE_TOOL, TOOL_SEARCH, USE_TOOL, argument_problems};
 pub use registry::{Bundle, CallGate, Registry};
 pub use search::{Bm25Index, ToolIndex};
 pub use settings::Settings;

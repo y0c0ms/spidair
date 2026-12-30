@@ -10,9 +10,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-use crate::component::{Component, Handled};
+use crate::component::Component;
 use crate::overlay::{Overlay, Panel, PanelOutcome};
-use crate::prompt_frame::icons::Glyphs;
 use crate::theme::Theme;
 
 /// The time between two redraws of the open fade.
@@ -80,9 +79,6 @@ impl App {
         if let Overlay::Resume(panel) = &mut overlay {
             panel.set_wheel(self.panel.wheel);
         }
-        if let Overlay::Skills(panel) = &mut overlay {
-            panel.set_wheel(self.panel.wheel);
-        }
         self.overlay = Some(overlay);
         let low_motion = self.overlay_fade.low_motion;
         self.overlay_fade = if low_motion {
@@ -115,30 +111,6 @@ impl App {
             self.dirty = true;
         }
         self.resume_requests();
-    }
-
-    /// The host's answer to the `/mcp` panel: its rows and the notice of its last action. Other panels (or no panel)
-    /// ignore it.
-    pub(super) fn set_mcp(&mut self, data: crate::overlay::mcp::McpData) {
-        if let Some(Overlay::Mcp(panel)) = self.overlay.as_mut() {
-            panel.set_data(data);
-            self.dirty = true;
-        }
-    }
-
-    /// The host's answer to the `/skills` panel: the skills and the shop, with a note. Other panels ignore it.
-    pub(super) fn set_skills(&mut self, data: crate::overlay::skills::SkillsData) {
-        if let Some(Overlay::Skills(panel)) = self.overlay.as_mut() {
-            panel.set_data(data);
-            self.dirty = true;
-        }
-    }
-
-    /// The host's answer to a `/import-providers` step: the open panel takes it. Other panels ignore it.
-    pub(super) fn set_import(&mut self, update: crate::overlay::import::ImportUpdate) {
-        if let Some(Overlay::Import(panel)) = self.overlay.as_mut() {
-            panel.update(update);
-        }
     }
 
     /// The tab of the open `/resume` panel; `None` when another panel (or none) is open. For tests.
@@ -186,13 +158,9 @@ impl App {
     }
 
     /// Pasted text while the overlay is open: the panel takes it.
-    pub(super) fn overlay_paste(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
-        if self
-            .overlay
-            .as_mut()
-            .is_some_and(|open| open.handle_paste(text) == Handled::Ignored)
-        {
-            self.not_pasted("this panel takes no text", now);
+    pub(super) fn overlay_paste(&mut self, text: &str) -> Option<AppCommand> {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.handle_paste(text);
         }
         self.dirty = true;
         self.overlay_outcome()
@@ -209,12 +177,10 @@ impl App {
 
     /// Paints the open overlay over `area` (the whole frame) and says whether one was open. The overlay is passed on
     /// its own so the caller can hold the theme and the buffer. `fade` is the open fade's step: the surface is blended
-    /// from the chat colour. `glyphs` is the prompt's set (the overlay's edge bar). No drop shadow: a terminal can only
-    /// darken whole cells, which reads as a bar, not a shadow.
+    /// from the chat colour. No drop shadow: a terminal can only darken whole cells, which reads as a bar, not a shadow.
     pub(super) fn paint_overlay(
         overlay: &mut Option<Overlay>,
         fade: u8,
-        glyphs: &Glyphs,
         area: Rect,
         buf: &mut Buffer,
         theme: &Theme,
@@ -222,11 +188,11 @@ impl App {
         let Some(overlay) = overlay.as_mut() else {
             return false;
         };
-        let surface = crate::overlay::surface(&|key: &str| std::env::var(key).ok(), theme.light);
+        let surface = crate::overlay::surface(&|key: &str| std::env::var(key).ok());
         let rect = crate::overlay::frame_rect(overlay, area);
-        let chat = chat_colour(buf, rect.x, rect.y, theme.light);
+        let chat = chat_colour(buf, rect.x, rect.y);
         let surface = surface.map(|s| fade_surface(chat, s, fade));
-        crate::overlay::draw(overlay, area, buf, theme, surface, glyphs);
+        crate::overlay::draw(overlay, area, buf, theme, surface);
         true
     }
 
@@ -253,11 +219,10 @@ impl App {
     }
 }
 
-/// The colour of the chat at `(x, y)`: its background when it has one, else the chat colour (white in a `light` theme).
-fn chat_colour(buf: &Buffer, x: u16, y: u16, light: bool) -> (u8, u8, u8) {
+/// The colour of the chat at `(x, y)`: its background when it has one, else the chat colour.
+fn chat_colour(buf: &Buffer, x: u16, y: u16) -> (u8, u8, u8) {
     match buf.cell((x, y)).map(|c| c.bg) {
         Some(Color::Rgb(red, green, blue)) => (red, green, blue),
-        _ if light => (0xff, 0xff, 0xff),
         _ => CHAT,
     }
 }

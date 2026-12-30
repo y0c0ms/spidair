@@ -168,8 +168,8 @@ async fn explicit_auto_with_print_and_no_terminal_is_headless() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "usage", "write"],
-        "headless tool set (the four file, shell and edit tools plus `todo` and `usage`: a headless run keeps its task list and can read the quota report)"
+        ["bash", "edit", "read", "todo", "write"],
+        "headless tool set (the four file, shell and edit tools plus `todo`: a headless run keeps its task list)"
     );
     assert!(system_text(&req).contains(LEAN_DOCS), "the one-line docs section");
 }
@@ -181,7 +181,7 @@ async fn flag_auto_with_print_and_no_terminal_is_headless() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "usage", "write"],
+        ["bash", "edit", "read", "todo", "write"],
         "headless tool set"
     );
     assert!(system_text(&req).contains(LEAN_DOCS), "the one-line docs section");
@@ -212,7 +212,7 @@ async fn headless_env_sends_the_lean_run() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "usage", "write"],
+        ["bash", "edit", "read", "todo", "write"],
         "headless tool set"
     );
     let system = system_text(&req);
@@ -272,28 +272,6 @@ async fn unknown_profile_exits_2_and_names_the_valid_values() {
         );
         assert!(env.mock.requests().is_empty(), "no chat request for a bad profile");
     }
-}
-
-/// Nobody watches a print run: one whose budget cannot be read does not go on without it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_print_run_whose_budget_cannot_be_read_does_not_start() {
-    let env = fixture().await;
-    let settings = env.agent_dir.join("settings.json");
-    std::fs::write(&settings, json!({"budget": {"run": {"maxTurn": 3}}}).to_string()).unwrap();
-    let (code, stderr) = run_status(&env, &["-p", PROMPT], &[]);
-    assert_ne!(code, Some(0), "{stderr}");
-    assert!(
-        stderr.contains("`budget` cannot be read") && stderr.contains("maxTurn"),
-        "{stderr}"
-    );
-    assert!(env.mock.requests().is_empty(), "no request without the limit");
-    std::fs::write(
-        &settings,
-        json!({"budget": {"run": {"maxTurns": 3}}, "enabledModels": null}).to_string(),
-    )
-    .unwrap();
-    let (code, stderr) = run_status(&env, &["-p", PROMPT], &[]);
-    assert_eq!(code, Some(0), "another bad setting stops nothing: {stderr}");
 }
 
 /// The exit code and stderr of `spidair args` with `vars` in `env` (stdin not a terminal).

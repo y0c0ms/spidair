@@ -18,9 +18,8 @@ use crate::cache::CacheBust;
 pub(crate) const STABILITY_TAIL_TOKENS: u64 = 1024;
 
 /// Request keys that are not part of the cached prefix: output limits and sampling (Pi trims `max_tokens` as the
-/// context fills and the prefix is still read from cache), streaming, effort (a change of it does rewrite the cache, but
-/// this fingerprint does not report it: the thinking warning does, see `cache::thinking_switch_warning`), and an abort
-/// signal (not a setting). `thinking` is not a setting either: it is its own component, see
+/// context fills and the prefix is still read from cache), streaming, effort (a level change does not rewrite the
+/// cache), and an abort signal (not a setting). `thinking` is not a setting either: it is its own component, see
 /// [`Kind::Thinking`].
 const NOT_IN_PREFIX: [&str; 17] = [
     "max_tokens",
@@ -42,7 +41,7 @@ const NOT_IN_PREFIX: [&str; 17] = [
     "signal",
 ];
 const CACHE_CONTROL: &str = "cache_control";
-const CONVERSATION: [&str; 3] = ["messages", "contents", "input"];
+const CONVERSATION: [&str; 2] = ["messages", "contents"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -574,13 +573,6 @@ mod tests {
         let a = fingerprint(&json!({"model": "m", "system": SYSTEM}));
         assert_eq!(a.components[2].kind, Kind::System);
         assert_eq!(a.components[2].text, "\"s\"");
-        let b = fingerprint(&json!({"model": "m", "system": [{"type": "text", "text": SYSTEM}]}));
-        assert_eq!(b.components[2].kind, Kind::System);
-        assert_ne!(b.components[2].text, a.components[2].text);
-        assert_eq!(
-            b.settings, a.settings,
-            "the system prompt is not a setting in either form"
-        );
     }
 
     #[test]

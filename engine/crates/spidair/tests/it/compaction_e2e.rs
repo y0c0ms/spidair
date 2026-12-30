@@ -245,8 +245,7 @@ fn compactions(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Pi's context for `path`: `Some` when node and the Pi reference package (`engine/tools/pi-ref`) are here, `None`
-/// (with a note) when one is not installed.
+/// Pi's context for `path`: `Some` when node runs here, `None` (with a note) when it is not installed.
 fn pi_context(path: &Path) -> Option<Value> {
     if Command::new("node").arg("--version").output().is_err() {
         eprintln!("skipped the Pi resume check: node is not installed");
@@ -256,12 +255,11 @@ fn pi_context(path: &Path) -> Option<Value> {
         Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
             .join("../spidair-session/tests/pi_context.mjs");
     let out = Command::new("node").arg(script).arg(path).output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && err.contains("ERR_MODULE_NOT_FOUND") {
-        eprintln!("skipped the Pi resume check: the Pi package is not installed (npm ci in engine/tools/pi-ref)");
-        return None;
-    }
-    assert!(out.status.success(), "pi_context.mjs failed: {err}");
+    assert!(
+        out.status.success(),
+        "pi_context.mjs failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Some(serde_json::from_slice(&out.stdout).unwrap())
 }
 
@@ -313,23 +311,15 @@ async fn a_session_crosses_the_threshold_compacts_recalls_and_resumes_in_pi() {
     // The question: the model calls recall, then answers. (3) and (4) are checked on the requests.
     rpc.prompt("p4", QUESTION);
 
-    // The totals count the whole session, the turns the compaction took out of the conversation too.
-    rpc.send(&json!({"id": "s1", "type": "get_session_stats"}));
-    let totals = rpc.response("s1");
-    assert_eq!(totals["data"]["userMessages"], 4, "{totals}");
-
-    // (2b) a manual compaction over RPC has nothing beyond the kept tail to drop: it is refused and writes no entry.
+    // (2b) a manual compaction over RPC persists a second entry (it summarises the previous summary too).
     rpc.send(&json!({"id": "c1", "type": "compact"}));
     let compact = rpc.response("c1");
-    assert_eq!(compact["success"], false, "manual compact: {compact}");
-    assert!(
-        compact["error"].as_str().unwrap().contains("Nothing to compact"),
-        "manual compact: {compact}"
-    );
+    assert_eq!(compact["success"], true, "manual compact: {compact}");
+    assert!(compact["data"]["summary"].as_str().unwrap().contains(FACT));
     rpc.finish();
 
     let all = compactions(&path);
-    assert_eq!(all.len(), 1, "only the automatic compaction entry");
+    assert_eq!(all.len(), 2, "one automatic and one manual compaction entry");
     let kinds: Vec<String> = entry_kinds(&path).into_iter().map(|(k, _)| k).collect();
     eprintln!("session entry types: {}", kinds.join(" "));
 

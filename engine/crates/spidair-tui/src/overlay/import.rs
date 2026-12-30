@@ -17,7 +17,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{Panel, PanelOutcome, scrolled};
+use super::{Panel, PanelOutcome};
 use crate::app::AppCommand;
 use crate::component::{Component, Handled};
 use crate::theme::{Theme, Token};
@@ -141,8 +141,6 @@ pub struct ImportPanel {
     outcomes: VecDeque<PanelOutcome>,
     /// Why the last Enter did nothing; cleared by the next key.
     notice: Option<String>,
-    /// Rows paged away from the cursor's (see [`scrolled`]).
-    scroll: isize,
 }
 
 impl Default for ImportPanel {
@@ -162,7 +160,6 @@ impl ImportPanel {
             screen: Screen::Detecting,
             outcomes: VecDeque::from([send(ImportRequest::Detect)]),
             notice: None,
-            scroll: 0,
         }
     }
 
@@ -379,7 +376,15 @@ impl ImportPanel {
                 }
             }
         }
+        if let Some(n) = &self.notice {
+            out.push((plain(format!("  {n}"), look.muted), false));
+        }
         out
+    }
+
+    /// The row the cursor is on in `lines`, so the view can scroll to it.
+    fn cursor_line(&self) -> usize {
+        self.lines(None).iter().position(|(_, on)| *on).unwrap_or(0)
     }
 }
 
@@ -453,27 +458,19 @@ impl Component for ImportPanel {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let lines = self.lines(Some(theme));
-        let notice = self
-            .notice
-            .as_ref()
-            .map(|n| Line::styled(format!("  {n}"), theme.fg(Token::Muted)));
-        scrolled::draw(area, buf, &lines, notice.as_ref(), &mut self.scroll);
+        let rows = usize::from(area.height);
+        let cursor = self.cursor_line();
+        let top = (cursor + 1).saturating_sub(rows);
+        for (i, (line, _)) in lines.iter().skip(top).take(rows).enumerate() {
+            let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
+            buf.set_line(area.x, y, line, area.width);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
         self.notice = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return Handled::Consumed;
-        }
-        // Page Up and Page Down read on in any screen; a result has no cursor, so the arrows read it too. A key that
-        // moves the cursor brings its row back.
-        let reading = matches!(self.screen, Screen::Done(_) | Screen::Failed(_));
-        match key.code {
-            KeyCode::PageUp => self.scroll -= scrolled::PAGE,
-            KeyCode::PageDown => self.scroll += scrolled::PAGE,
-            KeyCode::Up if reading => self.scroll -= 1,
-            KeyCode::Down if reading => self.scroll += 1,
-            _ => self.scroll = 0,
         }
         match &self.screen {
             Screen::Harnesses { .. } => self.key_harnesses(key.code),

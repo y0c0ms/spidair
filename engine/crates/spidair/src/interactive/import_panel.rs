@@ -265,12 +265,6 @@ fn run_apply(
     if let Some(g) = google_of(&h) {
         let (google, c, m) = apply_google(agent, paths, g, ids, replace)?;
         done.lines.extend(google);
-        done.lines.extend(g.notes.iter().map(|n| format!("note: {n}")));
-        for id in ids.iter().filter_map(|i| i.strip_prefix(PROJECT_ID)) {
-            if !g.projects.iter().any(|p| p.project == id) {
-                done.lines.push(format!("note: project {id} was not found"));
-            }
-        }
         changed |= c;
         models_changed |= m;
     }
@@ -551,11 +545,14 @@ mod tests {
             "auth.json",
             &json!({SUBSCRIPTION: {"type": "oauth", "refresh": "FAKE-OTHER-0008"}}).to_string(),
         );
-        // proj-b is imported as an apply writes it; proj-a then holds another endpoint.
-        run_apply(&h.agent, &h.paths, "google", &ids(&["project:proj-b"]), &[]).expect("applied");
-        let mut models = h.models();
-        models["providers"]["google-vertex:proj-a"] = json!({"baseUrl": "https://other.test/v1"});
-        h.agent_file("models.json", &models.to_string());
+        h.agent_file(
+            "models.json",
+            &json!({"providers": {
+                "google-vertex:proj-a": {"baseUrl": "https://other.test/v1"},
+                "google-vertex:proj-b": {"baseUrl": "https://aiplatform.googleapis.com/x", "api": "google-vertex"},
+            }})
+            .to_string(),
+        );
         let data = plan(&h.agent, &h.paths, "google").expect("a plan");
         assert_eq!(data.rows[0].what, "import omp's sign-in (conflict: keep or replace)");
         assert!(data.rows[0].conflict && data.rows[0].tickable && !data.rows[0].ticked);
@@ -564,9 +561,6 @@ mod tests {
             "run gcloud auth application-default login · conflict: keep or replace"
         );
         assert!(data.rows[1].conflict);
-        let b = &data.rows[2];
-        assert_eq!(b.what, "run gcloud auth application-default login · already imported");
-        assert!(!b.ticked && !b.tickable && !b.conflict);
     }
 
     #[test]
@@ -695,32 +689,13 @@ mod tests {
                 .expect("a URL")
                 .contains("proj-a")
         );
-        assert!(
-            !done.lines.iter().any(|l| l.contains("was not found")),
-            "{:?}",
-            done.lines
-        );
-        let (done, _) = run_apply(&h.agent, &h.paths, "google", &ids(&["project:proj-z"]), &[]).expect("applied");
-        assert!(
-            done.lines.iter().any(|l| l == "note: project proj-z was not found"),
-            "{:?}",
-            done.lines
-        );
     }
 
     #[test]
     fn an_apply_of_the_subscription_alone_asks_for_no_restart() {
         let h = Machine::new();
         h.omp(true);
-        let (done, changed) = run_apply(&h.agent, &h.paths, "google", &ids(&[SUB_ID]), &[]).expect("applied");
-        assert!(changed, "auth.json changed");
-        assert_eq!(
-            done.lines.first(),
-            Some(&format!("{SUBSCRIPTION}  added")),
-            "{:?}",
-            done.lines
-        );
-        assert_eq!(h.auth()[SUBSCRIPTION]["type"], "oauth");
+        let (done, _) = run_apply(&h.agent, &h.paths, "google", &ids(&[SUB_ID]), &[]).expect("applied");
         assert!(
             done.lines.iter().all(|l| !l.contains("restart")),
             "no endpoint changed: {:?}",

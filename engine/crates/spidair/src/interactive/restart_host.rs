@@ -25,22 +25,15 @@ pub(super) async fn restart_command(controls: &Controls, path: String) {
             &controls.ext.host,
         );
     } else {
-        // One line, cut on the right: what to press comes first. The prompt frame shows until when the turn waits.
-        let text = if controls.agent.request_wait().is_some() {
-            "Esc ends the wait and restarts now; else the engine restarts when this turn ends."
-        } else {
-            "The engine restarts when this turn ends."
-        };
-        controls.notify(text.to_owned(), Level::Info);
+        controls.notify("The engine restarts when this turn ends.".to_owned(), Level::Info);
     }
 }
 
-/// A hand-over that could not start the new build (the UI thread's launch failed) after this engine stopped for it: the
-/// engine ends with its session kept (the UI quits). The failure goes into away's report.
+/// A hand-over that could not start the new build (the UI thread's `exec` failed): the terminal is back, this engine
+/// keeps running with the same session, and away mode is untouched, so away stays on. The failure goes into away's
+/// report, and away wakes the agent with it, so an unattended run does not stop on a restart it cannot complete.
 pub(super) fn restart_failed(controls: &Controls, error: &str) {
-    let text = format!("restart failed: {error}; the engine had stopped for the restart, so it ends here");
-    crate::restart::log_hand_over(&text);
-    controls.restart.set_failed(text.clone());
+    let text = format!("restart failed: {error}; the engine keeps running");
     controls.notify(text.clone(), Level::Error);
     controls.ext.note(&controls.agent, NOTE_RESTART_FAILED, &text);
 }

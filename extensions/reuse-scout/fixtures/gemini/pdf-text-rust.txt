@@ -1,0 +1,6 @@
+Here are open-source Rust crates that extract text from PDF files:
+
+- https://github.com/jrmuizel/pdf-extract
+- https://github.com/pdf-rs/pdf
+- https://github.com/pdf-rs/pdf/tree/master/examples
+- github.com/LoopyD/pdf-text-extract-rs

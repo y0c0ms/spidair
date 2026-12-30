@@ -315,138 +315,28 @@ fn a_nudge_is_a_round_of_the_shared_engine() {
     assert_eq!(stall(&h).unchanged(), 1, "the same list again is one unchanged round");
 }
 
-/// A running background job of `tool`, as the host gives it.
-fn job(tool: &str) -> RunningJob {
-    RunningJob {
-        id: "job-1".into(),
-        tool: tool.into(),
-        summary: "what runs".into(),
-        logs: Vec::new(),
-    }
-}
-
-/// Away on, with one open item, and nothing queued.
-fn away_with_an_open_item() -> Harness {
-    let mut h = Harness::new();
-    h.ext.set_todo_list(TodoState {
-        items: vec![item(1, "a", TodoStatus::Pending)],
-    });
-    h.command("");
-    h.take();
-    h
-}
-
-/// The run settles; what away sends then.
-fn settle(h: &mut Harness) -> Vec<(String, bool)> {
-    h.event(EventName::AgentSettled, json!({"aborted": false}));
-    sends(&h.take())
-}
-
-/// The agent ends its turn while a subagent works for it: it was told twice to go on, and then away went to rest, so nothing
-/// moved any more when the subagent's report came. The counts came from a bus the engine does not have.
 #[test]
 fn a_held_run_does_not_get_a_nudge() {
-    let mut h = away_with_an_open_item();
-    Extension::set_running_jobs(&mut h.ext, &[job("subagent"), job("bash")]);
-    for _ in 0..4 {
-        assert_eq!(settle(&mut h), Vec::new());
-    }
-    Extension::set_running_jobs(&mut h.ext, &[]);
-    assert_eq!(
-        settle(&mut h).len(),
-        1,
-        "the subagent is done and the item is still open"
-    );
-    Extension::set_usage_waiting(&mut h.ext, true);
-    assert_eq!(settle(&mut h), Vec::new());
-    Extension::set_usage_waiting(&mut h.ext, false);
-    assert_eq!(settle(&mut h).len(), 1);
-}
-
-/// A command in the background can be a server that never ends: waiting for it would lose the night, so the agent is asked, but
-/// not again while the list stays as it is.
-#[test]
-fn a_command_in_the_background_holds_the_run_after_one_question() {
-    let mut h = away_with_an_open_item();
-    Extension::set_running_jobs(&mut h.ext, &[job("bash")]);
-    let asked = settle(&mut h);
-    assert_eq!(asked.len(), 1);
-    assert!(asked[0].0.contains("- job-1 (bash): what runs"), "{asked:?}");
-    assert!(asked[0].0.contains("end your turn: a result wakes you"), "{asked:?}");
-    for _ in 0..4 {
-        assert_eq!(settle(&mut h), Vec::new(), "it waits for the command");
-    }
-    h.ext.set_todo_list(TodoState {
-        items: vec![item(1, "a", TodoStatus::Done), item(2, "b", TodoStatus::Pending)],
-    });
-    assert_eq!(settle(&mut h).len(), 1, "the list moved");
-    Extension::set_running_jobs(&mut h.ext, &[]);
-    let after = settle(&mut h);
-    assert_eq!(after.len(), 1, "nothing runs any more");
-    assert!(!after[0].0.contains("in the background"), "{after:?}");
-}
-
-/// A plan waits for the user's approval with no end: the night was lost.
-#[test]
-fn a_plan_is_not_put_to_a_user_who_is_away() {
-    let mut h = Harness::new();
-    let call = json!({"toolCallId": "c", "toolName": "propose_plan", "input": {"plan": "x"}});
-    assert_eq!(
-        h.event(EventName::ToolCall, call.clone()),
-        Value::Null,
-        "the user is here"
-    );
-    h.command("");
-    let answer = h.event(EventName::ToolCall, call);
-    assert_eq!(answer["block"], json!(true));
-    let reason = answer["reason"].as_str().expect("a reason");
-    assert!(reason.contains("nobody can approve a plan"), "{reason}");
-    let read = json!({"toolCallId": "c", "toolName": "read", "input": {}});
-    assert_eq!(h.event(EventName::ToolCall, read), Value::Null);
-}
-
-/// Without `away.watchRepos` the commits in the session's folder count as progress; the folder was never given.
-#[test]
-fn a_commit_in_the_sessions_folder_is_progress() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let git = |args: &[&str]| {
-        let done = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .expect("git");
-        assert!(done.status.success(), "{done:?}");
-    };
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "--no-verify", "-m", "one"]);
     let mut h = Harness::new();
     h.ext.set_todo_list(TodoState {
         items: vec![item(1, "a", TodoStatus::Pending)],
     });
-    Extension::set_session(&mut h.ext, &json!({"id": null, "file": null, "cwd": dir.path()}));
     h.command("");
     h.take();
-    git(&["commit", "-q", "--allow-empty", "--no-verify", "-m", "two"]);
-    set_now(T0 + 40.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    set_now(T0 + 60.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    assert_eq!(sends(&h.take()), Vec::new(), "it committed 20 min ago");
-    set_now(T0 + 86.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    assert_eq!(sends(&h.take()).len(), 1, "nothing since");
+    h.event(EventName::Input, json!({"text": "x", "source": "rpc"}));
+    h.on_bus("spidair:swarm-count", &json!({"running": 2}));
+    h.event(EventName::AgentSettled, json!({"aborted": false}));
+    assert_eq!(sends(&h.take()), Vec::new());
+    h.on_bus("spidair:swarm-count", &json!({"running": 0}));
+    h.on_bus("spidair:usage-wait", &json!({"waiting": true}));
+    h.event(EventName::AgentSettled, json!({"aborted": false}));
+    assert_eq!(sends(&h.take()), Vec::new());
+}
+
+impl Harness {
+    fn on_bus(&mut self, channel: &str, data: &Value) {
+        self.ext.on_bus(channel, data);
+    }
 }
 
 #[test]
@@ -735,9 +625,8 @@ fn a_todo_change_is_progress_and_restarts_the_clock() {
     h.command("");
     h.take();
     set_now(T0 + 40.0 * MINUTE);
-    // One item stays open: with none, no reminder is due whatever the clock says.
     h.ext.set_todo_list(TodoState {
-        items: vec![item(1, "build", TodoStatus::Done), item(2, "test", TodoStatus::Pending)],
+        items: vec![item(1, "build", TodoStatus::Done)],
     });
     h.with_cx(PortedExt::tick);
     set_now(T0 + 60.0 * MINUTE);
@@ -746,9 +635,6 @@ fn a_todo_change_is_progress_and_restarts_the_clock() {
         sends(&h.take()).is_empty(),
         "the list changed 20 min ago: not stalled yet"
     );
-    set_now(T0 + 86.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    assert_eq!(sends(&h.take()).len(), 1, "46 min after the change");
 }
 
 #[test]
@@ -759,44 +645,17 @@ fn the_usage_limit_holds_the_clock() {
     });
     h.command("");
     h.take();
-    Extension::set_usage_waiting(&mut h.ext, true);
+    h.on_bus("spidair:usage-wait", &json!({"waiting": true}));
     set_now(T0 + 50.0 * MINUTE);
     h.with_cx(PortedExt::tick);
     assert_eq!(sends(&h.take()), Vec::new());
-    Extension::set_usage_waiting(&mut h.ext, false);
+    h.on_bus("spidair:usage-wait", &json!({"waiting": false}));
     set_now(T0 + 80.0 * MINUTE);
     h.with_cx(PortedExt::tick);
     assert!(
         sends(&h.take()).is_empty(),
         "the clock restarted at the last held tick, 30 min ago"
     );
-}
-
-/// The host's word (`Extension::set_usage_waiting`, before each tick): an agent that waits five hours for its provider gets
-/// no reminder to restart or cancel healthy work, and the first one after it counts from the end of the wait.
-#[test]
-fn an_agent_that_waits_for_its_provider_is_not_reminded() {
-    let mut h = Harness::new();
-    h.ext.set_todo_list(TodoState {
-        items: vec![item(1, "build", TodoStatus::Pending)],
-    });
-    h.command("");
-    h.take();
-    let mut minute = 0.0;
-    while minute < 300.0 {
-        minute += 5.0;
-        set_now(T0 + minute * MINUTE);
-        Extension::set_usage_waiting(&mut h.ext, true);
-        h.with_cx(PortedExt::tick);
-        assert_eq!(sends(&h.take()), Vec::new(), "minute {minute}");
-    }
-    Extension::set_usage_waiting(&mut h.ext, false);
-    set_now(T0 + 340.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    assert!(sends(&h.take()).is_empty(), "40 min after the wait");
-    set_now(T0 + 346.0 * MINUTE);
-    h.with_cx(PortedExt::tick);
-    assert_eq!(sends(&h.take()).len(), 1, "a real stall is told again");
 }
 
 #[test]
@@ -1017,26 +876,23 @@ fn the_snapshot_carries_away_on_since_the_events_and_the_counters() {
 }
 
 #[test]
-fn away_off_carries_an_explicit_off_state() {
+fn away_off_carries_nothing() {
     let mut h = Harness::new();
-    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
+    assert_eq!(h.ext.carried_state(), None);
     h.command("");
-    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(false)));
+    assert!(h.ext.carried_state().is_some());
     h.command("off");
-    let pending = h.ext.carried_state().expect("away off carries its state");
-    assert_eq!(pending["awayOff"], json!(true));
     assert!(
-        pending["reportNotice"].is_string(),
-        "the report until the agent has it: {pending}"
+        h.ext.carried_state().is_some(),
+        "away off carries the report until the agent has it"
     );
     let notice = json!({"role": "custom", "customType": "system_notice", "content": h.ext.report_notice.clone()});
     h.event(EventName::MessageEnd, json!({"message": notice}));
-    let delivered = h
-        .ext
-        .carried_state()
-        .expect("away off and delivered still carries the off state");
-    assert_eq!(delivered["awayOff"], json!(true));
-    assert_eq!(delivered["reportNotice"], Value::Null, "delivered: no report to carry");
+    assert_eq!(
+        h.ext.carried_state(),
+        None,
+        "away off and delivered is nothing to carry"
+    );
 }
 
 /// The report reaches the agent as a notice, and stays pending until the notice is a message: a restart before that
@@ -1064,11 +920,7 @@ fn the_report_waits_for_the_agent_across_a_restart_and_is_sent_once() {
     // The notice is a message now: the message_end clears it, so the next restart carries nothing.
     let notice = json!({"role": "custom", "customType": "system_notice", "content": sent[0]});
     new.event(EventName::MessageEnd, json!({"message": notice}));
-    assert_eq!(
-        new.ext.carried_state().map(|s| s["awayOff"].clone()),
-        Some(json!(true)),
-        "delivered: the off state, with no report"
-    );
+    assert_eq!(new.ext.carried_state(), None, "delivered: nothing to carry");
     new.event(EventName::SessionStart, json!({}));
     assert!(system_notices(&new.take()).is_empty(), "not sent again");
 }
@@ -1096,7 +948,7 @@ fn the_restored_state_is_away_on_with_the_same_since_events_and_counters() {
 
     // The engine that took the session over: a fresh instance, away off, given the state.
     let mut new = Harness::new();
-    assert_eq!(new.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
+    assert_eq!(new.ext.carried_state(), None);
     new.ext.restore_carried(&snapshot);
     assert!(new.ext.carried_state().is_some(), "away is on again");
     assert_eq!(new.ext.st.as_ref().map(|st| st.since), Some(T0), "the same since");
@@ -1164,7 +1016,8 @@ fn the_host_notes_enter_the_report_only_while_away_and_a_failed_restart_wakes_th
     // Away off: the note is not away's to record, and nothing starts a turn.
     h.with_cx(|ext, cx| ext.note("restart_failed", "restart failed: exec: no such file", cx));
     assert_eq!(h.take(), Vec::<Effect>::new());
-    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
+    assert_eq!(h.ext.carried_state(), None);
+
     h.command("");
     h.take();
     h.with_cx(|ext, cx| ext.note("restart", "engine restarted aaa -> bbb", cx));
@@ -1200,10 +1053,7 @@ fn a_state_of_another_build_is_read_what_this_one_knows() {
     // A value that is not a snapshot at all leaves away off.
     let mut fresh = Harness::new();
     fresh.ext.restore_carried(&json!("not a snapshot"));
-    assert_eq!(
-        fresh.ext.carried_state().map(|s| s["awayOff"].clone()),
-        Some(json!(true))
-    );
+    assert_eq!(fresh.ext.carried_state(), None);
 }
 
 /// The data of every away-activation entry, in order.
@@ -1282,17 +1132,4 @@ fn restored_away_state_is_recorded_at_the_next_session_start() {
     let acts = activations(&effects);
     assert_eq!(acts.len(), 1);
     assert_eq!(source_of(&acts[0]), "restored");
-}
-
-/// The latch the host gives follows away mode: set while it is on, cleared when the operator turns it off.
-#[test]
-fn the_away_latch_follows_away_mode() {
-    let mut h = Harness::new();
-    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    h.ext.set_away_latch(std::sync::Arc::clone(&latch));
-    assert!(!latch.load(std::sync::atomic::Ordering::SeqCst));
-    h.command("");
-    assert!(latch.load(std::sync::atomic::Ordering::SeqCst), "away is on");
-    h.command("off");
-    assert!(!latch.load(std::sync::atomic::Ordering::SeqCst), "away is off");
 }

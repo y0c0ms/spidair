@@ -2,9 +2,8 @@
 //! that colours the kind's family.
 //!
 //! Nerd mode draws the language's own glyph (the code points are the ones the Nerd Fonts cheat sheet gives for the
-//! names in §4 of the review page); unicode and ascii fall back to one plain-file glyph for every file and one folder
-//! glyph for every folder, each distinct from the path separator, the list bullet and the change marks, so a terminal
-//! without the Nerd font never gets a letter abbreviation.
+//! names in §4 of the review page); unicode and ascii fall back to one plain-file glyph for every file and the folder
+//! glyphs the side-panel header already uses, so a terminal without the Nerd font never gets a letter abbreviation.
 
 use std::path::Path;
 
@@ -114,24 +113,13 @@ fn classify(name: &str) -> Option<Kind> {
     }
 }
 
-/// Bytes read of an extensionless file for its `#!` line. A disk image or a core dump has no line end to stop at.
-const SHEBANG_MAX: u64 = 256;
-
-/// The interpreter of an extensionless script's `#!` line, mapped to its language. Reads only the first line, at most
-/// [`SHEBANG_MAX`] bytes of it, and only of a regular file: opening a pipe waits for a writer, and the folder it sits in
-/// would never be listed.
+/// The interpreter of an extensionless script's `#!` line, mapped to its language. Reads only the first line.
 fn kind_from_shebang(path: &Path) -> Option<Kind> {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader};
 
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
     let file = std::fs::File::open(path).ok()?;
-    let mut line = Vec::new();
-    BufReader::new(file.take(SHEBANG_MAX))
-        .read_until(b'\n', &mut line)
-        .ok()?;
-    let line = String::from_utf8_lossy(&line);
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
     let shebang = line.trim().strip_prefix("#!")?.trim();
     let interp = shebang.split_whitespace().next().unwrap_or_default();
     let lang = if interp.ends_with("env") {
@@ -153,37 +141,26 @@ fn kind_from_shebang(path: &Path) -> Option<Kind> {
 pub fn glyph(kind: Kind, mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => nerd(kind),
-        IconMode::Unicode => FALLBACK_FILE_UNICODE,
-        IconMode::Ascii => FALLBACK_FILE_ASCII,
+        IconMode::Unicode => "\u{25AF}", // ▯ a plain page: every file falls back to the plain-file glyph
+        IconMode::Ascii => "*",
     }
 }
 
-/// The folder glyph of `mode`, open or closed. Only nerd mode has the two folder glyphs; unicode and ascii draw one
-/// folder glyph for both.
+/// The folder glyph of `mode`, open or closed. Only nerd mode has the two folder glyphs; unicode and ascii reuse the
+/// side-panel header's folder glyph for both.
 pub fn folder_glyph(mode: IconMode, open: bool) -> &'static str {
     match mode {
         IconMode::Nerd if open => "\u{F0770}", // nf-md-folder_open
         IconMode::Nerd => "\u{F024B}",         // nf-md-folder
-        IconMode::Unicode => FALLBACK_FOLDER_UNICODE,
-        IconMode::Ascii => FALLBACK_FOLDER_ASCII,
+        IconMode::Unicode => "\u{25A4}",       // ▤ the header's ViewIcon::Files glyph
+        IconMode::Ascii => "/",
     }
 }
 
-/// The one-cell folder and file glyphs of the unicode tier. Both are in the console repertoire; neither is `/` (the path
-/// separator the folder used to take) nor `·` (the bullet every file took).
-const FALLBACK_FOLDER_UNICODE: &str = "▄";
-const FALLBACK_FILE_UNICODE: &str = "¶";
-
-/// The one-cell folder and file glyphs of the ascii tier: `d` for a folder as `ls -l` writes it, `.` for a file, so the
-/// change marks `+ - ~` in the column before them stay the only signs.
-const FALLBACK_FOLDER_ASCII: &str = "d";
-const FALLBACK_FILE_ASCII: &str = ".";
-
 /// The fold chevron of an open or closed folder.
 #[must_use]
-pub fn chevron(open: bool, mode: IconMode) -> &'static str {
-    let g = crate::prompt_frame::icons::glyphs(mode);
-    if open { g.open } else { g.closed }
+pub fn chevron(open: bool) -> &'static str {
+    if open { "▾" } else { "▸" }
 }
 
 /// The theme token of a kind's family colour (folders accent, Rust amber, Go cyan, the web family blue, Python and the
@@ -210,12 +187,12 @@ fn nerd(kind: Kind) -> &'static str {
         Kind::Folder => "\u{F024B}",    // nf-md-folder
         Kind::Rust => "\u{E7A8}",       // nf-dev-rust
         Kind::Go => "\u{E724}",         // nf-dev-go
-        Kind::TypeScript => "\u{E628}", // nf-seti-typescript
-        Kind::JavaScript => "\u{E781}", // nf-dev-javascript_badge
+        Kind::TypeScript => "\u{E628}", // nf-dev-typescript
+        Kind::JavaScript => "\u{E781}", // nf-dev-javascript
         Kind::React => "\u{F0708}",     // nf-md-react
         Kind::Python => "\u{E73C}",     // nf-dev-python
         Kind::Markdown => "\u{E73E}",   // nf-dev-markdown
-        Kind::Json => "\u{E60B}",       // nf-seti-less (it draws { }, what a JSON file wants)
+        Kind::Json => "\u{E60B}",       // nf-seti-json
         Kind::Toml => "\u{F107B}",      // nf-md-file_cog
         Kind::Yaml => "\u{E6A8}",       // nf-seti-yml
         Kind::Html => "\u{E736}",       // nf-dev-html5
@@ -253,57 +230,6 @@ pub const FILES: [Kind; 20] = [
     Kind::Plain,
     Kind::Folder,
 ];
-
-/// The glyphs of the Files tab's own chrome: the roots row, the search field, the path separator and the overflow.
-/// Each comes in the three tiers; the ascii one is ASCII only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Chrome {
-    /// The session folder's root.
-    Session,
-    /// The repository root.
-    Repo,
-    /// A worktree (and the worktrees' group).
-    Worktree,
-    /// The home folder.
-    Home,
-    /// A filesystem root or drive.
-    Filesystem,
-    /// A pinned folder.
-    Pin,
-    /// A root an extension added: the plug.
-    Plug,
-    /// The view root Shift+Enter set: the eye.
-    View,
-    /// The `…` button of the roots row that holds the roots which do not fit.
-    Overflow,
-    /// The search field's mark.
-    Search,
-    /// The breadcrumb's separator.
-    Separator,
-}
-
-/// The glyph of `which` in the tier `mode`.
-#[must_use]
-pub fn chrome(which: Chrome, mode: IconMode) -> &'static str {
-    let (nerd, unicode, ascii) = match which {
-        Chrome::Session => ("\u{f120}", "●", "*"),
-        Chrome::Repo => ("\u{f1d3}", "⎇", "g"),
-        Chrome::Worktree => ("\u{e725}", "⑂", "w"),
-        Chrome::Home => ("\u{f015}", "⌂", "~"),
-        Chrome::Filesystem => ("\u{f0a0}", "⊞", "#"),
-        Chrome::Pin => ("\u{f08d}", "◆", "^"),
-        Chrome::Plug => ("\u{f1e6}", "⌁", "+"),
-        Chrome::View => ("\u{f06e}", "◎", "o"),
-        Chrome::Overflow => ("\u{f141}", "…", "..."),
-        Chrome::Search => ("\u{f002}", "⌕", "/"),
-        Chrome::Separator => ("\u{f105}", "›", ">"),
-    };
-    match mode {
-        IconMode::Nerd => nerd,
-        IconMode::Unicode => unicode,
-        IconMode::Ascii => ascii,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -411,31 +337,13 @@ mod tests {
             if kind == Kind::Folder {
                 continue;
             }
-            assert_eq!(glyph(kind, IconMode::Unicode), "¶", "{kind:?}");
-            assert_eq!(glyph(kind, IconMode::Ascii), ".", "{kind:?}");
+            assert_eq!(glyph(kind, IconMode::Unicode), "\u{25AF}", "{kind:?}");
+            assert_eq!(glyph(kind, IconMode::Ascii), "*", "{kind:?}");
         }
-        assert_eq!(folder_glyph(IconMode::Unicode, true), "▄");
-        assert_eq!(folder_glyph(IconMode::Unicode, false), "▄");
-        assert_eq!(folder_glyph(IconMode::Ascii, true), "d");
-        assert_eq!(folder_glyph(IconMode::Ascii, false), "d");
-    }
-
-    #[test]
-    fn the_unicode_fallbacks_are_console_characters() {
-        for kind in FILES {
-            let file = glyph(kind, IconMode::Unicode);
-            assert!(
-                spidair_testkit::repertoire::in_repertoire(file.chars().next().unwrap()),
-                "{file:?}"
-            );
-        }
-        for open in [true, false] {
-            let folder = folder_glyph(IconMode::Unicode, open);
-            assert!(
-                spidair_testkit::repertoire::in_repertoire(folder.chars().next().unwrap()),
-                "{folder:?}"
-            );
-        }
+        assert_eq!(folder_glyph(IconMode::Unicode, true), "\u{25A4}");
+        assert_eq!(folder_glyph(IconMode::Unicode, false), "\u{25A4}");
+        assert_eq!(folder_glyph(IconMode::Ascii, true), "/");
+        assert_eq!(folder_glyph(IconMode::Ascii, false), "/");
     }
 
     #[test]
@@ -459,16 +367,9 @@ mod tests {
                 assert_eq!(g.chars().count(), 1, "{mode:?} folder open={open} is one code point");
             }
         }
-        for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
-            for open in [true, false] {
-                let glyph = chevron(open, mode);
-                assert_eq!(glyph.width(), 1, "the fold chevron open={open} {glyph:?}");
-                assert_eq!(
-                    glyph.chars().count(),
-                    1,
-                    "the fold chevron open={open} is one code point"
-                );
-            }
+        for glyph in [chevron(true), chevron(false)] {
+            assert_eq!(glyph.width(), 1, "the fold chevron {glyph:?}");
+            assert_eq!(glyph.chars().count(), 1, "the fold chevron is one code point");
         }
     }
 }

@@ -85,7 +85,6 @@ impl FixturePanel {
             owner: theme.fg(Token::MdLink),
             border: theme.fg(Token::BorderAccent),
             muted: theme.fg(Token::Muted),
-            no_counts: false,
         }
     }
 }

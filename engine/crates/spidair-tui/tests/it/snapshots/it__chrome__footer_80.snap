@@ -5,8 +5,8 @@ expression: "render(&mut f, width)"
 Buffer {
     area: Rect { x: 0, y: 0, width: 80, height: 2 },
     content: [
-        "claude-sonnet-4-5 ◕ high 󰅂 ⌂ ~/src/spidair 󰅂 󰘬 engine/tui-chrome 󰅂 chrome       ",
-        "⛁ 76%/200k 󰅂 2 jobs 󰅂 ↑ 1.2M 󰅂 ↓ 46k 󰅂 ⟲ R980k W12k 󰅂 mcp: 3 servers 󰅂 lint ok  ",
+        "claude-sonnet-4-5 ◕ high › ⌂ ~/src/spidair › ⑂ engine/tui-chrome › chrome       ",
+        "⛁ 76%/200k › 2 jobs › ↑ 1.2M › ↓ 46k › ⟲ R980k W12k › mcp: 3 servers › lint ok  ",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,

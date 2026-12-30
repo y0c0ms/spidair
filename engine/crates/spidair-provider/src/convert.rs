@@ -13,8 +13,6 @@ use spidair_types::{
 /// Text sent instead of an image to a model without image input.
 const NO_VISION_USER: &str = "(image omitted: model does not support images)";
 const NO_VISION_TOOL: &str = "(tool image omitted: model does not support images)";
-/// Text in front of a tool result that has no call before it, sent as user text: the same words as sesync's import.
-const ORPHAN_RESULT: &str = "A tool result whose call is not in this session:";
 
 /// A message ready for conversion to a wire format.
 #[derive(Debug, Clone)]
@@ -26,41 +24,6 @@ pub(crate) enum Prepared {
     Assistant(AssistantMessage),
     /// A tool result.
     ToolResult(ToolResultMessage),
-}
-
-/// The request message a prepared message was made from: what a refusal that names an element of the body is traced back to.
-#[derive(Debug, Clone)]
-pub(crate) struct Source {
-    /// Its index in the request; `None` for a message the transform made up (the result of a call that has none).
-    pub(crate) message: Option<usize>,
-    /// Where the prepared blocks differ from the message's: the message's block each one is, `None` for one the transform
-    /// added. `None` when they are the message's blocks, in order.
-    blocks: Option<Vec<Option<usize>>>,
-}
-
-impl Source {
-    fn made_up() -> Self {
-        Self {
-            message: None,
-            blocks: None,
-        }
-    }
-
-    pub(crate) fn of(message: usize) -> Self {
-        Self {
-            message: Some(message),
-            blocks: None,
-        }
-    }
-
-    /// The request message and block that prepared block `index` is.
-    pub(crate) fn block(&self, index: usize) -> Option<(usize, usize)> {
-        let block = match &self.blocks {
-            None => index,
-            Some(blocks) => blocks.get(index).copied().flatten()?,
-        };
-        Some((self.message?, block))
-    }
 }
 
 /// The system prompt: the request's, then the text of any system messages (Pi folds later system messages into
@@ -81,29 +44,22 @@ pub(crate) fn system_text(req: &StreamRequest) -> String {
     parts.join("\n\n")
 }
 
-/// `blocks` with one `placeholder` text where images were, and the index in `blocks` of each block of the result.
-fn replace_images_from(blocks: &[ContentBlock], placeholder: &str) -> (Vec<ContentBlock>, Vec<Option<usize>>) {
+fn replace_images(blocks: &[ContentBlock], placeholder: &str) -> Vec<ContentBlock> {
     let mut out: Vec<ContentBlock> = Vec::new();
-    let mut from = Vec::new();
-    for (index, b) in blocks.iter().enumerate() {
+    for b in blocks {
         if matches!(b, ContentBlock::Image(_)) {
             if out.last().and_then(ContentBlock::as_text) != Some(placeholder) {
                 out.push(ContentBlock::text(placeholder));
-                from.push(Some(index));
             }
         } else {
             out.push(b.clone());
-            from.push(Some(index));
         }
     }
-    (out, from)
+    out
 }
 
 /// Pi's `transformMessages`: drops images for text-only models, thinking from other models, failed assistant
-/// turns, normalises tool call ids for other models, and answers orphaned tool calls with an error result. A tool
-/// result that answers a call already closed with that error result replaces it, in place, so each call has exactly one
-/// result directly after the assistant turn that issued it. A tool result with no call before it is sent as user text
-/// under [`ORPHAN_RESULT`]: the API refuses a `tool_result` with no `tool_use` before it.
+/// turns, normalises tool call ids for other models, and answers orphaned tool calls with an error result.
 pub(crate) fn transform(req: &StreamRequest, normalize_id: &dyn Fn(&str) -> String) -> Vec<Prepared> {
     transform_marked(req, normalize_id).0
 }
@@ -114,45 +70,32 @@ pub(crate) fn transform(req: &StreamRequest, normalize_id: &dyn Fn(&str) -> Stri
 pub(crate) fn transform_marked(
     req: &StreamRequest,
     normalize_id: &dyn Fn(&str) -> String,
-) -> (Vec<Prepared>, Vec<usize>, Vec<Source>) {
+) -> (Vec<Prepared>, Vec<usize>) {
     let model = &req.model;
     let images = model.supports_images();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     let mut marks = Vec::with_capacity(req.messages.len() + 1);
-    // One for each of `out`.
-    let mut from: Vec<Source> = Vec::new();
     let mut pending: Vec<(String, String)> = Vec::new();
-    // Calls closed with a synthetic error result: the index of that result in `out`.
-    let mut synthetic: HashMap<String, usize> = HashMap::new();
-    for (index, m) in req.messages.iter().enumerate() {
+    for m in &req.messages {
         marks.push(out.len());
         match m {
             Message::User(u) => {
-                close_pending(&mut out, &mut pending, &mut synthetic);
-                let mut source = Source::of(index);
+                close_pending(&mut out, &mut pending);
                 let (blocks, plain) = match &u.content {
                     UserContent::Text(t) => (vec![ContentBlock::text(t.clone())], true),
                     UserContent::Blocks(b) if images => (b.clone(), false),
-                    UserContent::Blocks(b) => {
-                        let (blocks, kept) = replace_images_from(b, NO_VISION_USER);
-                        source.blocks = Some(kept);
-                        (blocks, false)
-                    }
+                    UserContent::Blocks(b) => (replace_images(b, NO_VISION_USER), false),
                 };
-                from.resize_with(out.len(), Source::made_up);
-                from.push(source);
                 out.push(Prepared::User(blocks, plain));
             }
             Message::Assistant(a) => {
-                close_pending(&mut out, &mut pending, &mut synthetic);
+                close_pending(&mut out, &mut pending);
                 if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
                     continue;
                 }
                 let a = transform_assistant(a, model, normalize_id, &mut ids);
                 pending = a.tool_calls().map(|c| (c.id.clone(), c.name.clone())).collect();
-                from.resize_with(out.len(), Source::made_up);
-                from.push(Source::of(index));
                 out.push(Prepared::Assistant(a));
             }
             Message::ToolResult(r) => {
@@ -160,48 +103,22 @@ pub(crate) fn transform_marked(
                 if let Some(id) = ids.get(&r.tool_call_id) {
                     r.tool_call_id.clone_from(id);
                 }
-                let mut source = Source::of(index);
                 if !images {
-                    let (content, kept) = replace_images_from(&r.content, NO_VISION_TOOL);
-                    r.content = content;
-                    source.blocks = Some(kept);
+                    r.content = replace_images(&r.content, NO_VISION_TOOL);
                 }
-                if let Some(at) = pending.iter().position(|(id, _)| *id == r.tool_call_id) {
-                    pending.remove(at);
-                    from.resize_with(out.len(), Source::made_up);
-                    from.push(source);
-                    out.push(Prepared::ToolResult(r));
-                } else if let Some(at) = synthetic.remove(&r.tool_call_id) {
-                    // A late result takes the place of its call's made-up one, earlier in the request.
-                    from.resize_with(out.len(), Source::made_up);
-                    from[at] = source;
-                    out[at] = Prepared::ToolResult(r);
-                } else {
-                    // No call before it: user text. The calls still open are closed first, so no user text lands between a
-                    // call and its results (a late result of one of them still replaces its placeholder).
-                    close_pending(&mut out, &mut pending, &mut synthetic);
-                    // The words in front of it are not the result's.
-                    let kept = source
-                        .blocks
-                        .unwrap_or_else(|| (0..r.content.len()).map(Some).collect());
-                    source.blocks = Some(std::iter::once(None).chain(kept).collect());
-                    from.resize_with(out.len(), Source::made_up);
-                    from.push(source);
-                    out.push(orphan_result_as_user(r));
-                }
+                pending.retain(|(id, _)| *id != r.tool_call_id);
+                out.push(Prepared::ToolResult(r));
             }
             _ => {}
         }
     }
-    close_pending(&mut out, &mut pending, &mut synthetic);
+    close_pending(&mut out, &mut pending);
     marks.push(out.len());
-    from.resize_with(out.len(), Source::made_up);
-    (out, marks, from)
+    (out, marks)
 }
 
-fn close_pending(out: &mut Vec<Prepared>, pending: &mut Vec<(String, String)>, synthetic: &mut HashMap<String, usize>) {
+fn close_pending(out: &mut Vec<Prepared>, pending: &mut Vec<(String, String)>) {
     for (id, name) in pending.drain(..) {
-        synthetic.insert(id.clone(), out.len());
         out.push(Prepared::ToolResult(ToolResultMessage {
             tool_call_id: id,
             tool_name: name,
@@ -212,53 +129,20 @@ fn close_pending(out: &mut Vec<Prepared>, pending: &mut Vec<(String, String)>, s
     }
 }
 
-/// A tool result with no call before it, as user text under [`ORPHAN_RESULT`]: its text and images, in their order.
-fn orphan_result_as_user(r: ToolResultMessage) -> Prepared {
-    let mut blocks = vec![ContentBlock::text(ORPHAN_RESULT)];
-    blocks.extend(r.content);
-    Prepared::User(blocks, false)
-}
-
-/// Whether an assistant message was made by `model` itself (not imported, the same provider, API and model): only then are
-/// its thinking blocks and signatures sent back.
-fn same_model(a: &AssistantMessage, model: &Model) -> bool {
-    !a.is_imported() && a.provider == model.provider && a.api == model.api && a.model == model.id
-}
-
-/// Whether a block of an assistant message is sent: a thinking block only from the same model, and only when it has
-/// something to send back (see [`transform_assistant`]).
-fn keeps_block(same: bool, block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Thinking(t) => {
-            same && (t.redacted == Some(true) || t.thinking_signature.is_some() || !t.thinking.trim().is_empty())
-        }
-        _ => true,
-    }
-}
-
-/// The indices, in `a`'s content, of the blocks the request sends: the ones [`transform_assistant`] keeps. The provider maps
-/// a block of its body back to the request's message with them.
-#[must_use]
-pub(crate) fn kept_blocks(a: &AssistantMessage, model: &Model) -> Vec<usize> {
-    let same = same_model(a, model);
-    a.content
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| keeps_block(same, b))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 fn transform_assistant(
     a: &AssistantMessage,
     model: &Model,
     normalize_id: &dyn Fn(&str) -> String,
     ids: &mut HashMap<String, String>,
 ) -> AssistantMessage {
-    // An imported message is never the same model: its signatures were made for another conversation (`IMPORTED_FROM`).
-    let same = same_model(a, model);
+    let same = a.provider == model.provider && a.api == model.api && a.model == model.id;
     let mut a = a.clone();
-    a.content.retain(|b| keeps_block(same, b));
+    a.content.retain(|b| match b {
+        ContentBlock::Thinking(t) => {
+            same && (t.redacted == Some(true) || t.thinking_signature.is_some() || !t.thinking.trim().is_empty())
+        }
+        _ => true,
+    });
     if same {
         return a;
     }
@@ -365,23 +249,8 @@ pub(crate) fn thinking_budget(level: ThinkingLevel) -> u64 {
 /// Tokens always left for the answer when thinking shares the output limit.
 pub(crate) const MIN_ANSWER_TOKENS: u64 = 1024;
 
-/// The index of the last good response with usage: the message the input estimate is anchored on.
-fn anchor_index(req: &StreamRequest) -> Option<usize> {
-    let from = req.anchor_from.min(req.messages.len());
-    req.messages[from..]
-        .iter()
-        .rposition(|m| match m {
-            Message::Assistant(a) => {
-                !matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) && a.usage.context_tokens() > 0
-            }
-            _ => false,
-        })
-        .map(|i| i + from)
-}
-
 /// Pi's `estimateContextTokens`: the last good response's usage plus an estimate of what came after it
-/// (3.5 characters per token, 4800 characters per image). The usage has the system prompt and the tools in it; without one
-/// they are estimated too.
+/// (3.5 characters per token, 4800 characters per image), plus the system prompt and tools.
 fn estimate_tokens(req: &StreamRequest) -> u64 {
     let chars = |blocks: &[ContentBlock]| -> usize {
         blocks
@@ -394,17 +263,22 @@ fn estimate_tokens(req: &StreamRequest) -> u64 {
             })
             .sum()
     };
-    let start = anchor_index(req);
-    let mut tokens = 0;
-    let mut text = 0;
-    let tail = if let Some(i) = start {
-        if let Message::Assistant(a) = &req.messages[i] {
-            tokens = a.usage.context_tokens() + a.usage.output;
+    let start = req.messages.iter().rposition(|m| match m {
+        Message::Assistant(a) => {
+            !matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) && a.usage.context_tokens() > 0
         }
-        &req.messages[i + 1..]
-    } else {
-        text = system_text(req).chars().count() + serde_json::to_string(&req.tools).map_or(0, |t| t.len());
-        &req.messages[..]
+        _ => false,
+    });
+    let mut tokens = 0;
+    let mut text = system_text(req).chars().count() + serde_json::to_string(&req.tools).map_or(0, |t| t.len());
+    let tail = match start {
+        Some(i) => {
+            if let Message::Assistant(a) = &req.messages[i] {
+                tokens = a.usage.context_tokens() + a.usage.output;
+            }
+            &req.messages[i + 1..]
+        }
+        None => &req.messages[..],
     };
     for m in tail {
         text += match m {
@@ -420,44 +294,17 @@ fn estimate_tokens(req: &StreamRequest) -> u64 {
 /// Pi's `clampMaxTokensToContext`: fits the output limit into the context window, leaving a margin for the
 /// input being counted higher than estimated.
 pub(crate) fn clamp_to_context(req: &StreamRequest, max_tokens: u64) -> u64 {
-    clamp_for_input(req, max_tokens, estimate_tokens(req))
-}
-
-/// [`clamp_to_context`] for the given input token count.
-fn clamp_for_input(req: &StreamRequest, max_tokens: u64, input: u64) -> u64 {
     let window = req.model.context_window;
     if window == 0 {
         return max_tokens.max(1);
     }
+    let input = estimate_tokens(req);
     let margin = 4096.max((input * 15).div_ceil(100));
     let mut room = window.saturating_sub(input + margin);
     if room < 32768 {
         room = 32768.min(window.saturating_sub(input + 4096));
     }
     max_tokens.min(room.max(1))
-}
-
-/// The smallest output limit a request is sent with once the context window has clamped it (see [`output_limit`]).
-pub(crate) const MIN_CLAMPED_OUTPUT_TOKENS: u64 = 4096;
-
-/// [`clamp_to_context`] for a request that is sent. When the window leaves less than the smaller of the asked limit and
-/// [`MIN_CLAMPED_OUTPUT_TOKENS`] for the answer, a request of an overflow-recovering run is not sent: it fails as a context
-/// overflow, which the agent answers by compacting and retrying. Sent with a limit of a few tokens, Anthropic drops the
-/// thinking and the answer is cut off, and the model repeats the refused calls.
-///
-/// The refusal uses the same estimate as the clamp, so a request that is sent is never clamped below the floor. The
-/// estimate can overcount what the window holds (the anchor is the last usage, the tail is estimated), so a request that
-/// would fit can be refused: the run then compacts once more, which costs a compaction rather than the run. Other runs
-/// (no compaction to retry with) are sent with the clamped limit, as before.
-pub(crate) fn output_limit(req: &StreamRequest, max_tokens: u64) -> spidair_types::Result<u64> {
-    let clamped = clamp_to_context(req, max_tokens);
-    let floor = max_tokens.min(MIN_CLAMPED_OUTPUT_TOKENS);
-    if req.overflow_recovery && clamped < floor {
-        return Err(spidair_types::Error::Config(format!(
-            "context window exceeded: the input leaves {clamped} output tokens, under the {floor} needed"
-        )));
-    }
-    Ok(clamped)
 }
 
 /// Pi's `calculateCost`: dollar cost of `usage` at the model's prices (tiers by input size, 1 h cache writes
@@ -682,90 +529,8 @@ mod tests {
         req.messages.push(done.into());
         req.messages.push(UserMessage::new("hi").into());
         assert_eq!(clamp_to_context(&req, 16_384), 1);
-        req.overflow_recovery = true;
-        assert!(output_limit(&req, 16_384).is_err_and(|e| e.to_string().contains("context window exceeded")));
         req.model.context_window = 0;
         assert_eq!(clamp_to_context(&req, 0), 1);
-    }
-
-    #[test]
-    fn the_output_limit_refuses_a_clamp_below_the_floor_and_keeps_a_small_ask() {
-        let mut req = StreamRequest::new(model());
-        req.model.context_window = 45_000;
-        req.messages = vec![UserMessage::new("x".repeat(139_998)).into()];
-        // 40,000 input tokens leave 904 under the window's 4096 margin: under the 4096 floor, so refused
-        assert_eq!(clamp_to_context(&req, 60_000), 904);
-        assert_eq!(
-            output_limit(&req, 60_000).ok(),
-            Some(904),
-            "a run without the overflow recovery is sent"
-        );
-        req.overflow_recovery = true;
-        assert!(output_limit(&req, 60_000).is_err());
-        // an ask of 500 is not clamped below what it asked for, so it is sent
-        assert_eq!(output_limit(&req, 500).ok(), Some(500));
-    }
-
-    #[test]
-    fn a_recovery_run_refuses_a_request_the_estimate_leaves_no_room_for_even_when_the_usage_fits() {
-        // The overcount case, documented: the last usage (20,000) leaves 20,904 tokens of room, but the estimate adds
-        // 40,000 tokens of tail and leaves 1. A recovery run is refused and compacts once more; a run without recovery is
-        // sent with the clamp, as before.
-        let mut req = StreamRequest::new(model());
-        req.model.context_window = 45_000;
-        let answered = AssistantMessage {
-            stop_reason: StopReason::Stop,
-            usage: Usage {
-                input: 20_000,
-                ..Usage::default()
-            },
-            ..AssistantMessage::default()
-        };
-        req.messages = vec![answered.into(), UserMessage::new("x".repeat(139_998)).into()];
-        assert_eq!(estimate_tokens(&req), 60_000);
-        assert_eq!(clamp_to_context(&req, 60_000), 1);
-        assert_eq!(output_limit(&req, 60_000).ok(), Some(1), "no recovery: sent as before");
-        req.overflow_recovery = true;
-        assert!(output_limit(&req, 60_000).is_err_and(|e| e.to_string().contains("context window exceeded")));
-    }
-
-    #[test]
-    fn a_kept_assistant_before_the_anchor_from_is_no_anchor() {
-        // A compaction kept the summary, an assistant whose usage (55,000) counts the context before it, and a user message.
-        // Counted as the anchor, that usage leaves 703 tokens for the answer; past the kept range there is no anchor and the
-        // estimate of the kept messages (about 400 tokens) leaves the whole limit.
-        let mut req = StreamRequest::new(model());
-        req.model.context_window = 60_000;
-        let kept = AssistantMessage {
-            stop_reason: StopReason::Stop,
-            usage: Usage {
-                input: 55_000,
-                ..Usage::default()
-            },
-            ..AssistantMessage::default()
-        };
-        req.messages = vec![
-            UserMessage::new("s".repeat(700)).into(),
-            kept.into(),
-            UserMessage::new("y".repeat(700)).into(),
-        ];
-        assert_eq!(anchor_index(&req), Some(1));
-        assert_eq!(clamp_to_context(&req, 8192), 704);
-        req.anchor_from = 2;
-        assert_eq!(anchor_index(&req), None);
-        assert_eq!(clamp_to_context(&req, 8192), 8192);
-        // The next answer is one: its usage (20,000) and the message after it (200) leave 35,704 of the 60,000.
-        let answered = AssistantMessage {
-            stop_reason: StopReason::Stop,
-            usage: Usage {
-                input: 20_000,
-                ..Usage::default()
-            },
-            ..AssistantMessage::default()
-        };
-        req.messages
-            .extend([answered.into(), UserMessage::new("z".repeat(700)).into()]);
-        assert_eq!(clamp_to_context(&req, 60_000), 35_704);
     }
 
     #[test]
@@ -885,149 +650,6 @@ mod tests {
         assert!(orphan.is_error);
     }
 
-    /// The text blocks of a prepared user message (an orphan result is one).
-    fn orphan_text(p: &Prepared) -> Vec<&str> {
-        match p {
-            Prepared::User(blocks, false) => blocks.iter().filter_map(ContentBlock::as_text).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// A tool result for call `id` with the text `text`.
-    fn result_for(id: &str, text: &str) -> Message {
-        ToolResultMessage {
-            tool_call_id: id.into(),
-            tool_name: "read".into(),
-            content: vec![ContentBlock::text(text)],
-            ..ToolResultMessage::default()
-        }
-        .into()
-    }
-
-    /// An assistant turn with one call `id`, ending with `stop_reason`.
-    fn call_turn(id: &str, stop_reason: StopReason) -> Message {
-        AssistantMessage {
-            content: vec![ContentBlock::ToolCall(ToolCall::new(id, "read", json!({})))],
-            api: "anthropic-messages".into(),
-            provider: "p".into(),
-            model: "m".into(),
-            stop_reason,
-            ..AssistantMessage::default()
-        }
-        .into()
-    }
-
-    #[test]
-    fn a_late_tool_result_replaces_the_synthetic_answer_of_its_call() {
-        // Two panes: the other pane's user message closed the call, then this pane's result arrives.
-        let mut req = StreamRequest::new(model());
-        req.messages = vec![
-            call_turn("c1", StopReason::ToolUse),
-            UserMessage::new("from the other pane").into(),
-            result_for("c1", "done"),
-        ];
-        let out = transform(&req, &safe_id);
-        assert_eq!(out.len(), 3);
-        assert!(matches!(&out[0], Prepared::Assistant(_)));
-        let Prepared::ToolResult(answer) = &out[1] else {
-            panic!()
-        };
-        assert_eq!((answer.tool_call_id.as_str(), answer.is_error), ("c1", false));
-        assert_eq!(answer.content[0].as_text(), Some("done"));
-        assert!(matches!(&out[2], Prepared::User(..)));
-    }
-
-    #[test]
-    fn a_tool_result_whose_call_is_not_before_it_is_sent_as_user_text() {
-        let mut req = StreamRequest::new(model());
-        // a result first, with no call anywhere before it
-        req.messages = vec![result_for("x", "ok"), UserMessage::new("next").into()];
-        let out = transform(&req, &safe_id);
-        assert_eq!(out.len(), 2);
-        assert_eq!(orphan_text(&out[0]), vec![ORPHAN_RESULT, "ok"]);
-        assert!(matches!(&out[1], Prepared::User(_, false)));
-
-        // a call, a user message that closes it, then its result: the late result replaces the placeholder (paired)
-        req.messages = vec![
-            call_turn("x", StopReason::ToolUse),
-            UserMessage::new("between").into(),
-            result_for("x", "ok"),
-        ];
-        let (out, marks, _) = transform_marked(&req, &safe_id);
-        assert_eq!(out.len(), 3);
-        let Prepared::ToolResult(answer) = &out[1] else {
-            panic!()
-        };
-        assert_eq!((answer.tool_call_id.as_str(), answer.is_error), ("x", false));
-        assert!(matches!(&out[2], Prepared::User(_, false)));
-        assert_eq!(
-            marks,
-            vec![0, 1, 3, 3],
-            "one prepared message per result keeps the marks aligned"
-        );
-
-        // two calls, the first answered, then a result with no call while the second is open: the open call is closed
-        // before the text, and its late result replaces that placeholder, so no text comes between call and results
-        let two_calls: Message = AssistantMessage {
-            content: vec![
-                ContentBlock::ToolCall(ToolCall::new("x", "read", json!({}))),
-                ContentBlock::ToolCall(ToolCall::new("y", "read", json!({}))),
-            ],
-            api: "anthropic-messages".into(),
-            provider: "p".into(),
-            model: "m".into(),
-            stop_reason: StopReason::ToolUse,
-            ..AssistantMessage::default()
-        }
-        .into();
-        req.messages = vec![
-            two_calls,
-            result_for("x", "one"),
-            result_for("z", "stray"),
-            result_for("y", "two"),
-        ];
-        let (out, marks, _) = transform_marked(&req, &safe_id);
-        assert_eq!(out.len(), 4);
-        let Prepared::ToolResult(second) = &out[2] else {
-            panic!()
-        };
-        assert_eq!((second.tool_call_id.as_str(), second.is_error), ("y", false));
-        assert_eq!(orphan_text(&out[3]), vec![ORPHAN_RESULT, "stray"]);
-        assert_eq!(marks, vec![0, 1, 2, 4, 4]);
-    }
-
-    #[test]
-    fn a_tool_result_of_a_failed_turn_or_without_a_call_is_sent_as_user_text() {
-        let mut req = StreamRequest::new(model());
-        req.messages = vec![
-            UserMessage::new("a").into(),
-            call_turn("c1", StopReason::Error),
-            result_for("c1", "after an error"),
-            call_turn("c2", StopReason::ToolUse),
-            result_for("c2", "first"),
-            result_for("c2", "second"),
-            result_for("c9", "never called"),
-        ];
-        let out = transform(&req, &safe_id);
-        // the failed turn is dropped, so its result has no call before it: user text, like the others
-        assert_eq!(out.len(), 6, "{out:?}");
-        assert_eq!(orphan_text(&out[1]), vec![ORPHAN_RESULT, "after an error"]);
-        assert!(matches!(&out[2], Prepared::Assistant(_)));
-        let Prepared::ToolResult(answer) = &out[3] else {
-            panic!()
-        };
-        assert_eq!(
-            (answer.tool_call_id.as_str(), answer.content[0].as_text()),
-            ("c2", Some("first"))
-        );
-        assert_eq!(
-            orphan_text(&out[4]),
-            vec![ORPHAN_RESULT, "second"],
-            "a second result of a call is user text"
-        );
-        assert_eq!(orphan_text(&out[5]), vec![ORPHAN_RESULT, "never called"]);
-    }
-
     #[test]
     fn a_reply_of_the_same_model_keeps_thinking_that_has_text_a_signature_or_is_redacted() {
         let mut req = StreamRequest::new(model());
@@ -1130,11 +752,7 @@ mod tests {
         };
         let mut req = StreamRequest::new(model());
         req.messages = vec![answered.into(), UserMessage::new("y".repeat(4)).into()];
-        // the response's 1000 input and 100 output tokens, then the 4 characters after it (4 / 3.5 rounded up)
-        assert_eq!(estimate_tokens(&req), 1100 + 2);
-        // The provider counted the system prompt and the tools in that input. Counted again, they took the room of the
-        // answer away: with 15,000 tokens of them, a request at 180,000 of 200,000 tokens was refused or cut to 904.
-        req.system_prompt = "s".repeat(70_000);
+        // the response's 1000 input and 100 output tokens, then the 4 characters after it and "[]" (6 / 3.5 rounded up)
         assert_eq!(estimate_tokens(&req), 1100 + 2);
     }
 
@@ -1301,7 +919,7 @@ mod tests {
             ],
             ..StreamRequest::default()
         };
-        let (prepared, marks, _) = transform_marked(&req, &safe_id);
+        let (prepared, marks) = transform_marked(&req, &safe_id);
         assert_eq!(prepared.len(), 2);
         assert_eq!(marks, [0, 1, 1, 2], "the dropped turn takes no prepared index");
     }

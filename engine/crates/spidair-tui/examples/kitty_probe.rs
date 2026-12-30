@@ -24,7 +24,6 @@ fn main() -> std::io::Result<()> {
         kitty: true,
         sixel: false,
         color: true,
-        truecolor: true,
     };
     let mut view = ImageView::with_caps(ImageMode::On, caps);
     view.set_source(png.into_inner(), Format::Png);

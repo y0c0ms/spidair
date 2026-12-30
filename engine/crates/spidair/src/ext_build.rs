@@ -30,7 +30,7 @@ pub(crate) fn run_cli() -> ExitCode {
 fn build() -> Result<ExitCode, String> {
     let ext_dir = extensions_dir()?;
     let setup = Setup::load(&[])?;
-    let config = setup.config()?;
+    let (_, config) = setup.config()?;
     let root = ext_dir.join(BUILD_DIR);
     let exts = prepare(&setup.entries(&config), &ext_dir, &root, &engine_dir())?;
     let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
@@ -162,8 +162,6 @@ mod tests {
     fn only_enabled_user_extensions_with_a_crate_are_linked() {
         let tmp = tempfile::tempdir().expect("tempdir");
         fixture_crate(&tmp.path().join("hello"), "hello");
-        // The disabled one has a crate too: only its state keeps it out.
-        fixture_crate(&tmp.path().join("off"), "off");
         fs::create_dir_all(tmp.path().join("bare")).expect("mkdir");
         let root = tmp.path().join("build");
         let entries = [

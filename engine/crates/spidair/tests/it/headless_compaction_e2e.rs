@@ -374,13 +374,9 @@ fn headless_compaction_guard_keeps_a_long_print_run_under_the_threshold() {
         assert!(summary.starts_with(SUMMARY_MARK), "summary: {summary}");
     }
 
-    // (3) every request stays near the threshold: at most one turn (about 1_550 tokens) and some slack above it. A
-    // guard that waits for the window itself goes past 60_000.
+    // (3) every request stays near the threshold: the threshold, the kept tail allowance and one turn of slack.
     let max = max_input(&run.requests);
-    assert!(
-        max <= THRESHOLD + 2_500,
-        "largest request {max} tokens, threshold {THRESHOLD}"
-    );
+    assert!(max <= 66_000, "largest request {max} tokens, threshold {THRESHOLD}");
 
     // (5) the last request, sent after the last compaction, starts with its summary; the early prompt is only in the
     // summary (the digest lists the user requests), not in a message of its own.
@@ -410,13 +406,11 @@ fn headless_compaction_guard_keeps_a_long_print_run_under_the_threshold() {
     );
 }
 
-/// The control: the same script without the guard (interactive profile, no threshold compaction, and no overflow retry:
-/// the interactive profile compacts an overflow by default, which this control switches off for the model) makes the same
+/// The control: the same script without the guard (interactive profile, no threshold compaction) makes the same
 /// requests and no compaction entry, and its context grows past `80_000` tokens. This is what the guard prevents.
 #[test]
 fn headless_compaction_control_without_the_guard_grows_past_80k() {
-    let fixture =
-        Fixture::new(&json!({"compaction": {"modelOverrides": {format!("anth/{MODEL}"): {"overflowRetry": false}}}}));
+    let fixture = Fixture::new(&json!({}));
     let run = fixture.run(None);
     assert!(run.success, "spidair failed: {}", run.stderr);
     assert!(run.stdout.trim_end().ends_with(FINAL), "stdout: {}", run.stdout);

@@ -11,22 +11,13 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[cfg(unix)]
-use super::live;
-use super::live::Carrier;
-
-/// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, the pixel-mouse mode request
-/// (DECRQM `CSI ? 1016 $ p`), then DA1.
-pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
+/// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, then DA1.
+pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
 /// How long the query waits for the terminal's reply.
 const TIMEOUT: Duration = Duration::from_millis(300);
 
 /// What the terminal can draw.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the four flags are independent capabilities, each read on its own"
-)]
 pub struct Caps {
     /// Kitty graphics protocol.
     pub kitty: bool,
@@ -34,28 +25,6 @@ pub struct Caps {
     pub sixel: bool,
     /// Colours beyond the monochrome text: the environment has no `NO_COLOR` and no `dumb` terminal.
     pub color: bool,
-    /// 24-bit colour. Without it the half blocks use the 256-colour palette.
-    pub truecolor: bool,
-}
-
-/// Whether the terminal knows SGR-pixel mouse reporting (mode 1016), from its reply to the DECRQM in [`QUERY`]. Set once by
-/// [`detect`].
-static PIXEL_MOUSE: OnceLock<bool> = OnceLock::new();
-
-/// Whether the terminal reported that it knows mode 1016 (pixel mouse positions), `false` when [`detect`] has not run, got no
-/// reply, or the terminal does not know the mode.
-pub fn pixel_mouse_supported() -> bool {
-    PIXEL_MOUSE.get().copied().unwrap_or(false)
-}
-
-/// Parses the reply to `CSI ? 1016 $ p`: `CSI ? 1016 ; Ps $ y`. The terminal knows the mode when Ps is 1 (set) or 2 (reset);
-/// 0 (not recognised), 3 and 4 (fixed or permanently off) are not usable.
-pub(crate) fn parse_pixel_mouse(reply: &[u8]) -> bool {
-    let Some(at) = find(reply, b"\x1b[?1016;") else {
-        return false;
-    };
-    let rest = &reply[at + 8..];
-    matches!(rest, [b'1' | b'2', b'$', b'y', ..])
 }
 
 /// The cell size the terminal reported to the query (`CSI 16 t`), as (width, height) in pixels; `None` when there was no
@@ -86,41 +55,26 @@ fn take_number(s: &[u8]) -> Option<(u16, &[u8])> {
 /// What the environment says before any query.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnvHint {
-    /// `TERM` is `xterm-kitty`, or `KITTY_WINDOW_ID` is set, or `TERM_PROGRAM` is ghostty or `WezTerm`; or the pane is
-    /// herdr (`TERM_PROGRAM` is `herdr` or `HERDR_ENV` is `1`) off Windows. herdr draws a pane's kitty graphics on its
-    /// outer terminal (its `kitty_graphics` option, on by default), and its panes keep `TERM=xterm-256color`, so the name
-    /// alone does not show it. On Windows herdr's panes pass no graphics at all (`ConPTY` drops them), so herdr is not a
-    /// kitty terminal there; see `y0c0ms/spidair-private#52`.
+    /// `TERM` is `xterm-kitty`, or `KITTY_WINDOW_ID` is set, or `TERM_PROGRAM` is ghostty, `WezTerm` or `herdr`, or
+    /// `HERDR_ENV` is `1`. herdr draws a pane's kitty graphics on its outer terminal (its `kitty_graphics` option, on by
+    /// default), and its panes keep `TERM=xterm-256color`, so the name alone does not show it.
     pub kitty: bool,
     /// Colours are wanted and the terminal is not `dumb`.
     pub color: bool,
-    /// 24-bit colour: `COLORTERM` is `truecolor` or `24bit`, or the terminal is Windows Terminal (`WT_SESSION`), ghostty,
-    /// `WezTerm` or iTerm2. Other terminals get the 256-colour palette.
-    pub truecolor: bool,
 }
 
-/// Reads the environment through `get` (a closure over the real environment in production, a map in tests). `windows`
-/// is whether the process runs on Windows, where herdr passes no graphics.
-pub fn env_hint(get: impl Fn(&str) -> Option<String>, windows: bool) -> EnvHint {
+/// Reads the environment through `get` (a closure over the real environment in production, a map in tests).
+pub fn env_hint(get: impl Fn(&str) -> Option<String>) -> EnvHint {
     let term = get("TERM");
-    let program = get("TERM_PROGRAM");
-    let herdr = program.as_deref() == Some("herdr") || get("HERDR_ENV").as_deref() == Some("1");
     let kitty = term.as_deref() == Some("xterm-kitty")
         || get("KITTY_WINDOW_ID").is_some()
-        || matches!(program.as_deref(), Some("ghostty" | "WezTerm"))
-        || (herdr && !windows);
+        || matches!(get("TERM_PROGRAM").as_deref(), Some("ghostty" | "WezTerm" | "herdr"))
+        || get("HERDR_ENV").as_deref() == Some("1");
     let color = get("NO_COLOR").is_none() && term.as_deref() != Some("dumb");
-    let truecolor = matches!(get("COLORTERM").as_deref(), Some("truecolor" | "24bit"))
-        || get("WT_SESSION").is_some()
-        || matches!(program.as_deref(), Some("ghostty" | "WezTerm" | "iTerm.app"));
-    EnvHint {
-        kitty,
-        color,
-        truecolor,
-    }
+    EnvHint { kitty, color }
 }
 
-/// Parses the terminal's reply bytes to [`QUERY`]. The colour flags stay `false`: they come from the environment.
+/// Parses the terminal's reply bytes to [`QUERY`]. The colour flag stays `false`: it comes from the environment.
 pub fn parse_reply(reply: &[u8]) -> Caps {
     let da1 = find_da1(reply);
     let kitty = find(reply, b"\x1b_G").is_some_and(|at| da1.is_none_or(|(end, _)| at < end));
@@ -129,50 +83,6 @@ pub fn parse_reply(reply: &[u8]) -> Caps {
         kitty,
         sixel,
         color: false,
-        truecolor: false,
-    }
-}
-
-/// How a picture's pixels may reach the terminal, as [`detect`] found: by shared memory or a file when the terminal read our
-/// probe there (it runs on this computer), else in the stream.
-pub fn carrier() -> Carrier {
-    CARRIER.get().copied().unwrap_or_default()
-}
-
-static CARRIER: OnceLock<Carrier> = OnceLock::new();
-
-/// The image ids of the two probes.
-const MEMORY_PROBE: u32 = 32;
-const FILE_PROBE: u32 = 33;
-
-/// Puts one pixel where a terminal on this computer can read it, in both ways, and returns the questions to the terminal and
-/// the files.
-#[cfg(unix)]
-fn ask_carriers() -> (Vec<u8>, Vec<std::path::PathBuf>) {
-    let processes = std::path::Path::new("/proc");
-    if processes.join("self").exists() {
-        let dirs = ["/dev/shm".into(), std::env::temp_dir()];
-        live::remove_left_behind(&dirs, |pid| processes.join(pid.to_string()).exists());
-    }
-    let (mut question, mut files) = (Vec::new(), Vec::new());
-    for (carrier, id) in [(Carrier::Memory, MEMORY_PROBE), (Carrier::File, FILE_PROBE)] {
-        if let Some((medium, name, path)) = live::write_shared(carrier, id, &[0; 3]) {
-            question.extend_from_slice(super::kitty::ask_named(id, medium, &name).as_bytes());
-            files.push(path);
-        }
-    }
-    (question, files)
-}
-
-/// The way the terminal said OK to, the fastest first.
-fn parse_carrier(reply: &[u8]) -> Carrier {
-    let ok = |id: u32| find(reply, format!("\x1b_Gi={id};OK").as_bytes()).is_some();
-    if ok(MEMORY_PROBE) {
-        Carrier::Memory
-    } else if ok(FILE_PROBE) {
-        Carrier::File
-    } else {
-        Carrier::Stream
     }
 }
 
@@ -181,15 +91,12 @@ fn parse_carrier(reply: &[u8]) -> Carrier {
 pub fn detect() -> Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     *CAPS.get_or_init(|| {
-        let hint = env_hint(|key| std::env::var(key).ok(), cfg!(windows));
+        let hint = env_hint(|key| std::env::var(key).ok());
         match query_tty(TIMEOUT) {
             Some(reply) => {
                 PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
-                PIXEL_MOUSE.get_or_init(|| parse_pixel_mouse(&reply));
-                CARRIER.get_or_init(|| parse_carrier(&reply));
                 Caps {
                     color: hint.color,
-                    truecolor: hint.truecolor,
                     ..parse_reply(&reply)
                 }
             }
@@ -197,7 +104,6 @@ pub fn detect() -> Caps {
                 kitty: hint.kitty,
                 sixel: false,
                 color: hint.color,
-                truecolor: hint.truecolor,
             },
         }
     })
@@ -223,65 +129,35 @@ fn find_da1(reply: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 /// Writes [`QUERY`] to the controlling terminal and returns the reply up to DA1, or `None` when there is no terminal
-/// or no reply within `timeout`. A reply that comes later is still taken off the input, for [`LATE`], so it is not typed
-/// into the prompt.
+/// or no reply within `timeout`. The reader thread stops on DA1 itself, so it does not read past the reply; a
+/// terminal that never answers leaves it blocked on the next read (the one stray keystroke risk, documented).
 #[cfg(unix)]
 fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()?;
-    // The questions about the carriers come first: the reply ends with the answer to the last one of `QUERY`.
-    let (carriers, files) = ask_carriers();
-    tty.write_all(&carriers).ok()?;
     tty.write_all(QUERY).ok()?;
     tty.flush().ok()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 256];
+        while find_da1(&reply).is_none() {
+            match tty.read(&mut chunk) {
+                Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
         // The receiver may have timed out already; the reply is then dropped.
-        let _ = tx.send(read_reply(tty, LATE));
+        let _ = tx.send(reply);
     });
-    let answer = rx.recv_timeout(timeout);
-    for file in files {
-        // A terminal that read one may have removed it.
-        std::fs::remove_file(file).ok();
-    }
-    match answer {
+    match rx.recv_timeout(timeout) {
         Ok(reply) if !reply.is_empty() => Some(reply),
         _ => None,
     }
-}
-
-/// How long a reply may still come after the query. Whoever reads the terminal in that time takes the keys too, so it ends:
-/// a terminal that never answers had every later key taken from the app, Ctrl+C included.
-#[cfg(unix)]
-const LATE: Duration = Duration::from_secs(1);
-
-/// The bytes of `tty` up to the DA1 reply, or those that came within `limit`. It never waits in a read.
-#[cfg(unix)]
-fn read_reply(mut tty: impl std::io::Read + std::os::fd::AsFd, limit: Duration) -> Vec<u8> {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    let until = std::time::Instant::now() + limit;
-    let mut reply = Vec::new();
-    let mut chunk = [0u8; 256];
-    while find_da1(&reply).is_none() {
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        let wait = PollTimeout::try_from(left).unwrap_or(PollTimeout::ZERO);
-        let ready = poll(&mut [PollFd::new(tty.as_fd(), PollFlags::POLLIN)], wait);
-        match ready {
-            // A signal, such as a resize of the terminal. Past the limit the next poll does not wait.
-            Err(nix::errno::Errno::EINTR) => continue,
-            Ok(n) if n > 0 => {}
-            _ => break,
-        }
-        match tty.read(&mut chunk) {
-            Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
-            _ => break,
-        }
-    }
-    reply
 }
 
 #[cfg(not(unix))]
@@ -294,212 +170,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fastest_way_the_terminal_can_read_is_taken() {
-        assert_eq!(
-            parse_carrier(b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\"),
-            Carrier::Memory
-        );
-        assert_eq!(
-            parse_carrier(b"\x1b_Gi=32;EBADF:no\x1b\\\x1b_Gi=33;OK\x1b\\"),
-            Carrier::File
-        );
-        assert_eq!(parse_carrier(b"\x1b_Gi=31;OK\x1b\\"), Carrier::Stream);
-    }
-
-    /// A copy of this test on a terminal of its own, which the first one plays: it reads the probe where it was put, and
-    /// says that it can.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_terminal_on_this_computer_is_found_to_read_shared_memory() {
-        use std::io::{Read as _, Write as _};
-        const CHILD: &str = "SPIDAIR_TEST_CAPS";
-        if std::env::var_os(CHILD).is_some() {
-            assert_eq!(carrier(), Carrier::Stream, "until the terminal was asked");
-            assert!(detect().kitty);
-            assert_eq!(carrier(), Carrier::Memory);
-            return;
-        }
-        let pty = nix::pty::openpty(None, None).unwrap();
-        let mut child = std::process::Command::new("setsid")
-            .args(["--ctty", "--wait"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "panel::image::caps::tests::a_terminal_on_this_computer_is_found_to_read_shared_memory",
-            ])
-            .env(CHILD, "1")
-            .env("TERM", "dumb")
-            .env_remove("TERM_PROGRAM")
-            .env_remove("KITTY_WINDOW_ID")
-            .env_remove("HERDR_ENV")
-            .stdin(pty.slave)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut terminal = std::fs::File::from(pty.master);
-        let mut asked = Vec::new();
-        let mut chunk = [0; 4096];
-        while find(&asked, b"\x1b[c").is_none() {
-            let read = terminal.read(&mut chunk).unwrap();
-            asked.extend_from_slice(&chunk[..read]);
-        }
-        let asked = String::from_utf8_lossy(&asked).into_owned();
-        let name = asked
-            .split("t=s,s=1,v=1,S=3,i=32;")
-            .nth(1)
-            .unwrap()
-            .split('\x1b')
-            .next()
-            .unwrap();
-        let name = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, name).unwrap();
-        let memory = std::path::Path::new("/dev/shm").join(String::from_utf8(name).unwrap().trim_start_matches('/'));
-        assert_eq!(std::fs::read(&memory).unwrap(), [0; 3], "one pixel");
-        assert!(asked.contains("t=t,s=1,v=1,S=3,i=33;"), "{asked:?}");
-        // The terminal is not in raw mode here: the answer goes on with its line.
-        terminal
-            .write_all(b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\n")
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        assert!(!memory.exists(), "the probe is gone");
-    }
-
-    /// The reader waited in `read` for a reply that never came, and took every key typed from then on.
-    #[cfg(unix)]
-    #[test]
-    fn a_terminal_that_does_not_answer_keeps_its_keys() {
-        use std::io::{Read as _, Write as _};
-        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut keys = app.try_clone().unwrap();
-        let started = std::time::Instant::now();
-        assert_eq!(read_reply(app, Duration::from_millis(50)), b"");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        terminal.write_all(b"x").unwrap();
-        let mut key = [0u8; 1];
-        keys.read_exact(&mut key).unwrap();
-        assert_eq!(&key, b"x", "the key after it is the app's");
-
-        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
-        terminal.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
-        let late = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            terminal.write_all(b"\x1b[?62;4c").unwrap();
-            terminal
-        });
-        let reply = read_reply(app, Duration::from_secs(5));
-        assert!(
-            parse_reply(&reply).kitty && parse_reply(&reply).sixel,
-            "a slow answer is read whole"
-        );
-        late.join().unwrap();
-    }
-
-    /// A resize signals the process while it waits: the answer was then given up, and typed into the prompt.
-    #[cfg(unix)]
-    #[test]
-    fn an_answer_in_pieces_is_read_whole_while_the_window_is_resized() {
-        use std::io::Write as _;
-        use std::os::unix::thread::JoinHandleExt as _;
-        let resized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Without a handler the signal is ignored and interrupts nothing.
-        signal_hook::flag::register(signal_hook::consts::SIGWINCH, std::sync::Arc::clone(&resized)).unwrap();
-        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
-        let reader = std::thread::spawn(move || read_reply(app, Duration::from_secs(10)));
-        // The mode report is not the end of the answer, and neither is half of DA1.
-        for piece in [&b"\x1b[?1016;2$y"[..], b"\x1b[?6", b"2;4c"] {
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(10));
-                nix::sys::pthread::pthread_kill(reader.as_pthread_t(), nix::sys::signal::Signal::SIGWINCH).unwrap();
-            }
-            // A reader that gave up has closed its end; the assertion below says so.
-            terminal.write_all(piece).ok();
-        }
-        assert_eq!(reader.join().unwrap(), b"\x1b[?1016;2$y\x1b[?62;4c");
-        assert!(resized.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_terminal_that_closes_in_its_answer_is_not_waited_for() {
-        use std::io::Write as _;
-        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
-        terminal.write_all(b"\x1b[?6").unwrap();
-        drop(terminal);
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || tx.send(read_reply(app, Duration::from_secs(60))));
-        let reply = rx.recv_timeout(Duration::from_secs(10));
-        assert_eq!(reply.as_deref(), Ok(&b"\x1b[?6"[..]), "it ends at once, with what came");
-    }
-
-    /// The file the child of [`the_controlling_terminal_is_asked`] writes its answer to.
-    #[cfg(unix)]
-    const ASKS_ENV: &str = "SPIDAIR_TEST_ASKS_THE_TERMINAL";
-
-    /// The query goes to the controlling terminal, so the test runs itself again in a terminal of its own and plays that
-    /// terminal: one that answers, and one that stays silent.
-    #[cfg(unix)]
-    #[test]
-    fn the_controlling_terminal_is_asked() {
-        use std::io::{Read as _, Write as _};
-        if let Some(out) = std::env::var_os(ASKS_ENV) {
-            crossterm::terminal::enable_raw_mode().unwrap();
-            let silent = query_tty(Duration::from_millis(50));
-            // The next query is not answered to the reader of the first.
-            std::thread::sleep(LATE);
-            let answered = query_tty(Duration::from_secs(20));
-            std::fs::write(
-                out,
-                format!("{silent:?} {:?}", answered.map(|reply| parse_reply(&reply))),
-            )
-            .unwrap();
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        let pty = portable_pty::native_pty_system()
-            .openpty(portable_pty::PtySize::default())
-            .unwrap();
-        let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
-        let name = "panel::image::caps::tests::the_controlling_terminal_is_asked";
-        command.args(["--exact", name, "--nocapture"]);
-        command.env(ASKS_ENV, &out);
-        let mut child = pty.slave.spawn_command(command).unwrap();
-        drop(pty.slave);
-        let (mut screen, mut keys) = (
-            pty.master.try_clone_reader().unwrap(),
-            pty.master.take_writer().unwrap(),
-        );
-        // Ends with the child, whose exit closes the terminal.
-        let mut seen = Vec::new();
-        let mut chunk = [0u8; 256];
-        let mut answered = false;
-        while let Ok(n @ 1..) = screen.read(&mut chunk) {
-            seen.extend_from_slice(&chunk[..n]);
-            // The first question stays without an answer.
-            if !answered && seen.windows(QUERY.len()).filter(|part| *part == QUERY).count() == 2 {
-                keys.write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c").unwrap();
-                answered = true;
-            }
-        }
-        child.wait().unwrap();
-        let caps = Caps {
-            kitty: true,
-            sixel: true,
-            ..Caps::default()
-        };
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("None {:?}", Some(caps)));
-    }
-
-    #[test]
-    fn the_pixel_mouse_reply_is_usable_when_the_mode_is_known() {
-        assert!(parse_pixel_mouse(b"\x1b[?1016;2$y\x1b[?62;4c"), "reset: known");
-        assert!(parse_pixel_mouse(b"\x1b[?1016;1$y"), "set: known");
-        assert!(!parse_pixel_mouse(b"\x1b[?1016;0$y"), "not recognised");
-        assert!(!parse_pixel_mouse(b"\x1b[?1016;4$y"), "permanently off");
-        assert!(!parse_pixel_mouse(b"\x1b[?62;4c"), "no reply to the request");
-    }
-
-    #[test]
     fn kitty_reply_before_da1_with_sixel() {
         let caps = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c");
         assert_eq!(
@@ -507,8 +177,7 @@ mod tests {
             Caps {
                 kitty: true,
                 sixel: true,
-                color: false,
-                truecolor: false,
+                color: false
             }
         );
     }
@@ -521,8 +190,7 @@ mod tests {
             Caps {
                 kitty: false,
                 sixel: true,
-                color: false,
-                truecolor: false,
+                color: false
             }
         );
     }
@@ -554,10 +222,7 @@ mod tests {
 
     #[test]
     fn query_asks_the_cell_size_before_da1() {
-        assert!(
-            QUERY.ends_with(b"\x1b[16t\x1b[?1016$p\x1b[c"),
-            "CSI 16 t, the pixel-mouse request, then DA1 last"
-        );
+        assert!(QUERY.ends_with(b"\x1b[16t\x1b[c"), "CSI 16 t then DA1 last");
     }
 
     #[test]
@@ -580,94 +245,27 @@ mod tests {
         assert_eq!(parse_cell_size(b"\x1b[6;70000;20t"), None, "beyond u16");
     }
 
-    /// The environment `pairs` makes, as the closure `env_hint` reads.
-    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
-    }
-
-    /// The caps the environment gives with no query reply, as `detect` builds them: `windows` is the platform.
-    fn env_caps(pairs: &'static [(&'static str, &'static str)], windows: bool) -> Caps {
-        let hint = env_hint(env_of(pairs), windows);
-        Caps {
-            kitty: hint.kitty,
-            sixel: false,
-            color: hint.color,
-            truecolor: hint.truecolor,
-        }
-    }
-
     #[test]
     fn env_hint_reads_kitty_and_colour() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
+        };
         assert_eq!(
-            env_hint(env_of(&[("TERM", "xterm-kitty")]), false),
+            env_hint(env(&[("TERM", "xterm-kitty")])),
             EnvHint {
                 kitty: true,
-                color: true,
-                truecolor: false,
+                color: true
             }
         );
-        assert!(env_hint(env_of(&[("KITTY_WINDOW_ID", "3")]), false).kitty);
-        assert!(env_hint(env_of(&[("TERM_PROGRAM", "ghostty")]), false).kitty);
-        assert!(env_hint(env_of(&[("TERM_PROGRAM", "WezTerm")]), false).kitty);
-        assert!(!env_hint(env_of(&[("TERM_PROGRAM", "Apple_Terminal")]), false).kitty);
-        assert!(!env_hint(env_of(&[("HERDR_ENV", "0")]), false).kitty);
-        assert!(!env_hint(env_of(&[("TERM", "dumb")]), false).color);
-        assert!(!env_hint(env_of(&[("NO_COLOR", "1")]), false).color);
-    }
-
-    #[test]
-    fn herdr_passes_kitty_on_linux_and_macos_but_not_on_windows() {
-        let herdr_by_program = &[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")];
-        let herdr_by_env = &[("TERM", "xterm-256color"), ("HERDR_ENV", "1")];
-        for pairs in [herdr_by_program, herdr_by_env] {
-            assert!(
-                env_hint(env_of(pairs), false).kitty,
-                "herdr off Windows keeps kitty: {pairs:?}"
-            );
-            assert!(
-                !env_hint(env_of(pairs), true).kitty,
-                "herdr on Windows: none: {pairs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn caps_decision_table_for_each_terminal() {
-        // herdr on Windows: its panes pass no graphics, and the query is not run there, so no protocol.
-        let herdr_windows = env_caps(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")], true);
-        assert_eq!((herdr_windows.kitty, herdr_windows.sixel), (false, false));
-        assert!(
-            herdr_windows.color,
-            "herdr on Windows still gets colour for half blocks"
-        );
-        // herdr on Linux: kitty, as before.
-        let herdr_linux = env_caps(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")], false);
-        assert!(herdr_linux.kitty);
-        // WezTerm on Windows is a plain terminal with kitty graphics.
-        let wezterm_windows = env_caps(&[("TERM_PROGRAM", "WezTerm")], true);
-        assert!(wezterm_windows.kitty);
-        // conhost (no TERM_PROGRAM, no TERM): no protocol, colour from the environment.
-        let conhost = env_caps(&[], true);
-        assert_eq!(
-            conhost,
-            Caps {
-                kitty: false,
-                sixel: false,
-                color: true,
-                truecolor: false,
-            }
-        );
-        // Windows Terminal: no protocol here, but 24-bit colour.
-        let windows_terminal = env_caps(&[("WT_SESSION", "1")], true);
-        assert_eq!((windows_terminal.kitty, windows_terminal.truecolor), (false, true));
-    }
-
-    #[test]
-    fn truecolor_from_colorterm_or_known_terminals_only() {
-        assert!(env_hint(env_of(&[("COLORTERM", "truecolor")]), false).truecolor);
-        assert!(env_hint(env_of(&[("COLORTERM", "24bit")]), false).truecolor);
-        assert!(env_hint(env_of(&[("TERM_PROGRAM", "WezTerm")]), false).truecolor);
-        assert!(!env_hint(env_of(&[("COLORTERM", "yes")]), false).truecolor);
-        assert!(!env_hint(env_of(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")]), false).truecolor);
+        assert!(env_hint(env(&[("KITTY_WINDOW_ID", "3")])).kitty);
+        assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")])).kitty);
+        assert!(env_hint(env(&[("TERM_PROGRAM", "WezTerm")])).kitty);
+        assert!(!env_hint(env(&[("TERM_PROGRAM", "Apple_Terminal")])).kitty);
+        // herdr: the pane's env (TERM stays xterm-256color there).
+        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")])).kitty);
+        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("HERDR_ENV", "1")])).kitty);
+        assert!(!env_hint(env(&[("HERDR_ENV", "0")])).kitty);
+        assert!(!env_hint(env(&[("TERM", "dumb")])).color);
+        assert!(!env_hint(env(&[("NO_COLOR", "1")])).color);
     }
 }

@@ -13,7 +13,7 @@ use spidair_tui::commands::{CommandData, ModelInfo};
 use spidair_tui::footer::FooterData;
 use spidair_tui::keys::Keymap;
 use spidair_tui::source::demo_script;
-use spidair_types::{AgentEvent, ThinkingLevel};
+use spidair_types::AgentEvent;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -101,8 +101,8 @@ fn escape_aborts_a_running_turn_and_does_nothing_while_idle() {
     app.handle_agent(&AgentEvent::AgentStart, now);
     assert_eq!(
         press(&mut app, KeyCode::Esc, NONE, now),
-        Some(AppCommand::InterruptTools),
-        "the first Esc interrupts the tool and shows the stop hint"
+        None,
+        "the first Esc only shows the stop hint"
     );
     assert_eq!(press(&mut app, KeyCode::Esc, NONE, now), Some(AppCommand::Abort));
 }
@@ -124,10 +124,10 @@ fn double_escape_on_an_empty_editor_opens_tree_within_500_ms_only() {
         asks_tree(&mut app, t0 + Duration::from_millis(499)),
         "a second within 500 ms"
     );
-    // The pair is spent: the next Esc is a first one again, though still within 500 ms of the first.
-    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(499)));
+    // The pair is spent: the next Esc is a first one again.
+    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(600)));
     // Exactly 500 ms after the armed Esc is too late: the window is strict.
-    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(999)));
+    assert!(!asks_tree(&mut app, t0 + Duration::from_millis(1100)));
 }
 
 #[test]
@@ -135,33 +135,52 @@ fn double_escape_needs_an_empty_editor() {
     let mut app = App::new(Theme::default());
     let t0 = Instant::now();
     type_text(&mut app, "draft", t0);
-    assert_eq!(press(&mut app, KeyCode::Esc, NONE, t0), None);
-    assert_eq!(
-        press(&mut app, KeyCode::Esc, NONE, t0),
-        None,
-        "no /tree with a draft in the editor"
-    );
+    press(&mut app, KeyCode::Esc, NONE, t0);
+    press(&mut app, KeyCode::Esc, NONE, t0);
     assert_eq!(app.editor_mut().text(), "draft", "Esc does not clear the editor");
+    assert!(!screen(&mut app, 80, 12).contains("/tree"));
 }
 
 #[test]
-fn ctrl_p_and_shift_ctrl_p_no_longer_switch_the_model() {
+fn ctrl_p_and_shift_ctrl_p_switch_to_the_next_and_previous_model() {
     let now = Instant::now();
     let mut app = app_with_models(&["a", "b", "c"], now);
-    // Ctrl+P opens the Files tab's search (no command for the host); Ctrl+Shift+P is unbound. Models change on /model and Ctrl+L.
-    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), None);
-    assert_eq!(press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now), None);
-    // Ctrl+P took the keys off the prompt: press Ctrl+Shift+P on the prompt's own keys too.
-    let mut app = app_with_models(&["a", "b", "c"], now);
-    assert_eq!(press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now), None);
+    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), Some(set_model("b")));
+    assert_eq!(
+        press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now),
+        Some(set_model("c"))
+    );
+    // Wrapping both ways.
+    app.handle_ui(
+        UiRequest::SetCommandData(Box::new(CommandData {
+            models: vec![model("a"), model("b"), model("c")],
+            current_model: Some(model("c")),
+            ..CommandData::default()
+        })),
+        now,
+    );
+    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), Some(set_model("a")));
+    // The host reports the switch (`SetCommandData`) before the next press, as it does after a `SetModel`.
+    app.handle_ui(
+        UiRequest::SetCommandData(Box::new(CommandData {
+            models: vec![model("a"), model("b"), model("c")],
+            current_model: Some(model("a")),
+            ..CommandData::default()
+        })),
+        now,
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now),
+        Some(set_model("c"))
+    );
 }
 
 #[test]
-fn ctrl_p_with_one_model_sends_nothing_and_says_nothing() {
+fn cycling_with_one_model_says_so_and_sends_nothing() {
     let now = Instant::now();
     let mut app = app_with_models(&["only"], now);
     assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), None);
-    assert!(!screen(&mut app, 80, 12).contains("Only one model available"));
+    assert!(screen(&mut app, 80, 12).contains("Only one model available"));
 }
 
 #[test]
@@ -250,12 +269,7 @@ fn a_user_override_replaces_the_default_key() {
     assert!(screen(&mut app, 100, 30).contains("Tool output: expanded"));
     let before = app.editor_mut().text();
     press(&mut app, KeyCode::Char('o'), CTRL, now);
-    assert_eq!(app.editor_mut().text(), before, "ctrl+o types nothing");
-    let shown = screen(&mut app, 100, 30);
-    assert!(
-        shown.contains("Tool output: expanded") && !shown.contains("Tool output: collapsed"),
-        "ctrl+o is no longer bound:\n{shown}"
-    );
+    assert_eq!(app.editor_mut().text(), before, "ctrl+o is no longer bound");
 }
 
 #[test]
@@ -303,102 +317,10 @@ fn hotkeys_lists_every_binding_in_a_read_only_list() {
         shown.contains("ctrl+o") && shown.contains("Expand or collapse tool output"),
         "{shown}"
     );
-    // The end of the list: the last panel key's row and the last known clash.
-    press(&mut app, KeyCode::End, NONE, now);
-    let end = screen(&mut app, 100, 30);
-    assert!(end.contains("Todo: the keys to the agent's list, and back"), "{end}");
-    assert!(
-        end.contains("Alt+\\ (side panel) is rebindable as app.sidePanel.toggle"),
-        "{end}"
-    );
     assert_eq!(
         press(&mut app, KeyCode::Enter, NONE, now),
         None,
         "choosing a row sends nothing"
     );
     assert_eq!(app.dialogs(), 0);
-}
-
-/// The thinking level the prompt frame shows.
-#[expect(clippy::expect_used, reason = "test helpers: a failure should fail the test loudly")]
-fn shown_level(app: &mut App) -> String {
-    let text = screen(app, 100, 30);
-    let row = text
-        .lines()
-        .find(|l| l.contains("claude-demo"))
-        .expect("the frame's model");
-    let after = row.split("claude-demo ").nth(1).expect("the level follows the model");
-    after
-        .split_whitespace()
-        .find_map(|word| word.parse::<ThinkingLevel>().ok())
-        .expect("a level")
-        .as_str()
-        .to_owned()
-}
-
-/// Issue #87: the frame shows the next level on the key press, before the host has answered, and the host has the last
-/// word (it refuses the change, or asks first).
-#[test]
-fn shift_tab_shows_the_level_at_once_and_the_host_corrects_it() {
-    let (mut app, now) = demo_app();
-    let footer = |level: &str| {
-        UiRequest::SetFooterData(Box::new(FooterData {
-            cwd: "~/src/spidair".into(),
-            model: Some("claude-demo".into()),
-            thinking_level: Some(level.into()),
-            ..FooterData::default()
-        }))
-    };
-    let data = |level: &str| {
-        UiRequest::SetCommandData(Box::new(CommandData {
-            thinking: Some(level.into()),
-            thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ..CommandData::default()
-        }))
-    };
-    app.handle_ui(footer("low"), now);
-    app.handle_ui(data("low"), now);
-    assert_eq!(shown_level(&mut app), "low");
-    // Two presses with no answer in between: each moves on from what is shown.
-    for level in [ThinkingLevel::Medium, ThinkingLevel::High] {
-        assert_eq!(
-            press(&mut app, KeyCode::BackTab, SHIFT, now),
-            Some(AppCommand::SetThinking(level))
-        );
-        assert_eq!(shown_level(&mut app), level.as_str(), "no host answer needed");
-    }
-    app.handle_ui(footer("low"), now);
-    app.handle_ui(data("low"), now);
-    assert_eq!(shown_level(&mut app), "low", "refused: the level in force is back");
-    assert_eq!(
-        press(&mut app, KeyCode::BackTab, SHIFT, now),
-        Some(AppCommand::SetThinking(ThinkingLevel::Medium)),
-        "the next press goes on from the level in force"
-    );
-}
-
-/// Super+C or Super+V that the terminal passes on (kitty's keyboard protocol) is a chord, not the letter: it used to type
-/// `c` and `v` into the prompt.
-#[test]
-fn a_super_chord_types_nothing() {
-    for modifier in [KeyModifiers::SUPER, KeyModifiers::HYPER, KeyModifiers::META] {
-        let mut app = App::new(Theme::default());
-        let now = Instant::now();
-        type_text(&mut app, "ab", now);
-        assert_eq!(press(&mut app, KeyCode::Char('c'), modifier, now), None);
-        assert_eq!(press(&mut app, KeyCode::Char('V'), modifier | SHIFT, now), None);
-        assert_eq!(app.editor_mut().text(), "ab", "{modifier:?}");
-    }
-}
-
-/// A Super chord the user bound in `keybindings.json` still runs its action.
-#[test]
-fn a_bound_super_chord_runs_its_action() {
-    let mut app = App::new(Theme::default());
-    app.set_keybindings(
-        Keymap::from_json(r#"{"app.editor.external": "super+g"}"#),
-        Instant::now(),
-    );
-    let sent = press(&mut app, KeyCode::Char('g'), KeyModifiers::SUPER, Instant::now());
-    assert_eq!(sent, Some(AppCommand::ExternalEditor));
 }

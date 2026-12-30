@@ -169,30 +169,3 @@ async fn set_model_that_cannot_build_its_provider_changes_nothing() {
     assert_eq!(old.calls(), 1, "the old provider still serves the agent");
     assert_eq!(new.calls(), 0);
 }
-
-/// Several providers serve a model under one id, and a provider serves several models: both parts of the name count.
-#[tokio::test]
-async fn switch_model_takes_the_model_that_has_both_the_provider_and_the_id() {
-    let named = |provider: &str, id: &str| Model {
-        id: id.into(),
-        ..model(provider)
-    };
-    let (old, new) = (Counting::new("old"), Counting::new("new"));
-    let host = TwoProviders {
-        catalogue: vec![named(NEW, "large"), named(OLD, "shared"), named(NEW, "shared")],
-        providers: [(OLD.to_owned(), old.clone()), (NEW.to_owned(), new)]
-            .into_iter()
-            .collect(),
-    };
-    let agent = Agent::new(AgentConfig::new(old, model(OLD)));
-    let switched = spidair_rpc::switch_model(&agent, &host, NEW, "shared").expect("switched");
-    assert_eq!(switched.full_id(), "beta/shared");
-    assert_eq!(agent.config().model.full_id(), "beta/shared");
-    let error = spidair_rpc::switch_model(&agent, &host, OLD, "large").unwrap_err();
-    assert_eq!(error, "Model not found: alpha/large");
-    assert_eq!(
-        agent.config().model.full_id(),
-        "beta/shared",
-        "a refused switch changes nothing"
-    );
-}

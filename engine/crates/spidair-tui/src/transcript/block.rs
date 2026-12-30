@@ -8,12 +8,11 @@ use spidair_anim::StreamReveal;
 use spidair_types::{ContentBlock, ImageContent};
 
 use super::brief::Brief;
-use super::thinking::{ThinkingStyle, in_theme, run_elapsed_ms, thinking_line};
+use super::thinking::{ThinkingStyle, run_elapsed_ms, thinking_line};
 use super::tool::Tool;
 use super::view::{notice_mark, prompt_markdown};
 use crate::markdown::{self, Finished, OpenCode, pad};
 use crate::panel::viewer::DiagramId;
-use crate::prompt_frame::icons::IconMode;
 use crate::text::slice_or_empty;
 use crate::text::{self, wrap};
 use crate::theme::{Theme, Token};
@@ -30,8 +29,6 @@ pub(super) enum Kind {
     Tool(Box<Tool>),
     /// A one-line note: job started, error, compaction, custom message.
     Label(String, Token),
-    /// A notice of several sentences, wrapped to the width: a headline in the token's colour, then dim lines.
-    Notice(Vec<String>, Token),
 }
 
 /// Streamed text and how many graphemes the block shows, with the times its run started and ended (thinking).
@@ -79,10 +76,6 @@ pub(super) struct Ctx<'a> {
     pub(super) thinking_label: Option<&'a str>,
     pub(super) thinking_style: ThinkingStyle,
     pub(super) tools_expanded: bool,
-    /// The rows an expanded result stops at; every row where find widens the block, as a match may be on any of them.
-    pub(super) cap: usize,
-    /// One esc press has armed the stop of the run: the running calls say so (see `view::STOP_AGAIN_HINT`).
-    pub(super) stop_armed: bool,
 }
 
 /// A transcript entry with its lines cached for one width.
@@ -94,8 +87,8 @@ pub(super) struct Block {
 /// The lines of a block at one width.
 struct Cache {
     width: u16,
-    /// The `tools_expanded` and `cap` it was laid out with.
-    expanded: (bool, usize),
+    /// The tools were expanded when these lines were laid out (see [`Block::lines`]).
+    expanded: bool,
     lines: Vec<Line<'static>>,
     /// Rows of diagram placeholders in `lines`, with the diagram each one opens.
     diagrams: Vec<(usize, DiagramId)>,
@@ -127,7 +120,7 @@ impl Cache {
         }
         Self {
             width,
-            expanded: (false, 0),
+            expanded: false,
             lines,
             diagrams,
             fresh: true,
@@ -158,16 +151,17 @@ impl Block {
     /// The lines at `ctx.width`: a blank separator line, then the content (nothing when the block is empty).
     pub(super) fn lines(&mut self, ctx: &Ctx<'_>) -> &[Line<'static>] {
         // A running call and a hidden thinking run change with the clock: their lines are laid out on every frame.
-        let current = self.cache.as_ref().is_some_and(|c| {
-            c.width == ctx.width && c.expanded == (ctx.tools_expanded, ctx.cap) && c.fresh && !self.clocked(ctx)
-        });
+        let current = self
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.width == ctx.width && c.expanded == ctx.tools_expanded && c.fresh && !self.clocked(ctx));
         if !current {
             let old = self
                 .cache
                 .take()
-                .filter(|c| c.width == ctx.width && c.expanded == (ctx.tools_expanded, ctx.cap));
+                .filter(|c| c.width == ctx.width && c.expanded == ctx.tools_expanded);
             let mut cache = self.layout(ctx, old);
-            cache.expanded = (ctx.tools_expanded, ctx.cap);
+            cache.expanded = ctx.tools_expanded;
             self.cache = Some(cache);
         }
         self.cache.as_ref().map_or(&[], |c| &c.lines)
@@ -180,7 +174,7 @@ impl Block {
         let mut diagrams = Vec::new();
         let lines = match &mut self.kind {
             Kind::User(text, brief) => {
-                let (mut lines, marks) = user(text, ctx.width, ctx.diagram_cap, theme, ctx.thinking_style.icons);
+                let (mut lines, marks) = user(text, ctx.width, ctx.diagram_cap, theme);
                 if let Some(b) = brief {
                     lines.extend(brief_lines(b, ctx, inner));
                 }
@@ -193,14 +187,7 @@ impl Block {
             }
             Kind::Thinking(r) => hidden_thinking(r, ctx, inner, thinking),
             Kind::Tool(tool) => tool.layout(ctx),
-            // An error is never cut: its reason is often at the end of the provider's message.
-            // A warning is read whole too: it says what was done and what it cost.
-            Kind::Label(text, token @ (Token::Error | Token::Warning)) => {
-                let rows: Vec<String> = text.lines().map(str::to_owned).collect();
-                notice(&rows, *token, inner, theme, ctx.thinking_style.icons)
-            }
-            Kind::Label(text, token) => vec![label(text, *token, inner, theme, ctx.thinking_style.icons)],
-            Kind::Notice(lines, token) => notice(lines, *token, inner, theme, ctx.thinking_style.icons),
+            Kind::Label(text, token) => vec![label(text, *token, inner, theme)],
         };
         Cache::whole(ctx.width, lines, diagrams)
     }
@@ -226,12 +213,11 @@ impl Block {
 
     /// The text the find bar searches this block in: the content as it reads, the whole output of a call whether it is
     /// drawn collapsed or not, and the row a call's header shows.
-    pub(super) fn search_text(&self, out: &mut String, icons: IconMode) {
+    pub(super) fn search_text(&self, out: &mut String) {
         match &self.kind {
             Kind::User(text, _) | Kind::Label(text, _) => out.push_str(text),
-            Kind::Notice(lines, _) => out.push_str(&lines.join("\n")),
             Kind::Text(r) | Kind::Thinking(r) => out.push_str(r.stream.text()),
-            Kind::Tool(tool) => tool.search_text(out, icons),
+            Kind::Tool(tool) => tool.search_text(out),
         }
     }
 }
@@ -340,15 +326,9 @@ fn spacer() -> Line<'static> {
 
 /// The user's prompt: markdown on `userMessageBg` behind the prompt glyph (the first line, the rest indented), one row
 /// and column of padding. Also the diagram rows.
-fn user(
-    text: &str,
-    width: u16,
-    diagram_cap: u16,
-    theme: &Theme,
-    icons: IconMode,
-) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
+fn user(text: &str, width: u16, diagram_cap: u16, theme: &Theme) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
     let bg = theme.bg(Token::UserMessageBg);
-    let md = prompt_markdown(text.trim(), icons);
+    let md = prompt_markdown(text.trim());
     let (body, marks) = markdown::render_prompt(&md, width.saturating_sub(2).max(1), diagram_cap, theme);
     let mut lines = vec![Line::default()];
     lines.extend(pad(body, theme.fg(Token::UserMessageText)));
@@ -361,13 +341,7 @@ fn user(
 /// The brief under a user box, outside its background: a dim chip, and with tools expanded the block.
 fn brief_lines(b: &Brief, ctx: &Ctx<'_>, width: usize) -> Vec<Line<'static>> {
     let dim = ctx.theme.fg(Token::Muted);
-    let mut lines = vec![label(
-        &b.chip(),
-        Token::Muted,
-        width,
-        ctx.theme,
-        ctx.thinking_style.icons,
-    )];
+    let mut lines = vec![label(&b.chip(), Token::Muted, width, ctx.theme)];
     if ctx.tools_expanded {
         for l in b.body.lines() {
             lines.extend(wrap(&Line::styled(format!(" {l}"), dim), width));
@@ -406,17 +380,17 @@ fn hidden_thinking(r: &mut Reveal, ctx: &Ctx<'_>, width: usize, style: Style) ->
                 ctx.thinking_style,
                 width,
             );
-            pad(vec![in_theme(line, ctx.theme)], Style::new())
+            pad(vec![line], Style::new())
         }
     }
 }
 
 /// One notice: its level mark and text, in the level's colour, cut to `width` columns (a longer text is cut with `…`).
-fn label(text: &str, token: Token, width: usize, theme: &Theme, icons: IconMode) -> Line<'static> {
+fn label(text: &str, token: Token, width: usize, theme: &Theme) -> Line<'static> {
     let first = text.lines().next().unwrap_or_default();
     let more = if text.lines().nth(1).is_some() { "…" } else { "" };
     let shown = Line::from(Span::styled(
-        format!("{} {first}{more}", notice_mark(token, icons)),
+        format!("{} {first}{more}", notice_mark(token)),
         theme.fg(token),
     ));
     let mut line = text::truncate(&shown, width.saturating_sub(1), "…");
@@ -424,43 +398,19 @@ fn label(text: &str, token: Token, width: usize, theme: &Theme, icons: IconMode)
     line
 }
 
-/// A notice: its mark and headline in the token's colour, the other lines dim, all wrapped and lined up after the mark.
-fn notice(lines: &[String], token: Token, width: usize, theme: &Theme, icons: IconMode) -> Vec<Line<'static>> {
-    let mark = notice_mark(token, icons);
-    let indent = text::width(mark) + 2;
-    let room = width.saturating_sub(indent + 1).max(1);
-    let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let style = theme.fg(if i == 0 { token } else { Token::Dim });
-        for (j, mut row) in wrap(&Line::styled(line.clone(), style), room).into_iter().enumerate() {
-            let lead = if i == 0 && j == 0 {
-                Span::styled(format!(" {mark} "), style)
-            } else {
-                Span::raw(" ".repeat(indent))
-            };
-            row.spans.insert(0, lead);
-            out.push(row);
-        }
-    }
-    out
-}
-
 /// `[image: image/png, 34 KB]`.
 pub(crate) fn image_label(image: &ImageContent) -> String {
-    let bytes = image.data.trim_end_matches('=').len() * 3 / 4;
-    format!("[image: {}, {}]", image.mime_type, size_text(bytes))
-}
-
-/// A size as text: `512 B`, `2 KB`, `1.4 MB`.
-pub(crate) fn size_text(bytes: usize) -> String {
-    match bytes {
+    let data = image.data.trim_end_matches('=');
+    let bytes = data.len() * 3 / 4;
+    let size = match bytes {
         n if n < 1024 => format!("{n} B"),
         n if n < 1024 * 1024 => format!("{} KB", n.div_ceil(1024)),
         n => format!(
             "{:.1} MB",
             f64::from(u32::try_from(n / 1024).unwrap_or(u32::MAX)) / 1024.0
         ),
-    }
+    };
+    format!("[image: {}, {size}]", image.mime_type)
 }
 
 /// The text of `blocks` with images as labels, joined by newlines.
@@ -508,8 +458,6 @@ mod tests {
                 low_motion: false,
             },
             tools_expanded: false,
-            cap: crate::transcript::view::WORK_EXPANDED_LINES,
-            stop_armed: false,
         }
     }
 
@@ -554,16 +502,6 @@ mod tests {
             assert_eq!(got, whole_text(&visible, &theme), "after {visible:?}");
         }
         open_frames
-    }
-
-    /// A line that only looks like a fence (a backtick fence has no backtick after it) opens no code block: the split
-    /// stays out of the real one below it.
-    #[test]
-    fn a_line_that_only_looks_like_a_fence_does_not_split_the_code_below_it() {
-        let doc = "```npm i``` installs it\n\n```\nline one\n\nline two\n```\n\nafter\n";
-        for chunk in [3, 7] {
-            streamed_matches_whole(doc, chunk, 10_000);
-        }
     }
 
     #[test]
@@ -667,7 +605,7 @@ mod tests {
         // unless the prompt keeps its line breaks.
         let theme = Theme::default();
         let text = "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent asked: blocked\nReminders sent to keep going: 1.";
-        let (lines, _) = user(text, 80, DIAGRAM_CAP, &theme, IconMode::Nerd);
+        let (lines, _) = user(text, 80, DIAGRAM_CAP, &theme);
         let rows: Vec<String> = lines
             .iter()
             .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())

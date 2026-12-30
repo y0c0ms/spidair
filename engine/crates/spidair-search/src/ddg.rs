@@ -19,20 +19,11 @@ pub(crate) const USER_AGENT: &str =
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Searches `query` at `base_url`.
-pub(crate) async fn search(
-    client: &reqwest::Client,
-    base_url: &str,
-    query: &str,
-    df: Option<&str>,
-) -> Result<Vec<Hit>, SearchError> {
-    let mut form = vec![("q", query), ("b", "")];
-    if let Some(df) = df {
-        form.push(("df", df));
-    }
+pub(crate) async fn search(client: &reqwest::Client, base_url: &str, query: &str) -> Result<Vec<Hit>, SearchError> {
     let resp = client
         .post(base_url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .form(&form)
+        .form(&[("q", query), ("b", "")])
         .timeout(TIMEOUT)
         .send()
         .await
@@ -67,7 +58,6 @@ pub(crate) fn parse(html: &str) -> Result<Vec<Hit>, SearchError> {
             url,
             snippet: clean(&result.select(".result__snippet").first().text()),
             engine: "duckduckgo".to_owned(),
-            published: None,
         });
     }
     if !hits.is_empty() || doc.select(".no-results").exists() {
@@ -159,7 +149,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = reqwest::Client::new();
-        assert_eq!(search(&client, &server.uri(), "rust md", None).await.unwrap().len(), 3);
+        assert_eq!(search(&client, &server.uri(), "rust md").await.unwrap().len(), 3);
         let sent = &server.received_requests().await.unwrap()[0];
         assert_eq!(sent.headers.get("user-agent").unwrap(), USER_AGENT);
 
@@ -169,7 +159,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(matches!(
-            search(&client, &server.uri(), "q", None).await,
+            search(&client, &server.uri(), "q").await,
             Err(SearchError::Blocked(_))
         ));
 
@@ -179,7 +169,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(
-            matches!(search(&client, &server.uri(), "q", None).await, Err(SearchError::Blocked(r)) if r == "HTTP 429 Too Many Requests")
+            matches!(search(&client, &server.uri(), "q").await, Err(SearchError::Blocked(r)) if r == "HTTP 429 Too Many Requests")
         );
 
         Mock::given(method("POST"))
@@ -187,7 +177,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(matches!(
-            search(&client, &server.uri(), "q", None).await,
+            search(&client, &server.uri(), "q").await,
             Err(SearchError::Http(_))
         ));
     }
@@ -219,7 +209,7 @@ mod tests {
             .await;
         let client = reqwest::Client::new();
         assert!(matches!(
-            search(&client, &server.uri(), "q", None).await,
+            search(&client, &server.uri(), "q").await,
             Err(SearchError::Parse(_))
         ));
     }

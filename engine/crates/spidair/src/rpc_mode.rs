@@ -10,7 +10,7 @@ use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_rpc::ServeInfo;
 use spidair_session::{Saver, new_session_id};
-use spidair_types::{AgentEvent, Error, Result, Tool};
+use spidair_types::{AgentEvent, Error, Message, Result, Tool};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,7 +22,7 @@ use crate::rpc_host::{RpcHost, RpcOutput};
 use crate::signals;
 use crate::subagents;
 use crate::usage_host;
-use crate::wiring::{BudgetLink, Links, print_startup_notices, stderr_notifier};
+use crate::wiring::{BudgetLink, Links};
 
 /// Serves RPC commands until stdin ends. Only the protocol goes to stdout; errors go to stderr.
 ///
@@ -46,11 +46,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let config = Arc::new(config);
     // The approver of this process: its children start in the mode it has when they are spawned (see `subagents`).
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
-    let grants = Arc::clone(&approver);
     let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
     let host_budget = budget.clone();
-    let (mut tools, runner) =
-        subagents::tools_for_approver(&config, &env, &cwd, Some(&approver), &budget, approve::bridge(args)).await;
+    let (mut tools, runner) = subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), &budget).await;
     let ask_rx = if subagents::spawn_depth(&env) == 0 {
         let (ask_tx, ask_rx) = mpsc::unbounded_channel();
         tools.push(Arc::new(spidair_ask::tool(ask_tx)) as Arc<dyn Tool>);
@@ -62,13 +60,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     // The extensions run after the approval gate, checkpoints and command guard, in front of the user hooks (see
     // `wiring`).
     let mut ext = None;
-    let away = approver.away_latch();
     let Built {
         agent,
         session,
         wiring,
         todo,
-        base_prompt,
         ..
     } = build_with(
         args,
@@ -79,7 +75,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         approver,
         |guard| {
             let host = Arc::new(ExtHost::rpc_from_settings(guard, config.dir().path(), extra)?);
-            host.set_away_latch(&away);
             ext = Some(host.clone());
             Ok((host.clone() as Arc<dyn ToolHook>, host.tools()))
         },
@@ -90,11 +85,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             bust: None,
             cache_stats: spidair_provider::CacheStats::default(),
             edit_baselines: None,
-            notify: Some(stderr_notifier()),
-            mcp_late: false,
         },
     )?;
-    subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
+    subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };
@@ -105,9 +98,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         session_file: session.as_ref().map(|s| lock(s).path().to_owned()),
         session_name: session.as_ref().and_then(|s| lock(s).session_name().ok().flatten()),
     };
-    ext.set_todo_store(todo.clone());
+    ext.set_todo_store(todo);
     ext.spawn_tick(&agent);
-    print_startup_notices();
     // Subscribed before serve starts, so every event of every run reaches the saver and the extensions.
     let saver = Saver::start(agent.subscribe(), session.clone());
     // A run's first request goes out once its prompt is written: a child killed during that request is resumable.
@@ -132,31 +124,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         RpcOutput::new(session.clone()),
         ext_stop_rx,
     ));
-    // Everything that saves or answers the agent's events listens now.
-    subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
-    // What `/new` moves to the new session on the screen (`Controls::session_switched`), `new_session` moves here.
-    let switched = {
-        let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
-        let wiring = wiring.clone();
-        move |id: &str| {
-            grants.clear_grants();
-            subagents::set_runs_session(runner.as_ref(), session.as_ref(), None);
-            if let Some(runner) = &runner {
-                let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
-                runner.swarm_leads().store(leads, std::sync::atomic::Ordering::SeqCst);
-            }
-            wiring.session_changed(id);
-            todo.replace(
-                session
-                    .as_ref()
-                    .map_or_else(Default::default, |s| crate::todo::session_state(&lock(s))),
-            );
-            let facts = session_facts(session.as_ref());
-            ext.set_session(facts.as_ref().map(|(id, file)| (id.as_str(), file.as_path())));
-            ext.emit(EventName::SessionSwitch, json!({}));
-            ext.apply(&agent, &mut RpcOutput::new(session.clone()));
-        }
-    };
     let host = Arc::new(
         RpcHost::new(
             config.clone(),
@@ -165,11 +132,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             &cwd,
         )
         .with_saver(saver.handle())
-        .with_session_switched(Arc::new(switched))
-        .with_base_prompt(base_prompt)
         .with_budget(host_budget),
     );
-    spidair_types::startup_steps::started();
     let mut stops = signals::stop_requests()?;
     let served = tokio::select! {
         served = spidair_rpc::serve(
@@ -229,9 +193,18 @@ async fn ext_pump(
 }
 
 /// Hands one agent event to the extensions, applies the effects they queue, and writes their quarantine notices to
-/// stderr.
+/// stderr. A user message starts a run: it is also Pi's `before_agent_start`, which the rpc host sends once per user
+/// message (print mode sends it once per process).
 fn deliver(ext: &ExtHost, agent: &Agent, out: &mut RpcOutput, event: &AgentEvent) {
-    ext.on_agent_event(agent, event);
+    if let AgentEvent::MessageStart { message } = event
+        && let Message::User(user) = message.as_ref()
+    {
+        ext.emit(
+            EventName::BeforeAgentStart,
+            json!({"prompt": user.content.text(), "messageType": "user"}),
+        );
+    }
+    ext.on_agent_event(event);
     ext.apply(agent, out);
     for line in ext.take_notices() {
         eprintln!("{line}");

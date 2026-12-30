@@ -7,7 +7,7 @@
     { "label": "OpenCode Go", "piProvider": "opencode-go", "method": "api_key", "env": "OPENCODE_API_KEY", "note": "OpenCode Zen and Go key" },
     { "label": "llama-swap (local)", "piProvider": "llama-swap", "method": "llama-swap", "env": null, "note": "local llama-swap server on this machine or your network" },
     { "label": "Gemini", "piProvider": "google", "method": "api_key", "env": "GEMINI_API_KEY", "note": "Google AI Studio key" },
-    { "label": "Devin", "piProvider": null, "method": "unsupported", "env": null, "note": "Devin's public API is a sessions API, not a chat-model endpoint, so spidair cannot use it as a model provider" },
+    { "label": "Devin", "piProvider": null, "method": "unsupported", "env": null, "note": "Devin's public API is a sessions API, not a chat-model endpoint, so Pi cannot use it as a model provider" },
     { "label": "OmniRoute", "piProvider": "omniroute", "method": "api_key", "env": "OMNIROUTE_API_KEY", "note": "key for the OmniRoute gateway; its models are discovered from the gateway" },
     { "label": "OpenRouter", "piProvider": "openrouter", "method": "api_key", "env": "OPENROUTER_API_KEY", "note": "OpenRouter key" }
   ]

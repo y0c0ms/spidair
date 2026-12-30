@@ -14,7 +14,6 @@ use time::OffsetDateTime;
 use super::{App, AppCommand};
 use crate::component::{Component, Handled};
 use crate::dialog::{Dialog, DialogOutcome};
-use crate::keys::Action;
 use crate::panel::tabs::Current;
 use crate::theme::{Theme, Token};
 use crate::transcript::Transcript;
@@ -70,9 +69,7 @@ impl PlanView {
     pub(super) fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let (text, token) = self.header();
-        // Under the plan's own left margin.
-        let line = Line::styled(text, theme.fg(token));
-        buf.set_line(head.x + 1, head.y, &line, head.width.saturating_sub(1));
+        buf.set_line(head.x, head.y, &Line::styled(text, theme.fg(token)), head.width);
         self.transcript.render(body, buf, theme);
     }
 }
@@ -98,7 +95,7 @@ impl App {
     /// open tab's plan and counts up; a plan after the tab was closed starts again at the first.
     pub(super) fn show_plan(&mut self, plan: &str, now: Instant) {
         let revision = self.plan_view.as_ref().map_or(1, |view| view.revision + 1);
-        let mut transcript = self.transcript.fresh_like();
+        let mut transcript = Transcript::new();
         transcript.push_markdown(plan, now);
         transcript.scroll_to_top();
         self.plan_view = Some(PlanView {
@@ -172,17 +169,17 @@ impl App {
         PlanKey::Used(self.finish_dialog(now))
     }
 
-    /// The prompt becomes the feedback box: what was typed so far is kept aside, its pastes and images with it, and the
-    /// box starts empty.
+    /// The prompt becomes the feedback box: what was typed so far is kept aside, and the box starts empty.
     fn begin_feedback(&mut self) {
-        self.plan_draft = self.editor.take_draft();
+        self.plan_draft = self.editor.text();
+        self.editor.set_text("");
         self.dirty = true;
     }
 
     /// Puts the typed-so-far prompt back in the editor, once the feedback box is left.
     fn restore_draft(&mut self) {
         let draft = std::mem::take(&mut self.plan_draft);
-        self.editor.put_draft(draft);
+        self.editor.set_text(&draft);
     }
 
     /// A key in the feedback box: Esc goes back to the choice (the comment is dropped), Enter sends the comment as the
@@ -205,11 +202,6 @@ impl App {
                 }
                 self.restore_draft();
                 self.finish_dialog(now)
-            }
-            // The keymap's paste key reads the clipboard here too: it is how an image gets into the comment.
-            _ if self.keymap.action(key) == Some(Action::PasteImage) => {
-                self.paste_clipboard(now);
-                None
             }
             _ => {
                 self.editor.handle_key(key);

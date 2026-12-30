@@ -1,13 +1,13 @@
 //! The saved llama-swap entry in the spidair config file (namespace `llama-swap`) and its provider config.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use spidair_types::settings_file::{self, FileKind};
-use spidair_types::{InputModality, ModelCost, ModelDefinition, ModelsConfig, ProviderConfig, Result, Secret};
+use spidair_types::{Error, InputModality, ModelCost, ModelDefinition, ModelsConfig, ProviderConfig, Result, Secret};
 
-use super::PROVIDER;
+use super::{PROVIDER, platform};
 
 /// The config namespace of the saved entry.
 pub const NAMESPACE: &str = "llama-swap";
@@ -28,7 +28,18 @@ pub struct SavedLlamaSwap {
 /// The whole config object. A missing file is empty; an unreadable, invalid or non-object file is an error, so the
 /// caller can report it and the file is never overwritten.
 fn read_config(path: &Path) -> Result<Map<String, Value>> {
-    Ok(settings_file::read_object(path)?)
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(e.into()),
+    };
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))? {
+        Value::Object(map) => Ok(map),
+        _ => Err(Error::Config(format!(
+            "spidair config {} is not a JSON object",
+            path.display()
+        ))),
+    }
 }
 
 /// The saved entry at `path`, or `None` when there is none. A broken config file is an error.
@@ -51,16 +62,29 @@ pub fn load_saved(path: &Path) -> Result<Option<SavedLlamaSwap>> {
     }))
 }
 
-/// Writes the llama-swap namespace of the config at `path` and keeps every other namespace as the file has it now. A broken
-/// config file is an error and is left as it is.
+/// Writes the llama-swap namespace of the config at `path` and keeps every other namespace. Atomic (temp file, then
+/// rename), mode 0600 on unix. A broken config file is an error and is left as it is.
 pub fn save_saved(value: &SavedLlamaSwap, path: &Path) -> Result<()> {
-    settings_file::change_object(path, FileKind::Secret, |config| {
-        config.insert(
-            NAMESPACE.to_owned(),
-            serde_json::json!({ "baseUrl": value.base_url, "models": value.models }),
-        );
-        Ok(())
-    })
+    let mut config = read_config(path)?;
+    config.insert(
+        NAMESPACE.to_owned(),
+        serde_json::json!({ "baseUrl": value.base_url, "models": value.models }),
+    );
+    let mut text = serde_json::to_string_pretty(&config)?;
+    text.push('\n');
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = platform::create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// The engine provider config for the saved entry: an OpenAI-compatible provider named [`PROVIDER`] at `<root>/v1`,
@@ -125,88 +149,5 @@ mod unreadable_tests {
         ] {
             assert!(text.contains(field), "{field} missing from {text}");
         }
-    }
-
-    fn saved(base_url: &str) -> SavedLlamaSwap {
-        SavedLlamaSwap {
-            base_url: base_url.into(),
-            models: vec!["m".into()],
-        }
-    }
-
-    #[test]
-    fn a_save_replaces_the_file_and_never_rewrites_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("saved.json");
-        save_saved(&saved("http://old"), &path).unwrap();
-        let reader = spidair_types::open_shared(&path).unwrap();
-        save_saved(&saved("http://new"), &path).unwrap();
-        let seen = std::io::read_to_string(reader).unwrap();
-        assert!(
-            seen.contains("http://old") && !seen.contains("http://new"),
-            "a reader that had the file open still reads the whole old one: {seen:?}"
-        );
-    }
-
-    #[test]
-    fn a_save_waits_for_another_writer_and_both_edits_survive() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("saved.json");
-        std::fs::write(&path, "{}").unwrap();
-        let lock = spidair_types::lock_for_write(&path).unwrap();
-        let mut theirs = read_config(&path).unwrap();
-        let (done, saved_signal) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                save_saved(&saved("http://mine"), &path).unwrap();
-                done.send(()).unwrap();
-            });
-            // The bound only gives an unlocked save the time to finish. A locked one waits up to 5 s for the lock
-            // (`settings_file`), ten times this, and then gives up with an error.
-            let early = saved_signal.recv_timeout(std::time::Duration::from_millis(500));
-            theirs.insert("other".into(), Value::from(1));
-            std::fs::write(&path, serde_json::to_string(&theirs).unwrap()).unwrap();
-            drop(lock);
-            assert!(early.is_err(), "the save did not wait for the writer holding the lock");
-        });
-        assert_eq!(load_saved(&path).unwrap(), Some(saved("http://mine")));
-        assert_eq!(read_config(&path).unwrap().get("other"), Some(&Value::from(1)));
-    }
-
-    /// One load while writers replace the file: the whole saved entry. On Windows an open can fail for the moment of a
-    /// rename, so a file that "cannot" be read is read again; a torn one does not parse, which is not that.
-    fn load_whole(path: &Path) -> SavedLlamaSwap {
-        loop {
-            match load_saved(path) {
-                Err(e) if cfg!(windows) && e.to_string().contains("cannot read") => std::thread::yield_now(),
-                got => return got.expect("a whole file").expect("the saved entry"),
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_saves_of_one_llama_swap_file_all_land() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("saved.json");
-        let write = |t: usize, i: usize| {
-            let value = SavedLlamaSwap {
-                base_url: format!("http://h{t}"),
-                models: vec![format!("m{i}")],
-            };
-            save_saved(&value, &path).expect("a concurrent save");
-        };
-        write(0, 0);
-        let read = || {
-            let back = load_whole(&path);
-            assert!(back.base_url.starts_with("http://h"), "a whole saved entry: {back:?}");
-        };
-        std::thread::scope(|s| {
-            let write = &write;
-            let read = &read;
-            s.spawn(move || (0..400).for_each(|_| read()));
-            for t in 0..8 {
-                s.spawn(move || (0..50).for_each(|i| write(t, i)));
-            }
-        });
     }
 }

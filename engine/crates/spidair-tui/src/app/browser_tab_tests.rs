@@ -1,5 +1,5 @@
 //! The Browser side tab is opt-in (`panel.browserTab`, off by default): not a default tab, so the `alt+N` numbers of the
-//! others stay on the defaults; on, it is the last registered view, `alt+8` when it is the eighth; a saved tab of
+//! others stay on the defaults; on, it is the last registered view, `alt+9` when it is the ninth; a saved tab of
 //! `browser` falls back to Agents while it is off.
 
 use std::time::Instant;
@@ -46,22 +46,15 @@ fn the_browser_tab_is_not_a_default_tab() {
     let app = App::new(Theme::default());
     assert_eq!(
         app.side_view_ids(),
-        [
-            "agents", "diagrams", "files", "git", "todo", "jobs", "board", "settings"
-        ],
+        ["agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox"],
         "the default tabs, in order, without the Browser tab"
     );
 }
 
 #[test]
-fn the_setting_registers_the_browser_tab_after_the_built_in_ones_and_before_settings() {
+fn the_setting_registers_the_browser_tab_after_the_built_in_ones() {
     let app = with_browser_tab(true);
-    assert_eq!(
-        app.side_view_ids().last(),
-        Some(&"settings"),
-        "settings stays the last tab"
-    );
-    assert_eq!(app.side_view_ids()[7], "browser");
+    assert_eq!(app.side_view_ids().last(), Some(&"browser"));
     assert_eq!(app.side_view_ids().len(), 9);
 }
 
@@ -81,10 +74,10 @@ fn alt_numbers_follow_the_visible_order_without_the_browser_tab() {
 }
 
 #[test]
-fn alt_eight_is_the_browser_tab_when_the_setting_is_on() {
+fn alt_nine_is_the_browser_tab_when_the_setting_is_on() {
     let mut app = with_browser_tab(true);
     draw(&mut app);
-    press_alt(&mut app, '8');
+    press_alt(&mut app, '9');
     assert_eq!(app.side.current_id(), Some("browser"));
 }
 

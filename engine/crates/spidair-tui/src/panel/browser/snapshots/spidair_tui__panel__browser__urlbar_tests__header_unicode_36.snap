@@ -1,0 +1,48 @@
+---
+source: crates/spidair-tui/src/panel/browser/urlbar_tests.rs
+expression: "states(36, IconMode::Unicode)"
+---
+placeholder (no stream)
+| ←  →  ↻  ⌖   Search or type a URL  |
+|DDDDDDDDDDDD.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+long url, no history
+| ←  →  ↻  ⌖   https://sho…colour=red|
+|DDDDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+back only
+| ←  →  ↻  ⌖   https://sho…colour=red|
+|bbbDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+history both
+| ←  →  ↻  ⌖   https://a.test/       |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+hover back
+| ←  →  ↻  ⌖   https://a.test/       |
+|HHHbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+hover field
+| ←  →  ↻  ⌖   https://a.test/       |
+|bbbbbbbbbbbb.HHHHHHHHHHHHHHHHHHHHHHH|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+picking
+| ←  →  ↻  ⌖   https://a.test/       |
+|bbbbbbbbbRRR.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+loading, frame 0
+| ←  →  ⠋  ⌖   https://a.test/       |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+loading, frame 3
+| ←  →  ⠸  ⌖   https://a.test/       |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|
+editing the long url
+| ←  →  ↻  ⌖   ng?size=44&colour=red |
+|bbbDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbR|
+|enter go · esc cancel               |
+opening (no stream, pending url)
+| ←  →  ⠋  ⌖   https://example.com   |
+|DDDDDDbbbDDD.bbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r …|

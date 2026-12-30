@@ -113,7 +113,9 @@ impl Tool for GeminiAnswer {
     /// never registered, so there is no check to make.
     #[cfg(feature = "gemini")]
     fn unavailable(&self) -> Option<String> {
-        self.pool.browser_unavailable()
+        self.pool
+            .browser_missing()
+            .then(|| "no Chrome or Chromium found (set `browser` in spidair-local.json or SPIDAIR_BROWSER)".to_owned())
     }
 
     fn execute(
@@ -191,51 +193,27 @@ mod tests {
         );
     }
 
-    /// The tool is offered when the browser it drives is there, and a configured path that is not there says so.
-    #[cfg(feature = "gemini")]
+    /// The tool is offered when the browser it drives is there. `platform`'s tests cover the other side (nothing
+    /// configured, nothing on `PATH`, no puppeteer install: no browser), which no test can arrange for the machine it
+    /// runs on.
     #[test]
-    fn the_tool_is_offered_when_its_browser_is_and_a_missing_path_is_named() {
+    fn the_tool_is_offered_when_its_browser_is() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = crate::SearchConfig {
+        let cfg = crate::SearchConfig {
             searxng_url: String::new(),
             searxng_fallback_url: None,
             searxng_headers: Vec::new(),
             agent_dir: dir.path().to_path_buf(),
             gemini_tabs: 1,
-            browser: Some(dir.path().join("chrome")),
+            browser: Some(std::path::PathBuf::from("/nonexistent/chrome")),
             ssrf_allow_ranges: Vec::new(),
             searxng_timeout: std::time::Duration::from_secs(30),
             providers: crate::DEFAULT_PROVIDERS.to_vec(),
         };
-        let missing = gemini_answer(Arc::new(GeminiPool::new(&cfg))).unavailable();
-        assert!(
-            missing.as_deref().is_some_and(|m| m.contains("not found")),
-            "{missing:?}"
-        );
-        std::fs::write(dir.path().join("chrome"), "").unwrap();
         assert_eq!(
             gemini_answer(Arc::new(GeminiPool::new(&cfg))).unavailable(),
             None,
-            "a configured browser path that is a file is what the pool launches"
-        );
-        cfg.browser = Some(std::path::PathBuf::from("edge"));
-        if GeminiPool::new(&crate::SearchConfig {
-            browser: None,
-            ..cfg.clone()
-        })
-        .browser_missing()
-        {
-            assert!(
-                !std::env::var("SPIDAIR_REQUIRE_BROWSER").is_ok_and(|v| v == "1"),
-                "no Chrome/Chromium found and SPIDAIR_REQUIRE_BROWSER=1"
-            );
-            eprintln!("note: no Chrome/Chromium found, a browser given by name is not checked");
-            return;
-        }
-        assert_eq!(
-            gemini_answer(Arc::new(GeminiPool::new(&cfg))).unavailable(),
-            None,
-            "a browser name is looked up, not opened as a path"
+            "a configured browser path is what the pool launches"
         );
     }
 

@@ -238,22 +238,6 @@ async fn stop_and_resume_send_the_exact_wire_text() {
 }
 
 #[tokio::test]
-async fn a_viewer_of_the_browsers_window_says_so_and_takes_over() {
-    let mut server = spawn(TOKEN, vec![]).await;
-    let client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");
-    client.watch_window().await.expect("window");
-    client.take_over().await.expect("takeover");
-    assert_eq!(
-        server.commands.recv().await.as_deref(),
-        Some(r#"{"v":1,"type":"window"}"#)
-    );
-    assert_eq!(
-        server.commands.recv().await.as_deref(),
-        Some(r#"{"v":1,"type":"takeover"}"#)
-    );
-}
-
-#[tokio::test]
 async fn non_loopback_urls_and_unsafe_tokens_are_refused_before_connecting() {
     for url in [
         "ws://example.com:80/view",
@@ -531,7 +515,7 @@ async fn inputs_navigation_and_acks_round_trip_in_order() {
 }
 
 #[tokio::test]
-async fn send_input_refuses_non_finite_numbers() {
+async fn send_input_refuses_non_finite_numbers_and_fails_after_close() {
     let server = spawn(TOKEN, vec![]).await;
     let client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");
     let nan = ViewInput::Wheel {

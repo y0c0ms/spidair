@@ -170,37 +170,4 @@ mod tests {
             "{}\n{\"n\":2}\n"
         );
     }
-
-    /// Elsewhere than on Windows the log keeps its file: a run directory that is moved takes its later lines with it.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_line_after_the_directory_moved_lands_in_the_same_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = dir.path().join("run");
-        std::fs::create_dir(&run).unwrap();
-        let mut log = EventLog::open(&run.join("events.jsonl")).unwrap();
-        log.write_line(b"{\"n\":1}").unwrap();
-        std::fs::rename(&run, dir.path().join("moved")).unwrap();
-        log.write_line(b"{\"n\":2}").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("moved/events.jsonl")).unwrap(),
-            "{\"n\":1}\n{\"n\":2}\n"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_live_process_has_a_start_time_and_an_ended_one_has_none() {
-        let mut child = std::process::Command::new("cat")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let own = process_start(std::process::id()).unwrap();
-        let later = process_start(child.id()).unwrap();
-        assert!(own <= later, "this process ({own}) started before its child ({later})");
-        // `wait` closes the child's stdin, which ends it.
-        child.wait().unwrap();
-        assert_eq!(process_start(child.id()), None);
-    }
 }

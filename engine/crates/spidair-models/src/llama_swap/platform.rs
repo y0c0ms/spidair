@@ -31,13 +31,8 @@ pub(super) fn process_argvs() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The longest the PowerShell listing may take. A WMI query can stall on a busy machine (a CI runner took over 60 s,
-/// 2026-12-20); past this the listing is killed and the scan sees no processes, as for any failed listing.
-#[cfg(windows)]
-const PROCESS_LISTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Argument vectors of the running processes: every command line listed by PowerShell (`Win32_Process`). A failed
-/// spawn, a non-zero exit, unreadable output or a listing slower than `PROCESS_LISTING_LIMIT` gives an empty list.
+/// spawn, a non-zero exit or unreadable output gives an empty list.
 #[cfg(windows)]
 pub(super) fn process_argvs() -> Vec<Vec<String>> {
     use std::os::windows::process::CommandExt;
@@ -49,54 +44,13 @@ pub(super) fn process_argvs() -> Vec<Vec<String>> {
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", PROCESS_LISTING_SCRIPT])
         .creation_flags(CREATE_NO_WINDOW);
-    match stdout_within(command, PROCESS_LISTING_LIMIT) {
-        Some(bytes) => std::str::from_utf8(&bytes).map_or_else(|_| Vec::new(), parse_command_line_listing),
-        None => Vec::new(),
+    let Ok(output) = command.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
-}
-
-/// Runs `command` and returns its stdout when it exits successfully within `limit`; past the limit the child is
-/// killed, with every process it started. A failed spawn, a non-zero exit or the limit gives `None`. Stdout is read on its own thread, so a full pipe
-/// cannot block the child while the wait polls.
-#[cfg(any(windows, test))]
-pub(super) fn stdout_within(mut command: std::process::Command, limit: std::time::Duration) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    use std::process::Stdio;
-
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = std::time::Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            _ => {
-                // The whole tree, read while the child lives: a process it started would run on for its full time.
-                spidair_proctree::kill(&spidair_proctree::tree_pids(child.id()));
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    // Past the limit the reader is not waited for: a process that left the tree (its parent already gone) can hold the
-    // pipe open, and joining would wait for it. The detached thread ends at the pipe's EOF.
-    status.filter(std::process::ExitStatus::success)?;
-    reader.join().ok()
+    std::str::from_utf8(&output.stdout).map_or_else(|_| Vec::new(), parse_command_line_listing)
 }
 
 /// Argument vectors of the running processes: not read on this system.
@@ -184,6 +138,15 @@ fn split_command_line(line: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// Creates (or truncates) `path` for writing, readable by the owner only on unix.
+pub(super) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -318,63 +281,5 @@ mod trailing_backslash_tests {
             split_command_line("a\\\"b c"),
             vec!["a\"b".to_string(), "c".to_string()]
         );
-    }
-}
-
-#[cfg(all(test, unix))]
-mod limit_tests {
-    use super::stdout_within;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn a_listing_that_stalls_is_killed_at_the_limit_with_what_it_started() {
-        let dir = tempfile::tempdir().unwrap();
-        let pids = dir.path().join("pids");
-        let mut command = Command::new("sh");
-        // The shell waits on a child that holds the pipe, as a stalled PowerShell's children would.
-        command.args(["-c", "sleep 30 & echo $$ $! > \"$0\"; wait"]).arg(&pids);
-        let start = Instant::now();
-        assert_eq!(stdout_within(command, Duration::from_secs(2)), None);
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the stalled child was not waited out: {:?}",
-            start.elapsed()
-        );
-        let pids = std::fs::read_to_string(&pids).expect("the shell wrote the pids");
-        let pids: Vec<&str> = pids.split_whitespace().collect();
-        assert_eq!(pids.len(), 2, "{pids:?}");
-        // `kill -0` succeeds for a running process and for one not yet reaped: the orphan's new parent gets a moment.
-        let alive = |pid: &str| {
-            Command::new("sh")
-                .args(["-c", "kill -0 \"$0\" 2>/dev/null", pid])
-                .status()
-                .unwrap()
-                .success()
-        };
-        for pid in pids {
-            let gone = (0..200).any(|_| {
-                std::thread::sleep(Duration::from_millis(10));
-                !alive(pid)
-            });
-            assert!(gone, "process {pid} of the stalled listing is still there");
-        }
-    }
-
-    #[test]
-    fn a_listing_within_the_limit_returns_its_output() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "printf '[\"a\"]'"]);
-        assert_eq!(
-            stdout_within(command, Duration::from_secs(10)).as_deref(),
-            Some(&b"[\"a\"]"[..])
-        );
-    }
-
-    #[test]
-    fn a_failed_listing_gives_nothing() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "echo partial; exit 3"]);
-        assert_eq!(stdout_within(command, Duration::from_secs(10)), None);
     }
 }

@@ -20,9 +20,7 @@ use spidair_session::Session;
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_testkit::request_shape;
 use spidair_types::ids::now_ms;
-use spidair_types::{
-    AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, ToolResultMessage, UserMessage,
-};
+use spidair_types::{AssistantMessage, ContentBlock, Message, StopReason, TextContent, UserMessage};
 
 use crate::interactive_pty::{Harness, MODEL, Term, user_texts};
 use crate::night_sessions_kill::{Lcg, complete_lines, kill9, request_with, session_files, the_session_file};
@@ -70,13 +68,8 @@ fn has_entry(path: &Path, kind: &str) -> bool {
 
 /// Starts the app on `file`, sends `prompt`, waits for `answer`, and checks the request that carried the prompt.
 fn turn_after_start(h: &Harness, file: &Path, prompt: &str, answer: &str) -> Term {
-    turn_after_start_shown(h, file, "grown reply", prompt, answer)
-}
-
-/// [`turn_after_start`] for a session whose screen first shows `shown` (a text near the end of the transcript).
-fn turn_after_start_shown(h: &Harness, file: &Path, shown: &str, prompt: &str, answer: &str) -> Term {
     let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
-    term.wait_for(shown);
+    term.wait_for("grown reply");
     term.type_line(prompt);
     term.wait_for(answer);
     let body = request_with(h, prompt);
@@ -86,65 +79,6 @@ fn turn_after_start_shown(h: &Harness, file: &Path, shown: &str, prompt: &str, a
         "the request of {prompt:?} lacks its own prompt"
     );
     term
-}
-
-/// Waits until `file` holds an entry of `kind`; `term`'s screen is in the failure.
-fn wait_for_entry(file: &Path, term: &Term, kind: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !has_entry(file, kind) {
-        assert!(
-            Instant::now() < deadline,
-            "no {kind} entry was written:\n{}",
-            term.screen()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// A prompt the provider refuses for its content is dropped from the conversation, and its entry stays in the file. The
-/// session must still compact.
-#[test]
-fn a_session_with_a_refused_prompt_still_compacts_from_the_terminal() {
-    // The conversation holds the seeded turn and the grown pairs, so the refused prompt is the message after them.
-    let refusal = format!(
-        r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"messages.{}.content.0.text: contains a control character"}}}}"#,
-        2 + 2 * PAIRS
-    );
-    let h = Harness::new(vec![
-        Reply::Text("seeded answer".into()),
-        Reply::Error {
-            status: 400,
-            body: refusal,
-        },
-        Reply::Text("after compact answer".into()),
-    ]);
-    let mut seed = h.spawn(&[]);
-    seed.wait_for(MODEL);
-    seed.type_line("seed the session");
-    seed.wait_for("seeded answer");
-    seed.quit();
-    let file = the_session_file(&h.agent);
-    grow(&file);
-
-    let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
-    term.wait_for("grown reply");
-    term.type_line("the refused prompt");
-    wait_for_entry(&file, &term, "context_edit");
-    // The refused text is back in the editor: clear it, then compact.
-    term.wait_for("the refused prompt");
-    term.send(b"\x15");
-    term.type_line("/compact");
-    wait_for_entry(&file, &term, COMPACTION);
-    h.mock.expect_bust("a compaction");
-    term.type_line("after compact");
-    term.wait_for("after compact answer");
-    let body = request_with(&h, "after compact");
-    request_shape::check(&body).unwrap_or_else(|e| panic!("the request after compaction is invalid: {e}"));
-    assert!(
-        !user_texts(&body).iter().any(|t| t.contains("the refused prompt")),
-        "the refused prompt is back in the request"
-    );
-    term.quit();
 }
 
 #[test]
@@ -286,21 +220,6 @@ fn compact_then_a_tool_load_then_restart_sends_a_valid_request() {
     term.quit();
 
     let _ = turn_after_start(&h, &file, "after restart", "after restart answer");
-    // The load worked, and the request after the restart still says so. This model is sent no new tool declarations (it
-    // calls the loaded tools through `use_tool`), so the call's own result is what names them.
-    let body = request_with(&h, "after restart");
-    let result = body["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["content"].as_array())
-        .flatten()
-        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_night_enable")
-        .expect("the result of the enable_tools call is in the request");
-    assert!(
-        result["is_error"] != serde_json::Value::Bool(true) && result.to_string().contains("web_search"),
-        "the web bundle was not loaded: {result}"
-    );
 }
 
 /// Automatic compaction: the next prompt of a session over its threshold compacts first (the `/auto-compact` marker sets
@@ -377,80 +296,14 @@ fn compacting_twice_then_restarting_sends_a_valid_request() {
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 1);
     h.mock.expect_bust("a compaction");
-    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop. It is pasted, as a terminal
-    // sends such a text: typed, it is 96,000 keys, and a loaded machine worked on those for longer than a wait of this test lasts.
-    term.send(format!("\x1b[200~between {}\x1b[201~", "lorem ipsum ".repeat(8000)).as_bytes());
-    term.type_line("");
+    term.type_line("between");
     term.wait_for("between answer");
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 2);
     term.quit();
 
     h.mock.expect_bust("a second compaction");
-    // The long prompt is the last thing on screen after the restart, so the restarted screen is anchored on it.
-    let _ = turn_after_start_shown(&h, &file, "between answer", "after restart", "after restart answer");
-}
-
-/// Appends one prompt whose tool loop makes `calls` calls, each with a result of about 2,000 tokens, and a last answer.
-fn grow_one_turn(path: &Path, calls: usize) {
-    let mut session = Session::open(path).expect("the seeded session opens");
-    let mut append = |message: Message| session.append_message(message).expect("an entry");
-    let answer = |content: ContentBlock| {
-        Message::Assistant(AssistantMessage {
-            content: vec![content],
-            provider: "anthropic".into(),
-            model: MODEL.into(),
-            timestamp: now_ms(),
-            ..AssistantMessage::default()
-        })
-    };
-    append(Message::User(UserMessage {
-        timestamp: now_ms(),
-        ..UserMessage::new("do the big job")
-    }));
-    for i in 0..calls {
-        let id = format!("toolu_big_{i}");
-        let args = serde_json::json!({"path": format!("src/f{i}.rs")});
-        append(answer(ContentBlock::ToolCall(ToolCall::new(&id, "read", args))));
-        append(Message::ToolResult(ToolResultMessage {
-            tool_call_id: id,
-            tool_name: "read".into(),
-            content: vec![ContentBlock::text(format!("file {i} {}", "x".repeat(8_000)))],
-            timestamp: now_ms(),
-            ..ToolResultMessage::default()
-        }));
-    }
-    append(answer(ContentBlock::text("the big job is done")));
-}
-
-/// A context filled by the tool loop of one prompt, after a short first turn. The next request does not fit, so the engine
-/// compacts and retries: the cut is inside the loop and the retry fits. It used to be at the prompt, which dropped the short
-/// turn alone: the retry still had 206,000 tokens.
-#[test]
-fn an_overflow_after_one_long_turn_retries_with_a_request_that_fits() {
-    let h = Harness::new(vec![
-        Reply::Text("seeded answer".into()),
-        Reply::Text("answer after the retry".into()),
-    ]);
-    let mut seed = h.spawn(&[]);
-    seed.wait_for(MODEL);
-    seed.type_line("seed the session");
-    seed.wait_for("seeded answer");
-    seed.quit();
-    let file = the_session_file(&h.agent);
-    grow_one_turn(&file, 100);
-
-    let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
-    term.wait_for("the big job is done");
-    h.mock.expect_bust("a compaction");
-    term.type_line("and now the next step");
-    term.wait_for("answer after the retry");
-    assert!(has_entry(&file, COMPACTION), "the overflow compacted the session");
-    let body = request_with(&h, "and now the next step");
-    let tokens = body["messages"].to_string().len() / 4;
-    assert!((20_000..70_000).contains(&tokens), "the retry has {tokens} tokens");
-    request_shape::check(&body).unwrap_or_else(|e| panic!("the retry is invalid: {e}"));
-    term.quit();
+    let _ = turn_after_start(&h, &file, "after restart", "after restart answer");
 }
 
 /// Waits until the session file holds `count` compaction entries.

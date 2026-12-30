@@ -315,10 +315,8 @@ impl RecallIndex {
 
     fn save(&mut self) -> io::Result<()> {
         let path = index_path(&self.session);
-        // A name no other writer uses: two spidairs on one session save the same index.
-        let tmp = spidair_types::temp_beside(&path);
-        // It holds the words of the conversation: who may not read the session may not read them here.
-        io::Write::write_all(&mut spidair_types::create_like(&tmp, &self.session)?, &self.encode())?;
+        let tmp = path.with_extension("recall-tmp");
+        fs::write(&tmp, self.encode())?;
         fs::rename(&tmp, &path)?;
         self.saved = self.covered;
         Ok(())
@@ -371,8 +369,8 @@ impl RecallIndex {
     }
 }
 
-/// The index file of a session file: `abc.jsonl` -> `abc.jsonl.recall` in the same directory.
-pub fn index_path(session: &Path) -> PathBuf {
+/// `abc.jsonl` -> `abc.jsonl.recall` in the same directory.
+fn index_path(session: &Path) -> PathBuf {
     let mut p = session.as_os_str().to_owned();
     p.push(".recall");
     p.into()
@@ -763,21 +761,6 @@ pub(crate) mod tests {
         index.search(q, 10).iter().map(|h| h.n).collect()
     }
 
-    /// The index holds the words of the conversation: a private session has a private index, also when an open one was there.
-    #[cfg(unix)]
-    #[test]
-    fn the_index_is_open_to_those_who_may_read_the_session() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = sample(&temp_dir("mode"));
-        let index = index_path(&path);
-        for bits in [0o644, 0o600, 0o640] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
-            append(&path, &format!("{}\n", user(&format!("one more {bits}"))));
-            drop(RecallIndex::open(&path).unwrap());
-            assert_eq!(fs::metadata(&index).unwrap().permissions().mode() & 0o777, bits);
-        }
-    }
-
     #[test]
     fn builds_searches_and_saves() {
         let dir = temp_dir("build");
@@ -1059,7 +1042,6 @@ pub(crate) mod tests {
         let title = |t: &str| json!({"type": "title", "title": t, "pad": "    "}).to_string();
         fs::write(&path, jsonl(&[title("aaaa"), header("o"), user("first gecko")])).unwrap();
         let mut index = RecallIndex::open(&path).unwrap();
-        let before = fingerprint(&mut File::open(&path).unwrap()).unwrap();
         let text = fs::read_to_string(&path).unwrap().replace("aaaa", "bbbb");
         fs::write(&path, format!("{text}{}\n", user("then a newt"))).unwrap();
         index.refresh().unwrap();
@@ -1068,8 +1050,7 @@ pub(crate) mod tests {
             (vec![Some(0)], vec![Some(1)])
         );
         let mut f = File::open(&path).unwrap();
-        assert_eq!(fingerprint(&mut f).unwrap(), before, "a new title is not a new session");
-        assert_ne!(before, 0);
+        assert_ne!(fingerprint(&mut f).unwrap(), 0);
         fs::write(&path, "x".repeat(HEADER_SCAN + 10)).unwrap();
         assert_ne!(fingerprint(&mut File::open(&path).unwrap()).unwrap(), 0);
         fs::write(&path, "no newline").unwrap();
@@ -1108,7 +1089,7 @@ pub(crate) mod tests {
 
     #[test]
     fn recall_calls_and_results_stay_out_of_the_index() {
-        assert!(["recall", "vcc_recall", "tuck_recall"].into_iter().all(is_recall_tool));
+        assert!(RECALL_TOOLS.iter().all(|n| is_recall_tool(n)));
         assert!(!is_recall_tool("read"));
         let call = msg(
             &json!({"role": "assistant", "content": [{"type": "toolCall", "id": "r", "name": "vcc_recall", "arguments": {"query": "walrus"}}], "timestamp": 1}),
@@ -1164,132 +1145,5 @@ pub(crate) mod tests {
         let idx = RecallIndex::open(&path).unwrap();
         assert_eq!(idx.search("middle", 5).len(), 1, "5000 bytes in is inside the cap");
         assert_eq!(idx.search("tail", 5).len(), 0, "9000 bytes in is past the cap");
-    }
-
-    #[test]
-    fn only_a_message_entry_with_a_message_takes_a_ref() {
-        assert!(counted_entry(&json!({"type": "message", "message": {"role": "user"}})));
-        assert!(!counted_entry(&json!({"type": "message", "message": null})));
-        assert!(!counted_entry(&json!({"type": "custom", "message": "saved"})));
-    }
-
-    #[test]
-    fn a_session_replaced_behind_a_long_title_line_is_read_anew() {
-        let dir = temp_dir("long-title");
-        let path = dir.join("s.jsonl");
-        let title = json!({"type": "title", "title": "t".repeat(2000)}).to_string();
-        fs::write(&path, jsonl(&[title.clone(), header("one"), user("first gecko")])).unwrap();
-        let mut index = RecallIndex::open(&path).unwrap();
-        let other = [
-            title,
-            header("two"),
-            user("a grey heron stands here"),
-            user("and waits"),
-        ];
-        fs::write(&path, jsonl(&other)).unwrap();
-        index.refresh().unwrap();
-        assert_eq!((ns(&index, "gecko"), ns(&index, "heron")), (vec![], vec![Some(0)]));
-    }
-
-    #[test]
-    fn refresh_reads_an_unchanged_session_no_further_and_a_shortened_one_anew() {
-        let dir = temp_dir("refresh-length");
-        let path = sample(&dir);
-        let mut index = RecallIndex::open(&path).unwrap();
-        // Same length: nothing was appended, so the indexed lines are not parsed again.
-        let text = fs::read_to_string(&path).unwrap().replace("walrus", "badger");
-        fs::write(&path, &text).unwrap();
-        index.refresh().unwrap();
-        assert_eq!(ns(&index, "walrus"), [Some(2)]);
-        // Shorter, under the same header: what was cut off is gone.
-        let first_two: Vec<String> = text.lines().take(2).map(str::to_owned).collect();
-        fs::write(&path, jsonl(&first_two)).unwrap();
-        index.refresh().unwrap();
-        assert_eq!((index.ref_count(), ns(&index, "walrus")), (1, vec![]));
-    }
-
-    #[test]
-    fn a_session_that_starts_with_a_blank_line_is_still_indexed() {
-        let dir = temp_dir("blank-first");
-        let path = dir.join("s.jsonl");
-        fs::write(&path, format!("\n{}\n", user("a lone ibis"))).unwrap();
-        assert_eq!(ns(&RecallIndex::open(&path).unwrap(), "ibis"), [Some(0)]);
-    }
-
-    #[test]
-    fn a_saved_index_that_names_an_entry_it_does_not_have_is_searched_without_a_crash() {
-        let dir = temp_dir("stray-posting");
-        let path = sample(&dir);
-        let mut index = RecallIndex::open(&path).unwrap();
-        // A posting for the document one past the last, saved with a valid checksum.
-        let stray = index.terms.entry("ghost".into()).or_default();
-        put_varint(&mut stray.bytes, index.docs.len() as u64 + 1);
-        put_varint(&mut stray.bytes, 1);
-        stray.df = 1;
-        index.save().unwrap();
-        let index = RecallIndex::open(&path).unwrap();
-        assert_eq!(ns(&index, "ghost"), Vec::<Option<u64>>::new());
-    }
-
-    #[test]
-    fn a_later_result_that_reuses_a_call_id_is_not_shown_with_an_unanswered_call() {
-        let dir = temp_dir("reused-id");
-        let path = dir.join("s.jsonl");
-        let lines = [
-            header("r"),
-            call("call_0", "bash", &json!({"command": "sleep 100"})),
-            user("never mind"),
-            call("call_0", "bash", &json!({"command": "ls"})),
-            result("call_0", "bash", "listing"),
-        ];
-        fs::write(&path, jsonl(&lines)).unwrap();
-        let index = RecallIndex::open(&path).unwrap();
-        assert_eq!(index.tool_results(0, 1000).unwrap(), []);
-        assert_eq!(index.tool_results(2, 1000).unwrap()[0].0, 3);
-    }
-
-    #[test]
-    fn empty_arguments_take_no_room_in_the_eight_kib_that_are_indexed() {
-        let dir = temp_dir("empty-args");
-        let path = dir.join("s.jsonl");
-        let mut edits = vec![json!({"newText": ""}); 500];
-        edits.push(json!({"newText": format!("{} marmalade", "x".repeat(8000))}));
-        let line = call("c", "edit", &json!({"edits": edits}));
-        fs::write(&path, jsonl(&[header("e"), line])).unwrap();
-        assert_eq!(ns(&RecallIndex::open(&path).unwrap(), "marmalade"), [Some(0)]);
-    }
-
-    #[test]
-    fn the_excerpt_of_a_word_in_the_middle_of_a_long_entry_shows_the_word() {
-        let dir = temp_dir("snippet-middle");
-        let path = dir.join("s.jsonl");
-        let text = format!("{}quetzal{}", "before ".repeat(100), " after".repeat(100));
-        fs::write(&path, jsonl(&[header("q"), user(&text)])).unwrap();
-        let hits = RecallIndex::open(&path).unwrap().search("quetzal", 1);
-        assert!(hits[0].snippet.contains("quetzal"), "{}", hits[0].snippet);
-    }
-
-    /// How many of 300 saves of the index of `session` failed.
-    fn failed_saves(session: &Path, start: &std::sync::Barrier) -> usize {
-        let mut index = RecallIndex::open(session).unwrap();
-        start.wait();
-        (0..300).filter(|_| index.save().is_err()).count()
-    }
-
-    /// Two writers of one index (two spidairs on one session) each replace it whole: with one temp name for both, one
-    /// rename found its file gone.
-    #[test]
-    fn two_saves_of_one_index_at_once_both_succeed() {
-        let dir = temp_dir("two-saves");
-        let session = dir.join("s.jsonl");
-        fs::write(&session, jsonl(&[json!({"type": "session", "id": "s"}).to_string()])).unwrap();
-        let start = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| failed_saves(&session, &start));
-            let two = scope.spawn(|| failed_saves(&session, &start));
-            assert_eq!(one.join().unwrap(), 0, "a save failed");
-            assert_eq!(two.join().unwrap(), 0, "a save failed");
-        });
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

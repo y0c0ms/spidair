@@ -91,7 +91,7 @@ pub const BASE: &[BaseProvider] = &[
         pi_provider: None,
         method: Method::Unsupported,
         env: None,
-        note: "Devin's public API is a sessions API, not a chat-model endpoint, so spidair cannot use it as a model provider",
+        note: "Devin's public API is a sessions API, not a chat-model endpoint, so Pi cannot use it as a model provider",
     },
     BaseProvider {
         label: "OmniRoute",
@@ -175,9 +175,9 @@ pub fn action_label(method: Method) -> &'static str {
 pub fn entry_help(entry: &BaseProvider) -> Vec<String> {
     let mut lines = Vec::new();
     match entry.method {
-        Method::OAuth => lines.push("Your browser opens to sign in. The sign-in is kept in auth.json.".to_owned()),
+        Method::OAuth => lines.push("Pi runs its browser sign-in and stores the token in auth.json.".to_owned()),
         Method::ApiKey => {
-            lines.push("You are asked for the key. It is kept in auth.json.".to_owned());
+            lines.push("Pi asks for the key and stores it in auth.json.".to_owned());
             if let Some(env) = entry.env {
                 lines.push(format!("Or set {env} in your shell. The key stays out of files."));
             }
@@ -421,15 +421,10 @@ mod tests {
 
     #[test]
     fn the_add_help_names_external_providers() {
-        let shown = groups(&[], &[]).pop().expect("the add group");
-        assert_eq!(shown.label, ADD_LABEL);
         assert!(
-            shown
-                .help
+            ADD_PROVIDER_HELP
                 .iter()
-                .any(|l| l.contains("docs/engine/EXTERNAL-PROVIDERS.md")),
-            "{:?}",
-            shown.help
+                .any(|l| l.contains("docs/engine/EXTERNAL-PROVIDERS.md"))
         );
     }
 }

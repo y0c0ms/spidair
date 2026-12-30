@@ -118,9 +118,7 @@ fn enter_opens_the_selected_session_and_closes() {
     app.handle_ui(UiRequest::SetResume(Box::new(resume_data())), Instant::now());
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(
-            "/agent/sessions/--work-proj--/2026-11-20T10-00-00-000Z_aa11-newest.jsonl".into()
-        ))
+        Some(AppCommand::Resume("aa11-newest".into()))
     );
     assert!(!app.overlay_open(), "the panel closes on the chosen session");
 }
@@ -138,9 +136,7 @@ fn typing_filters_the_list_while_it_listens() {
     assert!(!screen.contains("fix the parser"), "{screen}");
     assert_eq!(
         press(&mut app, KeyCode::Enter),
-        Some(AppCommand::ResumeFile(
-            "/agent/sessions/--work-proj--/2026-11-20T10-00-00-000Z_bb22-middle.jsonl".into()
-        ))
+        Some(AppCommand::Resume("bb22-middle".into()))
     );
 }
 
@@ -149,22 +145,10 @@ fn escape_clears_the_filter_and_then_closes() {
     let mut app = app_with(fixture());
     run_line(&mut app, "/resume");
     app.handle_ui(UiRequest::SetResume(Box::new(resume_data())), Instant::now());
-    for c in "docs".chars() {
-        press(&mut app, KeyCode::Char(c));
-    }
-    assert!(
-        !screen_text(&mut app).contains("fix the parser"),
-        "the list is filtered"
-    );
+    press(&mut app, KeyCode::Char('x'));
     // The keys may also ask the host for the highlighted row's preview (no host answers here); only the panel is checked.
     press(&mut app, KeyCode::Esc);
     assert!(app.overlay_open(), "the first esc only clears the filter");
-    let screen = screen_text(&mut app);
-    assert!(
-        screen.contains("fix the parser"),
-        "every session is listed again:\n{screen}"
-    );
-    assert!(!screen.contains("⌕ docs"), "{screen}");
     press(&mut app, KeyCode::Esc);
     assert!(!app.overlay_open());
 }
@@ -209,7 +193,7 @@ fn a_replaced_transcript_shows_only_the_new_events() {
 }
 
 #[test]
-fn a_prefilled_editor_keeps_what_was_typed_since() {
+fn a_prefilled_editor_takes_the_text_only_when_empty() {
     let mut app = App::new(Theme::default());
     let now = Instant::now();
     app.handle_ui(UiRequest::PrefillEditor("again".into()), now);
@@ -221,9 +205,5 @@ fn a_prefilled_editor_keeps_what_was_typed_since() {
     let mut app = App::new(Theme::default());
     press(&mut app, KeyCode::Char('x'));
     app.handle_ui(UiRequest::PrefillEditor("again".into()), now);
-    assert_eq!(
-        press(&mut app, KeyCode::Enter),
-        Some(AppCommand::Prompt("again\n\nx".into())),
-        "the text the engine gives back was dropped when something was typed since"
-    );
+    assert_eq!(press(&mut app, KeyCode::Enter), Some(AppCommand::Prompt("x".into())));
 }

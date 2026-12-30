@@ -333,33 +333,6 @@ fn restore_loads_bundles_and_tools_of_a_resumed_session() {
     assert!(names(&reg.declared_tools(false)).contains(&"web_search".to_owned()));
 }
 
-/// A bundle can hold more tools than when the session loaded it: only the ones it had then come back.
-#[test]
-fn a_restored_bundle_loads_what_it_brought_in_then() {
-    let same = registry();
-    same.restore_bundle("web", &["web_search", "fetch_content", "one_that_is_gone"]);
-    assert_eq!(same.loaded_bundles(), ["web"]);
-    assert_eq!(same.loaded_tools(), ["web_search", "fetch_content"]);
-    let grown = registry();
-    grown.restore_bundle("web", &["web_search"]);
-    assert_eq!(grown.loaded_bundles(), Vec::<String>::new());
-    assert_eq!(grown.loaded_tools(), ["web_search"]);
-    let gone = registry();
-    gone.restore_bundle("no_such_bundle", &["web_search"]);
-    assert_eq!(
-        gone.loaded_tools(),
-        ["web_search"],
-        "its tools can be in another bundle now"
-    );
-}
-
-#[test]
-fn tools_are_restored_by_the_start_of_their_name() {
-    let reg = registry();
-    reg.restore_prefixed("web_");
-    assert_eq!(reg.loaded_tools(), ["web_search"]);
-}
-
 #[test]
 fn built_in_names_and_core_names_are_not_dormant_duplicates() {
     let dup = Fake::arc("read", "Another read.");
@@ -780,78 +753,4 @@ fn declare_while_an_unknown_bundle_changes_nothing() {
     let reg = Registry::new(core(), vec![web_bundle()], None);
     reg.declare_while("nope", Arc::new(|| true));
     assert!(!names(&reg.declared_tools(true)).contains(&"web_search".to_owned()));
-}
-
-/// Tools that came after the start leave no trace of it: the menu, the search and the order are those of a registry that had
-/// them from the beginning. A menu that is part of a request already does not change any more.
-#[test]
-fn tools_that_come_after_the_start_are_as_if_they_had_been_there() {
-    let echo = || Fake::arc("mcp__a__echo", "Echo of a.");
-    let login = || Fake::arc("mcp__spidair__login", "Sign in.");
-    let mcp = |tools| Bundle::standard("mcp", tools).expect("standard");
-    let at_once = Registry::new(
-        core(),
-        vec![subagent_bundle(), mcp(vec![echo(), login()]), web_bundle()],
-        None,
-    );
-
-    let reserved = Bundle::reserved("mcp").expect("standard");
-    let late = Registry::new(core(), vec![subagent_bundle(), reserved, web_bundle()], None);
-    late.restore(&["mcp"]);
-    late.declared_names(true);
-    assert!(late.set_tools("mcp", vec![login()]), "the first server");
-    assert!(late.set_tools("mcp", vec![echo(), login()]), "one more, in its place");
-    assert!(!late.set_tools("gone", vec![echo()]), "no such bundle");
-    at_once.restore(&["mcp"]);
-    let menu = |reg: &Registry| {
-        let tools = reg.declared_tools(true);
-        let defs: Vec<_> = tools.iter().map(|tool| tool.definition()).collect();
-        serde_json::to_string(&defs).expect("definitions")
-    };
-    assert_eq!(menu(&late), menu(&at_once));
-    assert_eq!(
-        late.declared_names(true),
-        names(&late.declared_tools(true)),
-        "the names of that list"
-    );
-    assert!(!late.set_tools("mcp", vec![login()]), "a request has the menu");
-    assert_eq!(menu(&late), menu(&at_once));
-}
-
-#[test]
-fn a_place_whose_tools_never_came_is_not_on_the_menu() {
-    let reserved = Bundle::reserved("mcp").expect("standard");
-    let reg = Registry::new(core(), vec![subagent_bundle(), reserved, web_bundle()], None);
-    assert_eq!(
-        reg.on_prompt("which mcp servers are there?"),
-        None,
-        "nothing to announce"
-    );
-    let menu = reg.declared_tools(true)[CORE_TOOLS.len() + 1].definition();
-    assert_eq!(menu.name, "enable_tools");
-    assert!(!menu.description.contains("mcp"), "{}", menu.description);
-    assert_eq!(
-        menu.parameters["properties"]["bundle"]["enum"],
-        json!(["subagent", "web"])
-    );
-}
-
-#[test]
-fn an_unlisted_bundle_is_on_no_menu_and_still_loads_by_its_words() {
-    let quiet = Bundle::unlisted(
-        "reminders",
-        &["remind me"],
-        vec![Fake::arc("reminders", "The reminders.")],
-    );
-    let reg = Registry::new(core(), vec![web_bundle(), quiet], None);
-    let menu = reg
-        .declared_tools(false)
-        .iter()
-        .map(|tool| tool.definition())
-        .find(|def| def.name == "enable_tools")
-        .expect("enable_tools");
-    let menu = serde_json::to_string(&menu).expect("json");
-    assert!(menu.contains("web") && !menu.contains("remind"), "{menu}");
-    reg.on_prompt("remind me to call").expect("a load");
-    assert_eq!(reg.loaded_bundles(), ["reminders"]);
 }

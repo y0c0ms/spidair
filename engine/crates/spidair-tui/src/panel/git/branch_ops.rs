@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 
 use super::menu::{Item, Menu};
-use super::{Choice, Confirm, GitView, Row, act};
+use super::{Choice, Confirm, GitView, Row, act, branches};
 use crate::panel::side::ViewRequest;
 
 /// The picker on the header's branch name: the text the filter row holds (`/` is not needed; typing filters).
@@ -48,18 +48,18 @@ pub(super) enum Action {
     Merge(String),
     /// Rebase the current branch onto the branch (confirmed).
     Rebase(String),
-    /// Push the branch to its remote (confirmed: it writes to the remote).
+    /// Push the branch to the first remote, with its upstream (confirmed: it writes to the remote).
     Push(String),
     /// Rename the branch: the name prompt opens with the old name.
     Rename(String),
     /// Delete the branch (confirmed).
     Delete(String),
-    /// Apply a stash (named by its commit) and keep it.
+    /// Apply a stash and keep it.
     Apply(String),
     /// Apply a stash and drop it.
     Pop(String),
-    /// Drop a stash (confirmed): the reference the question names, and the stash's commit.
-    Drop(String, String),
+    /// Drop a stash (confirmed).
+    Drop(String),
     /// Check out a commit with no branch (the working tree must be clean).
     Detach(String),
     /// Create a branch at a commit: the name prompt opens.
@@ -115,11 +115,10 @@ impl GitView {
 
     /// Asks the app to open the compare view of `branch` with the checked-out branch.
     pub(super) fn compare_request(&mut self, branch: String) -> bool {
-        let Some(status) = self.status.as_ref() else {
+        let Some(current) = self.status.as_ref().map(|status| status.branch.clone()) else {
             return false;
         };
-        let (repo, current) = (status.repo.clone(), status.branch.clone());
-        self.request = Some(ViewRequest::OpenCompare { repo, branch, current });
+        self.request = Some(ViewRequest::OpenCompare { branch, current });
         true
     }
 
@@ -151,11 +150,11 @@ impl GitView {
         let Some(stash) = self.stashes.get(index) else {
             return false;
         };
-        let hash = stash.hash.clone();
+        let reference = stash.reference.clone();
         let items = vec![
-            item('a', "apply", Action::Apply(hash.clone())),
-            item('p', "pop", Action::Pop(hash.clone())),
-            item('d', "drop", Action::Drop(stash.reference.clone(), hash)),
+            item('a', "apply", Action::Apply(reference.clone())),
+            item('p', "pop", Action::Pop(reference.clone())),
+            item('d', "drop", Action::Drop(reference)),
         ];
         self.menu = Some(Menu::new(items, at));
         true
@@ -199,21 +198,10 @@ impl GitView {
                 let remote = self
                     .branches
                     .as_ref()
-                    .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&name));
-                let set_upstream = !self.branches.as_ref().is_some_and(|all| {
-                    all.local
-                        .iter()
-                        .any(|local| local.name == name && local.upstream_remote.is_some())
-                });
+                    .and_then(branches::Branches::first_remote)
+                    .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
                 let question = format!("push {name} to {remote}");
-                self.ask(
-                    question,
-                    act::Act::PushBranch {
-                        remote,
-                        branch: name,
-                        set_upstream,
-                    },
-                )
+                self.ask(question, act::Act::PushBranch { remote, branch: name })
             }
             Action::Rename(name) => {
                 self.prompt = Some(Prompt {
@@ -226,11 +214,11 @@ impl GitView {
                 let question = format!("delete the branch {name}");
                 self.ask(question, act::Act::Delete(name))
             }
-            Action::Apply(hash) => self.start(Some(act::Act::StashApply(hash))),
-            Action::Pop(hash) => self.start(Some(act::Act::StashPop(hash))),
-            Action::Drop(reference, hash) => {
+            Action::Apply(reference) => self.start(Some(act::Act::StashApply(reference))),
+            Action::Pop(reference) => self.start(Some(act::Act::StashPop(reference))),
+            Action::Drop(reference) => {
                 let question = format!("drop {reference}");
-                self.ask(question, act::Act::StashDrop(hash))
+                self.ask(question, act::Act::StashDrop(reference))
             }
             Action::Detach(hash) => {
                 if self.dirty() {
@@ -308,10 +296,6 @@ impl GitView {
     /// `B` or a click on the header's branch name: the branch picker opens, with every branch and a new-branch row.
     pub(super) fn open_picker(&mut self) -> bool {
         self.menu = None;
-        self.keep_rows_cursor();
-        // The picker is a list of the changes' body: what has the keys is what is drawn.
-        self.set_graph_focus(false);
-        self.message_focus = false;
         self.picker = Some(Picker::default());
         self.cursor = 0;
         self.follow = true;
@@ -339,42 +323,36 @@ impl GitView {
         rows
     }
 
-    /// `enter` or a double click on a picker row: the new-branch name is asked, or the branch is checked out.
-    pub(super) fn pick(&mut self) -> bool {
-        match self.current() {
-            Some(Row::NewBranch) => {
-                let text = self.picker.take().map(|picker| picker.filter).unwrap_or_default();
-                self.prompt = Some(Prompt {
-                    text,
-                    naming: Naming::New,
-                });
-                true
-            }
-            Some(Row::Pick(index)) => {
-                let name = self.branch_name(index);
-                self.picker = None;
-                name.is_none_or(|name| self.checkout(name))
-            }
-            _ => true,
-        }
-    }
-
     /// A key while the picker is open: typing filters (the cursor goes to the first branch), `enter` checks out the
     /// branch under the cursor or opens the new-branch prompt, `esc` closes it.
     pub(super) fn picker_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc => {
                 self.picker = None;
-                // Over the branch overlay the list goes back to its first row; over the changes, to where it was.
-                if self.branches_focus {
-                    self.cursor = 0;
-                    self.follow = true;
-                } else {
-                    self.back_to_rows();
-                }
+                self.cursor = 0;
+                self.follow = true;
                 true
             }
-            KeyCode::Enter => self.pick(),
+            KeyCode::Enter => match self.current() {
+                Some(Row::NewBranch) => {
+                    let text = self.picker.take().map(|picker| picker.filter).unwrap_or_default();
+                    self.prompt = Some(Prompt {
+                        text,
+                        naming: Naming::New,
+                    });
+                    true
+                }
+                Some(Row::Pick(index)) => {
+                    let name = self
+                        .branches
+                        .as_ref()
+                        .and_then(|all| all.local.get(index))
+                        .map(|branch| branch.name.clone());
+                    self.picker = None;
+                    name.is_none_or(|name| self.checkout(name))
+                }
+                _ => true,
+            },
             KeyCode::Up => self.move_cursor(false),
             KeyCode::Down => self.move_cursor(true),
             KeyCode::Backspace => {
@@ -396,7 +374,7 @@ impl GitView {
     }
 
     /// Puts the cursor on the first branch of the picker, or on the new-branch row when no branch matches.
-    pub(super) fn first_pick(&mut self) {
+    fn first_pick(&mut self) {
         self.cursor = self
             .rows()
             .iter()
@@ -440,7 +418,7 @@ impl GitView {
             return true;
         }
         if self.running.is_some() {
-            return self.say_busy();
+            return true;
         }
         let write = match prompt.naming {
             Naming::New => act::Act::CreateBranch(name),

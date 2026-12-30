@@ -109,7 +109,7 @@ impl Harness {
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let output = pair.master.try_clone_reader().unwrap();
         let (pump_screen, pump_input) = (Arc::clone(&screen), Arc::clone(&input));
-        thread::spawn(move || pump(crate::interactive_pty::whole_frames(output), &pump_screen, &pump_input));
+        thread::spawn(move || pump(output, &pump_screen, &pump_input));
         Term {
             child,
             input,
@@ -132,28 +132,6 @@ impl Term {
     fn screen(&self) -> String {
         let parser = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
         parser.screen().contents()
-    }
-
-    /// Waits until the bottom border of the prompt frame is in the last three rows and spans all `cols` columns. Only
-    /// a redraw at this size draws that: a resized screen keeps its old cells from the top left.
-    fn wait_for_prompt_frame(&self, cols: u16, rows: u16) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let drawn = bottom_border_spans(
-                self.screen.lock().unwrap_or_else(PoisonError::into_inner).screen(),
-                cols,
-                rows,
-            );
-            if drawn {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no prompt frame for {cols}x{rows}:\n{}",
-                self.screen()
-            );
-            thread::sleep(POLL);
-        }
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -238,14 +216,6 @@ impl Term {
             .screen_mut()
             .set_size(NonZeroU16::new(rows).unwrap(), NonZeroU16::new(cols).unwrap());
     }
-}
-
-/// Whether a row of the last three is the prompt frame's bottom border, `cols` columns wide.
-fn bottom_border_spans(screen: &vt100::Screen, cols: u16, rows: u16) -> bool {
-    screen
-        .rows(0, cols)
-        .skip(usize::from(rows - 3))
-        .any(|row| row.starts_with('╰') && row.ends_with('╯') && row.chars().count() == usize::from(cols))
 }
 
 impl Drop for Term {
@@ -391,11 +361,8 @@ fn esc_during_a_stream_aborts_it_and_the_app_takes_another_prompt() {
     term.wait_settled(Duration::from_millis(500));
     let before = term.screen();
     thread::sleep(Duration::from_millis(800));
-    assert_eq!(term.screen(), before, "the reply kept streaming after Esc");
-    // The first Ctrl+C while idle only says that a second one quits.
-    term.send(b"\x03");
-    term.wait_for("ctrl+c again to quit");
-    term.assert_alive("after the abort and one Ctrl+C");
+    assert_eq!(term.screen(), before, "the reply kept streaming after Ctrl+C");
+    term.assert_alive("after the abort");
     // A new prompt runs as a new request.
     term.type_line("again");
     term.wait_for("Second answer after the abort.");
@@ -423,7 +390,7 @@ fn a_resize_keeps_the_app_alive_and_redraws_it() {
         term.resize(cols, rows);
         thread::sleep(Duration::from_millis(200));
         term.assert_alive(&format!("after a resize to {cols}x{rows}"));
-        term.wait_for_prompt_frame(cols, rows);
+        term.wait_for(MODEL);
     }
     term.type_line("after resizing");
     term.wait_for("Still answering after the resize.");
@@ -500,7 +467,7 @@ fn model_command_completes_and_switches_the_next_request_to_the_new_model() {
     // The footer shows the model in use now. The prompt frame's model segment is the model id alone (Node's frame; the
     // provider is in the "Model: provider/model" notice above).
     term.wait_settled(Duration::from_millis(100));
-    let footer = format!("{ALT_MODEL} \u{F0142}");
+    let footer = format!("{ALT_MODEL} ›");
     assert!(
         footer_rows(&term.screen()).contains(&footer),
         "footer does not show {footer:?}:\n{}",
@@ -595,7 +562,7 @@ fn ask_user_question_escape_tells_the_model_the_user_declined() {
 }
 
 #[test]
-fn thinking_command_asks_before_a_change_that_rereads_the_prompt_and_switch_now_applies_it() {
+fn thinking_command_changes_the_thinking_budget_of_the_next_request() {
     let h = Harness::new(vec![
         Reply::Text("First answer, at the default level.".into()),
         Reply::Text("Second answer, at low.".into()),
@@ -605,18 +572,13 @@ fn thinking_command_asks_before_a_change_that_rereads_the_prompt_and_switch_now_
     term.type_line("first");
     term.wait_for("First answer, at the default level.");
     term.type_line("/thinking low");
-    // The model has no cache-safe switch and its request effort is fixed by the first request: the change is put first.
-    term.wait_for("Switch now");
-    term.send(ENTER);
-    term.wait_for("Thinking level: low. It applies from your next request.");
+    term.wait_for("Thinking level: low");
     // The footer shows the level next to the model.
     assert!(term.screen().contains("◔ low"), "footer:\n{}", term.screen());
-    // The change re-reads the cached prompt, so the mock is told of the bust before the request that makes it.
-    h.mock.expect_bust("the thinking level changed");
     term.type_line("second");
     term.wait_for("Second answer, at low.");
     let requests = wait_for_requests(&h.mock, 2);
-    // Medium is the default (budget 8192), low is 2048: the request after the switch sends low, and no text directive.
+    // Medium is the default (budget 8192); low is 2048 (the provider's budgets).
     assert_eq!(
         thinking_of(&requests[0]),
         json!({"type": "enabled", "budget_tokens": 8192, "display": "summarized"})
@@ -625,37 +587,7 @@ fn thinking_command_asks_before_a_change_that_rereads_the_prompt_and_switch_now_
         thinking_of(&requests[1]),
         json!({"type": "enabled", "budget_tokens": 2048, "display": "summarized"})
     );
-    assert!(
-        !requests[1]["messages"].to_string().contains("[reasoning effort"),
-        "the level is in the request, not in the text"
-    );
     term.assert_alive("after the level change");
-}
-
-#[test]
-fn thinking_command_keep_the_current_level_sends_nothing_and_keeps_the_footer() {
-    let h = Harness::new(vec![
-        Reply::Text("First answer, at the default level.".into()),
-        Reply::Text("Second answer, at the default level.".into()),
-    ]);
-    let term = h.spawn();
-    term.wait_for(MODEL);
-    term.type_line("first");
-    term.wait_for("First answer, at the default level.");
-    term.type_line("/thinking low");
-    term.wait_for("Switch now");
-    term.send(b"\x1b[B");
-    term.send(b"\x1b[B");
-    term.send(ENTER);
-    term.wait_for("Thinking level: medium (kept)");
-    assert!(!term.screen().contains("◔ low"), "footer:\n{}", term.screen());
-    term.type_line("second");
-    term.wait_for("Second answer, at the default level.");
-    let requests = wait_for_requests(&h.mock, 2);
-    assert_eq!(
-        thinking_of(&requests[1]),
-        json!({"type": "enabled", "budget_tokens": 8192, "display": "summarized"})
-    );
 }
 
 #[test]

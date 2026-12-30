@@ -6,8 +6,7 @@ use std::thread;
 
 use spidair_agent::{Agent, AgentConfig};
 use spidair_types::{
-    AssistantAccumulator, AssistantEvent, CancelToken, Message, Model, Provider, StopReason, StreamRequest,
-    ThinkingLevel, UserMessage,
+    AssistantAccumulator, AssistantEvent, CancelToken, Message, Model, Provider, StopReason, StreamRequest, UserMessage,
 };
 use tokio::sync::mpsc;
 
@@ -60,20 +59,6 @@ fn last_text(agent: &Agent) -> String {
         Some(Message::Assistant(a)) => a.text(),
         other => panic!("no assistant reply: {other:?}"),
     }
-}
-
-#[test]
-fn a_change_of_model_clears_the_fixed_request_effort_and_the_same_pair_keeps_it() {
-    let agent = Agent::new(AgentConfig::new(Arc::new(Named("old")), model("m1")));
-    agent.set_request_thinking(Some(ThinkingLevel::High));
-    agent.set_selection(Arc::new(Named("old")), model("m1"));
-    assert_eq!(
-        agent.request_thinking(),
-        Some(ThinkingLevel::High),
-        "the same provider and model keep it"
-    );
-    agent.set_selection(Arc::new(Named("new")), model("m2"));
-    assert_eq!(agent.request_thinking(), None, "another model fixes its own effort");
 }
 
 #[tokio::test]

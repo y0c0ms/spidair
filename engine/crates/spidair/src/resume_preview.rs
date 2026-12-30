@@ -79,7 +79,7 @@ pub(crate) fn read_session(path: &Path) -> Result<PreviewBody, String> {
 /// counts its messages.
 pub(crate) fn read_sesync(path: &Path, tool: &str) -> Result<PreviewBody, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let imported = spidair_sesync::convert::convert_session(tool, &text, path)?;
+    let imported = spidair_sesync::convert::convert(tool, &text)?;
     let mut tail = Tail::default();
     for line in imported.body.as_bytes().rsplit(|b| *b == b'\n') {
         tail.line(line);
@@ -181,8 +181,7 @@ fn text_of(content: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    // The files the engine put behind the first prompt are not what was said.
-    collapse(&spidair_compact::without_brief(&raw))
+    collapse(&raw)
 }
 
 /// What a tool call was called with: its command or path, else the first string argument.
@@ -293,12 +292,6 @@ mod tests {
         assert_eq!(body.created, "2026-11-20 10:00");
         assert!(!body.updated.is_empty(), "the file's last change");
         assert_eq!(body.messages, None, "the row's own count stands for this store");
-    }
-
-    #[test]
-    fn the_files_sent_with_a_message_are_not_in_its_preview() {
-        let content = serde_json::json!([{"type": "text", "text": "fix the pool\n\n<workspace>\nREADME.md: hello\n</workspace>"}]);
-        assert_eq!(text_of(&content).as_deref(), Some("fix the pool"));
     }
 
     #[test]

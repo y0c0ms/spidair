@@ -4,31 +4,27 @@
 //! Models with `supportsMidConvoToolChanges` (and `supportsMidConvoSystemMessages`) get native mid-conversation tool
 //! changes: the request's `tools` array never grows, a tool loaded later travels as a `tool_addition` block (see
 //! [`crate::native_tools`]).
-//! Models with `supportsMidConvoEffort` (Pi's `effortMessages`) send adaptive thinking with `block_binding`, a constant
-//! top-level `output_config.effort` of `low`, and a directive-only system turn (`content: []`, `output_config.effort`) before
-//! each assistant turn with the effort it was produced at and at the end with the active effort (see [`effort_messages`]).
-//! Not ported (yet): message threads and server-side fallbacks.
+//! Not ported (yet): message threads, server-side fallbacks and effort messages (models with `supportsMidConvoEffort`
+//! get adaptive thinking with a fixed effort instead).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use reqwest::Client;
 use serde_json::{Map, Value, json};
 use spidair_types::{
-    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Message, Provider, StopReason, StreamRequest,
-    ThinkingLevel, ToolCall, ToolResultMessage, Usage,
+    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Provider, StopReason, StreamRequest, ThinkingLevel,
+    ToolCall, ToolResultMessage, Usage,
 };
 use tokio::sync::mpsc;
 
 use crate::Auth;
-use crate::cache::{Control, long_retention_for};
+use crate::cache::Control;
 use crate::convert::{
-    MIN_ANSWER_TOKENS, Prepared, Source, clamp_level, clamp_to_context, compat_bool, kept_blocks, mapped_level,
-    output_limit, parse_arguments, safe_id, system_text, thinking_budget, transform_marked,
+    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, parse_arguments, safe_id,
+    system_text, thinking_budget, transform_marked,
 };
 use crate::http::{Cx, Handler, HttpRequest, OnReject};
 use crate::native_tools::ToolChanges;
-use crate::refusal::{Origin, Origins};
 use crate::sse::SseEvent;
 use crate::strict_limit::{is_strict_limit_rejection, mark_strict_limited, strict_limited};
 use crate::tools_wire::{INLINE_TOOLS_BETA, Insert, StrictOpts, ToolOpts, declare_tools, native_tool_changes};
@@ -59,8 +55,6 @@ const CLAUDE_CODE_TOOLS: [&str; 17] = [
 ];
 /// Placeholder for images in error tool results (Anthropic rejects them there).
 const ERROR_IMAGE_PLACEHOLDER: &str = "(image attached after the tool results)";
-/// The content of an error tool result that has no text (Anthropic refuses an empty one).
-const NO_ERROR_TEXT: &str = "(no tool output)";
 /// The Anthropic Messages provider.
 pub(crate) struct Anthropic {
     pub(crate) client: Client,
@@ -100,7 +94,7 @@ impl Provider for Anthropic {
             http.bearer = bearer;
             (http, handler)
         });
-        crate::http::start(&self.client, built, req.model, req.longest_wait, cancel)
+        crate::http::start(&self.client, built, req.model, cancel)
     }
 }
 
@@ -166,7 +160,7 @@ fn build(
     let (secret, bearer) = auth.parts();
     let secret = secret.as_str();
     let oauth = bearer || secret.contains("sk-ant-oat");
-    let long = long_retention_for(model, long_cache);
+    let long = long_cache && compat_bool(model, "supportsLongCacheRetention").unwrap_or(true);
     let opts = Opts {
         oauth,
         cache: Some(if long {
@@ -181,7 +175,7 @@ fn build(
         supported: compat_bool(model, "supportsStrictTools").unwrap_or(false),
         disable_preferred,
     };
-    let (prepared, marks, sources) = transform_marked(req, &normalize_id);
+    let (prepared, marks) = transform_marked(req, &normalize_id);
     let native = native_tool_changes(model) && !req.tools.is_empty();
     let tool_opts = ToolOpts {
         oauth,
@@ -197,15 +191,10 @@ fn build(
     let has_preferred = converted.has_preferred;
     let mut body = Map::new();
     body.insert("model".into(), json!(model.id));
-    let (wire, origins) = messages(
-        req,
-        &prepared,
-        &sources,
-        &opts,
-        &converted.inserts,
-        effort_messages(req).map(|level| (req, level)),
+    body.insert(
+        "messages".into(),
+        Value::Array(messages(&prepared, &opts, &converted.inserts)),
     );
-    body.insert("messages".into(), Value::Array(wire));
     body.insert("stream".into(), json!(true));
     if let Some(system) = system(&system_text(req), &opts) {
         body.insert("system".into(), system);
@@ -213,7 +202,7 @@ fn build(
     if let Some(defs) = converted.tools {
         body.insert("tools".into(), defs);
     }
-    let budget_thinking = thinking(req, &mut body)?;
+    let budget_thinking = thinking(req, &mut body);
     let mut betas = Vec::new();
     if oauth {
         betas.extend(["claude-code-20250219", "oauth-2025-04-20"]);
@@ -227,14 +216,10 @@ fn build(
     if native {
         betas.push(INLINE_TOOLS_BETA);
     }
-    if compat_bool(model, "supportsMidConvoEffort") == Some(true) {
-        betas.extend([MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA]);
-    }
     let mut body = Value::Object(body);
     let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
     let mut http = request(req, &opts, &betas.join(","), secret, &body)?;
     http.cache = Some(ticket);
-    http.origins = origins;
     Ok((http, Stream::new(oauth, converted.names), has_preferred))
 }
 
@@ -269,7 +254,6 @@ fn request(
             session,
         ));
     }
-    headers.extend(crate::opencode_headers(model, req));
     if !betas.is_empty() {
         headers.push(("anthropic-beta", betas));
     }
@@ -331,40 +315,30 @@ fn claude_code_names_in_prompt(text: &str) -> String {
     out
 }
 
-/// Sets `max_tokens`, `thinking`, `output_config` and `temperature`; `Ok(true)` for budget thinking (which needs the
+/// Sets `max_tokens`, `thinking`, `output_config` and `temperature`; true for budget thinking (which needs the
 /// interleaved thinking beta).
-fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> spidair_types::Result<bool> {
+fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
     let model = &req.model;
-    let base = output_limit(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens))?;
+    let base = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens));
     body.insert("max_tokens".into(), json!(base));
     let level = clamp_level(model, req.thinking);
-    let mid_convo = compat_bool(model, "supportsMidConvoEffort") == Some(true);
-    let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true) || mid_convo;
+    let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true)
+        || compat_bool(model, "supportsMidConvoEffort") == Some(true);
     if level == ThinkingLevel::Off {
         if model.reasoning && mapped_level(model, ThinkingLevel::Off) != Some(None) {
             body.insert("thinking".into(), json!({"type": "disabled"}));
         }
-        let temperature_ok = compat_bool(model, "supportsTemperature").unwrap_or(true) && !mid_convo;
+        let temperature_ok = compat_bool(model, "supportsTemperature").unwrap_or(true)
+            && compat_bool(model, "supportsMidConvoEffort") != Some(true);
         if let Some(t) = req.temperature.filter(|_| temperature_ok) {
             body.insert("temperature".into(), json!(t));
         }
-        return Ok(false);
-    }
-    if mid_convo {
-        // Pi's effort messages: each reply's effort comes from its marker (see `messages`). The top-level effort is constant
-        // (`low`), because organizations can cap effort and reject a request with a higher one; it is part of the cached
-        // prefix, so it never changes.
-        body.insert(
-            "thinking".into(),
-            json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
-        );
-        body.insert("output_config".into(), json!({"effort": "low"}));
-        return Ok(false);
+        return false;
     }
     if adaptive {
         body.insert("thinking".into(), json!({"type": "adaptive", "display": "summarized"}));
         body.insert("output_config".into(), json!({"effort": effort(req, level)}));
-        return Ok(false);
+        return false;
     }
     let mut budget = thinking_budget(level);
     let max = (base + budget).min(model.max_tokens);
@@ -378,53 +352,18 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> spidair_types
     if max <= budget {
         // The API takes `budget_tokens` below `max_tokens`: an output limit this small has no room for thinking, so the
         // request goes without it (`max_tokens` stays the base limit).
-        return Ok(false);
+        return false;
     }
     body.insert("max_tokens".into(), json!(max));
     body.insert(
         "thinking".into(),
         json!({"type": "enabled", "budget_tokens": budget, "display": "summarized"}),
     );
-    Ok(true)
+    true
 }
-
-/// The beta of Pi's `mid-conversation-output-config` (the effort markers): sent with every request of a model that takes
-/// mid-conversation effort, and the wire rejects the markers without it.
-const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
-/// The beta of `thinking.block_binding` (`drop_block`), sent with the same models.
-const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 /// The smallest `budget_tokens` the API takes for budget thinking.
 const MIN_THINKING_BUDGET: u64 = 1024;
-
-/// The effort of a request under Pi's effort messages: the level it sends when the model takes mid-conversation effort
-/// (`supportsMidConvoEffort`) and thinking is on. `None` otherwise: with thinking off there are no markers (Pi's
-/// `effortMessages`), and the other models keep their own effort.
-fn effort_messages(req: &StreamRequest) -> Option<ThinkingLevel> {
-    if compat_bool(&req.model, "supportsMidConvoEffort") != Some(true) {
-        return None;
-    }
-    let level = clamp_level(&req.model, req.thinking);
-    (level != ThinkingLevel::Off).then_some(level)
-}
-
-/// The effort an assistant turn was produced at, as its directive marker names it (Pi's `assistantLevels`): the turn's own
-/// provider and API, with thinking on. A turn without a level (or with thinking off) has no marker.
-fn recorded_effort(req: &StreamRequest, a: &AssistantMessage) -> Option<ThinkingLevel> {
-    if a.api != "anthropic-messages" || a.provider != req.model.provider {
-        return None;
-    }
-    a.thinking_level
-        .as_deref()?
-        .parse::<ThinkingLevel>()
-        .ok()
-        .filter(|level| *level != ThinkingLevel::Off)
-}
-
-/// The directive-only system turn that sets the effort of the reply after it (Pi's `insertThinkingLevelMessages`).
-fn effort_marker(req: &StreamRequest, level: ThinkingLevel) -> Value {
-    json!({"role": "system", "content": [], "output_config": {"effort": effort(req, level)}})
-}
 
 /// Pi's `mapThinkingLevelToEffort`.
 fn effort(req: &StreamRequest, level: ThinkingLevel) -> String {
@@ -443,36 +382,21 @@ fn image(data: &str, mime: &str) -> Value {
     json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
 }
 
-/// The user's blocks as the API takes them, each with its index in `blocks`.
-fn user_blocks(blocks: &[ContentBlock]) -> Vec<(Value, usize)> {
+fn user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
     blocks
         .iter()
-        .enumerate()
-        .filter_map(|(index, b)| match b {
-            ContentBlock::Text(t) if !t.text.trim().is_empty() => {
-                Some((json!({"type": "text", "text": t.text}), index))
-            }
-            ContentBlock::Image(i) => Some((image(&i.data, &i.mime_type), index)),
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) if !t.text.trim().is_empty() => Some(json!({"type": "text", "text": t.text})),
+            ContentBlock::Image(i) => Some(image(&i.data, &i.mime_type)),
             _ => None,
         })
         .collect()
 }
 
 /// The messages as the API takes them; the tool changes in `inserts` go in as mid-conversation system messages, each after
-/// the last message its anchored turn sent (see [`place`]). With each message, the origin of each of its elements (see
-/// [`Origin`]); `sources[i]` is the request message prepared message `i` was made from.
-fn messages(
-    req: &StreamRequest,
-    msgs: &[Prepared],
-    sources: &[Source],
-    opts: &Opts,
-    inserts: &[Insert],
-    efforts: Option<(&StreamRequest, ThinkingLevel)>,
-) -> (Vec<Value>, Origins) {
+/// the last message its anchored turn sent (see [`place`]).
+fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut out_origins: Origins = Vec::new();
-    // The effort of each assistant turn of `out` that has an effort marker, by its index in `out`.
-    let mut turn_efforts: HashMap<usize, ThinkingLevel> = HashMap::new();
     // Where each prepared message's output ends in `out` (`None` when it sends nothing).
     let mut ends: Vec<Option<usize>> = vec![None; msgs.len()];
     let mut i = 0;
@@ -482,36 +406,18 @@ fn messages(
                 let text = blocks.first().and_then(ContentBlock::as_text).unwrap_or_default();
                 if !text.trim().is_empty() {
                     out.push(json!({"role": "user", "content": text}));
-                    out_origins.push(vec![
-                        sources[i]
-                            .block(0)
-                            .map(|(message, block)| Origin::Block { message, block }),
-                    ]);
                     ends[i] = Some(out.len());
                 }
             }
             Prepared::User(blocks, false) => {
-                let (content, origins): (Vec<Value>, Vec<Option<Origin>>) = user_blocks(blocks)
-                    .into_iter()
-                    .map(|(value, block)| {
-                        let origin = sources[i].block(block);
-                        (value, origin.map(|(message, block)| Origin::Block { message, block }))
-                    })
-                    .unzip();
+                let content = user_blocks(blocks);
                 if !content.is_empty() {
                     out.push(json!({"role": "user", "content": content}));
-                    out_origins.push(origins);
                     ends[i] = Some(out.len());
                 }
             }
             Prepared::Assistant(a) => {
-                if let Some((message, from_blocks)) = assistant(a, opts) {
-                    turn_efforts.extend(
-                        efforts
-                            .and_then(|(req, _)| recorded_effort(req, a))
-                            .map(|level| (out.len(), level)),
-                    );
-                    out_origins.push(assistant_origins(req, sources[i].message, &from_blocks));
+                if let Some(message) = assistant(a, opts) {
                     out.push(message);
                     ends[i] = Some(out.len());
                 }
@@ -524,9 +430,7 @@ fn messages(
                         _ => None,
                     })
                     .collect();
-                let (value, origins) = tool_results(&results, &sources[i..i + results.len()]);
-                out.push(value);
-                out_origins.push(origins);
+                out.push(tool_results(&results));
                 for end in &mut ends[i..i + results.len()] {
                     *end = Some(out.len());
                 }
@@ -536,69 +440,22 @@ fn messages(
         }
         i += 1;
     }
+    let mut result = Vec::with_capacity(out.len() + inserts.len());
     let user_turns: Vec<bool> = out.iter().map(|m| m["role"] == "user").collect();
     let groups = place(msgs, &ends, &user_turns, inserts);
-    let (mut result, mut result_origins) = with_inserts(out, &mut out_origins, groups, efforts, &turn_efforts);
-    if let Some((req, active)) = efforts {
-        result.push(effort_marker(req, active));
-        result_origins.push(Vec::new());
+    let mut rest = out.into_iter();
+    for group in groups {
+        for insert in group {
+            push_insert(&mut result, insert.message());
+        }
+        if let Some(message) = rest.next() {
+            result.push(message);
+        }
     }
     if let Some(cc) = &opts.cache {
         mark_last(&mut result, cc);
     }
-    (result, result_origins)
-}
-
-/// The origins of an assistant turn's elements: element `j` of its prepared content is block `kept[j]` of the request's
-/// message, the blocks the request keeps (see [`kept_blocks`]).
-fn assistant_origins(req: &StreamRequest, message: Option<usize>, from_blocks: &[usize]) -> Vec<Option<Origin>> {
-    let original = message.and_then(|message| match req.messages.get(message)? {
-        Message::Assistant(original) => Some((message, kept_blocks(original, &req.model))),
-        _ => None,
-    });
-    from_blocks
-        .iter()
-        .map(|&j| {
-            let (message, kept) = original.as_ref()?;
-            kept.get(j).map(|&block| Origin::Block {
-                message: *message,
-                block,
-            })
-        })
-        .collect()
-}
-
-/// The messages in their wire order: each group of tool changes before the message at its point, the effort marker of a turn
-/// before that turn (after the changes), with each message's origins.
-fn with_inserts(
-    out: Vec<Value>,
-    out_origins: &mut [Vec<Option<Origin>>],
-    groups: Vec<Vec<&Insert>>,
-    efforts: Option<(&StreamRequest, ThinkingLevel)>,
-    turn_efforts: &HashMap<usize, ThinkingLevel>,
-) -> (Vec<Value>, Origins) {
-    let mut result = Vec::with_capacity(out.len());
-    let mut result_origins: Origins = Vec::with_capacity(out.len());
-    let mut rest = out.into_iter().enumerate();
-    for group in groups {
-        for insert in group {
-            let before = result.len();
-            push_insert(&mut result, insert.message());
-            result_origins.extend((before..result.len()).map(|_| Vec::new()));
-        }
-        if let Some((index, message)) = rest.next() {
-            // The marker goes after the tool changes of its point and before the turn it sets the effort of.
-            if let Some((req, _)) = efforts
-                && let Some(level) = turn_efforts.get(&index)
-            {
-                result.push(effort_marker(req, *level));
-                result_origins.push(Vec::new());
-            }
-            result.push(message);
-            result_origins.push(std::mem::take(&mut out_origins[index]));
-        }
-    }
-    (result, result_origins)
+    result
 }
 
 /// Where each tool change goes: the group of changes at each point of the wire, group `g` being the point before wire
@@ -658,16 +515,13 @@ fn push_insert(out: &mut Vec<Value>, system: Value) {
     }
 }
 
-/// Consecutive tool results as one user message; images of error results follow all results. With each element, its origin:
-/// a result is the request message `req_msgs` gives it (its output is the result); the images after the results have none.
-fn tool_results(results: &[&ToolResultMessage], sources: &[Source]) -> (Value, Vec<Option<Origin>>) {
+/// Consecutive tool results as one user message; images of error results follow all results.
+fn tool_results(results: &[&ToolResultMessage]) -> Value {
     let mut content = Vec::new();
-    let mut origins = Vec::new();
     let mut after = Vec::new();
-    for (r, source) in results.iter().zip(sources) {
+    for r in results {
         let has_images = r.content.iter().any(|b| matches!(b, ContentBlock::Image(_)));
-        let split = r.is_error && has_images;
-        let blocks = if split {
+        let blocks = if r.is_error && has_images {
             split_error_images(r, &mut after)
         } else {
             r.content.clone()
@@ -675,33 +529,12 @@ fn tool_results(results: &[&ToolResultMessage], sources: &[Source]) -> (Value, V
         content.push(json!({
             "type": "tool_result",
             "tool_use_id": r.tool_call_id,
-            "content": result_content(&blocks, r.is_error),
+            "content": result_content(&blocks),
             "is_error": r.is_error,
         }));
-        let nested = if split { Vec::new() } else { nested_blocks(&r.content) };
-        origins.push(source.message.map(|message| Origin::Result { message, nested }));
     }
-    origins.extend(std::iter::repeat_n(None, after.len()));
     content.extend(after);
-    (json!({"role": "user", "content": content}), origins)
-}
-
-/// The block of a tool result each element of its nested content came from (see [`result_content`]): `None` for the
-/// placeholder text the body adds. Empty when the output is one string, which has no nested element.
-fn nested_blocks(blocks: &[ContentBlock]) -> Vec<Option<usize>> {
-    if !blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
-        return Vec::new();
-    }
-    let mut out: Vec<Option<usize>> = blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| sent_beside_images(b))
-        .map(|(index, _)| Some(index))
-        .collect();
-    if !blocks.iter().any(has_text) {
-        out.insert(0, None);
-    }
-    out
+    json!({"role": "user", "content": content})
 }
 
 /// Pi's `splitErrorToolResultImages`: the result's images become a placeholder; a caption and the images go to
@@ -726,49 +559,28 @@ fn split_error_images(r: &ToolResultMessage, after: &mut Vec<Value>) -> Vec<Cont
     blocks
 }
 
-/// Whether `block` is a text the API takes as a block: it refuses one that is empty or only whitespace.
-fn has_text(block: &ContentBlock) -> bool {
-    block.as_text().is_some_and(|text| !text.trim().is_empty())
-}
-
-/// Whether a block of a result with images is sent: an image, or a text that says something.
-fn sent_beside_images(block: &ContentBlock) -> bool {
-    has_text(block) || matches!(block, ContentBlock::Image(_))
-}
-
-/// Pi's `convertContentBlocks`: text only as one string, else blocks (with a text block first if none). Two results the API
-/// refuses are sent in a form it takes: an error with no text (`content cannot be empty if is_error is true`) says so, and
-/// an empty text beside an image is left out.
-fn result_content(blocks: &[ContentBlock], is_error: bool) -> Value {
+/// Pi's `convertContentBlocks`: text only as one string, else blocks (with a text block first if none).
+fn result_content(blocks: &[ContentBlock]) -> Value {
     if !blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
-        let text = spidair_types::blocks_text(blocks);
-        return if is_error && text.trim().is_empty() {
-            json!(NO_ERROR_TEXT)
-        } else {
-            json!(text)
-        };
+        return json!(spidair_types::blocks_text(blocks));
     }
     let mut out: Vec<Value> = blocks
         .iter()
-        .filter(|b| sent_beside_images(b))
         .filter_map(|b| match b {
             ContentBlock::Text(t) => Some(json!({"type": "text", "text": t.text})),
             ContentBlock::Image(i) => Some(image(&i.data, &i.mime_type)),
             _ => None,
         })
         .collect();
-    if !blocks.iter().any(has_text) {
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Text(_))) {
         out.insert(0, json!({"type": "text", "text": "(see attached image)"}));
     }
     Value::Array(out)
 }
 
-/// The assistant message as the API takes it, with the index in `a`'s content of each of its blocks.
-fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<(Value, Vec<usize>)> {
+fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<Value> {
     let mut blocks = Vec::new();
-    let mut from = Vec::new();
-    for (index, b) in a.content.iter().enumerate() {
-        let before = blocks.len();
+    for b in &a.content {
         match b {
             ContentBlock::Text(t) if !t.text.trim().is_empty() => blocks.push(json!({"type": "text", "text": t.text})),
             ContentBlock::Thinking(t) if t.redacted == Some(true) => {
@@ -795,9 +607,8 @@ fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<(Value, Vec<usize>)> {
             }
             _ => {}
         }
-        from.extend(std::iter::repeat_n(index, blocks.len() - before));
     }
-    (!blocks.is_empty()).then(|| (json!({"role": "assistant", "content": blocks}), from))
+    (!blocks.is_empty()).then(|| json!({"role": "assistant", "content": blocks}))
 }
 
 /// Puts the cache breakpoints on the last message when it is the user's or a tool change's (Pi marks both, so a tool that
@@ -805,8 +616,7 @@ fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<(Value, Vec<usize>)> {
 /// before it: the next prompt of the run goes between them (a system turn only ends the array after a user turn), so the
 /// prefix through that user turn is the same on the next request and is still read from the cache.
 fn mark_last(messages: &mut [Value], cc: &Value) {
-    // The effort marker at the end is not the turn the breakpoint belongs to: the request's last content turn is.
-    let Some(last) = messages.iter().rposition(|m| !is_effort_marker(m)) else {
+    let Some(last) = messages.len().checked_sub(1) else {
         return;
     };
     let mut marked = vec![last];
@@ -816,11 +626,6 @@ fn mark_last(messages: &mut [Value], cc: &Value) {
     for i in marked {
         mark_turn(&mut messages[i], cc);
     }
-}
-
-/// A directive-only system turn (an effort marker): no content, the effort in `output_config`.
-fn is_effort_marker(message: &Value) -> bool {
-    message["role"] == "system" && message.get("output_config").is_some()
 }
 
 /// Puts a cache breakpoint on the last block of a user or system turn (other turns are not marked).
@@ -842,7 +647,6 @@ fn mark_turn(turn: &mut Value, cc: &Value) {
 }
 
 /// An open content block, by Anthropic's block index.
-#[derive(Clone)]
 struct Open {
     index: u64,
     content: usize,
@@ -851,7 +655,7 @@ struct Open {
     buf: String,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 enum Kind {
     Text,
     Thinking { redacted: bool },
@@ -859,7 +663,6 @@ enum Kind {
 }
 
 /// Turns Anthropic SSE events into assistant events.
-#[derive(Clone)]
 pub(crate) struct Stream {
     oauth: bool,
     tools: Vec<String>,
@@ -1101,11 +904,9 @@ impl Handler for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recorded;
     use proptest::prelude::*;
     use spidair_types::{
-        ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolAnchor, ToolCall, ToolDef,
-        UserMessage,
+        ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolAnchor, ToolDef, UserMessage,
     };
 
     fn model() -> Model {
@@ -1153,355 +954,6 @@ mod tests {
             !trailing[1].to_string().contains("cache_control"),
             "the assistant turn is not marked"
         );
-    }
-
-    /// A refusal names an element of the body, and the repair replaces the block it is traced back to: in the request's
-    /// numbering, also where the transform moved a result, put words in front of one, or put one text for two images.
-    #[test]
-    fn a_body_element_is_traced_to_the_request_message_and_block_it_is() {
-        let call = AssistantMessage {
-            content: vec![ContentBlock::ToolCall(ToolCall::new("t1", "shot", json!({})))],
-            stop_reason: StopReason::ToolUse,
-            ..AssistantMessage::default()
-        };
-        let result = |id: &str, blocks: Vec<ContentBlock>| {
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: id.into(),
-                tool_name: "shot".into(),
-                content: blocks,
-                ..ToolResultMessage::default()
-            })
-        };
-        let image = || ContentBlock::image("AAAA", "image/png");
-        let origins = |messages: Vec<Message>, model: Model| {
-            let req = StreamRequest {
-                model,
-                messages,
-                ..StreamRequest::default()
-            };
-            let (prepared, _, sources) = transform_marked(&req, &normalize_id);
-            let opts = Opts {
-                oauth: false,
-                cache: None,
-                allow_empty_signature: false,
-            };
-            super::messages(&req, &prepared, &sources, &opts, &[], None).1
-        };
-        let block = |message, block| Some(Origin::Block { message, block });
-
-        // A late result: it goes where its call's made-up one was, before the user message that came in between.
-        let late = origins(
-            vec![
-                Message::Assistant(call),
-                Message::User(UserMessage::new("meanwhile")),
-                result("t1", vec![ContentBlock::text("done")]),
-            ],
-            model(),
-        );
-        assert!(
-            matches!(late[1][0], Some(Origin::Result { message: 2, .. })),
-            "{late:?}"
-        );
-        assert_eq!(late[2], [block(1, 0)]);
-
-        // A result without a call: the first element is our own words.
-        let orphan = origins(vec![result("gone", vec![image(), ContentBlock::text("x")])], model());
-        assert_eq!(orphan[0], [None, block(0, 0), block(0, 1)]);
-
-        // A model that takes no images: one text stands for the two, and the text after them is still block 2.
-        let mut blind = model();
-        blind.input = vec![spidair_types::InputModality::Text];
-        let seen = origins(
-            vec![Message::User(UserMessage::new(vec![
-                image(),
-                image(),
-                ContentBlock::text("what is this"),
-            ]))],
-            blind,
-        );
-        assert_eq!(seen[0], [block(0, 0), block(0, 2)]);
-    }
-
-    /// The one `tool_result` of a result with `content`, and the origin of each element of its content.
-    fn sent_result(content: Vec<ContentBlock>, is_error: bool) -> (Value, Vec<Option<usize>>) {
-        let result = ToolResultMessage {
-            tool_call_id: "t1".into(),
-            tool_name: "shot".into(),
-            content,
-            is_error,
-            ..ToolResultMessage::default()
-        };
-        let (turn, origins) = tool_results(&[&result], &[Source::of(0)]);
-        let nested = match &origins[0] {
-            Some(Origin::Result { nested, .. }) => nested.clone(),
-            other => panic!("a result's origin: {other:?}"),
-        };
-        (turn["content"][0]["content"].clone(), nested)
-    }
-
-    #[test]
-    fn an_error_result_without_text_is_sent_with_a_text_and_a_silent_success_stays_empty() {
-        assert_eq!(sent_result(Vec::new(), true).0, json!("(no tool output)"));
-        assert_eq!(
-            sent_result(vec![ContentBlock::text("")], true).0,
-            json!("(no tool output)")
-        );
-        assert_eq!(
-            sent_result(vec![ContentBlock::text(""), ContentBlock::text(" ")], true).0,
-            json!("(no tool output)"),
-            "two empty texts are joined with a newline"
-        );
-        assert_eq!(
-            sent_result(vec![ContentBlock::text("")], false).0,
-            json!(""),
-            "the API takes it"
-        );
-        assert_eq!(
-            sent_result(vec![ContentBlock::text("no such file")], true).0,
-            json!("no such file")
-        );
-    }
-
-    #[test]
-    fn an_empty_text_beside_an_image_is_left_out_and_the_origins_follow() {
-        let shot = || ContentBlock::image("QUJD", "image/png");
-        let (content, nested) = sent_result(
-            vec![ContentBlock::text(" \n"), shot(), ContentBlock::text("a page")],
-            false,
-        );
-        assert_eq!(content.as_array().map(Vec::len), Some(2), "{content}");
-        assert_eq!(content[0]["type"], "image");
-        assert_eq!(content[1]["text"], "a page");
-        assert_eq!(nested, [Some(1), Some(2)]);
-        let (content, nested) = sent_result(vec![ContentBlock::text(""), shot()], false);
-        assert_eq!(content[0]["text"], "(see attached image)");
-        assert_eq!(content[1]["type"], "image");
-        assert_eq!(nested, [None, Some(1)]);
-    }
-
-    #[test]
-    fn a_level_change_without_mid_convo_effort_moves_only_the_level_field() {
-        // Budget and adaptive thinking have no cache-safe switch: a level that reaches the wire moves the one field that
-        // carries it, and nothing else.
-        for (adaptive, field, high, low) in [
-            (false, "/thinking/budget_tokens", json!(16384), json!(2048)),
-            (true, "/output_config/effort", json!("high"), json!("low")),
-        ] {
-            let mut req = StreamRequest::new(model());
-            if adaptive {
-                req.model.compat = Some(json!({"forceAdaptiveThinking": true}));
-            }
-            req.system_prompt = "be brief".into();
-            req.thinking = ThinkingLevel::High;
-            req.messages = recorded::thinking_history(&req.model);
-            let auth = Auth::ApiKey(Secret("k".into()));
-            let (mut previous, _) = body(&req, &auth);
-            req.messages.push(recorded::answer(&req.model, "six"));
-            req.messages.push(recorded::changed_turn("then 4 + 4?"));
-            req.thinking = ThinkingLevel::Low;
-            let (next, _) = body(&req, &auth);
-            assert_eq!(previous.pointer(field), Some(&high));
-            assert_eq!(next.pointer(field), Some(&low));
-            *previous.pointer_mut(field).expect("the level field") = low;
-            recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
-        }
-    }
-
-    /// A model that takes mid-conversation effort (`supportsMidConvoEffort`), as the catalogue declares it.
-    fn mid_convo_model() -> Model {
-        let mut model = model();
-        model.compat = Some(json!({"supportsMidConvoEffort": true}));
-        model
-    }
-
-    /// An answer of `model` made at `level` (its thinking level as the engine records it).
-    fn answer_at(model: &Model, text: &str, level: ThinkingLevel) -> Message {
-        let mut message = recorded::answer(model, text);
-        if let Message::Assistant(a) = &mut message {
-            a.thinking_level = Some(level.as_str().to_owned());
-        }
-        message
-    }
-
-    /// The request without its cache markers, which move with every request and are not content.
-    fn without_markers_of(mut value: Value) -> Value {
-        recorded::without_cache_markers(&mut value);
-        value
-    }
-
-    #[test]
-    fn a_level_change_on_a_mid_convo_model_moves_only_the_final_directive() {
-        // medium, then high, then low: each request keeps every byte of the previous one before its final directive, and
-        // that directive becomes the marker of the reply the previous request produced.
-        let auth = Auth::ApiKey(Secret("k".into()));
-        let mut req = StreamRequest::new(mid_convo_model());
-        req.system_prompt = "be brief".into();
-        let mut conversation: Vec<Message> = vec![UserMessage::new("what is 2 + 2?").into()];
-        let mut previous: Option<Value> = None;
-        for (n, level) in [ThinkingLevel::Medium, ThinkingLevel::High, ThinkingLevel::Low]
-            .into_iter()
-            .enumerate()
-        {
-            req.thinking = level;
-            req.messages = conversation.clone();
-            let (next, _) = body(&req, &auth);
-            let next = without_markers_of(next);
-            let expected = effort(&req, level);
-            assert_eq!(
-                next["messages"].as_array().unwrap().last().unwrap(),
-                &json!({"role": "system", "content": [], "output_config": {"effort": expected}}),
-                "request {n}: the final directive is the active effort"
-            );
-            if let Some(previous) = &previous {
-                let mut fields = previous.as_object().unwrap().clone();
-                let mut next_fields = next.as_object().unwrap().clone();
-                let (before, after) = (
-                    fields.remove("messages").unwrap(),
-                    next_fields.remove("messages").unwrap(),
-                );
-                assert_eq!(fields, next_fields, "request {n}: every field other than the messages");
-                let before = before.as_array().unwrap();
-                let after = after.as_array().unwrap();
-                assert_eq!(
-                    &after[..before.len()],
-                    before.as_slice(),
-                    "request {n}: the messages before the previous final directive are identical, and so is that directive (now the marker of the reply before it)"
-                );
-            }
-            previous = Some(next);
-            conversation.push(answer_at(&req.model, &format!("answer {n}"), level));
-            conversation.push(UserMessage::new(format!("question {n}?")).into());
-        }
-    }
-
-    #[test]
-    fn a_mid_convo_request_sends_the_adaptive_thinking_a_constant_effort_and_a_marker_per_reply() {
-        let auth = Auth::ApiKey(Secret("k".into()));
-        let mut req = StreamRequest::new(mid_convo_model());
-        req.thinking = ThinkingLevel::High;
-        req.messages = vec![
-            UserMessage::new("q1").into(),
-            answer_at(&req.model, "a1", ThinkingLevel::Medium),
-            UserMessage::new("q2").into(),
-        ];
-        let (v, _) = body(&req, &auth);
-        assert_eq!(
-            v["thinking"],
-            json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
-        );
-        assert_eq!(
-            v["output_config"],
-            json!({"effort": "low"}),
-            "the top-level effort is constant"
-        );
-        let messages = v["messages"].as_array().unwrap();
-        let marker = |effort: &str| json!({"role": "system", "content": [], "output_config": {"effort": effort}});
-        assert_eq!(
-            messages[1],
-            marker("medium"),
-            "the reply made at medium is marked before it"
-        );
-        assert_eq!(messages[2]["role"], "assistant");
-        assert_eq!(messages[4], marker("high"), "the active effort ends the request");
-        assert_eq!(messages.len(), 5);
-        assert!(
-            !v.to_string().contains("[reasoning effort"),
-            "no text directive on this model"
-        );
-    }
-
-    #[test]
-    fn a_reply_of_another_provider_or_api_gets_no_effort_marker() {
-        // Its level was never sent as a marker to this provider.
-        for (provider, api) in [("opencode", "anthropic-messages"), ("anthropic", "openai-responses")] {
-            let mut req = StreamRequest::new(mid_convo_model());
-            req.thinking = ThinkingLevel::High;
-            let mut other = mid_convo_model();
-            other.provider = provider.into();
-            other.api = api.into();
-            req.messages = vec![
-                UserMessage::new("q1").into(),
-                answer_at(&other, "a1", ThinkingLevel::Medium),
-                UserMessage::new("q2").into(),
-            ];
-            let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
-            assert_eq!(
-                roles(&v),
-                ["user", "assistant", "user", "system"],
-                "{provider} {api}: only the request's own marker"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tool_loaded_after_a_tool_result_is_declared_after_it_and_cached_before_the_effort_marker() {
-        let mut compat = native_compat();
-        compat["supportsMidConvoEffort"] = json!(true);
-        let changes = ToolChanges::default();
-        let mut req = req_with(Some(compat), vec![tool("read", "reads")]);
-        req.session_id = Some("s".into());
-        req.thinking = ThinkingLevel::High;
-        let _ = session_body(&req, &changes);
-        let mut call = assistant_text("Looking.");
-        if let Message::Assistant(a) = &mut call {
-            a.content
-                .push(ContentBlock::ToolCall(ToolCall::new("t1", "read", json!({}))));
-        }
-        req.messages.push(call);
-        req.messages.push(
-            ToolResultMessage {
-                tool_call_id: "t1".into(),
-                tool_name: "read".into(),
-                content: vec![ContentBlock::text("found")],
-                ..ToolResultMessage::default()
-            }
-            .into(),
-        );
-        req.tools.push(tool("web_search", "searches"));
-        let (v, _, _) = session_body(&req, &changes);
-        assert_eq!(roles(&v), ["user", "assistant", "user", "system", "system"], "{v}");
-        let change = &v["messages"][3]["content"];
-        assert!(change.to_string().contains("web_search"), "{v}");
-        assert_eq!(v["messages"][4]["output_config"]["effort"], "high");
-        // The next request reads the cache up to here: both the result and the change after it are marked.
-        assert_eq!(v["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
-        let last = change.as_array().and_then(|c| c.last()).expect("the change");
-        assert_eq!(last["cache_control"]["type"], "ephemeral", "{v}");
-    }
-
-    #[test]
-    fn only_a_mid_convo_model_sends_the_mid_conversation_betas() {
-        let auth = Auth::ApiKey(Secret("k".into()));
-        let betas = [
-            "mid-conversation-output-config-2026-07-01",
-            "thinking-binding-controls-2026-08-01",
-        ];
-        let (_, http) = body(&StreamRequest::new(mid_convo_model()), &auth);
-        for beta_name in betas {
-            assert!(beta(&http).contains(beta_name), "{beta_name} on a mid-convo model");
-        }
-        let (_, http) = body(&StreamRequest::new(model()), &auth);
-        for beta_name in betas {
-            assert!(
-                !beta(&http).contains(beta_name),
-                "{beta_name} on a model without mid-convo effort"
-            );
-        }
-    }
-
-    #[test]
-    fn thinking_off_on_a_mid_convo_model_sends_no_markers_and_no_effort() {
-        let auth = Auth::ApiKey(Secret("k".into()));
-        let mut req = StreamRequest::new(mid_convo_model());
-        req.thinking = ThinkingLevel::Off;
-        req.messages = vec![
-            UserMessage::new("q1").into(),
-            answer_at(&req.model, "a1", ThinkingLevel::High),
-        ];
-        let (v, _) = body(&req, &auth);
-        assert_eq!(v["thinking"], json!({"type": "disabled"}));
-        assert!(v.get("output_config").is_none());
-        assert!(v["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
     }
 
     fn body(req: &StreamRequest, auth: &Auth) -> (Value, HttpRequest) {
@@ -1571,31 +1023,15 @@ mod tests {
             ThinkingLevel::High,
         ] {
             for base in [None, Some(500), Some(4000)] {
-                assert_budget_case(model_max, window, level, base);
+                let mut req = StreamRequest::new(model());
+                req.model.max_tokens = model_max;
+                req.model.context_window = window;
+                req.thinking = level;
+                req.max_tokens = base;
+                let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
+                let case = format!("({model_max}/{window}/{level:?}/{base:?})");
+                assert_within_budget_bounds(&v, level, &case);
             }
-        }
-    }
-
-    fn assert_budget_case(model_max: u64, window: u64, level: ThinkingLevel, base: Option<u64>) {
-        let mut req = StreamRequest::new(model());
-        req.model.max_tokens = model_max;
-        req.model.context_window = window;
-        req.thinking = level;
-        req.max_tokens = base;
-        req.overflow_recovery = true;
-        let case = format!("({model_max}/{window}/{level:?}/{base:?})");
-        // a window with no room for the answer's floor is refused as a context overflow: no body to check
-        if let Some(body) = budget_body(&req) {
-            assert_within_budget_bounds(&body, level, &case);
-        }
-    }
-
-    /// The body of `req`, or `None` when the window leaves no room for the answer's floor (a context overflow).
-    fn budget_body(req: &StreamRequest) -> Option<Value> {
-        match build(req, &key(), false, &Control::default(), &ToolChanges::default(), false) {
-            Ok((http, _, _)) => Some(serde_json::from_slice(&http.body).unwrap()),
-            Err(spidair_types::Error::Config(message)) if message.contains("context window exceeded") => None,
-            Err(other) => panic!("unexpected error {other:?}"),
         }
     }
 
@@ -1667,7 +1103,6 @@ mod tests {
         req.model.compat = Some(json!({"supportsLongCacheRetention": false}));
         req.model.max_tokens = 2000;
         req.thinking = ThinkingLevel::High;
-        req.system_prompt = "be brief".into();
         let (http, _, _) = build(
             &req,
             &Auth::ApiKey(Secret("k".into())),
@@ -1678,11 +1113,6 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&http.body).unwrap();
-        assert_eq!(
-            v["system"][0]["cache_control"],
-            json!({"type": "ephemeral"}),
-            "no 1h ttl on a model without long retention"
-        );
         assert_eq!(v["thinking"]["budget_tokens"], 1024);
         assert_eq!(v["max_tokens"], 2000);
         req.model.compat = None;
@@ -1969,7 +1399,7 @@ mod tests {
         assert_eq!(r[2]["source"]["data"], "BB");
         assert_eq!(r[2]["cache_control"]["type"], "ephemeral");
         assert_eq!(
-            result_content(&[ContentBlock::image("X", "image/gif")], false)[0]["text"],
+            result_content(&[ContentBlock::image("X", "image/gif")])[0]["text"],
             "(see attached image)"
         );
     }
@@ -2020,28 +1450,6 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned()
-    }
-
-    #[test]
-    fn an_opencode_request_carries_the_session_header() {
-        for provider in ["opencode", "opencode-go"] {
-            let mut req = req_with(None, vec![]);
-            req.model.provider = provider.into();
-            req.model.base_url = "https://opencode.ai/zen/go".into();
-            req.session_id = Some("sess-1".into());
-            let (_, http, _) = session_body(&req, &ToolChanges::default());
-            assert_eq!(
-                http.headers["x-opencode-session"], "sess-1",
-                "{provider} sends the header"
-            );
-        }
-        let mut req = req_with(None, vec![]);
-        req.session_id = Some("sess-1".into());
-        let (_, http, _) = session_body(&req, &ToolChanges::default());
-        assert!(
-            !http.headers.contains_key("x-opencode-session"),
-            "anthropic itself does not get it"
-        );
     }
 
     #[test]
@@ -2139,15 +1547,7 @@ mod tests {
             insert(Some(0), "tool_addition"),
             insert(Some(2), "tool_addition"),
         ];
-        let out = messages(
-            &StreamRequest::default(),
-            &prepared,
-            &vec![Source::of(0); prepared.len()],
-            &opts,
-            &inserts,
-            None,
-        )
-        .0;
+        let out = messages(&prepared, &opts, &inserts);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(
             roles,
@@ -2189,15 +1589,7 @@ mod tests {
             at: Some(2),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(
-            &StreamRequest::default(),
-            &prepared,
-            &vec![Source::of(0); prepared.len()],
-            &opts,
-            &inserts,
-            None,
-        )
-        .0;
+        let out = messages(&prepared, &opts, &inserts);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "system", "assistant", "user"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());
@@ -2224,15 +1616,7 @@ mod tests {
             at: Some(0),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(
-            &StreamRequest::default(),
-            &prepared,
-            &vec![Source::of(0); prepared.len()],
-            &opts,
-            &inserts,
-            None,
-        )
-        .0;
+        let out = messages(&prepared, &opts, &inserts);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "user", "system", "assistant"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());
@@ -2260,8 +1644,6 @@ mod tests {
                 anchor: ToolAnchor::of(&req.messages[1]),
                 names: vec!["web_search".into()],
             }],
-            generation: 0,
-            part_of: Vec::new(),
         });
         let (first, _, _) = session_body(&req, &changes);
         assert!(spidair_testkit::request_shape::check(&first).is_ok(), "{first}");
@@ -2592,7 +1974,7 @@ mod tests {
             "an empty unsigned block is nothing"
         );
         assert_eq!(
-            assistant(&unsigned("why"), &strict).unwrap().0["content"][0],
+            assistant(&unsigned("why"), &strict).unwrap()["content"][0],
             json!({"type": "text", "text": "why"})
         );
         let lax = Opts {
@@ -2601,7 +1983,7 @@ mod tests {
             allow_empty_signature: true,
         };
         assert_eq!(
-            assistant(&unsigned("why"), &lax).unwrap().0["content"][0],
+            assistant(&unsigned("why"), &lax).unwrap()["content"][0],
             json!({"type": "thinking", "thinking": "why", "signature": ""})
         );
     }

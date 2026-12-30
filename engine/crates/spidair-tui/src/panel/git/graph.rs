@@ -10,7 +10,6 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::branches;
 use super::status::{self, TIMEOUT};
 
 /// Commits per page: the first read and each further one on scroll.
@@ -123,8 +122,6 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
     let mut args: Vec<String> = vec!["log".to_owned(), "--topo-order".to_owned()];
     // Every branch: local and remote branches, tags and HEAD (a detached HEAD too), but not `refs/stash`: `--all`
     // listed each stash and its "index on ..." commit as history (2026-12-09, ~100 of them in this repo).
-    // On a branch without a commit `HEAD` names nothing: the other branches' history is shown all the same.
-    args.push("--ignore-missing".to_owned());
     match &query.filter {
         Filter::All | Filter::Mine => args.extend(["--branches", "--remotes", "--tags", "HEAD"].map(str::to_owned)),
         Filter::Current => args.push("HEAD".to_owned()),
@@ -133,22 +130,17 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
         let name = status::git(repo, &["config", "user.name"], TIMEOUT).unwrap_or_default();
         let name = name.trim();
         if !name.is_empty() {
-            // The name is text, not a pattern: `[bot]` or a `.` in it.
-            args.extend(["--fixed-strings".to_owned(), format!("--author={name}")]);
+            args.push(format!("--author={name}"));
         }
     }
     args.push(format!("--max-count={}", query.count));
     args.push(format!("--skip={}", query.skip));
     args.push("--format=%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ct%x1f%s".to_owned());
-    // No paths follow: without this a file called `HEAD` makes the name ambiguous and the read fails.
-    args.push("--".to_owned());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = status::git(repo, &refs, TIMEOUT)?;
     let mut commits = parse(&out, remotes);
-    // A branch that is gone lights nothing; the commits are still listed.
-    if let Some(branch) = &query.lit
-        && let Ok(lit_hashes) = history(repo, branch)
-    {
+    if let Some(branch) = &query.lit {
+        let lit_hashes = history(repo, branch)?;
         for commit in &mut commits {
             commit.lit = lit_hashes.contains(&commit.hash);
         }
@@ -159,7 +151,7 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
 /// The hashes of every commit in `branch`'s history. Read on each page that lights a branch, so a large history costs a
 /// listing per page.
 fn history(repo: &Path, branch: &str) -> Result<HashSet<String>, String> {
-    let out = status::git(repo, &["rev-list", &branches::revision(repo, branch), "--"], TIMEOUT)?;
+    let out = status::git(repo, &["rev-list", branch, "--"], TIMEOUT)?;
     Ok(out.lines().map(|line| line.trim().to_owned()).collect())
 }
 
@@ -211,21 +203,6 @@ pub(crate) fn parse_refs(decoration: &str, remotes: &[String]) -> Vec<Ref> {
         }
     }
     refs
-}
-
-/// [`layout`] for a list that leaves commits out (`mine`): a parent that is not listed is not waited for, or each such
-/// commit holds a lane for ever and the graph is a wall of lines.
-pub(crate) fn layout_listed(commits: &[Commit]) -> Vec<Node> {
-    let listed: HashSet<&str> = commits.iter().map(|commit| commit.hash.as_str()).collect();
-    let kept: Vec<Commit> = commits
-        .iter()
-        .map(|commit| {
-            let mut commit = commit.clone();
-            commit.parents.retain(|parent| listed.contains(parent.as_str()));
-            commit
-        })
-        .collect();
-    layout(&kept)
 }
 
 /// Lays the commits out in lanes, newest first, as [`Node`]s. `commits` must be in topological order (`--topo-order`).
@@ -371,18 +348,9 @@ mod tests {
     fn a_log_line_is_its_hashes_parents_refs_author_time_and_subject() {
         let out = "aaa111\u{1f}aaa\u{1f}bbb222 ccc333\u{1f}HEAD -> main\u{1f}test\u{1f}1765000000\u{1f}merge x\n";
         let commits = parse(out, &[]);
-        assert_eq!(
-            commits,
-            vec![Commit {
-                hash: "aaa111".to_owned(),
-                short: "aaa".to_owned(),
-                parents: vec!["bbb222".to_owned(), "ccc333".to_owned()],
-                refs: vec![Ref::Head, Ref::Local("main".to_owned())],
-                author: "test".to_owned(),
-                when: 1_765_000_000,
-                subject: "merge x".to_owned(),
-                lit: false,
-            }]
-        );
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].parents, vec!["bbb222", "ccc333"]);
+        assert_eq!(commits[0].refs, vec![Ref::Head, Ref::Local("main".to_owned())]);
+        assert_eq!(commits[0].subject, "merge x");
     }
 }

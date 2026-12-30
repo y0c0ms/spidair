@@ -9,7 +9,7 @@ use wiremock::MockServer;
 
 use crate::server::{
     TestKey, asset_name, hidden_release, layout_with, mount_bytes, mount_json, release_json, sha384_hex, sums_manifest,
-    tar_gz, tar_gz_files, test_key,
+    tar_gz, test_key,
 };
 
 /// A release the test server serves: signed by its own key.
@@ -126,10 +126,8 @@ async fn installs_a_verified_release_and_rolls_back() {
     );
     assert_eq!(layout.current().unwrap(), Some(fixture.version.clone()));
     assert_eq!(layout.previous().unwrap(), Some(current.clone()));
-    assert!(
-        !layout.version_dir(&fixture.version).join("spidair-pdf").exists(),
-        "an archive without the PDF helper installs without one"
-    );
+
+    // The installed binary is the release's and runs.
     let output = std::process::Command::new(layout.binary(&fixture.version))
         .arg("--version")
         .output()
@@ -150,84 +148,6 @@ async fn installs_a_verified_release_and_rolls_back() {
 }
 
 #[tokio::test]
-async fn an_archive_with_the_pdf_helper_installs_the_helper_beside_the_engine() {
-    let fixture = Fixture::new("0.1.1", "");
-    let engine = super::server::engine_script("0.1.1", "deadbeef");
-    let archive = tar_gz_files(&[("spidair", engine.as_bytes()), ("spidair-pdf", b"#!/bin/sh\nexit 0\n")]);
-    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let server = fixture.serve(&archive, &manifest, &signature).await;
-    let client = client(&server, None);
-    let (_home, layout) = home();
-
-    install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
-        .await
-        .unwrap();
-    let dir = layout.version_dir(&fixture.version);
-    assert_eq!(std::fs::read(dir.join("spidair-pdf")).unwrap(), b"#!/bin/sh\nexit 0\n");
-    assert!(layout.binary(&fixture.version).is_file());
-}
-
-/// What an update made by 0.2.11 leaves: the new engine without its helpers. `--to` the running version adds them, from a verified
-/// archive only, and leaves the engine and the links alone; with nothing missing it is refused as before.
-#[tokio::test]
-async fn the_helpers_an_old_updater_left_out_are_added_to_the_running_version() {
-    let fixture = Fixture::new("0.1.0", "");
-    let engine = super::server::engine_script("0.1.0", "deadbeef");
-    let archive = tar_gz_files(&[
-        ("spidair", engine.as_bytes()),
-        ("spidair-pdf", b"pdf"),
-        ("spidair-voice-io", b"voice"),
-    ]);
-    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let running = fixture.version.clone();
-    let (_home, layout) = home();
-    let dir = layout.version_dir(&running);
-    let old_engine = std::fs::read(layout.binary(&running)).unwrap();
-    let names = || {
-        let mut names: Vec<_> = std::fs::read_dir(layout.versions())
-            .unwrap()
-            .chain(std::fs::read_dir(&dir).unwrap())
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-
-    let mut broken = archive.clone();
-    broken[20] ^= 0xff;
-    let server = fixture.serve(&broken, &manifest, &signature).await;
-    let error = install(
-        &client(&server, None),
-        &layout,
-        &fixture.trust(),
-        Some(&running),
-        &running,
-    )
-    .await
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(error.contains("SHA-384"), "{error}");
-    assert_eq!(names(), ["0.1.0", "spidair"]);
-
-    let server = fixture.serve(&archive, &manifest, &signature).await;
-    let client = client(&server, None);
-    let outcome = install(&client, &layout, &fixture.trust(), Some(&running), &running)
-        .await
-        .unwrap();
-    assert_eq!((&outcome.version, &outcome.previous), (&running, &None));
-    assert_eq!(names(), ["0.1.0", "spidair", "spidair-pdf", "spidair-voice-io"]);
-    assert_eq!(std::fs::read(dir.join("spidair-pdf")).unwrap(), b"pdf");
-    assert_eq!(std::fs::read(layout.binary(&running)).unwrap(), old_engine);
-    assert_eq!(layout.current().unwrap(), Some(running.clone()));
-
-    let again = install(&client, &layout, &fixture.trust(), Some(&running), &running).await;
-    assert!(again.err().unwrap().to_string().contains("is the running version"));
-}
-
-#[tokio::test]
 async fn a_tampered_archive_is_not_installed() {
     let fixture = Fixture::new("0.1.1", "");
     let mut archive = fixture.archive.clone();
@@ -244,28 +164,6 @@ async fn a_tampered_archive_is_not_installed() {
         .unwrap()
         .to_string();
     assert!(error.contains("SHA-384"), "{error}");
-    assert_eq!(layout.current().unwrap(), Some(current));
-    assert!(!layout.version_dir(&fixture.version).exists());
-}
-
-/// A properly signed manifest that names only another target's archive, with the digest of the archive served: there is
-/// no line to check the download against, so nothing is installed.
-#[tokio::test]
-async fn a_signed_manifest_without_the_archives_line_is_not_installed() {
-    let fixture = Fixture::new("0.1.1", "");
-    let manifest = sums_manifest(&[("spidair-0.1.1-aarch64-unknown-linux-gnu.tar.gz", &fixture.archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let server = fixture.serve(&fixture.archive, &manifest, &signature).await;
-    let client = client(&server, None);
-    let (_home, layout) = home();
-    let current = Version::new(0, 1, 0);
-
-    let error = install(&client, &layout, &fixture.trust(), None, &current)
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("has no line for"), "{error}");
     assert_eq!(layout.current().unwrap(), Some(current));
     assert!(!layout.version_dir(&fixture.version).exists());
 }
@@ -397,22 +295,14 @@ async fn an_install_of_the_running_version_is_refused() {
 
 #[tokio::test]
 async fn a_token_is_sent_but_never_required_by_the_default_server() {
-    // A private repository needs the header on every request: the list, the manifest, the signature and the archive.
+    // wiremock does not check the header, but the request must go through with a token set.
     let fixture = Fixture::new("0.1.1", "");
     let server = fixture
         .serve(&fixture.archive, &fixture.manifest, &fixture.signature)
         .await;
     let client = client(&server, Some("secret-token"));
-    let (_home, layout) = home();
-    install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
-        .await
-        .unwrap();
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 4);
-    for request in requests {
-        let sent = request.headers.get("authorization").and_then(|v| v.to_str().ok());
-        assert_eq!(sent, Some("token secret-token"), "{}", request.url);
-    }
+    let found = check(&client, &Version::new(0, 1, 0)).await.unwrap();
+    assert!(matches!(found, Check::Available { .. }));
 }
 
 #[tokio::test]
@@ -439,15 +329,7 @@ async fn a_release_without_the_archive_for_this_target_is_refused() {
     .await;
     let client = client(&server, None);
     let (_home, layout) = home();
-    let current = Version::new(0, 1, 0);
-    // It is not offered as an update, and naming it says what is missing.
-    assert_eq!(
-        check(&client, &current).await.unwrap(),
-        Check::UpToDate {
-            current: current.clone()
-        }
-    );
-    let error = install(&client, &layout, &fixture.trust(), Some(&fixture.version), &current)
+    let error = install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
         .await
         .err()
         .unwrap()
@@ -485,35 +367,4 @@ async fn a_restart_preflight_that_exits_2_for_another_reason_blocks_the_install(
         .unwrap()
         .to_string();
     assert!(error.contains("--restart-preflight failed"), "{error}");
-}
-
-/// The reason is the end of what the new engine wrote, on one line: the start of a long output says little.
-#[tokio::test]
-async fn a_failed_restart_preflight_shows_the_last_lines_of_its_error() {
-    let fixture = Fixture::new("0.1.1", "");
-    let script = "#!/bin/sh\n\
-                  case \"$1\" in\n\
-                    --version) echo 'spidair 0.1.1 (cafebabe)';;\n\
-                    --restart-preflight) printf 'one\\ntwo\\nthree\\nno provider is signed in\\n' >&2; exit 1;;\n\
-                  esac\n";
-    let archive = tar_gz("spidair", script.as_bytes());
-    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let server = fixture.serve(&archive, &manifest, &signature).await;
-    let (_home, layout) = home();
-    let error = install(
-        &client(&server, None),
-        &layout,
-        &fixture.trust(),
-        None,
-        &Version::new(0, 1, 0),
-    )
-    .await
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(
-        error.ends_with("--restart-preflight failed: two | three | no provider is signed in"),
-        "{error}"
-    );
 }

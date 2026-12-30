@@ -10,20 +10,15 @@ use std::time::Instant;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
-use serde_json::Value;
 
 use super::{App, AppCommand, Reply};
-use crate::clipboard_image::ClipboardImage;
+use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
-use crate::panel::image::{ImageMode, detect};
+use crate::panel::side::ViewRequest;
 use crate::panel::side::files::FilesView;
-use crate::panel::side::jobs::JobsView;
-use crate::panel::side::{ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
-use crate::prompt_frame::icons::IconMode;
-use crate::settings::SaveKey;
 use crate::widgets::Level;
 
 impl App {
@@ -72,6 +67,7 @@ impl App {
             path,
             line,
             side: EditSide::Files,
+            title: None,
             marked: false,
             marks_base: None,
         };
@@ -85,6 +81,7 @@ impl App {
             path: Some(path),
             line: None,
             side: EditSide::Keep,
+            title: None,
             marked: true,
             marks_base: None,
         };
@@ -93,14 +90,16 @@ impl App {
 
     /// Opens the compare view of `branch` with `current` in the main area, in a tab of its own (keyed by a name no file
     /// has). The Git tab stays on its side.
-    pub(super) fn open_compare(&mut self, repo: PathBuf, branch: String, current: String) {
-        if let Some(cwd) = &self.session_cwd {
-            self.edit.set_repo(cwd.clone());
-        }
-        let key = repo.join(format!("compare {branch}"));
+    pub(super) fn open_compare(&mut self, branch: String, current: String, now: Instant) {
+        let Some(cwd) = self.session_cwd.clone() else {
+            self.widgets.notify("No repository to compare in", Level::Error, now);
+            return;
+        };
+        self.edit.set_repo(cwd.clone());
+        let key = cwd.join(format!("compare {branch}"));
         let opened = self
             .edit
-            .open_tab(key, |view, key| view.open_compare_view(key, repo, branch, current));
+            .open_tab(key, |view, key| view.open_compare_view(key, branch, current));
         self.show_main(Current::File(opened));
         self.reveal_edit_side(false);
     }
@@ -111,67 +110,150 @@ impl App {
             path: Some(path),
             line: None,
             side: EditSide::Keep,
+            title: None,
             marked: true,
             marks_base: Some(branch),
         };
         self.open_edit_path(open, true, now);
     }
 
-    /// Opens a commit of the compare view or the graph: its diff, in a tab of its own.
-    fn open_commit(&mut self, repo: PathBuf, hash: &str, subject: &str) {
-        let key = repo.join(format!("commit {hash}"));
+    /// Opens a commit of the compare view: its diff, in a tab of its own.
+    fn open_commit(&mut self, hash: &str, subject: &str) {
+        let Some(cwd) = self.session_cwd.clone() else {
+            return;
+        };
+        let key = cwd.join(format!("commit {hash}"));
         let opened = self
             .edit
-            .open_tab(key, |view, key| view.open_patch_view(key, repo, hash, subject));
+            .open_tab(key, |view, key| view.open_patch_view(key, hash, subject));
         self.show_main(Current::File(opened));
+    }
+
+    /// Opens the edit pane on `path` (or its last file), with the side column's tab left as it is and, when `title`
+    /// is given, in File mode and Edit focus under that title: what the Notes tab's `enter` asks for.
+    ///
+    /// A buffer with unsaved edits is not thrown away silently: the confirm dialog asks once ("Discard the changes to
+    /// `<file>` and open `<note>`?") and only a yes opens the note ([`Reply::OpenNote`]). Clean, it opens at once, as it
+    /// did before.
+    pub(super) fn open_note(&mut self, path: PathBuf, title: String, now: Instant) {
+        if self.edit.is_open() && self.edit.dirty() {
+            let reply = Reply::OpenNote {
+                path,
+                title: title.clone(),
+            };
+            self.ask_discard(&title, reply);
+            return;
+        }
+        let open = EditOpen {
+            path: Some(path),
+            line: None,
+            side: EditSide::Keep,
+            title: Some(title),
+            marked: false,
+            marks_base: None,
+        };
+        self.open_edit_path(open, true, now);
+    }
+
+    /// The note the operator agreed to open after the confirm dialog (see [`App::open_note`]): the same open the clean
+    /// path takes, with the answer behind it.
+    pub(super) fn open_note_discarding(&mut self, path: PathBuf, title: String, now: Instant) {
+        self.discard_current_tab();
+        let open = EditOpen {
+            path: Some(path),
+            line: None,
+            side: EditSide::Keep,
+            title: Some(title),
+            marked: false,
+            marks_base: None,
+        };
+        self.open_edit_path(open, false, now);
     }
 
     /// The open the operator agreed to after the confirm dialog (see [`App::open_edit_view`]): the same open the clean
     /// path takes, with the answer behind it. The yes was about the dirty buffer the question named, so that tab goes
     /// with it — its text was just discarded, and an empty pane left open would say the opposite.
-    pub(super) fn open_edit_view_discarding(&mut self, open: EditOpen, discard: &Path, now: Instant) {
-        self.discard_tab(discard, open.path.as_deref());
+    pub(super) fn open_edit_view_discarding(&mut self, open: EditOpen, now: Instant) {
+        self.discard_current_tab();
         self.open_edit_path(open, false, now);
     }
 
-    /// The body of [`App::open_edit_view`] and the other opens: `guard` says whether a dirty buffer of another file
+    /// Drops the tab of the buffer on show when that buffer is dirty: the answer to a discard confirm was yes.
+    fn discard_current_tab(&mut self) {
+        if self.edit.dirty()
+            && let Some(path) = self.edit.path().map(Path::to_path_buf)
+        {
+            self.close_file_tab(&path, Current::Agent);
+        }
+    }
+
+    /// The edit pane's `[`/`]` on a dirty buffer ([`EditView::take_switch`](crate::panel::edit::EditView::take_switch)): asks once ("Discard the changes to `<file>`
+    /// and open `<file>`?") and only a yes opens the file, so the text typed into the buffer is never lost to a walk. The
+    /// open is the pane's own, so the side column is left exactly as the operator has it.
+    pub(super) fn switch_edit_view(&mut self, path: PathBuf) {
+        let what = self.edit.display_path(&path);
+        self.ask_discard(&what, Reply::SwitchEdit { path });
+    }
+
+    /// The file `[`/`]` asked for, opened after the confirm dialog (see [`App::switch_edit_view`]).
+    pub(super) fn switch_edit_discarding(&mut self, path: PathBuf) {
+        self.discard_current_tab();
+        let opened = self.edit.open(path, None);
+        self.show_main(Current::File(opened));
+    }
+
+    /// Puts "Discard the changes to `<open file>` and open `<what>`?" in front of the operator, with `reply` answering it.
+    /// Enter is "no": the buffer is the thing that cannot be got back.
+    fn ask_discard(&mut self, what: &str, reply: Reply) {
+        let open = self.edit.title_text();
+        let confirm = Confirm::new_default_no(
+            "Discard the changes?",
+            format!("Discard the changes to {open} and open {what}?"),
+        );
+        self.dialogs.push_back((Dialog::Confirm(confirm), reply));
+        self.dirty = true;
+    }
+
+    /// The body of [`App::open_edit_view`] and [`App::open_note`]: `guard` says whether a dirty buffer of another file
     /// is asked about instead of thrown away.
     fn open_edit_path(&mut self, open: EditOpen, guard: bool, now: Instant) {
         let EditOpen {
             path,
             line,
             side,
+            title,
             marked,
             marks_base,
         } = open;
         // Read the session's changed files first: only the Files tab's show, a run's end and an edit call fill that list,
         // so a bare `/edit`, ctrl+alt+e or the Git tab's `enter` would otherwise hand the pane a list this session never
-        // scanned (`not a changed file` on a file that is changed). This keypress waits for one git scan; a failed one
-        // (no repository) keeps the list, and the pane opens the file as the file.
-        // An open that does not come from the list leaves the panes their list: an empty one stopped `[`/`]` and the
-        // counts in every tab.
+        // scanned (`not a changed file` on a file that is changed). One git scan on the keypress is the cost the Files
+        // tab already pays; a failed one (no repository) keeps the list, and the pane opens the file as the file.
         let files = side == EditSide::Files;
+        if files {
+            self.refresh_files();
+        }
+        // What the pane reads: the session's changed files and the folder their paths are relative to.
         let cwd = self.session_cwd.clone();
+        let changes = if files {
+            self.side
+                .view::<FilesView>()
+                .map(|files| files.changes().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.edit.set_changes(changes.clone());
         if let Some(cwd) = &cwd {
             self.edit.set_repo(cwd.clone());
         }
-        if files {
-            self.refresh_files_now();
-            self.sync_edit_changes();
-        }
         let target = match path {
             Some(path) => Some(resolve_edit_path(&path, cwd.as_deref())),
-            None => self
-                .edit
-                .last()
-                // A closed compare tab's name is no file.
-                .filter(|path| path.exists())
-                .map(Path::to_path_buf)
-                .or_else(|| {
-                    let listed = self.side.view::<FilesView>().filter(|_| files)?;
-                    let first = listed.changes().first()?;
-                    Some(listed.changes_root().join(&first.path))
-                }),
+            None => self.edit.last().map(Path::to_path_buf).or_else(|| {
+                changes
+                    .first()
+                    .map(|change| resolve_edit_path(Path::new(&change.path), cwd.as_deref()))
+            }),
         };
         let Some(target) = target else {
             self.widgets.notify("No changed file to open", Level::Info, now);
@@ -194,19 +276,17 @@ impl App {
         }
         // Another file is opened in its own tab; the one on show keeps its text there, but the operator asked for a
         // file while this one held unsaved edits, and the question is the one the pane has always asked.
-        if guard
-            && self.edit.dirty()
-            && let Some(discard) = self.edit.path().map(Path::to_path_buf)
-        {
+        if guard && self.edit.dirty() {
             let what = self.edit.display_path(&target);
-            let open = EditOpen {
+            let reply = Reply::OpenEditView(EditOpen {
                 path: Some(target),
                 line,
                 side,
+                title,
                 marked,
                 marks_base,
-            };
-            self.ask_discard(&what, Reply::OpenEditView { open, discard });
+            });
+            self.ask_discard(&what, reply);
             return;
         }
         // The file gets a tab of its own (a new one the first time) and that tab becomes the main area's view: opening
@@ -215,6 +295,11 @@ impl App {
         self.edit.set_marks_base(marks_base);
         if marked {
             self.edit.set_mode(Mode::Marked);
+        }
+        if let Some(title) = title {
+            self.edit.set_mode(Mode::File);
+            self.edit.set_title(Some(title));
+            self.edit.begin_edit();
         }
         self.show_main(Current::File(opened));
         self.reveal_edit_side(files);
@@ -254,62 +339,17 @@ impl App {
         self.open_edit_view(None, None, now);
     }
 
-    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. A view
-    /// hosted by another tab (the PDF view, hosted by Diagrams) has no tab: its host lists the file and is selected. With
-    /// no such tab, a notice names the extension pack that provides the file type.
-    pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
-        // The view draws the file as pictures: it needs the terminal's capabilities and the `panel.images` mode, and before
-        // it opens the file: a picture keeps what it was made with, so the first one said that the terminal shows none.
-        if self.panel.images != ImageMode::Off && self.side.views_mut().any(|view| view.accepts(path)) {
-            let caps = self.browser_caps.unwrap_or_else(detect);
-            self.set_image_caps(caps);
-        }
-        let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
-            view.open_file(path);
-            (view.id(), view.host())
-        });
-        match (opened, tab_file_type(path)) {
-            (Some((id, host)), _) => {
-                self.side.set_collapsed(false);
-                match host {
-                    Some(host) => {
-                        let label = path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        self.side.show_in_host(id, &label);
-                        self.select_view(host);
-                    }
-                    None => self.select_view(id),
-                }
-            }
-            (None, Some(kind)) => self.widgets.notify(
-                format!(
-                    "{} support is an extension: spidair ext install {}",
-                    kind.name, kind.pack
-                ),
-                Level::Info,
-                now,
-            ),
-            (None, None) => {}
-        }
-        self.dirty = true;
-    }
-
     /// Does what a side view asked for through [`SideView::take_request`](crate::panel::side::SideView::take_request):
     /// the things a view cannot do itself — open the pane, put text in the prompt, copy.
     pub(super) fn apply_view_request(&mut self, request: ViewRequest, now: Instant) {
         match request {
             ViewRequest::OpenEditView { path, line } => self.open_edit_view(Some(path), line, now),
             ViewRequest::OpenMarked { path } => self.open_marked(path, now),
-            ViewRequest::OpenCompare { repo, branch, current } => self.open_compare(repo, branch, current),
-            ViewRequest::OpenCommit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
+            ViewRequest::OpenCompare { branch, current } => self.open_compare(branch, current, now),
+            ViewRequest::OpenCommit { hash, subject } => self.open_commit(&hash, &subject),
+            ViewRequest::OpenNote { path, title } => self.open_note(path, title, now),
             ViewRequest::InsertPrompt(text) => self.insert_picked(&text, now),
             ViewRequest::CopyText(text) => self.copy_text(&text, now),
-            ViewRequest::CopyQuietly(text) => {
-                if let Err(e) = crate::clipboard::copy(&text) {
-                    self.widgets.notify(e.to_string(), Level::Error, now);
-                }
-            }
             ViewRequest::OpenUrl(url) => self.open_url(&url, now),
             ViewRequest::OpenRun { id, label } => self.open_run_view(id, label),
             ViewRequest::StopJob { id, title } => self.ask_stop_job(id, &title),
@@ -317,92 +357,22 @@ impl App {
             ViewRequest::ReplyRun { id, .. } => self.ask_reply_run(id),
             ViewRequest::AnswerQuestion { id, answer } => self.send_command(AppCommand::AnswerQuestion { id, answer }),
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
-            ViewRequest::OpenFile { path } => self.open_tab_file(&path, now),
-            ViewRequest::AttachImage { bytes, mime } => {
-                self.attach_clipboard_image(&ClipboardImage { bytes, mime }, now);
-            }
-            ViewRequest::SaveSetting { save, value } => {
-                self.adopt_jobs_shell(&save, &value);
-                self.adopt_file_pins(&save, &value);
-                self.send_command(AppCommand::SaveSetting { save, value });
-            }
-            ViewRequest::PreviewTheme(name) => self.preview_theme(&name, now),
-            ViewRequest::SetGlyphs { save, mode } => {
-                if let Some(mode) = mode {
-                    self.set_icon_mode(mode);
-                }
-                let value = mode.map_or("auto", IconMode::as_str).to_owned();
-                self.send_command(AppCommand::SaveSetting {
-                    save,
-                    value: Value::String(value),
-                });
-            }
-            ViewRequest::RunCommand(command) => {
-                if let Some(command) = self.run_command(&format!("/{command}"), now) {
-                    self.send_command(command);
-                }
-            }
-            ViewRequest::GivePromptKeys => self.give_prompt_keys(),
-            ViewRequest::TypeCommand(word) => {
-                // A command takes the prompt over, so only from an empty one: beside a draft the word stays a search.
-                if self.editor.is_empty() {
-                    self.side.clear_search();
-                    self.give_prompt_keys();
-                    self.editor.set_text(&format!("/{word}"));
-                }
-            }
-        }
-    }
-
-    /// A Jobs shell saved in Settings is the program the next shell start runs (a shell that runs keeps its own).
-    fn adopt_jobs_shell(&mut self, save: &SaveKey, value: &Value) {
-        let (SaveKey::Setting { path }, Some(program)) = (save, value.as_str()) else {
-            return;
-        };
-        if path.as_slice() != ["jobs", "shell"] {
-            return;
-        }
-        self.set_jobs_shell(program.to_owned());
-    }
-
-    /// The next start of the Jobs tab's shell runs `program`.
-    pub(super) fn set_jobs_shell(&mut self, program: String) {
-        if let Some(jobs) = self.side.view_mut::<JobsView>() {
-            jobs.set_shell_program(program);
-        }
-    }
-
-    /// A list of pinned folders saved (by the Files tab or the Settings tab) is the Files tab's list at once: its roots
-    /// row is drawn from it.
-    fn adopt_file_pins(&mut self, save: &SaveKey, value: &Value) {
-        let (SaveKey::Pins { .. }, Some(items)) = (save, value.as_array()) else {
-            return;
-        };
-        let pins = items.iter().filter_map(Value::as_str).map(PathBuf::from).collect();
-        if let Some(files) = self.side.view_mut::<FilesView>() {
-            files.set_pins(pins);
-        }
-    }
-
-    /// The Theme row's preview: the named theme is drawn at once and is not saved (Enter saves it). A name that does not
-    /// load is a warning, and the screen keeps its theme.
-    fn preview_theme(&mut self, name: &str, now: Instant) {
-        let Some(dir) = self.themes_dir.clone() else {
-            return;
-        };
-        match spidair_theme::named(name, &dir) {
-            Ok(theme) => self.set_theme(theme),
-            Err(e) => self
-                .widgets
-                .notify(format!("theme {name} does not load: {e}"), Level::Warning, now),
+            ViewRequest::SeenInbox { ids } => self.send_command(AppCommand::InboxSeen(ids)),
+            ViewRequest::ReplyThread { id, label } => self.attach_reply(id, &label),
         }
     }
 
     /// `o` in a side view: the address opens in the operator's browser through the desktop's opener (no shell), with a
     /// notice of the outcome.
     fn open_url(&mut self, url: &str, now: Instant) {
-        match crate::panel::image::open_in_system_browser(url) {
-            Ok(()) => self.widgets.notify(format!("Opened {url}"), Level::Info, now),
+        let opened = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match opened {
+            Ok(_) => self.widgets.notify(format!("Opened {url}"), Level::Info, now),
             Err(e) => self
                 .widgets
                 .notify(format!("Cannot open {url}: {e}"), Level::Error, now),
@@ -423,13 +393,9 @@ impl App {
         let mut drained = false;
         if let Some(open) = self.edit.take_compare_open() {
             match open {
-                compare::Open::Commit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
+                compare::Open::Commit { hash, subject } => self.open_commit(&hash, &subject),
                 compare::Open::File { path, branch } => self.open_against(path, branch, now),
             }
-            drained = true;
-        }
-        if let Some(path) = self.edit.take_conflict() {
-            self.ask_save_conflict(path);
             drained = true;
         }
         while let Some((text, level)) = self.edit.take_notice() {
@@ -444,8 +410,8 @@ impl App {
     }
 }
 
-/// What an open of the edit pane is: the file to show, where the cursor goes and the side tab the open may reveal. It
-/// survives the discard confirm, which redoes exactly the open it asked about.
+/// What an open of the edit pane is: the file to show, where the cursor goes, the side tab the open may reveal, and the
+/// title when the file is a note. It survives the discard confirm, which redoes exactly the open it asked about.
 #[derive(Debug, Clone)]
 pub(super) struct EditOpen {
     /// The file asked for, `None` for the pane's last file (else the session's first changed one).
@@ -454,6 +420,8 @@ pub(super) struct EditOpen {
     pub(super) line: Option<u32>,
     /// The side tab the open may change.
     pub(super) side: EditSide,
+    /// The note's title, when the file is a note (File mode, Edit focus under it).
+    pub(super) title: Option<String>,
     /// The file opens in the marked view (the whole file, its changes marked), not as its diff.
     pub(super) marked: bool,
     /// The branch the marked view marks the file against (the compare view's `enter`), read-only.
@@ -465,7 +433,7 @@ pub(super) struct EditOpen {
 pub(super) enum EditSide {
     /// The operator asked for a file: a column that showed nothing moves to the Files tab.
     Files,
-    /// The column keeps its tab.
+    /// The operator opened a note: the column stays on Notes.
     Keep,
 }
 
@@ -895,9 +863,7 @@ mod tests {
         app.edit.close();
         open_edit(&mut app, "a.txt", now);
         assert!(!app.edit.is_open(), "a deleted changed file opens nothing");
-        // The notice of `gone.txt` is still on screen, so this one is looked for by its file.
-        let shown = screen(&mut app, SCREEN.0, SCREEN.1);
-        assert!(shown.contains("a.txt: no such file"), "{shown}");
+        assert!(screen(&mut app, SCREEN.0, SCREEN.1).contains("no such file"));
     }
 
     #[test]

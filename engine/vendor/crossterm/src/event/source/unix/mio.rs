@@ -6,7 +6,7 @@ use signal_hook_mio::v1_0::Signals;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent, KeyCode,
+    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
 };
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -144,27 +144,17 @@ impl EventSource for UnixInternalEventSource {
     }
 }
 
-/// How long a read that ends in an ESC byte waits for the rest of an escape sequence before the byte is the Esc key. A
-/// network or a multiplexer can split a sequence there; what a terminal sends for one key comes far closer together.
-const ESCAPE_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
-/// No wait: only what the tty has now.
-const NO_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
-
 /// Parses all the input the tty has now. Input left unread would not wake a later poll: the edge is consumed here or by an
-/// earlier poll. The tty is not non-blocking, so a read on an empty tty would wait: ask first. Input that ends in an ESC
-/// byte is waited on for [`ESCAPE_WAIT`]: with nothing after it, it is the Esc key.
+/// earlier poll. The tty is not non-blocking, so a read on an empty tty would wait: ask first.
 fn read_tty(fd: &FileDesc<'_>, buffer: &mut [u8], parser: &mut Parser) {
-    let mut wait = NO_WAIT;
-    while tty_has_input(fd, &wait) {
+    while tty_has_input(fd) {
         match fd.read(buffer) {
             Ok(0) => break,
-            Ok(read_count) => parser.advance(&buffer[..read_count]),
+            Ok(read_count) => parser.advance(&buffer[..read_count], read_count == TTY_BUFFER_SIZE),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
-        wait = if parser.ends_in_escape() { ESCAPE_WAIT } else { NO_WAIT };
     }
-    parser.finish_escape();
 }
 
 //
@@ -204,38 +194,13 @@ impl Default for Parser {
 }
 
 impl Parser {
-    /// Whether the input so far ends in an ESC byte that starts nothing yet: the Esc key, or a sequence cut there.
-    fn ends_in_escape(&self) -> bool {
-        self.buffer == b"\x1B"
-    }
+    fn advance(&mut self, buffer: &[u8], more: bool) {
+        for (idx, byte) in buffer.iter().enumerate() {
+            let more = idx + 1 < buffer.len() || more;
 
-    /// Nothing followed the ESC byte the input ended in: it is the Esc key.
-    fn finish_escape(&mut self) {
-        if self.ends_in_escape() {
-            self.push_escape();
-            self.buffer.clear();
-        }
-    }
-
-    fn push_escape(&mut self) {
-        self.internal_events
-            .push_back(InternalEvent::Event(Event::Key(KeyCode::Esc.into())));
-    }
-
-    fn advance(&mut self, buffer: &[u8]) {
-        for byte in buffer {
             self.buffer.push(*byte);
 
-            // Two ESC bytes: the first is the Esc key, the second may start a sequence (or be the key again). parse_event
-            // makes one key of the pair and drops the second byte.
-            if self.buffer == b"\x1B\x1B" {
-                self.push_escape();
-                self.buffer.pop();
-                continue;
-            }
-
-            // An ESC byte alone is never complete here: read_tty decides (see ends_in_escape).
-            match parse_event(&self.buffer, true) {
+            match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
@@ -262,11 +227,11 @@ impl Iterator for Parser {
     }
 }
 
-/// Whether the tty has input (or a hangup) to read within `wait`.
-fn tty_has_input(fd: &FileDesc<'_>, wait: &Timespec) -> bool {
+/// Whether the tty has input (or a hangup) to read now: a poll with a zero timeout.
+fn tty_has_input(fd: &FileDesc<'_>) -> bool {
     loop {
         let mut fds = [PollFd::new(fd, PollFlags::IN)];
-        match poll(&mut fds, Some(wait)) {
+        match poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) {
             Ok(ready) => return ready > 0,
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return false,

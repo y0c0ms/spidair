@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use spidair_types::log_line;
 
 /// First cooldown after a block; doubles with each further block (as Node's `cooldowns.mjs`).
 const COOLDOWN_BASE_MS: u64 = 30 * 60 * 1000;
@@ -67,12 +66,6 @@ impl State {
         Duration::from_millis(delay)
     }
 
-    /// How many search starts are booked in the pacing history (tests).
-    #[cfg(test)]
-    pub(crate) fn starts_count(&self) -> usize {
-        self.starts_ms.len()
-    }
-
     /// A search succeeded: the cooldown step starts over. The pacing history stays.
     pub(crate) fn succeed(&mut self) {
         self.strikes = 0;
@@ -119,66 +112,47 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Reads the state; a missing, unreadable or corrupt file is an empty state (corrupt is logged).
+/// Reads the state; a missing, unreadable or corrupt file is an empty state (corrupt is reported on stderr).
 pub(crate) fn load(path: &Path) -> State {
-    let Ok(text) = spidair_types::open_shared(path).and_then(std::io::read_to_string) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return State::default();
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        log_line(&format!("ignoring corrupt {}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("spidair: ignoring corrupt {}: {e}", path.display());
         State::default()
     })
 }
 
-/// Takes the write lock of `path`, making its directory first when needed.
-fn write_lock(path: &Path) -> Option<spidair_types::WriteLock> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let _ = std::fs::create_dir_all(dir);
-    // Without the lock the state is still read and written whole, but two processes may take the same slot.
-    spidair_types::lock_for_write(path)
-        .inspect_err(|e| log_line(&format!("no lock on the DuckDuckGo state {}: {e}", path.display())))
-        .ok()
-}
-
-fn note_save_error(path: &Path, result: std::io::Result<()>) {
-    if let Err(e) = result {
-        log_line(&format!("cannot save DuckDuckGo state to {}: {e}", path.display()));
+/// Writes the state atomically (a temp file in the same directory, then rename). Failure is reported on stderr only.
+pub(crate) fn save(path: &Path, state: &State) {
+    if let Err(e) = write_atomic(path, state) {
+        eprintln!("spidair: cannot save DuckDuckGo state to {}: {e}", path.display());
     }
 }
 
-/// Writes the state atomically (a temp file in the same directory, then rename). Failure is logged only.
-#[cfg(test)]
-pub(crate) fn save(path: &Path, state: &State) {
-    let _lock = write_lock(path);
-    note_save_error(path, write_atomic(path, state));
-}
-
-/// Atomic write; the caller holds the write lock.
 fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-    let tmp = spidair_types::temp_beside(path);
-    let result = std::fs::write(&tmp, bytes).and_then(|()| spidair_types::replace_file(&tmp, path));
+    // The pid keeps two processes from writing the same temp file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-/// Loads the state, applies `op` to it and saves it, the lock held from the read to the rename. Returns what `op`
-/// returns.
+/// Loads the state, applies `op` to it and saves it. Returns what `op` returns.
 fn update<T>(path: &Path, op: impl FnOnce(&mut State) -> T) -> T {
-    let _lock = write_lock(path);
     let mut state = load(path);
     let out = op(&mut state);
-    note_save_error(path, write_atomic(path, &state));
+    save(path, &state);
     out
 }
 
 /// Before a `DuckDuckGo` search starts at `now`: refuses while cooling down, else books the start and saves it.
 pub(crate) fn gate(path: &Path, now: u64) -> Gate {
-    let _lock = write_lock(path);
     let mut state = load(path);
     if let Some((left, reason)) = state.cooling(now) {
         return Gate::Cooling {
@@ -189,13 +163,8 @@ pub(crate) fn gate(path: &Path, now: u64) -> Gate {
     let Some(wait) = state.admit(now) else {
         return Gate::RateLimited;
     };
-    note_save_error(path, write_atomic(path, &state));
+    save(path, &state);
     Gate::Wait(wait)
-}
-
-/// The cooldown left at `now`, without booking anything.
-pub(crate) fn cooling(path: &Path, now: u64) -> Option<(Duration, String)> {
-    load(path).cooling(now).map(|(left, reason)| (left, reason.to_owned()))
 }
 
 /// `DuckDuckGo` blocked us at `now`: starts the next cooldown and saves it. Returns the cooldown.
@@ -277,13 +246,10 @@ mod tests {
     #[test]
     fn pacing_history_is_bounded() {
         let mut st = State::default();
-        for i in 0..10 {
+        for i in 0..25 {
             st.admit(T0 + i * 10 * SEC);
         }
-        // 5 s before the first start leaves the window: all ten are still remembered and an eleventh is booked.
-        assert_eq!(st.admit(T0 + 10 * MIN - 5 * SEC), Some(Duration::from_secs(5)));
         assert_eq!(st.starts_ms.len(), MAX_STARTS);
-        assert_eq!(st.starts_ms[0], T0 + 10 * SEC, "the oldest start is dropped");
     }
 
     #[test]
@@ -330,21 +296,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = path(dir.path());
         save(&file, &State::default());
-        // A second name for the first state file: replacing the file leaves it as it was, rewriting it would not.
-        let before = dir.path().join("before");
-        std::fs::hard_link(&file, &before).unwrap();
-        let mut changed = State::default();
-        changed.block(T0, "captcha");
-        save(&file, &changed);
-        assert_eq!(load(&before), State::default(), "the old file was rewritten in place");
-        assert_eq!(load(&file), changed);
-        let mut names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
+        save(&file, &State::default());
+        let names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        names.sort();
-        // The write lock's file stays beside the state file (it is never renamed, so it can be held across the rename).
-        assert_eq!(names, [FILE.to_owned(), format!("{FILE}.wlock")]);
+        assert_eq!(names, [FILE]);
     }
 
     #[test]
@@ -360,89 +317,11 @@ mod tests {
     }
 
     #[test]
-    fn a_state_that_cannot_be_saved_is_logged() {
-        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("file");
-        std::fs::write(&blocker, "x").unwrap();
-        record_block(&blocker.join("x.json"), T0, "captcha");
-        let lines = LINES.lock().unwrap();
-        assert!(
-            lines.iter().any(|l| l.starts_with("cannot save DuckDuckGo state to ")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.starts_with("no lock on the DuckDuckGo state ")),
-            "{lines:?}"
-        );
-    }
-
-    #[test]
     fn a_wait_of_exactly_the_maximum_is_still_admitted() {
         let mut st = State::default();
         assert_eq!(st.admit(T0), Some(Duration::ZERO));
         assert_eq!(st.admit(T0), Some(Duration::from_secs(10)));
         // The next slot is 20 s after T0: 15 s from 5 s after T0, which is exactly the longest wait.
         assert_eq!(st.admit(T0 + 5 * SEC), Some(Duration::from_secs(15)));
-    }
-
-    fn gate_at(path: &Path, barrier: &std::sync::Barrier) -> Gate {
-        barrier.wait();
-        gate(path, T0)
-    }
-
-    #[test]
-    fn eight_threads_gating_at_once_book_at_most_one_immediate_slot() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = path(dir.path());
-        let barrier = std::sync::Barrier::new(8);
-        let got: Vec<Gate> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..8).map(|_| s.spawn(|| gate_at(&path, &barrier))).collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let immediate = got.iter().filter(|g| **g == Gate::Wait(Duration::ZERO)).count();
-        assert_eq!(immediate, 1, "{got:?}");
-        assert!(
-            got.iter().all(|g| match g {
-                Gate::Wait(d) => *d <= Duration::from_secs(15),
-                Gate::RateLimited => true,
-                Gate::Cooling { .. } => false,
-            }),
-            "{got:?}"
-        );
-    }
-
-    #[test]
-    fn concurrent_saves_of_one_state_file_all_land() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("duckduckgo-cooldown.json");
-        let write = |_: usize, _: usize| {
-            write_atomic(&path, &State::default()).expect("a concurrent save");
-        };
-        let read = || {
-            let text = spidair_types::open_shared(&path)
-                .and_then(std::io::read_to_string)
-                .unwrap_or_default();
-            if !text.is_empty() {
-                assert_eq!(
-                    serde_json::from_str::<State>(&text).expect("a whole state file"),
-                    State::default()
-                );
-            }
-        };
-        std::thread::scope(|s| {
-            let write = &write;
-            let read = &read;
-            s.spawn(move || (0..400).for_each(|_| read()));
-            for t in 0..8 {
-                s.spawn(move || (0..50).for_each(|i| write(t, i)));
-            }
-        });
-        let text = std::fs::read_to_string(&path).expect("the saves landed");
-        assert_eq!(
-            serde_json::from_str::<State>(&text).expect("a whole state file"),
-            State::default()
-        );
     }
 }

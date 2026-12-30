@@ -17,7 +17,6 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-use crate::browser_desk::DeskHost;
 use crate::browser_host::{BrowserHost, HostConfig, Opened};
 
 /// The tool name the model calls.
@@ -30,15 +29,8 @@ pub(crate) const BROWSER_MCP_TOOL: &str = "mcp__browser-agent__browser";
 pub(crate) type SharedHost = Arc<Mutex<BrowserHost>>;
 
 /// The shared browser under the home directory `home` (none when the home directory is unknown).
-/// With `tab`, the Browser tab's display, the browser runs there; else headless.
-pub(crate) fn shared_host(home: Option<PathBuf>, tab: Option<DeskHost>) -> Option<SharedHost> {
-    home.map(|home| {
-        let host = BrowserHost::new(HostConfig::from_env(&home));
-        Arc::new(Mutex::new(match tab {
-            Some(desk) => host.on_desk(desk),
-            None => host,
-        }))
-    })
+pub(crate) fn shared_host(home: Option<PathBuf>) -> Option<SharedHost> {
+    home.map(|home| Arc::new(Mutex::new(BrowserHost::new(HostConfig::from_env(&home)))))
 }
 
 /// The tool description the model reads.
@@ -147,17 +139,6 @@ pub(crate) fn open_for_user(host: Option<SharedHost>, ui: UnboundedSender<UiRequ
         };
         let (reply, _answer) = oneshot::channel();
         ui.send(UiRequest::Browser { request, reply }).ok();
-    });
-}
-
-/// Closes the browser for the operator (the Browser tab's button or its key), in a task as [`open_for_user`]. The tab says
-/// "closed" already; when the browser is not this spidair's to close, it is shown again, with the reason as a notice.
-pub(crate) fn close_for_user(host: Option<SharedHost>, ui: UnboundedSender<UiRequest>) {
-    let Some(host) = host else { return };
-    tokio::spawn(async move {
-        if let Err(text) = host.lock().await.close().await {
-            ui.send(UiRequest::Notice { text }).ok();
-        }
     });
 }
 
@@ -554,15 +535,10 @@ mod tests {
     async fn a_second_open_says_the_browser_was_already_running() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = unbounded_channel();
-        let app = tokio::spawn(answer_requests(rx, 2));
+        let app = fake_app(rx, "The browser view is connected.");
         let (tool, spawner) = tool_under(tx, &dir, Some(9010), true);
-        call(&tool, json!({"action": "open"})).await;
         let out = call(&tool, json!({"action": "open"})).await;
-        assert!(
-            text(&out).contains("The browser was already running (started by spidair earlier)"),
-            "{}",
-            text(&out)
-        );
+        assert!(text(&out).contains("already running"), "{}", text(&out));
         app.await.unwrap();
         // The daemon file is there and its port answers: only Chromium starts.
         assert_eq!(spawner.spawned_programs().len(), 1);

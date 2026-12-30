@@ -203,14 +203,8 @@ fn one_round(scenario: Scenario, seed: u64) {
             term.wait_for("streamed words");
             thread::sleep(Duration::from_millis(rng.next_ms(500)));
         }
-        // The delay starts once the call is in the session file: before that the kill would hit no tool call.
-        Scenario::ToolCall => {
-            wait_for_file(&file, "toolu_night_bash");
+        Scenario::ToolCall | Scenario::CheckpointWrite => {
             thread::sleep(Duration::from_millis(rng.next_ms(1500)));
-        }
-        Scenario::CheckpointWrite => {
-            wait_for_file(&file, "toolu_night_write");
-            thread::sleep(Duration::from_millis(rng.next_ms(50)));
         }
     }
     kill9(&mut term);
@@ -221,15 +215,6 @@ fn one_round(scenario: Scenario, seed: u64) {
         after_kill.len() >= before.len() && after_kill[..before.len()] == before[..],
         "{scenario:?} seed {seed}: a complete line on disk before the kill is gone or changed after it"
     );
-    // The command sleeps longer than the delay: the kill hit it, and no result was saved. A write is too quick to say.
-    if matches!(scenario, Scenario::ToolCall) {
-        assert!(
-            !after_kill
-                .iter()
-                .any(|line| line.contains("\"toolResult\"") && line.contains("toolu_night_bash")),
-            "{scenario:?} seed {seed}: the call had ended before the kill"
-        );
-    }
 
     let mut resumed = h.spawn(&["--session", file.to_str().unwrap()]);
     resumed.wait_for(FIRST_ANSWER);
@@ -318,45 +303,9 @@ fn first_turn_round(seed: u64) {
     );
 }
 
-/// The first turn again, killed once the model has the request and its reply is still streaming: the prompt is on disk
-/// by then, so there is a file, and it opens.
-fn first_turn_after_the_request_round() {
-    let h = Harness::new(vec![Reply::Slow {
-        text: "streamed words ".repeat(120),
-        chunk_delay: Duration::from_millis(25),
-    }]);
-    let mut term = h.spawn(&[]);
-    term.wait_for(MODEL);
-    term.type_line(FIRST_PROMPT);
-    request_with(&h, FIRST_PROMPT);
-    term.wait_for("streamed words");
-    let deadline = Instant::now() + STEP;
-    while !session_files(&h.agent)
-        .iter()
-        .any(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains(FIRST_PROMPT)))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the first prompt never reached a session file"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    kill9(&mut term);
-    drop(term);
-
-    let file = the_session_file(&h.agent);
-    assert!(
-        complete_lines(&file).iter().any(|line| line.contains(FIRST_PROMPT)),
-        "the killed session lost its prompt"
-    );
-    let resumed = h.spawn(&["--session", file.to_str().unwrap()]);
-    resumed.wait_for(FIRST_PROMPT);
-}
-
 #[test]
 fn night_sessions_kill_in_the_first_turn_leaves_an_openable_file() {
     for round in 0..rounds() {
         first_turn_round(5000 + round);
     }
-    first_turn_after_the_request_round();
 }

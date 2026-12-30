@@ -60,15 +60,10 @@ impl BudgetHook {
         *self.run.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What is left for a child run now: the smaller of what the run and the session leave, axis by axis (see
-    /// [`Budget::remaining`]).
+    /// What is left of the run limit for a child run now (see [`Budget::remaining`]).
     pub fn remaining(&self) -> Limits {
         let run = self.run_limits();
-        let committed = self.commitments.get();
-        let budget = self.lock();
-        budget
-            .remaining_with(&run, &committed)
-            .min_with(&budget.session_remaining_with(&self.session, &committed))
+        self.lock().remaining_with(&run, &self.commitments.get())
     }
 
     /// A copy of the budget as it is now (for reports and for narrowing child runs with [`Budget::remaining`]).
@@ -82,9 +77,9 @@ impl BudgetHook {
 }
 
 impl LifecycleHook for BudgetHook {
-    // Not when a prompt is only queued: a follow-up sent during a run would give that run a fresh budget.
-    fn run_start(&self) {
-        self.lock().start_run_after(self.commitments.spent());
+    fn prompt_submit(&self, _prompt: &str) -> Result<(), String> {
+        self.lock().start_run();
+        Ok(())
     }
 
     fn before_turn(&self, _turn: u32) -> Result<(), String> {

@@ -1,7 +1,6 @@
 import { RUST_TYPE } from "./port-state.mjs";
 import { useLinesOf } from "./port-emit-modules.mjs";
 import { isCategorizedTodo } from "./analyze/classify.mjs";
-import { LENGTH_FN } from "./analyze/rust-text.mjs";
 // port-emit.mjs: writes the generated Rust crate files for port.mjs (Cargo.toml, src/lib.rs, tests/replay.rs).
 
 /** Whether `name` appears as a field read in the code lines (an assignment `self.x = ..` or `self.x += ..` is not a read). */
@@ -223,7 +222,6 @@ export function emitLib({ ext, analysis, variantOf, modules = [] }) {
     out.push("    }");
     out.push("}");
   }
-  if (analysis.needsLength) out.push("", ...LENGTH_FN);
   // Every placeholder carries a category (analyze/classify.mjs). A line without one is a converter bug: fail loudly.
   const uncategorized = out.find((l) => /^\s*\/\/ TODO\(port/.test(l) && !isCategorizedTodo(l));
   if (uncategorized !== undefined) {

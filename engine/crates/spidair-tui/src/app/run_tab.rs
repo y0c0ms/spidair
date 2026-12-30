@@ -88,14 +88,10 @@ impl RunTranscript {
     fn read(&mut self, now: Instant, ended: bool) -> bool {
         self.read_at = Some(now);
         self.read_after_end |= ended;
-        // A revived run goes on: its next end is read, and reported, like the first one.
-        if !ended {
-            (self.read_after_end, self.reported) = (false, false);
-        }
         let mut events = Vec::new();
         let rewound = self.tail.read(&mut events);
         if rewound {
-            self.transcript = self.transcript.fresh_like();
+            self.transcript = Transcript::new();
             self.questions.clear();
             self.reported = false;
             self.cost = 0.0;
@@ -205,13 +201,9 @@ impl App {
             .and_then(|agents| agents.runs.node(&id))
             .map(|node| node.agent.clone())
             .unwrap_or_default();
-        let (icons, low_motion) = (self.transcript.icon_mode(), self.transcript.low_motion());
-        let run = self
-            .run_transcripts
+        self.run_transcripts
             .entry(id.clone())
             .or_insert_with(|| RunTranscript::new(session, agent));
-        run.transcript.set_icon_mode(icons);
-        run.transcript.set_low_motion(low_motion);
         self.tabs.open_run(id, label);
         let view = self.tabs.current().clone();
         self.show_main(view);
@@ -268,11 +260,6 @@ impl App {
         }
     }
 
-    /// Whether the main area shows a transcript: the Agent's, a run's or the plan's, not a file.
-    pub(super) fn chat_on_show(&self) -> bool {
-        !matches!(self.tabs.current(), Current::File(_))
-    }
-
     /// The transcript the main area shows, mutably (see [`App::shown_transcript`]).
     pub(super) fn shown_transcript_mut(&mut self) -> &mut Transcript {
         let shown = match self.tabs.current() {
@@ -281,13 +268,6 @@ impl App {
             _ => None,
         };
         shown.unwrap_or(&mut self.transcript)
-    }
-
-    /// Applies the icon mode to every run's transcript, so a change of glyph set shows in all of them.
-    pub(super) fn set_run_icon_mode(&mut self, mode: IconMode) {
-        for run in self.run_transcripts.values_mut() {
-            run.transcript.set_icon_mode(mode);
-        }
     }
 
     /// Applies the Agent's tool and thinking toggles to every run's transcript, so a toggle shows in all of them.
@@ -376,11 +356,6 @@ impl App {
 
     /// Paints run `id`'s tab into `area`: the status row on top, then the run's transcript as the Agent's is painted.
     pub(super) fn paint_run(&mut self, id: &str, area: Rect, buf: &mut Buffer) {
-        // A side column that takes the whole body over leaves the main area empty: a head drawn there would be on the
-        // column's own header.
-        if area.is_empty() {
-            return;
-        }
         let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
         let Some(run) = self.run_transcripts.get_mut(id) else {
             return;
@@ -730,62 +705,6 @@ pub(crate) mod tests {
             app.run_view_deadline(later).is_none(),
             "an ended run is not polled any more"
         );
-
-        // The run is revived: it is polled again, and its next end is read and said like the first.
-        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Running)]), later);
-        app.tick(later + POLL * 3);
-        assert!(app.run_view_deadline(later).is_some(), "polled again");
-        let mut file = OpenOptions::new().append(true).open(&session).expect("open");
-        writeln!(file, "{}", assistant_line("Revived and finished.")).expect("append");
-        drop(file);
-        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Done)]), later);
-        app.tick(later + POLL * 5);
-        let shown = screen(&mut app);
-        assert!(shown.contains("done: Revived and finished."), "{shown}");
-    }
-
-    /// A run's tab scrolls on its own: the frame's hint, its click and End are the run's while its tab is in front.
-    #[test]
-    fn the_way_back_to_the_end_is_the_one_of_the_transcript_in_front() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let run_dir = dir.path().join("run-a");
-        std::fs::create_dir_all(&run_dir).expect("run dir");
-        let lines: Vec<String> = (0..60)
-            .map(|i| assistant_line(&format!("step {i} of the run")))
-            .collect();
-        write_session(&run_dir.join("session.jsonl"), &lines);
-
-        let now = Instant::now();
-        let mut app = App::new(Theme::default());
-        app.handle_ui(UiRequest::SetRuns(vec![listed(&run_dir, RunStatus::Running)]), now);
-        app.open_run_view("run-a".into(), "map the panel crate".into());
-        let hint = "scrolled up";
-        assert!(!screen(&mut app).contains(hint));
-        let key = |app: &mut App, code| app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
-        key(&mut app, KeyCode::PageUp);
-        assert!(app.transcript.is_at_bottom(), "the Agent's transcript did not scroll");
-        let shown = screen(&mut app);
-        assert!(shown.contains(hint) && !shown.contains("step 59"), "{shown}");
-        key(&mut app, KeyCode::End);
-        let shown = screen(&mut app);
-        assert!(!shown.contains(hint) && shown.contains("step 59"), "{shown}");
-
-        key(&mut app, KeyCode::PageUp);
-        let shown = screen(&mut app);
-        let (row, text) = shown
-            .lines()
-            .enumerate()
-            .find(|(_, line)| line.contains(hint))
-            .expect("the hint");
-        let column = text.split(hint).next().expect("what is before it").chars().count();
-        let press = crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: u16::try_from(column).expect("a column"),
-            row: u16::try_from(row).expect("a row"),
-            modifiers: KeyModifiers::NONE,
-        };
-        app.handle_terminal(Event::Mouse(press), now);
-        assert!(screen(&mut app).contains("step 59"));
     }
 
     #[test]

@@ -11,7 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-serde_json.workspace = true
 spidair-ext = { workspace = true }
 ext-away = { workspace = true }
 ext-thinking-guard = { workspace = true }

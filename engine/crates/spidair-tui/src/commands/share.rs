@@ -6,7 +6,7 @@ use crate::app::AppCommand;
 /// The command table row.
 pub(super) const COMMAND: Command = Command {
     name: "share",
-    description: "Share this conversation as a secret GitHub gist (shown first, then asked)",
+    description: "Share session via a Radius artifact or a GitHub gist",
     argument_hint: None,
     inline: false,
     run,

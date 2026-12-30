@@ -93,21 +93,14 @@ async fn definitions_have_schemas() {
     .collect();
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(
-        &names[..5],
-        [
-            "web_search",
-            "fetch_content",
-            "get_search_content",
-            "codex_answer",
-            "source_check"
-        ]
+        &names[..4],
+        ["web_search", "fetch_content", "get_search_content", "codex_answer"]
     );
     // `gemini_answer` is listed only in a build with the `gemini` feature.
     assert_eq!(names.contains(&"gemini_answer"), cfg!(feature = "gemini"), "{names:?}");
-    assert_eq!(names.len(), if cfg!(feature = "gemini") { 6 } else { 5 });
+    assert_eq!(names.len(), if cfg!(feature = "gemini") { 5 } else { 4 });
     assert_eq!(defs[2].parameters["required"], json!(["responseId"]));
-    // query or queries: neither is required by the schema, the handler says which one is missing.
-    assert_eq!(defs[0].parameters["required"], Value::Null);
+    assert_eq!(defs[0].parameters["required"], json!(["query"]));
     assert_eq!(
         defs[0].parameters["properties"]["mode"]["enum"],
         json!(["web", "answer", "repos"])
@@ -259,10 +252,8 @@ fn all_tools(server: &MockServer) -> std::collections::HashMap<String, Arc<dyn T
 #[tokio::test]
 async fn web_search_follows_a_restarted_local_search_server() {
     let agent = tempfile::tempdir().unwrap();
-    // The local browser search server the harness learned at startup (standalone so dropping it stops it).
-    let older = MockServer::builder().start().await;
-    let older_uri = older.uri();
-    let older_addr = *older.address();
+    // The local browser search server the harness learned at startup.
+    let older = MockServer::start().await;
     let dir = agent.path().join("browser-search");
     std::fs::create_dir_all(&dir).unwrap();
     let advertise = |server: &MockServer| {
@@ -276,47 +267,33 @@ async fn web_search_follows_a_restarted_local_search_server() {
         json!([{"title": "older", "url": "https://old.example"}]),
     )
     .await;
-    let web_tool = |searxng_url: &str| -> Arc<dyn Tool> {
-        tools(SearchConfig {
-            searxng_url: searxng_url.to_owned(),
-            searxng_fallback_url: None,
-            searxng_headers: Vec::new(),
-            agent_dir: agent.path().to_path_buf(),
-            gemini_tabs: 1,
-            browser: Some(PathBuf::from("/nonexistent/chrome")),
-            ssrf_allow_ranges: Vec::new(),
-            searxng_timeout: Duration::from_secs(30),
-            providers: spidair_search::DEFAULT_PROVIDERS.to_vec(),
-        })
-        .into_iter()
-        .find(|t| t.definition().name == "web_search")
-        .unwrap()
-    };
-    let web = web_tool(&older_uri);
+    let web = tools(SearchConfig {
+        searxng_url: older.uri(),
+        searxng_fallback_url: None,
+        searxng_headers: Vec::new(),
+        agent_dir: agent.path().to_path_buf(),
+        gemini_tabs: 1,
+        browser: Some(PathBuf::from("/nonexistent/chrome")),
+        ssrf_allow_ranges: Vec::new(),
+        searxng_timeout: Duration::from_secs(30),
+        providers: spidair_search::DEFAULT_PROVIDERS.to_vec(),
+    })
+    .into_iter()
+    .find(|t| t.definition().name == "web_search")
+    .unwrap();
     let job = pending(call(&web, json!({"query": "rust md"})).await);
     assert!(text(&job.result.await.unwrap()).contains("1. older"));
 
     // It stopped, and came back on another port: the next search follows the advertised address.
-    // Start the new server before dropping the old one so the two have different ports.
-    let newer = MockServer::builder().start().await;
-    assert_ne!(older.address().port(), newer.address().port());
+    drop(older);
+    let newer = MockServer::start().await;
     searxng_hits(
         &newer,
         "markdown",
         json!([{"title": "newer", "url": "https://new.example"}]),
     )
     .await;
-    drop(older);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while std::net::TcpStream::connect_timeout(&older_addr, Duration::from_millis(50)).is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "the stopped server still accepts connections"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     advertise(&newer);
-    let web = web_tool(&older_uri);
     let job = pending(call(&web, json!({"query": "markdown"})).await);
     let out = job.result.await.unwrap();
     assert!(
@@ -332,7 +309,7 @@ async fn bad_arguments_are_errors_for_the_model() {
     let server = MockServer::start().await;
     let web = tool(&server, "web_search");
     for (args, want) in [
-        (json!({}), "give query (one search) or queries"),
+        (json!({}), "missing field `query`"),
         (json!({"query": "  "}), "query is empty"),
         (json!({"query": "x", "mode": "images"}), "unknown variant `images`"),
         (json!({"query": "x", "max_results": "ten"}), "invalid type"),
@@ -356,11 +333,6 @@ async fn cancelling_the_job_completes_it_as_cancelled() {
         .mount(&server)
         .await;
     let job = pending(call(&tool(&server, "web_search"), json!({"query": "slow"})).await);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.received_requests().await.unwrap_or_default().is_empty() {
-        assert!(Instant::now() < deadline, "the search never reached the mock");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     let started = Instant::now();
     job.cancel.cancel();
     let out = job.result.await.unwrap();
@@ -452,6 +424,14 @@ async fn gemini_answer_is_listed_and_fails_as_an_error_without_a_browser() {
     let out = done(tool, json!({"query": "what is vte"})).await;
     assert!(out.is_error);
     assert!(text(&out).starts_with("gemini_answer: "), "{}", text(&out));
+}
+
+/// Without the `gemini` feature `gemini_answer` is not listed.
+#[cfg(not(feature = "gemini"))]
+#[tokio::test]
+async fn gemini_answer_is_not_listed_without_the_feature() {
+    let server = MockServer::start().await;
+    assert!(!all_tools(&server).contains_key("gemini_answer"));
 }
 
 #[cfg(not(feature = "gemini"))]
@@ -587,22 +567,10 @@ async fn fetch_content_stops_on_abort() {
         .mount(&server)
         .await;
     let ctx = ToolContext::default();
-    let cancel = ctx.cancel.clone();
-    let fetch = tool(&server, "fetch_content");
-    let url = server.uri();
-    let handle = tokio::spawn(async move { fetch.execute("c1".into(), json!({"url": url}), ctx).await });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while server.received_requests().await.unwrap_or_default().is_empty() {
-        assert!(Instant::now() < deadline, "the fetch never reached the mock");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let started = Instant::now();
-    cancel.cancel();
-    let res = tokio::time::timeout(Duration::from_secs(3), handle)
-        .await
-        .expect("abort ended the fetch")
-        .expect("the task finished");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    ctx.cancel.cancel();
+    let res = tool(&server, "fetch_content")
+        .execute("c1".into(), json!({"url": server.uri()}), ctx)
+        .await;
     assert!(matches!(res, Err(spidair_types::Error::Aborted)));
 }
 

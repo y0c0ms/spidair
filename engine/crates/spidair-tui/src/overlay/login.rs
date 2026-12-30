@@ -51,15 +51,6 @@ impl LoginPanel {
         }
     }
 
-    /// The host's answer to a change of the logins (Ctrl+X): the marks follow it, the cursor stays.
-    pub(crate) fn refresh(&mut self, signed_in: &[String], external: &[String]) {
-        let mut state = Self::new(signed_in, external).state;
-        state.filter.clone_from(&self.state.filter);
-        (state.pane, state.group, state.row) = (self.state.pane, self.state.group, self.state.row);
-        self.state = state;
-        self.signed_in = signed_in.to_vec();
-    }
-
     /// The pane state, for tests.
     pub fn state(&self) -> &PaneState<LoginEntry> {
         &self.state
@@ -133,7 +124,6 @@ impl LoginPanel {
             owner: theme.fg(Token::MdLink),
             border: theme.fg(Token::BorderAccent),
             muted: theme.fg(Token::Muted),
-            no_counts: true,
         }
     }
 
@@ -185,12 +175,6 @@ impl Component for LoginPanel {
             )
             | None => {}
         }
-        Handled::Consumed
-    }
-
-    fn handle_paste(&mut self, text: &str) -> Handled {
-        self.notice = None;
-        self.state = pane::paste(self.state.clone(), text);
         Handled::Consumed
     }
 }
@@ -258,14 +242,6 @@ mod tests {
             press(panel, KeyCode::Down);
         }
         assert_eq!(cursor(panel).0, label);
-    }
-
-    #[test]
-    fn its_height_is_that_of_what_it_draws() {
-        let mut panel = LoginPanel::new(&[], &[]);
-        let drawn = panel.lines(80, &LoginPanel::options(&Theme::default())).len();
-        assert!(drawn > 10, "{drawn}");
-        assert_eq!(usize::from(panel.height(80)), drawn);
     }
 
     #[test]

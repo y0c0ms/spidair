@@ -7,14 +7,13 @@
 //! touching it for [`LOCK_STALE`]) and replaces the file atomically with mode 0600 — the rules `spidair/src/oauth.rs`
 //! follows for the engine's own logins. Messages name the provider, never a token.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
-use spidair_types::settings_file::{FileKind, write_whole};
 use spidair_types::{CancelToken, Secret};
 
 use super::excerpt;
@@ -36,8 +35,6 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 /// clock is the lock directory's mtime, and the holder touches it before the token request, so the longest step made
 /// under the lock ([`NETWORK_TIMEOUT`]) can never age it into staleness (the invariant `spidair/src/oauth.rs` asserts).
 const LOCK_STALE: Duration = Duration::from_mins(2);
-/// The file in the lock directory that holds the pid of its holder, as `spidair/src/oauth.rs` writes it.
-const OWNER_FILE: &str = "owner";
 /// How long [`Lock::acquire`] waits for a live lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// What the model is told when a login is there but unusable (no account id, rejected, a refresh refused): the tools
@@ -153,8 +150,7 @@ fn stored_login(path: &Path) -> Result<Option<Login>, SearchError> {
 
 /// The login of `auth.json` refreshed under Pi's lock, as `spidair/src/oauth.rs` does it: the expiry is re-read
 /// under the lock (a login another process refreshed is taken as it is), the lock is touched before the request, and
-/// the new login is written back before the lock is released, so a rotated refresh token is never lost. A cancel ends the
-/// caller's wait, not a refresh that is under way: the server may have rotated the token already.
+/// the new login is written back before the lock is released, so a rotated refresh token is never lost.
 async fn refreshed(
     client: &reqwest::Client,
     token_url: &str,
@@ -162,11 +158,10 @@ async fn refreshed(
     cancel: &CancelToken,
 ) -> Result<Token, SearchError> {
     let (path, url) = (auth_file.to_owned(), token_url.to_owned());
-    let client = client.clone();
-    let stop = cancel.clone();
+    let (client, cancel) = (client.clone(), cancel.clone());
     // The lock is a blocking wait; the token request runs on the runtime while the lock is held.
     let handle = tokio::runtime::Handle::current();
-    let refresh = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let lock = Lock::acquire(&path)?;
         let mut map = read_store(&path)?;
         let login = map
@@ -177,33 +172,35 @@ async fn refreshed(
             return login.token();
         }
         lock.keep_fresh()?;
-        if stop.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        let mut fresh = handle.block_on(refresh(&client, &url, &login.refresh))?;
-        if fresh.account_id.is_none() {
-            fresh.account_id.clone_from(&login.account_id);
-        }
+        let fresh = handle.block_on(refresh(&client, &url, &login.refresh, &cancel))?;
         map.insert(PROVIDER.to_owned(), fresh.to_value());
         write_store(&path, &map)?;
         fresh.token()
-    });
-    let done = tokio::select! {
-        done = refresh => done,
-        () = cancel.cancelled() => return Err(SearchError::Cancelled),
-    };
-    done.map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
+    })
+    .await
+    .map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
 }
 
 /// A new login from `refresh` (the refresh token is rotated: the old one stops working).
-async fn refresh(client: &reqwest::Client, token_url: &str, refresh: &Secret) -> Result<Login, SearchError> {
+async fn refresh(
+    client: &reqwest::Client,
+    token_url: &str,
+    refresh: &Secret,
+    cancel: &CancelToken,
+) -> Result<Login, SearchError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.0.as_str()),
         ("client_id", CLIENT_ID),
     ];
-    let sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send();
-    let response = sent.await.map_err(|e| http_error(&e))?;
+    let sent = tokio::select! {
+        () = cancel.cancelled() => return Err(SearchError::Cancelled),
+        sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send() => sent,
+    };
+    let response = sent.map_err(|e| http_error(&e))?;
     let status = response.status();
     let body = response.text().await.map_err(|e| http_error(&e))?;
     if !status.is_success() {
@@ -273,17 +270,10 @@ fn expires_ms(value: &Value) -> Option<i64> {
 
 /// Pi's lock on `path`: the directory `<realpath>.lock`. A lock untouched for [`LOCK_STALE`] is stale and taken over;
 /// a live one is waited for at most [`LOCK_WAIT`].
-pub(super) struct Lock {
-    dir: PathBuf,
-    /// What the owner file says when this lock holds it; `None` when it could not be written.
-    owner: Option<String>,
-}
-
-/// The locks this process has taken here, for a name of its own for each.
-static TAKEN: AtomicU64 = AtomicU64::new(0);
+struct Lock(PathBuf);
 
 impl Lock {
-    pub(super) fn acquire(path: &Path) -> Result<Self, SearchError> {
+    fn acquire(path: &Path) -> Result<Self, SearchError> {
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let dir = PathBuf::from(format!("{}.lock", real.display()));
         let deadline = Instant::now() + LOCK_WAIT;
@@ -297,23 +287,13 @@ impl Lock {
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
         }
-        // Best effort: without the file the lock is judged by its clock alone.
-        let owner = format!(
-            "{}\ncodex {}",
-            std::process::id(),
-            TAKEN.fetch_add(1, Ordering::Relaxed)
-        );
-        let written = std::fs::write(dir.join(OWNER_FILE), &owner);
-        Ok(Self {
-            dir,
-            owner: written.is_ok().then_some(owner),
-        })
+        Ok(Self(dir))
     }
 
     /// Says the holder is alive: the lock directory's mtime is the staleness clock, so it is set to now before the
     /// token request, the longest step made under the lock.
-    pub(super) fn keep_fresh(&self) -> Result<(), SearchError> {
-        open_dir(&self.dir)
+    fn keep_fresh(&self) -> Result<(), SearchError> {
+        open_dir(&self.0)
             .map_err(|e| store_error(&e))?
             .set_modified(SystemTime::now())
             .map_err(|e| store_error(&e))?;
@@ -328,12 +308,6 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
-                // One taker at a time, and judged again, as the engine's copy of this lock does: the same guard file.
-                let _takeover = spidair_types::lock_for_write(dir).ok();
-                if !is_stale(dir) {
-                    return Ok(false);
-                }
-                let _ = std::fs::remove_file(dir.join(OWNER_FILE));
                 let _ = std::fs::remove_dir(dir);
                 Ok(std::fs::create_dir(dir).is_ok())
             }
@@ -350,27 +324,12 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let owner = self.dir.join(OWNER_FILE);
-        // Taken over while this holder slept or hung: the lock there now is another's.
-        if self.owner.is_some() && std::fs::read_to_string(&owner).ok() != self.owner {
-            return;
-        }
-        let _ = std::fs::remove_file(owner);
-        let _ = std::fs::remove_dir(&self.dir);
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
-/// A lock directory whose holder is gone, by the rule of `spidair/src/oauth.rs`, which takes the same lock: its owner pid is not
-/// running, or it was last touched more than [`LOCK_STALE`] ago. A live owner pid is not enough to keep it: a holder that hangs
-/// is taken over, and a pid can be another program's by then.
+/// A lock directory last touched more than [`LOCK_STALE`] ago (its holder died or stopped touching it; Pi's `stale`).
 fn is_stale(dir: &Path) -> bool {
-    if let Some(pid) = std::fs::read_to_string(dir.join(OWNER_FILE))
-        .ok()
-        .and_then(|text| text.lines().next()?.trim().parse::<u32>().ok())
-        && !spidair_proctree::pid_alive(pid)
-    {
-        return true;
-    }
     std::fs::metadata(dir)
         .and_then(|m| m.modified())
         .ok()
@@ -413,10 +372,25 @@ fn read_store(path: &Path) -> Result<Map<String, Value>, SearchError> {
     }
 }
 
-/// Replaces `path` by `map` in one rename, readable by the owner only. The caller holds the lock.
+/// Writes `map` to `path` atomically (a temp file in the same folder, then a rename), readable by the owner only.
 fn write_store(path: &Path, map: &Map<String, Value>) -> Result<(), SearchError> {
-    let text = format!("{:#}", Value::Object(map.clone()));
-    write_whole(path, &text, FileKind::Secret).map_err(|e| store_error(&e))
+    let text = serde_json::to_string_pretty(map).map_err(|e| SearchError::Unavailable(format!("auth.json: {e}")))?;
+    write_file(path, &text)
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), SearchError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| store_error(&e))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| store_error(&e))?;
+    tmp.write_all(text.as_bytes()).map_err(|e| store_error(&e))?;
+    tmp.as_file().sync_all().map_err(|e| store_error(&e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600)).map_err(|e| store_error(&e))?;
+    }
+    tmp.persist(path).map_err(|e| store_error(&e.error))?;
+    Ok(())
 }
 
 /// A file failure about `auth.json`, named as such and never carrying a value.

@@ -57,16 +57,11 @@ function realDir(p) {
  * Reads the EventName wire names from the engine's event.rs, so the converter stays in sync with the enum.
  * @returns {Map<string, string>} wire name -> variant name, e.g. "tool_call" -> "ToolCall"
  */
-export function readEventNames(src = readFileSync(join(SPIDAIR_EXT, "src/event.rs"), "utf8")) {
+export function readEventNames() {
+  const src = readFileSync(join(SPIDAIR_EXT, "src/event.rs"), "utf8");
   const map = new Map();
   for (const m of src.matchAll(/EventName::(\w+) => "([a-z_]+)"/g)) map.set(m[2], m[1]);
-  // Every variant of the enum has a name: a file this does not read stops the port, a new event does not.
-  const variants = [...(/pub enum EventName \{([^}]*)\}/.exec(src)?.[1] ?? "").matchAll(/^\s*(\w+),$/gm)].map((m) => m[1]);
-  const named = new Set(map.values());
-  const missing = variants.filter((v) => !named.has(v));
-  if (variants.length === 0 || missing.length > 0) {
-    throw new Error(`the wire names of EventName could not be read from event.rs${missing.length > 0 ? `: ${missing.join(", ")}` : ""}`);
-  }
+  if (map.size !== 27) throw new Error(`expected 27 EventName wire names in event.rs, found ${map.size}`);
   return map;
 }
 

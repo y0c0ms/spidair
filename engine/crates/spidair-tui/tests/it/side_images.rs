@@ -39,7 +39,6 @@ const HALF_BLOCKS: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 
 /// A PNG of `w` x `h` pixels, base64 as the transcript holds it.
@@ -84,11 +83,10 @@ fn assistant(text: &str) -> AgentEvent {
 
 /// An app with low motion (a view switch is instant) and the given image mode; the terminal has `caps`.
 fn app_with(images: ImageMode, caps: Caps) -> App {
-    // Most of the terminal for the column: at the default width the header drops the position before the zoom level,
-    // so this keeps both the `n/m` position and the zoom level visible, and the foot shows the whole label.
+    // Half the terminal for the column: the header shows its meta and the foot the whole label.
     let settings = PanelSettings {
         images,
-        width_pct: 80,
+        width_pct: 50,
         ..PanelSettings::default()
     }
     .with_low_motion(true);
@@ -126,21 +124,14 @@ fn key(app: &mut App, code: KeyCode) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), Instant::now());
 }
 
-/// The Diagrams header's meta (`n/m · level`), read from the drawn header row.
+/// The Diagrams header's meta (`n/m`), read from the drawn header row.
 fn meta_of(buf: &Buffer) -> String {
     let header = rows(buf)[0].clone();
-    let words: Vec<&str> = header.split_whitespace().collect();
-    let Some(i) = words.iter().position(|w| w.contains('/')) else {
-        return String::new();
-    };
-    let mut meta = words[i].to_owned();
-    if words.get(i + 1) == Some(&"·")
-        && let Some(zoom) = words.get(i + 2)
-    {
-        meta.push_str(" · ");
-        meta.push_str(zoom);
-    }
-    meta
+    header
+        .split_whitespace()
+        .find(|w| w.contains('/'))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 const FLOW: &str = "```mermaid\nflowchart TD\n  A[Images tab probe 9d1f] --> B[Done]\n```\n";
@@ -162,7 +153,7 @@ fn an_image_a_tool_result_shows_is_listed_and_opens_the_tab() {
     let view = app.diagrams().expect("diagrams view");
     assert_eq!(view.count(), 1, "the image is an entry of the list");
     assert_eq!(view.current(), None, "an image is not a diagram");
-    assert_eq!(meta_of(&draw(&mut app)), "1/1 · 100%");
+    assert_eq!(meta_of(&draw(&mut app)), "1/1");
 }
 
 #[test]
@@ -208,16 +199,16 @@ fn a_diagram_and_an_image_are_both_listed_with_1_of_2_and_2_of_2() {
         matches!(view.shown(), Some(Shown::Image(_))),
         "the image is the newest, so it is shown"
     );
-    assert_eq!(meta_of(&draw(&mut app)), "1/2 · 100%", "the image is the newest");
+    assert_eq!(meta_of(&draw(&mut app)), "1/2", "the image is the newest");
 
-    // Alt+2 shows the Diagrams tab with the keys; Right goes to the older entry, the diagram; Left back to the image.
-    alt(&mut app, '2');
+    // Alt+0 focuses the panel; Right goes to the older entry, the diagram; Left back to the image.
+    alt(&mut app, '0');
     key(&mut app, KeyCode::Right);
     let view = app.diagrams().expect("diagrams view");
     assert!(view.current().is_some(), "Right reaches the diagram");
-    assert_eq!(meta_of(&draw(&mut app)), "2/2 · 100%");
+    assert_eq!(meta_of(&draw(&mut app)), "2/2");
     key(&mut app, KeyCode::Left);
-    assert_eq!(meta_of(&draw(&mut app)), "1/2 · 100%");
+    assert_eq!(meta_of(&draw(&mut app)), "1/2");
     assert_eq!(app.diagrams().expect("diagrams view").current(), None);
 }
 
@@ -247,9 +238,6 @@ fn a_type_the_decoder_does_not_take_is_listed_with_its_label() {
     let body = rows(&draw(&mut app));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     assert!(body.iter().any(|r| r.contains("[image: image/gif,")), "{body:#?}");
-    let all: String = body.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
-    assert!(all.contains("not drawn here"), "the type is the reason: {body:#?}");
-    assert!(!all.contains("this terminal"), "{body:#?}");
 }
 
 #[test]
@@ -286,7 +274,6 @@ fn a_kitty_image_is_queued_when_drawn_and_deleted_when_the_tab_is_left() {
         kitty: true,
         sixel: false,
         color: true,
-        truecolor: true,
     };
     let mut app = app_with(ImageMode::Auto, kitty);
     draw(&mut app);
@@ -327,14 +314,12 @@ const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
-    truecolor: true,
 };
 
 const SIXEL: Caps = Caps {
     kitty: false,
     sixel: true,
     color: true,
-    truecolor: true,
 };
 
 /// A PNG of `w` x `h` pixels whose rows differ, so a scrolled window is told apart from the one before it.
