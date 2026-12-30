@@ -6,7 +6,7 @@
 //! name>.recall` and catches up by reading only the bytes appended since it was built. Terms are lowercase words of
 //! the entry text plus field terms (`path:`, `cmd:`, `tool:`, `role:`); search ranks with BM25.
 //!
-//! On-disk format: `SPRECAL2`, then varints (covered bytes, header fingerprint, line offset deltas, ref line deltas,
+//! On-disk format: `SPRECAL3`, then varints (covered bytes, header fingerprint, line offset deltas, ref line deltas,
 //! document line deltas, document lengths, and per term its key, df, last document and posting bytes), then an
 //! FNV-1a checksum of everything after the magic. Postings are varint pairs (document delta, term frequency).
 
@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
-const MAGIC: &[u8; 8] = b"SPRECAL2";
+const MAGIC: &[u8; 8] = b"SPRECAL3";
 /// Text indexed per entry.
 const TEXT_CAP: usize = 8 * 1024;
 /// Longest rendered entry.
@@ -171,9 +171,27 @@ impl RecallIndex {
         }
     }
 
+    /// Whether a line that does not parse as a whole `Value` is a message entry, read as the session index's light head
+    /// reads it: its type is `message` and it has a non-null `message` field.
+    fn light_counts(bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        let text = text.trim_start();
+        text.starts_with("{\"type\":\"message\",")
+            && text.contains(",\"message\":")
+            && !text.contains("\"message\":null")
+    }
+
     /// Adds line `line` (its number) to the ref space and, when it has content, to the index.
     fn add(&mut self, line: u64, bytes: &[u8]) {
-        let Some(v) = serde_json::from_slice(bytes).ok() else {
+        let mended = spidair_types::mend_surrogates(bytes);
+        let Some(v) = serde_json::from_slice(&mended).ok() else {
+            // The session index counts an entry by its light head (see `spidair_session::index`): a line that still
+            // does not parse as JSON must keep the same `#N` space.
+            if Self::light_counts(&mended) {
+                self.refs.push(line);
+            }
             return;
         };
         if counted_entry(&v) {
@@ -310,7 +328,7 @@ impl RecallIndex {
         file.seek(SeekFrom::Start(start))?;
         let (mut buf, len) = (Vec::new(), at(line + 1).unwrap_or(self.covered) - start);
         file.take(len).read_to_end(&mut buf)?;
-        Ok(serde_json::from_slice(&buf).ok())
+        Ok(serde_json::from_slice(&spidair_types::mend_surrogates(&buf)).ok())
     }
 
     fn save(&mut self) -> io::Result<()> {
@@ -1291,5 +1309,35 @@ pub(crate) mod tests {
             assert_eq!(two.join().unwrap(), 0, "a save failed");
         });
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_with_half_an_emoji_keeps_the_ref_numbers_of_the_entries_after_it() {
+        let dir = temp_dir("half-emoji");
+        let path = dir.join("s.jsonl");
+        let half = r#"{"type":"message","id":"b","parentId":"a","message":{"role":"user","content":[{"type":"text","text":"half \ud83d emoji"}],"timestamp":1}}"#;
+        fs::write(
+            &path,
+            jsonl(&[header("s"), user("first"), half.to_owned(), user("third")]),
+        )
+        .unwrap();
+        let index = RecallIndex::open(&path).unwrap();
+        assert_eq!(index.ref_count(), 3, "the half-emoji entry still counts");
+        assert_eq!(ns(&index, "third"), [Some(2)], "the third message keeps #2");
+        assert_eq!(
+            ns(&index, "half"),
+            [Some(1)],
+            "the half-emoji entry itself is searchable"
+        );
+        assert!(index.entry(2).unwrap().unwrap_or_default().contains("third"));
+    }
+
+    #[test]
+    fn the_light_head_counts_only_a_message_with_a_message_field() {
+        let light = RecallIndex::light_counts;
+        assert!(light(br#"{"type":"message","id":"a","message":{"role":"user"}}"#));
+        assert!(!light(br#"{"type":"session","id":"s"}"#));
+        assert!(!light(br#"{"type":"message","id":"a","message":null}"#));
+        assert!(!light(b"not json"));
     }
 }

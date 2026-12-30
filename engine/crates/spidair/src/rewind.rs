@@ -66,6 +66,8 @@ fn lock(store: &SharedCheckpoints) -> MutexGuard<'_, Checkpoints> {
 
 /// The first non-blank line of `prompt`, cut to [`PREVIEW_CHARS`] characters.
 fn preview(prompt: &str) -> String {
+    // A spoken prompt carries the voice note in front: the checkpoint names the user's words.
+    let prompt = spidair_types::without_voice_note(prompt);
     let line = prompt
         .lines()
         .map(str::trim)
@@ -316,6 +318,8 @@ mod tests {
         assert_eq!(preview(""), "");
         let long = "x".repeat(PREVIEW_CHARS + 5);
         assert_eq!(preview(&long), format!("{}...", "x".repeat(PREVIEW_CHARS)));
+        let spoken = format!("{}\n\n[voice] check the pods", spidair_types::VOICE_NOTE);
+        assert_eq!(preview(&spoken), "[voice] check the pods");
     }
 
     #[tokio::test]

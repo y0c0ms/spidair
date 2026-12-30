@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use spidair_types::replace_file;
 
 /// Changed when the facts, or how they are read, change: an older file is not used.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// What a row takes from the session file itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,12 +75,23 @@ impl RowCache {
         let (len, changed) = (meta.len(), nanos(meta.modified().unwrap_or(UNIX_EPOCH)));
         let kept = self.before.get(path).filter(|k| (k.len, k.changed) == (len, changed));
         let facts = kept.map_or_else(read, |k| k.facts.clone());
-        let known = Known {
-            len,
-            changed,
-            facts: facts.clone(),
-        };
-        self.now.insert(path.to_path_buf(), known);
+        match &facts {
+            Some(_) => {
+                self.now.insert(
+                    path.to_path_buf(),
+                    Known {
+                        len,
+                        changed,
+                        facts: facts.clone(),
+                    },
+                );
+            }
+            // A file that gave nothing is not kept as "no session": it may have been a failed read, and the next opening
+            // must try again.
+            None => {
+                self.now.remove(path);
+            }
+        }
         facts
     }
 
@@ -163,5 +174,29 @@ mod tests {
         assert_eq!(RowCache::open(dir.path()).before.len(), 1);
         RowCache::open(dir.path()).save();
         assert_eq!(RowCache::open(dir.path()).before.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept_and_is_tried_again_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("a.jsonl");
+        fs::write(&session, "one").unwrap();
+        let reads = Cell::new(0);
+        let mut cache = RowCache::open(dir.path());
+        let meta = fs::metadata(&session).unwrap();
+        let failed = cache.facts(&session, &meta, || {
+            reads.set(reads.get() + 1);
+            None
+        });
+        assert!(failed.is_none());
+        cache.save();
+        let mut again = RowCache::open(dir.path());
+        let meta = fs::metadata(&session).unwrap();
+        let read = again.facts(&session, &meta, || {
+            reads.set(reads.get() + 1);
+            Some(facts("now readable"))
+        });
+        assert_eq!(read, Some(facts("now readable")));
+        assert_eq!(reads.get(), 2, "the failed read was not cached");
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! Moving the leaf writes nothing: the entries after it stay in the file, as Pi keeps them.
 
-use spidair_types::{Error, Message, Result};
+use spidair_types::{Error, Message, Result, without_voice_note};
 
 use crate::entry::{Entry, MessageEntry};
 use crate::session::Session;
@@ -30,7 +30,7 @@ impl Session {
                     ..
                 }) => Some(UserEntry {
                     id,
-                    text: user.content.text(),
+                    text: without_voice_note(&user.content.text()).to_owned(),
                 }),
                 _ => None,
             })
@@ -56,7 +56,7 @@ impl Session {
             self.save_unsaved()?;
             self.leaf = None;
         }
-        Ok(user.content.text())
+        Ok(without_voice_note(&user.content.text()).to_owned())
     }
 }
 
@@ -129,5 +129,15 @@ mod tests {
         let reply = session.leaf_id().unwrap().to_owned();
         assert!(matches!(session.rewind_to_user(&reply), Err(Error::Session(m)) if m.contains("not a user message")));
         assert!(session.rewind_to_user("missing").is_err());
+    }
+
+    #[test]
+    fn a_voice_note_is_not_shown_in_the_tree_or_the_rewound_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let note = format!("{}\n\n[voice] check the pods", spidair_types::VOICE_NOTE);
+        let id = session.append_message(Message::User(UserMessage::new(note))).unwrap();
+        assert_eq!(text_of(&session), ["[voice] check the pods"]);
+        assert_eq!(session.rewind_to_user(&id).unwrap(), "[voice] check the pods");
     }
 }
