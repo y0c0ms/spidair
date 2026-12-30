@@ -44,6 +44,9 @@ pub struct ExternalSpec {
     pub cwd: Option<PathBuf>,
     /// The program is stopped after this long with nothing in flight.
     pub idle_timeout: Duration,
+    /// The longest a stream may be silent before it ends as a stall; not the idle timeout: a model that thinks for a while
+    /// sends nothing.
+    pub stream_silence: Duration,
     /// File the program's stderr lines are appended to, as `external <name>: <line>` (redacted, at most 500 characters a
     /// line and 200 lines a minute).
     pub log_file: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl ExternalSpec {
             env: BTreeMap::new(),
             cwd: None,
             idle_timeout: Duration::from_mins(5),
+            stream_silence: Duration::from_mins(5),
             log_file: None,
             redact: str::to_owned,
         }

@@ -342,6 +342,9 @@ pub(crate) async fn run<H: Handler + Clone>(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Some(Fail::aborted())),
+        // The reader is gone: the request ends here, whether it has an event, waits for the response head (a long
+        // prefill) or the provider is silent. Nothing is reported, and the ticket is finished below as for any stream.
+        () = tx.closed() => Err(None),
         r = stream(&client, &mut req, handler, &mut cx, &tx, limits) => r,
     };
     // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).

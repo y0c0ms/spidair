@@ -550,7 +550,9 @@ impl Config {
             return;
         };
         let discovery = Arc::new(Discovery::new(self.dir.path(), catalog_providers(Path::new(&catalog))));
-        discovery.start().await;
+        for error in discovery.start().await {
+            spidair_types::startup_notice(&error);
+        }
         for p in discovery.providers() {
             self.set_discovered(&p.name, discovery.models(&p.name));
         }

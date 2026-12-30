@@ -103,7 +103,7 @@ impl Shared {
     /// Asks the program to stop: stdin closes, then its tree is killed after the grace period.
     pub(super) fn request_stop(&self) {
         lock(&self.tables).stopping = true;
-        let _ = self.stop.send(true);
+        self.stop.send_replace(true);
     }
 
     /// Resolves when the program has exited and its tables are cleared.
@@ -225,7 +225,7 @@ impl Shared {
             t.streams.clear();
             t.login_ui = None;
         }
-        let _ = self.closed.send(true);
+        self.closed.send_replace(true);
     }
 
     /// Stops the program when nothing was in flight for `idle`. Returns the time to wait before checking again.
@@ -235,14 +235,19 @@ impl Shared {
             return None;
         }
         let busy = !t.pending.is_empty() || !t.streams.is_empty();
+        if busy {
+            // A request or stream in flight is never idle, whatever the timeout says (a timeout of 0 stops the program
+            // as soon as nothing is in flight, never during its own request); asked again soon.
+            return Some(idle.max(Duration::from_millis(50)));
+        }
         let left = match t.last {
-            Some(last) if !busy => idle.saturating_sub(last.elapsed()),
-            _ => idle,
+            Some(last) => idle.saturating_sub(last.elapsed()),
+            None => idle,
         };
         if left.is_zero() {
             t.stopping = true;
             drop(t);
-            let _ = self.stop.send(true);
+            self.stop.send_replace(true);
             return None;
         }
         Some(left)

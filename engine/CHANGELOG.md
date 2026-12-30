@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-29
+- external providers: an idle timeout of 0 no longer stops the program during its own request; a stream has its own five-minute silence limit (a slow model is not cut by the idle timeout); a program stopped for being idle no longer delays the engine's exit by 5 s. Discovery: a failed cold-start fetch is a startup notice and the providers are fetched together. /login llama-swap runs its blocking local scan off the command loop (engine/fix-m-external)
 - sessions: what belongs to the session you left stays with it after `/new` or `/resume`: a background job's result does not start a turn in the new session (the notice says where it is, or that an unsaved one is gone), a question or milestone of a subagent goes to the inbox of the session that started it, a usage-limit resume is cancelled, a prompt queued behind a compaction is not run, and the pane leaves `working`; the new session gets its own id also without a session file, its own swarm mode, hook session id and auto-verify command, and the welcome's `alt+N` list shows the sessions as they are now (engine/fix-m-target)
 
 ## 2026-12-28
