@@ -1,0 +1,162 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}
+{"event":"input","payload":{"text":"wait for the job","source":"interactive"}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"x1","toolName":"read","input":{"path":""}}}
+{"event":"tool_result","payload":{"toolCallId":"x1","toolName":"read","input":{},"content":[{"type":"text","text":"missing path"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"x2","toolName":"read","input":{"path":""}}}
+{"event":"tool_result","payload":{"toolCallId":"x2","toolName":"read","input":{},"content":[{"type":"text","text":"missing path"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"x3","toolName":"read","input":{"path":""}}}
+{"event":"tool_result","payload":{"toolCallId":"x3","toolName":"read","input":{},"content":[{"type":"text","text":"missing path"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"x4","toolName":"read","input":{"path":""}}}
+{"event":"tool_result","payload":{"toolCallId":"x4","toolName":"read","input":{},"content":[{"type":"text","text":"missing path"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p1","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p1","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p2","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p2","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p3","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p3","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p4","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p4","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p5","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p5","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p6","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p6","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p7","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p7","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p8","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p8","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p9","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p9","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p10","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p10","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p11","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p11","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p12","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p12","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p13","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p13","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p14","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p14","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p15","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p15","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p16","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p16","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p17","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p17","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p18","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p18","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p19","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p19","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p20","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p20","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p21","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p21","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p22","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p22","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p23","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p23","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p24","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p24","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p25","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p25","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p26","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p26","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p27","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p27","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p28","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p28","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p29","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p29","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p30","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p30","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"p31","toolName":"bash","input":{"command":"sleep 2"}}}
+{"event":"tool_result","payload":{"toolCallId":"p31","toolName":"bash","input":{},"content":[{"type":"text","text":"still running"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Waiting for the job."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"q1","toolName":"bash","input":{"command":"pq status job-7"}}}
+{"event":"tool_result","payload":{"toolCallId":"q1","toolName":"bash","input":{},"content":[{"type":"text","text":"running 1"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"q2","toolName":"bash","input":{"command":"pq status job-7"}}}
+{"event":"tool_result","payload":{"toolCallId":"q2","toolName":"bash","input":{},"content":[{"type":"text","text":"running 2"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"q3","toolName":"bash","input":{"command":"pq status job-7"}}}
+{"event":"tool_result","payload":{"toolCallId":"q3","toolName":"bash","input":{},"content":[{"type":"text","text":"running 2"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"q4","toolName":"bash","input":{"command":"pq status job-7"}}}
+{"event":"tool_result","payload":{"toolCallId":"q4","toolName":"bash","input":{},"content":[{"type":"text","text":"done"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"n1","toolName":"bash","input":{"command":"ls build"}}}
+{"event":"tool_result","payload":{"toolCallId":"n1","toolName":"bash","input":{},"content":[{"type":"text","text":"a\nb"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
