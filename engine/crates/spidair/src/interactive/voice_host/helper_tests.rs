@@ -462,3 +462,19 @@ fn a_reaper_gives_a_helper_the_grace_before_killing_it() {
     }
     let _ = dir;
 }
+
+/// The operator, 28 December 2026: a podcast in his browser was sent as his prompts.
+#[tokio::test]
+async fn other_audio_is_said_and_never_sent() {
+    let (mut live, mut ui) = session();
+    let (commands, mut sent) = unbounded_channel();
+    live.link.commands = commands.downgrade();
+    live.apply(Event::Notice {
+        kind: "other_audio".into(),
+        detail: "another program played it".into(),
+    });
+    let told = shown(&mut ui);
+    assert!(told.contains(&SpeechEvent::NotWords) && told.contains(&SpeechEvent::Notice(OTHER_AUDIO.to_owned())));
+    assert!(sent.try_recv().is_err());
+    live.close();
+}

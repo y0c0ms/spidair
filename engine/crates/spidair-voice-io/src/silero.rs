@@ -70,6 +70,15 @@ impl Detector {
         })
     }
 
+    /// Another detector of the same model, which has heard nothing.
+    pub(crate) fn another(&self) -> Self {
+        Self {
+            model: Arc::clone(&self.model),
+            state: vec![0.0; STATE_LEN],
+            context: vec![0.0; CONTEXT],
+        }
+    }
+
     /// The speech probability of one frame of 512 samples in -1..1, after the frames before it.
     ///
     /// # Errors

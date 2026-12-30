@@ -11,6 +11,7 @@ use crate::protocol::Event;
 use crate::rig::Msg;
 use crate::synth;
 use crate::wav;
+use spidair_voice::echo::without_played;
 use spidair_voice::transcript::{Over, over};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -41,24 +42,133 @@ const VOCAB_PROMPT: &str = "spidair, voice, settings, compact, resume, subagents
 /// The notice when the prompt changed no word (VM-21): it names the server setting that keeps text context.
 const INERT_DETAIL: &str = "the vocabulary prompt changed no word on the speech server; the server keeps text context only with -mc above 0 (--max-context)";
 
+/// The mic before the canceller is kept from this long before the utterance: it is a little ahead of what the canceller
+/// gives.
+const PLAIN_LEAD: usize = RATE as usize / 2;
+/// What other programs play is kept from this long before: it is heard in the room later (a Bluetooth speaker), and a word
+/// that the recording cuts in two is not recognised as the same.
+const ROOM_LEAD: usize = RATE as usize * 2;
+/// Other programs sound when this much of what they play is louder than [`ROOM_QUIET`]: 300 ms.
+const ROOM_SOUNDS: usize = RATE as usize * 3 / 10;
+/// About -50 dB of full scale, as the mean of the squares of 16-bit samples.
+const ROOM_QUIET: i64 = 10_000;
+/// The samples the loudness of what other programs play is looked at in.
+const ROOM_BLOCK: usize = 512;
+
+/// The words of a recording.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Words {
+    text: String,
+    /// Words that other programs played were in it, and are not in `text`.
+    others: bool,
+}
+
+impl From<&str> for Words {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            others: false,
+        }
+    }
+}
+
+/// What is recorded beside the mic: its tail, and what belongs to the open utterance.
+#[derive(Debug)]
+struct Side {
+    /// How much from before the utterance belongs to it, in samples.
+    lead: usize,
+    tail: VecDeque<i16>,
+    kept: Vec<i16>,
+}
+
+impl Side {
+    fn new(lead: usize) -> Self {
+        Self {
+            lead,
+            tail: VecDeque::new(),
+            kept: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, frame: &[i16], open: bool) {
+        if open {
+            self.kept.extend_from_slice(frame);
+        }
+        self.tail.extend(frame);
+        let over = self.tail.len().saturating_sub(PRE_ROLL + self.lead);
+        self.tail.drain(..over);
+    }
+
+    /// An utterance begins with the last `samples`.
+    fn begin(&mut self, samples: usize) {
+        let from = self.tail.len().saturating_sub(samples + self.lead);
+        self.kept = self.tail.range(from..).copied().collect();
+    }
+
+    /// The audio beside the last `most` samples of the utterance.
+    fn last(&self, most: usize) -> &[i16] {
+        last(&self.kept, most.saturating_add(self.lead))
+    }
+}
+
+fn last(samples: &[i16], most: usize) -> &[i16] {
+    &samples[samples.len().saturating_sub(most)..]
+}
+
+/// A recording to recognise.
+#[derive(Debug, Clone)]
+struct Recording {
+    wav: Arc<Vec<u8>>,
+    /// What other programs played meanwhile, when they did.
+    room: Option<Arc<Vec<u8>>>,
+}
+
+impl Recording {
+    /// The user's words in it. With other programs playing, what they said is recognised too and taken out; while that is
+    /// not known nothing is sent, and the recording is tried again.
+    fn words(&self, stt: &Stt) -> Result<Words, ClientError> {
+        let text = clients::transcribe(stt, &self.wav)?;
+        let Some(room) = self.room.as_ref().filter(|_| !text.is_empty()) else {
+            return Ok(Words { text, others: false });
+        };
+        let his = without_played(&text, &clients::transcribe(stt, room)?);
+        Ok(Words {
+            others: his.len() < text.trim().len(),
+            text: his,
+        })
+    }
+}
+
+/// Whether something plays in `room`.
+fn sounds(room: &[i16]) -> bool {
+    let loud = room.chunks(ROOM_BLOCK).filter(|block| is_loud(block)).count();
+    loud * ROOM_BLOCK >= ROOM_SOUNDS
+}
+
+/// Whether what is played is loud enough for the mic to hear it.
+pub(crate) fn is_loud(played: &[i16]) -> bool {
+    let energy: i64 = played.iter().map(|v| i64::from(*v) * i64::from(*v)).sum();
+    energy > ROOM_QUIET * i64::try_from(played.len()).unwrap_or(i64::MAX)
+}
+
 /// What a speech-to-text request answered, with what it needs to be shown.
 #[derive(Debug)]
 pub(crate) enum Done {
     /// A partial of the utterance with epoch `epoch` (the number `start` gave it, SHOULD 2).
     Partial {
         epoch: u64,
-        result: Result<String, ClientError>,
+        result: Result<Words, ClientError>,
     },
     /// The words of the open utterance, asked for in the pause number `pause`: its final, if nothing more comes.
     Early {
         pause: u64,
-        result: Result<String, ClientError>,
+        result: Result<Words, ClientError>,
     },
     /// The final of an utterance: its order `seq` and its voiced milliseconds (the stock-phrase rule, F5).
     Final {
         seq: u64,
         voiced_ms: u64,
-        result: Result<String, ClientError>,
+        result: Result<Words, ClientError>,
     },
     /// The startup check: the same clip with and without the vocabulary prompt (VM-21).
     Vocab {
@@ -76,6 +186,8 @@ struct Open {
     previews: bool,
     /// What was asked for in the pause under way.
     early: Option<Early>,
+    /// A reply sounded during it.
+    over_reply: bool,
     /// It began over a reply: the samples of voice since then while nothing of the reply sounded.
     alone: Option<u64>,
     loudness: Loudness,
@@ -85,7 +197,7 @@ struct Open {
 #[derive(Debug)]
 struct Early {
     pause: u64,
-    text: Option<String>,
+    text: Option<Words>,
 }
 
 /// The loudness of voiced frames.
@@ -129,7 +241,7 @@ struct Heard {
 /// A recording sent for its final and not answered with a text yet.
 #[derive(Debug)]
 struct Sent {
-    wav: Arc<Vec<u8>>,
+    recording: Recording,
     voiced_ms: u64,
     alone_ms: Option<u64>,
     faint: bool,
@@ -161,6 +273,9 @@ pub(crate) struct Turn {
     stt: Option<Arc<Stt>>,
     tx: Sender<Msg>,
     tail: VecDeque<i16>,
+    /// What other programs play, and the mic before the echo canceller.
+    room: Side,
+    plain: Side,
     open: Option<Open>,
     partial_in_flight: bool,
     next_seq: u64,
@@ -192,6 +307,8 @@ impl Turn {
             stt,
             tx,
             tail: VecDeque::with_capacity(PRE_ROLL),
+            room: Side::new(ROOM_LEAD),
+            plain: Side::new(PLAIN_LEAD),
             open: None,
             partial_in_flight: false,
             next_seq: 0,
@@ -227,21 +344,23 @@ impl Turn {
 
     /// The utterance is in a pause (called for each of its frames): its words so far are asked for, once.
     pub(crate) fn pause(&mut self) {
-        let Some(open) = self.open.as_mut().filter(|open| open.early.is_none() && open.previews) else {
+        let Some(open) = self.open.as_ref().filter(|open| open.early.is_none() && open.previews) else {
             return;
         };
         let Some(stt) = self.stt.clone().filter(|_| self.refused.is_empty()) else {
             return;
         };
+        let recording = self.recording(open, usize::MAX);
         self.pauses += 1;
         let pause = self.pauses;
-        open.early = Some(Early { pause, text: None });
-        let wav = wav::encode_mono16(&open.pcm, RATE);
+        if let Some(open) = self.open.as_mut() {
+            open.early = Some(Early { pause, text: None });
+        }
         self.asked = Some(Instant::now());
         self.spawn(move || {
             Msg::Stt(Done::Early {
                 pause,
-                result: clients::transcribe(&stt, &wav),
+                result: recording.words(&stt),
             })
         });
     }
@@ -256,7 +375,9 @@ impl Turn {
     /// How the open utterance sounds in its pause.
     pub(crate) fn over(&self) -> Over {
         let early = self.open.as_ref().and_then(|open| open.early.as_ref());
-        early.and_then(|e| e.text.as_deref()).map_or(Over::Unsure, over)
+        early
+            .and_then(|e| e.text.as_ref())
+            .map_or(Over::Unsure, |words| over(&words.text))
     }
 
     /// Loads a recogniser that may have been unloaded, while the user still speaks.
@@ -274,12 +395,42 @@ impl Turn {
     /// dropped, so an utterance never holds what was said while it was closed.
     pub(crate) fn forget(&mut self) {
         self.tail.clear();
+        self.plain.tail.clear();
+    }
+
+    /// What other programs play, as the speakers get it.
+    pub(crate) fn push_room(&mut self, frame: &[i16]) {
+        self.room.push(frame, self.open.is_some());
+    }
+
+    /// The mic before the echo canceller.
+    pub(crate) fn push_plain(&mut self, frame: &[i16]) {
+        self.plain.push(frame, self.open.is_some());
+    }
+
+    /// The last `most` samples of `open`, to be recognised. While other programs play it is the mic before the canceller,
+    /// which takes a part of the user's voice out with them: of 78 words said over music 77 were right without it and 39
+    /// behind it, over a talk 77 and 64 (2026-12-28). Over a reply it is what the canceller leaves.
+    fn recording(&self, open: &Open, most: usize) -> Recording {
+        let room = self.room.last(most);
+        let others = sounds(room);
+        let plain = Some(self.plain.last(most)).filter(|plain| others && !open.over_reply && !plain.is_empty());
+        Recording {
+            wav: Arc::new(wav::encode_mono16(plain.unwrap_or_else(|| last(&open.pcm, most)), RATE)),
+            room: others.then(|| Arc::new(wav::encode_mono16(room, RATE))),
+        }
     }
 
     /// Whether nothing of a reply sounded in the last frame.
     #[cfg(test)]
     pub(crate) fn is_alone(&self) -> bool {
         self.alone
+    }
+
+    /// What was recorded beside the utterance opened last: what other programs play, and the plain mic.
+    #[cfg(test)]
+    pub(crate) fn beside(&self) -> (&[i16], &[i16]) {
+        (&self.room.kept, &self.plain.kept)
     }
 
     /// The audio of the open utterance.
@@ -316,6 +467,7 @@ impl Turn {
             if voiced {
                 open.loudness.add(frame);
             }
+            open.over_reply |= !alone;
             if let Some(samples) = open.alone.as_mut().filter(|_| voiced && alone) {
                 *samples += frame.len() as u64;
             }
@@ -345,8 +497,11 @@ impl Turn {
         let samples = usize::try_from(now.saturating_sub(onset) + LEAD_IN).unwrap_or(usize::MAX);
         let take = samples.min(self.tail.len());
         let pcm: Vec<i16> = self.tail.iter().skip(self.tail.len() - take).copied().collect();
+        self.room.begin(take);
+        self.plain.begin(take);
         self.open = Some(Open {
             pcm,
+            over_reply: !self.alone,
             next_partial: onset + PARTIAL_EVERY,
             previews: true,
             early: None,
@@ -372,7 +527,7 @@ impl Turn {
         let seq = self.next_seq;
         self.next_seq += 1;
         let recording = Sent {
-            wav: Arc::new(wav::encode_mono16(&open.pcm, RATE)),
+            recording: self.recording(&open, usize::MAX),
             voiced_ms,
             alone_ms: open.alone.map(|samples| samples * 1000 / u64::from(RATE)),
             faint,
@@ -410,7 +565,7 @@ impl Turn {
     }
 
     /// The words asked for in pause `pause`: the final of an utterance that has ended since, or how the open one sounds.
-    fn early(&mut self, pause: u64, result: Result<String, ClientError>) -> Vec<Event> {
+    fn early(&mut self, pause: u64, result: Result<Words, ClientError>) -> Vec<Event> {
         if let Some(seq) = self.awaited.remove(&pause) {
             let voiced_ms = self.sent.get(&seq).map_or(0, |sent| sent.voiced_ms);
             return self.done(Done::Final { seq, voiced_ms, result });
@@ -440,10 +595,10 @@ impl Turn {
         let (Some(stt), Some(sent)) = (self.stt.clone(), self.sent.get(&seq)) else {
             return;
         };
-        let (wav, voiced_ms) = (Arc::clone(&sent.wav), sent.voiced_ms);
+        let (recording, voiced_ms) = (sent.recording.clone(), sent.voiced_ms);
         self.spawn(move || {
             std::thread::sleep(wait);
-            let result = clients::transcribe(&stt, &wav);
+            let result = recording.words(&stt);
             Msg::Stt(Done::Final { seq, voiced_ms, result })
         });
     }
@@ -486,7 +641,7 @@ impl Turn {
     }
 
     /// A partial's text, shown only while its utterance is open and capture is up (SHOULD 2).
-    fn partial(&self, epoch: u64, text: String) -> Vec<Event> {
+    fn partial(&self, epoch: u64, Words { text, .. }: Words) -> Vec<Event> {
         let current = self.open.is_some() && epoch == self.epoch;
         if self.is_down() || !current || text.is_empty() {
             Vec::new()
@@ -526,7 +681,7 @@ impl Turn {
     }
 
     /// The service took the recording `seq`: its text is shown, or that it held no words is said.
-    fn answered(&mut self, seq: u64, voiced_ms: u64, text: String) -> Vec<Event> {
+    fn answered(&mut self, seq: u64, voiced_ms: u64, Words { text, others }: Words) -> Vec<Event> {
         if !text.is_empty() && keep_transcript(&text, voiced_ms) {
             let (alone_ms, faint) = self
                 .sent
@@ -543,7 +698,14 @@ impl Turn {
             );
         }
         let mut events = self.settle(seq, None);
-        events.push(not_words("the recogniser found no words"));
+        events.push(if others {
+            Event::Notice {
+                kind: "other_audio".into(),
+                detail: "another program played it".into(),
+            }
+        } else {
+            not_words("the recogniser found no words")
+        });
         events
     }
 
@@ -588,14 +750,13 @@ impl Turn {
         let Some(open) = self.open.as_ref() else {
             return;
         };
-        let keep_from = open.pcm.len().saturating_sub(PARTIAL_CAP);
-        let wav = wav::encode_mono16(&open.pcm[keep_from..], RATE);
+        let recording = self.recording(open, PARTIAL_CAP);
         self.partial_in_flight = true;
         let epoch = self.epoch;
         self.spawn(move || {
             Msg::Stt(Done::Partial {
                 epoch,
-                result: clients::transcribe(&stt, &wav),
+                result: recording.words(&stt),
             })
         });
     }
@@ -700,6 +861,186 @@ mod tests {
         );
     }
 
+    /// A recogniser that gives `answers` one after the other.
+    fn recogniser(answers: &'static [&'static str]) -> Stt {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (stream, answer) in listener.incoming().zip(answers) {
+                recognise(stream.unwrap(), answer);
+            }
+        });
+        Stt::new(
+            Endpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            None,
+            None,
+        )
+    }
+
+    fn recognise(mut stream: std::net::TcpStream, answer: &str) {
+        use std::io::{Read as _, Write as _};
+        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+        while !request.ends_with(b"boundary--\r\n") {
+            let n = stream.read(&mut chunk).unwrap();
+            request.extend_from_slice(&chunk[..n]);
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\n\r\n{{\"text\":\"{answer}\"}}").unwrap();
+    }
+
+    /// An utterance of a second, which the canceller leaves at 1000, the plain mic hears at 2000 and in which other
+    /// programs play at `room`.
+    fn over_others(room: i16, over_reply: bool) -> Turn {
+        let mut turn = with_service();
+        for i in 0..128 {
+            if i == 112 {
+                turn.start(111 * 512, 112 * 512);
+            }
+            turn.push_room(&[room; 512]);
+            turn.push_plain(&[2000; 512]);
+            turn.push(&[1000.0 / 32767.0; 512], i * 512, true, !over_reply);
+        }
+        turn
+    }
+
+    /// The operator, 28 December 2026: a podcast in his browser became his prompts.
+    #[test]
+    fn with_other_programs_playing_the_plain_mic_and_what_they_play_are_recognised() {
+        let recording = |turn: &Turn, most| turn.recording(turn.open.as_ref().unwrap(), most);
+        let level = |wav: &[u8]| i16::from_le_bytes([wav[44], wav[45]]);
+        let samples = |wav: &[u8]| (wav.len() - 44) / 2;
+        let alone = recording(&over_others(50, false), usize::MAX);
+        assert_eq!((level(&alone.wav), alone.room), (1000, None), "nothing else sounds");
+        let turn = over_others(3000, false);
+        let over = recording(&turn, usize::MAX);
+        let room = over.room.unwrap();
+        assert_eq!((level(&over.wav), level(&room)), (2000, 3000));
+        // The mic from half a second before its audio, which begins 400 ms before the onset, and the others from two.
+        let own = turn.heard().unwrap().len();
+        assert_eq!((samples(&over.wav), samples(&room)), (own + 8000, own + 32_000));
+        let last = recording(&turn, 4000);
+        assert_eq!((samples(&last.wav), samples(&last.room.unwrap())), (12_000, 36_000));
+        let reply = recording(&over_others(3000, true), usize::MAX);
+        assert_eq!(level(&reply.wav), 1000, "the plain mic would hold the reply");
+        assert!(reply.room.is_some());
+    }
+
+    /// A reply that starts while the user is speaking: his voice is then taken from the canceller's side again.
+    #[test]
+    fn a_reply_that_starts_during_an_utterance_makes_it_an_utterance_over_a_reply() {
+        let mut turn = with_service();
+        for i in 0..64 {
+            if i == 16 {
+                turn.start(15 * 512, 16 * 512);
+            }
+            turn.push_room(&[3000; 512]);
+            turn.push_plain(&[2000; 512]);
+            // No reply at first; it starts at frame 30.
+            turn.push(&[1000.0 / 32767.0; 512], i * 512, true, i < 30);
+        }
+        let recording = turn.recording(turn.open.as_ref().unwrap(), usize::MAX);
+        let level = i16::from_le_bytes([recording.wav[44], recording.wav[45]]);
+        assert_eq!(level, 1000, "what the canceller leaves, not the plain mic");
+    }
+
+    #[test]
+    fn the_plain_mic_of_a_time_it_was_closed_is_kept_nowhere() {
+        let mut turn = with_service();
+        turn.push_plain(&[2000; 512]);
+        turn.push_room(&[3000; 512]);
+        turn.forget();
+        turn.start(512, 512);
+        assert_eq!(turn.plain.last(usize::MAX), [0i16; 0]);
+        assert_eq!(turn.room.last(usize::MAX).len(), 512);
+        for _ in 0..60 {
+            turn.push_plain(&[1; 512]);
+        }
+        assert_eq!(
+            turn.plain.tail.len(),
+            super::PRE_ROLL + super::PLAIN_LEAD,
+            "a tail, not more"
+        );
+    }
+
+    #[test]
+    fn a_program_sounds_from_three_tenths_of_a_second_on() {
+        let mut room = vec![0; 16_000];
+        room[..9 * 512].fill(3000);
+        assert!(!super::sounds(&room), "a message tone");
+        room[9 * 512..10 * 512].fill(-3000);
+        assert!(super::sounds(&room));
+        assert!(!super::sounds(&vec![100; 16_000]) && super::sounds(&vec![101; 16_000]));
+    }
+
+    #[test]
+    fn the_words_another_program_said_are_taken_out_and_said_to_be() {
+        let recording = |room: bool| super::Recording {
+            wav: Arc::new(crate::wav::encode_mono16(&[1; 512], 16_000)),
+            room: room.then(|| Arc::new(crate::wav::encode_mono16(&[2; 512], 16_000))),
+        };
+        let words = |answers, room| {
+            let words = recording(room).words(&recogniser(answers)).unwrap();
+            (words.text, words.others)
+        };
+        assert_eq!(
+            words(&["Stop the build.", ""], false),
+            ("Stop the build.".to_owned(), false)
+        );
+        assert_eq!(
+            words(&["Stop the build. ", "the light of asia"], true),
+            ("Stop the build.".to_owned(), false)
+        );
+        assert_eq!(
+            words(
+                &["The light of Asia and I", "the light of asia and i read in that"],
+                true
+            ),
+            (String::new(), true)
+        );
+        let mixed = &[
+            "the light of Asia Stop the build now.",
+            "the light of asia and i read in that",
+        ];
+        assert_eq!(words(mixed, true), ("Stop the build now.".to_owned(), true));
+    }
+
+    /// Without the words of the podcast it cannot be told from the user: it is not sent as his.
+    #[test]
+    fn while_it_is_not_known_what_another_program_said_nothing_is_sent() {
+        let recording = super::Recording {
+            wav: Arc::new(crate::wav::encode_mono16(&[1; 512], 16_000)),
+            room: Some(Arc::new(crate::wav::encode_mono16(&[2; 512], 16_000))),
+        };
+        assert!(recording.words(&recogniser(&["The light of Asia"])).is_err());
+    }
+
+    #[test]
+    fn an_utterance_that_was_another_program_is_no_message_and_says_so() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        turn.end(1000, false);
+        let words = |text: &str| super::Words {
+            text: text.to_owned(),
+            others: true,
+        };
+        let mut done = |seq, text| {
+            let events = turn.done(Done::Final {
+                seq,
+                voiced_ms: 1000,
+                result: Ok(words(text)),
+            });
+            events
+                .into_iter()
+                .map(|event| match event {
+                    Event::Notice { kind, .. } => kind,
+                    Event::Transcript { text, .. } => text,
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(done(0, ""), ["other_audio"]);
+        assert_eq!(done(1, "Stop the build."), ["Stop the build."]);
+    }
+
     /// A speech service that is asked nothing: its port is closed, and the answers are fed by hand.
     fn with_service() -> Turn {
         let stt = Stt::new(Endpoint::parse("http://127.0.0.1:1").unwrap(), None, None);
@@ -710,7 +1051,7 @@ mod tests {
         shown(&turn.done(Done::Final {
             seq,
             voiced_ms: 1000,
-            result: result.map(str::to_owned),
+            result: result.map(super::Words::from),
         }))
     }
 

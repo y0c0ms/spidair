@@ -46,6 +46,10 @@ pub struct Open {
     /// and for which no echo canceller can be loaded, counts as headphones: the mic stays open while a reply plays. It
     /// never does on an output that says it is a speaker. Absent means off.
     pub barge_in_without_canceller: Option<bool>,
+    /// Whether what other programs play is kept from the agent (`voice.ignoreOtherAudio`): the echo canceller takes out
+    /// all that the speakers play, not only the reply. Absent means on.
+    #[serde(default)]
+    pub ignore_other_audio: Option<bool>,
     /// The folder that keeps the audio of the phrases of `prepare`, so they are ready when voice turns on and the speech
     /// service is slow. Only those fixed phrases are written, never a reply. Absent means they are kept in memory only.
     #[serde(default)]
@@ -353,6 +357,7 @@ mod tests {
             tts_url: None,
             barge_in: None,
             barge_in_without_canceller: None,
+            ignore_other_audio: None,
             phrase_dir: None,
         }
     }

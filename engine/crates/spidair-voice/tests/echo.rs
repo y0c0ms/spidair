@@ -2,7 +2,7 @@
 //! the user's: a capture is echo when at least 60% of its words are in the last 2 s of spoken text and it opened within 2 s
 //! of playback ending.
 
-use spidair_voice::echo::{OPEN_AFTER_END_MS, SHARE_MIN, SpokenTail, WINDOW_MS, is_echo, share, words};
+use spidair_voice::echo::{OPEN_AFTER_END_MS, SHARE_MIN, SpokenTail, WINDOW_MS, is_echo, share, without_played, words};
 
 #[test]
 fn vm56_words_are_lower_case_and_without_punctuation() {
@@ -117,5 +117,82 @@ fn f6_the_matcher_is_not_fooled_by_the_user_saying_other_words() {
     assert!(
         !is_echo("no wait stop that one", &tail, 5_300, Some(5_000)),
         "the user's correction shares no words with the reply: an utterance, not echo"
+    );
+}
+
+/// A talk that played on the speakers on 28 December 2026, as the recogniser heard it.
+const TALK: &str = "I was reading yesterday a poem called The Light of Asia, and I read in that how a Buddha, seeing a \
+tigress perishing of thirst, with her mouth upon the dry stone of a stream, offered himself.";
+
+#[test]
+fn what_another_program_played_is_not_the_users() {
+    for heard in [
+        TALK,
+        "a poem called the light of Asia and I read",
+        // Misheard behind the canceller, at the edges and in the middle.
+        "Yesterday a poem cold The Light of Asia, and I read in that how a Buddha seeing the tigers perishing of thirst.",
+        "the dry stone",
+    ] {
+        assert_eq!(without_played(heard, TALK), "", "{heard}");
+    }
+}
+
+#[test]
+fn the_users_words_over_it_are_kept() {
+    let his = "Please check whether the backup of last night has finished.";
+    assert_eq!(without_played(his, TALK), his);
+    assert_eq!(without_played(his, ""), his);
+    assert_eq!(without_played("Yes.", TALK), "Yes.");
+    let mixed = format!("I was reading yesterday a poem. {his} And I read in that how a Buddha");
+    assert_eq!(without_played(&mixed, TALK), his);
+    let behind = format!("the light of Asia, and I read {his}");
+    assert_eq!(without_played(&behind, TALK), his);
+    let before = format!("{his} with her mouth upon the dry stone of a stream");
+    assert_eq!(without_played(&before, TALK), his);
+    assert_eq!(without_played("  ", TALK), "");
+}
+
+/// The gaps between played parts: a word or two that sounds like what was played is the same, misheard; more, or words
+/// that are other words, are the user's.
+#[test]
+fn the_gaps_between_played_parts_are_judged_by_their_length_and_sound() {
+    // The user's two words before a played phrase are his, though what played before it is in between.
+    assert_eq!(
+        without_played("Please check light of asia", "the light of asia"),
+        "Please check"
+    );
+    // Two words between played parts, of which two were played: misheard.
+    assert_eq!(without_played("p1 p2 p3 a b q1 q2 q3", "p1 p2 p3 x y q1 q2 q3"), "");
+    // Four words between played parts, three played there: his.
+    assert_eq!(
+        without_played("p1 p2 p3 a b c d q1 q2 q3", "p1 p2 p3 x y z q1 q2 q3"),
+        "a b c d"
+    );
+    // Three words between played parts, only one played there: his.
+    assert_eq!(
+        without_played("p1 p2 p3 a b c q1 q2 q3", "p1 p2 p3 x q1 q2 q3"),
+        "a b c"
+    );
+    // Two words between played parts and four played there: his.
+    assert_eq!(
+        without_played("p1 p2 p3 a b q1 q2 q3", "p1 p2 p3 w x y z q1 q2 q3"),
+        "a b"
+    );
+    // One word before a played phrase is never his.
+    assert_eq!(without_played("qq p1 p2 p3", "x y z p1 p2 p3"), "");
+    // Four words that sound like the four played there: the same, misheard.
+    assert_eq!(
+        without_played("p1 p2 p3 ab bc cd de q1 q2 q3", "p1 p2 p3 aa bb cc dd q1 q2 q3"),
+        ""
+    );
+    // Exactly half their letters differ: the same, misheard, not the user's.
+    assert_eq!(
+        without_played("p1 p2 p3 xb xd xf xh q1 q2 q3", "p1 p2 p3 ab cd ef gh q1 q2 q3"),
+        ""
+    );
+    // The user's four words after a played part, sounding like the four played ones: the same, misheard.
+    assert_eq!(
+        without_played("p1 p2 p3 aa xb cc yd", "p1 p2 p3 aa bb cc dd z1 z2 z3 z4 z5 z6 z7 z8"),
+        ""
     );
 }
