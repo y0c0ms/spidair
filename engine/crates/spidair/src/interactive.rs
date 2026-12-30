@@ -1490,8 +1490,8 @@ impl Controls {
     /// when it was compacted. Every compaction the operator starts goes through here (`/compact`, the cache-idle and
     /// predicted-bust questions, the loop host).
     async fn compact(&self) -> bool {
-        drop(self.settle().await);
-        match self.agent.compact().await {
+        let held = self.settle().await;
+        match held.compact().await {
             Ok(outcome) => {
                 self.refresh_context();
                 self.notify(format!("Compacted from {} tokens", outcome.tokens_before), Level::Info);
@@ -4163,6 +4163,42 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// A prompt queued behind a running answer: `/compact` ends the answer, compacts the conversation, and only then
+    /// sends the queued prompt, once.
+    #[tokio::test]
+    async fn a_prompt_queued_behind_an_answer_is_sent_once_after_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let mut cfg = AgentConfig::new(provider, model("p", "a", true));
+        cfg.compaction = Some(Arc::new(Summarizer));
+        let agent = Agent::new(cfg);
+        let (controls, mut ui, _tx, _commands) = session_controls_with(agent.clone(), dir.path(), None);
+
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::Prompt("second".into())).await);
+        assert!(apply(&controls, AppCommand::Compact).await);
+        let sent = notices(&drain(&mut ui));
+        assert!(sent.iter().any(|(t, _)| t == "Compacted from 1234 tokens"), "{sent:?}");
+        assert!(
+            !sent.iter().any(|(t, _)| t.starts_with("Compaction failed")),
+            "{sent:?}"
+        );
+        assert_eq!(
+            next_request(&mut requests).await,
+            ["second"],
+            "the queued prompt is sent after the compaction"
+        );
+        gate.add_permits(2);
+        agent.wait_idle().await;
+        assert!(requests.try_recv().is_err(), "the queued prompt was sent once");
     }
 
     #[tokio::test]

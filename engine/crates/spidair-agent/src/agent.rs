@@ -295,16 +295,57 @@ impl Drop for Taking<'_> {
 /// The agent, kept idle while its conversation is replaced (see [`Agent::take_over`]). Dropped, it goes on: with the results
 /// the conversation now in place is owed, and with what asked for a run meanwhile.
 #[must_use = "the agent is only kept idle while this is held"]
-pub struct Held(Agent);
+pub struct Held(Option<Agent>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let agent = &self.0;
-        agent.with(|st| {
-            agent.deliver_owed_in(st);
-            crate::jobs::tell_owed(st);
-            agent.release(st);
+        if let Some(agent) = self.0.take() {
+            agent.with(|st| Self::let_go(&agent, st));
+        }
+    }
+}
+
+impl Held {
+    /// Compacts the conversation from a take-over without letting the agent go in between: the compaction keeps the
+    /// agent busy, a message queued or a job result that comes in keeps its wish, and the agent is released when the
+    /// compaction ends, as dropping the `Held` would, so the wish starts a run after it.
+    pub async fn compact(mut self) -> Result<CompactOutcome> {
+        let Some(agent) = self.0.as_ref() else {
+            return Err(Error::Session("the agent is no longer held".to_owned()));
+        };
+        let agent = agent.clone();
+        let taken = agent.with(|st| {
+            let compaction = st
+                .cfg
+                .compaction
+                .clone()
+                .ok_or_else(|| Error::Config("compaction is not configured".to_owned()));
+            match compaction {
+                Ok(compaction) => {
+                    // The held agent is busy; the compaction's run token is the one `abort` cancels.
+                    let cancel = CancelToken::new();
+                    st.run = Some(cancel.clone());
+                    agent.inner.busy.send_replace(true);
+                    Ok((compaction, cancel))
+                }
+                Err(e) => Err(e),
+            }
         });
+        let result = match taken {
+            Ok((compaction, cancel)) => agent.run_compaction(compaction.as_ref(), cancel).await,
+            Err(refused) => Err(refused),
+        };
+        if let Some(agent) = self.0.take() {
+            agent.with(|st| Self::let_go(&agent, st));
+        }
+        result
+    }
+
+    /// Releases what the `Held` kept: reports owed to this conversation, notices, and the run asked for meanwhile.
+    fn let_go(agent: &Agent, st: &mut State) {
+        agent.deliver_owed_in(st);
+        crate::jobs::tell_owed(st);
+        agent.release(st);
     }
 }
 
@@ -530,12 +571,13 @@ impl Agent {
     pub fn start_checked(&self, message: impl Into<Message>, accepted: impl FnOnce(bool)) -> bool {
         let message = message.into();
         let mut st = self.lock();
-        accepted(st.run.is_none());
+        let held = st.taking > 0;
+        accepted(st.run.is_none() && !held);
         if st.stopped() {
             return false;
         }
         usage_wait::on_input(&mut st);
-        if st.run.is_some() {
+        if st.run.is_some() || held {
             st.follow_up.push_back(message);
             st.run_wanted = true;
             log_queues("follow-up queued", st.steering.len(), st.follow_up.len());
@@ -575,7 +617,7 @@ impl Agent {
         if st.stopped() {
             return false;
         }
-        if st.run.is_some() {
+        if st.run.is_some() || st.taking > 0 {
             st.run_wanted = true;
             st.queue_steer(message);
             true
@@ -639,7 +681,7 @@ impl Agent {
     pub(crate) fn start_or_deliver(&self, st: &mut State, message: Message) {
         if st.shut_down() {
             st.add_message(message);
-        } else if st.run.is_some() || st.stopped() {
+        } else if st.run.is_some() || st.stopped() || st.taking > 0 {
             st.run_wanted = true;
             st.deliveries.push(message);
         } else {
@@ -701,7 +743,7 @@ impl Agent {
         while !self.take_or_cancel() {
             self.wait_idle().await;
         }
-        Held(self.clone())
+        Held(Some(self.clone()))
     }
 
     /// Makes the idle agent busy and says so; a run that is active is cancelled instead.
@@ -712,7 +754,6 @@ impl Agent {
             return false;
         }
         st.run = Some(CancelToken::new());
-        st.run_wanted = false;
         self.inner.busy.send_replace(true);
         true
     }
@@ -825,7 +866,7 @@ impl Agent {
     /// the agent ends. [`Agent::abort`] takes the wish back.
     pub fn want_run(&self) {
         let mut st = self.lock();
-        if st.run.is_some() {
+        if st.run.is_some() || st.taking > 0 {
             st.run_wanted = true;
         } else {
             self.start_queued_in(&mut st);
@@ -842,7 +883,7 @@ impl Agent {
 
     /// [`Agent::start_queued`] under the state lock, for the turn loop's error end.
     pub(crate) fn start_queued_in(&self, st: &mut State) -> bool {
-        if st.run.is_some() || st.stopped() {
+        if st.run.is_some() || st.stopped() || st.taking > 0 {
             return false;
         }
         let Some(initial) = Self::take_next_batch(st) else {
@@ -856,7 +897,10 @@ impl Agent {
     /// subscriber that receives `agent_end` finds [`Agent::is_idle`] true, and nothing starts between the two events.
     pub(crate) fn end_run(&self, st: &mut State, added: &[Message]) {
         st.run = None;
-        st.run_wanted = false;
+        // A wish that came in while a take-over holds the agent waits for the drop of its [`Held`].
+        if st.taking == 0 {
+            st.run_wanted = false;
+        }
         // Asked of this run only: a run that failed or was aborted would leave it to stop the next task half-way.
         if st.stop_after_turn == StopAfterTurn::Asked {
             st.stop_after_turn = StopAfterTurn::No;
@@ -1158,7 +1202,7 @@ impl Agent {
         st.run = None;
         st.write_beside();
         self.inner.busy.send_replace(false);
-        if std::mem::take(&mut st.run_wanted) && st.taking == 0 {
+        if st.taking == 0 && std::mem::take(&mut st.run_wanted) {
             self.start_queued_in(st);
         }
     }
@@ -1364,6 +1408,9 @@ impl Agent {
     pub fn switch_conversation(&self, id: Option<String>, messages: Vec<Message>, saved: bool) {
         let mut st = self.lock();
         st.cfg.saved = saved;
+        // A run asked for in the conversation left behind does not start in this one. A take-over that replaces
+        // nothing keeps the wish for its [`Held`]'s drop.
+        st.run_wanted = false;
         Self::rename_session(&mut st, id);
         Self::set_messages(&mut st, messages);
     }
@@ -1501,6 +1548,94 @@ mod tests {
             assert_eq!(told_at_a_stop(&agent, halt).await, ["run-1"], "halt: {halt}");
             assert_eq!(agent.messages().len(), 1, "halt: {halt}");
         }
+    }
+
+    /// The prompt that starts a run is told it starts it; one during a run or a take-over is queued instead.
+    #[tokio::test]
+    async fn start_checked_tells_whether_a_run_starts() {
+        let agent = agent_with(Vec::new());
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("idle"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(true), "an idle agent starts the message's run");
+
+        let agent = agent_with(Vec::new());
+        agent.lock().run = Some(CancelToken::new());
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("busy"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(false), "a message behind the run is queued");
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        let mut accepted = None;
+        assert!(agent.start_checked(UserMessage::new("held"), |started| accepted = Some(started)));
+        assert_eq!(accepted, Some(false), "a message during a take-over is queued");
+        let st = agent.lock();
+        assert!(st.run.is_none(), "the take-over keeps the agent idle");
+        assert_eq!(st.follow_up.len(), 1);
+        assert!(st.run_wanted, "the queued message asks for the run after the take-over");
+    }
+
+    /// A steer while a run or a take-over holds the agent joins the steering queue, not the follow-ups and starts no run.
+    #[tokio::test]
+    async fn steer_or_start_steers_when_a_run_or_take_over_holds_the_agent() {
+        let agent = agent_with(Vec::new());
+        agent.start(UserMessage::new("first"));
+        assert!(agent.steer_or_start(UserMessage::new("while-run")));
+        {
+            let st = agent.lock();
+            assert_eq!(st.steering.len(), 1, "queued as a steer behind the run");
+            assert!(st.follow_up.is_empty());
+            assert!(st.run_wanted);
+        }
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        assert!(agent.steer_or_start(UserMessage::new("while-held")));
+        let st = agent.lock();
+        assert!(st.run.is_none(), "no run starts during a take-over");
+        assert_eq!(st.steering.len(), 1, "queued as a steer for after the take-over");
+        assert!(st.follow_up.is_empty());
+    }
+
+    /// A wish for a run stays a wish while a run or a take-over holds the agent.
+    #[test]
+    fn want_run_keeps_the_wish_for_after_the_run_or_take_over() {
+        let agent = agent_with(Vec::new());
+        agent.lock().run = Some(CancelToken::new());
+        agent.want_run();
+        assert!(agent.lock().run_wanted);
+
+        let agent = agent_with(Vec::new());
+        agent.lock().taking = 1;
+        agent.want_run();
+        let st = agent.lock();
+        assert!(st.run.is_none());
+        assert!(st.run_wanted);
+    }
+
+    /// No queued message starts a run while a run, a stop or a take-over holds the agent; an idle agent starts one.
+    #[tokio::test]
+    async fn start_queued_starts_only_when_the_agent_is_idle() {
+        let busy = agent_with(Vec::new());
+        busy.lock().run = Some(CancelToken::new());
+        busy.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!busy.start_queued(), "a run holds the agent");
+
+        let stopped = agent_with(Vec::new());
+        stopped.lock().stop = Stop::Done;
+        stopped.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!stopped.start_queued(), "a stopped agent takes no run");
+
+        let held = agent_with(Vec::new());
+        held.lock().taking = 1;
+        held.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(!held.start_queued(), "a take-over holds the agent");
+        assert!(held.lock().run.is_none());
+
+        let idle = agent_with(Vec::new());
+        idle.lock().follow_up.push_back(UserMessage::new("queued").into());
+        assert!(idle.start_queued(), "an idle agent starts the queued message");
+        assert!(idle.lock().run.is_some());
     }
 
     #[test]
