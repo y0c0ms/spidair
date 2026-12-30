@@ -989,7 +989,6 @@ pub(crate) fn build_with(
             .as_ref()
             .map_or_else(|| session_id.clone(), |s| lock(s).id().to_owned()),
     );
-    cfg.saved = session.is_some();
     cfg.cwd = cwd.to_path_buf();
     cfg.tool_hook = Some(Arc::clone(&wiring.tool_hook));
     cfg.lifecycle_hooks.clone_from(&wiring.lifecycle);

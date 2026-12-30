@@ -235,9 +235,6 @@ pub struct FilesView {
     pub(crate) focus: Focus,
     /// The path field's text, and the search field's.
     pub(crate) edit: Edit,
-    /// A `Tab` whose folder had not answered yet: the path field as it was then (text and cursor). It completes when the
-    /// answer comes, unless the field was changed meanwhile.
-    tab_waits: Option<(String, usize)>,
     pub(crate) query: Edit,
     pub(crate) mode: Mode,
     /// Whether the list shows the changed paths only.
@@ -411,7 +408,6 @@ impl FilesView {
             epoch: Instant::now(),
             focus: Focus::None,
             edit: Edit::default(),
-            tab_waits: None,
             query: Edit::default(),
             mode: Mode::Name,
             changed_only: false,
@@ -1511,8 +1507,7 @@ impl FilesView {
         let ranking = self
             .names_unranked()
             .then(|| now + if shown { RANKING_POLL } else { LOADING_POLL });
-        let probing = (shown && (self.drives.is_some() || self.folders.waits() || self.tab_waits.is_some()))
-            .then(|| now + LOADING_POLL);
+        let probing = (shown && (self.drives.is_some() || self.folders.waits())).then(|| now + LOADING_POLL);
         let searching = (shown && self.searching()).then(|| now + LOADING_POLL);
         let dropped =
             (!shown && self.holds_names()).then(|| (self.hidden_since.unwrap_or(now) + INDEX_HIDDEN_TTL).max(now));
@@ -1543,9 +1538,7 @@ impl FilesView {
         if answered {
             self.build_roots(false);
         }
-        // Asked every time: the answer may have been taken by a later question's wait, not by `pump` above.
-        let completed = self.complete_waiting();
-        self.pump_drives() || read || answered || completed
+        self.pump_drives() || read || answered
     }
 
     /// The part of [`FilesView::pump`] a key or a click calls first. It leaves the roots row as the last frame drew it: the

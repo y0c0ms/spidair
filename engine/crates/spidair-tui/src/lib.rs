@@ -26,7 +26,6 @@ mod highlight;
 pub mod keyboard;
 pub mod keys;
 pub mod markdown;
-pub mod mention;
 pub mod overlay;
 pub mod panel;
 pub mod paste_file;

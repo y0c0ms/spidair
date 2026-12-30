@@ -229,9 +229,6 @@ impl App {
         loop {
             let now = Instant::now();
             self.tick(now);
-            for cmd in self.take_outbox() {
-                out.send(cmd).ok();
-            }
             // Input that is already waiting is applied before the frame: a burst of resizes or keys costs one draw, at
             // the last size, and a frame never goes out ahead of input the terminal has already delivered (a draw can
             // take seconds on a long transcript, and the input behind it would wait for it).

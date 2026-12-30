@@ -192,21 +192,9 @@ fn footer_follows_streamed_usage() {
     });
     let steps = [
         // The context counts finished messages only: it shows "?" until the answer ends.
-        (
-            streamed(usage(1200, 0, 0.0012)),
-            "$0.0012",
-            "⛁ ?/1k \u{F0142} ↑ 1.2k \u{F0142} ↓ 0",
-        ),
-        (
-            streamed(usage(1200, 300, 0.0021)),
-            "$0.0021",
-            "⛁ ?/1k \u{F0142} ↑ 1.2k \u{F0142} ↓ 300",
-        ),
-        (
-            end(usage(1200, 310, 0.0022)),
-            "$0.0022",
-            "⛁ 151%/1k \u{F0142} ↑ 1.2k \u{F0142} ↓ 310",
-        ),
+        (streamed(usage(1200, 0, 0.0012)), "$0.0012", "⛁ ?/1k › ↑ 1.2k › ↓ 0"),
+        (streamed(usage(1200, 300, 0.0021)), "$0.0021", "⛁ ?/1k › ↑ 1.2k › ↓ 300"),
+        (end(usage(1200, 310, 0.0022)), "$0.0022", "⛁ 151%/1k › ↑ 1.2k › ↓ 310"),
     ];
     for (event, cost, bottom) in steps {
         f.data.add_event(&event);

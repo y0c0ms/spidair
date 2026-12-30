@@ -6,12 +6,10 @@
 //! it is (`session.json`), and one file per message, which the session deletes as it takes the message. A message stays there
 //! while the session is busy with a question or restarts.
 
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, IsTerminal as _, Read};
+use std::io::{self, IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,8 +34,6 @@ const TAKEN: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
 /// The shortest start of a session id that names one.
 const MIN_PREFIX: usize = 6;
-/// Most text one message may carry (64 KiB): longer input is refused and an oversize letter is dropped.
-const MAX_TEXT: usize = 64 * 1024;
 
 /// What a running session says about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +89,6 @@ pub(crate) struct Mailbox {
     dir: PathBuf,
     /// Held while the session runs: the system frees it however the process ends. `None` once it is being closed.
     lock: Option<File>,
-    /// Message files that cannot be removed or set aside: passed over for the life of this mailbox, told once.
-    skipped: Mutex<HashSet<PathBuf>>,
 }
 
 impl Mailbox {
@@ -115,85 +109,29 @@ impl Mailbox {
         let new = temp_beside(&dir.join(ABOUT));
         fs::write(&new, serde_json::to_vec(about)?)?;
         replace_file(&new, &dir.join(ABOUT))?;
-        Ok(Some(Self {
-            dir,
-            lock: Some(lock),
-            skipped: Mutex::new(HashSet::new()),
-        }))
+        Ok(Some(Self { dir, lock: Some(lock) }))
     }
 
     /// Whether a message waits.
     pub(crate) fn has_mail(&self) -> bool {
-        letters(&self.dir).into_iter().any(|path| !self.is_skipped(&path))
+        !letters(&self.dir).is_empty()
     }
 
-    fn is_skipped(&self, path: &Path) -> bool {
-        self.skipped
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(path)
-    }
-
-    /// Sets the file at `path` aside so it is never read again: the name gets `.bad` when the directory allows the
-    /// rename, else the file is passed over for the life of this mailbox.
-    fn set_aside(&self, path: &Path) {
-        if fs::rename(path, path.with_extension("bad")).is_err() {
-            self.skipped
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(path.to_path_buf());
-        }
-    }
-
-    /// Takes the oldest message out. One that cannot be read or is too long is dropped, with a line in the log. A file
-    /// that cannot be removed never holds up the messages behind it: it is set aside, or passed over here, and the
-    /// message in it is still told once.
+    /// Takes the oldest message out. One that cannot be read is dropped, with a line in the log.
     pub(crate) fn take(&self) -> Option<String> {
         for path in letters(&self.dir) {
-            if !self.is_skipped(&path)
-                && let Some(text) = self.take_one(&path)
-            {
-                return Some(text);
+            let read = fs::read(&path).and_then(|bytes| Ok(serde_json::from_slice::<Letter>(&bytes)?));
+            // A message that stays would be sent again and again.
+            if let Err(e) = fs::remove_file(&path) {
+                log_line(&format!("spidair send: {} was not taken: {e}", path.display()));
+                return None;
+            }
+            match read {
+                Ok(letter) => return Some(letter.message()),
+                Err(e) => log_line(&format!("spidair send: {} is no message: {e}", path.display())),
             }
         }
         None
-    }
-
-    /// Takes the message in `path`: its text, or `None` when it is dropped. A message that cannot be removed does not
-    /// hold up the ones behind it, and is still told once: once set aside or passed over it is never read again.
-    fn take_one(&self, path: &Path) -> Option<String> {
-        self.take_one_with(path, &|path| fs::remove_file(path))
-    }
-
-    /// [`Mailbox::take_one`] with the remove it uses (`remove` fails where the mail folder refuses an unlink).
-    fn take_one_with(&self, path: &Path, remove: &dyn Fn(&Path) -> io::Result<()>) -> Option<String> {
-        let read = fs::read(path).and_then(|bytes| Ok(serde_json::from_slice::<Letter>(&bytes)?));
-        if read.as_ref().is_ok_and(|letter| letter.text.len() > MAX_TEXT) {
-            log_line(&format!(
-                "spidair send: {} is too long ({} bytes; at most {MAX_TEXT} bytes): dropped",
-                path.display(),
-                read.as_ref().map_or(0, |letter| letter.text.len())
-            ));
-            if remove(path).is_err() {
-                self.set_aside(path);
-            }
-            return None;
-        }
-        // A message that stays would be sent again and again.
-        if let Err(e) = remove(path) {
-            log_line(&format!("spidair send: {} was not taken: {e}", path.display()));
-            self.set_aside(path);
-            // Set aside under another name where the folder allows a rename, else passed over here: either way it is
-            // never read again, so this is the one time its text can be told.
-            return read.ok().map(|letter| letter.message());
-        }
-        match read {
-            Ok(letter) => Some(letter.message()),
-            Err(e) => {
-                log_line(&format!("spidair send: {} is no message: {e}", path.display()));
-                None
-            }
-        }
     }
 }
 
@@ -337,54 +275,20 @@ fn taken(path: &Path, wait: Duration) -> bool {
     true
 }
 
-/// What a refusal of a text that is too long says to do instead.
-const TOO_LONG_HINT: &str = "write it to a file and send the file's path instead";
-
-/// The text of a message: the words given, else what comes on stdin when `from_stdin` (stdin is no terminal), at most
-/// [`MAX_TEXT`] bytes; trimmed.
-fn message_text(words: &[String], from_stdin: bool, stdin: &mut impl Read) -> Result<String, String> {
-    let mut text = words.join(" ");
-    if text.is_empty() && from_stdin {
-        // The bytes are bounded before they are decoded: a limit that falls inside a multi-byte character is a text that
-        // is too long, not one that could not be read.
-        let mut bytes = Vec::new();
-        stdin
-            .by_ref()
-            .take(MAX_TEXT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("stdin could not be read: {e}"))?;
-        if bytes.len() > MAX_TEXT {
-            return Err(format!(
-                "the text is too long (more than {MAX_TEXT} bytes): {TOO_LONG_HINT}"
-            ));
-        }
-        text = String::from_utf8(bytes).map_err(|e| format!("stdin is not UTF-8 text: {e}"))?;
+/// `spidair send`: exit code 0 when the message is in the session's mailbox, 1 when it is not, 2 without a text.
+pub(crate) fn run(args: &SendArgs) -> ExitCode {
+    let mut text = args.text.join(" ");
+    if text.is_empty() && !io::stdin().is_terminal() {
+        io::stdin().read_to_string(&mut text).ok();
     }
     let text = text.trim();
     if text.is_empty() {
-        return Err("no text (give it as words, or on stdin)".to_owned());
+        eprintln!("spidair send: no text (give it as words, or on stdin)");
+        return ExitCode::from(2);
     }
-    if text.len() > MAX_TEXT {
-        return Err(format!(
-            "the text is too long (more than {MAX_TEXT} bytes): {TOO_LONG_HINT}"
-        ));
-    }
-    Ok(text.to_owned())
-}
-
-/// `spidair send`: exit code 0 when the message is in the session's mailbox, 1 when it is not, 2 without a text or with
-/// one that is too long.
-pub(crate) fn run(args: &SendArgs) -> ExitCode {
-    let text = match message_text(&args.text, !io::stdin().is_terminal(), &mut io::stdin()) {
-        Ok(text) => text,
-        Err(why) => {
-            eprintln!("spidair send: {why}");
-            return ExitCode::from(2);
-        }
-    };
     let letter = Letter {
         from: args.from.clone(),
-        text,
+        text: text.to_owned(),
     };
     let sent = AgentDir::locate()
         .map_err(|e| e.to_string())
@@ -584,125 +488,5 @@ mod tests {
             assert_eq!(looks.map(|look| look.join().unwrap()), [0, 0], "not found");
             assert_eq!(opened, 100, "opened");
         });
-    }
-    #[cfg(unix)]
-    #[test]
-    fn a_file_that_cannot_be_removed_does_not_hold_up_the_messages_behind_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let agent = tempfile::tempdir().unwrap();
-        let mailbox = Mailbox::open(agent.path(), &about(ID, None)).unwrap().unwrap();
-        let (dir, _) = find(agent.path(), ID, NOW).unwrap();
-        post(&dir, &letter("one")).unwrap();
-        thread::sleep(Duration::from_millis(2));
-        post(&dir, &letter("two")).unwrap();
-        // Nothing in the folder can be removed now (a permission change, a lock): each message is told once, in order,
-        // and nothing waits behind the one that stays.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        assert_eq!(
-            mailbox.take().as_deref(),
-            Some("[wake, a program, not the operator] one")
-        );
-        assert_eq!(
-            mailbox.take().as_deref(),
-            Some("[wake, a program, not the operator] two")
-        );
-        assert_eq!(mailbox.take(), None);
-        assert!(!mailbox.has_mail(), "the files still there are passed over");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    #[test]
-    fn a_message_that_is_too_long_is_refused_and_an_oversize_letter_is_dropped() {
-        let agent = tempfile::tempdir().unwrap();
-        let mailbox = Mailbox::open(agent.path(), &about(ID, None)).unwrap().unwrap();
-        let (dir, _) = find(agent.path(), ID, NOW).unwrap();
-        let long = "x".repeat(MAX_TEXT + 1);
-        let mut nothing: &[u8] = b"";
-        let refused = message_text(std::slice::from_ref(&long), false, &mut nothing).unwrap_err();
-        assert!(
-            refused.contains("too long") && refused.contains(&MAX_TEXT.to_string()),
-            "{refused}"
-        );
-        let ten_mb = vec![b'z'; 10 * 1024 * 1024];
-        let mut stdin: &[u8] = &ten_mb;
-        let refused = message_text(&[], true, &mut stdin).unwrap_err();
-        assert!(
-            refused.contains("too long") && refused.contains(&MAX_TEXT.to_string()),
-            "{refused}"
-        );
-        assert!(
-            refused.contains("write it to a file and send the file's path"),
-            "the refusal says what to do instead: {refused}"
-        );
-        // A limit that falls inside a multi-byte character is text that is too long, not a text that cannot be read.
-        let wide = "ã".repeat(MAX_TEXT);
-        let mut stdin: &[u8] = wide.as_bytes();
-        let refused = message_text(&[], true, &mut stdin).unwrap_err();
-        assert!(refused.contains("too long") && !refused.contains("UTF-8"), "{refused}");
-        let mut stdin: &[u8] = b"  from stdin\n";
-        assert_eq!(message_text(&[], true, &mut stdin).unwrap(), "from stdin");
-        let mut stdin: &[u8] = b"x";
-        assert!(
-            message_text(&[], false, &mut stdin).is_err(),
-            "a terminal's stdin is not read"
-        );
-        post(&dir, &letter(&long)).unwrap();
-        thread::sleep(Duration::from_millis(2));
-        post(&dir, &letter("after")).unwrap();
-        assert_eq!(
-            mailbox.take().as_deref(),
-            Some("[wake, a program, not the operator] after"),
-            "the oversize letter is dropped, not delivered"
-        );
-        assert_eq!(mailbox.take(), None);
-    }
-
-    /// Where the folder refuses an unlink but allows a rename, the message file is set aside under `.bad` and its text is
-    /// still told once (before, it was dropped: the rename made it vanish without an answer).
-    #[test]
-    fn a_message_set_aside_is_still_told_once() {
-        let agent = tempfile::tempdir().unwrap();
-        let mailbox = Mailbox::open(agent.path(), &about(ID, None)).unwrap().unwrap();
-        let (dir, _) = find(agent.path(), ID, NOW).unwrap();
-        let path = post(&dir, &letter("one")).unwrap();
-        let refuses = |_: &Path| Err(io::Error::other("the folder refuses an unlink"));
-        assert_eq!(
-            mailbox.take_one_with(&path, &refuses).as_deref(),
-            Some("[wake, a program, not the operator] one")
-        );
-        assert!(!path.exists(), "set aside under another name");
-        assert!(dir.join(path.with_extension("bad").file_name().unwrap()).exists());
-        assert!(!mailbox.has_mail());
-        assert_eq!(mailbox.take(), None, "told once");
-    }
-    /// The limit to the byte: 64 KiB exactly is sent, one byte more is refused; and a letter at the limit is told,
-    /// one byte over is dropped.
-    #[test]
-    fn the_limit_is_64_kib_to_the_byte() {
-        assert_eq!(MAX_TEXT, 65_536, "64 KiB");
-        let exact = "x".repeat(65_536);
-        let one_more = "x".repeat(65_537);
-        let mut nothing: &[u8] = b"";
-        assert_eq!(
-            message_text(std::slice::from_ref(&exact), false, &mut nothing)
-                .unwrap()
-                .len(),
-            65_536
-        );
-        assert!(message_text(std::slice::from_ref(&one_more), false, &mut nothing).is_err());
-        let mut stdin: &[u8] = exact.as_bytes();
-        assert_eq!(message_text(&[], true, &mut stdin).unwrap().len(), 65_536);
-        let mut stdin: &[u8] = one_more.as_bytes();
-        assert!(message_text(&[], true, &mut stdin).is_err());
-
-        let agent = tempfile::tempdir().unwrap();
-        let mailbox = Mailbox::open(agent.path(), &about(ID, None)).unwrap().unwrap();
-        let (dir, _) = find(agent.path(), ID, NOW).unwrap();
-        let refuses = |_: &Path| Err(io::Error::other("busy"));
-        let over = post(&dir, &letter(&one_more)).unwrap();
-        assert_eq!(mailbox.take_one_with(&over, &refuses), None, "one byte over is dropped");
-        let at = post(&dir, &letter(&exact)).unwrap();
-        let told = mailbox.take_one_with(&at, &refuses).expect("exactly 64 KiB is told");
-        assert!(told.ends_with(&exact), "{}", told.len());
     }
 }

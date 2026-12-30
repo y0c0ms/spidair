@@ -243,50 +243,6 @@ fn an_aborted_compaction_starts_no_run() {
     });
 }
 
-/// A compaction that ends only when it is cancelled: what runs beside it surely meets it.
-struct UntilCancelled;
-
-impl Compaction for UntilCancelled {
-    fn threshold(&self, _model: &Model) -> Option<u64> {
-        None
-    }
-
-    fn compact<'a>(&'a self, _messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
-        Box::pin(async move {
-            while !cancel.is_cancelled() {
-                race::some_time(1).await;
-            }
-            Err(Error::Aborted)
-        })
-    }
-}
-
-/// `new_session` takes the agent over while a compaction runs with a prompt queued behind it: the prompt is not run
-/// first, in the conversation that is being left, with `take_over` waiting for all of it.
-#[test]
-fn a_take_over_during_a_compaction_starts_no_queued_run() {
-    race::explore(|| async {
-        let provider = Answers::done();
-        let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
-        cfg.compaction = Some(Arc::new(UntilCancelled));
-        let agent = Agent::new(cfg);
-        let compacting = agent.clone();
-        let compaction = race::spawn(async move {
-            let _ = compacting.compact().await;
-        });
-        while agent.is_idle() {
-            race::some_time(1).await;
-        }
-        agent.start(UserMessage::new("go on"));
-        let held = agent.take_over().await;
-        assert_eq!(provider.requests.load(Ordering::SeqCst), 0, "the queued prompt ran");
-        agent.clear_queues();
-        drop(held);
-        compaction.await.expect("the compaction");
-        agent.wait_idle().await;
-    });
-}
-
 // Esc while a tool batch ends.
 
 /// Esc comes as the run takes the steers for its next turn. What still waits when Esc has returned goes on waiting: it is

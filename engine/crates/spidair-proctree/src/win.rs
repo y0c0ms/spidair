@@ -60,15 +60,6 @@ pub(crate) fn set_console_event_hold(hold: bool) -> std::io::Result<()> {
     }
 }
 
-/// Removes this process's Ctrl+C ignore (see [`crate::allow_ctrl_c`]).
-pub(crate) fn allow_ctrl_c() -> std::io::Result<()> {
-    // SAFETY: a NULL handler routine with FALSE only removes the ignore; no pointer is passed.
-    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// `bytes` read in the ANSI code page of the system.
 pub(crate) fn ansi_text(bytes: &[u8]) -> String {
     page_text(CP_ACP, bytes)

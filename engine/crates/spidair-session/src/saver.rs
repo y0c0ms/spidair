@@ -186,11 +186,9 @@ pub(crate) fn append_message_entry(session: &mut Session, message: &Message) -> 
                 m.timestamp,
             )
             .map(Some),
-        Message::User(_)
-        | Message::Assistant(_)
-        | Message::ToolResult(_)
-        | Message::System(_)
-        | Message::BashExecution(_) => session.append_message(message.clone()).map(Some),
+        Message::User(_) | Message::Assistant(_) | Message::ToolResult(_) | Message::System(_) => {
+            session.append_message(message.clone()).map(Some)
+        }
         _ => Ok(None),
     }
 }

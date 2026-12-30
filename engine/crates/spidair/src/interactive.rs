@@ -98,7 +98,6 @@ pub(crate) mod scope;
 mod sessions;
 mod small;
 mod trust;
-pub(crate) mod user_shell;
 mod voice_host;
 pub(crate) mod waiting;
 
@@ -284,8 +283,6 @@ pub(crate) async fn run(
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
     restart.follow_plan(wiring.plan_mode());
-    let shell: Arc<user_shell::UserShell> = Arc::default();
-    restart.follow_shell(Arc::clone(&shell));
     let restarting = Arc::clone(&restart);
     host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
@@ -445,8 +442,6 @@ pub(crate) async fn run(
             patience: cache_notice::unattended_after(&env),
         },
         mail: Arc::default(),
-        shell: Arc::clone(&shell),
-        guard: Some(wiring.guard()),
     };
     controls.mail.follow(&controls);
     controls.refresh_commands();
@@ -483,7 +478,6 @@ pub(crate) async fn run(
             no_context_files: args.child.no_context_files,
             append_system_prompt: args.append_system_prompt.is_some(),
         };
-        controls.prompts.lock().unwrap_or_else(PoisonError::into_inner).welcome = Some(reads.clone());
         welcome_recent::spawn(reads, ui_tx.clone());
     }
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -928,10 +922,6 @@ pub(crate) struct Controls {
     attendance: Attendance,
     /// The messages of `spidair send`.
     mail: Arc<mail::Mail>,
-    /// The user's own command that runs (`!command`, see [`user_shell`]).
-    shell: Arc<user_shell::UserShell>,
-    /// The guard that hides the secrets of the user's own commands; `None` in tests.
-    guard: Option<Arc<spidair::guard::GuardHook>>,
 }
 
 impl Controls {
@@ -1597,14 +1587,6 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
             controls.say_if_not_sent(taken, text);
         }
-        AppCommand::Shell { command, hidden } => {
-            let line = format!("{}{command}", if hidden { "!!" } else { "!" });
-            if !user_shell::run(controls, command, hidden) {
-                controls.ui.send(UiRequest::ReturnPrompt(line)).ok();
-                controls.notify(spidair_tui::app::SHELL_BUSY.to_owned(), Level::Warning);
-            }
-        }
-        AppCommand::StopShell => controls.shell.cancel(),
         AppCommand::InterruptTools => controls.agent.interrupt_tools(),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
@@ -1809,8 +1791,6 @@ async fn apply_commands(controls: Controls, commands: UnboundedReceiver<AppComma
             break;
         }
     }
-    // The relay still saves what is said now: what the user's command printed is in the session that is resumed later.
-    controls.shell.stop().await;
     controls.session
 }
 
@@ -1878,7 +1858,6 @@ mod tests {
 
     mod first_request;
     mod switches;
-    mod user_shell;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {
@@ -2439,8 +2418,6 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
-            shell: Arc::default(),
-            guard: None,
         };
         (controls, requests)
     }
@@ -2986,67 +2963,6 @@ mod tests {
         assert!(!runner.budget().may_spawn(2), "and back to Simple it is 2 again");
     }
 
-    /// A session opened in this run brings its swarm mode to the runner too: the screen and the children's depth limit
-    /// speak of the same one.
-    #[tokio::test]
-    async fn a_switch_takes_the_sessions_swarm_mode_to_the_runner() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut leads = Session::create(dir.path(), dir.path()).unwrap();
-        leads.set_leads_mode(true).unwrap();
-        chat(&mut leads, &["alpha", "answer"]);
-        let id = leads.id().to_owned();
-        drop(leads);
-        let (mut controls, _ui, _tx, _commands) =
-            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
-        let runner = Runner::new(
-            spidair_subagents::settings::Settings::default(),
-            Vec::new(),
-            dir.path().join("runs"),
-            dir.path().to_path_buf(),
-            1,
-            None,
-        );
-        controls.runner = Some(Arc::clone(&runner));
-        assert!(apply(&controls, AppCommand::Resume(id)).await);
-        assert!(runner.budget().may_spawn(2), "the Leads session's limit");
-        assert!(apply(&controls, AppCommand::NewSession).await);
-        assert!(!runner.budget().may_spawn(2), "a new session is Simple again");
-    }
-
-    /// The ids of the next Resume list the screen is sent.
-    async fn recent_sessions(ui: &mut UnboundedReceiver<UiRequest>) -> Vec<String> {
-        while let Some(request) = ui.recv().await {
-            if let UiRequest::SetRecent(recent) = request {
-                return recent.sessions.into_iter().map(|s| s.id).collect();
-            }
-        }
-        Vec::new()
-    }
-
-    /// After `/new` the welcome is back: its Resume list is read again, so it has the session just left.
-    #[tokio::test]
-    async fn a_new_session_reads_the_welcome_list_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut talked = Session::create(dir.path(), dir.path()).unwrap();
-        chat(&mut talked, &["alpha", "answer"]);
-        let left = talked.id().to_owned();
-        let current = talked.path().to_owned();
-        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(talked));
-        controls.prompts.lock().unwrap_or_else(PoisonError::into_inner).welcome = Some(welcome_recent::Reads {
-            dir: dir.path().to_path_buf(),
-            cwd: dir.path().to_path_buf(),
-            current: Some(current),
-            agent_dir: dir.path().to_path_buf(),
-            no_context_files: true,
-            append_system_prompt: false,
-        });
-        assert!(apply(&controls, AppCommand::NewSession).await);
-        let listed = tokio::time::timeout(std::time::Duration::from_secs(20), recent_sessions(&mut ui))
-            .await
-            .expect("the welcome is read again");
-        assert_eq!(listed, [left]);
-    }
-
     #[tokio::test]
     async fn set_swarm_is_stored_on_the_session_and_takes_effect_at_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -3087,8 +3003,6 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
-            shell: Arc::default(),
-            guard: None,
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -3171,8 +3085,6 @@ mod tests {
             late: None,
             attendance: present(),
             mail: Arc::default(),
-            shell: Arc::default(),
-            guard: None,
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -3224,15 +3136,9 @@ mod tests {
         controls
             .agent
             .replace_messages(vec![Message::User(UserMessage::new("x"))]);
-        controls.agent.set_session_id(Some("start".into()));
         assert!(apply(&controls, AppCommand::NewSession).await);
         assert_eq!(controls.agent.messages().len(), 0);
         assert!(controls.session.is_none());
-        // Each conversation has an id of its own also without a file: providers and job results key on it.
-        let first = controls.agent.config().session_id;
-        assert!(first.as_deref().is_some_and(|id| id != "start"), "{first:?}");
-        assert!(apply(&controls, AppCommand::NewSession).await);
-        assert_ne!(controls.agent.config().session_id, first);
         assert!(
             notices(&drain(&mut ui))
                 .iter()

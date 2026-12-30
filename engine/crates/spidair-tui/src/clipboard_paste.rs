@@ -84,7 +84,7 @@ pub fn file_actions(paths: &[PathBuf]) -> Vec<FileAction> {
 
 /// The MIME type of an image file by its extension, the types [`clipboard_image::save`] writes; `None` for any other
 /// file.
-pub(crate) fn image_mime(path: &Path) -> Option<&'static str> {
+fn image_mime(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "png" => Some("image/png"),

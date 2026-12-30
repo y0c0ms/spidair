@@ -390,11 +390,6 @@ fn prompt_submit_is_refused_by_block_and_gets_the_prompt() {
     assert_eq!(h.prompt_submit("deploy now"), Err("not today".to_owned()));
     let input: Value = serde_json::from_str(&fs::read_to_string(&seen).unwrap()).unwrap();
     assert_eq!(input["prompt"], "deploy now");
-    // After a switch to another session the hook hears of that one.
-    h.set_session_id("another-session");
-    let _ = h.prompt_submit("again");
-    let after: Value = serde_json::from_str(&fs::read_to_string(&seen).unwrap()).unwrap();
-    assert_eq!(after["session_id"], "another-session");
     assert_eq!(input["hook_event_name"], "UserPromptSubmit");
 }
 

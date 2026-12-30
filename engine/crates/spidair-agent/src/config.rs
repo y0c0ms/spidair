@@ -79,8 +79,6 @@ pub struct AgentConfig {
     pub notify: Option<Notifier>,
     /// Told each background job whose result reached the conversation (see [`JobDelivered`]); `None`: nobody is told.
     pub job_delivered: Option<JobDelivered>,
-    /// Whether the conversation is saved. One that is not cannot be resumed once left, and no notice says it can.
-    pub saved: bool,
 }
 
 impl AgentConfig {
@@ -108,7 +106,6 @@ impl AgentConfig {
             job_grace: std::time::Duration::ZERO,
             notify: None,
             job_delivered: None,
-            saved: true,
         }
     }
 }

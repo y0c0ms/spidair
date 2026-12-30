@@ -146,7 +146,7 @@ fn not_words(detail: &str) -> Event {
 }
 
 /// The wait before a recording that was refused `refused` times is sent again.
-pub(crate) fn retry_wait(refused: u32) -> Duration {
+fn retry_wait(refused: u32) -> Duration {
     Duration::from_secs(1 << refused.min(5)).min(RETRY_MAX)
 }
 

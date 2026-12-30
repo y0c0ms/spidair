@@ -96,13 +96,26 @@ fn e_runs_the_editor_and_the_quit_keys_work_after_it() {
         assert!(Instant::now() < ran_by, "the editor did not run:\n{}", term.screen());
         sleep(Duration::from_millis(20));
     }
-    // The pane is back on the screen: the app has the terminal again.
     term.wait_settled(Duration::from_millis(500));
-    term.wait_for("first line");
 
-    // One pair, and no key after it: once the app has the second Ctrl+C it gives the terminal back and closes, and a
-    // further one is a SIGINT that ends it in the middle of that (a busy machine took longer than 100 ms to close).
-    term.quit();
+    let deadline = Instant::now() + WAIT;
+    while term.is_running() {
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+C did not quit after the editor returned:\n{}",
+            term.screen()
+        );
+        term.send(b"\x03");
+        sleep(Duration::from_millis(100));
+        term.send(b"\x03");
+        sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        term.exit_code(),
+        Some(0),
+        "the app exits cleanly after the quit keys (its last screen, where an error is printed):\n{}",
+        term.screen()
+    );
 }
 
 #[test]

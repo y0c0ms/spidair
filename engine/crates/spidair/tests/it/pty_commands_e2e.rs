@@ -109,7 +109,7 @@ impl Harness {
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let output = pair.master.try_clone_reader().unwrap();
         let (pump_screen, pump_input) = (Arc::clone(&screen), Arc::clone(&input));
-        thread::spawn(move || pump(crate::interactive_pty::whole_frames(output), &pump_screen, &pump_input));
+        thread::spawn(move || pump(output, &pump_screen, &pump_input));
         Term {
             child,
             input,
@@ -500,7 +500,7 @@ fn model_command_completes_and_switches_the_next_request_to_the_new_model() {
     // The footer shows the model in use now. The prompt frame's model segment is the model id alone (Node's frame; the
     // provider is in the "Model: provider/model" notice above).
     term.wait_settled(Duration::from_millis(100));
-    let footer = format!("{ALT_MODEL} \u{F0142}");
+    let footer = format!("{ALT_MODEL} ›");
     assert!(
         footer_rows(&term.screen()).contains(&footer),
         "footer does not show {footer:?}:\n{}",

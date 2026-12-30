@@ -43,7 +43,6 @@ use crate::restart::VoiceBefore;
 
 #[cfg(test)]
 mod config_tests;
-mod dictation;
 mod talk;
 
 /// The helper's file name (the install puts it beside spidair, as `spidair-pdf` is).
@@ -80,14 +79,6 @@ const PUSH_TO_TALK: &str = "Push to talk: the mic starts muted; alt+u opens and 
 /// A restart by a build that does not carry voice over, after spoken messages.
 const OFF_SINCE_RESTART: &str = "Voice is off since the restart: alt+v turns it on";
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
-
-/// Starts a thread of the voice host, named `voice-*`: with voice off the engine has none (VM-190), and the name is
-/// how that is checked.
-fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
-    if let Err(error) = std::thread::Builder::new().name(name.to_owned()).spawn(run) {
-        log(&format!("no thread {name}: {error}"));
-    }
-}
 
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
 fn log(line: &str) {
@@ -244,8 +235,6 @@ struct Live {
     looked: Instant,
     /// The microphone is this session's for as long as the helper runs.
     hold: Arc<Hold>,
-    /// The recording of hold to speak on this helper's mic, by the number the screen gave it.
-    hold_id: Option<u32>,
 }
 
 /// What tells that the settings file was changed.
@@ -274,9 +263,6 @@ fn manners(config: &VoiceConfig) -> Manners {
 #[derive(Default)]
 pub(crate) struct Voice {
     live: Mutex<Option<Live>>,
-    /// The recording of hold to speak with voice off.
-    dictation: Mutex<Option<dictation::Dictation>>,
-    desk: Mutex<Option<dictation::Desk>>,
     next_id: AtomicU64,
     /// The mic is muted. It outlives a helper: a new one listens until it is told, and the panel goes on saying "Muted".
     muted: AtomicBool,
@@ -294,7 +280,7 @@ impl Voice {
     /// session: this one then stops listening.
     fn keep(self: &Arc<Self>, id: u64, hold: &Arc<Hold>) {
         let (voice, hold) = (Arc::downgrade(self), Arc::downgrade(hold));
-        spawn("voice-hold", move || {
+        std::thread::spawn(move || {
             // `None` once the session is over and its hold is gone.
             let renewed = || {
                 std::thread::sleep(Hold::BEAT);
@@ -347,9 +333,8 @@ impl Voice {
             link.notice(NO_HELPER);
             return;
         };
-        // The helper of before gives the microphone back first, and so does hold to speak: its words still come.
+        // The helper of before gives the microphone back first.
         self.stop();
-        self.finish_recording();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let hold = match Hold::take(agent_dir, name, id) {
             Ok(hold) => Arc::new(hold),
@@ -359,16 +344,29 @@ impl Voice {
                 return;
             }
         };
-        let Some((mut helper, stdout)) = Helper::spawn(&path) else {
+        let mut helper_process = Process::new(&path);
+        helper_process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // A group of its own: a terminal that closes hangs up this process and not the helper, which then sees its input
+        // end and unloads the echo canceller (found 2026-12-24: the module stayed loaded after the terminal closed).
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut helper_process, 0);
+        let spawned = helper_process.spawn();
+        let Ok(mut child) = spawned else {
             link.show(SpeechEvent::Power(false));
             link.notice(NO_HELPER);
             return;
         };
-        log(&format!(
-            "helper started (pid {}, mode {:?})",
-            helper.child.id(),
-            config.mode
-        ));
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            reap(child, false);
+            link.show(SpeechEvent::Power(false));
+            link.notice(NO_HELPER);
+            return;
+        };
+        log(&format!("helper started (pid {}, mode {:?})", child.id(), config.mode));
+        let mut helper = Helper { child, stdin };
         helper.send(&Command::Open(open_of(config, stt_url, tts_url, agent_dir)));
         if config.mode == ModeSetting::PushToTalk {
             self.muted.store(true, Ordering::SeqCst);
@@ -394,15 +392,15 @@ impl Voice {
             settings_seen: settings_stamp(agent_dir),
             looked: Instant::now(),
             hold: Arc::clone(&hold),
-            hold_id: None,
         };
-        live.prepare_phrases();
+        let acts = live.speak_at(config.speed.get(), false);
+        live.run(acts);
         self.put_in_place(live, muted);
         self.keep(id, &hold);
         let voice = Arc::clone(self);
-        spawn("voice-events", move || read_events(stdout, id, &voice));
+        std::thread::spawn(move || read_events(stdout, id, &voice));
         let voice = Arc::clone(self);
-        spawn("voice-clock", move || {
+        std::thread::spawn(move || {
             while voice.tick(id) {
                 std::thread::sleep(TICK);
             }
@@ -499,11 +497,7 @@ impl Voice {
     /// What the panel asks is done as it is pressed, not after what the command queue still has to do (a `/compact` takes
     /// minutes, and the room is heard meanwhile). Only an "on" is returned, to take its turn: it reads the settings, which a
     /// command before it may be saving.
-    fn at_once(self: &Arc<Self>, command: VoiceCommand) -> Option<VoiceCommand> {
-        if let Some(ask) = dictation::ask_of(command) {
-            self.hold(ask);
-            return None;
-        }
+    fn at_once(&self, command: VoiceCommand) -> Option<VoiceCommand> {
         match command {
             VoiceCommand::On => {
                 self.off_again.store(false, Ordering::SeqCst);
@@ -531,13 +525,17 @@ impl Voice {
         let mut guard = self.lock();
         let Some(live) = guard.as_mut() else { return };
         match command {
-            VoiceCommand::On | VoiceCommand::Off | VoiceCommand::Hold(_) => {}
+            VoiceCommand::On | VoiceCommand::Off => {}
             VoiceCommand::Mute(on) => live.helper.send(&Command::Mute { on }),
             VoiceCommand::Stop => live.stop_speech(),
             VoiceCommand::Speed(speed) => {
-                live.speed = f64::from(speed.hundredths()) / 100.0;
-                live.prepare_phrases();
+                let acts = live.speak_at(f64::from(speed.hundredths()) / 100.0, false);
+                live.run(acts);
             }
+        }
+        // The mic key ends a reply that is read out (operator, 2026-12-28), as Esc does.
+        if matches!(command, VoiceCommand::Mute(_)) && live.talk.is_reading() {
+            live.stop_speech();
         }
     }
 
@@ -582,8 +580,6 @@ impl Voice {
             log("helper stopped (its output ended)");
             live.link.show(SpeechEvent::Power(false));
             live.link.notice(HELPER_STOPPED);
-            let mut live = live;
-            live.dictation_ends();
             reap(live.helper.child, false);
         }
     }
@@ -624,25 +620,6 @@ fn read_events(stdout: ChildStdout, id: u64, voice: &Voice) {
 }
 
 impl Helper {
-    /// Starts the helper at `path`; its events come on the output.
-    fn spawn(path: &Path) -> Option<(Self, ChildStdout)> {
-        let mut process = Process::new(path);
-        process
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // A group of its own: a terminal that closes hangs up this process and not the helper, which then sees its input
-        // end and unloads the echo canceller (found 2026-12-24: the module stayed loaded after the terminal closed).
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut process, 0);
-        let mut child = process.spawn().ok()?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            reap(child, false);
-            return None;
-        };
-        Some((Self { child, stdin }, stdout))
-    }
-
     /// Writes one command line. A helper that has gone is found by its reader, so a failed write is not reported here.
     fn send(&mut self, command: &Command) {
         let _ = self
@@ -695,9 +672,21 @@ impl Live {
         if open != was {
             self.helper.send(&Command::Configure(open));
         }
-        if sounds_new || speaks_now {
+        if sounds_new {
+            let acts = self.speak_at(self.speed, true);
+            self.run(acts);
+        } else if speaks_now {
             self.prepare_phrases();
         }
+    }
+
+    /// Speaks at `speed` from the next sentence on, and with `anew` in another voice.
+    fn speak_at(&mut self, speed: f64, anew: bool) -> Vec<Act> {
+        self.speed = speed;
+        self.prepare_phrases();
+        let mut acts = Vec::new();
+        self.talk.sounds(speed, anew, Instant::now(), &mut acts);
+        acts
     }
 
     /// Carries out what [`Talk`] asks.
@@ -749,9 +738,7 @@ impl Live {
         let now = Instant::now();
         let mut acts = Vec::new();
         match event {
-            // A level is a recording's, and comes in its `dictation` event.
-            Event::Ready { .. } | Event::ProbeResult { .. } | Event::Level { .. } => {}
-            Event::Dictation { event } => self.dictated(*event),
+            Event::Ready { .. } | Event::ProbeResult { .. } => {}
             Event::SpeechStart { .. } => self.talk.speech_start(now),
             Event::SpeechEnd { voiced_ms, .. } => {
                 self.speech_end = Some(now);
@@ -828,11 +815,11 @@ impl Live {
                 ControlAct::AbortRun => self.link.command(AppCommand::Abort),
                 // A question on screen is answered through its own path; the phrases never see one.
                 ControlAct::DenyQuestion => {}
-                ControlAct::Say(line) => self.talk.say_line(line, now, &mut acts),
+                ControlAct::Say(line) => self.talk.say_line(&line, now, &mut acts),
                 ControlAct::Notice(text) => self.link.notice(&text),
                 // The panel's speed chip says it, and the next sentence is heard at it.
                 ControlAct::SetSpeed(quarters) => {
-                    self.speed = f64::from(quarters) / 4.0;
+                    acts.extend(self.speak_at(f64::from(quarters) / 4.0, false));
                     self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
                 }
                 ControlAct::SetProgress(every) => {
@@ -841,7 +828,7 @@ impl Live {
                         || "All right, no progress words.".to_owned(),
                         |every| format!("All right, progress every {every} seconds."),
                     );
-                    self.talk.say_line(said, now, &mut acts);
+                    self.talk.say_line(&said, now, &mut acts);
                 }
             }
         }
@@ -958,9 +945,7 @@ impl Live {
         match answer.stop_reason {
             // What was said of it so far, and its half sentence, are no answer any more.
             StopReason::Aborted => self.talk.stop_speech(now, acts),
-            // The request may be sent again, and the text comes once more, as a new reply: the half sentence at the end of
-            // this one is never spoken.
-            StopReason::Error => {}
+            StopReason::Error => self.talk.reply_broke(acts),
             _ => self.talk.reply_end(&whole, now, acts),
         }
     }
@@ -973,9 +958,8 @@ impl Live {
     }
 
     /// Closes the helper: it releases its devices and exits; a helper that does not exit in time is killed.
-    fn close(mut self) {
-        self.dictation_ends();
-        let Self { mut helper, hold, .. } = self;
+    fn close(self) {
+        let Live { mut helper, hold, .. } = self;
         helper.send(&Command::Close);
         drop(helper.stdin);
         reap(helper.child, true);
@@ -998,7 +982,7 @@ fn failed(messages: &[Message]) -> bool {
 /// Waits for a helper process to exit on a thread of its own (so no zombie is left), killing it first when `kill_after` is
 /// set and it has not exited within the grace period.
 fn reap(mut child: Child, kill_after: bool) {
-    spawn("voice-reaper", move || {
+    std::thread::spawn(move || {
         if kill_after {
             std::thread::sleep(CLOSE_GRACE);
             let _ = child.kill();
@@ -1059,22 +1043,16 @@ fn panel_speed(speed: f64) -> spidair_tui::voice::Speed {
     spidair_tui::voice::Speed::spoken(hundredths)
 }
 
-/// The session's name for another one that wants the microphone: its folder's.
-fn session_name(controls: &Controls) -> String {
-    let folder = controls.cwd();
-    folder
-        .file_name()
-        .map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned())
-}
-
 /// Voice on from the panel, the round button or the start setting: reads the settings, then starts the helper.
 fn start(controls: &Controls) {
     let link = link(controls);
     match read_config(&controls.agent_dir) {
         Ok(config) => {
-            controls
-                .voice
-                .start(link, &config, &controls.agent_dir, session_name(controls));
+            let folder = controls.cwd();
+            let name = folder
+                .file_name()
+                .map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+            controls.voice.start(link, &config, &controls.agent_dir, name);
         }
         Err(text) => {
             link.show(SpeechEvent::Power(false));
@@ -1092,14 +1070,6 @@ pub(super) fn start_with_voice(controls: &Controls, before: VoiceBefore) {
         .as_ref()
         .is_ok_and(|config| config.stt_url.is_some() && config.tts_url.is_some());
     controls.ui.send(UiRequest::VoiceConfigured(configured)).ok();
-    controls.voice.set_desk(dictation::Desk {
-        ui: controls.ui.clone(),
-        agent_dir: controls.agent_dir.clone(),
-        name: session_name(controls),
-    });
-    if dictation::ready(config.as_ref().ok()) {
-        controls.ui.send(UiRequest::HoldReady(true)).ok();
-    }
     let mut goes_on = false;
     if let VoiceBefore::On { muted } = before {
         controls.voice.muted.store(muted, Ordering::SeqCst);
@@ -1423,101 +1393,6 @@ mod tests {
         voice.stop();
     }
 
-    /// The sign stayed on "Listening" for good otherwise: nobody was left to end the recording.
-    #[tokio::test]
-    async fn a_helper_that_crashes_while_the_key_is_held_ends_the_recording_and_voice() {
-        use spidair_tui::voice::hold::Ask;
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("crashes.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nwhile read -r l; do case $l in *dictate*) exit 1;; esac; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let voice = Arc::new(Voice {
-            helper: Some(script),
-            ..Voice::default()
-        });
-        let (link, mut shown) = test_link();
-        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
-        voice.hold(Ask::Start(4));
-        let mut all = String::new();
-        let until = Instant::now() + Duration::from_secs(10);
-        while !(all.contains("id: 4") && all.contains(HELPER_STOPPED)) && Instant::now() < until {
-            all += &texts(&mut shown);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(all.contains("id: 4") && all.contains(HELPER_STOPPED), "{all}");
-        assert!(all.contains("Power(false)") && voice.lock().is_none(), "{all}");
-    }
-
-    /// The words of hold to speak go into the prompt with voice on too, and no second helper is started for them.
-    #[tokio::test]
-    async fn with_voice_on_hold_to_speak_uses_the_helper_that_listens_and_nothing_is_sent() {
-        use spidair_tui::voice::hold::Ask;
-        let dir = tempfile::tempdir().unwrap();
-        let got = dir.path().join("got");
-        let voice = fake_helper(dir.path(), &got);
-        let (link, mut shown) = test_link();
-        let (tx, mut asked) = unbounded_channel();
-        let link = Link {
-            commands: tx.downgrade(),
-            ..link
-        };
-        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
-        let id = voice.lock().as_ref().unwrap().id;
-        let says = |event| {
-            let event = Box::new(event);
-            voice.helper_event(id, Event::Dictation { event });
-        };
-        let words = |text: &str| Event::Transcript {
-            kind: "final".into(),
-            text: text.into(),
-            voiced_ms: Some(900),
-            alone_ms: None,
-            faint: false,
-        };
-        voice.hold(Ask::Finish);
-        voice.hold(Ask::Start(1));
-        says(Event::Level { level: 9, ms: 64 });
-        voice.hold(Ask::Finish);
-        says(words("check the pods"));
-        says(words("twice"));
-        voice.hold(Ask::Start(2));
-        voice.hold(Ask::Cancel);
-        says(words("thrown away"));
-        voice.hold(Ask::Start(3));
-        let sent = commands(&got, 6);
-        let wanted = [
-            "open",
-            "\"down\":true",
-            "\"down\":false",
-            "\"down\":true",
-            "discard",
-            "\"down\":true",
-        ];
-        assert_eq!(sent.len(), wanted.len(), "{sent:?}");
-        assert!(
-            sent.iter().zip(wanted).all(|(line, part)| line.contains(part)),
-            "{sent:?}"
-        );
-        let before = texts(&mut shown);
-        assert!(
-            before.contains("ms: 64") && before.contains("Done(\"check the pods\")"),
-            "{before}"
-        );
-        assert!(!before.contains("twice") && !before.contains("thrown away"), "{before}");
-        assert!(asked.try_recv().is_err(), "nothing goes to the agent");
-        voice.stop();
-        let after = texts(&mut shown);
-        assert!(
-            after.contains("Voice mode was turned off"),
-            "the sign does not stay: {after}"
-        );
-    }
-
     #[tokio::test]
     async fn push_to_talk_starts_muted_and_says_which_key_talks() {
         let dir = tempfile::tempdir().unwrap();
@@ -1801,6 +1676,66 @@ mod tests {
             assert!(told.len() == 2 && told[1].starts_with("stop"), "{told:?}");
         }
         assert_eq!(told_of_an_answer(Some(StopReason::Error)), [first]);
+    }
+
+    /// Operator, 28 December 2026: a reply that is read for minutes stops at the mic key. A mute while the agent still works
+    /// is no stop: the answer is read when it comes.
+    #[tokio::test]
+    async fn the_mic_key_ends_a_reply_that_is_read_out() {
+        let mute = |voice: &Voice| voice.command(VoiceCommand::Mute(true));
+        let unmute = |voice: &Voice| voice.command(VoiceCommand::Mute(false));
+        let ends = |voice: &Voice| ends(voice, StopReason::Stop);
+        assert_eq!(told_of(&[&half_an_answer, &mute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&half_an_answer, &unmute, &ends]), ["speak", "mute", "stop"]);
+        assert_eq!(told_of(&[&mute, &half_an_answer, &ends]), ["mute", "speak", "speak"]);
+    }
+
+    /// The commands the helper got while `steps` were done, by name.
+    fn told_of(steps: &[&dyn Fn(&Voice)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        for step in steps {
+            step(&voice);
+        }
+        voice.stop();
+        closed(&got);
+        let names = commands(&got, 1).into_iter().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+            line["cmd"].as_str().unwrap().to_owned()
+        });
+        names.filter(|name| name != "open" && name != "close").collect()
+    }
+
+    /// The panel's speed is used for what waits, too: the sentences are asked for again.
+    #[tokio::test]
+    async fn a_speed_picked_while_a_reply_is_read_is_used_for_what_was_not_heard_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        half_an_answer(&voice);
+        voice.command(VoiceCommand::Speed(spidair_tui::voice::Speed::spoken(150)));
+        voice.stop();
+        closed(&got);
+        let told: Vec<String> = commands(&got, 5)
+            .iter()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                format!("{} {} {}", line["cmd"].as_str().unwrap(), line["gen"], line["speed"])
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "open null null",
+                "speak 1 1.0",
+                "stop 1 null",
+                "speak 2 1.5",
+                "close null null"
+            ]
+        );
     }
 
     /// The hold is renewed: a session that listens for longer than the 20 s of a heartbeat keeps the microphone.

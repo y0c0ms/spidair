@@ -31,7 +31,7 @@ const GIT_POLL: Duration = Duration::from_millis(50);
 /// How often the folder's repository is checked while the frame is shown (the 1 s tick). A check reads the repository's
 /// stamp (see [`RepoStamp`]); git runs only when the stamp moved since the last read.
 const GIT_PERIOD: Duration = Duration::from_secs(1);
-/// The longest a status goes unread. An edit to a working file moves no stamp, so its changed counts come at this read.
+/// The longest a status goes unread. An edit to a working file moves no stamp, so its dirty count comes at this read.
 const GIT_FALLBACK: Duration = Duration::from_secs(30);
 /// The period once nothing runs and [`GIT_QUIET_READS`] reads in a row found the same status: two git processes a
 /// second were most of an idle session's CPU (2 % on the welcome screen, 2026-12-03). A run, its end, or a change
@@ -91,8 +91,6 @@ pub(super) struct Stats {
     in_browser: bool,
     /// The prompt is a plan's feedback box: the top border says so (see [`Stats::set_feedback`]).
     feedback: bool,
-    /// The prompt holds a command of the user's own (`!command`); true inside when the model is not told of it (`!!`).
-    shell: Option<bool>,
 }
 
 impl Stats {
@@ -126,7 +124,6 @@ impl Stats {
             keys_owner: None,
             in_browser: false,
             feedback: false,
-            shell: None,
         }
     }
 
@@ -373,12 +370,6 @@ impl Stats {
         self.feedback = feedback;
     }
 
-    /// The prompt is a command of the user's own (`!command`), and whether the model is not told of it: the top border says
-    /// what Enter does.
-    pub(super) fn set_shell(&mut self, shell: Option<bool>) {
-        self.shell = shell;
-    }
-
     /// The frame's borders for `width` columns: the frame's values, `scrolled_up` from the transcript.
     pub(super) fn borders(&self, footer: &FooterData, scrolled_up: bool, width: u16) -> Borders {
         let input = self.input(footer, scrolled_up);
@@ -422,9 +413,7 @@ impl Stats {
             thinking: footer.thinking_level.clone(),
             cwd_label: self.cwd_label.clone(),
             branch: self.git.branch.clone(),
-            changed: self.git.changed,
-            added: self.git.added,
-            deleted: self.git.deleted,
+            dirty: self.git.dirty,
             working: self.run_started.map(|start| {
                 let elapsed_ms = millis(now.saturating_duration_since(start));
                 Working {
@@ -460,7 +449,6 @@ impl Stats {
             keys_owner: self.keys_owner.clone(),
             in_browser: self.in_browser,
             feedback: self.feedback,
-            shell: self.shell,
             usage: footer.usage.clone(),
             wait_note: self
                 .waiting
@@ -801,9 +789,7 @@ mod run_tests {
         let mut stats = Stats::new(Instant::now());
         let main = GitStatus {
             branch: Some("main".into()),
-            changed: 2,
-            added: 0,
-            deleted: 0,
+            dirty: 2,
         };
         assert_eq!(
             stats.adopt_git(main.clone()),
@@ -812,7 +798,7 @@ mod run_tests {
         );
         assert_eq!(stats.adopt_git(main.clone()), None, "the same status again is not");
         assert_eq!(stats.git_quiet, 1, "and counts as a quiet read");
-        let dirtier = GitStatus { deleted: 1, ..main };
+        let dirtier = GitStatus { dirty: 3, ..main };
         assert!(stats.adopt_git(dirtier).is_some(), "a changed count is a change");
     }
 }

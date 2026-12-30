@@ -19,7 +19,7 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 30;
 /// The microphone of the round button (Nerd Font nf-fa-microphone, the nerd tier's glyph for voice off).
-const MIC: &str = "\u{f147d}";
+const MIC: &str = "\u{f130}";
 
 fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, mods)), Instant::now());

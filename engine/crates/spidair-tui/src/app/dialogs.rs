@@ -384,8 +384,6 @@ impl App {
             UiRequest::SetThinkingLabel(label) => self.transcript.set_thinking_label(label),
             UiRequest::SetBudget(line) => self.footer.set_budget_line(line),
             UiRequest::Voice(event) => self.voice_event(event, now),
-            UiRequest::Hold(report) => self.hold_report(report),
-            UiRequest::HoldReady(ready) => self.set_hold_ready(ready),
             UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),
             UiRequest::SetUpdate(version) => self.set_update(version),
@@ -406,7 +404,6 @@ impl App {
                 };
                 self.editor.set_text(&draft);
             }
-            UiRequest::UserShell(update) => self.user_shell_update(update, now),
             UiRequest::ReturnPrompt(text) => self.put_back(&[text]),
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,

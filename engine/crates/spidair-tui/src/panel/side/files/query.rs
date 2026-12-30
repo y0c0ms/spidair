@@ -70,16 +70,6 @@ impl FilesView {
             }
             KeyCode::Home => self.query.at = 0,
             KeyCode::End => self.query.at = self.query.text.len(),
-            // As in the prompt and the other filters: what stands before the cursor goes.
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                let mut changed = false;
-                while self.query.backspace() {
-                    changed = true;
-                }
-                if changed {
-                    self.query_changed();
-                }
-            }
             KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
                 self.query.insert(c);
                 self.query_changed();

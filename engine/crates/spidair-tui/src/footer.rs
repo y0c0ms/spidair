@@ -1,4 +1,4 @@
-//! The status lines below the editor, in the look of spidair's `status-line` extension: items joined by the glyph set's separator,
+//! The status lines below the editor, in the look of spidair's `status-line` extension: items joined by ` › `,
 //! each line dropping its least important items first when the terminal is narrow, never wrapping.
 //!
 //! Line 1: model and thinking level, provider, folder, git branch, session name, cost.
@@ -711,10 +711,9 @@ mod tests {
             )
             .to_string()
         };
-        // The nerd separator is nf-md-chevron_right U+F0142.
-        assert_eq!(line(22), "aaaa \u{F0142} bb \u{F0142} cc \u{F0142} dd");
-        assert_eq!(line(16), "aaaa \u{F0142} bb \u{F0142} cc");
-        assert_eq!(line(9), "aaaa \u{F0142} bb");
+        assert_eq!(line(22), "aaaa › bb › cc › dd");
+        assert_eq!(line(16), "aaaa › bb › cc");
+        assert_eq!(line(9), "aaaa › bb");
         assert_eq!(line(2), "aaaa", "rank 0 stays even when too wide");
     }
 
@@ -1013,7 +1012,7 @@ mod tests {
         let top = |f: &Footer| f.lines(80, &t)[0].to_string();
         assert!(!top(&f).contains("PLAN"));
         f.set_plan(true);
-        assert!(top(&f).starts_with("PLAN \u{F0142} m"), "{}", top(&f));
+        assert!(top(&f).starts_with("PLAN › m"), "{}", top(&f));
         assert!(f.data.plan);
         f.set_plan(false);
         assert!(!top(&f).contains("PLAN"));

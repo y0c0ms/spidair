@@ -42,7 +42,6 @@ const GLYPHS: &[(char, &str)] = &[
     ('\u{F0135}', "nf-md-checkbox_marked_outline"),
     ('\u{F013D}', "nf-md-chevron_double_left"),
     ('\u{F013E}', "nf-md-chevron_double_right"),
-    ('\u{F0142}', "nf-md-chevron_right"),
     ('\u{F018D}', "nf-md-console"),
     ('\u{F0219}', "nf-md-file_document"),
     ('\u{F021A}', "nf-md-text_box"),
@@ -59,7 +58,6 @@ const GLYPHS: &[(char, &str)] = &[
     ('\u{F0493}', "nf-md-cog"),
     ('\u{F059F}', "nf-md-web"),
     ('\u{F05B5}', "nf-md-account_hard_hat"),
-    ('\u{F062C}', "nf-md-source_branch"),
     ('\u{F06A9}', "nf-md-robot"),
     ('\u{F0708}', "nf-md-react"),
     ('\u{F0770}', "nf-md-folder_open"),
@@ -72,7 +70,6 @@ const GLYPHS: &[(char, &str)] = &[
     ('\u{F107B}', "nf-md-file_cog"),
     ('\u{F11D7}', "nf-md-note_text_outline"),
     ('\u{F11EA}', "nf-md-spider"),
-    ('\u{F147D}', "nf-md-waveform"),
 ];
 
 /// Whether `code` is in a private-use area, where the Nerd Font glyphs are.

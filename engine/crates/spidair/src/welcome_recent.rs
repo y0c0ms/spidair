@@ -73,14 +73,6 @@ pub struct Reads {
     pub append_system_prompt: bool,
 }
 
-impl Reads {
-    /// These reads with `current` as the session this run writes (it changes with a session switch).
-    pub(crate) fn with_current(mut self, current: Option<PathBuf>) -> Self {
-        self.current = current;
-        self
-    }
-}
-
 /// Reads everything of [`Reads`] on a thread of its own and sends it to `ui` as [`UiRequest::SetRecent`]. Nothing
 /// waits for the reads: the UI draws its placeholder until the values arrive.
 pub fn spawn(reads: Reads, ui: UnboundedSender<UiRequest>) {

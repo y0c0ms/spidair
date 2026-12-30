@@ -9,7 +9,6 @@
 
 mod aec;
 mod barge;
-mod dictate;
 mod down;
 mod echo_path;
 mod fixtures;

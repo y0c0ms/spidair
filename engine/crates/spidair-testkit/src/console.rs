@@ -176,14 +176,12 @@ impl Drop for ConsoleInput {
     }
 }
 
-/// Makes this process ignore Ctrl+C, as a CI runner's or a service's processes do. Windows hands the ignore to every child, so
-/// a spidair started from here starts with it: the case in which the Jobs shell's `^C` once reached no job.
-///
-/// # Errors
-/// The ignore cannot be set.
-pub fn ignore_ctrl_c() -> io::Result<()> {
-    // SAFETY: a NULL handler routine with TRUE only sets the ignore; no pointer is passed.
-    if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
+/// Clears this process's Ctrl+C ignore. A process that ignores Ctrl+C hands the ignore to every child it starts, so a shell
+/// started from it ignores `^C` too: the CI runner's test process does, and its PowerShell then never saw the interrupt.
+/// Unix children get their `SIGINT` back at exec (portable-pty resets it), Windows children do not.
+pub fn allow_ctrl_c() -> io::Result<()> {
+    // SAFETY: a NULL handler routine with FALSE only removes the ignore; no pointer is passed.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

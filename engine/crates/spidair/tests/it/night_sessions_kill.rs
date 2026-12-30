@@ -203,14 +203,8 @@ fn one_round(scenario: Scenario, seed: u64) {
             term.wait_for("streamed words");
             thread::sleep(Duration::from_millis(rng.next_ms(500)));
         }
-        // The delay starts once the call is in the session file: before that the kill would hit no tool call.
-        Scenario::ToolCall => {
-            wait_for_file(&file, "toolu_night_bash");
+        Scenario::ToolCall | Scenario::CheckpointWrite => {
             thread::sleep(Duration::from_millis(rng.next_ms(1500)));
-        }
-        Scenario::CheckpointWrite => {
-            wait_for_file(&file, "toolu_night_write");
-            thread::sleep(Duration::from_millis(rng.next_ms(50)));
         }
     }
     kill9(&mut term);
@@ -221,15 +215,6 @@ fn one_round(scenario: Scenario, seed: u64) {
         after_kill.len() >= before.len() && after_kill[..before.len()] == before[..],
         "{scenario:?} seed {seed}: a complete line on disk before the kill is gone or changed after it"
     );
-    // The command sleeps longer than the delay: the kill hit it, and no result was saved. A write is too quick to say.
-    if matches!(scenario, Scenario::ToolCall) {
-        assert!(
-            !after_kill
-                .iter()
-                .any(|line| line.contains("\"toolResult\"") && line.contains("toolu_night_bash")),
-            "{scenario:?} seed {seed}: the call had ended before the kill"
-        );
-    }
 
     let mut resumed = h.spawn(&["--session", file.to_str().unwrap()]);
     resumed.wait_for(FIRST_ANSWER);

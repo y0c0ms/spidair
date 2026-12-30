@@ -33,11 +33,11 @@ pub const NOTICE_ROWS: u16 = 1;
 pub const BUTTON_WIDTH: u16 = 3;
 /// The narrowest prompt line that shows the mic with voice off (VM-48): narrower screens keep the prompt's columns.
 pub const OFF_BUTTON_MIN_WIDTH: u16 = 60;
-/// The round button's glyph: a sound wave (Nerd Font `nf-md-waveform`) when voice is off, the square end icon when on
-/// (VM-48). The microphone beside it is hold to speak, as in Agent Hub's chat.
+/// The round button's glyph: the microphone (Nerd Font `nf-fa-microphone`) when voice is off, the square end icon when on
+/// (VM-48).
 #[must_use]
 pub fn round_glyph(on: bool) -> &'static str {
-    if on { "■" } else { "\u{f147d}" }
+    if on { "■" } else { "\u{f130}" }
 }
 
 /// The panel's glyphs in one icon tier: the round button's two faces, the separator, the status dot and the bars of the
@@ -45,7 +45,7 @@ pub fn round_glyph(on: bool) -> &'static str {
 /// ASCII.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PanelGlyphs {
-    /// The round button with voice off (the sound wave).
+    /// The round button with voice off (the mic).
     pub round_off: &'static str,
     /// The round button with voice on (the end icon).
     pub round_on: &'static str,
@@ -250,7 +250,7 @@ fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, 
                 };
                 (hit, format!("[{}]", controls.speed().label()), style)
             }
-            Hit::Round | Hit::Hold | Hit::Pick(_) => (hit, String::new(), theme.fg(Token::Text)),
+            Hit::Round | Hit::Pick(_) => (hit, String::new(), theme.fg(Token::Text)),
         })
         .collect();
     let gaps = u16::try_from(labels.len().saturating_sub(1)).unwrap_or(0);

@@ -59,16 +59,8 @@ fn frame_input(v: &Value) -> FrameInput {
         thinking: str_of(v, "thinking"),
         cwd_label: str_of(v, "cwdLabel").unwrap_or_default(),
         branch: git.and_then(|g| str_of(g, "branch")),
-        changed: git
-            .and_then(|g| u64_of(g, "changed"))
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0),
-        added: git
-            .and_then(|g| u64_of(g, "added"))
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0),
-        deleted: git
-            .and_then(|g| u64_of(g, "deleted"))
+        dirty: git
+            .and_then(|g| u64_of(g, "dirty"))
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0),
         working: v.get("working").map(|w| Working {
@@ -122,7 +114,6 @@ fn frame_input(v: &Value) -> FrameInput {
             (false, false) => None,
         },
         feedback: false,
-        shell: None,
         quit_armed: bool_of(v, "quitArmed"),
         usage: None,
         wait_note: None,
@@ -381,7 +372,6 @@ fn fixtures_cover_the_frame_states() {
     );
     assert!(fixtures.iter().any(|f| f.cols <= 60), "no narrow fixture: {names:?}");
     assert!(fixtures.iter().any(|f| f.cols >= 120), "no wide fixture: {names:?}");
-    assert!(fixtures.iter().any(|f| f.icons == "nerd"), "no nerd fixture: {names:?}");
 }
 
 fn plain_input(model: &str) -> FrameInput {
@@ -390,9 +380,7 @@ fn plain_input(model: &str) -> FrameInput {
         thinking: None,
         cwd_label: "~/x".into(),
         branch: None,
-        changed: 0,
-        added: 0,
-        deleted: 0,
+        dirty: 0,
         working: None,
         last_run_ms: None,
         elapsed: true,
@@ -414,7 +402,6 @@ fn plain_input(model: &str) -> FrameInput {
         keys_owner: None,
         in_browser: false,
         feedback: false,
-        shell: None,
         quit_armed: false,
         usage: None,
         wait_note: None,
@@ -578,117 +565,5 @@ fn jobs_segment_in_the_bottom_row() {
                 .join(" › ");
             assert_snapshot!(format!("jobs-{jobs}-{width}"), bottom);
         }
-    }
-}
-
-/// The branch item's text, or `None` when the branch item was dropped.
-fn branch_text(b: &Borders) -> Option<String> {
-    b.top
-        .iter()
-        .find(|item| item.segments.iter().any(|seg| seg.text == "main"))
-        .map(|item| item.segments.iter().map(|seg| seg.text.as_str()).collect())
-}
-
-#[test]
-fn changed_files_are_marked_changed_added_deleted_in_theme_colours() {
-    let mut input = plain_input("m");
-    input.branch = Some("main".into());
-    input.changed = 2;
-    input.added = 1;
-    input.deleted = 1;
-    for icons in ["nerd", "unicode", "ascii"] {
-        let g = glyphs(parse_icon_mode(icons));
-        let b = borders(&input, 120, g);
-        let item = b
-            .top
-            .iter()
-            .find(|item| item.segments.iter().any(|seg| seg.text == "main"))
-            .unwrap_or_else(|| panic!("no branch item in {icons}"));
-        let text: String = item.segments.iter().map(|seg| seg.text.as_str()).collect();
-        assert!(text.ends_with("main ~2 +1 -1"), "{icons}: {text:?}");
-        let colour = |needle: &str| -> Token {
-            item.segments
-                .iter()
-                .find(|seg| seg.text == needle)
-                .unwrap_or_else(|| panic!("missing {needle:?} in {icons}"))
-                .token
-        };
-        assert_eq!(colour(" ~2"), Token::Warning, "{icons}");
-        assert_eq!(colour(" +1"), Token::ToolDiffAdded, "{icons}");
-        assert_eq!(colour(" -1"), Token::ToolDiffRemoved, "{icons}");
-    }
-}
-
-#[test]
-fn a_zero_count_is_left_out_and_a_clean_tree_is_only_the_branch() {
-    let g = glyphs(parse_icon_mode("unicode"));
-    let mut input = plain_input("m");
-    input.branch = Some("main".into());
-    input.added = 2;
-    assert_eq!(branch_text(&borders(&input, 120, g)).as_deref(), Some("± main +2"));
-    input.added = 0;
-    input.deleted = 3;
-    assert_eq!(branch_text(&borders(&input, 120, g)).as_deref(), Some("± main -3"));
-    input.deleted = 0;
-    assert_eq!(
-        branch_text(&borders(&input, 120, g)).as_deref(),
-        Some("± main"),
-        "clean shows only the branch"
-    );
-}
-
-#[test]
-fn narrow_frames_drop_marks_with_the_branch_and_keep_the_item_order() {
-    let g = glyphs(parse_icon_mode("unicode"));
-    let mut input = plain_input("m");
-    input.cwd_label = "~/p".into();
-    input.branch = Some("main".into());
-    input.changed = 2;
-    input.added = 1;
-    input.deleted = 1;
-    for width in 10..=100 {
-        let b = borders(&input, width, g);
-        let text = branch_text(&b);
-        let all: String = b
-            .top
-            .iter()
-            .flat_map(|item| item.segments.iter().map(|seg| seg.text.as_str()))
-            .collect();
-        if let Some(branch) = text {
-            assert_eq!(branch, "± main ~2 +1 -1", "at {width}: the marks go together");
-        } else {
-            assert!(
-                !all.contains("~2") && !all.contains("+1") && !all.contains("-1"),
-                "at {width}: {all:?}"
-            );
-        }
-    }
-    // The drop order is today's: cost (rank 5), folder (4), then branch (3) with its marks.
-    let at_32: String = borders(&input, 32, g)
-        .top
-        .iter()
-        .flat_map(|item| item.segments.iter().map(|seg| seg.text.as_str()))
-        .collect();
-    assert!(at_32.contains("main ~2 +1 -1"), "branch fits at 32: {at_32:?}");
-    assert!(!at_32.contains("local"), "cost went first: {at_32:?}");
-    let at_20: String = borders(&input, 20, g)
-        .top
-        .iter()
-        .flat_map(|item| item.segments.iter().map(|seg| seg.text.as_str()))
-        .collect();
-    assert!(!at_20.contains("main"), "branch went with its marks at 20: {at_20:?}");
-}
-
-#[test]
-fn the_three_marks_are_distinct_colours_in_every_builtin_theme() {
-    use spidair_tui::theme::BUILTIN;
-    for (name, json) in BUILTIN {
-        let theme = Theme::from_json(json).unwrap_or_else(|err| panic!("{name}: {err}"));
-        let changed = theme.color(Token::Warning);
-        let added = theme.color(Token::ToolDiffAdded);
-        let removed = theme.color(Token::ToolDiffRemoved);
-        assert_ne!(changed, added, "{name}: changed and added");
-        assert_ne!(changed, removed, "{name}: changed and removed");
-        assert_ne!(added, removed, "{name}: added and removed");
     }
 }

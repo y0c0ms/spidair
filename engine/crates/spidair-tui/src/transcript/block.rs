@@ -447,20 +447,17 @@ fn notice(lines: &[String], token: Token, width: usize, theme: &Theme, icons: Ic
 
 /// `[image: image/png, 34 KB]`.
 pub(crate) fn image_label(image: &ImageContent) -> String {
-    let bytes = image.data.trim_end_matches('=').len() * 3 / 4;
-    format!("[image: {}, {}]", image.mime_type, size_text(bytes))
-}
-
-/// A size as text: `512 B`, `2 KB`, `1.4 MB`.
-pub(crate) fn size_text(bytes: usize) -> String {
-    match bytes {
+    let data = image.data.trim_end_matches('=');
+    let bytes = data.len() * 3 / 4;
+    let size = match bytes {
         n if n < 1024 => format!("{n} B"),
         n if n < 1024 * 1024 => format!("{} KB", n.div_ceil(1024)),
         n => format!(
             "{:.1} MB",
             f64::from(u32::try_from(n / 1024).unwrap_or(u32::MAX)) / 1024.0
         ),
-    }
+    };
+    format!("[image: {}, {size}]", image.mime_type)
 }
 
 /// The text of `blocks` with images as labels, joined by newlines.

@@ -17,7 +17,6 @@ use spidair_types::{AgentEvent, ThinkingLevel};
 use tokio::sync::oneshot;
 
 use super::ApprovalId;
-use super::user_shell::ShellUpdate;
 use crate::boot::welcome_data::Recent;
 use crate::commands::{CommandData, SwarmMode};
 use crate::footer::FooterData;
@@ -51,16 +50,6 @@ pub enum AppCommand {
     /// The messages a restart carried from the old engine's queues are in the agent's queues: start a run with the
     /// next queued batch when no run is active (the host adds this after a restart; the app never sends it).
     StartQueued,
-    /// A `!command` line: the host runs the command in the run's folder as the user's own, and answers with
-    /// [`UiRequest::UserShell`].
-    Shell {
-        /// The command, without the `!`.
-        command: String,
-        /// `!!command`: the model is not told of it.
-        hidden: bool,
-    },
-    /// Esc while the user's own command runs: stops it.
-    StopShell,
     /// Esc while the agent runs: interrupts the tool call it waits for (the run goes on).
     InterruptTools,
     /// Esc twice while the agent runs: stops the run.
@@ -332,10 +321,6 @@ pub enum AppCommand {
 pub enum UiRequest {
     /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
     Voice(SpeechEvent),
-    /// What a hold-to-speak recording reports (see [`crate::voice::hold`]).
-    Hold(crate::voice::hold::Report),
-    /// Whether hold to speak can work here (a speech server is set): its button shows by the prompt.
-    HoldReady(bool),
     /// Whether voice is configured (both endpoints set): the round button shows at the prompt's end even with voice off.
     VoiceConfigured(bool),
     /// A prompt-cache bust (the warning of cache-control): a warning notice that fades, and a warning line in the
@@ -565,8 +550,6 @@ pub enum UiRequest {
     /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored
     /// before the host shuts the agent down.
     Stop,
-    /// The user's own command (`!command`) started, printed something or ended.
-    UserShell(ShellUpdate),
     /// The browser tool's request: open, close or report the browser view in the side panel (see [`BrowserRequest`]).
     /// The answer is the status line the tool shows the model.
     Browser {

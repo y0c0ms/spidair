@@ -128,10 +128,6 @@ pub struct Editor {
     /// Index into the history while browsing (0 = newest) and the draft to restore.
     browsing: Option<(usize, Snapshot)>,
     submitted: Option<String>,
-    /// The submitted prompt is a command of the user's own (see [`Editor::is_shell_line`]).
-    submitted_shell: bool,
-    /// The text is only ever text (see [`Editor::set_takes_shell`]).
-    text_only: bool,
     /// Cursor offset inside the last render area.
     cursor_at: Option<(u16, u16)>,
     frame: Option<EditorFrame>,
@@ -173,8 +169,6 @@ impl Editor {
             history: History::default(),
             browsing: None,
             submitted: None,
-            submitted_shell: false,
-            text_only: false,
             cursor_at: None,
             frame: None,
             framed_bottom: None,
@@ -299,30 +293,6 @@ impl Editor {
     /// The prompt submitted with Enter since the last call: paste markers expanded, trimmed, never empty.
     pub fn take_submit(&mut self) -> Option<String> {
         self.submitted.take()
-    }
-
-    /// Whether the prompt is a command the user runs themselves (`!command`): its first character is a `!` that was typed, or
-    /// that a paste of one line brought. A paste of several lines that starts with one is a text (a log, a Markdown picture),
-    /// and Enter must not run it. The frame's colour and what Enter does both read this.
-    pub fn is_shell_line(&self) -> bool {
-        let text = self.lines[0].text.trim_start();
-        if self.text_only || !text.starts_with('!') {
-            return false;
-        }
-        let text = self.text();
-        let text = text.trim_start();
-        let begins = |paste: &String| paste.trim().contains('\n') && text.starts_with(paste.trim());
-        !self.live_pastes.iter().chain(&self.kept_inline).any(begins)
-    }
-
-    /// Whether the prompt submitted with Enter was a command of the user's own (see [`Editor::is_shell_line`]). Taken once.
-    pub fn take_submitted_shell(&mut self) -> bool {
-        std::mem::take(&mut self.submitted_shell)
-    }
-
-    /// `false`: a `!` in front has no meaning (a plan's feedback box).
-    pub fn set_takes_shell(&mut self, takes: bool) {
-        self.text_only = !takes;
     }
 
     /// Pastes of at least `lines` lines collapse into a marker; shorter ones are inserted as text.
@@ -611,7 +581,6 @@ impl Editor {
     }
 
     fn submit(&mut self) {
-        self.submitted_shell = self.is_shell_line();
         let expanded = self.expand(&self.text());
         // A paste that was deleted again is no part of this prompt.
         let still_there = |mut pastes: Vec<String>| {
@@ -660,7 +629,7 @@ impl Component for Editor {
             self.scroll = cursor_row + 1 - visible;
         }
         self.scroll = self.scroll.min(total - visible);
-        let token = if self.is_shell_line() {
+        let token = if self.lines[0].text.starts_with('!') {
             Token::BashMode
         } else {
             self.border

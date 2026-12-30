@@ -8,7 +8,10 @@ use spidair_voice::ack::{FAILED_PHRASE, HELD_UP_PHRASE, PROGRESS_PHRASES, SLOW_P
 
 use ext_voice::Control;
 
-use super::{Act, HOLD, Manners, Talk, Voiced, voice_prompt};
+use spidair_voice::answer::REST_ON_SCREEN;
+use spidair_voice::tts::Pace;
+
+use super::{Act, HOLD, Line, Manners, Talk, Voiced, voice_prompt};
 
 fn talk() -> Talk {
     Talk::new(Manners {
@@ -1034,7 +1037,7 @@ fn work_quietly_stops_the_progress_words_and_update_me_brings_them_back() {
     let mut talk = talk();
     taken(&mut talk, "go", now);
     let mut out = Vec::new();
-    talk.say_line("Nothing is running.".to_owned(), now, &mut out);
+    talk.say_line("Nothing is running.", now, &mut out);
     assert_eq!(said(&out), ["Nothing is running."]);
     talk.hush(&mut Vec::new());
     talk.set_progress(None);
@@ -1047,4 +1050,455 @@ fn work_quietly_stops_the_progress_words_and_update_me_brings_them_back() {
     assert_eq!((state.progress_secs, state.progress_default_secs), (Some(60), 30));
     talk.tick(now + ms(600_000), &mut out);
     assert!(said(&out).iter().any(|line| PROGRESS_PHRASES.contains(line)), "{out:?}");
+}
+
+/// Stands in for the helper: plays what it is given, one sentence after the other, in a voice of 15 characters a second at
+/// speed 1.0.
+struct Player {
+    now: Instant,
+    speed: f64,
+    queue: Vec<(u64, String, f64)>,
+    heard: Vec<String>,
+    /// The panel's words of the reply.
+    panel: Vec<String>,
+    /// The most speech it ever had, in seconds.
+    most: f64,
+    log: Vec<String>,
+}
+
+impl Player {
+    fn new(now: Instant, speed: f64) -> Self {
+        Self {
+            now,
+            speed,
+            queue: Vec::new(),
+            heard: Vec::new(),
+            panel: Vec::new(),
+            most: 0.0,
+            log: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, acts: Vec<Act>) {
+        for act in acts {
+            match act {
+                Act::Speak { generation, text, .. } => {
+                    let chars = f64::from(u32::try_from(text.chars().count()).unwrap());
+                    self.queue.push((generation, text, chars / 15.0 / self.speed));
+                }
+                Act::Stop { generation } => self.queue.retain(|(queued, ..)| *queued != generation),
+                Act::Show(SpeechEvent::NewAnswer) => self.panel.clear(),
+                Act::Show(SpeechEvent::Produced(text)) => {
+                    self.panel.extend(text.split_whitespace().map(str::to_owned));
+                }
+                Act::Show(SpeechEvent::Unsaid(words)) => self.panel.truncate(self.panel.len() - words),
+                Act::Log(line) => self.log.push(line),
+                _ => {}
+            }
+        }
+        self.most = self.most.max(self.queue.iter().map(|(.., seconds)| seconds).sum());
+    }
+
+    /// The next sentence begins: its generation and how long it lasts.
+    fn begin(&mut self, talk: &mut Talk) -> Option<(u64, Duration)> {
+        let (generation, text, seconds) = self.queue.first()?.clone();
+        let lasts = Duration::from_secs_f64(seconds);
+        let mut out = Vec::new();
+        self.heard.push(text);
+        talk.speaking(
+            generation,
+            Some(u64::try_from(lasts.as_millis()).unwrap()),
+            None,
+            self.now,
+            &mut out,
+        );
+        self.take(out);
+        Some((generation, lasts))
+    }
+
+    fn end(&mut self, talk: &mut Talk, (generation, lasts): (u64, Duration), reason: &str) {
+        let mut out = Vec::new();
+        self.now += lasts;
+        self.queue.retain(|(queued, ..)| *queued != generation);
+        talk.played(generation, reason, self.now, &mut out);
+        self.take(out);
+    }
+
+    /// Plays until nothing is left, or for `at_most`.
+    fn play(&mut self, talk: &mut Talk, at_most: Duration) {
+        let until = self.now + at_most;
+        while self.now < until
+            && let Some(sentence) = self.begin(talk)
+        {
+            self.end(talk, sentence, "done");
+        }
+    }
+}
+
+const FOR_EVER: Duration = Duration::from_secs(100_000);
+
+/// A conversation in which the user asked something, and who plays the answers.
+fn asked(speed: f64) -> (Talk, Player) {
+    let t = Instant::now();
+    let mut talk = talk();
+    utter(&mut talk, "Explain it to me.", t);
+    taken(&mut talk, "Explain it to me.", t);
+    let mut player = Player::new(t, speed);
+    at_speed(&mut talk, &mut player, speed);
+    (talk, player)
+}
+
+fn at_speed(talk: &mut Talk, player: &mut Player, speed: f64) {
+    let mut out = Vec::new();
+    player.speed = speed;
+    talk.sounds(speed, false, player.now, &mut out);
+    player.take(out);
+}
+
+/// The agent writes `reply` a few letters at a time, far faster than it is read out.
+fn written(talk: &mut Talk, player: &mut Player, reply: &str) {
+    let mut out = Vec::new();
+    talk.reply_start();
+    let letters: Vec<char> = reply.chars().collect();
+    for part in letters.chunks(7) {
+        talk.reply_delta(&part.iter().collect::<String>(), player.now, &mut out);
+    }
+    talk.reply_end(reply, player.now, &mut out);
+    player.take(out);
+}
+
+/// The words of a number: every sentence of a test reply is another one.
+fn nth(n: u64) -> String {
+    spidair_voice::speech::number_words(n)
+}
+
+/// A reply of `count` sentences of about 75 characters, five seconds each at speed 1.0.
+fn sentences(count: u64) -> Vec<String> {
+    let of = |n| {
+        format!(
+            "Step {} of the plan was looked at with care and it can be done as it is.",
+            nth(n)
+        )
+    };
+    (1..=count).map(of).collect()
+}
+
+/// Operator, 28 December 2026: "Let the answer speak." The questions at the end of a long reply were never heard.
+#[test]
+fn a_reply_of_three_minutes_is_read_to_its_last_sentence() {
+    let (mut talk, mut player) = asked(1.0);
+    let mut reply = sentences(40);
+    reply.push("Do you want me to do that now?".to_owned());
+    written(&mut talk, &mut player, &reply.join(" "));
+    let from = player.now;
+    player.play(&mut talk, FOR_EVER);
+    assert!(player.now - from > Duration::from_secs(180), "{:?}", player.now - from);
+    assert_eq!(player.heard, reply);
+    assert!(
+        player.most < 30.0,
+        "the helper never has more than the next sentences: {} s",
+        player.most
+    );
+    assert!(!talk.is_reading());
+}
+
+/// The helper has two sentences behind the one that plays, and 20 s of speech at least: no more is made than that.
+#[test]
+fn the_helper_gets_the_next_sentences_and_no_more() {
+    let given = |lengths: &[usize]| {
+        let (mut talk, mut player) = asked(1.0);
+        let mut out = Vec::new();
+        talk.reply_start();
+        let lines = lengths.iter().map(|chars| "a".repeat(*chars)).collect();
+        talk.say(1, lines, player.now, &mut out);
+        player.take(out);
+        player.queue.len()
+    };
+    // 155 characters are 10 s.
+    assert_eq!(given(&[31; 20]), 10, "2 s each");
+    assert_eq!(given(&[310; 20]), 3, "20 s each");
+    assert_eq!(given(&[155, 93, 62, 31, 31]), 3, "20 s to the point");
+    assert_eq!(given(&[155, 93, 61, 31, 31]), 4);
+}
+
+/// What is kept is 20 minutes at the highest speed, to the character.
+#[test]
+fn a_reply_is_kept_up_to_twice_what_can_be_read_out() {
+    let (mut talk, player) = asked(2.0);
+    let mut out = Vec::new();
+    talk.reply_start();
+    // The helper has 7 of them, 37,200 characters wait.
+    talk.say(1, vec!["a".repeat(100); 379], player.now, &mut out);
+    assert_eq!(talk.waiting.len(), 372);
+    assert!(talk.reply.is_some());
+    talk.say(1, vec!["a".to_owned()], player.now, &mut out);
+    assert!(talk.reply.is_none());
+}
+
+#[test]
+fn a_reply_that_runs_away_is_read_for_ten_minutes_at_any_speed() {
+    let mut read = Vec::new();
+    for speed in [1.0, 2.0] {
+        let (mut talk, mut player) = asked(speed);
+        let all = sentences(400);
+        written(&mut talk, &mut player, &all.join(" "));
+        let from = player.now;
+        player.play(&mut talk, FOR_EVER);
+        let seconds = (player.now - from).as_secs();
+        assert!((590..=615).contains(&seconds), "{seconds} s at {speed}");
+        assert_eq!(player.heard.pop().as_deref(), Some(REST_ON_SCREEN));
+        assert_eq!(player.heard, all[..player.heard.len()], "whole sentences, in order");
+        assert_eq!(
+            player.panel.join(" "),
+            player.heard.join(" "),
+            "the panel shows what is read out"
+        );
+        read.push(player.heard.concat().len());
+    }
+    assert!(
+        (read[0] * 2).abs_diff(read[1]) < read[0] / 20,
+        "twice as much at twice the speed: {read:?} characters"
+    );
+}
+
+#[test]
+fn ten_minutes_are_ten_minutes_when_the_speed_changes_on_the_way() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(400).join(" "));
+    let from = player.now;
+    player.play(&mut talk, Duration::from_secs(300));
+    at_speed(&mut talk, &mut player, 2.0);
+    player.play(&mut talk, FOR_EVER);
+    let seconds = (player.now - from).as_secs();
+    assert!((590..=615).contains(&seconds), "{seconds} s");
+    assert_eq!(player.heard.last().map(String::as_str), Some(REST_ON_SCREEN));
+}
+
+/// The estimate follows the voice in use: one that speaks half as fast says half as much in ten minutes.
+#[test]
+fn a_slow_voice_is_read_for_ten_minutes_too() {
+    let (mut talk, mut player) = asked(1.0);
+    player.speed = 0.5;
+    written(&mut talk, &mut player, &sentences(400).join(" "));
+    let from = player.now;
+    player.play(&mut talk, FOR_EVER);
+    let seconds = (player.now - from).as_secs();
+    assert!((590..=640).contains(&seconds), "{seconds} s");
+    let mut out = Vec::new();
+    talk.sounds(1.0, true, player.now, &mut out);
+    assert_eq!(talk.pace, Pace::default(), "nothing is known of another voice");
+}
+
+/// Finding delta-c0de0461-3#9: one very long sentence was cut, and nothing said so.
+#[test]
+fn a_sentence_without_an_end_is_read_in_pieces_and_cut_with_a_word_about_it() {
+    let step = |n| format!("step {} goes on, ", nth(n));
+    let (mut talk, mut player) = asked(1.0);
+    let long = format!("First {}and that is all.", (1..=60).map(step).collect::<String>());
+    written(&mut talk, &mut player, &long);
+    player.play(&mut talk, FOR_EVER);
+    assert_eq!(player.heard.join(" "), long, "a minute and a half: no word is lost");
+    assert!(player.heard.iter().all(|piece| piece.chars().count() <= 300));
+
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &(1..=900).map(step).collect::<String>());
+    let from = player.now;
+    player.play(&mut talk, FOR_EVER);
+    let seconds = (player.now - from).as_secs();
+    assert!((625..=655).contains(&seconds), "{seconds} s");
+    assert_eq!(player.heard.last().map(String::as_str), Some(REST_ON_SCREEN));
+}
+
+/// A sentence that ends soon after the ten minutes is finished.
+#[test]
+fn the_sentence_at_the_ten_minutes_is_finished() {
+    let (mut talk, mut player) = asked(1.0);
+    let end = format!(
+        "And then {}.",
+        "it is said once more, ".repeat(30).trim_end_matches(", ")
+    );
+    let mut before = sentences(200);
+    while before.join(" ").len() > 585 * 15 {
+        before.pop();
+    }
+    let reply = format!("{} {end} Never said.", before.join(" "));
+    written(&mut talk, &mut player, &reply);
+    player.play(&mut talk, FOR_EVER);
+    let heard = player.heard.join(" ");
+    assert!(heard.ends_with(&format!("{end} {REST_ON_SCREEN}")), "{heard}");
+}
+
+#[test]
+fn a_stop_in_the_middle_of_a_long_reply_ends_it() {
+    type Stop = fn(&mut Talk, Instant, &mut Vec<Act>);
+    let stops: [(&str, Stop); 3] = [
+        ("Esc, the mic key", Talk::stop_speech),
+        ("the word stop", |talk, _, out| talk.hush(out)),
+        ("his next words", |talk, now, out| {
+            out.extend(utter(talk, "What about the tests?", now));
+        }),
+    ];
+    for (how, stop) in stops {
+        let (mut talk, mut player) = asked(1.0);
+        let all = sentences(100).join(" ");
+        let (first, rest) = all.split_at(all.len() / 2);
+        let mut out = Vec::new();
+        talk.reply_start();
+        talk.reply_delta(first, player.now, &mut out);
+        player.take(out);
+        player.play(&mut talk, Duration::from_secs(60));
+        let playing = player.begin(&mut talk);
+        assert!(playing.is_some() && talk.is_reading(), "{how}");
+        let mut out = Vec::new();
+        stop(&mut talk, player.now, &mut out);
+        assert!(shown(&out).contains(&&SpeechEvent::Interrupted), "{how}: {out:?}");
+        // The reply is still being written.
+        talk.reply_delta(rest, player.now, &mut out);
+        talk.reply_end(&all, player.now, &mut out);
+        assert_eq!(said(&out), Vec::<&str>::new(), "{how}");
+        player.take(out);
+        assert!(
+            player.queue.is_empty() && !talk.is_reading(),
+            "{how}: {:?}",
+            player.queue
+        );
+        let mut out = Vec::new();
+        talk.played(1000, "done", player.now, &mut out);
+        assert_eq!(said(&out), Vec::<&str>::new(), "{how}");
+    }
+}
+
+/// "Faster" said into a long reply is heard at the next sentence, and nothing is said twice or left out.
+#[test]
+fn a_new_speed_is_heard_from_the_next_sentence_on() {
+    let (mut talk, mut player) = asked(1.0);
+    let all = sentences(30);
+    written(&mut talk, &mut player, &all.join(" "));
+    player.play(&mut talk, Duration::from_secs(30));
+    let playing = player.begin(&mut talk).unwrap();
+    at_speed(&mut talk, &mut player, 2.0);
+    let kept = player.queue.remove(0);
+    assert_eq!(kept.0, playing.0, "the sentence being heard goes on");
+    assert!(
+        player.queue.iter().all(|(.., seconds)| *seconds < 3.0),
+        "{:?}",
+        player.queue
+    );
+    player.end(&mut talk, playing, "done");
+    player.play(&mut talk, FOR_EVER);
+    assert_eq!(player.heard, all);
+    assert_eq!(player.panel.join(" "), all.join(" "));
+}
+
+/// The question on screen is named after the reply that leads to it, not in the middle of it.
+#[test]
+fn what_the_engine_has_to_say_waits_for_the_end_of_the_reply() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(20).join(" "));
+    let mut out = Vec::new();
+    talk.tool_start("ask_user_question", player.now, &mut out);
+    player.take(out);
+    player.play(&mut talk, FOR_EVER);
+    assert_eq!(player.heard.len(), 21);
+    assert_eq!(player.heard.last().map(String::as_str), Some(WAITING_PHRASE));
+}
+
+/// A reply behind one that was cut is read, for ten minutes of its own, and the panel shows its words.
+#[test]
+fn the_reply_after_one_that_was_cut_is_read() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(300).join(" "));
+    written(&mut talk, &mut player, "This is the second one. It is short.");
+    player.play(&mut talk, FOR_EVER);
+    let end: Vec<&str> = player.heard.iter().rev().take(3).map(String::as_str).collect();
+    assert_eq!(end, ["It is short.", "This is the second one.", REST_ON_SCREEN]);
+    assert!(
+        player
+            .panel
+            .join(" ")
+            .ends_with("as it is. This is the second one. It is short.")
+    );
+}
+
+/// A model that repeats itself for ever: what can never be read out is not kept.
+#[test]
+fn a_reply_without_an_end_is_not_kept_in_memory() {
+    let (mut talk, mut player) = asked(2.0);
+    written(
+        &mut talk,
+        &mut player,
+        &"The same sentence is written over and over again. ".repeat(8000),
+    );
+    let waits: usize = talk.waiting.iter().map(Line::chars).sum();
+    assert!((30_000..45_000).contains(&waits), "{waits} characters");
+    player.play(&mut talk, FOR_EVER);
+    assert_eq!(player.heard.last().map(String::as_str), Some(REST_ON_SCREEN));
+}
+
+/// With the speech service gone each of the sentences of a long reply would be tried, and its failure shown.
+#[test]
+fn a_reply_that_cannot_be_played_is_given_up() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(50).join(" "));
+    let fail = |talk: &mut Talk, player: &mut Player| {
+        let generation = player.queue[0].0;
+        player.end(talk, (generation, Duration::ZERO), "failed");
+    };
+    fail(&mut talk, &mut player);
+    fail(&mut talk, &mut player);
+    player.play(&mut talk, Duration::from_secs(1));
+    assert_eq!(player.heard.len(), 1, "one that is played starts the count again");
+    for _ in 0..3 {
+        fail(&mut talk, &mut player);
+    }
+    let left = player.queue.len();
+    player.play(&mut talk, FOR_EVER);
+    assert_eq!(player.heard.len(), 1 + left, "only what the helper had already");
+    assert!(player.log.iter().any(|line| line.contains("cannot be played")));
+}
+
+/// The connection broke in a long reply and the request was sent again: the new text is not read after all of the old.
+#[test]
+fn a_reply_that_broke_off_is_not_read_to_its_end() {
+    let (mut talk, mut player) = asked(1.0);
+    let all = sentences(30);
+    let mut out = Vec::new();
+    talk.reply_start();
+    talk.reply_delta(&all.join(" "), player.now, &mut out);
+    talk.reply_broke(&mut out);
+    player.take(out);
+    let given = player.queue.len();
+    assert!((3..8).contains(&given), "{given}");
+    written(&mut talk, &mut player, "Once more.");
+    player.play(&mut talk, FOR_EVER);
+    let mut expected = all[..given].to_vec();
+    expected.push("Once more.".to_owned());
+    assert_eq!(player.heard, expected);
+    assert_eq!(player.panel.join(" "), expected.join(" "));
+}
+
+/// The operator's log of 28 December 2026, 19:16:41.446 to 19:16:44.642: "Let me think." was said, 480 ms later the mic
+/// heard 544 ms of voice, the reply was held, and the same words went to the agent as a steer.
+#[test]
+fn an_acknowledgement_heard_back_is_not_a_prompt() {
+    let phrase = "Let me think.";
+    for (heard, ends_at) in [(phrase, Some(1200)), (phrase, None), ("Let me sink.", None)] {
+        let t = Instant::now();
+        let mut talk = talk();
+        talk.open_mic(true);
+        utter(&mut talk, "Why is the build slow?", t);
+        taken(&mut talk, "Why is the build slow?", t);
+        let mut out = Vec::new();
+        talk.say_line(phrase, t, &mut out);
+        talk.speaking(1, Some(1190), None, t + ms(10), &mut out);
+        talk.speech_start(t + ms(489));
+        talk.barge(t + ms(591), &mut out);
+        if let Some(at) = ends_at {
+            talk.played(1, "done", t + ms(at), &mut out);
+        }
+        out.clear();
+        talk.speech_end(544, t + ms(2890), &mut out);
+        talk.heard(heard, voice(544, None), t + ms(3196), &mut out);
+        assert_eq!(sent(&out), Vec::<&str>::new(), "{heard} {ends_at:?}");
+    }
 }

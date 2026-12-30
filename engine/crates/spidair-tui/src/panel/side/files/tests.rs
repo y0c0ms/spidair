@@ -47,7 +47,6 @@ fn view_at(dir: &Path, changes: Vec<Change>) -> FilesView {
     view.home = None;
     view.filesystem = vec![PathBuf::from("/")];
     view.drives = None;
-    view.folders = folders::Folders::instant(|path| Some(path.is_dir()));
     view.rebuild_roots();
     view.set_changes(changes);
     read_here(&mut view);
@@ -212,9 +211,6 @@ fn a_listing_that_lands_while_the_view_is_not_drawn_ends_the_loading_state() {
     // The collapsed rail draws no view: the shimmer under the Files icon must stop on a tick, not on a click.
     let dir = tree(&[("a.txt", "a")]);
     let mut view = FilesView::local(dir.path().to_path_buf(), EditBaselines::default());
-    // The folders answer at once, so the root bar's questions cannot still be out when "nothing in flight" is asserted.
-    view.folders = folders::Folders::instant(|path| Some(path.is_dir()));
-    view.rebuild_roots();
     assert!(SideView::loading(&view), "the first read is in flight");
     assert!(
         view.next_deadline(Instant::now(), true).is_some(),
@@ -429,10 +425,10 @@ fn marks_follow_the_change_list_and_a_folder_holding_one_shows_a_dim_mark() {
     let keep = row(&buf, 8);
     assert!(
         keep.starts_with(&format!(
-            "+ {} keep.txt",
+            "? {} keep.txt",
             icons::glyph(icons::Kind::Plain, IconMode::Nerd)
         )),
-        "a new file wears the status line's + mark: {keep:?}"
+        "{keep:?}"
     );
     assert!(keep.ends_with('U'), "untracked files carry the U letter: {keep:?}");
 }
@@ -506,328 +502,6 @@ fn the_path_field_goes_to_a_relative_home_and_session_path() {
     assert_eq!(v.dir.parent(), None, "`\\` is the root");
 }
 
-/// `Tab`, and what it completes to once the folder has answered: on a busy machine that takes more than the glance a key
-/// waits.
-fn press_tab(v: &mut FilesView) {
-    v.on_key(key(KeyCode::Tab));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while v.tab_waits.is_some() {
-        assert!(Instant::now() < deadline, "the folder answered in time");
-        std::thread::sleep(Duration::from_millis(5));
-        v.tick(Instant::now(), true);
-    }
-}
-
-/// A view with nothing in flight: its folders answer at once, and no read, scan or search is left running, so only what a
-/// test sets puts a deadline or a change there.
-fn quiet_view(dir: &Path) -> FilesView {
-    let mut v = view_at(dir, vec![]);
-    v.folders = folders::Folders::instant(|_| Some(true));
-    v.drives = None;
-    v.walk = None;
-    v.refresh = None;
-    v.tab_waits = None;
-    v.live = None;
-    v.scans.running = false;
-    v.scans.again = false;
-    v
-}
-
-/// A folder that answers only after a minute; a test that only needs it to have asked does not wait for it.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "a stand-in for the disk has the Option of Folders::asking"
-)]
-fn answer_after_a_long_time(path: &Path) -> Option<bool> {
-    std::thread::sleep(Duration::from_secs(60));
-    Some(path.is_dir())
-}
-
-/// A folder that answers after 2 s, as one on a network drive or a busy disk does: long enough that the test can
-/// change the field or hand it another answer first, however busy the machine is.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "a stand-in for the disk has the Option of Folders::asking"
-)]
-fn answer_after_2_s(path: &Path) -> Option<bool> {
-    std::thread::sleep(Duration::from_secs(2));
-    Some(path.is_dir())
-}
-
-/// A view whose folders answer through `look`.
-fn slow_folders(dir: &Path, look: fn(&Path) -> Option<bool>) -> FilesView {
-    let mut v = view_at(dir, vec![]);
-    v.folders = folders::Folders::asking(look);
-    v
-}
-
-/// Types `text` in the path field and presses `Tab`, leaving the completion waiting for the folder.
-fn tab_waiting(v: &mut FilesView, text: String) {
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(text);
-    v.on_key(key(KeyCode::Tab));
-    assert!(v.tab_waits.is_some(), "the folder has not answered yet");
-}
-
-/// Ticks until every folder asked has answered.
-fn folders_answer(v: &mut FilesView) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while v.folders.waits() {
-        assert!(Instant::now() < deadline, "the folder answered in time");
-        std::thread::sleep(Duration::from_millis(5));
-        v.tick(Instant::now(), true);
-    }
-}
-
-/// The folder a waiting Tab asked is the only answer that may complete it: another folder that answers first is taken,
-/// and the Tab still waits for its own folder, then completes when that one answers.
-#[test]
-fn a_waiting_tab_completes_only_when_the_folder_it_asked_answers() {
-    let d = tree(&[("alpha.txt", ""), ("other/x.txt", "")]);
-    let root = d.path().display().to_string();
-    let mut v = slow_folders(d.path(), answer_after_2_s);
-    tab_waiting(&mut v, format!("{root}/al"));
-    let other = d.path().join("other");
-    v.folders.arrives(&other, Some(true));
-    v.tick(Instant::now(), true);
-    assert_eq!(
-        v.edit.text,
-        format!("{root}/al"),
-        "another folder's answer changed nothing"
-    );
-    assert!(v.tab_waits.is_some(), "the Tab still waits for the folder it asked");
-    folders_answer(&mut v);
-    assert_eq!(
-        v.edit.text,
-        format!("{root}/alpha.txt"),
-        "its own folder's answer completes it"
-    );
-    assert!(v.tab_waits.is_none());
-}
-
-/// The completion of a waiting Tab says that it changed the field, and a second call has nothing left to do.
-#[test]
-fn a_waiting_tab_reports_the_field_it_changed() {
-    let d = tree(&[("alpha.txt", "")]);
-    let root = d.path().display().to_string();
-    let mut v = view_at(d.path(), vec![]);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root}/al"));
-    let folder = d.path().to_path_buf();
-    v.folders.arrives(&folder, Some(true));
-    v.folders.pump(Instant::now());
-    assert_eq!(
-        v.folders.is_there(&folder),
-        There::Yes,
-        "the folder is known to be there"
-    );
-    v.tab_waits = Some((v.edit.text.clone(), v.edit.at));
-    assert!(v.complete_waiting(), "the completion changed the field");
-    assert_eq!(v.edit.text, format!("{root}/alpha.txt"));
-    assert!(!v.complete_waiting(), "nothing waits any more");
-}
-
-/// `folder_typed` names the folder the name under the cursor is in, and no folder when there is no name (a trailing
-/// separator or an empty field).
-#[test]
-fn the_folder_under_the_cursor_stops_at_a_trailing_separator() {
-    let d = tree(&[("alpha.txt", "")]);
-    let root = d.path().display().to_string();
-    let mut v = view_at(d.path(), vec![]);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root}/"));
-    assert_eq!(v.folder_typed(), None, "a trailing separator names no file");
-    v.edit = Edit::new(String::new());
-    assert_eq!(v.folder_typed(), None, "an empty field names no folder");
-    v.edit = Edit::new(format!("{root}/al"));
-    assert_eq!(
-        v.folder_typed(),
-        Some(d.path().to_path_buf()),
-        "a name under the cursor is in the folder before it"
-    );
-}
-
-/// Each wait a view can have gives the time it asks to be ticked at: a folder read in flight or one that does not answer,
-/// the matching of paths not matched yet, a drive probe, a folder being asked and a waiting Tab.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "every wait's exact deadline is checked in one place"
-)]
-fn the_next_deadline_gives_the_time_of_each_wait() {
-    let d = tree(&[("a.txt", ""), ("b.txt", "")]);
-    let root = d.path().to_path_buf();
-    let now = Instant::now();
-    assert_eq!(
-        quiet_view(&root).next_deadline(now, true),
-        None,
-        "a view with nothing in flight asks for no tick"
-    );
-
-    let mut v = quiet_view(&root);
-    v.loading = true;
-    v.clock = now;
-    v.loading_since = now;
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + LOADING_POLL),
-        "a folder read in flight is polled at LOADING_POLL while shown"
-    );
-    assert_eq!(
-        v.next_deadline(now, false),
-        Some(now + LOADING_POLL),
-        "and also while hidden"
-    );
-
-    let mut v = quiet_view(&root);
-    v.loading = true;
-    v.clock = now;
-    v.loading_since = now.checked_sub(folders::LIMIT).unwrap();
-    assert!(v.does_not_answer(), "the folder took too long to answer");
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + SILENT_POLL),
-        "a folder that does not answer is looked for at SILENT_POLL while shown"
-    );
-    assert_eq!(v.next_deadline(now, false), None, "and not at all while hidden");
-
-    let mut v = quiet_view(&root);
-    v.index = index::Index {
-        root: root.clone(),
-        entries: (0..600)
-            .map(|i| index::Entry::new(format!("e{i}.txt"), false))
-            .collect(),
-        read_at: Some(now),
-        ..index::Index::default()
-    };
-    v.ranking = fuzzy::Ranking::new("e");
-    assert!(v.names_unranked(), "paths wait to be matched");
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + RANKING_POLL),
-        "shown: paths not matched yet at RANKING_POLL"
-    );
-    assert_eq!(
-        v.next_deadline(now, false),
-        Some(now + LOADING_POLL),
-        "hidden: paths not matched yet at LOADING_POLL"
-    );
-
-    let mut v = quiet_view(&root);
-    let (_tx, rx) = channel();
-    v.drives = Some(rx);
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + LOADING_POLL),
-        "a drive probe alone is polled when shown"
-    );
-    assert_eq!(
-        v.next_deadline(now, false),
-        None,
-        "a drive probe is not polled while hidden"
-    );
-
-    let mut v = quiet_view(&root);
-    v.folders = folders::Folders::asking(answer_after_a_long_time);
-    v.folders.ask([root.as_path()]);
-    assert!(v.folders.waits(), "a folder is being asked");
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + LOADING_POLL),
-        "a folder being asked alone is polled when shown"
-    );
-
-    let mut v = quiet_view(&root);
-    v.tab_waits = Some(("x".to_owned(), 1));
-    assert_eq!(
-        v.next_deadline(now, true),
-        Some(now + LOADING_POLL),
-        "a waiting Tab alone is polled when shown"
-    );
-    assert_eq!(
-        v.next_deadline(now, false),
-        None,
-        "a waiting Tab is not polled while hidden"
-    );
-}
-
-/// The pump reports a change for each reason alone: the drives arriving, paths matched, a folder answered, a waiting
-/// Tab completed.
-#[test]
-fn the_pump_reports_each_reason_alone() {
-    let d = tree(&[("alpha.txt", ""), ("beta.txt", "")]);
-    let root = d.path().to_path_buf();
-    let now = Instant::now();
-
-    let mut v = quiet_view(&root);
-    let (tx, rx) = channel();
-    tx.send(vec![root.clone()]).unwrap();
-    v.drives = Some(rx);
-    assert!(v.pump(now), "the drives arrived");
-
-    let mut v = quiet_view(&root);
-    v.index = index::Index {
-        root: root.clone(),
-        entries: (0..600)
-            .map(|i| index::Entry::new(format!("e{i}.txt"), false))
-            .collect(),
-        read_at: Some(Instant::now()),
-        ..index::Index::default()
-    };
-    v.ranking = fuzzy::Ranking::new("e");
-    assert!(v.pump(now), "paths were matched");
-
-    let mut v = quiet_view(&root);
-    v.folders = folders::Folders::asking(|_| Some(true));
-    v.folders.arrives(&root, Some(true));
-    assert!(v.pump(now), "a folder answered");
-
-    let mut v = quiet_view(&root);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{}/al", root.display()));
-    // The folder's answer is taken before the pump under test, so only the completed Tab can make it report a change.
-    v.folders.arrives(&root, Some(true));
-    v.folders.pump(now);
-    assert_eq!(v.folders.is_there(&root), There::Yes, "the folder is known to be there");
-    v.tab_waits = Some((v.edit.text.clone(), v.edit.at));
-    assert!(v.pump(now), "the waiting Tab completed");
-    assert_eq!(v.edit.text, format!("{}/alpha.txt", root.display()));
-}
-
-/// A folder that answers later than a key waits for, as one on a network drive: every `Tab` asked it anew and gave up, so
-/// nothing was ever completed there.
-#[test]
-fn tab_completes_in_a_folder_that_answers_slowly() {
-    let d = tree(&[("alpha.txt", "")]);
-    let root = d.path().display().to_string();
-    let mut v = view_at(d.path(), vec![]);
-    v.folders = folders::Folders::asking(|path| {
-        std::thread::sleep(Duration::from_millis(200));
-        Some(path.is_dir())
-    });
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root}/al"));
-    press_tab(&mut v);
-    assert_eq!(v.edit.text, format!("{root}/alpha.txt"));
-
-    // A field changed while the folder was asked is left as it is. A fresh view, whose folder takes 2 s: on a busy
-    // machine the glance a key waits can pass its 50 ms, but the answer must not already be there before the key returns.
-    let mut v = view_at(d.path(), vec![]);
-    v.folders = folders::Folders::asking(answer_after_2_s);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root}/al"));
-    v.on_key(key(KeyCode::Tab));
-    v.on_key(typed('x'));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while v.folders.waits() {
-        assert!(Instant::now() < deadline, "the folder answered in time");
-        std::thread::sleep(Duration::from_millis(5));
-        v.tick(Instant::now(), true);
-    }
-    assert_eq!(v.edit.text, format!("{root}/alx"));
-}
-
 #[test]
 fn tab_completes_the_name_under_the_cursor() {
     let d = tree(&[("alpha.txt", ""), ("beta.txt", ""), ("sub/x.txt", "")]);
@@ -835,27 +509,27 @@ fn tab_completes_the_name_under_the_cursor() {
     let mut v = view_at(d.path(), vec![]);
     v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
     v.edit = Edit::new(format!("{root}/al"));
-    press_tab(&mut v);
+    assert!(v.on_key(key(KeyCode::Tab)));
     assert_eq!(v.edit.text, format!("{root}/alpha.txt"), "the one match completes");
     v.edit = Edit::new(format!("{root}/su"));
-    press_tab(&mut v);
+    v.on_key(key(KeyCode::Tab));
     assert_eq!(
         v.edit.text,
         format!("{root}/sub/"),
         "a folder completes with its separator"
     );
     v.edit = Edit::new(format!("{root}/sub"));
-    press_tab(&mut v);
+    v.on_key(key(KeyCode::Tab));
     assert_eq!(
         v.edit.text,
         format!("{root}/sub/"),
         "a folder whose full name is already typed still gets its separator"
     );
     v.edit = Edit::new(format!("{root}/alpha.txt"));
-    press_tab(&mut v);
+    v.on_key(key(KeyCode::Tab));
     assert_eq!(v.edit.text, format!("{root}/alpha.txt"), "a file gets no separator");
     v.edit = Edit::new(format!("{root}/zz"));
-    press_tab(&mut v);
+    v.on_key(key(KeyCode::Tab));
     assert_eq!(v.edit.text, format!("{root}/zz"), "nothing matches: nothing changes");
 }
 
@@ -872,7 +546,7 @@ fn tab_completes_a_bare_name_against_the_session_folder_and_takes_the_case_of_th
     v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
     let mut tab = |text: &str| {
         v.edit = Edit::new(text);
-        press_tab(&mut v);
+        v.on_key(key(KeyCode::Tab));
         v.edit.text.clone()
     };
     assert_eq!(
@@ -3284,96 +2958,4 @@ fn a_pasted_line_end_of_a_lone_cr_is_no_part_of_the_query() {
     v.focus_search();
     assert!(v.paste_search("a.txt\r"));
     assert_eq!(v.query.text, "a.txt");
-}
-
-#[test]
-fn ctrl_u_clears_the_search_field_while_a_plain_u_is_text() {
-    let dir = tree(&[("a.txt", "hello")]);
-    let mut v = view_at(dir.path(), Vec::new());
-    v.focus_search();
-    for c in "hello".chars() {
-        v.on_key(typed(c));
-    }
-    assert_eq!(v.query.text, "hello");
-    v.on_key(typed('u'));
-    assert_eq!(v.query.text, "hellou", "a plain u is typed into the query");
-    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    assert_eq!(v.query.text, "", "ctrl+u clears the query");
-    assert_eq!(
-        v.query.at, 0,
-        "and the cursor goes to its start, so the next letter is the start"
-    );
-    // A ctrl key that is no ctrl+u stays the field's own: it types nothing.
-    for c in "abc".chars() {
-        v.on_key(typed(c));
-    }
-    v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
-    assert_eq!(v.query.text, "abc", "ctrl+a is not a letter typed in");
-}
-
-/// The waiting Tab completes only in the path field, with the same text and the same cursor; any other of the three
-/// drops it and leaves the field as it is, although the folder is known to be there.
-#[test]
-fn complete_waiting_needs_the_path_field_the_same_text_and_the_same_cursor() {
-    let d = tree(&[("alpha.txt", ""), ("beta.txt", "")]);
-    let root = d.path().to_path_buf();
-    let root_text = root.display().to_string();
-    let known = |v: &mut FilesView| {
-        let now = Instant::now();
-        v.folders.arrives(&root, Some(true));
-        v.folders.pump(now);
-        assert_eq!(v.folders.is_there(&root), There::Yes, "the folder is known to be there");
-    };
-
-    // The same text and cursor in another field: no completion, the Tab is dropped.
-    let mut v = view_at(&root, vec![]);
-    known(&mut v);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root_text}/al"));
-    v.on_key(key(KeyCode::Esc));
-    v.tab_waits = Some((v.edit.text.clone(), v.edit.at));
-    assert!(!v.complete_waiting(), "the path field does not have the keys");
-    assert_eq!(v.edit.text, format!("{root_text}/al"));
-    assert!(v.tab_waits.is_none());
-
-    // In the path field with a matching cursor but other text of the same length: no completion.
-    let mut v = view_at(&root, vec![]);
-    known(&mut v);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root_text}/be"));
-    let at = v.edit.at;
-    v.edit = Edit::new(format!("{root_text}/al"));
-    v.edit.at = at;
-    v.tab_waits = Some((format!("{root_text}/be"), at));
-    assert!(!v.complete_waiting(), "the text changed since the Tab was pressed");
-    assert_eq!(v.edit.text, format!("{root_text}/al"));
-    assert!(v.tab_waits.is_none());
-
-    // In the path field with the same text but another cursor: no completion.
-    let mut v = view_at(&root, vec![]);
-    known(&mut v);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new(format!("{root_text}/al"));
-    let at = v.edit.at;
-    v.edit.at = at - 1;
-    v.tab_waits = Some((v.edit.text.clone(), at));
-    assert!(!v.complete_waiting(), "the cursor moved since the Tab was pressed");
-    assert_eq!(v.edit.text, format!("{root_text}/al"));
-    assert!(v.tab_waits.is_none());
-}
-
-/// A path whose only separator is the first character names the root folder, not the session folder.
-#[cfg(unix)]
-#[test]
-fn a_name_after_the_root_separator_is_in_the_root_folder() {
-    let d = tree(&[("alpha.txt", "")]);
-    let mut v = view_at(d.path(), vec![]);
-    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
-    v.edit = Edit::new("/al".to_owned());
-    assert_eq!(
-        v.folder_typed(),
-        Some(PathBuf::from("/")),
-        "the folder before the name is the root, not the session folder"
-    );
-    assert_ne!(v.folder_typed(), Some(d.path().to_path_buf()));
 }

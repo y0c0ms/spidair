@@ -38,8 +38,6 @@ pub(super) struct Prompts {
     /// The hooks, plan mode and budget of the agent (None in tests): each prompt starts with the system prompt the
     /// plan mode asks for.
     pub(super) wiring: Option<Wiring>,
-    /// What the welcome screen reads, to read it again after a session switch.
-    pub(super) welcome: Option<crate::welcome_recent::Reads>,
     pub(super) base_prompt: String,
     /// The inputs the system prompt and the skills are rebuilt from when the run moves to another folder (None in tests).
     pub(super) base: Option<BasePrompt>,
@@ -160,7 +158,6 @@ pub(super) fn prompts_for(
         rewind,
         ui: Some(ui),
         wiring: None,
-        welcome: None,
         base_prompt: String::new(),
         base: None,
         skills_host: None,

@@ -43,7 +43,7 @@ use crate::panel::wheel::Wheel;
 use crate::panel::zoom::{self, ZoomChange};
 use crate::text;
 use crate::theme::Token;
-use crate::transcript::{image_label, size_text};
+use crate::transcript::image_label;
 
 /// Columns a horizontal key press or wheel notch scrolls.
 const SCROLL_COLS: i32 = 4;
@@ -68,11 +68,9 @@ const OTHERS_HINT: &str = "←/→ other diagrams";
 /// What the first row says after the label of a type the tab does not draw.
 const NOT_DRAWN_TEXT: &str = "this type is not drawn here";
 /// What the first row says after an image's label when the terminal cannot draw it.
-const NO_IMAGES_TEXT: &str = "This terminal shows no images.";
-/// What stands in for a file that is no picture inside.
-const BROKEN_TEXT: &str = "This file cannot be read as a picture.";
+const NO_IMAGES_TEXT: &str = "this terminal shows no images";
 /// The same, when the `panel.images` setting is off.
-const IMAGES_OFF_TEXT: &str = "Images are off (Settings, Side panel).";
+const IMAGES_OFF_TEXT: &str = "images are off";
 
 /// The entry the list shows: a diagram by its cache id, an image by its key (a hash of its base64 data), a hosted view
 /// by its id.
@@ -231,11 +229,6 @@ impl DiagramsView {
     /// Lists `image` (an image block of a tool result or an assistant message) and makes it the shown entry. An image
     /// listed before (the same data) is selected again, at the scroll it was left at.
     pub fn show_image(&mut self, image: &ImageContent) {
-        self.list_image(image, image_label(image));
-    }
-
-    /// [`Self::show_image`] with the text `label` for its foot.
-    fn list_image(&mut self, image: &ImageContent, label: String) {
         let key = key_of(&image.data);
         if let Some(pos) = self.position(Shown::Image(key)) {
             self.move_to(pos);
@@ -253,27 +246,17 @@ impl DiagramsView {
             "image/webp" => Some("webp"),
             _ => None,
         };
-        let bytes = STANDARD.decode(&image.data);
-        // A file that is no picture inside is not drawn: the pane says so, where it stayed empty.
-        let broken = matches!((format, &bytes), (Some(format), Ok(bytes)) if !is_picture(bytes, format));
-        let why = match format {
-            Some(_) if broken => BROKEN_TEXT,
-            Some(_) => text_reason(self.images),
-            None => NOT_DRAWN_TEXT,
+        let why = if format.is_some() {
+            text_reason(self.images)
+        } else {
+            NOT_DRAWN_TEXT
         };
         // A type the decoder does not take is listed with its label; the system viewer may still show it.
-        let mut view = ImageView::with_caps(
-            if format.is_some() && !broken {
-                self.images
-            } else {
-                ImageMode::Off
-            },
-            self.caps,
-        );
+        let mut view = ImageView::with_caps(if format.is_some() { self.images } else { ImageMode::Off }, self.caps);
         view.set_scrolling(true);
         view.set_scroll_out(true);
         let mut source = None;
-        if let (Some(extension), Ok(bytes)) = (extension, bytes) {
+        if let (Some(extension), Ok(bytes)) = (extension, STANDARD.decode(&image.data)) {
             let bytes: Arc<[u8]> = Arc::from(bytes);
             if let Some(format) = format {
                 view.set_source(Arc::clone(&bytes), format);
@@ -282,7 +265,7 @@ impl DiagramsView {
         }
         self.entries.push(Entry::Image(Box::new(Image {
             key,
-            label,
+            label: image_label(image),
             zoom: zoom::DEFAULT_STEP,
             view,
             source,
@@ -457,17 +440,6 @@ impl DiagramsView {
     }
 }
 
-/// Whether `bytes` start as a picture of `format` does: its header names a size. Only the header is read.
-fn is_picture(bytes: &[u8], format: Format) -> bool {
-    let format = match format {
-        Format::Png => image::ImageFormat::Png,
-        Format::Jpeg => image::ImageFormat::Jpeg,
-    };
-    image::ImageReader::with_format(io::Cursor::new(bytes), format)
-        .into_dimensions()
-        .is_ok()
-}
-
 /// The key of an image: a hash of its base64 data.
 fn key_of(data: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -557,16 +529,10 @@ impl SideView for DiagramsView {
             return;
         };
         if let Ok(bytes) = std::fs::read(path) {
-            // Named by its file, as the operator chose it.
-            let name = path
-                .file_name()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            let label = format!("{name} · {}", size_text(bytes.len()));
-            let image = ImageContent {
+            self.show_image(&ImageContent {
                 data: STANDARD.encode(bytes),
                 mime_type: mime_type.to_owned(),
-            };
-            self.list_image(&image, label);
+            });
         }
     }
 
@@ -1327,8 +1293,7 @@ mod tests {
         let rows = draw(&mut p, 200);
         assert!(rows.iter().any(|r| r.contains("[image: image/png")), "{rows:#?}");
         assert!(
-            rows.iter().any(|r| r.contains("This terminal shows no images."))
-                && rows.iter().any(|r| r.contains("[image: image/png")),
+            rows.iter().any(|r| r.contains("this terminal shows no images")),
             "{rows:#?}"
         );
         assert!(rows.iter().any(|r| r.contains("o opens the image")), "{rows:#?}");
@@ -1341,7 +1306,7 @@ mod tests {
             .collect();
         let all = all.join(" ");
         assert!(
-            all.contains("This terminal shows no images.") && all.contains("o opens the image"),
+            all.contains("this terminal shows no images") && all.contains("o opens the image"),
             "{narrow:#?}"
         );
         view(&mut p).opener = record_open;
@@ -1358,7 +1323,7 @@ mod tests {
         view(&mut p).set_images(ImageMode::Off, Caps::default());
         view(&mut p).show_image(&png_image(9));
         let rows = draw(&mut p, 200);
-        assert!(rows.iter().any(|r| r.contains("Images are off")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("images are off")), "{rows:#?}");
         assert!(view(&mut p).on_key(key(KeyCode::Enter)));
         let opened = OPENED.with_borrow_mut(Vec::pop).expect("a file was opened");
         std::fs::remove_file(&opened).expect("cleanup");

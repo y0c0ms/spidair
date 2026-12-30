@@ -110,40 +110,34 @@ fn edit_path(call: &ToolCall) -> Option<&str> {
     call.arguments.get("path").and_then(Value::as_str)
 }
 
-/// What the session's entries say: the command its first prompt named, and whether verify was switched on or off.
-fn saved(log: Option<&dyn SessionLog>) -> (Prompt, Option<bool>) {
-    let entries = log.map(SessionLog::custom_entries).unwrap_or_default();
-    let mut prompt = Prompt {
-        scanned: log.is_some_and(SessionLog::user_prompted),
-        runner: None,
-    };
-    let mut enabled = None;
-    for (kind, data) in &entries {
-        match kind.as_str() {
-            PROMPT_ENTRY => {
-                prompt.scanned = true;
-                prompt.runner = data
-                    .as_ref()
-                    .and_then(|d| d.get("command"))
-                    .and_then(Value::as_str)
-                    .and_then(parse_runner);
-            }
-            ENABLED_ENTRY => {
-                let on = data.as_ref().and_then(|d| d.get("enabled")).and_then(Value::as_bool);
-                enabled = on.or(enabled);
-            }
-            _ => {}
-        }
-    }
-    (prompt, enabled)
-}
-
 impl Verify {
     /// The hook for one run. The saved settings and the session's entries decide, then the profile default (see the
     /// crate's `verify_enabled` and `ladder_enabled`).
     #[must_use]
     pub fn new(inputs: VerifyInputs) -> Self {
-        let (prompt, saved_enabled) = saved(inputs.log.as_deref());
+        let entries = inputs.log.as_ref().map(|log| log.custom_entries()).unwrap_or_default();
+        let mut prompt = Prompt {
+            scanned: inputs.log.as_ref().is_some_and(|log| log.user_prompted()),
+            runner: None,
+        };
+        let mut saved_enabled = None;
+        for (kind, data) in &entries {
+            match kind.as_str() {
+                PROMPT_ENTRY => {
+                    prompt.scanned = true;
+                    prompt.runner = data
+                        .as_ref()
+                        .and_then(|d| d.get("command"))
+                        .and_then(Value::as_str)
+                        .and_then(parse_runner);
+                }
+                ENABLED_ENTRY => {
+                    let on = data.as_ref().and_then(|d| d.get("enabled")).and_then(Value::as_bool);
+                    saved_enabled = on.or(saved_enabled);
+                }
+                _ => {}
+            }
+        }
         let enabled = verify_enabled(
             saved_enabled.or(inputs.settings.auto_verify),
             inputs.headless,
@@ -168,12 +162,6 @@ impl Verify {
             ladder: Mutex::new(Ladder::new(ladder_on)),
             prompt: Mutex::new(prompt),
         }
-    }
-
-    /// Another session is in place (the log reads it now): its first prompt names the command, not the one of the
-    /// session before. Whether verify is on stays as the process started it.
-    pub fn session_changed(&self) {
-        *lock(&self.prompt) = saved(self.log.as_deref()).0;
     }
 
     /// Whether auto-verify runs for this agent.
@@ -610,29 +598,6 @@ mod tests {
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         assert_eq!(exec.count(), 0, "the resumed session named no command");
-    }
-
-    /// Another session takes the place of the one the hook read at its start: its first prompt names the command.
-    #[tokio::test]
-    async fn after_a_session_switch_the_command_is_the_new_sessions() {
-        let log = Arc::new(MemLog::default());
-        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
-        let mut inp = inputs(&exec, settings(None, None, None));
-        inp.log = Some(Arc::clone(&log) as Arc<dyn SessionLog>);
-        let hook = Verify::new(inp);
-        hook.prompt_submit("Check with `pytest -q`").unwrap();
-        hook.session_changed();
-        hook.prompt_submit("Check with `cargo test`").unwrap();
-        let mut outs = [ok()];
-        batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
-        let ran: Vec<_> = exec
-            .runs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(program, args, _)| format!("{program} {}", args.join(" ")))
-            .collect();
-        assert_eq!(ran, ["cargo test"]);
     }
 
     /// A session that has a user message and no entries (a first prompt that named no command).

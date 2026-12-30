@@ -64,8 +64,6 @@ pub enum Action {
     /// Alt+M: the next main view — the Agent's transcript, the files open in the edit pane, a run's transcript — wrapping
     /// (not a Pi binding; alt+0 is the side panel's focus key).
     CycleMainView,
-    /// F8 held: speak, and the words stand in the prompt when the key goes up (see [`crate::voice::hold`]).
-    HoldToSpeak,
     /// Alt+Shift+B: shows the Board at full width; on the Board, toggles its full width.
     OpenBoard,
 }
@@ -227,12 +225,6 @@ pub const TABLE: &[Row] = &[
         name: "app.mainView.cycle",
         keys: &["alt+m"],
         description: "Next main view: the Agent, an open file, a run's transcript (wraps)",
-    },
-    Row {
-        action: Action::HoldToSpeak,
-        name: "app.voice.hold",
-        keys: &["f8"],
-        description: "Hold to speak: the words stand in the prompt when you let go, to edit and send (esc throws them away)",
     },
     Row {
         action: Action::OpenBoard,

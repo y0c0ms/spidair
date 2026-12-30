@@ -366,7 +366,7 @@ fn alt_s_toggles_the_picker() {
 #[test]
 fn round_button_glyph_is_the_mic_off_and_the_square_on() {
     // VM-48: the microphone (Nerd Font nf-fa-microphone) when voice is off, the square end icon when on.
-    assert_eq!(render::round_glyph(false), "\u{f147d}");
+    assert_eq!(render::round_glyph(false), "\u{f130}");
     assert_eq!(render::round_glyph(true), "■");
 }
 
@@ -1156,4 +1156,53 @@ fn a_held_reply_keeps_its_place_on_the_panel() {
     s.apply(SpeechEvent::Interrupted, t + ms(5000));
     assert_eq!(s.spoken_at(t + ms(9000)), 2);
     assert!(s.answer().iter().any(|word| word.shade == Shade::Mark));
+}
+
+#[test]
+fn a_reply_is_read_out_from_its_first_sound_to_its_end_or_a_stop() {
+    let t = Instant::now();
+    let start = SpeechEvent::SentenceStart {
+        words: 2,
+        ms: 1000,
+        ends: None,
+    };
+    let reading = |events: &[SpeechEvent]| {
+        let mut s = VoiceStrip::new();
+        s.apply(SpeechEvent::Power(true), t);
+        s.apply(SpeechEvent::NewAnswer, t);
+        s.apply(SpeechEvent::Produced("one two".into()), t);
+        for event in events {
+            s.apply(event.clone(), t);
+        }
+        s.is_reading()
+    };
+    let speaking = SpeechEvent::Speaking;
+    assert!(!reading(&[]), "nothing sounds yet");
+    assert!(
+        !reading(&[SpeechEvent::Filler("Checking.".into())]),
+        "the engine's word"
+    );
+    assert!(reading(std::slice::from_ref(&speaking)));
+    assert!(
+        reading(&[start.clone(), speaking.clone(), SpeechEvent::Paused]),
+        "it waits"
+    );
+    assert!(reading(&[start.clone(), SpeechEvent::Heard("Faster.".into())]));
+    assert!(reading(&[speaking.clone(), SpeechEvent::Muted(true)]));
+    assert!(!reading(&[start.clone(), speaking.clone(), SpeechEvent::Interrupted]));
+    assert!(!reading(&[start.clone(), speaking.clone(), SpeechEvent::SpeechDone]));
+    assert!(!reading(&[start, speaking, SpeechEvent::Power(false)]));
+}
+
+#[test]
+fn words_that_will_not_be_read_out_leave_the_panel() {
+    let t = Instant::now();
+    let mut s = VoiceStrip::new();
+    s.apply(SpeechEvent::NewAnswer, t);
+    s.apply(SpeechEvent::Produced("one two three four".into()), t);
+    s.apply(SpeechEvent::Unsaid(3), t);
+    let words: Vec<String> = s.answer().into_iter().map(|segment| segment.text).collect();
+    assert_eq!(words, ["one"]);
+    s.apply(SpeechEvent::Unsaid(3), t);
+    assert_eq!(s.answer(), []);
 }

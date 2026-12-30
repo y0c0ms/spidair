@@ -53,7 +53,6 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         settings_seen: None,
         looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
-        hold_id: None,
     };
     (live, shown)
 }
@@ -322,18 +321,4 @@ async fn words_that_are_no_command_go_to_the_agent_as_a_spoken_prompt() {
     };
     assert!(prompt.ends_with("[voice] Check the pods."), "{prompt}");
     live.close();
-}
-
-/// A helper that does not exit when told to is killed and waited for: no process is left behind, and no zombie.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_helper_that_does_not_exit_is_killed_and_reaped() {
-    let child = Process::new("sleep").arg("60").spawn().unwrap();
-    let there = PathBuf::from(format!("/proc/{}", child.id()));
-    reap(child, true);
-    let begun = Instant::now();
-    while there.exists() {
-        assert!(begun.elapsed() < CLOSE_GRACE + Duration::from_secs(20), "still there");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }

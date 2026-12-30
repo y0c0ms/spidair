@@ -346,23 +346,11 @@ pub(super) fn new_show(look: Look) -> Show {
 }
 
 /// Asks the terminal what its keyboard can do, after the first picture: a terminal that never answers holds the question for 2 s.
-pub(super) fn ask_once<W: io::Write>(term: &mut Term<W>, asked: &mut bool) -> io::Result<()> {
-    ask_once_with(term, asked, || {
-        crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
-    })
-}
-
-/// Asks the terminal once, the answer to "has it flags" given by `supported` so a test can give both answers.
-pub(super) fn ask_once_with<W: io::Write>(
-    term: &mut Term<W>,
-    asked: &mut bool,
-    supported: impl FnOnce() -> bool,
-) -> io::Result<()> {
-    if *asked {
-        return Ok(());
+fn ask_once(term: &mut Term, asked: &mut bool) -> io::Result<()> {
+    if !std::mem::replace(asked, true) {
+        term.ask_keyboard()?;
     }
-    *asked = true;
-    term.ask_keyboard(supported())
+    Ok(())
 }
 
 /// The boot animation: it plays, and holds, until the app is ready. Its label names the step once there is something to wait for.

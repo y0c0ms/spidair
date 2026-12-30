@@ -58,22 +58,8 @@ impl Controls {
     pub(super) fn session_switched(&self, messages: &[Message]) {
         crate::cmd_rewind::follow_session(self);
         // The id and the conversation in one step: a job that ends now stays with the session it was started in.
-        // Without a session file there is still an id: the providers key on it (OpenCode refuses a request without), and
-        // a job's result finds its conversation by it.
         let id = self.session.as_ref().map(|s| lock(s).id().to_owned());
-        let id = id.unwrap_or_else(spidair_session::new_session_id);
-        self.agent.switch_conversation(Some(id.clone()), messages.to_vec());
-        {
-            let prompts = self.prompts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(wiring) = &prompts.wiring {
-                wiring.session_changed(&id);
-            }
-            // The welcome's Resume list (and alt+N) is of now, not of when this process started.
-            if let Some(reads) = &prompts.welcome {
-                let current = self.session.as_ref().map(|s| lock(s).path().to_owned());
-                crate::welcome_recent::spawn(reads.clone().with_current(current), self.ui.clone());
-            }
-        }
+        self.agent.switch_conversation(id, messages.to_vec());
         crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref(), Some(&self.ui));
         let state = self
             .session
@@ -95,10 +81,6 @@ impl Controls {
     pub(super) fn adopt_session_mode(&self) {
         let leads = self.session.as_ref().is_some_and(|s| lock(s).leads_mode());
         lock_state(&self.state).leads = leads;
-        // The runs' depth limit is the runner's flag: the screen and the children speak of the same mode.
-        if let Some(runner) = &self.runner {
-            runner.swarm_leads().store(leads, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 
     /// The reset `/new`, `/fork` and `/clone` share: `session` (when there is one) becomes the session the conversation
@@ -131,7 +113,6 @@ impl Controls {
 
     async fn start_new_session(&self) {
         loop_host::leave_session(self);
-        self.shell.stop().await;
         let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
             Ok(fresh) => fresh,
@@ -192,7 +173,6 @@ impl Controls {
 
     async fn write_copy(&self) {
         loop_host::leave_session(self);
-        self.shell.stop().await;
         let _held = self.settle().await;
         let messages = self.agent.messages();
         if messages.is_empty() {
@@ -221,7 +201,6 @@ impl Controls {
     /// Puts the branch in place and returns the text it wants in the editor.
     async fn show_branch(&self, branch: Branch) -> Option<String> {
         loop_host::leave_session(self);
-        self.shell.stop().await;
         let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
@@ -301,7 +280,6 @@ impl Controls {
     /// that ended while another was open, and by an earlier process.
     async fn put_in_place(&self, shared: &SharedSession, session: Session) -> Result<Vec<Message>> {
         loop_host::leave_session(self);
-        self.shell.stop().await;
         let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
         let context = session.build_context()?;

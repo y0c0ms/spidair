@@ -10,7 +10,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{App, Reply};
-use crate::commands::shell_line;
 use crate::component::Component;
 use crate::dialog::Dialog;
 use crate::editor::Editor;
@@ -39,25 +38,12 @@ impl App {
         let browser = self.side.view::<LiveBrowser>().is_some_and(LiveBrowser::has_keys);
         self.prompt
             .set_in_browser(browser && self.side.focused() && self.side.current_id() == Some("browser"));
-        let feedback = self.plan_feedback();
-        self.prompt.set_feedback(feedback);
-        // A plan's feedback is always text for the model.
-        self.editor.set_takes_shell(!feedback);
-        self.prompt.set_shell(
-            self.editor
-                .is_shell_line()
-                .then(|| shell_line(&self.editor.text()).hidden),
-        );
+        self.prompt.set_feedback(self.plan_feedback());
         self.editor
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
         let footer = self.prompt_footer();
         let borders = self.prompt.borders(&footer, scrolled_up, self.prompt_width(area.width));
-        let mut frame = self.prompt.editor_frame(borders);
-        if self.hold_button_shown(area.width) {
-            let least = crate::voice::hold_render::least_width(self.glyph_tier);
-            frame.keep_free(self.prompt_width(area.width), least);
-        }
-        self.editor.set_frame(Some(frame));
+        self.editor.set_frame(Some(self.prompt.editor_frame(borders)));
         self.footer.set_native(self.editor.hides_footer());
         self.editor.set_max_rows((area.height * 3 / 10).max(5));
     }
@@ -118,8 +104,7 @@ impl App {
         });
         // The command list stays out of the way of a dialog.
         let completion_want = if self.dialogs.is_empty() {
-            // One of the two at most: a `/name` and an `@` token are not the same word.
-            self.completion.height(width) + self.mentions.height(width)
+            self.completion.height(width)
         } else {
             0
         };
@@ -175,7 +160,6 @@ impl App {
         self.paint_selection(buf);
         self.widgets.render_above(above, buf, theme);
         self.completion.render(completion, buf, theme);
-        self.mentions.render(completion, buf, theme);
         self.widgets.render_below(below, buf, theme);
         self.footer.render(footer, buf, theme);
         self.input_area = input;
@@ -183,24 +167,14 @@ impl App {
         let held = self.typing_held_until(now).is_some();
         let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme, held);
         let round = self.round_button_shown(width);
-        // With voice on, the sign of hold to speak covers the panel's status line and has a row of its own over it.
-        let signed = u16::from(self.voice.strip.is_on() && self.voice.hold.shows()).min(voice_panel.height);
-        let under_sign = Rect::new(
-            voice_panel.x,
-            voice_panel.y + signed,
-            voice_panel.width,
-            voice_panel.height - signed,
-        );
         Self::paint_voice(
             &mut self.voice,
-            (under_sign, prompt),
+            (voice_panel, prompt),
             buf,
             theme,
             now,
             (round, self.glyph_tier),
         );
-        self.paint_hold((voice_panel, input), width, buf);
-        let theme = &self.theme;
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's

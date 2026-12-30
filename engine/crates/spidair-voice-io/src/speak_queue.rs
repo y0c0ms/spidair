@@ -5,13 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-/// The longest text whose audio is kept (the engine's own phrases are shorter).
-const KEPT_CHARS: usize = 48;
 /// What a speech service that was idle is asked for while the user still speaks: its first sentence after a while takes
 /// seconds. Nobody hears it, and it is not kept.
 pub(crate) const WARM_UP: &str = "Ready.";
-/// The most phrases kept.
-const KEPT: usize = 64;
 
 /// A sentence to synthesise: for a generation that plays, or (`None`) only to have it ready.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,10 +101,10 @@ impl SpeakQueue {
         if self.flight == Some(Flight(request.generation)) {
             self.flight = None;
         }
+        // Not a sentence of a reply: those of a long one would take the place of the phrases.
         if let Some(audio) = audio
+            && request.generation.is_none()
             && request.text != WARM_UP
-            && request.text.chars().count() <= KEPT_CHARS
-            && self.kept.len() < KEPT
         {
             self.kept.insert(key(request), audio.clone());
         }
@@ -117,6 +113,13 @@ impl SpeakQueue {
     /// Whether nothing waits and nothing is asked.
     pub(crate) fn is_idle(&self) -> bool {
         self.flight.is_none() && self.waiting.is_empty()
+    }
+
+    /// The phrases are wanted in `voice` at `speed` from now on: those that sound different go, rendered or not.
+    pub(crate) fn sounds(&mut self, voice: &str, speed: f64) {
+        self.waiting.retain(|request| request.generation.is_some());
+        self.kept
+            .retain(|(_, of, at), _| *of == voice && *at == speed.to_bits());
     }
 
     /// Keeps the audio of a phrase that was rendered before (see [`crate::phrases`]).
@@ -217,6 +220,35 @@ mod tests {
         assert_eq!(queue.next(), Some(Next::Play(6, audio())));
         queue.push(request(Some(7), "Not kept."));
         assert_eq!(queue.next(), None);
+    }
+
+    /// The sentences of a long reply filled the place of the phrases, and none was ready after a new speed.
+    #[test]
+    fn phrases_are_kept_and_sentences_are_not_until_they_sound_different() {
+        let mut queue = SpeakQueue::default();
+        let ready = |queue: &mut SpeakQueue, text: &str, speed: f64| {
+            queue.push(Request {
+                ahead: true,
+                speed,
+                ..request(Some(9), text)
+            });
+            matches!(queue.next(), Some(Next::Play(..)))
+        };
+        queue.done(&request(None, "Checking."), Some(&audio()));
+        queue.done(&request(Some(1), "It is done."), Some(&audio()));
+        queue.sounds("v", 1.0);
+        assert!(ready(&mut queue, "Checking.", 1.0));
+        assert!(!ready(&mut queue, "It is done.", 1.0));
+        queue.push(request(None, "On it."));
+        queue.push(request(Some(2), "The answer."));
+        queue.sounds("v", 1.5);
+        assert!(!ready(&mut queue, "Checking.", 1.0), "of the old speed");
+        assert_eq!(queue.next(), Some(Next::Ask(request(Some(2), "The answer."))));
+        queue.done(&request(Some(2), "The answer."), None);
+        assert_eq!(queue.next(), None, "nor is a phrase rendered for it");
+        queue.done(&request(None, "Checking."), Some(&audio()));
+        queue.sounds("w", 1.0);
+        assert!(!ready(&mut queue, "Checking.", 1.0), "nor one of another voice");
     }
 
     #[test]

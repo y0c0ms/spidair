@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use spidair_tui::git_status::{GitCounts, GitStatus, GitWatch, count_dirty, parse_branch, parse_counts, read};
+use spidair_tui::git_status::{GitStatus, GitWatch, count_dirty, parse_branch, read};
 
 /// A fresh temp directory, removed on drop.
 struct TempDir(PathBuf);
@@ -56,25 +56,6 @@ fn git(dir: &Path, args: &[&str]) {
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// A commit that needs no user identity from the machine's global git config (CI has none).
-fn commit(dir: &Path, message: &str) {
-    git(
-        dir,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
     );
 }
 
@@ -128,65 +109,6 @@ fn count_dirty_counts_non_empty_porcelain_lines() {
     assert_eq!(count_dirty(" M a.ts\n\n   \n?? b.ts"), 2);
 }
 
-#[test]
-fn parse_counts_splits_changed_added_and_deleted() {
-    assert_eq!(
-        parse_counts(" M a.ts\n?? b.ts\nA  c.ts\n D d.ts\n"),
-        GitCounts {
-            changed: 1,
-            added: 2,
-            deleted: 1
-        }
-    );
-    // A file staged new and modified again (`AM`) is one added file, not two entries.
-    assert_eq!(
-        parse_counts("AM both.ts\n"),
-        GitCounts {
-            changed: 0,
-            added: 1,
-            deleted: 0
-        }
-    );
-    // A rename counts as changed, not as added and deleted.
-    assert_eq!(
-        parse_counts("R  old.ts -> new.ts\n"),
-        GitCounts {
-            changed: 1,
-            added: 0,
-            deleted: 0
-        }
-    );
-    // A merge conflict (`UU`, `AA`, `DD`, ...) counts as changed.
-    for line in [
-        "UU conflict.ts",
-        "AA conflict.ts",
-        "DD conflict.ts",
-        "AU conflict.ts",
-        "UA conflict.ts",
-        "DU conflict.ts",
-        "UD conflict.ts",
-    ] {
-        assert_eq!(
-            parse_counts(&format!("{line}\n")),
-            GitCounts {
-                changed: 1,
-                added: 0,
-                deleted: 0
-            },
-            "{line}"
-        );
-    }
-    // A staged new file deleted again (`AD`) counts as deleted.
-    assert_eq!(
-        parse_counts("AD gone.ts\n"),
-        GitCounts {
-            changed: 0,
-            added: 0,
-            deleted: 1
-        }
-    );
-}
-
 /// A temp directory that is not inside any git repository. `TMPDIR` may sit inside one (a checkout's cache),
 /// so the first base directory that git reports as repository-free is used.
 fn outside_any_repository() -> Option<TempDir> {
@@ -196,86 +118,6 @@ fn outside_any_repository() -> Option<TempDir> {
         let inside = git_output(dir.path(), &["rev-parse", "--git-dir"]).status.success();
         (!inside).then_some(dir)
     })
-}
-
-#[test]
-fn parse_counts_classifies_every_porcelain_xy_and_totals_all_kinds() {
-    let counts = |xy: &str| parse_counts(&format!("{xy} path\n"));
-    let one = |kind| match kind {
-        '~' => GitCounts {
-            changed: 1,
-            added: 0,
-            deleted: 0,
-        },
-        '+' => GitCounts {
-            changed: 0,
-            added: 1,
-            deleted: 0,
-        },
-        '-' => GitCounts {
-            changed: 0,
-            added: 0,
-            deleted: 1,
-        },
-        _ => unreachable!(),
-    };
-    for (xy, kind) in [
-        // Untracked is both question marks; a stray one is not an untracked record.
-        ("??", '+'),
-        ("?M", '~'),
-        // Conflicts: U on either side, both added, both deleted.
-        ("UU", '~'),
-        ("AU", '~'),
-        ("UA", '~'),
-        ("DU", '~'),
-        ("UD", '~'),
-        ("AA", '~'),
-        ("DD", '~'),
-        // Deletes, in either column and together with a staged add or rename.
-        ("D ", '-'),
-        (" D", '-'),
-        ("AD", '-'),
-        ("DA", '-'),
-        ("RD", '-'),
-        // Added new and copied files, staged or in the worktree.
-        ("A ", '+'),
-        (" A", '+'),
-        ("AM", '+'),
-        ("MA", '+'),
-        ("C ", '+'),
-        (" C", '+'),
-        ("CM", '+'),
-        ("MC", '+'),
-        // Renames, modified and type-changed files count as changed.
-        ("R ", '~'),
-        (" R", '~'),
-        ("RM", '~'),
-        ("MR", '~'),
-        (" M", '~'),
-        ("M ", '~'),
-        ("MM", '~'),
-        ("T ", '~'),
-        (" T", '~'),
-    ] {
-        assert_eq!(counts(xy), one(kind), "status {xy:?}");
-    }
-    // Lines shorter than the two status letters are ignored, not indexed.
-    assert_eq!(parse_counts("X\n\n"), GitCounts::default());
-    // `total` adds all three kinds; none is dropped or multiplied.
-    assert_eq!(
-        parse_counts(" M a\n?? b\n D c\n").total(),
-        3,
-        "changed 1 + added 1 + deleted 1"
-    );
-    assert_eq!(
-        GitCounts {
-            changed: 2,
-            added: 3,
-            deleted: 5
-        }
-        .total(),
-        10
-    );
 }
 
 #[test]
@@ -294,9 +136,7 @@ fn read_clean_repository_has_branch_and_no_changes() {
         read(dir.path()),
         GitStatus {
             branch: Some("main".to_owned()),
-            changed: 0,
-            added: 0,
-            deleted: 0
+            dirty: 0
         }
     );
 }
@@ -310,135 +150,8 @@ fn read_counts_modified_and_untracked_files() {
         read(dir.path()),
         GitStatus {
             branch: Some("main".to_owned()),
-            changed: 1,
-            added: 1,
-            deleted: 0
+            dirty: 2
         }
-    );
-}
-
-#[test]
-fn read_counts_each_kind_and_a_file_counts_once() {
-    let dir = repo_with_commit("main");
-    fs::write(dir.path().join("old-name.txt"), "rename me\n").expect("write old-name.txt");
-    fs::write(dir.path().join("gone.txt"), "gone\n").expect("write gone.txt");
-    git(dir.path(), &["add", "old-name.txt", "gone.txt"]);
-    commit(dir.path(), "add sources");
-    // Modified (worktree), staged-new and modified again (`AM`), deleted, renamed and untracked.
-    fs::write(dir.path().join("a.txt"), "two\n").expect("modify a.txt");
-    fs::write(dir.path().join("staged.txt"), "new\n").expect("write staged.txt");
-    git(dir.path(), &["add", "staged.txt"]);
-    fs::write(dir.path().join("staged.txt"), "newer\n").expect("modify staged.txt again");
-    fs::remove_file(dir.path().join("gone.txt")).expect("delete gone.txt");
-    git(dir.path(), &["mv", "old-name.txt", "new-name.txt"]);
-    fs::write(dir.path().join("untracked.txt"), "u\n").expect("write untracked.txt");
-    assert_eq!(
-        read(dir.path()),
-        GitStatus {
-            branch: Some("main".to_owned()),
-            changed: 2, // a.txt and the renamed new-name.txt
-            added: 2,   // staged.txt (AM, once) and untracked.txt
-            deleted: 1, // gone.txt
-        }
-    );
-}
-
-#[test]
-fn read_counts_a_merge_conflict_as_changed() {
-    let dir = repo_with_commit("main");
-    git(dir.path(), &["checkout", "-q", "-b", "other"]);
-    fs::write(dir.path().join("a.txt"), "other\n").expect("write other");
-    git(dir.path(), &["add", "a.txt"]);
-    commit(dir.path(), "other");
-    git(dir.path(), &["checkout", "-q", "main"]);
-    fs::write(dir.path().join("a.txt"), "main\n").expect("write main");
-    git(dir.path(), &["add", "a.txt"]);
-    commit(dir.path(), "main");
-    let merge = git_output(
-        dir.path(),
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "merge",
-            "--no-commit",
-            "other",
-        ],
-    );
-    assert!(
-        !merge.status.success(),
-        "the merge conflicts: {}",
-        String::from_utf8_lossy(&merge.stderr)
-    );
-    assert_eq!(
-        read(dir.path()),
-        GitStatus {
-            branch: Some("main".to_owned()),
-            changed: 1,
-            added: 0,
-            deleted: 0
-        },
-        "a merge conflict counts as changed (~), once"
-    );
-}
-
-#[test]
-fn read_counts_a_modified_submodule_once_as_changed() {
-    let sub = repo_with_commit("sub");
-    let super_dir = TempDir::new("super");
-    git(super_dir.path(), &["init", "-q", "-b", "main"]);
-    git(
-        super_dir.path(),
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ],
-    );
-    let add = git_output(
-        super_dir.path(),
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "submodule",
-            "add",
-            "-q",
-            sub.path().to_str().expect("utf-8 path"),
-            "sub",
-        ],
-    );
-    assert!(
-        add.status.success(),
-        "submodule add: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-    commit(super_dir.path(), "add submodule");
-    // Change a file inside the submodule: the superproject sees one modified submodule, not each file in it.
-    fs::write(super_dir.path().join("sub/a.txt"), "changed inside\n").expect("modify submodule file");
-    assert_eq!(
-        read(super_dir.path()),
-        GitStatus {
-            branch: Some("main".to_owned()),
-            changed: 1,
-            added: 0,
-            deleted: 0
-        },
-        "a modified submodule counts once as changed (~)"
     );
 }
 
@@ -460,9 +173,7 @@ fn watch_reports_status_of_the_requested_directory() {
         wait_for(&mut watch),
         Some(GitStatus {
             branch: Some("main".to_owned()),
-            changed: 0,
-            added: 0,
-            deleted: 0
+            dirty: 0
         })
     );
     assert_eq!(watch.poll(), None, "a result is reported once");
