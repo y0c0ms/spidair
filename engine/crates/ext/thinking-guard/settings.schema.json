@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": { "type": "boolean", "default": true },
+    "maxThinkingTokens": { "type": "number", "exclusiveMinimum": 0 },
+    "loopCheckEveryChars": { "type": "number", "exclusiveMinimum": 0 },
+    "maxInterventions": { "type": "integer", "minimum": 0, "default": 2 },
+    "loopUniqueNgramRatio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.3 }
+  }
+}
