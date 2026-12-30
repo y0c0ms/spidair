@@ -1,0 +1,11 @@
+classDiagram
+    class Tool {
+        <<trait>>
+        +schema() ToolSchema
+        +run(args) ToolResult
+    }
+    class Agent {
+        -tools Vec~Tool~
+        +turn(msg) Message
+    }
+    Agent o-- Tool : has many
