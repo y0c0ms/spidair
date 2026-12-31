@@ -640,7 +640,11 @@ impl App {
         for view in self.side.views_mut() {
             other |= view.take_full_repaint();
         }
-        diagrams || git || other
+        let all = diagrams || git || other;
+        if let Some(view) = self.side.view_mut::<LiveBrowser>().filter(|_| all) {
+            view.screen_cleared();
+        }
+        all
     }
 
     /// The escapes that place the Git graph's picture, queued while drawing (see [`GitView::take_graph_image_write`]).

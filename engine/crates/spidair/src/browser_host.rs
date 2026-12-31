@@ -133,6 +133,11 @@ pub(crate) enum Output {
 /// A process spidair started. Killing it (and its process tree) is the only action spidair takes on it: the process
 /// group on unix, the Job Object tree on Windows.
 pub(crate) trait Process: Send + Sync {
+    /// Its process id.
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        None
+    }
     /// Whether the process has exited (it is reaped then).
     fn has_exited(&mut self) -> bool;
     /// Asks the process to end by itself (Chromium then saves its tabs and cookies). False where that is
@@ -230,6 +235,11 @@ pub(crate) fn stop_started() {
 }
 
 impl Process for Arc<Mutex<ChildProcess>> {
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        self.lock().unwrap_or_else(PoisonError::into_inner).id()
+    }
+
     fn has_exited(&mut self) -> bool {
         self.lock().unwrap_or_else(PoisonError::into_inner).has_exited()
     }
@@ -262,6 +272,11 @@ struct ChildProcess {
 }
 
 impl Process for ChildProcess {
+    #[cfg(windows)]
+    fn id(&self) -> Option<u32> {
+        Some(self.child.id())
+    }
+
     fn has_exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
@@ -270,6 +285,11 @@ impl Process for ChildProcess {
     fn ask_to_end(&mut self) -> bool {
         self.group
             .is_some_and(|pid| nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGTERM).is_ok())
+    }
+
+    #[cfg(windows)]
+    fn ask_to_end(&mut self) -> bool {
+        spidair_desk::ask_to_close(self.child.id())
     }
 
     fn force_kill(&mut self) {
@@ -528,11 +548,7 @@ impl BrowserHost {
             ));
         }
         if let Some(pid) = profile_in_use(&config.profile) {
-            return Err(format!(
-                "The browser profile {} is in use by a running Chromium (pid {pid}). Close that browser first; spidair \
-                 does not start a second one on the same profile.",
-                config.profile.display()
-            ));
+            return Err(in_use(&config.profile, pid));
         }
         Ok(())
     }
@@ -562,12 +578,23 @@ impl BrowserHost {
                 chromium_args(&config.profile, &config.extension),
             )
         });
+        #[cfg(windows)]
+        let (args, wire) =
+            crate::browser_wire::with_wire(args, self.desk.is_some(), &config.extension, &config.chromium)?;
         let child = self
             .spawner
             .spawn(&program, &args, Output::Log(config.log.clone()))
             .map_err(|e| format!("Chromium did not start ({}): {e}", config.chromium.display()))?;
+        #[cfg(windows)]
+        if let Some(wire) = wire {
+            crate::browser_wire::load(wire, &config.extension, &config.log);
+        }
         // A Chromium that still runs without a window opens the new one itself, and the process started here ends.
         if self.chromium.as_mut().is_none_or(|child| child.has_exited()) {
+            #[cfg(windows)]
+            if let Some(desk) = &self.desk {
+                desk.browser_is(child.id());
+            }
             self.chromium = Some(child);
         }
         Ok(())
@@ -705,12 +732,40 @@ fn kill_blocking(mut child: Box<dyn Process>) {
     child.kill_group();
 }
 
+/// Why no second browser starts on `profile`; `pid` is 0 where the system does not say whose it is.
+fn in_use(profile: &Path, pid: u32) -> String {
+    let whose = if pid == 0 {
+        String::new()
+    } else {
+        format!(" (pid {pid})")
+    };
+    format!(
+        "The browser profile {} is in use by a running Chromium{whose}. Close that browser first; spidair does not start \
+         a second one on the same profile.",
+        profile.display()
+    )
+}
+
 /// The pid of the live Chromium that holds `profile`, from its `SingletonLock` (a symlink to `host-pid`), or `None` when
 /// no lock is there or its pid is gone.
+#[cfg(not(windows))]
 pub(crate) fn profile_in_use(profile: &Path) -> Option<u32> {
     let target = fs::read_link(profile.join("SingletonLock")).ok()?;
     let pid: u32 = target.to_string_lossy().rsplit('-').next()?.parse().ok()?;
     Path::new("/proc").join(pid.to_string()).exists().then_some(pid)
+}
+
+/// `Some` when a Chromium has `profile`: on Windows it holds `lockfile` open for itself alone, so nobody else can open it. Whose
+/// it is stays unknown (0).
+#[cfg(windows)]
+pub(crate) fn profile_in_use(profile: &Path) -> Option<u32> {
+    /// `ERROR_SHARING_VIOLATION`.
+    const IN_USE: i32 = 32;
+    let held = OpenOptions::new().read(true).open(profile.join("lockfile"));
+    held.err()
+        .and_then(|error| error.raw_os_error())
+        .filter(|code| *code == IN_USE)
+        .map(|_| 0)
 }
 
 /// Creates `dir` (and its missing parents) with mode 0700 when it is missing (off unix: the user profile's own ACL).
@@ -998,6 +1053,16 @@ mod tests {
     }
 
     #[test]
+    fn a_holder_the_system_does_not_name_has_no_pid_in_the_message() {
+        let said = in_use(Path::new("/p"), 0);
+        assert!(
+            said.contains("in use by a running Chromium.") && !said.contains("(pid"),
+            "{said}"
+        );
+        assert!(in_use(Path::new("/p"), 7).contains("(pid 7)"));
+    }
+
+    #[test]
     fn no_lock_is_not_in_use() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(profile_in_use(&dir.path().join("profile")), None);
@@ -1059,6 +1124,7 @@ mod tests {
         );
         let calls = spawner.spawned.lock().unwrap_or_else(|e| panic!("{e}")).clone();
         assert_eq!(calls[0].1, [config.daemon_entry.display().to_string()]);
+        // Without the Browser tab it gets no line on Windows either.
         assert_eq!(calls[1].1, chromium_args(&config.profile, &config.extension));
         assert_eq!(spawner.killed(), Vec::<PathBuf>::new());
 

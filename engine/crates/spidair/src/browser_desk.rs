@@ -2,7 +2,8 @@
 //! ordinary browser, and the news it gives the screen.
 //!
 //! Chromium keeps its profile (`browser-agent/profile`), so the sign-ins and tabs of the earlier starts are there. It runs
-//! with the session's own environment but the display: its passwords and cookies stay locked with the desktop's keyring.
+//! with the session's own environment but the display: its passwords and cookies stay locked with the desktop's keyring. On
+//! Windows it is Chrome or Edge, which the display finds by its process.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -21,6 +22,7 @@ const FIRST_SIZE: (u16, u16) = (1000, 900);
 pub(crate) type Launch = (PathBuf, Vec<String>);
 
 /// The Chromium flags of the tab's browser. No debugging port (never `--remote-debugging-port`).
+#[cfg(any(not(windows), test))]
 const FLAGS: &[&str] = &[
     "--ozone-platform=x11",
     "--no-first-run",
@@ -35,6 +37,20 @@ const FLAGS: &[&str] = &[
     "--disable-backgrounding-occluded-windows",
     "--window-position=0,0",
 ];
+
+/// The flags of the tab's browser on Windows. No debugging port here either.
+#[cfg(any(windows, test))]
+const WINDOWS_FLAGS: &[&str] = &[
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--restore-last-session",
+    "--hide-crash-restore-bubble",
+    "--silent-debugger-extension-api",
+    "--disable-backgrounding-occluded-windows",
+];
+/// Edge signs a new profile in with the computer's account and starts to sync it. The operator can still sign in to any page.
+#[cfg(any(windows, test))]
+const EDGE_FLAGS: &[&str] = &["--allow-browser-signin=false", "--disable-sync"];
 
 /// The display this process shows. Its host may never be dropped (see `browser_host::stop_started`).
 static STARTED: Mutex<Weak<Desk>> = Mutex::new(Weak::new());
@@ -122,7 +138,24 @@ impl DeskHost {
     pub(crate) fn launch(&self, chromium: &Path, profile: &Path, extension: &Path) -> Option<Launch> {
         let desk = self.desk.as_ref()?;
         let scale = spidair_tui::panel::side::live_browser::scale_for(spidair_tui::panel::cell::cell_px());
+        #[cfg(windows)]
+        return Some(launch_on_windows(
+            desk.browser_args(),
+            chromium,
+            profile,
+            extension,
+            scale,
+        ));
+        #[cfg(not(windows))]
         Some(launch(&desk.browser_env(), chromium, profile, extension, scale))
+    }
+
+    /// The browser runs as this process: its windows are the ones to show. Elsewhere all windows on the display are.
+    #[cfg(windows)]
+    pub(crate) fn browser_is(&self, pid: Option<u32>) {
+        if let (Some(desk), Some(pid)) = (&self.desk, pid) {
+            desk.browser_is(pid);
+        }
     }
 
     /// Ends the display.
@@ -133,6 +166,28 @@ impl DeskHost {
     }
 }
 
+/// The program and arguments of the browser on Windows; `place` puts its window on the display.
+#[cfg(any(windows, test))]
+fn launch_on_windows(place: Vec<String>, browser: &Path, profile: &Path, extension: &Path, scale: f32) -> Launch {
+    let owned = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
+    let mut args = owned(WINDOWS_FLAGS);
+    if browser
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("msedge"))
+    {
+        args.extend(owned(EDGE_FLAGS));
+    }
+    args.extend(place);
+    // Always, or the browser takes the scale of a screen it is not on.
+    args.push(format!("--force-device-scale-factor={scale}"));
+    args.push(format!("--user-data-dir={}", profile.display()));
+    if extension.is_dir() {
+        args.push(format!("--load-extension={}", extension.display()));
+    }
+    (browser.to_owned(), args)
+}
+
+#[cfg(any(not(windows), test))]
 fn launch(env: &[(String, String)], chromium: &Path, profile: &Path, extension: &Path, scale: f32) -> Launch {
     // `env` becomes Chromium (it does not stay as a parent). The desktop's own Wayland display must not be found.
     let mut args: Vec<String> = ["-u", "WAYLAND_DISPLAY", "GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb"]
@@ -159,7 +214,10 @@ fn explain(error: &Error) -> String {
              Ubuntu: sudo apt install xvfb."
                 .to_owned()
         }
-        Error::Unsupported => "The browser in this tab needs Linux.".to_owned(),
+        Error::Unsupported => "The browser in this tab does not work on this system yet.".to_owned(),
+        Error::Taken => {
+            "The browser is open in another spidair. Close it there first (shift+f6), then try again.".to_owned()
+        }
         Error::Server(_) | Error::Io(_) => format!("{error}."),
     }
 }
@@ -205,13 +263,40 @@ mod tests {
     }
 
     #[test]
+    fn on_windows_the_browser_opens_on_the_display_with_its_own_profile() {
+        let extension = tempfile::tempdir().unwrap();
+        let place = || vec!["--window-position=-3000,0".to_owned()];
+        let chrome = Path::new("/b/chrome.exe");
+        let (program, args) = launch_on_windows(place(), chrome, Path::new("/p"), extension.path(), 1.5);
+        assert_eq!(program, chrome);
+        let loaded = format!("--load-extension={}", extension.path().display());
+        for wanted in [
+            "--window-position=-3000,0",
+            "--force-device-scale-factor=1.5",
+            "--user-data-dir=/p",
+            &loaded,
+        ] {
+            assert!(args.iter().any(|arg| arg == wanted), "{wanted}: {args:?}");
+        }
+        let has = |args: &[String], part: &str| args.iter().any(|arg| arg.contains(part));
+        assert!(!has(&args, "headless") && !has(&args, "remote-debugging") && !has(&args, "signin"));
+        let edge = Path::new("/b/msedge.exe");
+        let (_, args) = launch_on_windows(place(), edge, Path::new("/p"), Path::new("/none"), 1.0);
+        assert!(
+            has(&args, "--allow-browser-signin=false") && has(&args, "--disable-sync"),
+            "{args:?}"
+        );
+        assert!(!has(&args, "--load-extension"));
+    }
+
+    #[test]
     fn the_displays_files_are_the_users_own() {
         let dir = dir(Path::new("/agent"));
         assert!(
             dir.ends_with("spidair-desk") || dir == Path::new("/agent/browser-agent/desk"),
             "{dir:?}"
         );
-        assert!(explain(&Error::Unsupported).contains("needs Linux"));
+        assert!(explain(&Error::Unsupported).contains("this system"));
         assert!(explain(&Error::Server("gone".into())).ends_with("gone."));
     }
 

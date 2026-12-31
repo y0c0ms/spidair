@@ -87,7 +87,8 @@ impl LiveBrowser {
         self.keys = true;
         self.take_size(&desk);
         self.own_input();
-        if ctrl && matches!(key.code, KeyCode::Char('v' | 'V')) {
+        // A browser that shares the operator's clipboard pastes by itself, pictures too.
+        if ctrl && !self.shared_clipboard && matches!(key.code, KeyCode::Char('v' | 'V')) {
             // A failing clipboard reader leaves the browser its own clipboard.
             if let Ok(Some(text)) = (self.read_clipboard)() {
                 desk.paste(text);
@@ -102,12 +103,30 @@ impl LiveBrowser {
         true
     }
 
+    /// Whether the browser's own paste (Ctrl+V) gives `text`: it shares the operator's clipboard and `text` is what is on it.
+    pub(super) fn browser_pastes(shared: bool, clipboard: Option<&str>, text: &str) -> bool {
+        let lines = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+        shared && clipboard.is_some_and(|clipboard| lines(clipboard) == lines(text))
+    }
+
     pub(super) fn paste(&mut self, text: &str) -> bool {
         let Some(desk) = self.desk().map(std::sync::Arc::clone) else {
             return false;
         };
         self.own_input();
-        desk.paste(text.to_owned());
+        let clipboard = self
+            .shared_clipboard
+            .then(|| (self.read_clipboard)().ok().flatten())
+            .flatten();
+        if Self::browser_pastes(self.shared_clipboard, clipboard.as_deref(), text) {
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            desk.key(Key::Char('v'), ctrl);
+        } else {
+            desk.paste(text.to_owned());
+        }
         true
     }
 

@@ -183,14 +183,15 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-/// How the Browser tab's words start in a pty, which shows no pictures: off Linux it says first that there is no live browser.
-const FIRST_WORDS: &str = if cfg!(target_os = "linux") {
+/// How the Browser tab's words start in a pty, which shows no pictures: without a hidden display it says first that there is
+/// no live browser.
+const FIRST_WORDS: &str = if cfg!(any(target_os = "linux", windows)) {
     "This terminal cannot show"
 } else {
-    "The live browser works"
+    "The live browser does"
 };
 /// The part of [`FIRST_WORDS`] that a narrow column keeps whole.
-const FIRST: usize = if cfg!(target_os = "linux") {
+const FIRST: usize = if cfg!(any(target_os = "linux", windows)) {
     "This terminal".len()
 } else {
     "The live".len()

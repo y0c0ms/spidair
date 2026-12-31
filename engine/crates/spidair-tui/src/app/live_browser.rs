@@ -181,14 +181,15 @@ impl App {
         if !shown {
             return false;
         }
+        // Every report tells more about where the cells are.
+        let near = view.place_in_cell(m.column, m.row);
         let moved = m.kind == MouseEventKind::Moved;
         if !view.wants_mouse(m.column, m.row) {
             view.mouse_left();
             // Only this tab asks for the moves of the mouse: nobody else wants them.
             return moved;
         }
-        let middle = (f32::from(m.column) + 0.5, f32::from(m.row) + 0.5);
-        let at = cell::take_mouse_cells(m.column, m.row).unwrap_or(middle);
+        let at = cell::take_mouse_cells(m.column, m.row).unwrap_or(near);
         view.mouse(m, at, now);
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.side.set_focused(true);

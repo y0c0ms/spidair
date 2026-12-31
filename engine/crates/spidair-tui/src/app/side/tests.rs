@@ -90,7 +90,7 @@ fn f6_opens_the_tab_and_asks_for_the_browser() {
     assert_eq!(app.side.current_id(), Some("browser"));
     // Where there is no hidden display there is no browser to start: the tab says so.
     let asked = matches!(app.live_browser_wants(), Some(AppCommand::OpenBrowser(_)));
-    assert_eq!(asked, cfg!(target_os = "linux"));
+    assert_eq!(asked, cfg!(any(target_os = "linux", windows)));
 }
 
 #[test]

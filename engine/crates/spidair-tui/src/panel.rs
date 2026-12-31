@@ -23,6 +23,7 @@ mod inline;
 mod label;
 pub mod motion;
 mod nav;
+mod pointer_grid;
 mod rail;
 pub mod settings;
 pub mod side;

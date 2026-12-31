@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-30
+- browser tab on Windows (`panel.browserTab`): the real Chrome or Edge inside the terminal, as on Linux, with its menus, dialogs, mouse and keys; nothing of it shows on the screen or in the taskbar. WezTerm shows its exact pixels, Windows Terminal a slightly softer picture (sixel). In a narrow column the picture is scaled to the column (engine/browser-tab-windows-2)
 - boot: a late kitty graphics reply is no longer typed into the prompt or taken for panel keys, the kitty probe runs inside tmux and screen, and the sheet strip no longer blinks out in quadrant glyphs (engine/fix-m-ext)
 - agent/anim: failed overflow compaction no longer disables recovery for the next prompt, a non-UTF-8 env variable no longer panics usage/welcome, and private/colon SGR sequences render correctly (engine/fix-m-agent)
 - verify: auto-verify is off in every mode (print and the headless profile too) unless `autoVerify.enabled` is set in settings.json, and when on its test command passes the same checks as a bash call of the agent (plan mode, role, command guard, approval question); a refused or declined run runs nothing and does not move the effort ladder (engine/secb-verify)

@@ -122,11 +122,12 @@ fn a_failed_start_is_said_in_the_tab() {
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let screen = terminal.backend().to_string();
-    let wanted = if cfg!(target_os = "linux") {
+    // Where there is a display the tab says why it did not start.
+    let wanted = if cfg!(any(target_os = "linux", windows)) {
         "Xvfb is not installed."
     } else {
         // The first words of the card: the sentence wraps in a narrow column.
-        "The live browser works"
+        "The live browser does"
     };
     assert!(screen.contains(wanted), "{screen}");
 }
@@ -154,7 +155,7 @@ fn ctrl_x_is_the_tabs_only_while_it_is_shown_and_f6_works_from_anywhere() {
     app.dirty = false;
     assert!(app.browser_key(key(KeyCode::F(6), KeyModifiers::NONE)));
     assert!(app.side.focused() && app.dirty);
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", windows)) {
         assert!(matches!(app.live_browser_wants(), Some(AppCommand::OpenBrowser(_))));
         assert!(app.live_browser_wants().is_none(), "asked once");
     }

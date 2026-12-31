@@ -38,13 +38,16 @@ impl DerefMut for Tab {
 }
 
 fn tab() -> Option<Tab> {
+    tab_of(with_pictures(true))
+}
+
+fn tab_of(mut view: LiveBrowser) -> Option<Tab> {
     let dir = tempfile::tempdir().unwrap();
     let desk = match Desk::start(dir.path(), (200, 100), Arc::new(|| {})) {
         Ok(desk) => Arc::new(desk),
         Err(spidair_desk::Error::Missing) => return None,
         Err(error) => panic!("{error}"),
     };
-    let mut view = with_pictures(true);
     let program = XProgram::open(&desk.browser_env());
     view.started(Arc::clone(&desk));
     let mut tab = Tab {
@@ -686,4 +689,24 @@ fn f6_that_opens_the_browser_goes_to_its_address_bar() {
     assert_eq!(tab.program.press(), Input::Key(0x6c, CTRL), "Ctrl+L");
     tab.news(now);
     assert_eq!(tab.program.inputs(), [], "once");
+}
+
+/// A terminal with sixel only shows the page in its cells; a panel of the app's over it takes nothing to the terminal.
+#[test]
+fn a_page_is_painted_in_sixel_and_not_over_a_panel() {
+    let mut view = with_pictures(false);
+    let caps = Caps {
+        sixel: true,
+        ..Caps::default()
+    };
+    view.set_image_caps(ImageMode::Auto, caps);
+    let Some(mut tab) = tab_of(view) else { return };
+    assert!(tab.written().contains("\x1bP0;1;0q"));
+    tab.set_covered(true);
+    let size = tab.given;
+    tab.program.draw(0x0012_3456, (0, 0), size);
+    wait("the change", || tab.desk.windows().drawn);
+    std::thread::sleep(Duration::from_millis(100));
+    tab.draw();
+    assert!(!tab.written().contains("\x1bP0;1;0q"), "the panel is over it");
 }

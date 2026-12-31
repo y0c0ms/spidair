@@ -47,6 +47,8 @@ mod browser_lookup;
 )]
 mod browser_setup;
 mod browser_tool;
+#[cfg(any(windows, test))]
+mod browser_wire;
 mod bug_report;
 mod build_identity;
 mod cache_notice;

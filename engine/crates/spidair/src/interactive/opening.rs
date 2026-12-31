@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use spidair::config::{Config, Env};
+use spidair::config::{AgentDir, Config, Env};
 use spidair_session::with_load_progress;
 use spidair_tui::Theme;
 use spidair_tui::app::{LoadStep, Look, Opening, animates, follow_marks};
@@ -24,6 +24,10 @@ const LOADING_MIN_BYTES: u64 = 1 << 20;
 /// The start's screen, before anything is read: it draws nothing yet, and shows itself when the start takes long, whatever
 /// holds it (see [`Opening::start`]).
 pub(crate) fn start() -> Option<Arc<Opening>> {
+    // Before the screen is taken: on Windows only the Browser tab has every terminal asked what it can draw.
+    if AgentDir::locate().is_ok_and(|dir| cmd_io::browser_tab_on(dir.path())) {
+        spidair_tui::panel::image::browser_tab_is_on();
+    }
     let plain = Look {
         theme: Theme::default(),
         tier: tier(detect_mode(&|name: &str| std::env::var(name).ok())),

@@ -7,6 +7,7 @@
 //! reply (no terminal, a terminal that stays silent) the environment decides kitty.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::sync::mpsc;
 use std::time::Duration;
@@ -141,6 +142,14 @@ pub fn carrier() -> Carrier {
 
 static CARRIER: OnceLock<Carrier> = OnceLock::new();
 
+/// Whether the terminal said that it draws sixel. [`Caps::sixel`] says it too, but not on Windows: there only the Browser tab's
+/// painter uses it, the other pictures stay half blocks as before.
+pub fn draws_sixel() -> bool {
+    SIXEL.get().copied().unwrap_or(false)
+}
+
+static SIXEL: OnceLock<bool> = OnceLock::new();
+
 /// The image ids of the two probes.
 const MEMORY_PROBE: u32 = 32;
 const FILE_PROBE: u32 = 33;
@@ -176,6 +185,26 @@ fn parse_carrier(reply: &[u8]) -> Carrier {
     }
 }
 
+/// Whether the terminal is asked what it can draw when the screen is taken. The question reads the terminal's input, so
+/// on Windows it is asked of every terminal only for the Browser tab.
+#[must_use]
+pub fn asks_at_start(windows: bool, browser_tab: bool, hint: EnvHint) -> bool {
+    hint.kitty || windows && browser_tab
+}
+
+/// Says before the screen is taken that the Browser tab is on: on Windows the terminal is asked only then.
+pub fn browser_tab_is_on() {
+    BROWSER_TAB.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`browser_tab_is_on`] was said.
+#[must_use]
+pub fn has_browser_tab() -> bool {
+    BROWSER_TAB.load(Ordering::Relaxed)
+}
+
+static BROWSER_TAB: AtomicBool = AtomicBool::new(false);
+
 /// The terminal's image capabilities, probed once per process. Run it while the terminal is in raw mode: in
 /// cooked mode the reply waits for a newline, the probe times out and the environment decides.
 pub fn detect() -> Caps {
@@ -185,12 +214,16 @@ pub fn detect() -> Caps {
         match query_tty(TIMEOUT) {
             Some(reply) => {
                 PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
-                PIXEL_MOUSE.get_or_init(|| parse_pixel_mouse(&reply));
+                // The Windows console turns every mouse report into cells: pixels would be read as those.
+                PIXEL_MOUSE.get_or_init(|| !cfg!(windows) && parse_pixel_mouse(&reply));
                 CARRIER.get_or_init(|| parse_carrier(&reply));
+                let said = parse_reply(&reply);
+                SIXEL.get_or_init(|| said.sixel);
                 Caps {
+                    kitty: said.kitty,
+                    sixel: said.sixel && !cfg!(windows),
                     color: hint.color,
                     truecolor: hint.truecolor,
-                    ..parse_reply(&reply)
                 }
             }
             None => Caps {
@@ -284,7 +317,49 @@ fn read_reply(mut tty: impl std::io::Read + std::os::fd::AsFd, limit: Duration) 
     reply
 }
 
-#[cfg(not(unix))]
+/// The same through the Windows console, which gives the answer as keys, character by character.
+#[cfg(windows)]
+fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
+    use crossterm_winapi::{Console, ConsoleMode, Handle};
+    /// `ENABLE_VIRTUAL_TERMINAL_INPUT`: without it the console keeps the answers it does not know.
+    const ANSWERS: u32 = 0x200;
+    if !has_browser_tab() {
+        return None;
+    }
+    let input = Handle::current_in_handle().ok()?;
+    let mode = ConsoleMode::from(input.clone());
+    let before = mode.mode().ok()?;
+    mode.set_mode(before | ANSWERS).ok()?;
+    let reply = ask_console(&Console::from(input), timeout);
+    mode.set_mode(before).ok();
+    reply.filter(|reply| !reply.is_empty())
+}
+
+#[cfg(windows)]
+fn ask_console(console: &crossterm_winapi::Console, timeout: Duration) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+
+    use crossterm_winapi::InputRecord;
+    let mut out = std::io::stdout();
+    out.write_all(QUERY).ok()?;
+    out.flush().ok()?;
+    let until = std::time::Instant::now() + timeout;
+    let mut reply = Vec::new();
+    while find_da1(&reply).is_none() && std::time::Instant::now() < until {
+        if console.number_of_console_input_events().ok()? == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let keys = console.read_console_input().ok()?;
+        reply.extend(keys.iter().filter_map(|record| match record {
+            InputRecord::KeyEvent(key) if key.key_down => u8::try_from(key.u_char).ok().filter(|byte| *byte != 0),
+            _ => None,
+        }));
+    }
+    Some(reply)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn query_tty(_timeout: Duration) -> Option<Vec<u8>> {
     None
 }
@@ -306,28 +381,23 @@ mod tests {
         assert_eq!(parse_carrier(b"\x1b_Gi=31;OK\x1b\\"), Carrier::Stream);
     }
 
-    /// A copy of this test on a terminal of its own, which the first one plays: it reads the probe where it was put, and
-    /// says that it can.
+    /// Whether this process is the copy of a test that runs in a terminal of its own.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_terminal_on_this_computer_is_found_to_read_shared_memory() {
+    fn in_a_terminal() -> bool {
+        std::env::var_os("SPIDAIR_TEST_CAPS").is_some()
+    }
+
+    /// Runs the test `name` of this module as a child in a terminal (a pty) of its own; the terminal reads what the child
+    /// asks about the probes and answers `reply`. Returns the child and the probe's file in `/dev/shm`, if one was asked.
+    #[cfg(target_os = "linux")]
+    fn ask_through_a_terminal(name: &str, reply: &[u8]) -> (std::process::Child, Option<std::path::PathBuf>) {
         use std::io::{Read as _, Write as _};
-        const CHILD: &str = "SPIDAIR_TEST_CAPS";
-        if std::env::var_os(CHILD).is_some() {
-            assert_eq!(carrier(), Carrier::Stream, "until the terminal was asked");
-            assert!(detect().kitty);
-            assert_eq!(carrier(), Carrier::Memory);
-            return;
-        }
         let pty = nix::pty::openpty(None, None).unwrap();
-        let mut child = std::process::Command::new("setsid")
+        let child = std::process::Command::new("setsid")
             .args(["--ctty", "--wait"])
             .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "panel::image::caps::tests::a_terminal_on_this_computer_is_found_to_read_shared_memory",
-            ])
-            .env(CHILD, "1")
+            .args(["--exact", name])
+            .env("SPIDAIR_TEST_CAPS", "1")
             .env("TERM", "dumb")
             .env_remove("TERM_PROGRAM")
             .env_remove("KITTY_WINDOW_ID")
@@ -357,11 +427,66 @@ mod tests {
         assert_eq!(std::fs::read(&memory).unwrap(), [0; 3], "one pixel");
         assert!(asked.contains("t=t,s=1,v=1,S=3,i=33;"), "{asked:?}");
         // The terminal is not in raw mode here: the answer goes on with its line.
-        terminal
-            .write_all(b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\n")
-            .unwrap();
+        terminal.write_all(reply).unwrap();
+        (child, Some(memory))
+    }
+
+    /// A copy of this test on a terminal of its own, which the first one plays: it reads the probe where it was put, and
+    /// says that it can. The terminal reports kitty and sixel, and no pixel positions of the mouse.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_on_this_computer_is_found_to_read_shared_memory() {
+        const NAME: &str = "panel::image::caps::tests::a_terminal_on_this_computer_is_found_to_read_shared_memory";
+        if in_a_terminal() {
+            assert_eq!(carrier(), Carrier::Stream, "until the terminal was asked");
+            assert!(detect().kitty);
+            assert!(detect().sixel, "the terminal said sixel, and this is not Windows");
+            assert!(draws_sixel());
+            assert!(!pixel_mouse_supported(), "the terminal did not say it reports pixels");
+            assert_eq!(carrier(), Carrier::Memory);
+            return;
+        }
+        let (mut child, memory) = ask_through_a_terminal(
+            NAME,
+            b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\n",
+        );
         assert!(child.wait().unwrap().success());
-        assert!(!memory.exists(), "the probe is gone");
+        assert!(!memory.unwrap().exists(), "the probe is gone");
+    }
+
+    /// A terminal that says it reports the mouse in pixels is believed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_that_reports_the_mouse_in_pixels_is_believed() {
+        const NAME: &str = "panel::image::caps::tests::a_terminal_that_reports_the_mouse_in_pixels_is_believed";
+        if in_a_terminal() {
+            let _ = detect();
+            assert!(pixel_mouse_supported());
+            return;
+        }
+        let (mut child, _) = ask_through_a_terminal(
+            NAME,
+            b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?1016;2$y\x1b[?62;4c\n",
+        );
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// A terminal without sixel is not taken for one with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_without_sixel_says_so() {
+        const NAME: &str = "panel::image::caps::tests::a_terminal_without_sixel_says_so";
+        if in_a_terminal() {
+            let caps = detect();
+            assert!(caps.kitty);
+            assert!(!caps.sixel && !draws_sixel(), "no sixel was reported");
+            return;
+        }
+        let (mut child, _) = ask_through_a_terminal(
+            NAME,
+            b"\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;OK\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\n",
+        );
+        assert!(child.wait().unwrap().success());
     }
 
     /// The reader waited in `read` for a reply that never came, and took every key typed from then on.
@@ -400,7 +525,7 @@ mod tests {
     fn an_answer_in_pieces_is_read_whole_while_the_window_is_resized() {
         use std::io::Write as _;
         use std::os::unix::thread::JoinHandleExt as _;
-        let resized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resized = std::sync::Arc::new(AtomicBool::new(false));
         // Without a handler the signal is ignored and interrupts nothing.
         signal_hook::flag::register(signal_hook::consts::SIGWINCH, std::sync::Arc::clone(&resized)).unwrap();
         let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -415,7 +540,7 @@ mod tests {
             terminal.write_all(piece).ok();
         }
         assert_eq!(reader.join().unwrap(), b"\x1b[?1016;2$y\x1b[?62;4c");
-        assert!(resized.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(resized.load(Ordering::SeqCst));
     }
 
     #[cfg(unix)]
@@ -594,6 +719,20 @@ mod tests {
             color: hint.color,
             truecolor: hint.truecolor,
         }
+    }
+
+    #[test]
+    fn with_the_browser_tab_off_windows_asks_the_terminals_it_asked_before() {
+        let hint = |kitty| EnvHint {
+            kitty,
+            color: true,
+            truecolor: true,
+        };
+        let (kitty, other) = (hint(true), hint(false));
+        assert!(!asks_at_start(true, false, other), "typed keys are not read away");
+        assert!(asks_at_start(true, true, other));
+        assert!(asks_at_start(true, false, kitty) && asks_at_start(false, false, kitty));
+        assert!(!asks_at_start(false, true, other) && !asks_at_start(false, false, other));
     }
 
     #[test]

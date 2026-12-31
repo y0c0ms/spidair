@@ -222,6 +222,12 @@ pub(crate) fn boot_animation_on(agent_dir: &Path, env: Option<&str>) -> bool {
     boot_enabled(setting, env)
 }
 
+/// Whether `panel.browserTab` is on in the settings file of `agent_dir`.
+pub(crate) fn browser_tab_on(agent_dir: &Path) -> bool {
+    read_settings(&agent_dir.join(SETTINGS_FILE))
+        .is_ok_and(|settings| settings.pointer("/panel/browserTab").and_then(Value::as_bool) == Some(true))
+}
+
 /// The settings file of `agent_dir`, read as a JSON object; a missing file is an empty object.
 pub(crate) fn read_settings(file: &Path) -> Result<Value, String> {
     Ok(Value::Object(settings_file::read_object(file)?))

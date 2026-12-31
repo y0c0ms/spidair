@@ -82,11 +82,11 @@ const TABS: [Tab; 8] = [
         digit: b'8',
         icon: ViewIcon::Browser,
         title: "Browser",
-        // The pty shows no pictures; off Linux the tab says first that there is no live browser.
-        content: if cfg!(target_os = "linux") {
+        // The pty shows no pictures; without a hidden display the tab says first that there is no live browser.
+        content: if cfg!(any(target_os = "linux", windows)) {
             "This terminal cannot show"
         } else {
-            "The live browser works"
+            "The live browser does"
         },
     },
 ];

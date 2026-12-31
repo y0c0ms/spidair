@@ -76,6 +76,8 @@ nix = { workspace = true, features = ["poll", "signal"] }
 clipboard-win = "5.5"
 # The Jobs tab's shell detection reads whether a WSL distribution is registered (the Lxss key of HKCU).
 winreg = "0.10"
+# The terminal query waits for its reply in the console's input (panel/image/caps.rs); crossterm reads that input with it too.
+crossterm_winapi = "0.9"
 
 # The render bench's counting allocator (perf_tests.rs): only the `tab-bench` build has it, never the ordinary tests.
 [features]

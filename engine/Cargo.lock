@@ -5002,6 +5002,7 @@ dependencies = [
  "spidair-testkit",
  "tempfile",
  "thiserror 2.0.21",
+ "windows",
  "x11rb",
 ]
 
@@ -5395,6 +5396,7 @@ dependencies = [
  "base64 0.23.1",
  "clipboard-win",
  "crossterm",
+ "crossterm_winapi",
  "flate2",
  "futures",
  "grep-regex",
