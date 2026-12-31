@@ -37,6 +37,9 @@ mod jobs_detail_tests;
 mod jobs_shell_tests;
 #[cfg(test)]
 mod keyboard_tests;
+mod links;
+#[cfg(test)]
+mod links_tests;
 mod live_browser;
 mod main_views;
 #[cfg(test)]
@@ -295,6 +298,8 @@ pub struct App {
     /// The find bar, while one is open (see [`find`]), and where it was drawn last (its buttons' clicks).
     find: Option<find::Find>,
     find_area: Rect,
+    /// The paths on the screen that are links (see [`links`]).
+    links: links::Links,
     /// The engine's request to hand over to another build (see [`Handover`]): the UI loop restores the terminal and
     /// starts it before the next frame.
     handover: Option<Handover>,
@@ -387,6 +392,7 @@ impl App {
             rail: resize::RailWidth::default(),
             find: None,
             find_area: Rect::default(),
+            links: links::Links::default(),
             handover: None,
             input_pause: None,
             restart_draft: None,
@@ -605,6 +611,7 @@ impl App {
                 self.widgets.set_working(None, now);
                 // A run may have changed files: the Files view re-reads them (see `App::refresh_files`).
                 self.refresh_files();
+                self.links.files_changed();
             }
             AgentEvent::JobStarted { .. } => self.footer.data.jobs += 1,
             AgentEvent::JobFinished { .. } => self.footer.data.jobs = self.footer.data.jobs.saturating_sub(1),
@@ -774,6 +781,16 @@ impl App {
         if let Some(command) = self.hold_event(&ev, now) {
             return command;
         }
+        if matches!(
+            ev,
+            Event::Paste(_)
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(_),
+                    ..
+                })
+        ) {
+            self.end_link_stepping();
+        }
         let out = match ev {
             // The browser in the Browser tab has every key while it is used: its own find bar, copy and tab keys. Nothing of
             // the app changes then, and a draw of it would hold back the browser's answer.
@@ -910,7 +927,7 @@ impl App {
                 return None;
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.select_release(now);
+                self.release(m, now);
                 self.dirty = true;
                 return None;
             }
@@ -919,6 +936,12 @@ impl App {
         self.shown_transcript_mut().scroll_by(lines);
         self.dirty = true;
         None
+    }
+
+    /// The left button went up over the main area: a drag is copied, a click on a link opens it.
+    fn release(&mut self, m: MouseEvent, now: Instant) {
+        let clicked = self.select_release(now);
+        self.release_link(m, clicked, now);
     }
 
     /// A left press on the frame's "scrolled up · ctrl+end" hint jumps to the end of the transcript (as ctrl+end). True
@@ -978,6 +1001,7 @@ impl App {
             ("mentions", self.mentions.next_deadline(now)),
             ("find-read", self.find_read_due().then_some(now)),
             ("approval", self.countdown_deadline()),
+            ("links", self.links.next_deadline(now)),
         ]
         .into_iter()
         .chain(side)
@@ -1002,6 +1026,7 @@ impl App {
             None => false,
         };
         let side = self.tick_side(now);
+        let links = self.tick_links(now);
         let fade = self.overlay_fade.tick(now);
         let recent = self.first_frame.tick(now);
         let browser = self.poll_browser();
@@ -1020,6 +1045,7 @@ impl App {
             ("prompt-git", branch),
             ("quit-hint", armed != self.prompt.quit_armed()),
             ("stop-hint", stopping != self.prompt.stop_armed()),
+            ("links", links),
             ("overlay-fade", fade),
             ("first-frame", recent),
             ("browser", browser),

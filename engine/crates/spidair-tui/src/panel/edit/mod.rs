@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 
 pub(crate) use self::chrome::fit_left;
+pub(crate) use self::jobs::unshowable;
 use self::jobs::{DiffRow, Reply, Stamp, Write};
 
 pub use self::views::EditViews;

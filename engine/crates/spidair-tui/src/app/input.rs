@@ -83,6 +83,10 @@ impl App {
         if self.find_takes_keys() && self.find_key(key, now) {
             return None;
         }
+        // The links of the conversation, while the keys step through them.
+        if self.links_key(key, now) {
+            return None;
+        }
         if self.toggle_focus_key(key, now) {
             return None;
         }
@@ -834,6 +838,11 @@ impl App {
         // Alt+Shift+B is the Board's, wherever the keys are: Alt+B stays the editor's word back (operator, 2026-12-20).
         if self.keymap.action(key) == Some(Action::OpenBoard) {
             self.open_board();
+            return true;
+        }
+        // The links on the screen, unless a question is in front.
+        if self.keymap.action(key) == Some(Action::StepLinks) && self.dialogs.is_empty() {
+            self.step_links(now);
             return true;
         }
         // Ctrl+P opens the Files tab's search field from anywhere, the prompt and the edit pane included, unless a dialog

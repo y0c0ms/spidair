@@ -363,6 +363,11 @@ impl Stats {
         self.keys_owner = owner;
     }
 
+    /// Who holds the keys now, as [`Stats::set_keys_owner`] was told.
+    pub(super) fn keys_owner(&self) -> Option<&str> {
+        self.keys_owner.as_deref()
+    }
+
     /// The browser has every key (`true`), Esc included: the top border names the key that gives them back.
     pub(super) fn set_in_browser(&mut self, on: bool) {
         self.in_browser = on;

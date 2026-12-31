@@ -78,6 +78,18 @@ impl App {
         self.open_edit_path(open, true, now);
     }
 
+    /// Opens the file a link of the conversation leads to, at the line it names. The Files tab has been shown already.
+    pub(super) fn open_linked_file(&mut self, path: PathBuf, line: Option<u32>, now: Instant) {
+        let open = EditOpen {
+            path: Some(path),
+            line,
+            side: EditSide::Keep,
+            marked: false,
+            marks_base: None,
+        };
+        self.open_edit_path(open, true, now);
+    }
+
     /// Opens `path` in the edit pane's marked view: the whole file with its unstaged changes marked, scrolled to the
     /// first. The side column stays where it is (the Git tab's `enter` and double click).
     pub(super) fn open_marked(&mut self, path: PathBuf, now: Instant) {
@@ -212,6 +224,10 @@ impl App {
         // The file gets a tab of its own (a new one the first time) and that tab becomes the main area's view: opening
         // a file is what gives the pane the keys, so `i` is never typed into the prompt.
         let opened = self.edit.open(target, line);
+        // The line a link names is one of the file, not of its diff.
+        if side == EditSide::Keep && line.is_some() {
+            self.edit.set_mode(Mode::File);
+        }
         self.edit.set_marks_base(marks_base);
         if marked {
             self.edit.set_mode(Mode::Marked);
