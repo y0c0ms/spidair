@@ -1,0 +1,12 @@
+---
+source: crates/spidair-tui/src/panel/edit/compare_tests.rs
+expression: "body_of(pane_at(&mut view, 36, 10))"
+---
+1   one
+  - two
+2 ~ TWO changed
+
+
+
+
+3 lines · 100% · ]c [c change · s st
