@@ -22,6 +22,8 @@ pub(crate) struct Renderer<O, E> {
     failure: Option<String>,
     /// The wait of the request that was last told of, while it goes on.
     waiting: Option<RequestWait>,
+    /// The first write to `out` that failed (a full disk, a closed pipe): the answer is incomplete, so the run fails.
+    write_error: Option<String>,
 }
 
 /// The argument most worth showing for a tool call: a path, a command or a pattern; else the whole object.
@@ -46,35 +48,51 @@ impl<O: Write, E: Write> Renderer<O, E> {
             at_line_start: true,
             failure: None,
             waiting: None,
+            write_error: None,
         }
     }
 
-    /// Why the last run failed (error or abort), if it did.
+    /// Why the last run failed (error or abort), or why its answer could not be written, if it did.
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
+        self.failure.as_deref().or(self.write_error.as_deref())
+    }
+
+    /// Keeps the first failed write to `out`.
+    fn kept(&mut self, written: std::io::Result<()>) {
+        if let Err(e) = written
+            && self.write_error.is_none()
+        {
+            self.write_error = Some(format!("The answer could not be written: {e}"));
+        }
     }
 
     /// Ends the current output line, if one is open.
     pub(crate) fn end_line(&mut self) {
         if !self.at_line_start {
-            let _ = writeln!(self.out);
+            let written = writeln!(self.out);
+            self.kept(written);
             self.at_line_start = true;
         }
-        let _ = self.out.flush();
+        let written = self.out.flush();
+        self.kept(written);
     }
 
     /// Shows the line mode's input prompt `> ` (the user's Enter ends the line).
     pub(crate) fn prompt(&mut self) {
         self.end_line();
-        let _ = write!(self.out, "> ");
-        let _ = self.out.flush();
+        let written = write!(self.out, "> ");
+        self.kept(written);
+        let written = self.out.flush();
+        self.kept(written);
     }
 
     /// Writes a JSON value as one line (json mode only).
     pub(crate) fn json_line(&mut self, value: &impl serde::Serialize) {
         if let Ok(line) = serde_json::to_string(value) {
-            let _ = writeln!(self.out, "{line}");
-            let _ = self.out.flush();
+            let written = writeln!(self.out, "{line}");
+            self.kept(written);
+            let written = self.out.flush();
+            self.kept(written);
         }
     }
 
@@ -85,8 +103,10 @@ impl<O: Write, E: Write> Renderer<O, E> {
             return;
         }
         self.end_line();
-        let _ = writeln!(self.out, "{plan}");
-        let _ = self.out.flush();
+        let written = writeln!(self.out, "{plan}");
+        self.kept(written);
+        let written = self.out.flush();
+        self.kept(written);
     }
 
     /// Writes a line to stderr.
@@ -135,14 +155,20 @@ impl<O: Write, E: Write> Renderer<O, E> {
             if !matches!(event, AgentEvent::AgentSettled { .. }) {
                 self.json_line(event);
             }
+            // The stream itself cannot say that it was cut.
+            if let (AgentEvent::AgentEnd { .. }, Some(why)) = (event, &self.write_error) {
+                let _ = writeln!(self.err, "{why}");
+            }
             return;
         }
         match event {
             AgentEvent::MessageUpdate {
                 assistant_message_event: AssistantEvent::TextDelta { delta, .. },
             } => {
-                let _ = write!(self.out, "{delta}");
-                let _ = self.out.flush();
+                let written = write!(self.out, "{delta}");
+                self.kept(written);
+                let written = self.out.flush();
+                self.kept(written);
                 self.at_line_start = delta.ends_with('\n');
             }
             AgentEvent::RequestWait { wait } => self.wait_started(wait),
@@ -170,7 +196,7 @@ impl<O: Write, E: Write> Renderer<O, E> {
             }
             AgentEvent::AgentEnd { .. } => {
                 self.end_line();
-                if let Some(why) = self.failure.clone() {
+                if let Some(why) = self.failure().map(str::to_owned) {
                     let _ = writeln!(self.err, "{why}");
                 }
             }
@@ -184,6 +210,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use spidair_types::{AssistantMessage, ToolOutput};
+
+    /// An output that takes nothing: a full disk or a closed pipe. Each error is numbered, to see which one is kept.
+    struct Full(usize);
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            Err(std::io::Error::other(format!("no space left on device ({})", self.0)))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_answer_that_could_not_be_written_fails_the_run_and_says_so() {
+        for json in [false, true] {
+            let mut r = Renderer::new(json, Full(0), Vec::new());
+            r.event(&AgentEvent::AgentStart);
+            r.event(&delta("the answer"));
+            r.event(&AgentEvent::AgentEnd { messages: Vec::new() });
+            assert_eq!(
+                r.failure(),
+                Some("The answer could not be written: no space left on device (1)"),
+                "json {json}"
+            );
+            let err = String::from_utf8(r.err.clone()).unwrap_or_default();
+            assert!(err.contains("could not be written"), "json {json}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_line_prompt_is_written_and_a_failed_write_of_it_is_kept() {
+        let mut r = Renderer::new(false, Vec::new(), Vec::new());
+        r.prompt();
+        assert_eq!(r.out, b"> ");
+        assert_eq!(r.failure(), None);
+        let mut full = Renderer::new(false, Full(0), Vec::new());
+        full.prompt();
+        assert!(full.failure().is_some_and(|why| why.contains("could not be written")));
+    }
 
     fn delta(text: &str) -> AgentEvent {
         AgentEvent::MessageUpdate {

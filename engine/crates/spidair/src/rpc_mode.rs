@@ -1,5 +1,6 @@
 //! `spidair --mode rpc`: the agent of print mode served as JSON lines on stdin and stdout (`spidair_rpc::serve`).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -17,7 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::app::{Built, build_with, register_llama_swap};
 use crate::approve;
 use crate::args::Args;
-use crate::compact_host::{lock, session_facts};
+use crate::compact_host::{SharedSession, lock, session_facts};
+use crate::rewind::Rewind;
 use crate::rpc_host::{RpcHost, RpcOutput};
 use crate::signals;
 use crate::subagents;
@@ -66,6 +68,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let Built {
         agent,
         session,
+        rewind,
         wiring,
         todo,
         base_prompt,
@@ -139,8 +142,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let switched = {
         let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
         let wiring = wiring.clone();
+        let cwd = cwd.clone();
         move |id: &str| {
             grants.clear_grants();
+            follow_session_state(rewind.as_ref(), session.as_ref(), &agent, &cwd);
             subagents::set_runs_session(runner.as_ref(), session.as_ref(), None);
             if let Some(runner) = &runner {
                 let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
@@ -238,3 +243,26 @@ fn deliver(ext: &ExtHost, agent: &Agent, out: &mut RpcOutput, event: &AgentEvent
         eprintln!("{line}");
     }
 }
+
+/// Moves what holds a copy of the session's state to the session now in place after `new_session`, as
+/// `Controls::session_switched` does on the screen: the file checkpoints, and the tools loaded (the new session has
+/// loaded none). A failure is said on stderr, as the other notices of this mode.
+fn follow_session_state(rewind: Option<&Rewind>, session: Option<&SharedSession>, agent: &Agent, cwd: &Path) {
+    let Some(shared) = session else {
+        return;
+    };
+    if let Some(rewind) = rewind {
+        let path = lock(shared).path().to_owned();
+        if let Err(e) = crate::cmd_rewind::follow(rewind, &path, cwd) {
+            eprintln!("spidair: checkpoints not moved to the session: {e}");
+        }
+    }
+    if let Some(registry) = agent.config().lazy_tools
+        && let Err(e) = crate::setup::restore_loads(&registry, agent, shared, None)
+    {
+        eprintln!("spidair: the session's loaded tools were not restored: {e}");
+    }
+}
+
+#[cfg(test)]
+mod switch_tests;
