@@ -228,6 +228,9 @@ fn a_paste_into_a_typed_answer_is_the_answer() {
         answered_at: None,
         done: false,
         also_asked: false,
+        handle: None,
+        notice: false,
+        closed: None,
     })]);
     app.side.focus_view("todo");
     screen(&mut app);

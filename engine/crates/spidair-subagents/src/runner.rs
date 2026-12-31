@@ -778,6 +778,35 @@ impl Runner {
         segment.ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
+    /// Whether an answer to a question of run `id` can still reach it: it is working or waiting, it can be revived from
+    /// its session, another live process has it, or its result is still to be delivered here. False for a run that was
+    /// stopped, for a finished one whose session or working folder is gone, and for one this process cannot revive (a
+    /// run an earlier process finished and delivered). For a run deeper in the tree, whether it has not ended.
+    #[must_use]
+    pub fn takes_reply(&self, id: &str) -> bool {
+        let Ok(run) = self.run(id) else {
+            return self.registry.live_below(id) || self.registry.may_come_back(id);
+        };
+        let found = run.found(&run.live());
+        match found {
+            Found::Stopped => false,
+            Found::Finished(_) => self.can_revive(id),
+            Found::Ending(_) | Found::Paused | Found::Working(_) => true,
+        }
+    }
+
+    /// Whether a revival of run `id` would find what it needs: its session file (or its task, when it never started)
+    /// and its working folder.
+    fn can_revive(&self, id: &str) -> bool {
+        self.registry.get(id).is_some_and(|node| {
+            let cwd = node
+                .worktree
+                .as_ref()
+                .map_or_else(|| node.cwd.clone(), |w| worktree::dir_in(w, &node.cwd));
+            self.revival_prompt(id, &node, "").is_ok() && cwd.is_dir()
+        })
+    }
+
     /// Whether [`Runner::reply`] would revive run `id` (start a child on it again) rather than prompt a live child. The
     /// subagent tool checks a revival's model as it checks a spawn's.
     #[must_use]
@@ -2235,6 +2264,102 @@ mod tests {
         r.stop(&id).await.unwrap();
         assert!(!r.revives(&id), "it was stopped for good");
         assert!(!r.revives("run-00000000"));
+    }
+
+    /// What the question list asks of a run that asked something: can an answer still reach it?
+    #[tokio::test]
+    async fn a_run_takes_a_reply_while_it_waits_or_can_be_revived() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let waiting = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &waiting).await.status, RunStatus::Waiting);
+        assert!(r.takes_reply(&waiting), "its child waits");
+        let working = r.launch(req("slow", dir.path())).unwrap();
+        assert!(r.takes_reply(&working), "at work");
+        r.stop(&working).await.unwrap();
+        let finished = r.launch(req("hello", dir.path())).unwrap();
+        wait(&r, &finished).await;
+        assert!(r.takes_reply(&finished), "a reply revives it");
+        std::fs::remove_file(r.registry().session_path(&finished)).unwrap();
+        assert!(!r.takes_reply(&finished), "its session is gone");
+        r.stop(&waiting).await.unwrap();
+        assert!(!r.takes_reply(&waiting), "stopped for good");
+        assert!(!r.takes_reply("run-00000000"), "a run nobody knows");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_whose_worktree_is_gone_takes_no_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        wait(&r, &id).await;
+        r.registry()
+            .set_worktree(
+                &id,
+                WorktreeInfo {
+                    path: dir.path().join("gone"),
+                    branch: "b".into(),
+                    base: "main".into(),
+                },
+            )
+            .unwrap();
+        assert!(!r.takes_reply(&id));
+    }
+
+    /// The operator's case: a session opened again days later, whose runs an earlier process finished or left behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_a_restart_a_finished_run_takes_no_reply_and_an_interrupted_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = runner(dir.path(), 4, None);
+        a.set_session(Some("sess-a"));
+        let finished = a.launch(req("hello", dir.path())).unwrap();
+        wait(&a, &finished).await;
+        // A run a job started: owed to the session until the job's result reaches the conversation.
+        let owed = a.launch(req("hello", dir.path())).unwrap();
+        a.registry().expect_delivery(std::slice::from_ref(&owed), &owed);
+        wait(&a, &owed).await;
+        let waiting = a.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&a, &waiting).await.status, RunStatus::Waiting);
+        orphan_all_runs(&dir.path().join("runs"));
+        let later = runner(dir.path(), 4, None);
+        later.set_session(Some("sess-a"));
+        assert!(!later.takes_reply(&finished), "a reply would not find it");
+        // The session's screen looks at the questions before the result is delivered.
+        assert!(
+            later.takes_reply(&owed),
+            "its result is still to come, and then a reply revives it"
+        );
+        assert_eq!(later.registry().undelivered("sess-a").len(), 1);
+        assert!(later.takes_reply(&owed), "delivered now, loaded and revivable");
+        assert!(later.reply(&finished, "x").await.is_err(), "as the reply itself says");
+        assert!(
+            later.takes_reply(&waiting),
+            "it was cut while it asked: a reply revives it"
+        );
+        // A run another live process has, and a run that a child of one of this runner's runs started.
+        let record = later.registry().session_path(&finished).with_file_name("run.json");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let mut other = StdCommand::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        json["owner"] = serde_json::json!({"pid": other.id(), "start": null});
+        std::fs::write(&record, json.to_string()).unwrap();
+        let elsewhere = later.takes_reply(&finished);
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert!(elsewhere, "the other process can still be replied to");
+        let below = RunNode {
+            id: "run-below".to_owned(),
+            status: RunStatus::Running,
+            ..later.registry().get(&waiting).unwrap()
+        };
+        later
+            .registry()
+            .apply(&waiting, &ChildEvent::Subtree(vec![below]))
+            .unwrap();
+        assert!(later.takes_reply("run-below"));
     }
 
     #[tokio::test]

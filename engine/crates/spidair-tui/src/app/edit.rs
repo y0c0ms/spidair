@@ -317,6 +317,7 @@ impl App {
             ViewRequest::ReplyRun { id, .. } => self.ask_reply_run(id),
             ViewRequest::AnswerQuestion { id, answer } => self.send_command(AppCommand::AnswerQuestion { id, answer }),
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
+            ViewRequest::DismissInbox { ids } => self.send_command(AppCommand::InboxDismissAll(ids)),
             ViewRequest::OpenFile { path } => self.open_tab_file(&path, now),
             ViewRequest::AttachImage { bytes, mime } => {
                 self.attach_clipboard_image(&ClipboardImage { bytes, mime }, now);

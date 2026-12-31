@@ -7,7 +7,10 @@
 //!   each with its time and the message entry it came from). An explicit answer (the `answer` tool) wins over the
 //!   automatic reply, which is the first assistant text after the message was consumed.
 //! - [`Question`]: a question the agent asked: through the `ask` tool (it does not wait; its default is taken when
-//!   the run ends unanswered) or through the `ask_user_question` dialog (recorded answered).
+//!   the run ends unanswered) or through the `ask_user_question` dialog (recorded answered). One that nobody has to
+//!   answer any more is closed, with why ([`Question::closed`]): a subagent run's when the run takes no reply, the
+//!   agent's when the operator answered it in the chat (the agent says so with the `answer` tool), a command guard's
+//!   notice when the run that was blocked went on, or after a day.
 //! - [`Progress`]: a milestone the agent reported with the `progress` tool.
 //!
 //! Capture is driven by the agent's events in the order they are saved ([`crate::save_event`]). A user message is
@@ -22,7 +25,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spidair_types::ids::now_ms;
-use spidair_types::{AssistantMessage, Error, Extra, Message, Result, ToolResultMessage, UserMessage};
+use spidair_types::{AssistantMessage, Error, Extra, Message, Result, StopReason, ToolResultMessage, UserMessage};
 
 use crate::entry::{Entry, InboxEntry};
 use crate::index::Kind;
@@ -36,6 +39,41 @@ pub const ASK_TOOL: &str = "ask";
 pub const PROGRESS_TOOL: &str = "progress";
 /// `spidair_ask::TOOL_NAME`: the blocking questionnaire, recorded as answered questions.
 pub const ASK_USER_TOOL: &str = "ask_user_question";
+
+/// [`Question::closed`]: the subagent run that asked takes no reply any more.
+pub const CLOSED_RUN_ENDED: &str = "its run ended";
+/// [`Question::closed`]: the operator answered it in the chat.
+pub const CLOSED_CHAT: &str = "answered in the chat";
+/// [`Question::closed`]: a command guard's notice from a day ago or more.
+pub const CLOSED_OLD: &str = "a day old";
+/// [`Question::closed`]: a command guard's notice whose run finished without the blocked call.
+pub const CLOSED_WENT_ON: &str = "the run went on";
+/// [`Question::closed`]: the operator dismissed it.
+pub const CLOSED_DISMISSED: &str = "dismissed";
+
+/// How long a command guard's notice waits.
+const NOTICE_LIFE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The word the `ask` tool's receipt gives the agent for its question: `answer` with it closes the question the operator
+/// answered in the chat. It is the number of the question in the session (see [`Session::last_ask_number`]): a provider's
+/// call ids are not used, some repeat from one turn to the next.
+pub fn ask_handle(number: u64) -> String {
+    format!("q-{number}")
+}
+
+/// The key of an `ask` result's details that holds the question's [`ask_handle`].
+pub const ASK_HANDLE_DETAIL: &str = "handle";
+
+/// An answer the operator gave in the chat to a question a subagent run asked, which the run still has to get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    /// The question's id.
+    pub question: String,
+    /// The run that asked.
+    pub run: String,
+    /// The answer, as the agent recorded it.
+    pub answer: String,
+}
 
 /// The tools whose calls the capture reads.
 const RECORDED_CALLS: [&str; 4] = [ANSWER_TOOL, ASK_TOOL, PROGRESS_TOOL, ASK_USER_TOOL];
@@ -145,8 +183,12 @@ pub struct RunRef {
 }
 
 /// A question the agent asked.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the entry in the session file: each is its own field there"
+)]
 pub struct Question {
     /// The item id (the entry that recorded the question).
     pub id: String,
@@ -182,6 +224,36 @@ pub struct Question {
     /// with both sources, so the run's question is not listed twice.
     #[serde(default, skip_serializing_if = "is_false")]
     pub also_asked: bool,
+    /// The word the agent knows its question by (see [`ask_handle`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// A command guard's notice of a call it did not run while nobody could answer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notice: bool,
+    /// Why it no longer waits, when it closed without an answer given to it in the tab (see the `CLOSED_` words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<String>,
+}
+
+impl Question {
+    /// Whether it still waits for the operator.
+    pub fn waits(&self) -> bool {
+        !self.done && self.answer.is_none()
+    }
+
+    /// Whether it is a command guard's notice. Those an older spidair wrote are known by their words.
+    pub fn is_notice(&self) -> bool {
+        self.notice
+            || self.run.is_none()
+                && self.handle.is_none()
+                && (self.text.starts_with("The command guard blocked ")
+                    || self.text.starts_with("A ") && self.text.contains(" call did not run. "))
+    }
+
+    fn close(&mut self, why: &str) {
+        self.done = true;
+        self.closed = Some(why.to_owned());
+    }
 }
 
 /// A progress milestone.
@@ -251,6 +323,12 @@ pub(crate) struct InboxTracker {
     calls: Vec<(String, String, Value)>,
     /// Questions asked in the current run that have a default: they take it when the run ends unanswered.
     asked: Vec<String>,
+    /// Command guard notices filed in the current run: the run that goes on to its end leaves them behind.
+    notices: Vec<String>,
+    /// The current run's last response failed: the run did not go on to its end.
+    failed: bool,
+    /// Chat answers to subagent runs' questions, until the host takes them.
+    chat_replies: Vec<ChatReply>,
 }
 
 #[expect(
@@ -346,11 +424,111 @@ impl Session {
                 self.put_item(InboxItem::Thread(t))
             }
             InboxItem::Question(mut q) => {
-                q.done = true;
+                q.close(CLOSED_DISMISSED);
                 self.put_item(InboxItem::Question(q))
             }
             InboxItem::Progress(_) => Err(Error::Session(format!("inbox item {id} is progress: use mark_seen"))),
         }
+    }
+
+    /// Dismisses the questions of `ids` that still wait (the Todo tab's `D`: the ones it asked about, so one that came
+    /// after the question stays). Returns how many.
+    pub fn dismiss_questions(&mut self, ids: &[String]) -> Result<usize> {
+        let mut waiting = self.waiting_questions()?;
+        waiting.retain(|q| ids.contains(&q.id));
+        let count = waiting.len();
+        for mut q in waiting {
+            q.close(CLOSED_DISMISSED);
+            self.put_item(InboxItem::Question(q))?;
+        }
+        Ok(count)
+    }
+
+    /// The ids of the subagent runs whose questions still wait, each once.
+    pub fn waiting_question_runs(&self) -> Result<Vec<String>> {
+        let mut runs: Vec<String> = self
+            .waiting_questions()?
+            .into_iter()
+            .filter_map(|q| q.run.map(|run| run.id))
+            .collect();
+        runs.sort_unstable();
+        runs.dedup();
+        Ok(runs)
+    }
+
+    /// Closes the questions nobody has to answer any more at `now` (unix ms): a subagent run's when `run_waits` says the
+    /// run takes no reply, unless the session's agent asked it too, and a command guard's notice a day after it was
+    /// filed. Returns how many.
+    pub fn close_stale_questions(&mut self, now: u64, run_waits: &dyn Fn(&str) -> bool) -> Result<usize> {
+        let mut closed = 0;
+        for mut q in self.waiting_questions()? {
+            let why = match &q.run {
+                Some(run) if !q.also_asked && !run_waits(&run.id) => CLOSED_RUN_ENDED,
+                None if q.is_notice() && now.saturating_sub(q.asked_at) >= NOTICE_LIFE_MS => CLOSED_OLD,
+                _ => continue,
+            };
+            q.close(why);
+            self.put_item(InboxItem::Question(q))?;
+            closed += 1;
+        }
+        Ok(closed)
+    }
+
+    /// The questions that still wait, in the order they were first written.
+    fn waiting_questions(&self) -> Result<Vec<Question>> {
+        Ok(self
+            .inbox_items(Some(ItemKind::Question))?
+            .into_iter()
+            .filter_map(|i| match i {
+                InboxItem::Question(q) if q.waits() => Some(q),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The waiting question the `answer` tool's `target` names: the operator answered it in the chat.
+    pub fn chat_question(&self, target: Option<&str>) -> Result<Option<Question>> {
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        Ok(self
+            .waiting_questions()?
+            .into_iter()
+            .rev()
+            .find(|q| (q.run.is_none() || q.also_asked) && (q.handle.as_deref() == Some(target) || q.id == target)))
+    }
+
+    /// The chat answers that runs still have to get, each given once. The host sends each as a reply to its run, and then
+    /// closes the question with [`Session::close_answered_in_chat`]: a host that sends none leaves them waiting.
+    pub fn take_chat_replies(&mut self) -> Vec<ChatReply> {
+        std::mem::take(&mut self.inbox.chat_replies)
+    }
+
+    /// Closes question `id` with the `answer` given in the chat, if it still waits.
+    pub fn close_answered_in_chat(&mut self, id: &str, answer: &str) -> Result<()> {
+        let InboxItem::Question(mut q) = self.inbox_item(id)? else {
+            return Err(Error::Session(format!("inbox item {id} is not a question")));
+        };
+        if !q.waits() {
+            return Ok(());
+        }
+        q.answer = Some(answer.to_owned());
+        q.answered_at = Some(now_ms());
+        q.close(CLOSED_CHAT);
+        self.put_item(InboxItem::Question(q))
+    }
+
+    /// The highest number an `ask` question of the session has (see [`ask_handle`]); 0 without one.
+    pub fn last_ask_number(&self) -> Result<u64> {
+        Ok(self
+            .inbox_items(Some(ItemKind::Question))?
+            .into_iter()
+            .filter_map(|i| match i {
+                InboxItem::Question(q) => q.handle?.strip_prefix("q-")?.parse().ok(),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0))
     }
 
     /// Marks a progress milestone seen.
@@ -388,6 +566,9 @@ impl Session {
                 answered_at: None,
                 done: false,
                 also_asked: false,
+                handle: None,
+                notice: false,
+                closed: None,
             })
         })
         .map(|_| ())
@@ -396,7 +577,7 @@ impl Session {
     /// Records a question the session's own agent could not put to the operator (the command guard, in away mode, where
     /// nobody can answer): an unanswered Question with no run and no options.
     pub fn record_question(&mut self, text: String) -> Result<()> {
-        self.append_inbox(|id| {
+        let id = self.append_inbox(|id| {
             InboxItem::Question(Question {
                 id,
                 text,
@@ -410,9 +591,13 @@ impl Session {
                 answered_at: None,
                 done: false,
                 also_asked: false,
+                handle: None,
+                notice: true,
+                closed: None,
             })
-        })
-        .map(|_| ())
+        })?;
+        self.inbox.notices.push(id);
+        Ok(())
     }
 
     /// Records a milestone that subagent run `run` reported (its `progress_update` or its `progress` tool).
@@ -447,6 +632,9 @@ impl Session {
         };
         if q.answer.is_some() && !q.by_default {
             return Err(Error::Session(format!("question {id} is already answered")));
+        }
+        if let Some(why) = &q.closed {
+            return Err(Error::Session(format!("question {id} is closed: {why}")));
         }
         q.answer = Some(answer.to_owned());
         q.by_default = false;
@@ -524,11 +712,23 @@ impl Session {
     }
 
     /// The run settled: a run that was not aborted takes the default of each question it asked that is still
-    /// unanswered.
+    /// unanswered. One that also did not fail leaves behind the command guard's notices of the calls it went on without.
     pub(crate) fn inbox_settled(&mut self, aborted: bool) -> Result<()> {
         let asked = std::mem::take(&mut self.inbox.asked);
+        let mut notices = std::mem::take(&mut self.inbox.notices);
+        if std::mem::take(&mut self.inbox.failed) {
+            notices.clear();
+        }
         if aborted {
             return Ok(());
+        }
+        for id in notices {
+            if let InboxItem::Question(mut q) = self.inbox_item(&id)?
+                && q.waits()
+            {
+                q.close(CLOSED_WENT_ON);
+                self.put_item(InboxItem::Question(q))?;
+            }
         }
         for id in asked {
             let InboxItem::Question(mut q) = self.inbox_item(&id)? else {
@@ -597,6 +797,7 @@ impl Session {
 
     fn assistant_message(&mut self, id: &str, m: &AssistantMessage) -> Result<()> {
         self.inbox.assistant_seen = true;
+        self.inbox.failed = m.stop_reason == StopReason::Error;
         for call in m.tool_calls().filter(|c| RECORDED_CALLS.contains(&c.name.as_str())) {
             self.inbox
                 .calls
@@ -631,19 +832,32 @@ impl Session {
         }
         match name.as_str() {
             ANSWER_TOOL => self.answer_call(&args),
-            ASK_TOOL => self.ask_call(&args),
+            ASK_TOOL => self.ask_call(&args, m.details.as_ref()),
             PROGRESS_TOOL => self.progress_call(&args),
             ASK_USER_TOOL => self.asked_call(id, &args, m.details.as_ref()),
             _ => Ok(()),
         }
     }
 
-    /// The `answer` tool: an explicit `me` line on the thread it names (or the latest open one).
+    /// The `answer` tool: the answer the operator gave in the chat to the question it names, which closes it (a subagent
+    /// run's question once the run has the answer); else an explicit `me` line on the thread it names (or the latest
+    /// open one).
     fn answer_call(&mut self, args: &Value) -> Result<()> {
         let Some(text) = str_arg(args, "text") else {
             return Ok(());
         };
         let target = str_arg(args, "thread_or_message_id");
+        if let Some(q) = self.chat_question(target.as_deref())? {
+            let Some(run) = q.run else {
+                return self.close_answered_in_chat(&q.id, &text);
+            };
+            self.inbox.chat_replies.push(ChatReply {
+                question: q.id,
+                run: run.id,
+                answer: text,
+            });
+            return Ok(());
+        }
         let threads = self.inbox_items(Some(ItemKind::Thread))?;
         let threads: Vec<Thread> = threads
             .into_iter()
@@ -672,18 +886,17 @@ impl Session {
     }
 
     /// The `ask` tool: an unanswered question; its default (if any) is taken when the run settles.
-    fn ask_call(&mut self, args: &Value) -> Result<()> {
+    fn ask_call(&mut self, args: &Value, details: Option<&Value>) -> Result<()> {
         let Some(text) = str_arg(args, "question") else {
             return Ok(());
         };
+        let handle = details.and_then(|d| str_arg(d, ASK_HANDLE_DETAIL));
         if let Some(run_question) = self.open_run_question(&text)? {
-            if !run_question.also_asked {
-                self.put_item(InboxItem::Question(Question {
-                    also_asked: true,
-                    ..run_question
-                }))?;
-            }
-            return Ok(());
+            return self.put_item(InboxItem::Question(Question {
+                also_asked: true,
+                handle,
+                ..run_question
+            }));
         }
         let question = self.append_inbox(|question_id| {
             InboxItem::Question(Question {
@@ -699,6 +912,9 @@ impl Session {
                 answered_at: None,
                 done: false,
                 also_asked: false,
+                handle,
+                notice: false,
+                closed: None,
             })
         })?;
         if args.get("default").is_some() {
@@ -778,6 +994,9 @@ impl Session {
                 answered_at,
                 done: true,
                 also_asked: false,
+                handle: None,
+                notice: false,
+                closed: None,
             }))?;
         }
         Ok(())

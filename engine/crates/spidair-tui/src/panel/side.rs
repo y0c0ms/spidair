@@ -330,6 +330,11 @@ pub enum ViewRequest {
         /// The thread's or question's inbox id.
         id: String,
     },
+    /// Dismiss these waiting questions (the Todo tab's `D`, after its yes).
+    DismissInbox {
+        /// Their inbox ids.
+        ids: Vec<String>,
+    },
     /// Open the file `path` in the side tab that takes it (the Files tab's `enter` on a file another tab opens, such as a
     /// PDF or an image). The app selects the first view whose [`SideView::accepts`] says yes; when none does, it says which extension
     /// the file needs.

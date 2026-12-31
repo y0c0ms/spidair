@@ -35,7 +35,7 @@ mod questions;
 mod reminders;
 
 use std::any::Any;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -51,7 +51,7 @@ use crate::prompt_frame::icons::IconMode;
 use crate::text;
 use crate::theme::{Theme, Token};
 use crate::todo_widget;
-use questions::Questions;
+use questions::{Draw, Questions};
 
 /// The reminders' share of the tab in percent, until the rule is moved.
 const SPLIT_DEFAULT_PCT: u16 = 50;
@@ -100,9 +100,20 @@ pub struct TodoView {
     /// The lines of the last render, and the body height it had.
     len: usize,
     height: u16,
-    /// The lines built at a width, which depend on the state, the questions and the width only (the theme is fixed for
-    /// the session): `None` until the first render, and again after `set_state` or `set_questions`.
-    rows: Option<(u16, IconMode, Vec<Line<'static>>)>,
+    /// The lines built at a width, which depend on the state, the questions, the width and the minute (the questions'
+    /// ages; the theme is fixed for the session): `None` until the first render, and again after `set_state` or
+    /// `set_questions`.
+    rows: Option<(u16, IconMode, u64, Vec<Line<'static>>)>,
+    /// The row of the `seen` line in `rows`, when there is one.
+    seen_row: Option<usize>,
+    /// A key went into a typed answer: the next render scrolls its line into sight.
+    reveal_answer: bool,
+    /// The closed questions were just listed: the next render puts the `seen` line at the top, the list under it.
+    reveal_seen: bool,
+    /// Where the last render drew the lower pane's lines.
+    list_area: Rect,
+    /// The time the ages are counted from, unix ms, when a test sets it.
+    clock: Option<u64>,
     /// The rows of the first question of `rows`, with the section's head: once they are scrolled away, a key for the question
     /// shows it first.
     question_rows: usize,
@@ -114,22 +125,28 @@ pub struct TodoView {
 /// The tab's key legend, on its last row, when there are no questions: the only key the list itself answers (the
 /// panel's foot says the rest).
 const HINT: &str = "↑↓ scroll";
-/// The legend while a question is answered: the keys of its first question, and `↑↓` still scroll.
-const QUESTION_HINT: &str = "enter send · ←→ pick · e write · d dismiss · ↑↓ scroll";
+/// The legend while `D` waits for its yes.
+const CONFIRM_HINT: &str = "y all · esc keep";
 /// The legend while a typed answer is written.
 const TYPING_HINT: &str = "enter send · esc drop";
 /// Shortest body that keeps a list row above the legend.
 const LEGEND_MIN_HEIGHT: u16 = 3;
 
-/// [`QUESTION_HINT`] in a split tab, a key at a time: a narrow column drops whole ones.
-const SPLIT_QUESTION_LEGEND: &[(u8, &str)] = &[
+/// The legend while a question is answered, a key at a time so that a narrow column drops whole ones: the keys of the
+/// first question, `D` for all, `↑↓` to scroll, and `tab` in a split tab only.
+const QUESTION_LEGEND: &[(u8, &str)] = &[
     (1, "enter send"),
     (3, "←→ pick"),
     (4, "e write"),
     (5, "d dismiss"),
-    (6, "↑↓ scroll"),
-    (2, "tab reminders"),
+    (6, "D all"),
+    (7, "↑↓ scroll"),
+    (2, TAB_KEY),
 ];
+/// The key that gives the reminders of a split tab the keys, as the legends say it.
+const TAB_KEY: &str = "tab reminders";
+/// How often the tab looks whether the questions' ages have moved.
+const AGE_POLL: Duration = Duration::from_secs(30);
 /// The legend of the lower pane of a split tab while no question waits.
 const AGENT_LEGEND: &[(u8, &str)] = &[(2, "↑↓ scroll"), (1, "tab reminders")];
 /// The keys of the reminders, as the `?` list gives them.
@@ -170,6 +187,18 @@ const AGENT_KEYS: &[KeyHelp] = &[
         action: "scroll",
     },
     KeyHelp {
+        key: "enter",
+        action: "answer",
+    },
+    KeyHelp {
+        key: "d / D",
+        action: "dismiss one / all",
+    },
+    KeyHelp {
+        key: "s",
+        action: "show seen",
+    },
+    KeyHelp {
         key: "tab",
         action: "reminders",
     },
@@ -189,7 +218,8 @@ impl TodoView {
         self.rows = None;
     }
 
-    /// Takes the session's inbox snapshot: its open questions go above the list, under Needs you.
+    /// Takes the session's inbox snapshot: its waiting questions go above the list, under Needs you, and its closed
+    /// ones under it, behind the `seen` line.
     pub fn set_questions(&mut self, items: &[InboxItem]) {
         self.questions.set(items);
         self.rows = None;
@@ -238,7 +268,7 @@ impl TodoView {
         let mut top = u16::try_from(u32::from(height) * pct / 100).unwrap_or(max);
         if self.split_pct.is_none() {
             // The rule and the lower pane's rows.
-            let rows = self.rows.as_ref().map_or(0, |(_, _, rows)| rows.len());
+            let rows = self.rows.as_ref().map_or(0, |(_, _, _, rows)| rows.len());
             let all = u16::try_from(rows.saturating_add(1)).unwrap_or(u16::MAX);
             top = top.max(height.saturating_sub(all));
             if !self.questions.items().is_empty() {
@@ -265,10 +295,32 @@ impl TodoView {
         self.state.as_ref().map_or(0, |s| s.open_items().count())
     }
 
+    /// The time the questions' ages are counted from, unix ms.
+    fn now_ms(&self) -> u64 {
+        self.clock.unwrap_or_else(spidair_types::ids::now_ms)
+    }
+
+    /// Counts the questions' ages from `now` (unix ms) instead of the system's clock: tests and replays.
+    pub fn set_clock(&mut self, now: u64) {
+        self.clock = Some(now);
+        self.rows = None;
+    }
+
+    /// What the questions' lines are built for, at `width`.
+    fn draw<'a>(&self, theme: &'a Theme, width: u16, icons: IconMode) -> Draw<'a> {
+        Draw {
+            theme,
+            width: usize::from(width),
+            icons,
+            now: self.now_ms(),
+        }
+    }
+
     /// The lines of the tab's body at `width`: the Needs you section, then the todo list, or the empty line when there
-    /// is neither.
-    fn body(&self, theme: &Theme, width: u16, icons: IconMode) -> Vec<Line<'static>> {
-        let mut lines = self.questions.lines(theme, usize::from(width), icons);
+    /// is neither, then the `seen` line with the closed questions.
+    fn body(&mut self, theme: &Theme, width: u16, icons: IconMode) -> Vec<Line<'static>> {
+        let draw = self.draw(theme, width, icons);
+        let mut lines = self.questions.lines(draw);
         match self
             .state
             .as_ref()
@@ -280,6 +332,13 @@ impl TodoView {
             }
             None => {}
         }
+        let seen = self.questions.seen_lines(draw);
+        self.seen_row = None;
+        if !seen.is_empty() {
+            lines.push(Line::raw(""));
+            self.seen_row = Some(lines.len());
+            lines.extend(seen);
+        }
         lines
     }
 
@@ -287,20 +346,31 @@ impl TodoView {
     fn legend(&self, width: usize) -> String {
         let keys: Vec<(u8, &str)> = if self.focus() == Pane::Reminders {
             self.reminders.legend()
+        } else if self.questions.confirming() {
+            vec![(1, CONFIRM_HINT)]
         } else if self.questions.typing() {
             vec![(1, TYPING_HINT)]
         } else if !self.questions.items().is_empty() {
-            if self.reminders.active() {
-                SPLIT_QUESTION_LEGEND.to_vec()
-            } else {
-                vec![(1, QUESTION_HINT)]
-            }
+            let split = self.reminders.active();
+            QUESTION_LEGEND
+                .iter()
+                .filter(|(_, key)| split || *key != TAB_KEY)
+                .copied()
+                .collect()
         } else if self.reminders.active() {
             AGENT_LEGEND.to_vec()
         } else {
             vec![(1, HINT)]
         };
         fit(keys, width)
+    }
+
+    /// Drops a `D` that waits for its yes: the keys went elsewhere.
+    fn keep_questions(&mut self) {
+        if self.questions.confirming() {
+            self.questions.keep_all();
+            self.rows = None;
+        }
     }
 
     /// The largest offset that still fills the body.
@@ -319,14 +389,15 @@ impl TodoView {
 
     /// Builds the lines of the session's part at `width`, unless the built ones still hold.
     fn build(&mut self, width: u16, cx: &RenderCtx<'_>) {
+        let minute = self.now_ms() / 60_000;
         if self
             .rows
             .as_ref()
-            .is_none_or(|(built, icons, _)| (*built, *icons) != (width, cx.icons))
+            .is_none_or(|(built, icons, at, _)| (*built, *icons, *at) != (width, cx.icons, minute))
         {
             let rows = self.body(cx.theme, width, cx.icons);
-            self.question_rows = self.questions.first_rows(cx.theme, usize::from(width), cx.icons);
-            self.rows = Some((width, cx.icons, rows));
+            self.question_rows = self.questions.first_rows(self.draw(cx.theme, width, cx.icons));
+            self.rows = Some((width, cx.icons, minute, rows));
             #[cfg(test)]
             {
                 self.builds += 1;
@@ -337,14 +408,39 @@ impl TodoView {
     /// Draws the session's part (questions and todo list) into `area`.
     fn render_list(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         self.height = area.height;
+        self.list_area = area;
         self.build(area.width, cx);
-        let rows: &[Line<'static>] = self.rows.as_ref().map_or(&[], |(_, _, rows)| rows.as_slice());
+        let rows: &[Line<'static>] = self.rows.as_ref().map_or(&[], |(_, _, _, rows)| rows.as_slice());
         self.len = rows.len();
+        if std::mem::take(&mut self.reveal_answer) {
+            // The answer is the last row of the first question.
+            let least = self.question_rows.saturating_sub(usize::from(area.height));
+            self.offset = self.offset.max(least);
+        }
+        if std::mem::take(&mut self.reveal_seen)
+            && let Some(row) = self.seen_row
+        {
+            self.offset = row;
+        }
         self.offset = self.offset.min(self.max_offset());
         for (i, line) in rows.iter().skip(self.offset).take(usize::from(area.height)).enumerate() {
             let y = area.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
             buf.set_line(area.x, y, line, area.width);
         }
+    }
+
+    /// Whether `ev` is a press on the `seen` line, which lists the closed questions or stops listing them.
+    fn click_seen(&mut self, ev: MouseEvent) -> bool {
+        let at = ratatui::layout::Position::new(ev.column, ev.row);
+        let pressed = ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.list_area.contains(at)
+            && self.seen_row == Some(self.offset + usize::from(ev.row - self.list_area.y));
+        if pressed {
+            self.questions.toggle_closed();
+            self.reveal_seen = self.questions.shows_closed();
+            self.rows = None;
+        }
+        pressed
     }
 
     /// Draws the two panes into `area`, or the one with the keys when `area` is too short for both.
@@ -427,11 +523,13 @@ impl TodoView {
             _ if self.parts.top.contains(at) => {
                 if ev.kind == MouseEventKind::Down(MouseButton::Left) {
                     self.chosen = Some(Pane::Reminders);
+                    self.keep_questions();
                 }
                 self.reminders.on_mouse(ev, u16::from(wheel.rows), Instant::now())
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.chosen = Some(Pane::Agent);
+                self.click_seen(ev);
                 true
             }
             MouseEventKind::ScrollUp => {
@@ -546,6 +644,7 @@ impl SideView for TodoView {
                 Pane::Agent => Pane::Reminders,
             });
             self.reminders.lost_focus();
+            self.keep_questions();
         }
         true
     }
@@ -568,13 +667,16 @@ impl SideView for TodoView {
             // The question the key is for is scrolled out of sight: it is shown, and nothing is answered unseen. Text for an
             // answer that is being written goes on into it.
             self.offset = 0;
-            if !self.questions.typing() || key.code == KeyCode::Enter {
+            // `D` only asks, so it asks at once.
+            if key.code != KeyCode::Char('D') && (!self.questions.typing() || key.code == KeyCode::Enter) {
                 return true;
             }
         }
         if self.questions.on_key(key) {
             // The mark or the typed answer changed: what is shown must be what Enter sends.
             self.rows = None;
+            self.reveal_answer = self.questions.typing();
+            self.reveal_seen = key.code == KeyCode::Char('s') && self.questions.shows_closed();
             self.chosen = Some(Pane::Agent);
             return true;
         }
@@ -607,7 +709,7 @@ impl SideView for TodoView {
         match ev.kind {
             MouseEventKind::ScrollUp => self.scroll(usize::from(wheel.rows), false),
             MouseEventKind::ScrollDown => self.scroll(usize::from(wheel.rows), true),
-            _ => return false,
+            _ => return self.click_seen(ev),
         }
         true
     }
@@ -620,6 +722,7 @@ impl SideView for TodoView {
 
     fn lost_focus(&mut self) {
         self.reminders.lost_focus();
+        self.keep_questions();
         // What is being typed stays where it is; otherwise the keys start over.
         if !self.reminders.editing() {
             self.chosen = None;
@@ -631,17 +734,24 @@ impl SideView for TodoView {
     }
 
     fn tick_shown(&mut self, now: Instant, shown: bool) -> bool {
-        self.reminders.tick(now, shown)
+        // The questions' ages move with the minute.
+        let minute = self.now_ms() / 60_000;
+        let aged = shown && !self.questions.is_empty() && self.rows.as_ref().is_some_and(|rows| rows.2 != minute);
+        self.reminders.tick(now, shown) || aged
     }
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
-        self.reminders.deadline(now, shown)
+        let ages = (shown && !self.questions.is_empty()).then(|| now + AGE_POLL);
+        [self.reminders.deadline(now, shown), ages].into_iter().flatten().min()
     }
 
     fn foot_hint(&self) -> Option<&'static str> {
         // The tab's legend has the keys of the pane; the foot says the way out and where the whole list is, uncut.
         if !self.reminders.active() || self.questions.typing() {
             return None;
+        }
+        if self.focus() == Pane::Agent && self.questions.confirming() {
+            return Some("esc keeps them");
         }
         Some(match self.focus() {
             Pane::Reminders if self.reminders.editing() => "esc closes it",
@@ -666,7 +776,7 @@ impl SideView for TodoView {
     fn takes_esc(&self) -> bool {
         match self.focus() {
             Pane::Reminders => self.reminders.editing() || self.reminders.armed(),
-            Pane::Agent => self.questions.typing(),
+            Pane::Agent => self.questions.typing() || self.questions.confirming(),
         }
     }
 
@@ -693,3 +803,7 @@ mod tests;
 #[cfg(test)]
 #[path = "todo_split_tests.rs"]
 mod split_tests;
+
+#[cfg(test)]
+#[path = "todo_stale_tests.rs"]
+mod stale_tests;

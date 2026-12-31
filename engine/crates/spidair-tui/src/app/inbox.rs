@@ -57,6 +57,9 @@ mod tests {
             answered_at: None,
             done,
             also_asked: false,
+            handle: None,
+            notice: false,
+            closed: None,
         })
     }
 

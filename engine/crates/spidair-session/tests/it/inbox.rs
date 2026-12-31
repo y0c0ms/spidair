@@ -5,7 +5,10 @@
 use crate::common::temp_dir;
 
 use serde_json::{Value, json};
-use spidair_session::{Entry, InboxItem, ItemKind, RunRef, Session, Speaker, save_event};
+use spidair_session::{
+    CLOSED_CHAT, CLOSED_DISMISSED, CLOSED_OLD, CLOSED_RUN_ENDED, CLOSED_WENT_ON, ChatReply, Entry, InboxItem, ItemKind,
+    RunRef, Session, Speaker, ask_handle, save_event,
+};
 use spidair_types::{
     AgentEvent, AssistantMessage, ContentBlock, Extra, Message, StopReason, ToolCall, ToolResultMessage, UserContent,
     UserMessage,
@@ -817,4 +820,408 @@ fn a_second_answer_after_the_same_message_is_added_not_replacing_the_first() {
             (Speaker::Me, "mysql".to_owned())
         ]
     );
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn run_ref(id: &str) -> RunRef {
+    RunRef {
+        id: id.to_owned(),
+        agent: "worker".to_owned(),
+    }
+}
+
+fn run_asks(session: &mut Session, run: &str, text: &str) {
+    session
+        .record_run_question(run_ref(run), text.to_owned(), Vec::new(), None, None)
+        .unwrap();
+}
+
+/// The text and the reason of every question, in the order written: `None` for one that waits.
+fn closings(session: &Session) -> Vec<(String, Option<String>)> {
+    questions_of(session).into_iter().map(|q| (q.text, q.closed)).collect()
+}
+
+fn closed(text: &str, why: &str) -> (String, Option<String>) {
+    (text.to_owned(), Some(why.to_owned()))
+}
+
+fn waits(text: &str) -> (String, Option<String>) {
+    (text.to_owned(), None)
+}
+
+/// The agent asks `question` with `ask` in call `id`, in a run that goes on to its end.
+fn agent_asks(session: &mut Session, id: &str, question: &str) {
+    let mut events = vec![
+        run_start(),
+        user("go", 1),
+        assistant("", vec![call(id, "ask", json!({"question": question}))]),
+        tool_result(
+            id,
+            "ask",
+            "Question recorded",
+            Some(json!({"handle": format!("q-{id}")})),
+            false,
+        ),
+        assistant("I go on meanwhile", vec![]),
+    ];
+    events.extend(run_end());
+    feed(session, &events);
+}
+
+#[test]
+fn a_question_of_a_run_that_takes_no_reply_closes_and_the_others_wait() {
+    let (mut s, path) = fresh("inbox-stale-runs");
+    run_asks(&mut s, "run-dead", "from a run that ended?");
+    run_asks(&mut s, "run-live", "from a run that waits?");
+    agent_asks(&mut s, "toolu_1", "from the agent?");
+    assert_eq!(s.waiting_question_runs().unwrap(), ["run-dead", "run-live"]);
+    let now = questions_of(&s)[0].asked_at + 30 * DAY;
+    assert_eq!(s.close_stale_questions(now, &|run| run == "run-live").unwrap(), 1);
+    assert_eq!(
+        closings(&s),
+        [
+            closed("from a run that ended?", CLOSED_RUN_ENDED),
+            waits("from a run that waits?"),
+            waits("from the agent?"),
+        ]
+    );
+    assert_eq!(s.inbox_counts().unwrap().questions, 2, "a closed one is not counted");
+    assert_eq!(
+        s.close_stale_questions(now, &|run| run == "run-live").unwrap(),
+        0,
+        "once"
+    );
+    // It is read again as closed, and takes no answer.
+    let again = Session::open(&path).unwrap();
+    assert_eq!(closings(&again)[0], closed("from a run that ended?", CLOSED_RUN_ENDED));
+    let id = questions_of(&s)[0].id.clone();
+    let refused = s.answer_question(&id, "late").unwrap_err().to_string();
+    assert!(refused.contains("is closed: its run ended"), "{refused}");
+}
+
+#[test]
+fn a_run_question_the_agent_asked_too_waits_when_the_run_ends() {
+    let (mut s, _) = fresh("inbox-stale-also");
+    run_asks(&mut s, "run-dead", "Which name?");
+    agent_asks(&mut s, "toolu_again", "which name");
+    assert_eq!(s.close_stale_questions(u64::MAX, &|_| false).unwrap(), 0);
+    let q = &questions_of(&s)[0];
+    assert!(q.also_asked && q.waits());
+    assert_eq!(
+        q.handle.as_deref(),
+        Some("q-toolu_again"),
+        "the agent can close it by its word"
+    );
+}
+
+#[test]
+fn a_guard_notice_waits_a_day_also_one_an_older_spidair_wrote() {
+    let (mut s, _) = fresh("inbox-stale-notice");
+    s.record_question("The command guard blocked bash `x`".to_owned())
+        .unwrap();
+    assert!(questions_of(&s)[0].notice);
+    let asked = questions_of(&s)[0].asked_at;
+    assert_eq!(s.close_stale_questions(asked + DAY - 1, &|_| true).unwrap(), 0);
+    assert_eq!(s.close_stale_questions(asked + DAY, &|_| true).unwrap(), 1);
+    assert_eq!(closings(&s), [closed("The command guard blocked bash `x`", CLOSED_OLD)]);
+}
+
+#[test]
+fn an_older_notice_is_known_by_its_words_and_a_question_by_its_handle() {
+    let old = |text: &str| {
+        let item: InboxItem = serde_json::from_value(json!({
+            "kind": "question", "id": "a", "text": text, "askedAt": 1
+        }))
+        .unwrap();
+        let InboxItem::Question(q) = item else {
+            panic!("a question")
+        };
+        q
+    };
+    for text in [
+        "The command guard blocked bash `rm -rf /` (rm.root: it deletes everything) and did not run it: away mode is on, \
+         so nobody could answer. Ask the user when they are back, or ask them to run it.",
+        "A write call did not run. The user denied it.",
+    ] {
+        assert!(old(text).is_notice(), "{text}");
+    }
+    for text in [
+        "Should the command guard block this?",
+        "A new file or the old one?",
+        "Why did A call did not run",
+    ] {
+        assert!(!old(text).is_notice(), "{text}");
+    }
+    // What the agent asked itself is a question, whatever its words.
+    let (mut s, _) = fresh("inbox-ask-like-notice");
+    agent_asks(&mut s, "toolu_9", "The command guard blocked my test: may I run it?");
+    assert!(!questions_of(&s)[0].is_notice());
+}
+
+#[test]
+fn a_run_that_goes_on_to_its_end_leaves_its_guard_notices_behind() {
+    for aborted in [false, true] {
+        let (mut s, _) = fresh(if aborted {
+            "inbox-notice-abort"
+        } else {
+            "inbox-notice-on"
+        });
+        feed(&mut s, &[run_start(), user("go", 1), assistant("trying", vec![])]);
+        s.record_question("The command guard blocked bash `x`".to_owned())
+            .unwrap();
+        feed(
+            &mut s,
+            &[
+                assistant("done another way", vec![]),
+                AgentEvent::AgentEnd { messages: Vec::new() },
+                AgentEvent::AgentSettled { aborted },
+            ],
+        );
+        let q = &questions_of(&s)[0];
+        if aborted {
+            assert!(q.waits(), "a stopped run did not go on");
+        } else {
+            assert_eq!(q.closed.as_deref(), Some(CLOSED_WENT_ON));
+        }
+    }
+}
+
+#[test]
+fn the_answer_tool_closes_the_question_the_operator_answered_in_the_chat() {
+    let (mut s, _) = fresh("inbox-chat-answer");
+    agent_asks(&mut s, "toolu_01", "Tabs or spaces?");
+    let handle = "q-toolu_01";
+    assert!(s.chat_question(Some(handle)).unwrap().is_some());
+    assert!(s.chat_question(Some("q-other")).unwrap().is_none());
+    assert!(s.chat_question(None).unwrap().is_none(), "never guessed");
+    let mut events = vec![
+        run_start(),
+        user("spaces, please", 2),
+        assistant(
+            "",
+            vec![call(
+                "toolu_2",
+                "answer",
+                json!({"text": "spaces", "thread_or_message_id": handle}),
+            )],
+        ),
+        tool_result("toolu_2", "answer", "Recorded", None, false),
+    ];
+    events.extend(run_end());
+    feed(&mut s, &events);
+    let q = &questions_of(&s)[0];
+    assert_eq!(q.answer.as_deref(), Some("spaces"));
+    assert_eq!(q.closed.as_deref(), Some(CLOSED_CHAT));
+    assert!(q.done && q.answered_at.is_some() && s.chat_question(Some(handle)).unwrap().is_none());
+    assert_eq!(s.take_chat_replies(), [], "no run to tell");
+}
+
+#[test]
+fn a_run_question_is_not_closed_by_the_agents_word() {
+    let (mut s, _) = fresh("inbox-chat-run");
+    run_asks(&mut s, "run-1", "left or right?");
+    let id = questions_of(&s)[0].id.clone();
+    assert!(
+        s.chat_question(Some(&id)).unwrap().is_none(),
+        "the run waits for its own reply"
+    );
+}
+
+#[test]
+fn dismissing_closes_every_waiting_question_and_only_those() {
+    let (mut s, _) = fresh("inbox-dismiss");
+    for n in 0..300 {
+        run_asks(&mut s, &format!("run-{n}"), &format!("question {n}?"));
+    }
+    let first = questions_of(&s)[0].id.clone();
+    s.answer_question(&first, "yes").unwrap();
+    let second = questions_of(&s)[1].id.clone();
+    s.mark_done(&second).unwrap();
+    let mut ids: Vec<String> = questions_of(&s).into_iter().map(|q| q.id).collect();
+    let newer = ids.pop().unwrap();
+    assert_eq!(s.dismiss_questions(&ids).unwrap(), 297);
+    assert!(
+        questions_of(&s)[299].waits(),
+        "one the operator was not asked about stays"
+    );
+    assert_eq!(s.dismiss_questions(&[newer]).unwrap(), 1);
+    let all = closings(&s);
+    assert_eq!(all[0], waits("question 0?"), "the answered one has its answer");
+    assert!(
+        all[1..].iter().all(|(_, why)| why.as_deref() == Some(CLOSED_DISMISSED)),
+        "{all:?}"
+    );
+    assert_eq!(s.inbox_counts().unwrap().questions, 0);
+    assert_eq!(s.dismiss_questions(&ids).unwrap(), 0);
+}
+
+/// The operator's case: a session that holds hundreds of old questions, most of them of runs long gone.
+#[test]
+fn hundreds_of_old_questions_close_in_one_pass() {
+    let (mut s, path) = fresh("inbox-hundreds");
+    for n in 0..400 {
+        run_asks(&mut s, &format!("run-{}", n % 55), &format!("run question {n}?"));
+    }
+    for n in 0..100 {
+        s.record_question(format!("The command guard blocked bash `{n}`"))
+            .unwrap();
+    }
+    agent_asks(&mut s, "toolu_keep", "Still open?");
+    let mut s = Session::open(&path).unwrap();
+    assert_eq!(s.waiting_question_runs().unwrap().len(), 55);
+    let later = questions_of(&s)[400].asked_at + 2 * DAY;
+    assert_eq!(s.close_stale_questions(later, &|_| false).unwrap(), 500);
+    assert_eq!(s.inbox_counts().unwrap().questions, 1, "the agent's own still waits");
+}
+
+/// The questions that wait for the operator now, through every way they close by themselves: the agent's `ask` while
+/// its run goes on, the `ask` of a subagent run that still takes a reply, and a command guard's question filed just now.
+#[test]
+fn a_question_that_waits_is_not_closed_by_the_sweep() {
+    let (mut s, _) = fresh("inbox-waits");
+    feed(
+        &mut s,
+        &[
+            run_start(),
+            user("go", 1),
+            assistant("", vec![call("toolu_1", "ask", json!({"question": "Tabs or spaces?"}))]),
+            tool_result("toolu_1", "ask", "Question recorded", None, false),
+        ],
+    );
+    run_asks(&mut s, "run-1", "left or right?");
+    s.record_question("The command guard blocked bash `x`".to_owned())
+        .unwrap();
+    let soon = questions_of(&s)[2].asked_at + DAY - 1;
+    assert_eq!(s.close_stale_questions(soon, &|_| true).unwrap(), 0);
+    assert!(questions_of(&s).iter().all(spidair_session::Question::waits));
+    // Days later the agent's own and the running subagent's still wait: age closes only the guard's.
+    assert_eq!(s.close_stale_questions(soon + 30 * DAY, &|_| true).unwrap(), 1);
+    assert_eq!(
+        closings(&s),
+        [
+            waits("Tabs or spaces?"),
+            waits("left or right?"),
+            closed("The command guard blocked bash `x`", CLOSED_OLD)
+        ]
+    );
+}
+
+/// An `ask_user_question` dialog that is still open has no result yet: it is no inbox item, so nothing closes or
+/// dismisses it, and its answer is recorded when it comes.
+#[test]
+fn an_open_ask_user_question_is_not_touched() {
+    let (mut s, _) = fresh("inbox-dialog-open");
+    let args = json!({"questions": [{"question": "Which port?", "header": "Port", "options": [{"label": "80"}]}]});
+    feed(
+        &mut s,
+        &[
+            run_start(),
+            user("go", 1),
+            assistant("", vec![call("toolu_1", "ask_user_question", args)]),
+        ],
+    );
+    assert_eq!(s.close_stale_questions(u64::MAX, &|_| false).unwrap(), 0);
+    assert_eq!(questions_of(&s).len(), 0);
+    let details =
+        json!({"answers": [{"questionIndex": 0, "question": "Which port?", "answer": "80"}], "cancelled": false});
+    feed(
+        &mut s,
+        &[tool_result("toolu_1", "ask_user_question", "80", Some(details), false)],
+    );
+    let q = &questions_of(&s)[0];
+    assert_eq!((q.answer.as_deref(), q.closed.as_deref()), (Some("80"), None));
+}
+
+/// The agent says in a run of its own what the operator answered to the question `handle` names.
+fn agent_answers(session: &mut Session, handle: &str, answer: &str) {
+    let arguments = json!({"text": answer, "thread_or_message_id": handle});
+    let mut events = vec![
+        run_start(),
+        user("the operator says", 2),
+        assistant("", vec![call("toolu_answer", "answer", arguments)]),
+        tool_result("toolu_answer", "answer", "Recorded", None, false),
+    ];
+    events.extend(run_end());
+    feed(session, &events);
+}
+
+/// A run asked, the agent asked the same, and the operator answered in the chat: the run still waits for that answer, so
+/// the question does too.
+#[test]
+fn a_run_question_answered_in_the_chat_waits_until_the_run_has_the_answer() {
+    let (mut s, _) = fresh("inbox-chat-also");
+    run_asks(&mut s, "run-1", "Which name?");
+    agent_asks(&mut s, "toolu_again", "which name");
+    let handle = questions_of(&s)[0].handle.clone().unwrap();
+    agent_answers(&mut s, &handle, "left");
+    assert!(questions_of(&s)[0].waits(), "the run does not have the answer yet");
+    let question = questions_of(&s)[0].id.clone();
+    let reply = ChatReply {
+        question: question.clone(),
+        run: "run-1".to_owned(),
+        answer: "left".to_owned(),
+    };
+    assert_eq!(s.take_chat_replies(), [reply]);
+    assert_eq!(s.take_chat_replies(), [], "given once");
+    s.close_answered_in_chat(&question, "left").unwrap();
+    let q = &questions_of(&s)[0];
+    assert_eq!(
+        (q.closed.as_deref(), q.answer.as_deref()),
+        (Some(CLOSED_CHAT), Some("left"))
+    );
+    assert!(q.done && q.answered_at.is_some());
+    // One that was answered or dismissed meanwhile is left as it is.
+    s.close_answered_in_chat(&question, "right").unwrap();
+    assert_eq!(questions_of(&s)[0].answer.as_deref(), Some("left"));
+}
+
+/// The numbers of `ask` questions go on from the highest one the session holds.
+#[test]
+fn the_last_ask_number_is_the_highest_of_the_session() {
+    let (mut s, path) = fresh("inbox-ask-numbers");
+    assert_eq!(s.last_ask_number().unwrap(), 0);
+    run_asks(&mut s, "run-1", "a run's question has none?");
+    for (number, question) in [(2, "two?"), (7, "seven?"), (3, "three?")] {
+        let arguments = json!({ "question": question });
+        let details = json!({ "handle": ask_handle(number) });
+        let mut events = vec![
+            run_start(),
+            assistant("", vec![call("toolu_ask", "ask", arguments)]),
+            tool_result("toolu_ask", "ask", "Question recorded", Some(details), false),
+        ];
+        events.extend(run_end());
+        feed(&mut s, &events);
+    }
+    assert_eq!(s.last_ask_number().unwrap(), 7);
+    assert_eq!(Session::open(&path).unwrap().last_ask_number().unwrap(), 7);
+}
+
+/// The run that was blocked died of its provider's error: it did not go on, so the notice waits. One whose request was
+/// tried again and answered did go on.
+#[test]
+fn a_run_that_fails_keeps_its_guard_notices() {
+    for retried in [false, true] {
+        let (mut s, _) = fresh(if retried {
+            "inbox-notice-retried"
+        } else {
+            "inbox-notice-failed"
+        });
+        feed(&mut s, &[run_start(), user("go", 1), assistant("trying", vec![])]);
+        s.record_question("The command guard blocked bash `x`".to_owned())
+            .unwrap();
+        let failed = message(Message::Assistant(AssistantMessage {
+            timestamp: 1,
+            stop_reason: StopReason::Error,
+            error_message: Some("overloaded".to_owned()),
+            ..Default::default()
+        }));
+        feed(&mut s, &[failed]);
+        if retried {
+            feed(&mut s, &[assistant("done another way", vec![])]);
+        }
+        feed(&mut s, &run_end());
+        let q = &questions_of(&s)[0];
+        assert_eq!(q.waits(), !retried, "retried: {retried}");
+    }
 }

@@ -32,6 +32,8 @@ fn tab(texts: &[&str], steps: u64) -> Tab {
         file.change(&Change::Add((*text).to_owned())).expect("added");
     }
     let mut view = TodoView::default();
+    // The frames say how old a question is.
+    view.set_clock(3 * 60 * 60 * 1000 + 1);
     view.set_reminders(file.clone());
     if steps > 0 {
         view.set_state(TodoState {
@@ -67,6 +69,9 @@ fn question(options: usize) -> InboxItem {
         answered_at: None,
         done: false,
         also_asked: false,
+        handle: None,
+        notice: false,
+        closed: None,
     })
 }
 
@@ -788,4 +793,25 @@ fn split_frame_while_a_text_longer_than_the_input_is_edited() {
     t.draw(24, 22);
     t.key(KeyCode::Left);
     assert_snapshot!("split_editing_longer_than_the_input", t.frame(24, 22));
+}
+
+#[test]
+fn the_foot_says_esc_keeps_them_only_while_d_waits_in_the_agents_pane() {
+    let mut t = tab(&["one"], 0);
+    t.view.set_questions(&[question(0)]);
+    let area = Rect::new(0, 0, 40, 30);
+    let theme = Theme::default();
+    let cx = RenderCtx {
+        theme: &theme,
+        low_motion: true,
+        now: t.now,
+        icons: IconMode::Unicode,
+    };
+    t.view.render(area, &mut Buffer::empty(area), &cx);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(t.view.foot_hint(), Some("esc back · ? keys"));
+    t.view.on_key(key(KeyCode::Char('D')));
+    assert_eq!(t.view.foot_hint(), Some("esc keeps them"));
+    t.view.on_key(key(KeyCode::Esc));
+    assert_eq!(t.view.foot_hint(), Some("esc back · ? keys"));
 }

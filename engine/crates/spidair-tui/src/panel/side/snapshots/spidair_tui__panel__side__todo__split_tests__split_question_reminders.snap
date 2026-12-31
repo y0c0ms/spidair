@@ -22,6 +22,8 @@ expression: "t.frame(30, 18)"
 :dmmmmmmmdddddddddddddddddddddd:
 |Needs you                     |
 :aaaaaaaaattttttttttttttttttttt:
+|agent · 3h ago                |
+:ddddddddddddddtttttttttttttttt:
 |Which one?                    |
 :tttttttttttttttttttttttttttttt:
 |  ● option 1                  |
@@ -33,8 +35,6 @@ expression: "t.frame(30, 18)"
 |  ○ option 4                  |
 :tttttttttttttttttttttttttttttt:
 |  ○ option 5                  |
-:tttttttttttttttttttttttttttttt:
-|                              |
 :tttttttttttttttttttttttttttttt:
 |a add · space done · e edit   |
 :dddddddddddddddddddddddddddttt:

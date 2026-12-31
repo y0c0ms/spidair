@@ -136,6 +136,8 @@ pub enum AppCommand {
     },
     /// The Todo tab's `d` on a question: the question `id` is dismissed.
     InboxDone(String),
+    /// Dismiss these waiting questions (the Todo tab's `D`, after its yes).
+    InboxDismissAll(Vec<String>),
     /// `/reload`: reload keybindings, extensions, skills, prompts, themes and context files.
     Reload,
     /// `/restart [path]`: hand the session over to a rebuilt engine binary (the argument is the candidate; empty is

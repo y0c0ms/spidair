@@ -247,6 +247,7 @@ impl App {
                 notify: Some(stderr_notifier()),
                 mcp_late: false,
                 first_login: false,
+                replies_to_runs: false,
             },
         )?;
         subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);

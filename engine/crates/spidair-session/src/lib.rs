@@ -41,8 +41,9 @@ pub use entry::{
     InboxEntry, MessageEntry, ModelChangeEntry, RepairEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };
 pub use inbox::{
-    ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, RunRef,
-    Speaker, Thread, ThreadLine, unread_counts,
+    ANSWER_TOOL, ASK_HANDLE_DETAIL, ASK_TOOL, ASK_USER_TOOL, CLOSED_CHAT, CLOSED_DISMISSED, CLOSED_OLD,
+    CLOSED_RUN_ENDED, CLOSED_WENT_ON, ChatReply, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question,
+    RunRef, Speaker, Thread, ThreadLine, ask_handle, unread_counts,
 };
 pub use lock::{Claim, claim, remove_lock_file};
 pub use older::OlderEntries;

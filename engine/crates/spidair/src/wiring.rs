@@ -138,6 +138,8 @@ pub(crate) struct Links {
     pub(crate) mcp_late: bool,
     /// Start without any credentials (interactive): the screen opens `/login`.
     pub(crate) first_login: bool,
+    /// The host sends a subagent run the answer the operator gave in the chat to its question (the interactive screen).
+    pub(crate) replies_to_runs: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).

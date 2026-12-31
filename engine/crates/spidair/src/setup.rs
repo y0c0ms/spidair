@@ -768,6 +768,7 @@ pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn
             notify: None,
             mcp_late: false,
             first_login: false,
+            replies_to_runs: false,
         },
     )
 }
@@ -846,7 +847,7 @@ pub(crate) fn build_with(
     }
     spidair_types::startup_mark("settings");
     let session = session.map(|s| Arc::new(Mutex::new(s)));
-    extra.extend(inbox::tools(session.as_ref()));
+    extra.extend(inbox::tools(session.as_ref(), links.replies_to_runs));
     // The recall tool reads the session the conversation is in now: a switch in the process moves it too.
     if let Some(shared) = &session {
         let source = Arc::clone(shared);

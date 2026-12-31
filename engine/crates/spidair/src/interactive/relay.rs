@@ -103,7 +103,7 @@ impl Relay {
         self.tag_prompt_turn(&event);
         self.after_drop(&event);
         // The Inbox tab shows what a saved message changed (a thread opened, a question or progress recorded).
-        super::inbox_host::after_event(controls.session.as_ref(), &controls.ui, &event);
+        super::inbox_host::after_event(controls, &event);
         // The turn ends with the run, whichever way it ended (answer, error, abort, quit).
         if matches!(event, AgentEvent::AgentEnd { .. })
             && let Some(rewind) = &self.rewind

@@ -199,6 +199,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ReplyRun { .. }
         | AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
+        | AppCommand::InboxDismissAll(_)
         | AppCommand::StartQueued
         | AppCommand::OpenSettingsTab
         | AppCommand::McpData

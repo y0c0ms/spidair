@@ -144,6 +144,9 @@ fn question() -> InboxItem {
         answered_at: None,
         done: false,
         also_asked: false,
+        handle: None,
+        notice: false,
+        closed: None,
     })
 }
 

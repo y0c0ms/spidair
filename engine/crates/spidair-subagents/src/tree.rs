@@ -584,6 +584,28 @@ impl Registry {
         self.bump();
     }
 
+    /// Whether a run below a local one, known from its parent's reports, is `id` and has not ended for good.
+    pub(crate) fn live_below(&self, id: &str) -> bool {
+        fn find(nodes: &[RunNode], id: &str) -> bool {
+            nodes
+                .iter()
+                .any(|node| (node.id == id && !node.status.is_final()) || find(&node.children, id))
+        }
+        self.snapshot().iter().any(|root| find(&root.children, id))
+    }
+
+    /// Whether a run this process has not loaded may still take a reply, by its record: another live process owns it, or
+    /// its result has not reached the open session yet (it is loaded when that is delivered, see
+    /// [`Registry::undelivered`]).
+    pub(crate) fn may_come_back(&self, id: &str) -> bool {
+        let Ok(Some(record)) = read_record(&self.runs_dir.join(id)) else {
+            return false;
+        };
+        let elsewhere = record.owner.pid != std::process::id() && record.owner.alive();
+        let owed = !record.delivered && record.parent_session.is_some() && record.parent_session == self.open_session();
+        elsewhere || owed
+    }
+
     /// A local run with its remote subtree as children.
     pub fn get(&self, id: &str) -> Option<RunNode> {
         self.lock().get(id).map(build)
@@ -943,6 +965,56 @@ mod tests {
             assert!(adopted.is_none(), "another live process owns the run");
             assert!(!node.output.exists(), "nothing is written to its output");
         }
+    }
+
+    #[test]
+    fn a_run_below_a_local_one_is_live_until_it_ends() {
+        let (_dir, r) = reg();
+        let root = add(&r, None, "lead");
+        let below = |id: &str, status, children| RunNode {
+            id: id.to_owned(),
+            status,
+            children,
+            ..r.get(&root.id).unwrap()
+        };
+        let deeper = below("run-deeper", RunStatus::Running, Vec::new());
+        let nodes = vec![below("run-done", RunStatus::Done, vec![deeper])];
+        r.apply(&root.id, &ChildEvent::Subtree(nodes)).unwrap();
+        assert!(!r.live_below("run-done"), "it has ended");
+        assert!(r.live_below("run-deeper"));
+        assert!(!r.live_below(&root.id), "a local run is not below one");
+        assert!(!r.live_below("run-nobody"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_not_loaded_may_come_back_while_another_process_has_it_or_its_result_is_owed() {
+        let (_dir, r) = reg();
+        let node = add(&r, None, "worker");
+        assert!(!r.may_come_back(&node.id), "this process owns it");
+        assert!(!r.may_come_back("run-nobody"));
+        owned_by(&r, &node.id, dead_pid());
+        assert!(!r.may_come_back(&node.id), "its owner is gone");
+        let mut other = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        owned_by(&r, &node.id, other.id());
+        let owned = r.may_come_back(&node.id);
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert!(owned);
+        // A result still owed to the open session: it is loaded when delivered. Not another session's, not a delivered one.
+        r.set_session(Some("sess-a".to_owned()));
+        let unsent = add(&r, None, "worker");
+        r.expect_delivery(std::slice::from_ref(&unsent.id), "job");
+        owned_by(&r, &unsent.id, dead_pid());
+        assert!(r.may_come_back(&unsent.id));
+        r.set_session(Some("sess-b".to_owned()));
+        assert!(!r.may_come_back(&unsent.id));
+        r.set_session(Some("sess-a".to_owned()));
+        r.mark_delivered("job");
+        assert!(!r.may_come_back(&unsent.id));
     }
 
     #[test]

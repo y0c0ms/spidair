@@ -94,6 +94,9 @@ fn question(id: &str, options: &[&str], default: Option<&str>) -> InboxItem {
         answered_at: None,
         done: false,
         also_asked: false,
+        handle: None,
+        notice: false,
+        closed: None,
     })
 }
 
@@ -398,16 +401,17 @@ fn an_answer_typed_is_sent_and_esc_drops_it() {
 #[test]
 fn d_dismisses_the_first_question_and_the_next_one_takes_the_keys_after_the_snapshot() {
     let mut view = TodoView::default();
+    // Asked at the same time: the one written later is the newer one, and first.
     view.set_questions(&[question("q3", &["a"], None), question("q4", &["b"], None)]);
     view.on_key(key(KeyCode::Char('d')));
-    assert_eq!(view.take_request(), Some(ViewRequest::DoneInbox { id: "q3".into() }));
-    view.set_questions(&[question("q4", &["b"], None)]);
+    assert_eq!(view.take_request(), Some(ViewRequest::DoneInbox { id: "q4".into() }));
+    view.set_questions(&[question("q3", &["a"], None)]);
     view.on_key(key(KeyCode::Enter));
     assert_eq!(
         view.take_request(),
         Some(ViewRequest::AnswerQuestion {
-            id: "q4".into(),
-            answer: "b".into()
+            id: "q3".into(),
+            answer: "a".into()
         })
     );
 }
@@ -480,9 +484,10 @@ fn an_empty_needs_you_draws_nothing_and_the_list_is_as_before() {
 #[test]
 fn snapshot_todo_with_a_question_at_60_columns() {
     let mut p = panel(Some(fixture()));
-    p.view_mut::<TodoView>()
-        .expect("the view")
-        .set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
+    let view = p.view_mut::<TodoView>().expect("the view");
+    // Three hours after it was asked: the head says so.
+    view.set_clock(3 * 60 * 60 * 1000 + 1);
+    view.set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
     insta::assert_snapshot!("todo_question_60", screen(&mut p, 60, 14));
 }
 
@@ -551,13 +556,13 @@ fn a_key_for_a_question_out_of_sight_shows_it_and_answers_nothing() {
 
 #[test]
 fn a_question_is_answered_as_long_as_one_of_its_rows_shows() {
-    // The head, the question and its two options are the rows 0 to 3; row 4 is the blank after them.
-    let mut p = scrolled_away(3);
+    // The head, who asked, the question and its two options are the rows 0 to 4; row 5 is the blank after them.
+    let mut p = scrolled_away(4);
     assert!(screen(&mut p, 36, 10).contains("skip"));
     let view = p.view_mut::<TodoView>().unwrap();
     view.on_key(key(KeyCode::Enter));
     assert!(view.take_request().is_some(), "its last option is on the screen");
-    let mut p = scrolled_away(4);
+    let mut p = scrolled_away(5);
     let view = p.view_mut::<TodoView>().unwrap();
     view.on_key(key(KeyCode::Enter));
     assert!(view.take_request().is_none());

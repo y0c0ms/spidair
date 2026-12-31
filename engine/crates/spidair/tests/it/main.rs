@@ -128,6 +128,7 @@ mod settings_click_pty;
 mod side_focus_pty;
 mod side_tabs_pty;
 mod slow_subscriber_pty;
+mod stale_questions_pty;
 mod start_hang_pty;
 mod start_hang_windows;
 mod start_servers_pty;

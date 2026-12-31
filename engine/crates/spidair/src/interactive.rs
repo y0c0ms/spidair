@@ -277,6 +277,7 @@ pub(crate) async fn run(
                 notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
                 mcp_late: !mcp.late.is_empty(),
                 first_login: true,
+                replies_to_runs: true,
             },
         )
     })?;
@@ -1663,7 +1664,9 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let controls = controls.clone();
             tokio::spawn(async move { reply_run(&controls, &id, &text).await });
         }
-        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) => inbox_host::command(controls, command).await,
+        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) | AppCommand::InboxDismissAll(_) => {
+            inbox_host::command(controls, command).await;
+        }
         AppCommand::Reload => cmd_session::reload(&controls.ui),
         AppCommand::SessionInfo => cmd_session::session_info(&controls.ui, controls.session.as_ref()),
         AppCommand::Login(provider) => cmd_login::login(&controls.ui, &provider, controls.on_login()),
@@ -2093,6 +2096,39 @@ mod tests {
             .id()
             .to_owned();
         (Arc::new(Mutex::new(session)), id)
+    }
+
+    /// The question closed while the answer was being written: the session records nothing, and the text is back in the
+    /// prompt.
+    #[tokio::test]
+    async fn the_text_of_an_answer_to_a_closed_question_is_back_in_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .record_question("The command guard blocked bash `x`".to_owned())
+            .unwrap();
+        assert_eq!(session.close_stale_questions(u64::MAX, &|_| true).unwrap(), 1);
+        let id = session.inbox_items(None).unwrap()[0].id().to_owned();
+        let (mut controls, mut ui) = controls(idle_agent(Model::default()), Vec::new());
+        controls.session = Some(Arc::new(Mutex::new(session)));
+        let answer = "run it, but only on my branch".to_owned();
+        assert!(
+            apply(
+                &controls,
+                AppCommand::AnswerQuestion {
+                    id,
+                    answer: answer.clone()
+                }
+            )
+            .await
+        );
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::ReturnPrompt(text) if *text == answer)),
+            "{sent:?}"
+        );
+        assert_eq!(notices(&sent)[0].0, "Not sent (closed): your text is in the prompt");
     }
 
     /// An answer to a question goes out as a run when the agent is idle, and as a steer while a run is in progress,

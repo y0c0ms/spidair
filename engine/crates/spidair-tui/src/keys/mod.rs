@@ -344,6 +344,10 @@ pub enum PanelAction {
     DeleteReminder,
     /// Tab (Todo tab): the keys to the other pane, the reminders or the agent's list. The view takes it.
     OtherPane,
+    /// D (Todo tab): dismiss every waiting question, after a yes. The view takes it.
+    DismissQuestions,
+    /// s (Todo tab): list the closed questions, or stop. The view takes it.
+    SeenQuestions,
     /// o (Agents tab): open the selected run's transcript in the main area, as one of its tabs (Enter does too). The view
     /// takes it.
     OpenRun,
@@ -597,6 +601,18 @@ pub const PANEL: &[PanelRow] = &[
         context: PanelContext::Todo,
         keys: &["d"],
         description: "Todo: delete the reminder, pressed twice (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::DismissQuestions,
+        context: PanelContext::Todo,
+        keys: &["shift+d"],
+        description: "Todo: dismiss every waiting question, after a y (the view takes it)",
+    },
+    PanelRow {
+        action: PanelAction::SeenQuestions,
+        context: PanelContext::Todo,
+        keys: &["s"],
+        description: "Todo: list the closed questions under seen, or stop (the view takes it)",
     },
     PanelRow {
         action: PanelAction::OtherPane,
