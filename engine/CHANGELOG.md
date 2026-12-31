@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-31
+- start/search: a wrong extension name in the settings is told in the app instead of being drawn over by the loading screen; a fuzzy find or an HTML conversion of a large page no longer blocks the other pages of the call or Esc (engine/fix-m-rest)
+
 ## 2026-12-30
 - release: 0.2.13. Since 0.2.12: `spidair install` sets up an unpacked release without a script, and a first start without a key leads to the sign-in; the welcome screen shows your days, providers and quotas; `!command` runs a command and `@` lists files; reminders have a place in the Todo tab; the Git tab has one button for the next step; Settings can be searched and clicked; on Windows a long paste is there at once and accents, Windows line ends and `/tmp` work; what belongs to a session stays with it after `/new` and `/resume`; the command guard sees more and asks less for nothing; hold F8 to speak a message (Linux) (engine/release-0.2.13)
 - boot: a late kitty graphics reply is no longer typed into the prompt or taken for panel keys, the kitty probe runs inside tmux and screen, and the sheet strip no longer blinks out in quadrant glyphs (engine/fix-m-ext)

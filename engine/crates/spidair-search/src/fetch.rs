@@ -204,9 +204,18 @@ async fn page_of_body(
         )));
     }
     match mode {
-        Mode::Readable => convert(mime, decode_body(&body, charset, mime), final_url),
+        Mode::Readable => converted(mime, charset, body, final_url).await,
         Mode::Raw => Ok(plain_page(final_url, raw_text(mime, charset, &body)?)),
     }
+}
+
+/// [`convert`] of the decoded body, off the async thread: an HTML page of some megabytes takes seconds, in which no other
+/// page of the call would be read and Esc could not stop it.
+async fn converted(mime: &str, charset: Option<&str>, body: Vec<u8>, final_url: String) -> Result<Page, SearchError> {
+    let (mime, charset) = (mime.to_owned(), charset.map(str::to_owned));
+    tokio::task::spawn_blocking(move || convert(&mime, decode_body(&body, charset.as_deref(), &mime), final_url))
+        .await
+        .map_err(|e| SearchError::Parse(format!("page conversion failed: {e}")))?
 }
 
 /// The error for a body that cannot be shown as text.
@@ -379,6 +388,26 @@ mod tests {
             .mount(server)
             .await;
         format!("{}{route}", server.uri())
+    }
+
+    #[test]
+    fn a_page_is_not_converted_on_the_async_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // The only blocking thread is held: work handed to it cannot be done at the first poll.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || held.recv());
+            let body = ARTICLE.as_bytes().to_vec();
+            let url = "http://example.test/a".to_owned();
+            let mut page = Box::pin(page_of_body("text/html", None, body, false, Mode::Readable, url));
+            assert!(futures::poll!(&mut page).is_pending());
+            release.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+            assert!(page.await.unwrap().text.contains("escape sequences"));
+        });
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use spidair_types::{BoxFuture, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutp
 use crate::find::{self, Mode};
 use crate::log;
 use crate::store::{Store, Stored};
-use crate::tool_common::{self, def, parse_args, ready};
+use crate::tool_common::{self, def, parse_args};
 
 const NAME: &str = "get_search_content";
 /// The most chars one call returns; also the default `limit`.
@@ -47,6 +47,7 @@ pub(crate) fn get_search_content(store: Arc<Store>, log_dir: Option<PathBuf>) ->
     Arc::new(GetSearchContent { store, log_dir })
 }
 
+#[derive(Clone)]
 struct GetSearchContent {
     store: Arc<Store>,
     log_dir: Option<PathBuf>,
@@ -215,7 +216,12 @@ impl Tool for GetSearchContent {
         args: Value,
         _ctx: ToolContext,
     ) -> BoxFuture<'_, spidair_types::Result<ToolOutcome>> {
-        ready(self.run(args))
+        let tool = self.clone();
+        // A fuzzy find over a large page takes seconds: not on the async thread, where Esc could not stop the call.
+        Box::pin(async move {
+            let out = tokio::task::spawn_blocking(move || tool.run(args)).await;
+            Ok(out.unwrap_or_else(|e| ToolOutcome::Done(error(format!("the search failed: {e}")))))
+        })
     }
 }
 
@@ -423,6 +429,31 @@ mod tests {
             panic!("expected a result")
         };
         assert_eq!(text(&out), "abc");
+    }
+
+    #[test]
+    fn a_find_does_not_run_on_the_async_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // The only blocking thread is held: work handed to it cannot be done at the first poll.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || held.recv());
+            let store = Arc::new(Store::default());
+            let id = store.insert(stored("abc"));
+            let tool = get_search_content(store, None);
+            let args = json!({"responseId": id, "findText": "abc"});
+            let mut call = tool.execute("c".into(), args, ToolContext::default());
+            assert!(futures::poll!(&mut call).is_pending());
+            release.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+            let ToolOutcome::Done(out) = call.await.unwrap() else {
+                panic!("expected a result")
+            };
+            assert!(text(&out).contains("abc"), "{}", text(&out));
+        });
     }
 
     #[test]

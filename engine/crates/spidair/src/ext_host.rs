@@ -117,10 +117,6 @@ impl ExtHost {
         Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Tui)
     }
 
-    #[expect(
-        clippy::print_stderr,
-        reason = "construction of the extension host, before any screen opens (startup of every mode)"
-    )]
     fn with_mode(
         guard: Arc<dyn ToolHook>,
         disabled: &[String],
@@ -140,10 +136,10 @@ impl ExtHost {
             .filter(|name| !extra_names.contains(&name.as_str()))
             .collect();
         if !unknown.is_empty() {
-            eprintln!(
+            crate::external_host::say_early(&format!(
                 "[ext] unknown extension in nativeExtensions.disabled (ignored): {}",
                 unknown.join(", ")
-            );
+            ));
         }
         let mut taken: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
         let mut slots: Vec<Slot> = ext_builtin::builtin_extensions(&disabled, saved)
@@ -156,7 +152,9 @@ impl ExtHost {
                 continue;
             }
             if taken.contains(&name) {
-                eprintln!("[ext] user extension {name} has the name of another extension (not dispatched)");
+                crate::external_host::say_early(&format!(
+                    "[ext] user extension {name} has the name of another extension (not dispatched)"
+                ));
                 continue;
             }
             taken.push(name);

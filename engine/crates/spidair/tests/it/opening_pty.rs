@@ -8,6 +8,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, Term, WAIT};
@@ -94,6 +95,23 @@ fn the_loading_bar_moves_until_the_prompt_is_there_at_a_start_and_a_restart() {
 #[test]
 fn the_animation_moves_until_the_prompt_is_there_at_a_start_and_a_restart() {
     loads_without_a_still_moment(ANIMATED, " %");
+}
+
+/// What the start has to say while the loading screen has the terminal is shown in the app, not drawn over.
+#[test]
+fn a_wrong_extension_name_is_shown_in_the_app_after_the_loading_screen() {
+    let h = Harness::new(vec![Reply::Text("unused".into())]);
+    let file = h.agent.join("settings.json");
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    settings["nativeExtensions"] = json!({"disabled": ["no-such-extension"]});
+    std::fs::write(&file, settings.to_string()).unwrap();
+    let session = big_session(&h.cwd, SESSION_BYTES).display().to_string();
+    for env in [ANIMATED, BAR] {
+        let mut term = h.spawn_with(&["--session", &session], env);
+        let shown = wait_while_loading(&term, "unknown extension in nativeExtensions.disabled");
+        assert!(shown.contains(MODEL), "in the app, after the load:\n{shown}");
+        term.quit();
+    }
 }
 
 /// A key does not wait for the loading and is not lost to it: it shows in the prompt of the first screen.
