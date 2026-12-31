@@ -1,0 +1,24 @@
+---
+source: crates/spidair-tui/src/panel/git/tests.rs
+expression: rendered
+---
+G repo · main v
+2 files ready
+STAGED (2)
+  A crates/spidair-tui/src/panel/git/mod.rs   +86 -0
+  M …ates/spidair-tui/src/panel/side/files.rs +12 -3
+CHANGES (3)
+  M crates/spidair-tui/src/app/draw.rs        +18 -4
+  M …ates/spidair-tui/src/panel/side/files.rs +12 -3
+  M …ates/spidair-tui/src/panel/side/header.rs +2 -1
+UNTRACKED (2)
+  U notes.md
+  U crates/spidair-tui/src/panel/git/mod.rs
+╭ Commit ──────────────────────────────────────────╮
+│message                                           │
+│                                                  │
+│[ ] amend (alt+a)   [ ] sign-off (alt+s)          │
+│c writes the message                              │
+│                            [ Commit 2 files  c ] │
+╰──────────────────────────────────────────────────╯
+b branches · g history · ? all keys
