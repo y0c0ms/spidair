@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "required": [
+    "command",
+    "timeout"
+  ],
+  "properties": {
+    "command": {
+      "type": "string",
+      "description": "Shell command to execute"
+    },
+    "timeout": {
+      "anyOf": [
+        {
+          "type": "number",
+          "description": "Timeout in seconds (optional, no default timeout)"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}
