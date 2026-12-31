@@ -1,0 +1,11 @@
+confirm delete
+confirm delay
+yes, no
+ok não
+
+...
+�
+no thanks, confirm delete
+allow once
+switch now
+go ahead

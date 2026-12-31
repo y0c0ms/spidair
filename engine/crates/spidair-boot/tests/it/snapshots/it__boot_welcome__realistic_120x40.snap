@@ -1,0 +1,30 @@
+---
+source: crates/spidair-boot/tests/it/boot_welcome.rs
+expression: "text(&painted(120, 40, &realistic()))"
+---
+ ##################################
+ ##################################    s p i d a i r
+ ##################################    ─────────────
+ ##################################    v0.1.0  ·  claude-opus-4-1
+ ##################################    3 extensions  ·  2 context files
+ ##################################
+ ##################################    Type a task and press enter to start.
+ ##################################    / commands  ·  /hotkeys  ·  ctrl+l model  ·  alt+\ panel  ·  alt+1-3 resume
+ ##################################
+ ##################################    ─ Activity  answers of the models a day, with subagents ────────────────────────
+ ##################################        Oct   Nov
+ ##################################    Mon   ■ ■ ■ ■ ■
+ ##################################        ■ ■ ■ ■ ■ ■
+ ##################################    Wed ■ ■ ■ ■ ■
+ ##################################        ■ ■ ■ ■ ■
+                                       Fri ■ ■ ■ ■ ■
+ ─ Resume ─────────────────────────        ■ ■ ■ ■ ■
+ alt+1 fix the boot scene timing           ■ ■ ■ ■ ■
+       2m · claude-opus-4-1            29 active days · 17 in a row · 29 sessions · 5,540 answers · $54 at API prices
+ alt+2 how does the parser handle …    less ■■■■■ more
+       3h · gpt-5
+ alt+3 usage cache refactor            ─ Providers  share used and time to the reset, 4m ago ──────────────────────────
+       2d · claude-sonnet-4            ● Anthropic signed in  5h ▄▄▄▄▄▄▄▄  40% 4h    wk ▄▄▄▄▄▄▄▄  12% 6d
+                                       ● OpenAI    key        balance $4.20
+                                       ○ Gemini    expired    sign in again with /login
+                                       ● OpenRouter key

@@ -1,0 +1,6 @@
+id = "feedback"
+name = "Feedback"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Files user feedback as Forgejo issues (or comments on an open one) from the feedback command."

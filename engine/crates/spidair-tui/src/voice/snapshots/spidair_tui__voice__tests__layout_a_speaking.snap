@@ -1,0 +1,15 @@
+---
+source: crates/spidair-tui/src/voice/tests.rs
+expression: shown
+---
+
+
+
+ ● Speaking: Three pods in staging are in
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ▁▃▅▇ agent  00:42                            [mute mic] [stop speaking] [1x] │
+│ agent Three pods in staging are in CrashLoopBackOff. The api pod fails its   │
+│       readiness probe, because the config map was renamed yesterday. I can   │
+│       roll the config back, or raise the probe timeout. Which do you want?   │
+│ you   why are the staging pods restarting every few minutes                  │
+╰──────────────────────────────────────────────────────────────────────────────╯
