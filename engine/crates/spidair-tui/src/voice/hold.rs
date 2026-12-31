@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use super::strip::quoted;
 use crossterm::event::{KeyCode, KeyEventKind};
 use ratatui::layout::{Position, Rect};
 
@@ -66,6 +67,8 @@ pub enum News {
     Ended(Trouble),
     /// The speech service does not take it yet; it is asked again.
     Waits,
+    /// The corrections list changed the words that come next: what it replaced, as it was heard.
+    Corrected(Vec<String>),
     /// The words.
     Done(String),
     /// There are none, and why.
@@ -95,6 +98,8 @@ pub enum Trouble {
     NotWritten,
     /// The user left the terminal's window.
     Left,
+    /// Not a trouble, but to be read: the corrections list replaced these in the words now in the prompt.
+    Corrected(Vec<String>),
     /// Something else, in the host's words.
     Other(String),
 }
@@ -129,6 +134,10 @@ impl Trouble {
                 "See Settings, Voice, then say it again.",
             ),
             Self::Left => ("You left the window", "The words up to there are kept."),
+            Self::Corrected(was) => {
+                let detail = "Your corrections list changed it: check it.";
+                return (format!("Heard {}", quoted(was)), detail);
+            }
             Self::Other(text) => return (text.clone(), ""),
         };
         (title.to_owned(), detail)
@@ -184,6 +193,8 @@ pub struct Hold {
     live: String,
     trouble: Option<Trouble>,
     waits: bool,
+    /// The [`News::Corrected`] of this recording, kept beside what else is said after it.
+    was: Vec<String>,
     /// What is said after a recording, until the next key.
     message: Option<Trouble>,
 }
@@ -216,6 +227,11 @@ impl Hold {
     /// The last levels, the newest at the end.
     pub fn levels(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
         self.levels.iter().copied()
+    }
+
+    /// What the corrections list replaced in the words of the last recording, as [`Self::trouble`] may not say it.
+    pub(super) fn was(&self) -> &[String] {
+        &self.was
     }
 
     /// The words so far.
@@ -437,9 +453,13 @@ impl Hold {
                 self.trouble = Some(trouble);
             }
             News::Waits => self.waits = true,
+            News::Corrected(was) => self.was = was,
             News::Done(text) => {
-                // Why it ended by itself stays to be read, beside the words.
-                self.over(self.trouble.clone());
+                // Why it ended by itself stays to be read, beside the words; else what was corrected.
+                let was = std::mem::take(&mut self.was);
+                let corrected = (!was.is_empty()).then(|| Trouble::Corrected(was.clone()));
+                self.over(self.trouble.clone().or(corrected));
+                self.was = was;
                 return Some(text);
             }
             News::Nothing(trouble) => {

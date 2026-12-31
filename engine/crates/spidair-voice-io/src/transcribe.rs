@@ -648,10 +648,11 @@ impl Turn {
         } else {
             vec![Event::Transcript {
                 kind: "partial".into(),
-                text,
+                text: clients::corrected(self.stt.as_deref(), text).0,
                 voiced_ms: None,
                 alone_ms: None,
                 faint: false,
+                heard: Vec::new(),
             }]
         }
     }
@@ -667,12 +668,14 @@ impl Turn {
                 faint,
             }) = entry
             {
+                let (text, heard) = clients::corrected(self.stt.as_deref(), text);
                 events.push(Event::Transcript {
                     kind: "final".into(),
                     text,
                     voiced_ms: Some(voiced_ms),
                     alone_ms,
                     faint,
+                    heard,
                 });
             }
             self.next_emit += 1;

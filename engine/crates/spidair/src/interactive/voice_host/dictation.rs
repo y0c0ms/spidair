@@ -141,10 +141,8 @@ impl Voice {
     fn follow(&self, id: u32, stdout: ChildStdout) {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if let Ok(Event::Dictation { event }) = decode_event(&line)
-                && let Some(news) = news_of(*event)
-            {
-                self.dictated(id, news);
+            if let Ok(Event::Dictation { event }) = decode_event(&line) {
+                all_news_of(*event).for_each(|news| self.dictated(id, news));
             }
         }
         self.dictated(id, News::Nothing(Trouble::Other(STOPPED.to_owned())));
@@ -185,13 +183,15 @@ impl Live {
 
     /// What the recording on this helper's mic says.
     pub(super) fn dictated(&mut self, event: Event) {
-        let Some((id, news)) = self.hold_id.zip(news_of(event)) else {
+        let Some(id) = self.hold_id else {
             return;
         };
-        if is_last(&news) {
-            self.hold_id = None;
+        for news in all_news_of(event) {
+            if is_last(&news) {
+                self.hold_id = None;
+            }
+            self.link.ui.send(UiRequest::Hold(Report { id, news })).ok();
         }
-        self.link.ui.send(UiRequest::Hold(Report { id, news })).ok();
     }
 
     /// The helper goes: a recording on its mic has no end of its own any more.
@@ -220,6 +220,17 @@ fn open_of(config: &VoiceConfig, stt_url: String, agent_dir: &Path) -> Open {
         phrase_dir: None,
         ..super::open_of(config, stt_url, String::new(), agent_dir)
     }
+}
+
+/// The news of an event of a recording's helper: before words the corrections list changed, what was heard there.
+fn all_news_of(event: Event) -> impl Iterator<Item = News> {
+    let corrected = match &event {
+        Event::Transcript { kind, heard, .. } if kind != "partial" && !heard.is_empty() => {
+            Some(News::Corrected(heard.clone()))
+        }
+        _ => None,
+    };
+    corrected.into_iter().chain(news_of(event))
 }
 
 /// An event of a recording's helper as the screen's news.

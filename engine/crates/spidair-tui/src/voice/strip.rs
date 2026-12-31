@@ -19,6 +19,8 @@ pub enum SpeechEvent {
     Partial(String),
     /// The final transcript: "Heard: \<words\>", before the prompt is sent.
     Heard(String),
+    /// What the corrections list replaced, as it was heard, in the words of the `Held` or `Heard` just before this.
+    Corrected(Vec<String>),
     /// The prompt is with the agent and no speech has started.
     Thinking,
     /// The next reply has something to say: it replaces the last one on the panel.
@@ -122,6 +124,9 @@ pub struct VoiceStrip {
     output_lost: Option<String>,
     /// The final transcript: shown until the next utterance or the power off (operator, 2026-12-21).
     final_line: Option<String>,
+    /// The [`SpeechEvent::Corrected`] of the final line, and of the held words.
+    final_was: Vec<String>,
+    held_was: Vec<String>,
     /// A failure notice (F13, F16) for the live line, until the next utterance (or the next power on).
     notice: Option<String>,
     /// A line of information, until the first utterance or the power off.
@@ -161,6 +166,12 @@ struct Pace {
     words: usize,
     /// The end of each word in ms from the start, when known (else the words are paced by their length).
     ends: Option<Vec<u64>>,
+}
+
+/// The words a correction replaced, each in quotes.
+pub(super) fn quoted(was: &[String]) -> String {
+    let each: Vec<String> = was.iter().map(|word| format!("\"{word}\"")).collect();
+    each.join(", ")
 }
 
 /// The words of the answer the status line shows at most ("Speaking: \<first words\>").
@@ -227,9 +238,12 @@ impl VoiceStrip {
                 self.partial = Some(text);
             }
             SpeechEvent::Heard(text) => self.heard_final(text),
+            SpeechEvent::Corrected(was) if self.held.is_some() => self.held_was = was,
+            SpeechEvent::Corrected(was) => self.final_was = was,
             SpeechEvent::Held(text) => {
                 self.partial = None;
                 self.held = Some(text);
+                self.held_was.clear();
                 self.phase = Some(VoiceState::Listening);
             }
             SpeechEvent::Dropped => self.held = None,
@@ -281,6 +295,7 @@ impl VoiceStrip {
         }
         self.partial = None;
         self.final_line = None;
+        self.final_was.clear();
         self.held = None;
         self.filler = None;
         self.output_lost = None;
@@ -309,6 +324,7 @@ impl VoiceStrip {
         self.clear_notes();
         self.partial = None;
         self.held = None;
+        self.final_was.clear();
         self.answer.old = true;
         self.phase = Some(VoiceState::Heard);
         self.final_line = Some(text.clone());
@@ -468,10 +484,17 @@ impl VoiceStrip {
         if let Some(partial) = self.partial.as_ref() {
             return Some(partial.clone());
         }
+        let mark = |was: &[String]| match was {
+            [] => String::new(),
+            was => format!(" (heard {})", quoted(was)),
+        };
         if let Some(held) = self.held.as_ref() {
-            return Some(format!("{held} …"));
+            return Some(format!("{held} …{}", mark(&self.held_was)));
         }
-        self.final_line.clone().or_else(|| self.notes())
+        self.final_line
+            .as_ref()
+            .map(|line| format!("{line}{}", mark(&self.final_was)))
+            .or_else(|| self.notes())
     }
 
     /// Whether the answer on the panel is from before the user's last words.

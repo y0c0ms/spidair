@@ -135,6 +135,47 @@ fn stt_fallback_remote_host_needs_the_allow_like_the_main_url() {
 }
 
 #[test]
+fn the_corrections_and_the_languages_are_read_from_the_settings() {
+    assert_eq!(VoiceConfig::default().corrections, []);
+    let listed =
+        VoiceConfig::from_map(&map(&json!({"voice.corrections": {"Sessing": "sesync", " ": "x"}}))).expect("an object");
+    assert_eq!(listed.corrections, [("Sessing".to_owned(), "sesync".to_owned())]);
+    let spoken = VoiceConfig::from_map(&map(&json!({"voice.languages": ["EN", " pt ", ""]}))).expect("a list");
+    assert_eq!(spoken.languages, ["en", "pt"]);
+    assert!(VoiceConfig::default().languages.is_empty(), "English only, as before");
+    let commas = VoiceConfig::from_map(&map(&json!({"voice.languages": "en, pt,"}))).expect("one string");
+    assert_eq!(commas.languages, ["en", "pt"]);
+    for wrong in [
+        json!({"voice.languages": 3}),
+        json!({"voice.languages": [3]}),
+        json!({"voice.corrections": ["a"]}),
+        json!({"voice.corrections": {"a": 1}}),
+    ] {
+        let err = VoiceConfig::from_map(&map(&wrong)).expect_err("the wrong type is refused");
+        assert!(
+            err.to_string().starts_with("voice.languages") || err.to_string().starts_with("voice.corrections"),
+            "{err}"
+        );
+    }
+}
+
+/// Review of 3e2540f96: `["english", "portuguese"]` was taken as it stood, and detected Portuguese was then asked again as
+/// English and came back translated.
+#[test]
+fn a_language_that_is_not_a_code_is_refused() {
+    for wrong in [
+        json!({"voice.languages": ["english", "portuguese"]}),
+        json!({"voice.languages": "en, auto"}),
+        json!({"voice.languages": ["en", "p1"]}),
+    ] {
+        let err = VoiceConfig::from_map(&map(&wrong)).expect_err("not a language code");
+        assert!(err.to_string().starts_with("voice.languages"), "{err}");
+    }
+    let codes = VoiceConfig::from_map(&map(&json!({"voice.languages": ["yue", "haw", "PT"]}))).expect("codes");
+    assert_eq!(codes.languages, ["yue", "haw", "pt"]);
+}
+
+#[test]
 fn other_audio_is_ignored_unless_the_setting_says_no() {
     assert!(VoiceConfig::default().ignore_other_audio);
     let off = VoiceConfig::from_map(&map(&json!({"voice.ignoreOtherAudio": false}))).expect("a flag");

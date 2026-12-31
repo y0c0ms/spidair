@@ -199,6 +199,8 @@ impl Turn {
 #[derive(Debug)]
 struct Held {
     text: String,
+    /// What the corrections list replaced in it (see [`Talk::corrected`]).
+    was: Vec<String>,
     /// When it is sent (or, for hesitations alone, dropped) if the user says no more.
     due: Instant,
 }
@@ -277,6 +279,8 @@ pub(super) struct Talk {
     reply: Option<Reply>,
     turn: Option<Turn>,
     held: Option<Held>,
+    /// What [`Talk::corrected`] said of the final that comes next.
+    was: Vec<String>,
     /// The user is speaking now.
     talking: bool,
     /// When the utterance being recognised began.
@@ -321,6 +325,7 @@ impl Talk {
             reply: None,
             turn: None,
             held: None,
+            was: Vec::new(),
             talking: false,
             heard_from: None,
             pending: Vec::new(),
@@ -679,6 +684,12 @@ impl Talk {
         out.push(Act::Show(SpeechEvent::Partial(text)));
     }
 
+    /// The corrections list replaced `was` in the final that [`Talk::heard`] is given next. It stays with those words: they
+    /// show it when they are held or sent, and it goes with them when they are dropped.
+    pub(super) fn corrected(&mut self, was: Vec<String>) {
+        self.was = was;
+    }
+
     /// An utterance's final text, with the voice it holds: its own, for a later noise may have ended before the text came.
     pub(super) fn heard(&mut self, text: &str, voice: Voiced, now: Instant, out: &mut Vec<Act>) {
         let Voiced {
@@ -686,6 +697,7 @@ impl Talk {
             alone_ms,
             faint,
         } = voice;
+        let mut was = std::mem::take(&mut self.was);
         let text = one_line(text);
         let text = text.as_str();
         if let Some(reason) = drop_reason(text, voiced_ms) {
@@ -720,11 +732,14 @@ impl Talk {
             return;
         }
         let text = match self.held.take() {
-            Some(held) => join(&held.text, text),
+            Some(held) => {
+                was = held.was.into_iter().chain(was).collect();
+                join(&held.text, text)
+            }
             None => text.to_owned(),
         };
         match finish_of(&text) {
-            Finish::Complete => self.send(text, now, out),
+            Finish::Complete => self.send(text, &was, now, out),
             unfinished => {
                 // He interrupted, and has not said all of it: the reply does not go on meanwhile.
                 if self.paused.is_some() {
@@ -740,12 +755,17 @@ impl Talk {
                     text.chars().count()
                 )));
                 out.push(Act::Show(SpeechEvent::Held(text.clone())));
-                self.held = Some(Held { text, due: now + HOLD });
+                show_corrected(&was, out);
+                self.held = Some(Held {
+                    text,
+                    was,
+                    due: now + HOLD,
+                });
             }
         }
     }
 
-    fn send(&mut self, text: String, now: Instant, out: &mut Vec<Act>) {
+    fn send(&mut self, text: String, was: &[String], now: Instant, out: &mut Vec<Act>) {
         // Commands to the voice mode itself never reach the agent (design 9.1). No extension registers a phrase yet.
         match route(&text, &PhraseRegistry::default()) {
             Route::Control(control) => {
@@ -754,6 +774,7 @@ impl Talk {
                     self.go_on(now, out);
                 }
                 out.push(Act::Show(SpeechEvent::Heard(text)));
+                show_corrected(was, out);
                 out.push(Act::Command(control));
                 return;
             }
@@ -761,6 +782,7 @@ impl Talk {
             Route::Navigate(name) if VIEW_NAMES.iter().any(|(view, _)| view.eq_ignore_ascii_case(&name)) => {
                 self.go_on(now, out);
                 out.push(Act::Show(SpeechEvent::Heard(text)));
+                show_corrected(was, out);
                 out.push(Act::Open(name));
                 return;
             }
@@ -771,6 +793,7 @@ impl Talk {
         self.reply = None;
         self.ended(now);
         out.push(Act::Show(SpeechEvent::Heard(text.clone())));
+        show_corrected(was, out);
         self.turn = Some(Turn::new(now, false));
         out.push(Act::Send(text));
         out.push(Act::Show(SpeechEvent::Thinking));
@@ -797,7 +820,7 @@ impl Talk {
                 out.push(Act::Log("dropped held words: only hesitations".to_owned()));
                 out.push(Act::Show(SpeechEvent::Dropped));
             } else {
-                self.send(held.text, now, out);
+                self.send(held.text, &held.was, now, out);
             }
         }
         if !self.manners.acknowledge {
@@ -1093,6 +1116,13 @@ impl Talk {
             0
         };
         !answers && own <= allowed
+    }
+}
+
+/// After the words were shown, held or sent: what the corrections list replaced in them.
+fn show_corrected(was: &[String], out: &mut Vec<Act>) {
+    if !was.is_empty() {
+        out.push(Act::Show(SpeechEvent::Corrected(was.to_vec())));
     }
 }
 

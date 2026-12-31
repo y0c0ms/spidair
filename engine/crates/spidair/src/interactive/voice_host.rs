@@ -88,15 +88,18 @@ const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
 /// how that is checked. The error is the caller's to report: a voice session without its thread does not work.
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_NEXT_SPAWN.swap(false, Ordering::SeqCst) {
+    if FAIL_NEXT_SPAWN.with(|fail| fail.replace(false)) {
         return Err(std::io::Error::other("injected thread failure"));
     }
     std::thread::Builder::new().name(name.to_owned()).spawn(run).map(|_| ())
 }
 
-/// Test-only: makes the next [`spawn`] fail, to see what the caller does without a thread.
 #[cfg(test)]
-static FAIL_NEXT_SPAWN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Test-only: makes the next [`spawn`] of this thread fail, to see what the caller does without a thread. Per
+    /// thread, so that a test running beside it does not take the failure.
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
 fn log(line: &str) {
@@ -629,6 +632,8 @@ fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String, agent_dir: &P
         barge_in_without_canceller: Some(config.barge_in_without_canceller),
         ignore_other_audio: Some(config.ignore_other_audio),
         phrase_dir: Some(agent_dir.join(PHRASE_DIR).display().to_string()),
+        corrections: config.corrections.clone(),
+        languages: config.languages.clone(),
     }
 }
 
@@ -818,6 +823,7 @@ impl Live {
                 voiced_ms,
                 alone_ms,
                 faint,
+                heard,
             } => {
                 if kind == "partial" {
                     self.talk.partial(&text, &mut acts);
@@ -835,6 +841,9 @@ impl Live {
                         alone_ms,
                         faint,
                     };
+                    // What the corrections list changed is shown as it was heard, beside these words: a wrong entry is
+                    // seen.
+                    self.talk.corrected(heard);
                     self.talk.heard(&text, voice, now, &mut acts);
                 }
             }
@@ -1583,6 +1592,7 @@ mod tests {
             voiced_ms: Some(900),
             alone_ms: None,
             faint: false,
+            heard: Vec::new(),
         };
         voice.hold(Ask::Finish);
         voice.hold(Ask::Start(1));

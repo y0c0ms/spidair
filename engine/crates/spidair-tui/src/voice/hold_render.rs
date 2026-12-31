@@ -7,6 +7,7 @@ use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::hold::{Hold, METER, Phase, Trouble};
+use super::strip::quoted;
 use crate::boot::glyph::GlyphTier;
 use crate::theme::{Theme, Token};
 
@@ -120,6 +121,11 @@ pub fn paint(area: Rect, buf: &mut Buffer, theme: &Theme, hold: &Hold, (tier, ke
         (Phase::Idle, Some(Trouble::TooShort)) => {
             (format!("Hold the button or {key}, speak, then let go."), Token::Muted)
         }
+        // Why it ended is the title; what was corrected is not lost under it.
+        (Phase::Idle, Some(trouble)) if !hold.was().is_empty() && !matches!(trouble, Trouble::Corrected(_)) => (
+            format!("Heard {}: your corrections list changed it.", quoted(hold.was())),
+            Token::Muted,
+        ),
         (Phase::Idle, Some(trouble)) => (trouble.words().1.to_owned(), Token::Muted),
         (_, Some(trouble)) => {
             let (title, detail) = trouble.words();

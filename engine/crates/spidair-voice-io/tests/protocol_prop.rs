@@ -65,6 +65,8 @@ fn command() -> impl Strategy<Value = Command> {
             barge_in_without_canceller: None,
             ignore_other_audio: None,
             phrase_dir: None,
+            corrections: vec![("Sessing".into(), "sesync".into())],
+            languages: vec!["en".into(), "pt".into()],
         })),
     ]
 }

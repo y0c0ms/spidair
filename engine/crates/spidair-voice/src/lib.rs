@@ -9,6 +9,7 @@ pub mod answer;
 pub mod away;
 pub mod barge;
 pub mod config;
+pub mod corrections;
 pub mod echo;
 pub mod endpoint;
 mod fold;

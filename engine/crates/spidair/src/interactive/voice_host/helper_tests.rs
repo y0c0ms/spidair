@@ -2,6 +2,7 @@
 
 use super::talk::{Manners, Talk};
 use super::*;
+use spidair_tui::voice::strip::VoiceStrip;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A voice session whose helper takes every command and says nothing; what it shows comes out of the receiver.
@@ -168,6 +169,7 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
         voiced_ms,
         alone_ms: None,
         faint: false,
+        heard: Vec::new(),
     };
     live.apply(transcript("final", "Run the tests again.", Some(3000)));
     let heard = SpeechEvent::Heard("Run the tests again.".into());
@@ -199,12 +201,155 @@ async fn the_panel_follows_the_start_and_the_end_of_a_run() {
         voiced_ms: Some(2000),
         alone_ms: None,
         faint: false,
+        heard: Vec::new(),
     });
     shown(&mut ui);
     live.agent_event(&AgentEvent::AgentStart);
     assert_eq!(shown(&mut ui), [SpeechEvent::Thinking]);
     live.agent_event(&AgentEvent::AgentEnd { messages: Vec::new() });
     assert_eq!(shown(&mut ui), [SpeechEvent::AgentIdle]);
+    live.close();
+}
+
+/// Review of 3e2540f96: the notice with the original was sent before the words, and the words' own event cleared it at
+/// once. The panel keeps what was heard beside the words for as long as it shows them.
+#[tokio::test]
+async fn the_panel_keeps_the_original_of_a_corrected_final() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::Transcript {
+        kind: "final".into(),
+        text: "Check the sesync bridge.".into(),
+        voiced_ms: Some(2000),
+        alone_ms: None,
+        faint: false,
+        heard: vec!["Sessing".into()],
+    });
+    let mut strip = VoiceStrip::new();
+    strip.apply(SpeechEvent::Power(true), Instant::now());
+    for event in shown(&mut ui) {
+        strip.apply(event, Instant::now());
+    }
+    let said = strip.said().unwrap_or_default();
+    assert!(said.starts_with("Check the sesync bridge."), "{said}");
+    assert!(said.contains("Sessing"), "{said}");
+    live.close();
+}
+
+/// The same for hold to speak: the report carried the corrected words alone.
+#[tokio::test]
+async fn hold_to_speak_tells_the_original_of_a_corrected_recording() {
+    let (mut live, mut ui) = session();
+    live.hold_id = Some(1);
+    live.apply(Event::Dictation {
+        event: Box::new(Event::Transcript {
+            kind: "final".into(),
+            text: "Check the sesync bridge.".into(),
+            voiced_ms: Some(2000),
+            alone_ms: None,
+            faint: false,
+            heard: vec!["Sessing".into()],
+        }),
+    });
+    let reports = format!("{:?}", std::iter::from_fn(|| ui.try_recv().ok()).collect::<Vec<_>>());
+    assert!(reports.contains("Sessing"), "{reports}");
+    live.close();
+}
+
+/// What the panel says the user said, after the host was told these `(text, heard)` finals.
+fn said_after(events: Vec<Event>) -> String {
+    let (mut live, mut ui) = session();
+    for event in events {
+        live.apply(event);
+    }
+    let mut strip = VoiceStrip::new();
+    strip.apply(SpeechEvent::Power(true), Instant::now());
+    for event in shown(&mut ui) {
+        strip.apply(event, Instant::now());
+    }
+    live.close();
+    strip.said().unwrap_or_default()
+}
+
+fn corrected_final(text: &str, was: &[&str], voiced_ms: u64) -> Event {
+    Event::Transcript {
+        kind: "final".into(),
+        text: text.into(),
+        voiced_ms: Some(voiced_ms),
+        alone_ms: None,
+        faint: false,
+        heard: was.iter().map(|w| (*w).to_owned()).collect(),
+    }
+}
+
+/// Second review, finding 1: a transcript of two segments came with a line break, the panel showed it on one line, and
+/// the two were compared as they stood: no mark.
+#[tokio::test]
+async fn a_transcript_of_two_segments_keeps_its_original() {
+    let said = said_after(vec![corrected_final(
+        "Restart sesync.\n Then check the logs.",
+        &["Sessing"],
+        3000,
+    )]);
+    assert!(said.contains("Sessing"), "{said}");
+}
+
+/// Second review, finding 2: the mark belongs to its line through a held sentence.
+#[tokio::test]
+async fn a_held_sentence_keeps_the_originals_of_both_halves() {
+    let first = corrected_final("Open spidair and", &["Spy der"], 2000);
+    let waiting = said_after(vec![first.clone()]);
+    assert!(waiting.contains("Spy der"), "while it waits: {waiting}");
+    let one = said_after(vec![first.clone(), corrected_final("show the logs.", &[], 2000)]);
+    assert!(one.contains("Spy der"), "{one}");
+    let both = said_after(vec![first, corrected_final("restart sesync.", &["Sessing"], 2000)]);
+    assert!(both.contains("Spy der") && both.contains("Sessing"), "{both}");
+}
+
+/// Second review, finding 2: noise after the words does not take their mark.
+#[tokio::test]
+async fn noise_after_a_corrected_final_leaves_its_mark() {
+    let line = corrected_final("Restart sesync.", &["Sessing"], 2000);
+    let partial = Event::Transcript {
+        kind: "partial".into(),
+        text: "uh".into(),
+        voiced_ms: None,
+        alone_ms: None,
+        faint: false,
+        heard: Vec::new(),
+    };
+    let noise = Event::Notice {
+        kind: "not_words".into(),
+        detail: String::new(),
+    };
+    let after_noise = said_after(vec![line.clone(), partial, noise]);
+    assert!(after_noise.contains("Sessing"), "{after_noise}");
+    // A final that is dropped as noise, corrected or not.
+    let dropped = said_after(vec![line, corrected_final("Thank you.", &["yu"], 100)]);
+    assert!(dropped.contains("Sessing") && !dropped.contains("yu"), "{dropped}");
+}
+
+/// Second review, finding 4: two corrections far apart put the whole stretch between them into the sign's title.
+#[tokio::test]
+async fn hold_to_speak_names_each_original_and_not_what_lies_between() {
+    let (mut live, mut ui) = session();
+    live.hold_id = Some(1);
+    live.apply(Event::Dictation {
+        event: Box::new(corrected_final(
+            "Restart sesync and after that open spidair.",
+            &["Sessing", "Spy der"],
+            3000,
+        )),
+    });
+    let reports = format!("{:?}", std::iter::from_fn(|| ui.try_recv().ok()).collect::<Vec<_>>());
+    let title = reports
+        .split("Corrected(")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_default();
+    assert!(
+        title.contains("Sessing") && title.contains("Spy der") && !title.contains("after that"),
+        "{reports}"
+    );
     live.close();
 }
 
@@ -231,6 +376,7 @@ fn say(live: &mut Live, words: &str) {
         voiced_ms: Some(2000),
         alone_ms: None,
         faint: false,
+        heard: Vec::new(),
     });
 }
 
@@ -345,7 +491,7 @@ fn a_helper_that_does_not_exit_is_killed_and_reaped() {
 fn a_reaper_without_a_thread_still_ends_the_helper() {
     let child = Process::new("sleep").arg("60").spawn().unwrap();
     let there = PathBuf::from(format!("/proc/{}", child.id()));
-    FAIL_NEXT_SPAWN.store(true, Ordering::SeqCst);
+    FAIL_NEXT_SPAWN.with(|fail| fail.set(true));
     reap(child, true, None);
     assert!(!there.exists(), "the helper {} is still there", there.display());
 }
@@ -387,7 +533,7 @@ fn a_voice_session_without_its_thread_turns_off_with_a_notice() {
         tts_url: Some("https://tts.test".into()),
         ..VoiceConfig::default()
     };
-    FAIL_NEXT_SPAWN.store(true, Ordering::SeqCst);
+    FAIL_NEXT_SPAWN.with(|fail| fail.set(true));
     voice.start(link, &config, dir.path(), "test".into());
     assert!(voice.lock().is_none(), "voice stayed on without its threads");
     let events: Vec<SpeechEvent> = std::iter::from_fn(|| requests.try_recv().ok())

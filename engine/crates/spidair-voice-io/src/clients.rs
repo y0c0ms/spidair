@@ -134,6 +134,10 @@ pub struct Stt {
     short: Duration,
     /// Until when the main endpoint counts as hung.
     hung_until: Mutex<Option<Instant>>,
+    /// `voice.corrections`.
+    corrections: Vec<(String, String)>,
+    /// `voice.languages`: none is English only; two or more are detected by the server, among them only.
+    languages: Vec<String>,
 }
 
 impl Stt {
@@ -147,7 +151,21 @@ impl Stt {
             started: AtomicBool::new(false),
             short: FIRST_STT,
             hung_until: Mutex::new(None),
+            corrections: Vec::new(),
+            languages: Vec::new(),
         }
+    }
+
+    /// With the languages the user speaks (`voice.languages`).
+    #[must_use]
+    pub fn with_languages(self, languages: Vec<String>) -> Self {
+        Self { languages, ..self }
+    }
+
+    /// With the user's corrections (`voice.corrections`), made by [`corrected`].
+    #[must_use]
+    pub fn with_corrections(self, corrections: Vec<(String, String)>) -> Self {
+        Self { corrections, ..self }
     }
 
     /// How long the main endpoint may take for `wav`: a long clip takes longer to recognise.
@@ -191,12 +209,19 @@ pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Resul
     if let Some(fallback) = stt.fallback.as_ref()
         && stt.hung(Instant::now())
     {
-        match transcribe_at(fallback, None, wav, prompt, IO) {
+        match transcribe_at(fallback, None, wav, prompt, IO, &stt.languages) {
             Err(error) if error.fails_over() => {}
             answer => return answer,
         }
     }
-    let answer = transcribe_at(&stt.main, stt.model.as_deref(), wav, prompt, stt.main_wait(wav));
+    let answer = transcribe_at(
+        &stt.main,
+        stt.model.as_deref(),
+        wav,
+        prompt,
+        stt.main_wait(wav),
+        &stt.languages,
+    );
     if answer == Err(ClientError::Timeout) {
         stt.mark_hung(Instant::now());
     }
@@ -206,26 +231,54 @@ pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Resul
                 kind: "stt_fallback".into(),
                 detail: format!("{error}; retried on the fallback endpoint"),
             });
-            transcribe_at(fallback, None, wav, prompt, IO)
+            transcribe_at(fallback, None, wav, prompt, IO, &stt.languages)
         }
         (answer, _) => answer,
     }
 }
 
-/// One transcription request to `endpoint`, with `model` as the form field when one is given.
+/// The transcript from `endpoint`, with `model` as the form field when one is given. In one of `languages` (English when
+/// none is named): with two or more the server detects the language, and a detection outside them is asked again in the
+/// likeliest of them (measured 30 Dec 2026 on the operator's takes: his Portuguese was taken for Turkish, and asked in
+/// English it came back translated).
 fn transcribe_at(
     endpoint: &Endpoint,
     model: Option<&str>,
     wav: &[u8],
     prompt: Option<&str>,
     wait: Duration,
+    languages: &[String],
 ) -> Result<String, ClientError> {
+    let ask = |language: &str, format: &str| request_text(endpoint, model, wav, prompt, wait, (language, format));
+    if languages.len() < 2 {
+        return crate::stt::parse_text(&ask(languages.first().map_or("en", String::as_str), "json")?);
+    }
+    let answer = ask("auto", "verbose_json")?;
+    match crate::stt::other_language(&answer, languages) {
+        Some(language) => crate::stt::parse_text(&ask(&language, "json")?),
+        None => crate::stt::parse_text(&answer),
+    }
+}
+
+/// One transcription request: the answer's body.
+fn request_text(
+    endpoint: &Endpoint,
+    model: Option<&str>,
+    wav: &[u8],
+    prompt: Option<&str>,
+    wait: Duration,
+    (language, format): (&str, &str),
+) -> Result<Vec<u8>, ClientError> {
     let boundary = "spidairvoiceboundary";
     let mut body = Vec::with_capacity(wav.len() + 512);
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
-    let mut fields = vec![("language", "en"), ("temperature", "0"), ("response_format", "json")];
+    let mut fields = vec![
+        ("language", language),
+        ("temperature", "0"),
+        ("response_format", format),
+    ];
     if let Some(model) = model {
         fields.push(("model", model));
     }
@@ -239,8 +292,16 @@ fn transcribe_at(
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let answer = request(endpoint, "/v1/audio/transcriptions", &content_type, &body, wait)?;
-    crate::stt::parse_text(&answer)
+    request(endpoint, "/v1/audio/transcriptions", &content_type, &body, wait)
+}
+
+/// `text` with the corrections of `stt` (`voice.corrections`) made, and the words they replaced.
+#[must_use]
+pub fn corrected(stt: Option<&Stt>, text: String) -> (String, Vec<String>) {
+    match stt.and_then(|stt| spidair_voice::corrections::correct(&text, &stt.corrections)) {
+        Some(fixed) => fixed,
+        None => (text, Vec::new()),
+    }
 }
 
 /// Text to speech: the PCM (s16, 24 kHz, mono) of `input` in `voice` at `speed`.
@@ -572,7 +633,9 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, ClientError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientError, Endpoint, IO, Stt, WAV_SECOND, classify, reachable, stt_event, transcribe, tts_event};
+    use super::{
+        ClientError, Endpoint, IO, Stt, WAV_SECOND, classify, corrected, reachable, stt_event, transcribe, tts_event,
+    };
     use crate::protocol::Event;
     use std::io::{Error, ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -701,6 +764,146 @@ mod tests {
         stt.mark_hung(Instant::now());
         assert_eq!(transcribe(&stt, &[0; 44]).as_deref(), Ok("main"));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A service that answers `prompted` to a request with a prompt and `plain` to one without; it keeps the prompts.
+    fn prompted_service(prompted: &'static str, plain: &'static str) -> (Endpoint, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&prompts);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                seen.lock().unwrap().push(answer_by_prompt(stream, prompted, plain));
+            }
+        });
+        (Endpoint::parse(&url).unwrap(), prompts)
+    }
+
+    /// One request, read to the end of its form.
+    fn read_form(stream: &mut TcpStream) -> String {
+        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+        while !request.ends_with(b"boundary--\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// Reads one request to the end of its form, answers `prompted` when it has a prompt and `plain` when not, and
+    /// returns the prompt (empty for none).
+    fn answer_by_prompt(mut stream: TcpStream, prompted: &str, plain: &str) -> String {
+        let request = read_form(&mut stream);
+        let prompt = request
+            .split("name=\"prompt\"\r\n\r\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\r\n").next())
+            .map(str::to_owned);
+        let text = if prompt.is_some() { prompted } else { plain };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{{\"text\":\"{text}\"}}");
+        prompt.unwrap_or_default()
+    }
+
+    /// A service that answers a request with `language=auto` with `detected` (a verbose JSON body), and any other with
+    /// the language it was asked in; it keeps the languages asked for.
+    fn language_service(detected: &'static str) -> (Endpoint, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                seen.lock().unwrap().push(answer_by_language(stream, detected));
+            }
+        });
+        (Endpoint::parse(&url).unwrap(), asked)
+    }
+
+    fn answer_by_language(mut stream: TcpStream, detected: &str) -> String {
+        let request = read_form(&mut stream);
+        let field = |name: &str| {
+            request
+                .split(&format!("name=\"{name}\"\r\n\r\n"))
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (language, format) = (field("language"), field("response_format"));
+        let body = if language == "auto" {
+            detected.to_owned()
+        } else {
+            format!("{{\"text\":\"{language}\"}}")
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}");
+        format!("{language}/{format}")
+    }
+
+    #[test]
+    fn with_two_languages_a_detection_outside_them_is_asked_again_in_the_likeliest() {
+        let stt = |main| Stt::new(main, None, None).with_languages(vec!["en".into(), "pt".into()]);
+        let romanian = r#"{"text":"Faca aici","language_probabilities":{"ro":0.5,"pt":0.3,"en":0.1}}"#;
+        let (main, asked) = language_service(romanian);
+        assert_eq!(transcribe(&stt(main), &[0; 44]).as_deref(), Ok("pt"));
+        assert_eq!(*asked.lock().unwrap(), ["auto/verbose_json", "pt/json"]);
+        let portuguese = r#"{"text":"Abre o sesync.","language_probabilities":{"pt":0.99}}"#;
+        let (main, asked) = language_service(portuguese);
+        assert_eq!(transcribe(&stt(main), &[0; 44]).as_deref(), Ok("Abre o sesync."));
+        assert_eq!(*asked.lock().unwrap(), ["auto/verbose_json"]);
+        // One language, or none: every request names it, English by default, as before.
+        let (main, asked) = language_service(portuguese);
+        assert_eq!(
+            transcribe(&Stt::new(main, None, None).with_languages(vec!["pt".into()]), &[0; 44]).as_deref(),
+            Ok("pt")
+        );
+        let (other, before) = language_service(portuguese);
+        assert_eq!(transcribe(&Stt::new(other, None, None), &[0; 44]).as_deref(), Ok("en"));
+        assert_eq!(
+            (asked.lock().unwrap().clone(), before.lock().unwrap().clone()),
+            (vec!["pt/json".to_owned()], vec!["en/json".to_owned()])
+        );
+    }
+
+    /// Review of 3e2540f96: with a word list in the prompt the server's answer added or changed words that were not said
+    /// ("Send Den the logs.", "Do not delete sesync.", a lone "Cancel that.", which aborts the run). A spelling check
+    /// cannot prove a word was said, so no request carries a list of words.
+    #[test]
+    fn a_word_list_never_changes_what_the_server_heard() {
+        for (prompted, plain) in [
+            ("Send Den the logs.", "Send the logs."),
+            ("Open the den.", "Open the."),
+            ("Do not delete sesync.", "Delete Sessing."),
+            ("Cancel that.", "."),
+            ("Open the corpprxs.", "Open the."),
+        ] {
+            let (main, prompts) = prompted_service(prompted, plain);
+            let open: crate::protocol::Open = serde_json::from_value(serde_json::json!({
+                "device_in": null, "device_out": null, "mode": "open_mic", "silence_ms": 700,
+                "stt_url": format!("http://{}:{}", main.host, main.port),
+                "vocabulary": ["Den", "sesync", "corpprx"],
+            }))
+            .expect("an open command");
+            let stt = crate::rig::session::speech_to_text(&open).expect("a speech server");
+            assert_eq!(transcribe(&stt, &[0; 44]).as_deref(), Ok(plain));
+            assert_eq!(*prompts.lock().unwrap(), [""], "{plain}: no prompt is sent");
+        }
+    }
+
+    #[test]
+    fn corrections_keep_the_text_as_it_was_heard() {
+        let stt = Stt::new(Endpoint::parse("http://127.0.0.1:1").unwrap(), None, None)
+            .with_corrections(vec![("Sessing".into(), "sesync".into())]);
+        assert_eq!(
+            corrected(Some(&stt), "Open Sessing.".into()),
+            ("Open sesync.".to_owned(), vec!["Sessing".to_owned()])
+        );
+        assert_eq!(
+            corrected(Some(&stt), "Open it.".into()),
+            ("Open it.".to_owned(), Vec::new())
+        );
+        assert_eq!(corrected(None, "Sessing".into()), ("Sessing".to_owned(), Vec::new()));
     }
 
     /// A refused connection is a clean error event on every OS (F12, F13): the OS error kind maps to `Refused`, and the

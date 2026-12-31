@@ -54,6 +54,13 @@ pub struct Open {
     /// service is slow. Only those fixed phrases are written, never a reply. Absent means they are kept in memory only.
     #[serde(default)]
     pub phrase_dir: Option<String>,
+    /// What the recogniser writes wrong, and what was meant (`voice.corrections`); applied to every transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<(String, String)>,
+    /// The languages the user speaks (`voice.languages`, codes such as `en`, `pt`). Empty or one: every request names it
+    /// (English when empty); two or more: the server detects the language, among them only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
 }
 
 /// A command from the TUI to the helper.
@@ -248,6 +255,10 @@ pub enum Event {
         /// Of such a `final`: it was much quieter than the user is when no reply plays, as the rest of an echo is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faint: bool,
+        /// Of a `final` that `voice.corrections` changed: the words it replaced, as the recogniser wrote them, to be shown
+        /// beside the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heard: Vec<String>,
     },
     /// What a recording of hold to speak says: a `level`, a `transcript`, a `notice` or an `error`.
     Dictation {
@@ -359,6 +370,8 @@ mod tests {
             barge_in_without_canceller: None,
             ignore_other_audio: None,
             phrase_dir: None,
+            corrections: Vec::new(),
+            languages: Vec::new(),
         }
     }
 

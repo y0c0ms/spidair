@@ -75,6 +75,11 @@ pub struct VoiceConfig {
     pub debug_clips: bool,
     /// `voice.spokenProgressSec`, 10 to 300 (VM-64).
     pub spoken_progress_sec: u32,
+    /// `voice.corrections`: what the recogniser always writes wrong and what was meant (`{"Sessing": "sesync"}`).
+    pub corrections: Vec<(String, String)>,
+    /// `voice.languages`: the codes of the languages the user speaks (`["en", "pt"]`), as a list or one string with
+    /// commas. Empty: English only.
+    pub languages: Vec<String>,
 }
 
 /// A voice setting refused by validation. Each message names the setting (VM-142, VM-133).
@@ -98,6 +103,14 @@ pub enum ConfigError {
         min: u32,
         /// The highest value.
         max: u32,
+    },
+    /// A language that is not named by its code.
+    #[error("{key} takes language codes such as en or pt, not \"{code}\"")]
+    Language {
+        /// The setting.
+        key: &'static str,
+        /// What stands there.
+        code: String,
     },
     /// A setting of the wrong JSON type.
     #[error("{key} has the wrong type")]
@@ -129,6 +142,8 @@ impl Default for VoiceConfig {
             allow_remote_endpoints: false,
             debug_clips: false,
             spoken_progress_sec: 30,
+            corrections: Vec::new(),
+            languages: Vec::new(),
         }
     }
 }
@@ -175,6 +190,8 @@ impl VoiceConfig {
             allow_remote_endpoints: flag(map, "voice.allowRemoteEndpoints", defaults.allow_remote_endpoints)?,
             debug_clips: flag(map, "voice.debugClips", defaults.debug_clips)?,
             spoken_progress_sec: ranged(map, "voice.spokenProgressSec", defaults.spoken_progress_sec, 10, 300)?,
+            corrections: corrections(map, "voice.corrections")?,
+            languages: languages(map, "voice.languages")?,
         };
         config.validate()?;
         Ok(config)
@@ -263,6 +280,50 @@ fn text(map: &Map<String, Value>, key: &'static str) -> Result<Option<String>, C
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.trim().to_owned())),
+        Some(_) => Err(ConfigError::WrongType { key }),
+    }
+}
+
+/// Language codes as the speech server names them in its probabilities (two letters, and whisper's "haw" and "yue"), in
+/// lower case: an array of strings, or one string with commas. A name such as "portuguese" would never match a detected
+/// "pt", and the recording would be asked again in another language.
+fn languages(map: &Map<String, Value>, key: &'static str) -> Result<Vec<String>, ConfigError> {
+    let all: Vec<&str> = match map.get(key) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(value)) => value.split(',').collect(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|v| v.as_str().ok_or(ConfigError::WrongType { key }))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(ConfigError::WrongType { key }),
+    };
+    all.into_iter()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| {
+            let code = code.to_lowercase();
+            let two_letters = code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase());
+            if two_letters || code == "haw" || code == "yue" {
+                Ok(code)
+            } else {
+                Err(ConfigError::Language { key, code })
+            }
+        })
+        .collect()
+}
+
+/// Pairs of text: an object of strings (`{"heard": "meant"}`). A blank key is left out.
+fn corrections(map: &Map<String, Value>, key: &'static str) -> Result<Vec<(String, String)>, ConfigError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(pairs)) => pairs
+            .iter()
+            .filter(|(heard, _)| !heard.trim().is_empty())
+            .map(|(heard, meant)| match meant {
+                Value::String(meant) => Ok((heard.trim().to_owned(), meant.trim().to_owned())),
+                _ => Err(ConfigError::WrongType { key }),
+            })
+            .collect(),
         Some(_) => Err(ConfigError::WrongType { key }),
     }
 }

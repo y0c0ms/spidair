@@ -391,10 +391,11 @@ impl Dictation {
         if self.phase != Phase::Over && has_words(&text) {
             say(Event::Transcript {
                 kind: "partial".into(),
-                text: text.clone(),
+                text: clients::corrected(self.stt.as_deref(), text.clone()).0,
                 voiced_ms: None,
                 alone_ms: None,
                 faint: false,
+                heard: Vec::new(),
             });
         }
         if to - self.settled_to >= PIECE {
@@ -413,12 +414,14 @@ impl Dictation {
                     notice("nothing", "no_words");
                     return;
                 }
+                let (text, heard) = clients::corrected(self.stt.as_deref(), text);
                 say(Event::Transcript {
                     kind: "final".into(),
                     text,
                     voiced_ms: Some(ms_of(self.voiced)),
                     alone_ms: None,
                     faint: false,
+                    heard,
                 });
             }
             Err(error) => {

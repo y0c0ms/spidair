@@ -249,7 +249,11 @@ pub(crate) fn speech_to_text(open: &Open) -> Option<Arc<Stt>> {
         .stt_fallback_url
         .as_deref()
         .and_then(|url| Endpoint::parse(url).ok());
-    Some(Arc::new(Stt::new(main, open.stt_model.clone(), fallback)))
+    let stt = Stt::new(main, open.stt_model.clone(), fallback);
+    Some(Arc::new(
+        stt.with_corrections(open.corrections.clone())
+            .with_languages(open.languages.clone()),
+    ))
 }
 
 impl Session {

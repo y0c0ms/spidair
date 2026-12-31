@@ -1206,3 +1206,50 @@ fn words_that_will_not_be_read_out_leave_the_panel() {
     s.apply(SpeechEvent::Unsaid(3), t);
     assert_eq!(s.answer(), []);
 }
+
+#[test]
+fn the_heard_originals_stand_beside_their_own_words() {
+    let t = Instant::now();
+    let mut s = VoiceStrip::new();
+    let mut said = |events: Vec<SpeechEvent>| {
+        for event in events {
+            s.apply(event, t);
+        }
+        s.said().unwrap_or_default()
+    };
+    let was = |words: &[&str]| SpeechEvent::Corrected(words.iter().map(|w| (*w).to_owned()).collect());
+    let heard = |words: &str| SpeechEvent::Heard(words.into());
+    said(vec![SpeechEvent::Power(true)]);
+    let held = said(vec![SpeechEvent::Held("Open spidair and".into()), was(&["Spy der"])]);
+    assert_eq!(held, "Open spidair and … (heard \"Spy der\")");
+    let line = "Restart sesync. (heard \"Spy der\", \"Sessing\")";
+    let sent = said(vec![heard("Restart sesync."), was(&["Spy der", "Sessing"])]);
+    assert_eq!(sent, line);
+    // It stays while the agent works and speaks, and through noise.
+    let later = said(vec![
+        SpeechEvent::Thinking,
+        SpeechEvent::Speaking,
+        SpeechEvent::Partial("uh".into()),
+        SpeechEvent::NotWords,
+    ]);
+    assert_eq!(later, line);
+    // Other words have no mark, also after held ones that were dropped.
+    assert_eq!(said(vec![heard("Open the git tab.")]), "Open the git tab.");
+    let dropped = said(vec![
+        SpeechEvent::Held("um".into()),
+        was(&["uhm"]),
+        SpeechEvent::Dropped,
+    ]);
+    assert_eq!(dropped, "Open the git tab.");
+    assert_eq!(said(vec![SpeechEvent::Held("And".into())]), "And …");
+    // Voice off takes it.
+    said(vec![
+        heard("Restart sesync."),
+        was(&["Sessing"]),
+        SpeechEvent::Power(false),
+    ]);
+    assert_eq!(
+        said(vec![SpeechEvent::Power(true), heard("Restart sesync.")]),
+        "Restart sesync."
+    );
+}

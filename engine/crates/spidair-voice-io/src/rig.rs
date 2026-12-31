@@ -26,7 +26,7 @@ const STALL: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(crate) enum Msg {
     /// A command from stdin.
-    Cmd(Command),
+    Cmd(Box<Command>),
     /// A stdin line that is not a command (the detail names the problem).
     BadLine(String),
     /// stdin ended: the helper closes.
@@ -117,7 +117,7 @@ fn spawn_stdin(tx: Sender<Msg>) {
                 continue;
             }
             let msg = match decode_command(&line) {
-                Ok(command) => Msg::Cmd(command),
+                Ok(command) => Msg::Cmd(Box::new(command)),
                 Err(detail) => Msg::BadLine(detail),
             };
             if tx.send(msg).is_err() {
@@ -231,7 +231,7 @@ impl Helper {
 
     fn handle(&mut self, msg: Msg) -> Flow {
         match msg {
-            Msg::Cmd(command) => return self.command(command),
+            Msg::Cmd(command) => return self.command(*command),
             Msg::Frame(frame) => {
                 self.last_frame = Instant::now();
                 self.stalled = false;
@@ -529,7 +529,9 @@ mod tests {
             helper.session = session;
             let line = r#"{"cmd":"configure","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":700,"tts_url":"http://127.0.0.1:1"}"#;
             let _ = super::emitted();
-            let _ = helper.handle(Msg::Cmd(crate::protocol::decode_command(line).expect("settings")));
+            let _ = helper.handle(Msg::Cmd(Box::new(
+                crate::protocol::decode_command(line).expect("settings"),
+            )));
             super::emitted()
                 .into_iter()
                 .filter_map(|event| match event {
@@ -565,9 +567,9 @@ mod tests {
             opened: Some(serde_json::from_str(line).expect("an open")),
             muted: false,
         };
-        let _ = helper.handle(Msg::Cmd(Command::Dictate { down: true }));
-        let _ = helper.handle(Msg::Cmd(Command::Discard));
-        let _ = helper.handle(Msg::Cmd(Command::Dictate { down: true }));
+        let _ = helper.handle(Msg::Cmd(Box::new(Command::Dictate { down: true })));
+        let _ = helper.handle(Msg::Cmd(Box::new(Command::Discard)));
+        let _ = helper.handle(Msg::Cmd(Box::new(Command::Dictate { down: true })));
         let _ = super::emitted();
         let _ = helper.handle(Msg::Dictated(1, Answer::Down(ClientError::Refused)));
         assert_eq!(super::emitted(), []);
@@ -607,7 +609,7 @@ mod tests {
             r#"{"cmd":"open","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":1000}"#,
         )
         .expect("a valid open command");
-        let _ = helper.handle(Msg::Cmd(open));
+        let _ = helper.handle(Msg::Cmd(Box::new(open)));
         assert_eq!(
             crate::silero::loads_on_this_thread(),
             1,

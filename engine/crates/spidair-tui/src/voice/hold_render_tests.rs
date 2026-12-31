@@ -176,3 +176,47 @@ fn the_button_shows_that_it_is_held() {
     assert_eq!(least_width(GlyphTier::Nerd), 5);
     assert_eq!(least_width(GlyphTier::Ascii), 7);
 }
+
+#[test]
+fn a_corrected_recording_says_what_was_heard_until_the_next_key() {
+    let mut hold = held([level(50, 1000), News::Corrected(vec!["Sessing".into()])]);
+    let words = hold.report(Report {
+        id: 1,
+        news: News::Done("Restart sesync.".into()),
+    });
+    assert_eq!(words.as_deref(), Some("Restart sesync."));
+    let [first, second] = rows(&hold, GlyphTier::Unicode, 70);
+    assert!(first.contains("Heard \"Sessing\""), "{first}");
+    assert!(second.contains("Your corrections list changed it"), "{second}");
+    // Whole on a narrow screen (cut at 60 columns in the first live run).
+    let narrow = &rows(&hold, GlyphTier::Unicode, 55)[1];
+    assert!(narrow.contains("changed it: check it."), "{narrow}");
+    assert!(hold.clear_message());
+    // Why a recording ended by itself comes first; and the next recording starts without the correction.
+    let mut ended = held([News::Corrected(vec!["Sessing".into()]), News::Ended(Trouble::TooLong)]);
+    ended.report(Report {
+        id: 1,
+        news: News::Done("Restart sesync.".into()),
+    });
+    assert!(
+        rows(&ended, GlyphTier::Unicode, 70)[0].contains("Five minutes"),
+        "too long"
+    );
+}
+
+/// Second review, finding 4: a recording that ended by itself showed no original at all.
+#[test]
+fn a_recording_that_ended_by_itself_still_names_the_original() {
+    let mut hold = held([
+        level(50, 1000),
+        News::Corrected(vec!["Sessing".into()]),
+        News::Ended(Trouble::TooLong),
+    ]);
+    hold.report(Report {
+        id: 1,
+        news: News::Done("Restart sesync.".into()),
+    });
+    let [first, second] = rows(&hold, GlyphTier::Unicode, 70);
+    assert!(first.contains("Five minutes"), "{first}");
+    assert!(second.contains("Heard \"Sessing\""), "{second}");
+}
