@@ -774,7 +774,9 @@ mod tests {
         assert!(!changed, "nothing was written");
         assert_eq!(
             done.lines,
-            ["core  local core provider: not enabled (the local core adapter was not found)"]
+            [
+                "core  local core provider: not enabled (the local core adapter was not found; set SPIDAIR_GEMINI_DIRECT_ADAPTER to its engine-adapter.mjs)"
+            ]
         );
     }
 
@@ -789,7 +791,9 @@ mod tests {
             apply_google(&h.agent, &h.paths, &found, &ids(&[CORE_ID]), &[]).expect("applied");
         assert_eq!(
             lines,
-            ["core  local core provider: not enabled (the local core adapter was not found)"]
+            [
+                "core  local core provider: not enabled (the local core adapter was not found; set SPIDAIR_GEMINI_DIRECT_ADAPTER to its engine-adapter.mjs)"
+            ]
         );
         assert!(!changed && !models);
         found.local_core = None;

@@ -43,11 +43,10 @@ pub(crate) fn watch(ui: UnboundedSender<UiRequest>, env: &Env) {
 /// The notice for a build of `commit` in the checkout at `repo`, or `None` when it is not behind by [`THRESHOLD`].
 async fn behind_notice(repo: &str, commit: &str) -> Option<String> {
     let range = format!("{commit}..origin/main");
-    let behind: u64 = git(repo, &["rev-list", "--count", "--merges", &range])
-        .await?
-        .trim()
-        .parse()
-        .ok()?;
+    // Main lands branches as squashed one-parent commits named `merge ...`, so a merge is told by its subject on the
+    // first-parent line, not by its parent count.
+    let subjects = git(repo, &["log", "--first-parent", "--format=%s", &range]).await?;
+    let behind = u64::try_from(subjects.lines().filter(|subject| is_merge(subject)).count()).ok()?;
     if behind < THRESHOLD {
         return None;
     }
@@ -56,7 +55,6 @@ async fn behind_notice(repo: &str, commit: &str) -> Option<String> {
         &[
             "log",
             "--first-parent",
-            "--merges",
             "--diff-merges=first-parent",
             "-p",
             "--unified=0",
@@ -91,6 +89,9 @@ fn fix_subjects(log: &str) -> Vec<String> {
     log.split('\u{1e}')
         .filter_map(|record| {
             let (subject, patch) = record.split_once('\n')?;
+            if !is_merge(subject) {
+                return None;
+            }
             let fix = patch
                 .lines()
                 .filter_map(|line| line.strip_prefix('+'))
@@ -100,6 +101,11 @@ fn fix_subjects(log: &str) -> Vec<String> {
         })
         .take(MAX_SUBJECTS)
         .collect()
+}
+
+/// Whether a first-parent commit of main is a landed branch: a real merge or a squashed one, both named `merge ...`.
+fn is_merge(subject: &str) -> bool {
+    subject.starts_with("merge ")
 }
 
 fn mentions_fix(line: &str) -> bool {
@@ -185,6 +191,12 @@ mod tests {
     /// A checkout whose `origin/main` is `merges` merges after the returned commit. Merge `n` adds the CHANGELOG line
     /// `lines[n]`, so the test sees which merges count as fixes.
     fn checkout_behind(dir: &Path, lines: &[&str]) -> String {
+        checkout_behind_as(dir, lines, false)
+    }
+
+    /// [`checkout_behind`], with every branch landed as main lands it today: one squashed commit named `merge ...`.
+    /// A direct commit that is not a merge sits between them and must not count.
+    fn checkout_behind_as(dir: &Path, lines: &[&str], squash: bool) -> String {
         git_in(dir, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(dir.join("engine")).unwrap();
         std::fs::write(dir.join("engine/CHANGELOG.md"), "## 2026-12-11\n").unwrap();
@@ -196,13 +208,25 @@ mod tests {
             git_in(dir, &["checkout", "-q", "-b", &branch, "main"]);
             let mut changelog = std::fs::read_to_string(dir.join("engine/CHANGELOG.md")).unwrap();
             changelog = format!("{changelog}- area: {line} ({branch})\n");
-            std::fs::write(dir.join("engine/CHANGELOG.md"), changelog).unwrap();
+            std::fs::write(dir.join("engine/CHANGELOG.md"), &changelog).unwrap();
             git_in(dir, &["commit", "-q", "-am", &format!("change {n}")]);
             git_in(dir, &["checkout", "-q", "main"]);
-            git_in(
-                dir,
-                &["merge", "-q", "--no-ff", "-m", &format!("merge {branch}"), &branch],
-            );
+            if squash {
+                git_in(dir, &["merge", "-q", "--squash", &branch]);
+                let subject = format!("merge {branch} (abc{n}, 1 commits, squashed)");
+                git_in(dir, &["commit", "-q", "-m", &subject]);
+                std::fs::write(
+                    dir.join("engine/CHANGELOG.md"),
+                    format!("{changelog}- area: crash note {n}\n"),
+                )
+                .unwrap();
+                git_in(dir, &["commit", "-q", "-am", &format!("direct fix {n}")]);
+            } else {
+                git_in(
+                    dir,
+                    &["merge", "-q", "--no-ff", "-m", &format!("merge {branch}"), &branch],
+                );
+            }
         }
         git_in(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         base
@@ -231,6 +255,39 @@ mod tests {
                  merge engine/fix-3; merge engine/fix-2; merge engine/fix-0"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_five_squashed_merges_behind_names_the_newer_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = checkout_behind_as(
+            dir.path(),
+            &[
+                "cache hit rate is kept",
+                "label moved",
+                "a 400 is no longer retried",
+                "docs",
+                "tidy",
+            ],
+            true,
+        );
+        let notice = behind_notice(dir.path().to_str().unwrap(), &base)
+            .await
+            .expect("behind by five squashed merges");
+        assert_eq!(
+            notice,
+            format!(
+                "this build is 5 merges behind main ({base}); a newer build has fixes for: \
+                 merge engine/fix-2 (abc2, 1 commits, squashed); merge engine/fix-0 (abc0, 1 commits, squashed)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn four_squashed_merges_and_direct_commits_are_not_worth_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = checkout_behind_as(dir.path(), &["cache a", "cache b", "cache c", "cache d"], true);
+        assert_eq!(behind_notice(dir.path().to_str().unwrap(), &base).await, None);
     }
 
     #[tokio::test]

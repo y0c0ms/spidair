@@ -337,20 +337,23 @@ pub(crate) enum Verdict {
     Start,
     /// A current daemon (protocol 2 or more) answers: connect to it.
     Reuse,
-    /// A stale daemon answers and spidair started it: stop it, then start the current one.
+    /// An old daemon answers and spidair started it: stop it, then start the current one.
     Replace,
     /// A stale daemon answers and spidair did not start it: leave it running and say so.
     Refuse,
 }
 
 /// The stale-daemon rule. `answering`: whether a daemon answers at the daemon file's port; `protocol`: the protocol of
-/// its view `hello` (`None`: no readable hello). A daemon whose protocol is below [`SESSION_PROTOCOL`], or unreadable,
-/// is stale. spidair replaces only the daemon it started itself (`owned`: alive and started by this host); any other
-/// stale daemon is refused, never killed. When nothing answers, the daemon is started.
+/// its view `hello` (`None`: no readable hello within the wait). A daemon whose protocol is below [`SESSION_PROTOCOL`] is
+/// old. spidair replaces only the daemon it started itself (`owned`: alive and started by this host). Its own daemon
+/// that says no hello is busy, not old: it is kept, since killing it would end the calls on it and the next one comes
+/// from the same files. Any other daemon that is old or says no hello is refused, never killed. When nothing answers,
+/// the daemon is started.
 pub(crate) fn verdict(answering: bool, protocol: Option<u32>, owned: bool) -> Verdict {
     match (answering, protocol) {
         (false, _) => Verdict::Start,
         (true, Some(protocol)) if protocol >= SESSION_PROTOCOL => Verdict::Reuse,
+        (true, None) if owned => Verdict::Reuse,
         (true, _) if owned => Verdict::Replace,
         (true, _) => Verdict::Refuse,
     }
@@ -358,14 +361,29 @@ pub(crate) fn verdict(answering: bool, protocol: Option<u32>, owned: bool) -> Ve
 
 /// The message for a refused stale daemon: the model and the user both read it, and it says what to do.
 pub(crate) fn stale_daemon_message(port: u16, protocol: Option<u32>) -> String {
-    let found = match protocol {
-        Some(protocol) => format!("protocol {protocol}"),
-        None => "no readable view hello".to_owned(),
-    };
+    let found = found_protocol(protocol);
     format!(
         "The BrowserMCP daemon on port {port} is an older build ({found}; this spidair needs protocol {SESSION_PROTOCOL}, \
          which takes clicks and typing). spidair did not start it, so it does not kill it. Restart the daemon yourself \
          (stop the process listening on port {port}, then open the browser view again)."
+    )
+}
+
+fn found_protocol(protocol: Option<u32>) -> String {
+    match protocol {
+        Some(protocol) => format!("protocol {protocol}"),
+        None => "no readable view hello".to_owned(),
+    }
+}
+
+/// The message for a daemon this call started from `entry` that is itself an older build: starting it again would not
+/// help, so the user is told to rebuild it.
+fn old_build_message(entry: &Path, protocol: Option<u32>) -> String {
+    format!(
+        "The BrowserMCP daemon at {} is an older build ({}; this spidair needs protocol {SESSION_PROTOCOL}). Rebuild the \
+         fork (pnpm build), or set SPIDAIR_BROWSERMCP_ENTRY to a current build.",
+        entry.display(),
+        found_protocol(protocol)
     )
 }
 
@@ -595,6 +613,9 @@ impl BrowserHost {
             self.start_daemon()?;
         }
         if let Some(info) = self.wait_for_daemon().await {
+            if !running {
+                self.refuse_old_build(info.port, &info.token).await?;
+            }
             return Ok((info, !running));
         }
         if !running {
@@ -634,6 +655,17 @@ impl BrowserHost {
     }
 
     /// Polls until the daemon file reads and its port accepts connections, up to the configured wait.
+    /// For a daemon this call just started from our own files: when it is old too, the next call would only replace it
+    /// again, so it is stopped and the user is told to rebuild.
+    async fn refuse_old_build(&mut self, port: u16, token: &str) -> Result<(), String> {
+        let protocol = self.probe.hello_protocol(port, token).await;
+        if verdict(true, protocol, true) == Verdict::Reuse {
+            return Ok(());
+        }
+        self.stop_daemon().await;
+        Err(old_build_message(&self.config.daemon_entry, protocol))
+    }
+
     async fn wait_for_daemon(&self) -> Option<DaemonInfo> {
         let deadline = Instant::now() + self.config.daemon_wait;
         loop {
@@ -706,11 +738,23 @@ fn kill_blocking(mut child: Box<dyn Process>) {
 }
 
 /// The pid of the live Chromium that holds `profile`, from its `SingletonLock` (a symlink to `host-pid`), or `None` when
-/// no lock is there or its pid is gone.
+/// no lock is there, or its pid is gone or now belongs to a process that is not a browser on this profile. spidair stops
+/// Chromium with SIGKILL, so the lock stays behind and its pid can be reused after a reboot or a pid wrap.
 pub(crate) fn profile_in_use(profile: &Path) -> Option<u32> {
     let target = fs::read_link(profile.join("SingletonLock")).ok()?;
     let pid: u32 = target.to_string_lossy().rsplit('-').next()?.parse().ok()?;
-    Path::new("/proc").join(pid.to_string()).exists().then_some(pid)
+    let cmdline = fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
+    let wanted = format!("--user-data-dir={}", profile.display());
+    names_argument(&cmdline, wanted.as_bytes()).then_some(pid)
+}
+
+/// Whether `cmdline` holds `wanted` up to the end of an argument. Chromium rewrites its command line into one string
+/// with spaces between the arguments, so a space ends an argument as a NUL does.
+fn names_argument(cmdline: &[u8], wanted: &[u8]) -> bool {
+    cmdline
+        .windows(wanted.len())
+        .enumerate()
+        .any(|(at, found)| found == wanted && matches!(cmdline.get(at + wanted.len()), None | Some(0 | b' ')))
 }
 
 /// Creates `dir` (and its missing parents) with mode 0700 when it is missing (off unix: the user profile's own ACL).
@@ -851,21 +895,36 @@ pub(crate) mod fakes {
     #[derive(Clone)]
     pub(crate) struct FakeProbe {
         pub(crate) open: Arc<AtomicBool>,
-        pub(crate) protocol: Option<u32>,
+        pub(crate) protocol: Arc<Mutex<Option<u32>>>,
+        /// When set, a daemon start (see `daemon_starts` in the tests) makes the hello say the current protocol again.
+        pub(crate) current_on_start: Arc<AtomicBool>,
     }
 
     impl FakeProbe {
         pub(crate) fn new(open: bool) -> Self {
             Self {
                 open: Arc::new(AtomicBool::new(open)),
-                protocol: Some(SESSION_PROTOCOL),
+                protocol: Arc::new(Mutex::new(Some(SESSION_PROTOCOL))),
+                current_on_start: Arc::new(AtomicBool::new(false)),
             }
         }
 
         /// The same probe, answering with `protocol` in its `hello` (`None`: no readable hello).
-        pub(crate) fn with_protocol(mut self, protocol: Option<u32>) -> Self {
-            self.protocol = protocol;
+        pub(crate) fn with_protocol(self, protocol: Option<u32>) -> Self {
+            self.set_protocol(protocol);
             self
+        }
+
+        /// A daemon was started: with `current_on_start` it speaks the current protocol.
+        pub(crate) fn started(&self) {
+            if self.current_on_start.load(Ordering::SeqCst) {
+                self.set_protocol(Some(SESSION_PROTOCOL));
+            }
+        }
+
+        /// From now on the `hello` says `protocol`, also through the clones of this probe.
+        pub(crate) fn set_protocol(&self, protocol: Option<u32>) {
+            *self.protocol.lock().unwrap_or_else(PoisonError::into_inner) = protocol;
         }
     }
 
@@ -879,9 +938,26 @@ pub(crate) mod fakes {
             _port: u16,
             _token: &'a str,
         ) -> Pin<Box<dyn Future<Output = Option<u32>> + Send + 'a>> {
-            let protocol = self.protocol;
+            let protocol = *self.protocol.lock().unwrap_or_else(PoisonError::into_inner);
             Box::pin(async move { protocol })
         }
+    }
+
+    /// A live process whose command line names `profile` as its user-data dir, in the shape of the Chromium that holds
+    /// it: one string with spaces between the arguments.
+    #[cfg(unix)]
+    pub(crate) fn browser_on(profile: &Path) -> Child {
+        use std::os::unix::process::CommandExt as _;
+        let title = format!(
+            "chromium --headless --user-data-dir={} --no-first-run",
+            profile.display()
+        );
+        // `; exit 0` keeps the shell from replacing itself with `sleep`, so its own command line stays.
+        Command::new("sh")
+            .arg0(title)
+            .args(["-c", "sleep 30; exit 0"])
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Writes a daemon file naming `port` (mode 0600), as the daemon does when it starts.
@@ -929,6 +1005,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    #[cfg(unix)]
+    use super::fakes::browser_on;
     use super::fakes::{FakeProbe, FakeSpawner, write_daemon_file};
     use super::*;
     #[cfg(unix)]
@@ -943,10 +1021,12 @@ mod tests {
     fn daemon_starts(config: &HostConfig, probe: &FakeProbe) -> FakeSpawner {
         let file = config.daemon_file.clone();
         let open = probe.open.clone();
+        let current = probe.clone();
         FakeSpawner::new(Arc::new(move |program, _args| {
             if program.ends_with("node") {
                 write_daemon_file(&file, 9010);
                 open.store(true, Ordering::SeqCst);
+                current.started();
             }
         }))
     }
@@ -987,14 +1067,53 @@ mod tests {
         assert_eq!(profile_in_use(&profile), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_lock_with_a_live_pid_is_in_use() {
+    fn a_lock_with_a_live_browser_on_the_profile_is_in_use() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let profile = dir.path().join("profile");
-        let me = std::process::id();
-        lock_profile(&profile, &format!("host-{me}"));
-        assert_eq!(profile_in_use(&profile), Some(me));
+        let mut browser = browser_on(&profile);
+        lock_profile(&profile, &format!("host-{}", browser.id()));
+        assert_eq!(profile_in_use(&profile), Some(browser.id()));
+        browser.kill().ok();
+        browser.wait().ok();
+    }
+
+    #[test]
+    fn the_profile_argument_ends_at_a_space_a_nul_or_the_end() {
+        let wanted = b"--user-data-dir=/p";
+        for held in [
+            &b"chromium --user-data-dir=/p --headless"[..],
+            b"chromium\0--user-data-dir=/p\0--headless\0",
+            b"chromium --user-data-dir=/p",
+        ] {
+            assert!(names_argument(held, wanted), "{}", String::from_utf8_lossy(held));
+        }
+        for other in [
+            &b"chromium --user-data-dir=/p2"[..],
+            b"chromium --user-data-dir=/p/x",
+            b"sleep 30",
+            b"",
+        ] {
+            assert!(!names_argument(other, wanted), "{}", String::from_utf8_lossy(other));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_whose_pid_now_belongs_to_another_process_is_not_in_use() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let profile = dir.path().join("profile");
+        // The test process is alive, and is no browser on this profile.
+        lock_profile(&profile, &format!("host-{}", std::process::id()));
+        assert_eq!(profile_in_use(&profile), None);
+        // Nor is a browser on another profile, also one whose folder name starts the same.
+        let mut other = browser_on(&dir.path().join("profile-2"));
+        fs::remove_file(profile.join("SingletonLock")).unwrap_or_else(|e| panic!("{e}"));
+        lock_profile(&profile, &format!("host-{}", other.id()));
+        assert_eq!(profile_in_use(&profile), None);
+        other.kill().ok();
+        other.wait().ok();
     }
 
     #[test]
@@ -1025,12 +1144,13 @@ mod tests {
         assert!(spawner.spawned_programs().is_empty(), "nothing may start");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_profile_in_use_by_a_live_chromium_is_refused() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let config = test_config(dir.path());
-        lock_profile(&config.profile, &format!("host-{}", std::process::id()));
+        let mut browser = browser_on(&config.profile);
+        lock_profile(&config.profile, &format!("host-{}", browser.id()));
         let probe = FakeProbe::new(false);
         let spawner = daemon_starts(&config, &probe);
         let mut host = BrowserHost::with_deps(config, Box::new(spawner.clone()), Box::new(probe));
@@ -1040,6 +1160,8 @@ mod tests {
             spawner.spawned_programs().is_empty(),
             "no second Chromium, and no daemon either"
         );
+        browser.kill().ok();
+        browser.wait().ok();
     }
 
     #[tokio::test]
@@ -1134,13 +1256,15 @@ mod tests {
                 );
             }
         }
-        // A stale daemon (protocol 1, or no readable hello): spidair replaces its own, refuses any other.
+        // An old daemon (protocol 1, or no readable hello): spidair refuses one it did not start. Its own is replaced
+        // when it names an old protocol, and kept when it says no hello (busy).
         for protocol in [Some(1), Some(0), None] {
-            assert_eq!(
-                verdict(true, protocol, true),
-                Verdict::Replace,
-                "protocol {protocol:?}, owned"
-            );
+            let own = if protocol.is_some() {
+                Verdict::Replace
+            } else {
+                Verdict::Reuse
+            };
+            assert_eq!(verdict(true, protocol, true), own, "protocol {protocol:?}, owned");
             assert_eq!(
                 verdict(true, protocol, false),
                 Verdict::Refuse,
@@ -1183,16 +1307,19 @@ mod tests {
     async fn a_stale_daemon_spidair_started_is_replaced_and_chromium_is_kept() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let config = test_config(dir.path());
-        let probe = FakeProbe::new(false).with_protocol(Some(1));
+        let probe = FakeProbe::new(false);
         let spawner = daemon_starts(&config, &probe);
-        let mut host = BrowserHost::with_deps(config.clone(), Box::new(spawner.clone()), Box::new(probe));
+        let mut host = BrowserHost::with_deps(config.clone(), Box::new(spawner.clone()), Box::new(probe.clone()));
         host.open().await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             spawner.spawned_programs(),
             [config.node.clone(), config.chromium.clone()]
         );
 
-        // The owned daemon answers with protocol 1: it is stopped, and the current one is started.
+        // The owned daemon now answers with protocol 1 (the fork was rebuilt under it): it is stopped, and the current
+        // one is started, which answers with the current protocol again.
+        probe.set_protocol(Some(1));
+        probe.current_on_start.store(true, Ordering::SeqCst);
         let opened = host.open().await.unwrap_or_else(|e| panic!("{e}"));
         assert!(opened.daemon_started, "the replacement is a new daemon");
         assert!(!opened.chromium_started, "the running Chromium is kept");
@@ -1205,6 +1332,51 @@ mod tests {
         assert_eq!(
             spawner.spawned_programs(),
             [config.node.clone(), config.chromium.clone(), config.node.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_spidair_starts_that_is_an_old_build_is_stopped_and_named_on_every_call() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = test_config(dir.path());
+        let probe = FakeProbe::new(false).with_protocol(Some(1));
+        let spawner = daemon_starts(&config, &probe);
+        let mut host = BrowserHost::with_deps(config.clone(), Box::new(spawner.clone()), Box::new(probe.clone()));
+        for call in 1..=2 {
+            let message = host.open().await.err().unwrap_or_default();
+            assert!(
+                message.contains("older build (protocol 1") && message.contains("Rebuild the fork"),
+                "call {call}: {message}"
+            );
+            assert_eq!(
+                spawner.killed().len(),
+                call,
+                "call {call}: the old daemon it started is stopped"
+            );
+            // The stopped daemon's port no longer answers.
+            probe.open.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(
+            spawner.spawned_programs(),
+            [config.node.clone(), config.node.clone()],
+            "no Chromium starts for an old daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owned_daemon_that_says_no_hello_is_not_killed_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = test_config(dir.path());
+        let probe = FakeProbe::new(false).with_protocol(None);
+        let spawner = daemon_starts(&config, &probe);
+        let mut host = BrowserHost::with_deps(config.clone(), Box::new(spawner.clone()), Box::new(probe));
+        host.open().await.unwrap_or_else(|e| panic!("{e}"));
+        let opened = host.open().await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(!opened.daemon_started);
+        assert!(spawner.killed().is_empty(), "the busy daemon keeps running");
+        assert_eq!(
+            spawner.spawned_programs(),
+            [config.node.clone(), config.chromium.clone()]
         );
     }
 

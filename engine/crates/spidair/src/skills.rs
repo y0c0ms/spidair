@@ -110,11 +110,18 @@ pub(crate) fn current_root(env: &Env) -> Option<PathBuf> {
 
 /// The `<available_skills>` block of the system prompt (`spidair_skills::available_skills`), from the same folders the
 /// injection reads. None when there are no skills, and none when `skillInject.enabled` is on: Node's extension empties
-/// `systemPromptOptions.skills`, which drops Pi's listing, and the injected skill takes its place.
+/// `systemPromptOptions.skills`, which drops Pi's listing, and the injected skill takes its place. A `headless` run
+/// injects nothing (see [`Skills::for_profile`]), so it keeps the listing whatever the setting says.
 ///
 /// The listing holds the skills that are on (`control`), and records which names it lists ([`Control::listed`]).
-pub(crate) fn prompt_listing(env: &Env, cwd: &Path, root: Option<&Path>, control: &Control) -> Option<String> {
-    if enabled(env) {
+pub(crate) fn prompt_listing(
+    env: &Env,
+    cwd: &Path,
+    root: Option<&Path>,
+    control: &Control,
+    headless: bool,
+) -> Option<String> {
+    if enabled(env) && !headless {
         control.set_listed(std::iter::empty());
         return None;
     }
@@ -451,7 +458,7 @@ mod tests {
     fn the_prompt_lists_the_skills_unless_the_injection_replaces_them() {
         let fx = Fixture::new();
         let env = fx.env(Vec::new());
-        let listing = prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control()).expect("a listing");
+        let listing = prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control(), false).expect("a listing");
         assert!(listing.starts_with("The following skills provide specialized instructions for specific tasks.\n"));
         assert!(listing.contains("Use the read tool to load a skill's file when the task matches its description."));
         let location = fx
@@ -477,15 +484,30 @@ mod tests {
 
         // Cluster mode adds the cluster folder to the listing.
         let lab_env = fx.env(vec![("SPIDAIR_SKILLS", "cluster".to_owned())]);
-        let listing = prompt_listing(&lab_env, &fx.cwd, Some(fx.root()), &fx.control()).expect("a listing");
+        let listing = prompt_listing(&lab_env, &fx.cwd, Some(fx.root()), &fx.control(), false).expect("a listing");
         assert!(listing.contains("<name>lab-skill</name>"), "{listing}");
 
         // Injection on: Node's extension empties the listing and injects the matching skill instead.
         let env = fx.with_injection();
-        assert_eq!(prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control()), None);
+        assert_eq!(
+            prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control(), false),
+            None
+        );
         // No package root, no skills: the shipped folders are the only ones.
-        assert_eq!(prompt_listing(&env, &fx.cwd, None, &fx.control()), None);
-        assert_eq!(prompt_listing(&fx.env(Vec::new()), &fx.cwd, None, &fx.control()), None);
+        assert_eq!(prompt_listing(&env, &fx.cwd, None, &fx.control(), false), None);
+        assert_eq!(
+            prompt_listing(&fx.env(Vec::new()), &fx.cwd, None, &fx.control(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_headless_run_keeps_the_listing_with_injection_on() {
+        let fx = Fixture::new();
+        let env = fx.with_injection();
+        // Headless injects nothing, so the listing is the only way its model learns of the skills.
+        let listing = prompt_listing(&env, &fx.cwd, Some(fx.root()), &fx.control(), true).expect("a listing");
+        assert!(listing.contains("<name>user-skill</name>"), "{listing}");
     }
 
     #[test]

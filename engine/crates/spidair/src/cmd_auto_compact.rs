@@ -283,6 +283,39 @@ pub(crate) fn write_agent_settings(agent_dir: &Path, tokens: Option<u64>, models
     })
 }
 
+/// The size our record in the agent's `settings.json` applies, and the models it wrote an override for. Compaction
+/// reads only that record, so a size in the user settings file alone does nothing.
+fn applied(agent_dir: &Path) -> (Option<u64>, Vec<String>) {
+    let text = std::fs::read_to_string(agent_dir.join("settings.json")).unwrap_or_default();
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let record = &value["compaction"][MARKER];
+    let keys = record["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    (saved_size(&record["tokens"]), keys)
+}
+
+/// `/auto-compact status`: the size that is applied and the models it is applied to (not today's model list: a model
+/// that came later has no override). A saved size that is not applied is said first: the notice is one row, cut at the
+/// screen's width.
+fn status(saved: Option<u64>, agent_dir: &Path, models: &[Model]) -> String {
+    let (tokens, keys) = applied(agent_dir);
+    let covered: Vec<Model> = models
+        .iter()
+        .filter(|m| keys.contains(&model_key(m)))
+        .cloned()
+        .collect();
+    let text = describe(tokens, &covered);
+    match saved {
+        Some(saved) if Some(saved) != tokens => format!(
+            "Saved size {} not applied: run /auto-compact {saved}. {text}",
+            format_tokens(saved)
+        ),
+        _ => text,
+    }
+}
+
 fn notify(ui: &UnboundedSender<UiRequest>, text: impl Into<String>, level: Level) {
     ui.send(UiRequest::Notify {
         text: text.into(),
@@ -300,7 +333,7 @@ pub(crate) fn run(ui: &UnboundedSender<UiRequest>, env: &Env, agent_dir: &Path, 
     let file = user_settings_path(env);
     let next = match action {
         Action::Status => {
-            return notify(ui, describe(saved_tokens(&file), models), Level::Info);
+            return notify(ui, status(saved_tokens(&file), agent_dir, models), Level::Info);
         }
         Action::Off => None,
         Action::Set(t) => Some(t),
@@ -510,6 +543,53 @@ mod tests {
     fn a_compaction_that_is_not_an_object_is_an_error() {
         assert!(apply_settings(&obj(&json!({"compaction": null})), Some(1), &models()).is_err());
         assert!(apply_settings(&obj(&json!({"compaction": "x"})), None, &models()).is_err());
+    }
+
+    /// The notice `/auto-compact <args>` sends.
+    fn notice(env: &Env, agent: &Path, models: &[Model], args: &str) -> String {
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run(&ui, env, agent, models, args);
+        match rx.try_recv() {
+            Ok(UiRequest::Notify { text, .. }) => text,
+            _ => panic!("no notice"),
+        }
+    }
+
+    #[test]
+    fn status_names_only_the_models_the_applied_size_covers() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap_or_else(|e| panic!("{e}"));
+        let user = dir.path().join("user.json");
+        let env = Env::fixed([("SPIDAIR_USER_SETTINGS", user.display().to_string())]);
+        notice(&env, &agent, &models(), "800k");
+        // A model signed in after the size was set has no override: status must not list it.
+        let mut later = models();
+        later.push(model("google", "huge", 2_000_000));
+        assert_eq!(
+            notice(&env, &agent, &later, "status"),
+            "Auto-compacts at 800,000 tokens on: big (window 1,000,000); models with a smaller window use Pi's default."
+        );
+    }
+
+    #[test]
+    fn status_says_when_the_saved_size_is_not_applied() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap_or_else(|e| panic!("{e}"));
+        let user = dir.path().join("user.json");
+        save_tokens(&user, Some(900_000)).unwrap_or_else(|e| panic!("{e}"));
+        let env = Env::fixed([("SPIDAIR_USER_SETTINGS", user.display().to_string())]);
+        assert_eq!(
+            notice(&env, &agent, &models(), "status"),
+            "Saved size 900,000 not applied: run /auto-compact 900000. Auto-compact is off: every model uses Pi's \
+             default threshold."
+        );
+        notice(&env, &agent, &models(), "900000");
+        assert_eq!(
+            notice(&env, &agent, &models(), "status"),
+            "Auto-compacts at 900,000 tokens on: big (window 1,000,000); models with a smaller window use Pi's default."
+        );
     }
 
     #[test]

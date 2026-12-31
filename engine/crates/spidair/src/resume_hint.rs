@@ -31,12 +31,22 @@ pub(crate) fn print_on_exit(session: Option<&SharedSession>) {
         return;
     }
     let process_cwd = std::env::current_dir().ok();
+    let cwd = cd_target(cwd, process_cwd.as_deref());
     let mut out = io::stdout().lock();
     for line in lines(&path, &cwd, process_cwd.as_deref(), cfg!(windows)) {
         // The terminal is restored and the process is leaving: a closed stdout is not worth a report.
         writeln!(out, "{line}").ok();
     }
     out.flush().ok();
+}
+
+/// The folder the resume line goes to: the session's own, or the process's folder when the session's is gone (a session
+/// whose folder is missing opens where it is started, and a `cd` into the missing one would stop the line).
+fn cd_target(session_cwd: PathBuf, process_cwd: Option<&Path>) -> PathBuf {
+    match process_cwd {
+        Some(here) if !session_cwd.is_dir() => here.to_owned(),
+        _ => session_cwd,
+    }
 }
 
 /// The resume line(s) for the session file `path`, recorded in the folder `session_cwd`, when the process is in
@@ -109,10 +119,26 @@ fn plain_in_both(text: &str) -> bool {
 mod tests {
     use std::path::Path;
 
-    use super::lines;
+    use super::{cd_target, lines};
 
     fn one(path: &str, cwd: &str, process: Option<&str>, windows: bool) -> Vec<String> {
         lines(Path::new(path), Path::new(cwd), process.map(Path::new), windows)
+    }
+
+    #[test]
+    fn a_session_whose_folder_is_gone_resumes_from_here_without_a_cd() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let here = dir.path().join("here");
+        let gone = dir.path().join("removed");
+        std::fs::create_dir(&here).unwrap_or_else(|e| panic!("{e}"));
+        let target = cd_target(gone, Some(&here));
+        assert_eq!(
+            lines(Path::new("/s/a.jsonl"), &target, Some(&here), false),
+            ["Resume this session: spidair --session \"/s/a.jsonl\""]
+        );
+        // A folder that is there still gets its `cd`.
+        let there = dir.path().to_owned();
+        assert_eq!(cd_target(there.clone(), Some(&here)), there);
     }
 
     #[test]

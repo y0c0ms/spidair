@@ -459,7 +459,10 @@ fn google_yes_with_a_local_core_but_no_adapter_says_why() {
     let (code, out) = h.run(&opts(Some("google"), true, &["core"], KEEP));
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("core  local core provider: not enabled (the local core adapter was not found)"),
+        out.contains(
+            "core  local core provider: not enabled (the local core adapter was not found; set \
+             SPIDAIR_GEMINI_DIRECT_ADAPTER to its engine-adapter.mjs)"
+        ),
         "{out}"
     );
     assert_eq!(out.lines().count(), 1, "only the core route was chosen: {out}");

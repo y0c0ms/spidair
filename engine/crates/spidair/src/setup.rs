@@ -800,7 +800,7 @@ pub(crate) fn build_with(
     links: Links,
 ) -> Result<Built> {
     let web = web_tools(config.dir().path(), |k| env.get(k));
-    let mut session = open_session(args, config, cwd)?;
+    let session = open_session(args, config, cwd)?;
     spidair_types::startup_mark("session_open");
     let todo = todo_tool(session.as_ref())?;
     spidair_types::startup_mark("todo_state");
@@ -840,11 +840,6 @@ pub(crate) fn build_with(
     }
     let session_id = session.as_ref().map_or_else(ids::new_session_id, |s| s.id().to_owned());
     let mut extra = extra;
-    // Nobody chose the model of a start without credentials: a resume must not find it.
-    if let Some(s) = session.as_mut().filter(|_| connected) {
-        record_settings(s, resumed.as_ref(), &resolved, chosen)?;
-    }
-    spidair_types::startup_mark("settings");
     let session = session.map(|s| Arc::new(Mutex::new(s)));
     extra.extend(inbox::tools(session.as_ref()));
     // The recall tool reads the session the conversation is in now: a switch in the process moves it too.
@@ -1028,6 +1023,12 @@ pub(crate) fn build_with(
         register_job_and_restore(registry, &agent, session.as_ref(), config.dir().path())?;
     }
     spidair_types::startup_mark("job_restore");
+    // Nobody chose the model of a start without credentials: a resume must not find it. Recorded after every step that
+    // can still refuse the start (the tools, the provider), so a refused start leaves the resumed session as it was.
+    if let Some(shared) = session.as_ref().filter(|_| connected) {
+        record_settings(&mut lock(shared), resumed.as_ref(), &resolved, chosen)?;
+    }
+    spidair_types::startup_mark("settings");
     if let Some(ctx) = resumed {
         // The request effort the resumed conversation's last request sent: its cached prefix holds on the next request.
         agent.replace_messages(ctx.messages);
@@ -1154,6 +1155,7 @@ impl BasePrompt {
             cwd,
             skills::current_root(&self.env).as_deref(),
             &self.control,
+            self.headless,
         );
         let mut sections = prompt_sections(&names, cwd, &context, &today, self.headless, listing);
         if let Some(swarm) = &self.swarm {
@@ -1171,6 +1173,8 @@ impl BasePrompt {
 
 #[cfg(test)]
 mod google_tests;
+#[cfg(test)]
+mod record_tests;
 
 #[cfg(test)]
 mod tests {

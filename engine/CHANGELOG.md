@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-30
+- start/browser/commands: the "behind main" notice works with squashed merges; a browser lock left by a killed Chromium no longer blocks the browser, an old BrowserMCP build is named once instead of being restarted on every call, and a busy daemon is not killed; `/auto-compact status` says when the saved size is not applied; a refused start no longer writes its model into the resumed session; headless runs with skill injection keep the skills list; the exit hint works when the session's folder is gone; the Google import says how to enable the local core (engine/fix-m-startup)
 - boot: a late kitty graphics reply is no longer typed into the prompt or taken for panel keys, the kitty probe runs inside tmux and screen, and the sheet strip no longer blinks out in quadrant glyphs (engine/fix-m-ext)
 - agent/anim: failed overflow compaction no longer disables recovery for the next prompt, a non-UTF-8 env variable no longer panics usage/welcome, and private/colon SGR sequences render correctly (engine/fix-m-agent)
 - verify: auto-verify is off in every mode (print and the headless profile too) unless `autoVerify.enabled` is set in settings.json, and when on its test command passes the same checks as a bash call of the agent (plan mode, role, command guard, approval question); a refused or declined run runs nothing and does not move the effort ladder (engine/secb-verify)

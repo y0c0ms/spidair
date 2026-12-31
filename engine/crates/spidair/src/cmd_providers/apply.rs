@@ -259,9 +259,14 @@ fn node_command() -> std::ffi::OsString {
         .unwrap_or_else(|| "node".into())
 }
 
+/// Why the core route cannot be enabled without the adapter, and the variable that points at one: an installed
+/// binary has no checkout beside it to find it in.
+const ADAPTER_MISSING: &str =
+    "the local core adapter was not found; set SPIDAIR_GEMINI_DIRECT_ADAPTER to its engine-adapter.mjs";
+
 fn apply_core() -> CoreResult {
     let Some(adapter) = adapter_path().filter(|p| p.is_file()) else {
-        return CoreResult::Unavailable("the local core adapter was not found".into());
+        return CoreResult::Unavailable(ADAPTER_MISSING.into());
     };
     run_adapter(&node_command(), &adapter)
 }

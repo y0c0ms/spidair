@@ -319,7 +319,8 @@ mod tests {
         let fx = Fixture::new();
         let env = fx.env().clone();
         let control = fx.host.control.clone();
-        let listed = |control: &Control| skills::prompt_listing(&env, &fx.cwd, fx.root(), control).unwrap_or_default();
+        let listed =
+            |control: &Control| skills::prompt_listing(&env, &fx.cwd, fx.root(), control, false).unwrap_or_default();
         let before = listed(&control);
         assert!(before.contains("<name>pdf</name>"), "the listing starts with pdf");
 

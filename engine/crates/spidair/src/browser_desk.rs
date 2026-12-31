@@ -232,7 +232,7 @@ mod display_tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
-    use crate::browser_host::fakes::{FakeProbe, FakeSpawner, write_daemon_file};
+    use crate::browser_host::fakes::{FakeProbe, FakeSpawner, browser_on, write_daemon_file};
     use crate::browser_host::{BrowserHost, HostConfig, test_config};
 
     struct Fixture {
@@ -425,7 +425,9 @@ mod display_tests {
         };
         std::fs::create_dir_all(&f.config.profile).unwrap();
         let lock = f.config.profile.join("SingletonLock");
-        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), lock).unwrap();
+        // The first spidair's Chromium, as the lock names it.
+        let mut browser = browser_on(&f.config.profile);
+        std::os::unix::fs::symlink(format!("host-{}", browser.id()), lock).unwrap();
         let (mut second, spawner, mut ui) = host(f.config.clone(), f.dir.path());
         assert!(!second.open().await.unwrap().chromium_started);
         assert!(!spawner.spawned_programs().contains(&PathBuf::from("/usr/bin/env")));
@@ -439,6 +441,8 @@ mod display_tests {
         assert!(matches!(told(&mut ui)[..], [BrowserRequest::Desk(_)]), "shown again");
         second.stop().await;
         assert!(desk.is_alive(), "it is the first one's");
+        browser.kill().ok();
+        browser.wait().ok();
     }
 
     #[tokio::test]
@@ -446,7 +450,9 @@ mod display_tests {
         let Some(f) = fixture() else { return };
         std::fs::create_dir_all(&f.config.profile).unwrap();
         let lock = f.config.profile.join("SingletonLock");
-        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), lock).unwrap();
+        // The first spidair's Chromium, as the lock names it.
+        let mut browser = browser_on(&f.config.profile);
+        std::os::unix::fs::symlink(format!("host-{}", browser.id()), lock).unwrap();
         let (host, _spawner, _ui) = host(f.config.clone(), f.dir.path());
         let (tx, mut said) = unbounded_channel();
         crate::browser_tool::close_for_user(Some(Arc::new(tokio::sync::Mutex::new(host))), tx);
@@ -455,6 +461,8 @@ mod display_tests {
             matches!(&said, Ok(Some(UiRequest::Notice { text })) if text.contains("another spidair")),
             "{said:?}"
         );
+        browser.kill().ok();
+        browser.wait().ok();
     }
 
     #[expect(clippy::mem_forget, reason = "the agent's tools hold the host at an exit")]

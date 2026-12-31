@@ -358,7 +358,9 @@ fn apply_google_runs_the_core_only_when_it_was_found_and_chosen() {
     let done = apply_google(&h.agent, &h.paths, &found, &choice).expect("applied");
     assert_eq!(
         done.core,
-        Some(CoreResult::Unavailable("the local core adapter was not found".into())),
+        Some(CoreResult::Unavailable(
+            "the local core adapter was not found; set SPIDAIR_GEMINI_DIRECT_ADAPTER to its engine-adapter.mjs".into()
+        )),
         "the core is there but no adapter is installed"
     );
     let unchosen = GoogleChoice {

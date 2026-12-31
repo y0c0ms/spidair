@@ -392,10 +392,10 @@ fn auto_compact_saves_the_size_and_writes_the_agent_settings() {
     assert_eq!(settings["compaction"]["spidairAutoCompact"]["tokens"], json!(800_000));
     assert!(settings["compaction"]["spidairAutoCompact"]["models"].is_array());
 
-    // The set command's notice still shows 800,000, so another size is saved: only `status` can show this one.
+    // Another size is saved but not applied: only `status` can show it, and it says that compaction still uses 800,000.
     std::fs::write(&user_file, r#"{"auto-compact":{"tokens":700000}}"#).unwrap();
     term.type_line("/auto-compact status");
-    term.wait_for("Auto-compacts at 700,000 tokens");
+    term.wait_for("Saved size 700,000 not applied");
     term.type_line("/auto-compact lots");
     term.wait_for("\"lots\" is not a size");
     term.type_line("/auto-compact off");
