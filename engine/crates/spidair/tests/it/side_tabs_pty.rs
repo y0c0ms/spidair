@@ -27,7 +27,7 @@ use crate::side_focus_pty::{divider, ruler};
 /// on in these sessions) is the eighth.
 const TABS: [(ViewIcon, &str); 8] = [
     (ViewIcon::Agents, "Agents"),
-    (ViewIcon::Diagram, "Diagrams"),
+    (ViewIcon::Diagram, "Canvas"),
     (ViewIcon::Files, "Files"),
     (ViewIcon::Git, "Git"),
     (ViewIcon::Todo, "Todo"),

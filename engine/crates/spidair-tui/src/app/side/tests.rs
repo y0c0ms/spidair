@@ -19,6 +19,7 @@ use crate::panel::image::{Caps, ImageMode};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::board::{BoardView, CHANGES_DIR};
 use crate::panel::side::diagrams::{DiagramsView, Shown};
+use crate::panel::side::document::{DocCall, DocRequest, Read};
 use crate::panel::side::{RenderCtx, SideView, ViewIcon};
 use crate::panel::zoom;
 use crate::theme::Theme;
@@ -143,13 +144,121 @@ fn a_saved_tab_that_no_view_has_is_not_shown() {
     assert_eq!(app.side.current_id(), Some("agents"));
 }
 
-/// A view the PDF pack's stand-in: hosted by the Diagrams tab, it opens `.pdf` files, keeps a page that `j` moves, and
+/// A view the PDF pack's stand-in: hosted by the Canvas tab, it opens `.pdf` files, keeps a page that `j` moves, and
 /// records the image mode and capabilities it is given.
 struct PdfLike {
     got: std::sync::Arc<std::sync::Mutex<Option<(ImageMode, Caps)>>>,
     page: u32,
     zoom: usize,
     file: Option<String>,
+}
+
+/// A view that opens `.pdf` files and answers the agent's calls with the name of the file it was asked to open.
+struct AnswersCalls;
+
+impl SideView for AnswersCalls {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn host(&self) -> Option<&'static str> {
+        Some("diagrams")
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn accepts(&self, path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|e| e == "pdf")
+    }
+    fn agent_call(&mut self, call: DocCall) -> Option<DocCall> {
+        let shown = if call.request.open.is_some() { "opened" } else { "read" };
+        call.answer(shown);
+        None
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// The agent's `document` call reaches the view that shows documents, and its tab comes to the front only for a call that
+/// shows something; what cannot be shown is said, and changes nothing.
+#[test]
+fn a_document_call_is_answered_by_its_view_or_says_why_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pdf, text) = (dir.path().join("a.pdf"), dir.path().join("a.txt"));
+    std::fs::write(&pdf, "%PDF").unwrap();
+    std::fs::write(&text, "x").unwrap();
+    let call = |app: &mut App, request: DocRequest| {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    let open = |path: &std::path::Path| DocRequest {
+        open: Some(path.to_path_buf()),
+        ..DocRequest::default()
+    };
+    let read = DocRequest {
+        read: Some(Read::Screen),
+        ..DocRequest::default()
+    };
+
+    let mut app = App::new(Theme::default());
+    assert!(call(&mut app, read.clone()).starts_with("no tab shows documents here"));
+    assert!(call(&mut app, open(&pdf)).contains("`spidair ext install pdf`"));
+
+    app.side.register(Box::new(AnswersCalls));
+    assert_eq!(call(&mut app, open(&text)), "only PDF files open in the tab for now");
+    assert_eq!(call(&mut app, read), "read");
+    assert_eq!(app.side.current_id(), Some("agents"), "reading leaves the tab in front");
+    assert_eq!(call(&mut app, open(&pdf)), "opened");
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+    assert!(!app.side.focused(), "the keys stay in the prompt");
+}
+
+/// Keys that were for another tab must not become the document's: the prompt takes them, and a field he types in keeps them.
+#[test]
+fn a_document_call_never_hands_his_keys_to_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("a.pdf");
+    std::fs::write(&pdf, "%PDF").unwrap();
+    let call = |app: &mut App| {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let request = DocRequest {
+            open: Some(pdf.clone()),
+            ..DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(AnswersCalls));
+    app.select_view("files");
+    app.side.set_focused(true);
+    assert_eq!(call(&mut app), "opened");
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+    assert!(!app.side.focused());
+    // Keys he gave to the document stay there.
+    app.side.set_focused(true);
+    assert_eq!(call(&mut app), "opened");
+    assert!(app.side.focused());
+
+    app.select_view("files");
+    app.side.set_focused(true);
+    app.side.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    assert!(app.side.modal(), "the search field has the keys");
+    let answer = call(&mut app);
+    assert!(
+        answer.contains("not in front: the operator types in the Files tab"),
+        "{answer}"
+    );
+    assert_eq!(app.side.current_id(), Some("files"));
+    assert!(app.side.modal() && app.side.is_unseen("diagrams"));
 }
 
 impl SideView for PdfLike {
@@ -241,7 +350,7 @@ fn a_file_opened_in_an_extension_tab_gets_the_terminals_image_caps() {
     assert_eq!(
         app.side.current_id(),
         Some("diagrams"),
-        "the PDF is shown in the Diagrams tab"
+        "the PDF is shown in the Canvas tab"
     );
 }
 
@@ -429,7 +538,7 @@ fn a_saved_pdf_tab_opens_diagrams() {
     assert_eq!(app.side.current_id(), Some("diagrams"));
 }
 
-/// A flowchart that renders, as a finished answer's fence opens it in the Diagrams tab.
+/// A flowchart that renders, as a finished answer's fence opens it in the Canvas tab.
 const ZOOM_FLOW: &str =
     "```mermaid\nflowchart TD\n  A[Start] --> B{Choose}\n  B -->|yes| C[Left]\n  B -->|no| D[Right]\n```\n";
 
@@ -444,12 +553,12 @@ fn draw_screen(app: &mut App) -> String {
         .join("\n")
 }
 
-/// The Diagrams tab's header meta (`1/1 · 100%`).
+/// The Canvas tab's header meta (`1/1 · 100%`).
 fn diagrams_meta(app: &App) -> String {
     app.side.view::<DiagramsView>().expect("the diagrams view").meta()
 }
 
-/// An app with one flowchart open in the Diagrams tab, the tab shown and the column focused (`focused`), drawn once.
+/// An app with one flowchart open in the Canvas tab, the tab shown and the column focused (`focused`), drawn once.
 fn zoom_app(focused: bool) -> App {
     let mut app = App::new(Theme::default());
     app.side
@@ -522,7 +631,7 @@ fn the_zoom_keys_do_nothing_on_another_tab() {
         .expect("the diagrams view")
         .viewer()
         .zoom_step();
-    assert_eq!(zoom, zoom::DEFAULT_STEP, "the Diagrams zoom did not change");
+    assert_eq!(zoom, zoom::DEFAULT_STEP, "the Canvas zoom did not change");
 }
 
 /// A half-block colour terminal without graphics.
@@ -568,7 +677,7 @@ fn image_rows(screen: &str) -> usize {
     screen.lines().filter(|l| l.contains('\u{2580}')).count()
 }
 
-/// An app at the default column width with a focused Diagrams tab showing one `64 x 32` striped image.
+/// An app at the default column width with a focused Canvas tab showing one `64 x 32` striped image.
 fn image_app() -> App {
     let settings = PanelSettings {
         images: ImageMode::On,

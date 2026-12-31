@@ -227,6 +227,8 @@ fn a_highlight_of_a_quote_that_is_twice_on_the_page_stays_on_its_line() {
         lines: vec![2],
         quote: "Results".into(),
         note: None,
+        by: None,
+        color: None,
     }];
     view.lines_done(
         0,

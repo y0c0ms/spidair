@@ -1343,6 +1343,7 @@ dependencies = [
  "spidair-tui",
  "spidair-types",
  "tempfile",
+ "tokio",
  "unicode-width",
 ]
 

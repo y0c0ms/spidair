@@ -83,6 +83,7 @@ mod cmd_update;
 mod cmd_usage;
 mod compact_headless;
 mod compact_host;
+mod document_tool;
 mod edit_baseline;
 #[expect(
     clippy::print_stderr,

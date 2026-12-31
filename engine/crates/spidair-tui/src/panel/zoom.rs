@@ -1,7 +1,7 @@
-//! The zoom levels of the Diagrams tab's items: one step table for every kind of item it shows (a diagram, an image, the
+//! The zoom levels of the Canvas tab's items: one step table for every kind of item it shows (a diagram, an image, the
 //! PDF). A level is an index into [`STEPS`]; the tab header shows it as a percentage (`150%`).
 //!
-//! The keys are the same for all of them, while the Diagrams tab has the keys: `ctrl+=`/`ctrl++`/`+` zoom in, `ctrl+-`/`-`
+//! The keys are the same for all of them, while the Canvas tab has the keys: `ctrl+=`/`ctrl++`/`+` zoom in, `ctrl+-`/`-`
 //! zoom out, `ctrl+0` resets to 100 %. Ctrl+wheel up and down zoom the same way. See [`ZoomChange`].
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};

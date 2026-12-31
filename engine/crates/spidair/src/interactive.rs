@@ -205,6 +205,8 @@ pub(crate) async fn run(
     tools.push(Arc::new(crate::restart::RestartTool::new(Arc::clone(&restart))));
     // The `open_view` tool of the lazy `ui-navigation` bundle (VM-66): the side panel shows the view it names.
     tools.push(Arc::new(crate::navigation_tool::OpenViewTool::new(ui_tx.clone())));
+    // The `document` tool (pdf-agent): dormant and unlisted (`setup::UNLISTED_TOOLS`), so no declaration changes for it.
+    tools.push(Arc::new(crate::document_tool::DocumentTool::new(ui_tx.clone())));
     // The questionnaire tool: this process has a terminal to ask on, so the top level always offers it (`--tools`
     // still filters it).
     let (ask_tx, ask_rx) = unbounded_channel();

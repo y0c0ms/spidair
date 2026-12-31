@@ -364,12 +364,16 @@ impl App {
                 by_operator,
                 reply,
             } => {
-                let answer = self.open_view_named(&name);
-                if by_operator {
+                let answer = if by_operator {
+                    let answer = self.open_view_named(&name);
                     self.side.ask();
-                }
+                    answer
+                } else {
+                    self.agent_opens_view(&name)
+                };
                 let _ = reply.send(answer);
             }
+            UiRequest::Document(call) => self.document_call(call),
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.
             widget @ (UiRequest::SetWidget { .. }
             | UiRequest::SetRuns(_)

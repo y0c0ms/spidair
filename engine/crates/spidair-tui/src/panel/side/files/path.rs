@@ -4,17 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 
 use super::folders::There;
 use super::{FilesView, Focus};
 use crate::panel::changes_local;
-use crate::panel::files::render::home_dir;
+use crate::panel::files::render::{Edit, home_dir};
 use crate::panel::side::ViewRequest;
 use crate::text::slice_or_empty;
-
-/// The most characters a paste puts in the path field.
-const PATH_PASTE: usize = 4096;
 
 impl FilesView {
     /// A key in the path field: typing, moving, completing, going.
@@ -23,22 +20,8 @@ impl FilesView {
             KeyCode::Esc => self.focus = Focus::None,
             KeyCode::Enter => return self.jump(),
             KeyCode::Tab => self.complete(),
-            KeyCode::Backspace => {
-                self.edit.backspace();
-            }
-            KeyCode::Delete => {
-                self.edit.delete();
-            }
-            KeyCode::Left => {
-                self.edit.left();
-            }
-            KeyCode::Right => {
-                self.edit.right();
-            }
-            KeyCode::Home => self.edit.at = 0,
-            KeyCode::End => self.edit.at = self.edit.text.len(),
-            KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => self.edit.insert(c),
-            _ => return false,
+            _ if !self.edit.key(key) => return false,
+            _ => {}
         }
         self.error = None;
         true
@@ -92,7 +75,7 @@ impl FilesView {
         // A folder that does not answer completes nothing: the read would hold the keys. One that has not answered yet (a
         // network drive, a busy machine) completes when it does.
         match self.folders.look(&folder) {
-            There::Yes => self.fill_from(&folder),
+            There::Yes => fill_from(&mut self.edit, &folder),
             There::Asked => self.tab_waits = Some((self.edit.text.clone(), self.edit.at)),
             There::No | There::Silent => {}
         }
@@ -118,7 +101,7 @@ impl FilesView {
             return false;
         }
         let before = self.edit.text.clone();
-        self.fill_from(&folder);
+        fill_from(&mut self.edit, &folder);
         before != self.edit.text
     }
 
@@ -137,36 +120,6 @@ impl FilesView {
         }
     }
 
-    /// Completes the name under the cursor against the names in `folder`.
-    fn fill_from(&mut self, folder: &Path) {
-        let head = slice_or_empty(&self.edit.text, ..self.edit.at);
-        let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
-        let Some(segment) = head.get(cut..) else { return };
-        if segment.is_empty() {
-            return;
-        }
-        let Ok(reader) = std::fs::read_dir(folder) else { return };
-        let names: Vec<String> = reader
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        let Some(fill) = completion(segment, &names) else {
-            return;
-        };
-        let mut fill = fill.to_owned();
-        let only = names.iter().filter(|name| name.starts_with(&fill)).count() == 1;
-        if only && folder.join(&fill).is_dir() {
-            fill.push('/');
-        }
-        let typed = segment.chars().count();
-        for _ in 0..typed {
-            self.edit.backspace();
-        }
-        for c in fill.chars() {
-            self.edit.insert(c);
-        }
-    }
-
     /// Pasted text in the path field: it goes in at the cursor, without control characters, and a line end at its end is
     /// the `Enter` that goes to the path (see [`FilesView::paste_search`]). False for an empty paste.
     pub(super) fn paste_path(&mut self, text: &str) -> bool {
@@ -174,15 +127,42 @@ impl FilesView {
         if text.is_empty() {
             return false;
         }
-        // No path is longer than the system takes: the rest of a paste by mistake is left out.
-        for c in body.chars().filter(|c| !c.is_control()).take(PATH_PASTE) {
-            self.edit.insert(c);
-        }
+        self.edit.paste(body);
         self.error = None;
         if body.len() < text.len() {
             self.jump();
         }
         true
+    }
+}
+
+/// Completes the name under the cursor of `edit` against the names in `folder`.
+pub(crate) fn fill_from(edit: &mut Edit, folder: &Path) {
+    let head = slice_or_empty(&edit.text, ..edit.at);
+    let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
+    let Some(segment) = head.get(cut..) else { return };
+    if segment.is_empty() {
+        return;
+    }
+    let Ok(reader) = std::fs::read_dir(folder) else { return };
+    let names: Vec<String> = reader
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let Some(fill) = completion(segment, &names) else {
+        return;
+    };
+    let mut fill = fill.to_owned();
+    let only = names.iter().filter(|name| name.starts_with(&fill)).count() == 1;
+    if only && folder.join(&fill).is_dir() {
+        fill.push('/');
+    }
+    let typed = segment.chars().count();
+    for _ in 0..typed {
+        edit.backspace();
+    }
+    for c in fill.chars() {
+        edit.insert(c);
     }
 }
 

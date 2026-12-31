@@ -373,6 +373,9 @@ pub enum UiRequest {
         /// The answer: what was opened, or the names of the views when the name is unknown.
         reply: oneshot::Sender<String>,
     },
+    /// The `document` tool (pdf-agent): a call for the view that shows documents. The app opens and shows the tab without
+    /// taking the keys; the view answers the call.
+    Document(crate::panel::side::document::DocCall),
     /// `ui.select(title, items)`: the index of the chosen item.
     Select {
         /// Title line.

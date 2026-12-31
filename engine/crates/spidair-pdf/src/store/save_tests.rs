@@ -239,7 +239,11 @@ fn a_name_written_back_as_utf16_is_still_this_programs() {
 #[test]
 fn the_notes_of_a_page_are_below_each_other_and_only_written_ones_are_counted() {
     let (dir, path) = saved(&[]);
-    let note = |page: u32| AnnotNote { page, text: "n".into() };
+    let note = |page: u32| AnnotNote {
+        page,
+        text: "n".into(),
+        author: None,
+    };
     let out = dir.path().join("copy.pdf");
     assert_eq!(save(&path, &out, &[], &[note(0), note(1), note(0)], None), Ok(2));
     let doc = Document::load(&out).expect("reads");
@@ -270,4 +274,31 @@ fn a_copy_of_a_private_pdf_is_private() {
     let out = dir.path().join("copy.pdf");
     save(&path, &out, &[square("a", 0, 100.0)], &[], None).expect("saved");
     assert_eq!(fs::metadata(&out).expect("there").permissions().mode() & 0o777, 0o600);
+}
+
+/// The agent's highlights go into the copy as notes with their author (pdf-agent); the operator's have none, as before.
+#[test]
+fn a_note_of_the_agent_names_its_author_in_the_copy() {
+    let (dir, path) = saved(&[]);
+    let note = |author: Option<&str>| AnnotNote {
+        page: 0,
+        text: "n".into(),
+        author: author.map(str::to_owned),
+    };
+    let out = dir.path().join("copy.pdf");
+    assert_eq!(
+        save(&path, &out, &[], &[note(Some("spidair agent")), note(None)], None),
+        Ok(2)
+    );
+    let doc = Document::load(&out).expect("reads");
+    let authors: Vec<Option<String>> = entries(&doc, 1)
+        .iter()
+        .map(|e| {
+            annotation(&doc, e)
+                .get(b"T")
+                .ok()
+                .and_then(|t| decode_text_string(t).ok())
+        })
+        .collect();
+    assert_eq!(authors, [Some("spidair agent".to_owned()), None]);
 }

@@ -11,6 +11,9 @@
 //! Send page attaches the page to the prompt as a PNG; Page text puts the page's text in the prompt; Open hands the file
 //! to the system viewer. What is drawn on the pages is in [`marking`].
 
+mod agent;
+#[cfg(test)]
+mod agent_tests;
 mod marking;
 #[cfg(test)]
 mod marking_tests;
@@ -19,7 +22,7 @@ mod review_tests;
 mod saving;
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -169,8 +172,20 @@ pub struct PdfView {
     layout: Option<Layout>,
     /// The page the viewport's first row is on, for the header.
     current_page: usize,
-    /// A page to go to at the next render (`g`).
+    /// A page to go to at the next render (`g`, the agent).
     goto: Option<usize>,
+    /// The point on that page, from its top, the render brings near the top of the view (the agent's text; 0 for `g`).
+    goto_y: f32,
+    /// The agent's calls, the first of which waits for the helper (the page sizes, the text of pages, a copy).
+    calls: VecDeque<agent::Waiting>,
+    /// The text the agent found last and its line, so the same text again goes to its next place.
+    found: Option<agent::Found>,
+    /// The file the agent's last answer named.
+    agent_saw: Option<PathBuf>,
+    /// The name of the copy the helper is writing.
+    copying: Option<String>,
+    /// What came of the last copy.
+    copied: Option<String>,
     /// The digits typed for `g`.
     count: String,
     /// The pictures of the pages near the viewport.
@@ -283,6 +298,12 @@ impl PdfView {
             layout: None,
             current_page: 0,
             goto: None,
+            goto_y: 0.0,
+            calls: VecDeque::new(),
+            found: None,
+            agent_saw: None,
+            copying: None,
+            copied: None,
             count: String::new(),
             pictures: Pages::default(),
             overlay: Overlay::default(),
@@ -414,6 +435,7 @@ impl PdfView {
         self.typing = None;
         self.confirm_signed = None;
         self.saving = None;
+        self.copying = None;
         self.live_rev += 1;
         let Some(helper) = helper_path() else {
             // What to do comes first: the line is cut at the column's end. An update made by 0.2.11 leaves the helper out.
@@ -552,15 +574,22 @@ impl PdfView {
 
     /// The export's reply: its count is the notice, a failure is the error.
     fn export_done(&mut self, reply: Result<Reply, String>) {
-        match reply {
+        let name = self.copying.take().unwrap_or_default();
+        let failed = match reply {
             Ok(Reply {
                 ok: true,
                 text: Some(count),
                 ..
-            }) => self.notice = Some(format!("{count} marks and notes in {}", self.copy_name())),
-            Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the export failed".into())),
-            Err(e) => self.error = Some(e),
-        }
+            }) => {
+                self.notice = Some(format!("{count} marks and notes in {name}"));
+                self.copied.clone_from(&self.notice);
+                return;
+            }
+            Ok(reply) => reply.error.unwrap_or_else(|| "the export failed".into()),
+            Err(e) => e,
+        };
+        self.copied = Some(format!("no copy: {failed}"));
+        self.error = Some(failed);
     }
 
     /// Hands a rendered page to the pictures: it is shown when it is decoded, in the place of the one before it.
@@ -620,6 +649,7 @@ impl PdfView {
     fn take_goto(&mut self) {
         let page = self.count.parse::<usize>().ok().filter(|p| *p >= 1).unwrap_or(1);
         self.count.clear();
+        self.goto_y = 0.0;
         self.goto = Some(page.saturating_sub(1).min(self.pages.len().saturating_sub(1)));
     }
 
@@ -698,7 +728,7 @@ impl PdfView {
         if let Some(page) = self.goto.take()
             && let Some(slot) = fresh.slots.get(page)
         {
-            top = slot.top;
+            top = slot.top + self.goto_rows(page, &fresh);
         }
         let height = u32::from(Self::page_area(area).height);
         self.top = fresh.clamp_top(top, height);
@@ -911,9 +941,18 @@ impl PdfView {
             rows: layout.slots[page].rows,
             cell: layout.cell,
         };
+        if self.highlights.iter().any(|h| h.page == page) {
+            self.request_lines(page);
+        }
         let marks = self.page_marks(page);
         self.overlay.set(page, Level::Marks, place, marks_revision(&marks), || {
-            marks.iter().filter_map(|bbox| paint::mark(*bbox)).collect()
+            marks
+                .iter()
+                .flat_map(|&(bbox, colour, agent)| {
+                    let line = agent.then(|| paint::underline(bbox, colour)).flatten();
+                    paint::mark_in(bbox, colour).into_iter().chain(line)
+                })
+                .collect()
         });
         let still = self.still_rev();
         if !self.overlay.has(page, Level::Ink, place, still) {
@@ -1035,19 +1074,35 @@ impl PdfView {
             lines,
             quote,
             note: None,
+            by: None,
+            color: None,
         })
     }
 
-    /// The boxes of the selected lines on `page`, which the page's render lays the highlight over.
-    fn page_marks(&self, page: usize) -> Vec<[f32; 4]> {
-        let Some((selected, lines)) = self.selection() else {
-            return Vec::new();
-        };
-        if selected != page {
-            return Vec::new();
-        }
+    /// The boxes of the kept highlights and of the selected lines on `page`, each with its colour and whether the agent
+    /// made it: the sheet over the page's picture draws them.
+    fn page_marks(&self, page: usize) -> Vec<([f32; 4], [u8; 3], bool)> {
         let boxes = self.boxes.get(&page).map_or(&[][..], Vec::as_slice);
-        lines.iter().filter_map(|&line| boxes.get(line).copied()).collect()
+        let kept = self.highlights.iter().filter(|h| h.page == page);
+        let mut marks: Vec<_> = kept
+            .flat_map(|h| {
+                let look = (h.colour(), h.by_agent());
+                h.lines
+                    .iter()
+                    .filter_map(move |&line| boxes.get(line).map(|&b| (b, look.0, look.1)))
+            })
+            .collect();
+        if let Some((selected, lines)) = self.selection()
+            && selected == page
+        {
+            let yellow = highlight::OPERATOR_COLOUR;
+            marks.extend(
+                lines
+                    .iter()
+                    .filter_map(|&line| boxes.get(line).map(|&b| (b, yellow, false))),
+            );
+        }
+        marks
     }
 
     /// A drag of a mouse selection to the cell `column`, `row`: the lines whose boxes the rectangle from `start` to that
@@ -1450,6 +1505,8 @@ impl PdfView {
         self.path = Some(path.to_path_buf());
         self.pages = vec![PageSize { w: 612.0, h: 792.0 }; pages];
         self.test_picture = Some(picture);
+        // A file that is there is as it was read: the live reload would read it again with no helper.
+        self.stamp = fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
     }
 
     /// Gives `page` its text lines and their boxes, as a helper's reply would (no helper runs in the app-level tests).
@@ -1508,9 +1565,13 @@ fn box_meets(bbox: [f32; 4], a: [f32; 2], b: [f32; 2]) -> bool {
 }
 
 /// A number that changes when the highlighted boxes change.
-fn marks_revision(marks: &[[f32; 4]]) -> u64 {
-    marks.iter().flatten().fold(marks.len() as u64, |hash, v| {
-        hash.wrapping_mul(31).wrapping_add(u64::from(v.to_bits()))
+fn marks_revision(marks: &[([f32; 4], [u8; 3], bool)]) -> u64 {
+    marks.iter().fold(marks.len() as u64, |hash, (bbox, colour, agent)| {
+        let parts = bbox.iter().map(|v| u64::from(v.to_bits()));
+        let look = colour.iter().map(|&c| u64::from(c)).chain([u64::from(*agent)]);
+        parts
+            .chain(look)
+            .fold(hash, |hash, v| hash.wrapping_mul(31).wrapping_add(v))
     })
 }
 
@@ -1565,6 +1626,14 @@ impl SideView for PdfView {
 
     fn open_file(&mut self, path: &Path) {
         self.open_path(path);
+    }
+
+    fn agent_call(
+        &mut self,
+        call: spidair_tui::panel::side::document::DocCall,
+    ) -> Option<spidair_tui::panel::side::document::DocCall> {
+        self.take_call(call);
+        None
     }
 
     fn set_image_caps(&mut self, mode: ImageMode, caps: Caps) {
@@ -1627,6 +1696,9 @@ impl SideView for PdfView {
             self.finish(done);
             changed = true;
         }
+        if changed {
+            self.serve_calls();
+        }
         // A click on another tab does not take the focus from the view: what was typed is kept all the same.
         if !shown {
             self.keep_typed();
@@ -1639,7 +1711,9 @@ impl SideView for PdfView {
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
         // A reply the helper has not sent is polled for too: nothing else wakes the screen for it.
         let busy = self.worker.as_ref().is_some_and(Worker::busy);
-        let decoding = (shown && (self.decoding() || busy)).then(|| now + REDRAW);
+        // An agent's call waits for the helper whether the tab is shown or not.
+        let waits = busy && !self.calls.is_empty();
+        let decoding = ((shown && (self.decoding() || busy)) || waits).then(|| now + REDRAW);
         let freed = (!shown && !self.pictures.is_empty())
             .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
         [decoding, freed].into_iter().flatten().min()
@@ -2270,6 +2344,8 @@ mod highlight_tests {
             lines: vec![0],
             quote: "Energy per request falls with batching".into(),
             note: None,
+            by: None,
+            color: None,
         });
         view.generation = 3;
         view.finish(Done {
