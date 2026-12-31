@@ -97,15 +97,23 @@ impl McpLoginTool {
             input: ctx.updates.input_pending(),
         };
         let (signed, tools) = sign_in_and_load(&self.agent_dir, bundle, &self.ui, interrupt).await?;
-        let names: Vec<String> = tools.iter().map(|t| t.definition().name).collect();
-        if let Some(registry) = self.registry.get() {
-            load_tools(registry, server, tools, &names);
-        }
+        let (loaded, left_out) = match self.registry.get() {
+            Some(registry) => load_tools(registry, server, tools),
+            None => (Vec::new(), names_of(&tools)),
+        };
+        let rest = if left_out.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Not loaded, another tool has the name or it cannot run here: {}.",
+                left_out.join(", ")
+            )
+        };
         let text = format!(
-            "{signed}. Its tools are loaded in this session: {}.",
-            list_or_none(&names)
+            "{signed}. Its tools are loaded in this session: {}.{rest}",
+            list_or_none(&loaded)
         );
-        Ok((text, names))
+        Ok((text, loaded))
     }
 
     /// Asks the user; no answer (the UI is gone) is a no.
@@ -120,11 +128,27 @@ impl McpLoginTool {
     }
 }
 
-/// Loads the tools `names` of `server` into the session. By name: some can be known already (the `mcp` bundle has the ones of an
-/// expired sign-in), and the server can have the name of another bundle, so its own is named as its tools are.
-fn load_tools(registry: &Registry, server: &str, tools: Vec<Arc<dyn Tool>>, names: &[String]) {
-    registry.add_bundle(Bundle::new(format!("mcp__{server}"), &[], tools));
+fn names_of(tools: &[Arc<dyn Tool>]) -> Vec<String> {
+    tools.iter().map(|tool| tool.definition().name).collect()
+}
+
+/// Loads the `tools` of `server` into the session; the names that are loaded then, and the ones that are not (the registry
+/// takes no second tool of a name). By name: some can be known already (the `mcp` bundle has the ones of an expired
+/// sign-in), and the server can have the name of another bundle, so its own is named as its tools are.
+fn load_tools(registry: &Registry, server: &str, tools: Vec<Arc<dyn Tool>>) -> (Vec<String>, Vec<String>) {
+    let names = names_of(&tools);
+    // The registry drops a bundle whose id is taken, so a later sign-in of the session gets another one: the server can
+    // have tools by then that the first did not list.
+    let taken = registry.loaded_bundles();
+    let mut id = format!("mcp__{server}");
+    while taken.contains(&id) {
+        id.push_str("__again");
+    }
+    registry.add_bundle(Bundle::new(id.as_str(), &[], tools));
+    registry.restore(&[id.as_str()]);
     registry.restore(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let loaded = registry.loaded_tools();
+    names.into_iter().partition(|name| loaded.contains(name))
 }
 
 fn list_or_none(names: &[impl AsRef<str>]) -> String {
@@ -256,9 +280,34 @@ mod tests {
         let registry = Registry::new(Vec::new(), vec![known, web], None);
         registry.restore(&["mcp__web__one"]);
         let names = ["mcp__web__one", "mcp__web__two", "mcp__web__new"];
-        let tools = names.map(remote).to_vec();
-        load_tools(&registry, "web", tools, &names.map(str::to_owned));
+        let (loaded, left_out) = load_tools(&registry, "web", names.map(remote).to_vec());
+        assert_eq!((loaded.as_slice(), left_out.len()), (&names.map(str::to_owned)[..], 0));
         assert_eq!(registry.loaded_tools(), names);
+
+        // The second and third sign-in of the session: the server lists one tool more each time.
+        for more in ["mcp__web__second", "mcp__web__third"] {
+            let (loaded, left_out) = load_tools(&registry, "web", vec![remote("mcp__web__one"), remote(more)]);
+            assert_eq!(
+                (loaded, left_out.len()),
+                (vec!["mcp__web__one".to_owned(), more.to_owned()], 0)
+            );
+            assert!(
+                registry.loaded_tools().contains(&more.to_owned()),
+                "{more} can be called"
+            );
+        }
+    }
+
+    /// The answer named every tool of the server as loaded, also one that the registry had dropped.
+    #[test]
+    fn a_tool_whose_name_is_taken_is_not_called_loaded() {
+        let remote = |name| Arc::new(Remote(name)) as Arc<dyn Tool>;
+        let registry = Registry::new(vec![remote("read")], Vec::new(), None);
+        let (loaded, left_out) = load_tools(&registry, "web", vec![remote("read"), remote("mcp__web__one")]);
+        assert_eq!(
+            (loaded, left_out),
+            (vec!["mcp__web__one".to_owned()], vec!["read".to_owned()])
+        );
     }
 
     /// The context of a call in the tests: no cancel, no queued message, updates nobody reads.

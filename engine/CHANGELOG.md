@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-30
+- mcp sign-in: a spare, reset or garbled browser connection no longer blocks or ends the sign-in, a second sign-in of a session loads the tools the server has gained, and the answer names only the tools that are really loaded (engine/secb-mcp)
 - boot: a late kitty graphics reply is no longer typed into the prompt or taken for panel keys, the kitty probe runs inside tmux and screen, and the sheet strip no longer blinks out in quadrant glyphs (engine/fix-m-ext)
 - agent/anim: failed overflow compaction no longer disables recovery for the next prompt, a non-UTF-8 env variable no longer panics usage/welcome, and private/colon SGR sequences render correctly (engine/fix-m-agent)
 - subagents: YAML tool lists in agent files are read and block text is refused with a message, external-CLI agent files are not started as children, killing a child ends its own-session commands, a stored zero allocation reads back, a failed worktree run can be revived, and a job printing progress no longer holds its report for ever (engine/fix-m-subagents1)
