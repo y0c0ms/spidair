@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-31
+- deps: code-block colouring uses tree-sitter 0.27.3, the random source getrandom 0.4.3 and the command splitter shlex 2.0.1 (dependabot PRs 26, 28, 29); no change a user sees (engine/ci-red)
+
 ## 2026-12-30
 - release: 0.2.13. Since 0.2.12: `spidair install` sets up an unpacked release without a script, and a first start without a key leads to the sign-in; the welcome screen shows your days, providers and quotas; `!command` runs a command and `@` lists files; reminders have a place in the Todo tab; the Git tab has one button for the next step; Settings can be searched and clicked; on Windows a long paste is there at once and accents, Windows line ends and `/tmp` work; what belongs to a session stays with it after `/new` and `/resume`; the command guard sees more and asks less for nothing; hold F8 to speak a message (Linux) (engine/release-0.2.13)
 - mcp sign-in: a spare, reset or garbled browser connection no longer blocks or ends the sign-in, a second sign-in of a session loads the tools the server has gained, and the answer names only the tools that are really loaded (engine/secb-mcp)

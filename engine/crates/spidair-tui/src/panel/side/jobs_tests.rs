@@ -444,7 +444,20 @@ fn a_run_that_ends_marks_the_tab_once_and_a_run_seen_ended_does_not() {
 fn running_rows_do_not_repeat_the_elapsed_time_but_tick_once_a_second() {
     let t0 = t0();
     let mut view = fixture(t0);
+    // The selected row is a finished one: its files are read once, in a thread, and not again. A read of the running
+    // row's files would land whenever the thread ends, and that would count as a change of the tick.
+    view.job_started("job-read", "true", None, t0);
+    view.job_finished("job-read", false, false, Some(0), t0);
+    view.select_row_id(Some("job-read".to_owned()));
     assert!(!view.tick(t0, true), "not a second yet");
+    let asked = Instant::now();
+    while !view.tick(t0, true) {
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "the selected row's files never landed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(view.tick(t0 + Duration::from_secs(1), true));
     assert!(
         !view.tick(t0 + Duration::from_millis(1500), true),

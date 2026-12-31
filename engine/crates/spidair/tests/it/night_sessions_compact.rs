@@ -24,7 +24,7 @@ use spidair_types::{
     AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, ToolResultMessage, UserMessage,
 };
 
-use crate::interactive_pty::{Harness, MODEL, Term, user_texts};
+use crate::interactive_pty::{Harness, MODEL, POLL, Term, WAIT, user_texts};
 use crate::night_sessions_kill::{Lcg, complete_lines, kill9, request_with, session_files, the_session_file};
 
 /// Prompt and answer pairs appended to the seeded session. Each answer is long enough that the session needs a
@@ -89,6 +89,26 @@ fn turn_after_start_shown(h: &Harness, file: &Path, shown: &str, prompt: &str, a
 }
 
 /// Waits until `file` holds an entry of `kind`; `term`'s screen is in the failure.
+/// Waits until the editor's row shows `text` at its start: the transcript shows a refused prompt too, and a key sent
+/// while only the transcript has it would clear nothing.
+fn wait_in_editor(term: &Term, text: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let screen = term.screen();
+        if screen
+            .lines()
+            .any(|row| row.split('│').any(|cell| cell.trim_start().starts_with(text)))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{text:?} not in the editor within {WAIT:?}:\n{screen}"
+        );
+        thread::sleep(POLL);
+    }
+}
+
 fn wait_for_entry(file: &Path, term: &Term, kind: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !has_entry(file, kind) {
@@ -130,8 +150,9 @@ fn a_session_with_a_refused_prompt_still_compacts_from_the_terminal() {
     term.wait_for("grown reply");
     term.type_line("the refused prompt");
     wait_for_entry(&file, &term, "context_edit");
-    // The refused text is back in the editor: clear it, then compact.
-    term.wait_for("the refused prompt");
+    // The refused text is back in the editor (the chat shows it too, so the editor's own row is waited for): clear it,
+    // then compact.
+    wait_in_editor(&term, "the refused prompt");
     term.send(b"\x15");
     term.type_line("/compact");
     wait_for_entry(&file, &term, COMPACTION);
