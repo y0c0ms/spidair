@@ -1,0 +1,32 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: "t.frame(30, 14)"
+---
+| Reminders                    |
+:aaaaaaaaaatttttttttttttttttttt:
+|▎ + add a reminder            |
+:ATTTTTTTTTTTTTTTTTTTTTTTTTTTTT:
+|    no reminders yet          |
+:ttttmmmmmmmmmmmmmmmmtttttttttt:
+|    press a and type, or ask  |
+:ttttddddddddddddddddddddddddtt:
+|    the agent to add one      |
+:ttttddddddddddddddddddddtttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|─ Agent ──────────────────────|
+:dmmmmmmmdddddddddddddddddddddd:
+|no items                      |
+:mmmmmmmmtttttttttttttttttttttt:
+|the agent keeps its task list |
+:dddddddddddddddddddddddddddddt:
+|here while it works through   |
+:dddddddddddddddddddddddddddttt:
+|several steps                 |
+:dddddddddddddttttttttttttttttt:
+|enter add · ↑↓ move           |
+:dddddddddddddddddddttttttttttt:
