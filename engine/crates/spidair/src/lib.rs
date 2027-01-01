@@ -341,6 +341,7 @@ fn skip_incompatible(extra: Vec<Box<dyn Extension>>, manifests: &[&'static str])
             Scanned { dir, file, loaded }
         })
         .collect();
+    ext_host::set_user_manifests(user.clone());
     let entries = resolve(&builtin_manifests(), &user, &ExtConfig::default(), &host, &[]);
     let mut dropped: Vec<String> = Vec::new();
     for entry in entries {

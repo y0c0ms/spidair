@@ -40,6 +40,7 @@ use spidair_agent::{Agent, JobStatus, ToolHook};
 use spidair_ext::effect::Effect;
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Extension, Registry, RunningJob, ToolCall as ExtToolCall};
+use spidair_extmgr::{Scanned, builtin_manifests, held_off_by_requires};
 use spidair_rpc::system_notice;
 use spidair_todo::TodoStore;
 use spidair_types::{
@@ -134,11 +135,23 @@ impl ExtHost {
         if mode == Mode::Rpc {
             disabled.push("herdr".to_owned());
         }
+        // An extension whose `requires` is not met is not dispatched either.
+        let held = held_off_by_requires(
+            &builtin_manifests(),
+            USER_MANIFESTS.get().map_or(&[], Vec::as_slice),
+            &disabled,
+            &crate::ext_cli::host_version(),
+        );
+        // The unknown names are the config's, so they are counted before the held ones join `disabled`.
         let extra_names: Vec<&str> = extra.iter().map(|e| e.name()).collect();
         let unknown: Vec<String> = ext_builtin::unknown_names(&disabled)
             .into_iter()
             .filter(|name| !extra_names.contains(&name.as_str()))
             .collect();
+        for (id, why) in held {
+            eprintln!("[ext] {id} {why}: not loaded");
+            disabled.push(id);
+        }
         if !unknown.is_empty() {
             eprintln!(
                 "[ext] unknown extension in nativeExtensions.disabled (ignored): {}",
@@ -984,6 +997,14 @@ impl ToolHook for ExtHost {
     }
 }
 
+/// The manifests of the compiled-in user extensions, for their `requires`.
+static USER_MANIFESTS: OnceLock<Vec<Scanned>> = OnceLock::new();
+
+/// Gives every [`ExtHost`] of this process the compiled-in user extensions' manifests. The first call counts.
+pub fn set_user_manifests(manifests: Vec<Scanned>) {
+    let _ = USER_MANIFESTS.set(manifests);
+}
+
 /// `nativeExtensions.disabled` from `settings.json` in `agent_dir`: the strings of the array; none when the file or the key
 /// is missing, or the file is not valid JSON (the config load reports that as a startup notice). Non-string entries are
 /// skipped.
@@ -1087,6 +1108,53 @@ pub(crate) mod tests {
     fn disabled_that_is_not_an_array_is_an_error() {
         let dir = settings(r#"{"nativeExtensions": {"disabled": "loop-guard"}}"#);
         assert!(disabled_from_settings(dir.path()).is_err());
+    }
+
+    struct Named(&'static str);
+
+    impl Extension for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn handles(&self, _name: EventName) -> bool {
+            false
+        }
+
+        fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            Value::Null
+        }
+    }
+
+    #[test]
+    fn an_extension_whose_requirement_is_off_is_not_dispatched() {
+        let manifest = |id: &str, requires: &str| {
+            let text = format!(
+                "id = \"{id}\"\nname = \"n\"\nversion = \"1.0.0\"\napi = \"^1\"\ndefault_on = true\ndescription = \"d\"\n{requires}"
+            );
+            Scanned {
+                dir: id.to_owned(),
+                file: id.to_owned(),
+                loaded: spidair_extmgr::Manifest::parse(&text, id)
+                    .map(|manifest| spidair_extmgr::Loaded { manifest, schema: None }),
+            }
+        };
+        set_user_manifests(vec![
+            manifest("base", ""),
+            manifest("needs-base", "requires = [\"base\"]\n"),
+        ]);
+        let names = |disabled: &[String]| -> Vec<String> {
+            let extra: Vec<Box<dyn Extension>> = vec![Box::new(Named("base")), Box::new(Named("needs-base"))];
+            let host = ExtHost::new(Arc::new(RefuseAll), disabled, extra);
+            let slots = lock(&host.slots);
+            slots
+                .iter()
+                .map(|s| s.name.clone())
+                .filter(|n| n.contains("base"))
+                .collect()
+        };
+        assert_eq!(names(&[]), ["base", "needs-base"]);
+        assert_eq!(names(&["base".to_owned()]), Vec::<String>::new());
     }
 
     #[test]
