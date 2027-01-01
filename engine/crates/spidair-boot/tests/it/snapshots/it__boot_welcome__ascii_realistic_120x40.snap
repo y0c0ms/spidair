@@ -21,10 +21,10 @@ Fri - + . * #
     - . + * #
 29 active days . 17 in a row . 29 sessions . 5,540 answers . $54 at API prices                          less .-+*# more
 
-- Resume -------------------------    - Providers  share used and time to the reset, 4m ago ---------------------------
-alt+1 fix the boot scene timing       * Anthropic signed in  5h ###.....  40% 4h    wk #.......  12% 6d
-      2m . claude-opus-4-1            * OpenAI    key        balance $4.20
-alt+2 how does the parser handle .    ! Gemini    expired    sign in again with /login
-      3h . gpt-5                      * OpenRouter key
-alt+3 usage cache refactor
-      2d . claude-sonnet-4
+- Resume -------------------------    - Usage ---------------------------------------------------------- updated 4m ago
+alt+1 fix the boot scene timing                  5 hours             week
+      2m . claude-opus-4-1            Anthropic  ###.....  40% 4h    #.......  12% 6d
+alt+2 how does the parser handle .    OpenAI     balance $4.20
+      3h . gpt-5                      Gemini     signed out: sign in again with /login
+alt+3 usage cache refactor            Also ready: OpenRouter
+      2d . claude-sonnet-4            figures: share used and time to the reset

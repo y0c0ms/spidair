@@ -238,15 +238,39 @@ pub fn skills_in_clone(source: &Source, clone: &Path, commit: &str) -> Vec<ShopS
         .collect()
 }
 
-/// The licence of a skill: the licence file of its folder, else the repository's (`clone`'s root). Empty when neither
-/// has one.
+/// The licence of a skill: the licence file of its folder, else the `license` its SKILL.md frontmatter names, else the
+/// repository's licence file (`clone`'s root). Empty when none of them has one.
 #[must_use]
 pub fn licence_of(folder: &Path, clone: &Path) -> String {
-    [folder, clone]
-        .into_iter()
-        .find_map(|dir| LICENCE_FILES.iter().find_map(|name| read_head(&dir.join(name))))
-        .map(|text| summarise_licence(&text))
+    licence_file(folder)
+        .or_else(|| declared_licence(folder))
+        .or_else(|| licence_file(clone))
         .unwrap_or_default()
+}
+
+/// What the licence file of `dir` names. The names of [`LICENCE_FILES`] are matched without case: `LICENSE.TXT` is one.
+fn licence_file(dir: &Path) -> Option<String> {
+    let names: Vec<OsString> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.file_name()))
+        .collect();
+    LICENCE_FILES
+        .iter()
+        .find_map(|wanted| {
+            let name = names
+                .iter()
+                .find(|n| n.to_string_lossy().eq_ignore_ascii_case(wanted))?;
+            read_head(&dir.join(name))
+        })
+        .map(|text| summarise_licence(&text))
+}
+
+/// The `license` of the SKILL.md frontmatter in `folder`, cleaned and shortened as a licence file's first line is.
+fn declared_licence(folder: &Path) -> Option<String> {
+    let text = read_head(&folder.join("SKILL.md"))?;
+    let named = crate::frontmatter::licence(crate::frontmatter::split(&text).0?)?;
+    let named: String = clean(named.trim()).chars().take(60).collect();
+    (!named.is_empty()).then_some(named)
 }
 
 /// The licence a licence file names: its SPDX-style name when it is a licence the shop knows, else its first line.
@@ -255,7 +279,12 @@ fn summarise_licence(text: &str) -> String {
     if lower.contains("apache license") && lower.contains("version 2.0") {
         return "Apache-2.0".to_owned();
     }
-    if lower.contains("mit license") || lower.contains("permission is hereby granted, free of charge") {
+    // The name only as a title line: "permit licensees" holds the same letters.
+    let titled_mit = lower
+        .lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("mit license") || line.starts_with("the mit license"));
+    if titled_mit || lower.contains("permission is hereby granted, free of charge") {
         return "MIT".to_owned();
     }
     let first = text
@@ -364,8 +393,10 @@ pub fn refresh_from(
 /// shallow clone. A folder that is not a working clone (an interrupted clone's leftover) is removed first. `clone` is
 /// always a folder of the store (see [`clone_dir`]).
 fn fetch(url: &str, clone: &Path) -> Result<(), String> {
+    let pin = pin_of(url);
     if clone.join(".git").is_dir() && head_commit(clone).is_ok() {
-        git(&["fetch", "--depth", "1", "origin", "HEAD"], Some(clone))?;
+        drop_stale_locks(&clone.join(".git"));
+        git(&pinned(&pin, &["fetch", "--depth", "1", "origin", "HEAD"]), Some(clone))?;
         return git(&["reset", "--hard", "FETCH_HEAD"], Some(clone)).map(drop);
     }
     if clone.exists() {
@@ -376,20 +407,55 @@ fn fetch(url: &str, clone: &Path) -> Result<(), String> {
     }
     let dest = clone.to_string_lossy().into_owned();
     git(
-        &[
-            "clone",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--no-tags",
-            "--template=",
-            "--",
-            url,
-            &dest,
-        ],
+        &pinned(
+            &pin,
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--no-tags",
+                "--template=",
+                "--",
+                url,
+                &dest,
+            ],
+        ),
         None,
     )
     .map(drop)
+}
+
+/// Removes the lock files that a killed git left in `git_dir`: `shallow.lock` stops every later fetch, `index.lock` and
+/// `HEAD.lock` the reset. Only a lock as old as [`GIT_DEADLINE`] goes: no run of the shop lives longer, so none holds it.
+fn drop_stale_locks(git_dir: &Path) {
+    let Ok(entries) = fs::read_dir(git_dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let age = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let stale = age
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= GIT_DEADLINE);
+        if stale && path.extension().is_some_and(|e| e == "lock") {
+            // A lock that cannot be removed shows itself in git's own error.
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// The setting that maps `url` to itself. git takes the longest `insteadOf` match, so a user's rule that rewrites https
+/// to ssh (`url."git@github.com:".insteadOf`, which the shop does not allow) leaves the shop's own address alone. The
+/// user's other settings (a proxy) still apply.
+fn pin_of(url: &str) -> String {
+    format!("url.{url}.insteadOf={url}")
+}
+
+/// `args` with the setting `pin` (see [`pin_of`]) in front.
+fn pinned<'a>(pin: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = vec!["-c", pin];
+    out.extend_from_slice(args);
+    out
 }
 
 /// Variables with which git takes another repository than the clone (git sets them for hooks and aliases).
@@ -479,6 +545,8 @@ pub fn head_commit(clone: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
     const PDF: &str = "---\nname: pdf\ndescription: Read and write PDF files.\n---\nBody.\n";
@@ -629,6 +697,65 @@ mod tests {
     }
 
     #[test]
+    fn a_licence_is_found_without_case_from_the_frontmatter_and_mit_only_by_its_title() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let clone = dir.path();
+        fs::write(clone.join("LICENSE"), "Apache License\nVersion 2.0, January 2004\n").expect("write");
+        let skill = |name: &str, front: &str| {
+            fs::create_dir_all(clone.join("skills").join(name)).expect("mkdir");
+            fs::write(
+                clone.join("skills").join(name).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: D.\n{front}---\n"),
+            )
+            .expect("write");
+        };
+        skill("figma", "");
+        fs::write(
+            clone.join("skills/figma/LICENSE.TXT"),
+            "Use of these Figma skills is governed by Figma.\n",
+        )
+        .expect("write");
+        skill("vercel", "license: MIT\n");
+        skill("closed", "");
+        fs::write(
+            clone.join("skills/closed/LICENSE"),
+            "Proprietary.\nThis does not permit licensees to redistribute.\n",
+        )
+        .expect("write");
+        skill("titled", "");
+        fs::write(
+            clone.join("skills/titled/LICENSE"),
+            "The MIT License (MIT)\n\nCopyright (c) 2026\n",
+        )
+        .expect("write");
+        skill("plain", "");
+        skill("blank", "license: \"\"\n");
+        let found = skills_in_clone(&source(&["skills"]), clone, "c0ffee");
+        let licence = |name: &str| found.iter().find(|s| s.name == name).map(|s| s.license.clone());
+        assert_eq!(
+            licence("figma").as_deref(),
+            Some("Use of these Figma skills is governed by Figma.")
+        );
+        assert_eq!(
+            licence("vercel").as_deref(),
+            Some("MIT"),
+            "the frontmatter before the repository"
+        );
+        assert_eq!(licence("closed").as_deref(), Some("Proprietary."));
+        assert_eq!(licence("titled").as_deref(), Some("MIT"));
+        assert_eq!(
+            licence("plain").as_deref(),
+            Some("Apache-2.0"),
+            "the repository's licence"
+        );
+        assert_eq!(
+            licence("blank").as_deref(),
+            Some("Apache-2.0"),
+            "an empty field names nothing"
+        );
+    }
+
+    #[test]
     fn a_skill_lists_its_files_and_remote_text_loses_its_control_characters() {
         let dir = tempfile::TempDir::new().expect("tmp");
         let clone = dir.path();
@@ -656,6 +783,24 @@ mod tests {
         assert!(args.contains(&"http.lowSpeedLimit=1000".to_owned()), "{args:?}");
         assert!(args.contains(&"http.lowSpeedTime=30".to_owned()), "{args:?}");
         assert_eq!(args.last().map(String::as_str), Some("fetch"));
+    }
+
+    #[test]
+    fn a_users_insteadof_rule_to_ssh_does_not_take_the_shops_address() {
+        let url = "https://example.invalid/skills";
+        let pin = pin_of(url);
+        // The user's rule, as `~/.gitconfig` would give it, with the shop's own setting in front.
+        let users = "url.ssh://git@example.invalid/.insteadOf=https://example.invalid/";
+        let why = run_with_deadline(
+            git_command(&pinned(&pin, &["-c", users, "ls-remote", url]), None),
+            GIT_DEADLINE,
+        )
+        .expect_err("example.invalid has no server");
+        // git got as far as asking for the host, so the address stayed https.
+        assert!(why.contains("https://example.invalid/skills"), "{why}");
+        let unpinned =
+            run_with_deadline(git_command(&["-c", users, "ls-remote", url], None), GIT_DEADLINE).expect_err("refused");
+        assert!(unpinned.contains("transport 'ssh' not allowed"), "{unpinned}");
     }
 
     #[cfg(unix)]
@@ -730,6 +875,33 @@ mod tests {
         .expect("refresh");
         assert!(!leftover.exists(), "the leftover is removed as one");
         assert_eq!(run(&["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn a_lock_left_by_a_killed_git_is_removed_before_the_next_fetch() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let clone = dir.path();
+        for args in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "one"]] {
+            git(
+                &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(),
+                Some(clone),
+            )
+            .expect("git");
+        }
+        let left = |name: &str, age: Duration| {
+            let path = clone.join(".git").join(name);
+            let file = fs::File::options().create(true).append(true).open(&path).expect("open");
+            file.set_modified(SystemTime::now() - age).expect("time");
+            path
+        };
+        let killed = [left("shallow.lock", GIT_DEADLINE), left("index.lock", GIT_DEADLINE * 2)];
+        let running = left("HEAD.lock", Duration::ZERO);
+        let other = left("config", GIT_DEADLINE * 2);
+        // No server answers: the locks are gone before git is asked to fetch.
+        fetch("https://example.invalid/skills", clone).expect_err("no server");
+        assert!(killed.iter().all(|path| !path.exists()), "the old locks are removed");
+        assert!(running.exists(), "a lock a run may still hold stays");
+        assert!(other.exists(), "only lock files are removed");
     }
 
     #[test]

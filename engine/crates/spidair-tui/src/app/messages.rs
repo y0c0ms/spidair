@@ -364,6 +364,13 @@ pub enum UiRequest {
         /// The approval that timed out (see [`ApprovalId`]).
         id: ApprovalId,
     },
+    /// The approval `id`'s future was dropped before its answer came in (a voice answer came first, or the tool call was
+    /// cancelled): its dialog goes at once, and no notice says why. Sent by the bridge's drop guard, so an answer already
+    /// given matches no dialog and shows nothing.
+    ApproveWithdrawn {
+        /// The approval that was withdrawn (see [`ApprovalId`]).
+        id: ApprovalId,
+    },
     /// The `open_view` tool (VM-67): shows the side view `name` names. The reply is the text the model reads.
     OpenView {
         /// The view name the model gave.
@@ -373,6 +380,9 @@ pub enum UiRequest {
         /// The answer: what was opened, or the names of the views when the name is unknown.
         reply: oneshot::Sender<String>,
     },
+    /// The `document` tool (pdf-agent): a call for the view that shows documents. The app opens and shows the tab without
+    /// taking the keys; the view answers the call.
+    Document(crate::panel::side::document::DocCall),
     /// `ui.select(title, items)`: the index of the chosen item.
     Select {
         /// Title line.
@@ -446,6 +456,9 @@ pub enum UiRequest {
         until: Instant,
         /// The user's answer. A dropped reply is a Deny.
         reply: oneshot::Sender<spidair_approve::Answer>,
+        /// Sends true while this question's dialog is the one in front on screen, false when it no longer is (see
+        /// [`spidair_approve::AskBridge::ask_shown`]).
+        front: tokio::sync::watch::Sender<bool>,
     },
     /// `ui.setWidget(key, lines, {placement})`; `None` removes the widget.
     SetWidget {

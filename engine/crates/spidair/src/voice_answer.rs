@@ -19,6 +19,7 @@ pub fn line(log: &VoiceLog) -> String {
         VoiceOutcome::Allow => "allow",
         VoiceOutcome::Deny => "deny",
         VoiceOutcome::ReAsk => "re-ask",
+        VoiceOutcome::Confirm => "accept, asked again",
         VoiceOutcome::Timeout => "timeout",
     };
     format!("voice {} call {short}: {outcome} (at {} ms)", log.rule, log.at_ms)

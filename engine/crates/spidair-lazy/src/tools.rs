@@ -225,6 +225,12 @@ impl Tool for UseTool {
         }
     }
 
+    /// The queue of the loaded tool the call is for.
+    fn queue(&self, args: &Value) -> Option<&'static str> {
+        let loaded = self.0.runnable(args.get("name")?.as_str()?)?;
+        loaded.tool.queue(args.get("arguments").unwrap_or(&Value::Null))
+    }
+
     fn execute(&self, call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
         let shared = self.0.clone();
         Box::pin(async move { run_loaded(&shared, call_id, &args, ctx).await })

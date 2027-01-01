@@ -18,6 +18,7 @@ use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
 use crate::panel::image::{ImageMode, detect};
+use crate::panel::side::document::DocCall;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
@@ -255,32 +256,14 @@ impl App {
     }
 
     /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. A view
-    /// hosted by another tab (the PDF view, hosted by Diagrams) has no tab: its host lists the file and is selected. With
+    /// hosted by another tab (the PDF view, hosted by Canvas) has no tab: its host lists the file and is selected. With
     /// no such tab, a notice names the extension pack that provides the file type.
     pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
-        // The view draws the file as pictures: it needs the terminal's capabilities and the `panel.images` mode, and before
-        // it opens the file: a picture keeps what it was made with, so the first one said that the terminal shows none.
-        if self.panel.images != ImageMode::Off && self.side.views_mut().any(|view| view.accepts(path)) {
-            let caps = self.browser_caps.unwrap_or_else(detect);
-            self.set_image_caps(caps);
-        }
-        let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
-            view.open_file(path);
-            (view.id(), view.host())
-        });
-        match (opened, tab_file_type(path)) {
+        match (self.open_in_view(path), tab_file_type(path)) {
             (Some((id, host)), _) => {
                 self.side.set_collapsed(false);
-                match host {
-                    Some(host) => {
-                        let label = path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        self.side.show_in_host(id, &label);
-                        self.select_view(host);
-                    }
-                    None => self.select_view(id),
-                }
+                self.bring_view(id, host, &file_label(path));
+                self.side.path_line_mut().remember(path);
             }
             (None, Some(kind)) => self.widgets.notify(
                 format!(
@@ -293,6 +276,98 @@ impl App {
             (None, None) => {}
         }
         self.dirty = true;
+    }
+
+    /// Opens `path` in the view that accepts it, after giving that view the terminal's image capabilities. The view's id
+    /// and its host tab; `None` when no view takes the file.
+    fn open_in_view(&mut self, path: &Path) -> Option<(&'static str, Option<&'static str>)> {
+        self.caps_for(path);
+        self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
+            view.open_file(path);
+            (view.id(), view.host())
+        })
+    }
+
+    /// Gives the view that takes `path` the terminal's image capabilities, before it opens the file: it draws the file as
+    /// pictures, and a picture keeps what it was made with, so the first one said that the terminal shows none. Whether a
+    /// view takes the file.
+    fn caps_for(&mut self, path: &Path) -> bool {
+        let taken = self.side.views_mut().any(|view| view.accepts(path));
+        if taken && self.panel.images != ImageMode::Off {
+            let caps = self.browser_caps.unwrap_or_else(detect);
+            self.set_image_caps(caps);
+        }
+        taken
+    }
+
+    /// Selects view `id`; a hosted view's host lists it as `label` and is selected.
+    fn bring_view(&mut self, id: &'static str, host: Option<&'static str>, label: &str) {
+        match host {
+            Some(host) => {
+                self.side.show_in_host(id, label);
+                self.select_view(host);
+            }
+            None => self.select_view(id),
+        }
+    }
+
+    /// A call of the agent's `document` tool (pdf-agent): the view that shows documents opens the file a call names (as a click
+    /// in the Files tab does) and answers the call. What shows something brings that tab to the front, as `open_view` does:
+    /// a screen too narrow for the column keeps the chat, and a field of the column that has the keys keeps them.
+    pub(super) fn document_call(&mut self, mut call: DocCall) {
+        if call.stopped() {
+            return;
+        }
+        self.dirty = true;
+        let opens = call.request.open.clone();
+        if let Some(path) = &opens
+            && !self.caps_for(path)
+        {
+            return call.answer(match tab_file_type(path) {
+                Some(kind) => format!(
+                    "{} support is an extension that is off here: the operator turns it on with `spidair ext install {}`",
+                    kind.name, kind.pack
+                ),
+                None => "only PDF files open in the tab for now".to_owned(),
+            });
+        }
+        let shows = call.request.shows();
+        let typing = shows && self.side.types_elsewhere();
+        if typing {
+            let tab = self.side.current_id().map_or("side", super::view_names::display_name);
+            call.add_aside(format!(
+                "not in front: the operator types in the {tab} tab, Canvas has a dot"
+            ));
+        }
+        let mut left = Some(call);
+        let mut taker = None;
+        for view in self.side.views_mut() {
+            let Some(call) = left.take() else { break };
+            left = view.agent_call(call);
+            if left.is_none() {
+                taker = Some((view.id(), view.host(), view.title().to_owned()));
+            }
+        }
+        if let Some(call) = left {
+            return call.answer("no tab shows documents here: PDF support is an extension (`spidair ext install pdf`)");
+        }
+        // The view opens the file, unless it has it open already: a call that names it again keeps the place.
+        if let Some(path) = &opens {
+            self.side.path_line_mut().remember(path);
+        }
+        if let Some((id, host, title)) = taker.filter(|_| shows) {
+            if typing {
+                self.side.show_in_host(id, &title);
+                self.side.mark_unseen(host.unwrap_or(id));
+                return;
+            }
+            // Keys meant for another view must not become the document's (its `w` writes the PDF): the prompt takes them.
+            if self.side.focused() && self.side.active_id() != Some(id) {
+                self.side.set_focused(false);
+            }
+            self.bring_view(id, host, &title);
+            self.side.expand_for_view();
+        }
     }
 
     /// Does what a side view asked for through [`SideView::take_request`](crate::panel::side::SideView::take_request):
@@ -467,6 +542,12 @@ pub(super) enum EditSide {
     Files,
     /// The column keeps its tab.
     Keep,
+}
+
+/// The name a host tab lists an opened file by: its file name.
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 /// `path` as the edit pane wants it: a relative one joined to the session's folder `cwd` with `.` and `..` folded, and

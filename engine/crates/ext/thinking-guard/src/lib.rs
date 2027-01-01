@@ -344,11 +344,16 @@ impl PortedExt {
         );
     }
 
-    // index.ts: pi.on("session_start", () => { ... })
-    fn session_start(&mut self) {
+    /// The settings of the two config files, then the saved ones, which win.
+    fn read_config(&self) -> GuardConfig {
         let mut raw = config::read_namespace("thinking-guard");
         raw.extend(self.saved.clone());
-        self.st.cfg = GuardConfig::from_raw(&raw);
+        GuardConfig::from_raw(&raw)
+    }
+
+    // index.ts: pi.on("session_start", () => { ... })
+    fn session_start(&mut self) {
+        self.st.cfg = self.read_config();
         self.st.resp = self.st.new_response();
         self.st.thinking_active = false;
         self.st.last_tokens = 0;
@@ -493,6 +498,13 @@ impl Default for PortedExt {
 impl Extension for PortedExt {
     fn name(&self) -> &'static str {
         "thinking-guard"
+    }
+
+    fn set_settings(&mut self, settings: &Value) {
+        if let Some(saved) = settings.as_object() {
+            self.saved.clone_from(saved);
+            self.st.cfg = self.read_config();
+        }
     }
 
     fn handles(&self, name: EventName) -> bool {

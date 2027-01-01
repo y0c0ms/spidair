@@ -132,6 +132,8 @@ pub struct VoiceStrip {
     note_said: bool,
     /// When voice turned on, for the elapsed time.
     started: Option<Instant>,
+    /// The speed speech plays at; `None` is 1x.
+    speed: Option<super::Speed>,
     /// The last answer.
     answer: Answer,
 }
@@ -155,12 +157,22 @@ struct Answer {
 /// A sentence in playback: when it started, how long its audio is and which words it covers.
 #[derive(Debug, Clone)]
 struct Pace {
-    start: Instant,
+    /// Since when it plays at the speed in use, and how far into the audio (ms, as made at 1) it was then.
+    since: Instant,
+    done_ms: u64,
     ms: u64,
     from: usize,
     words: usize,
     /// The end of each word in ms from the start, when known (else the words are paced by their length).
     ends: Option<Vec<u64>>,
+}
+
+impl Pace {
+    /// How far into the sentence's audio (ms, as made at 1) playback is at `now`, at `speed` hundredths.
+    fn audio_at(&self, now: Instant, speed: Option<super::Speed>) -> u128 {
+        let speed = speed.unwrap_or(super::Speed::NORMAL).hundredths();
+        u128::from(self.done_ms) + now.saturating_duration_since(self.since).as_millis() * u128::from(speed) / 100
+    }
 }
 
 /// The words of the answer the status line shows at most ("Speaking: \<first words\>").
@@ -219,7 +231,15 @@ impl VoiceStrip {
             SpeechEvent::Power(on) => self.power(on, now),
             SpeechEvent::Muted(muted) => self.muted = muted,
             // The controls' (see `App::voice_event`).
-            SpeechEvent::Speed(_) => {}
+            SpeechEvent::Speed(speed) => {
+                // What was heard of the sentence stays heard; its rest goes at the new speed.
+                let at = self.answer.paused.unwrap_or(now);
+                if let Some(pace) = self.answer.pace.as_mut() {
+                    pace.done_ms = u64::try_from(pace.audio_at(at, self.speed)).unwrap_or(u64::MAX);
+                    pace.since = at;
+                }
+                self.speed = Some(speed);
+            }
             // An utterance is the next thing the call says: a failure notice (F13) and the note give way to it.
             SpeechEvent::Partial(text) => {
                 self.notice = None;
@@ -335,7 +355,8 @@ impl VoiceStrip {
             SpeechEvent::SentenceStart { words, ms, ends } => {
                 if !self.answer.interrupted && ms > 0 {
                     self.answer.pace = Some(Pace {
-                        start: now,
+                        since: now,
+                        done_ms: 0,
                         ms,
                         from: self.answer.spoken,
                         words,
@@ -364,7 +385,7 @@ impl VoiceStrip {
             }
             SpeechEvent::Resumed => {
                 if let (Some(pace), Some(since)) = (self.answer.pace.as_mut(), self.answer.paused.take()) {
-                    pace.start += now.saturating_duration_since(since);
+                    pace.since += now.saturating_duration_since(since);
                 }
                 self.phase = Some(VoiceState::Speaking);
             }
@@ -496,7 +517,7 @@ impl VoiceStrip {
             return a.spoken;
         };
         if let Some(ends) = &pace.ends {
-            let elapsed = now.saturating_duration_since(pace.start).as_millis();
+            let elapsed = pace.audio_at(now, self.speed);
             let passed = ends
                 .iter()
                 .take(ends.len().saturating_sub(1))
@@ -513,7 +534,7 @@ impl VoiceStrip {
         if total == 0 {
             return a.spoken;
         }
-        let elapsed = now.saturating_duration_since(pace.start).as_millis();
+        let elapsed = pace.audio_at(now, self.speed);
         let passed = elapsed.saturating_mul(total as u128) / u128::from(pace.ms.max(1));
         let (mut done, mut sum) = (0usize, 0u128);
         for len in &lens {

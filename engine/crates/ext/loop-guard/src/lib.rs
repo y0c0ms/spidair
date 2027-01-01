@@ -211,6 +211,12 @@ impl Extension for PortedExt {
         "loop-guard"
     }
 
+    fn set_settings(&mut self, settings: &Value) {
+        if let Some(saved) = settings.as_object() {
+            self.cfg = read_config(saved);
+        }
+    }
+
     fn handles(&self, name: EventName) -> bool {
         self.cfg.enabled
             && matches!(

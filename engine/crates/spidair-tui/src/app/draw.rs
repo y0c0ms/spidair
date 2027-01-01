@@ -218,6 +218,8 @@ impl App {
         );
         let cx = self.render_ctx(theme);
         let boxed = Self::paint_side_box(&mut self.side, side_column, area, buf, &cx);
+        // The front approval is in front only when its dialog was drawn uncovered (an overlay or a side box is over it).
+        self.sync_front(input.height > 0 && !(overlay_open || boxed), now);
         // The prompt's cursor is only drawn while the prompt has the keys: a caret blinking in a box that types
         // nothing is the clearest sign of where the next key does *not* go (see `sync_prompt_frame`).
         // While the find bar is open, the caret is in its query field, not in the prompt.

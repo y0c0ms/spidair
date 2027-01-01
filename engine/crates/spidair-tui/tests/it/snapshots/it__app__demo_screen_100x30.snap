@@ -2,12 +2,12 @@
 source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 100, 30)"
 ---
-                                                                      ░┃  D D…  100%  A  D  F  +5 »
+                                                                      ░┃  D C…  100%  A  D  F  +5 »
  ╭─ • bash  $ cargo nextest run ─────────────────────────────────────╮░┃ ───────────────────────────
- │ Started job job-1: cargo nextest run                              │░┃ [image: image/png, 70 B]
- ╰───────────────────────────────────────────────────────────────────╯░┃ This terminal shows no
-                                                                      ░┃ images.
- · job job-1 started: cargo nextest run                               ░┃
+ │ Started job job-1: cargo nextest run                              │░┃  open: type or paste a path
+ ╰───────────────────────────────────────────────────────────────────╯░┃ [image: image/png, 70 B]
+                                                                      ░┃ This terminal shows no
+ · job job-1 started: cargo nextest run                               ░┃ images.
                                                                       ░┃
  • job job-1 finished                                                 ░┃
    Summary: 42 tests run: 42 passed, 0 skipped                        ░┃

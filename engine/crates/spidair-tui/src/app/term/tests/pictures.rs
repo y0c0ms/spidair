@@ -4,6 +4,7 @@
 use std::io::Cursor;
 
 use base64::Engine as _;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use image::{ImageFormat, RgbImage};
 use ratatui::widgets::{Paragraph, Widget as _};
 use spidair_desk::{Frame as Pixels, Span};
@@ -276,4 +277,32 @@ fn the_frame_that_takes_a_picture_off_does_not_scroll_it() {
     assert!(!frame(12, true));
     assert!(!frame(13, false), "its picture leaves after this frame is written");
     assert!(frame(14, false));
+}
+
+/// A picture placed while voice is on (and the moves already reported) leaves the mouse modes as they are: its frame
+/// asks for no report again.
+#[test]
+fn a_picture_placed_while_voice_is_on_does_not_ask_for_the_mouse_moves_again() {
+    let (mut stream, mut screen) = beside_a_picture(|app| {
+        app.browser_caps = Some(caps(true));
+        app.handle_terminal(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)),
+            Instant::now(),
+        );
+        show_png(app);
+    });
+    assert!(stream.app.voice().is_on(), "voice is on");
+    show_png(&mut stream.app);
+    let mut placed = false;
+    for frame in 0..3 {
+        stream.now += Duration::from_millis(200);
+        let bytes = stream.draw(&mut screen);
+        assert!(
+            !bytes.windows(8).any(|part| part == b"\x1b[?1003h"),
+            "frame {frame} reports the moves again: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        placed |= bytes.windows(3).any(|part| part == b"\x1b_G");
+    }
+    assert!(placed, "the new picture is placed in one of the frames");
 }

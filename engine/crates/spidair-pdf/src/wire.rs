@@ -97,6 +97,9 @@ pub struct AnnotNote {
     pub page: u32,
     /// The annotation's contents.
     pub text: String,
+    /// Its author (`/T`): `None` writes none, as before the agent had highlights of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// One text line of a page: its text, and its box in page points from the top-left corner (`[x0, top, x1, bottom]`).

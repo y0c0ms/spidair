@@ -23,8 +23,10 @@ expression: "text(&painted(120, 40, &realistic()))"
        2m · claude-opus-4-1            29 active days · 17 in a row · 29 sessions · 5,540 answers · $54 at API prices
  alt+2 how does the parser handle …    less ■■■■■ more
        3h · gpt-5
- alt+3 usage cache refactor            ─ Providers  share used and time to the reset, 4m ago ──────────────────────────
-       2d · claude-sonnet-4            ● Anthropic signed in  5h ▄▄▄▄▄▄▄▄  40% 4h    wk ▄▄▄▄▄▄▄▄  12% 6d
-                                       ● OpenAI    key        balance $4.20
-                                       ○ Gemini    expired    sign in again with /login
-                                       ● OpenRouter key
+ alt+3 usage cache refactor            ─ Usage ───────────────────────────────────────────────────────── updated 4m ago
+       2d · claude-sonnet-4                       5 hours             week
+                                       Anthropic  ▄▄▄▄▄▄▄▄  40% 4h    ▄▄▄▄▄▄▄▄  12% 6d
+                                       OpenAI     balance $4.20
+                                       Gemini     signed out: sign in again with /login
+                                       Also ready: OpenRouter
+                                       figures: share used and time to the reset

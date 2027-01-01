@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 use super::activity::{self, Cell, Graph};
 use super::glyph::{Depth, GlyphTier};
 use super::welcome_data::{
-    Access, Activity, RESUME_SLOTS, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession, WelcomeUsage,
+    Access, Activity, RESUME_SLOTS, UsageSlot, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession, WelcomeUsage,
 };
 use spidair_theme::{Theme, Token};
 
@@ -33,7 +33,6 @@ const SCENE_ROWS: u16 = 15;
 const ART_COLS: usize = 1 + SCENE_COLS as usize;
 /// From this width the sections stand beside the spider.
 const WIDE_COLS: usize = 96;
-const USAGE_LABELS: [&str; 3] = ["5h", "wk", "mo"];
 const DOT: &str = "·";
 
 /// The colour of a run of text.
@@ -441,7 +440,7 @@ fn layout_with(width: usize, data: &WelcomeData, tier: GlyphTier, paint: Paint, 
         // Narrow: the providers beside the spider where their figures fit, everything else under both.
         let x = if nerd { ART_COLS + 2 } else { 0 };
         let w = width.saturating_sub(x + EDGE);
-        let beside = nerd && data.usage.as_ref().is_some_and(|u| quotas_fit(u, w, data.now_ms));
+        let beside = nerd && data.usage.as_ref().is_some_and(|u| quotas_fit(u, w));
         let side = stack(vec![head(w, 0), if beside { providers(w) } else { Vec::new() }]);
         let y = art_rows.max(side.len()) + usize::from(!nerd);
         let own = if beside { Vec::new() } else { providers(full) };
@@ -746,7 +745,7 @@ fn wrapped(text: &str, w: usize) -> Vec<String> {
     out
 }
 
-/// How the quota windows of a provider are written, from the widest to the narrowest.
+/// How the table of quota windows is written, from the widest to the narrowest.
 #[derive(Clone, Copy, PartialEq)]
 struct Windows {
     /// On the provider's own row, not under it.
@@ -761,11 +760,11 @@ struct Windows {
 
 const WINDOWS: [Windows; 7] = [
     windows(true, 8, true, 3),
-    windows(true, 0, true, 3),
+    windows(true, 5, true, 2),
+    windows(true, 0, true, 2),
     windows(false, 8, true, 3),
-    windows(false, 5, true, 3),
-    windows(false, 0, true, 3),
-    windows(false, 0, false, 2),
+    windows(false, 5, true, 2),
+    windows(false, 0, true, 2),
     windows(false, 0, false, 1),
 ];
 
@@ -778,176 +777,225 @@ const fn windows(beside: bool, bar: usize, reset: bool, gap: usize) -> Windows {
     }
 }
 
-/// The columns that the windows of `providers` take in `style`, with what stands before them.
-fn widest(providers: &[&WelcomeProvider], style: Windows, name_w: usize, now: u64) -> usize {
-    let before = if style.beside { name_w + 14 } else { 2 };
-    let row = |p: &&WelcomeProvider| line_width(&windows_line(p, style, now)) + before;
-    providers.iter().map(row).max().unwrap_or(0)
+impl Windows {
+    /// The columns of one window: the bar, the share and the time, and no less than the word `reset`.
+    fn cell(self) -> usize {
+        let share = if self.bar > 0 { self.bar + 5 } else { 4 };
+        (share + if self.reset { 4 } else { 0 }).max(5)
+    }
 }
 
-/// Whether the quotas of `u` can stand in `w` columns without losing a figure.
-fn quotas_fit(u: &WelcomeUsage, w: usize, now: u64) -> bool {
+/// The columns between a provider's name and what stands beside it.
+const NAME_GAP: usize = 2;
+
+/// The windows that some provider of `rows` has, as indices into [`WelcomeProvider::slots`].
+fn shown_windows(rows: &[&WelcomeProvider]) -> Vec<usize> {
+    (0..3)
+        .filter(|&i| rows.iter().any(|p| in_table(p) && p.slots[i].is_some()))
+        .collect()
+}
+
+/// Whether `p` is a row of the table of quota windows.
+fn in_table(p: &WelcomeProvider) -> bool {
+    p.access != Access::Expired && p.slots.iter().any(Option::is_some)
+}
+
+/// The columns of the table in `style`: the names (or the indent under them) and `shown` windows.
+fn table_width(style: Windows, name_w: usize, shown: usize) -> usize {
+    let before = if style.beside { name_w + NAME_GAP } else { NAME_GAP };
+    before + shown * style.cell() + shown.saturating_sub(1) * style.gap
+}
+
+/// Whether the quotas of `u` can stand in `w` columns, stacked, without losing a figure.
+fn quotas_fit(u: &WelcomeUsage, w: usize) -> bool {
     let all: Vec<&WelcomeProvider> = u.providers.iter().collect();
-    widest(&all, WINDOWS[6], 0, now) <= w
+    table_width(WINDOWS[5], 0, shown_windows(&all).len()) <= w
 }
 
-/// The Providers section: how each is connected and, where its quota was read before, how much of it is used. Nothing is
-/// fetched for it: the heading says how old the numbers are.
+/// The Usage section: one table of the quota windows that were read before, then the providers that have something else
+/// to say, then the names of the rest. Nothing is fetched for it: the heading says how old the numbers are.
 fn provider_rows(u: &WelcomeUsage, w: usize, now: u64) -> Vec<Line> {
     if u.providers.is_empty() {
         return vec![
-            rule("Providers", w, None),
+            rule("Usage", w, None),
             vec![dim("none connected yet")],
             vec![dim(trunc("/login connects one", w))],
         ];
     }
-    let (with_quota, others): (Vec<_>, Vec<_>) = u
+    let (rows, ready): (Vec<_>, Vec<_>) = u
         .providers
         .iter()
         .partition(|p| p.access == Access::Expired || p.note.is_some() || p.slots.iter().any(Option::is_some));
-    let quota = with_quota.iter().any(|p| p.slots.iter().any(Option::is_some));
-    let name_w = with_quota.iter().map(|p| p.label.width()).max().unwrap_or(0).min(20);
+    let shown = shown_windows(&rows);
+    let name_w = rows.iter().map(|p| p.label.width()).max().unwrap_or(0).min(20);
     let style = WINDOWS
         .into_iter()
-        .find(|&style| widest(&with_quota, style, name_w, now) <= w)
+        .find(|&style| table_width(style, name_w, shown.len()) <= w)
         .unwrap_or(WINDOWS[6]);
-    let note = u.fetched_at_ms.filter(|_| quota).and_then(|t| {
-        let when = format!("{} ago", age(t, now)).replace("now ago", "now");
-        let long = style.reset.then(|| format!("share used and time to the reset, {when}"));
-        [long, Some(format!("quota {when}")), Some(when)]
-            .into_iter()
-            .flatten()
-            .find(|note| "─ Providers  ".width() + note.width() + 2 <= w)
-    });
-    let mut out = vec![rule("Providers", w, note.as_deref())];
-    for p in &with_quota {
-        let windows = windows_line(p, style, now);
-        let mut line = name_line(p, if style.beside { name_w } else { 0 }, w);
-        if style.beside {
-            line.extend(windows);
-            out.push(cut(trim_end(line), w));
+    let figures = rows.iter().any(|p| p.access != Access::Expired);
+    let mut out = vec![usage_rule(w, u.fetched_at_ms.filter(|_| figures), now)];
+    if !shown.is_empty() {
+        out.push(cut(window_names(style, name_w, &shown), w));
+    }
+    for p in &rows {
+        out.extend(provider_row(p, style, name_w, &shown, w, now));
+    }
+    out.extend(ready_rows(&ready, !rows.is_empty(), w));
+    if !shown.is_empty() {
+        let legend = if style.reset {
+            "figures: share used and time to the reset"
         } else {
-            out.push(trim_end(line));
-            if !windows.is_empty() {
-                out.push(cut([vec![dim("  ")], windows].concat(), w));
-            }
-        }
+            "figures: share used"
+        };
+        out.extend(wrapped(legend, w).into_iter().map(|text| vec![dim(text)]));
     }
-    // The rest have nothing but their names: they share rows.
-    let mut row: Line = Vec::new();
-    let mut rows: Vec<Line> = Vec::new();
-    for p in &others {
-        let item = vec![
-            seg("● ", Token::Success),
-            seg(trunc(&p.label, w.saturating_sub(2)), Token::Muted),
-            dim(access_word(p.access)),
-        ];
-        if !row.is_empty() && line_width(&row) + 3 + line_width(&item) > w {
-            rows.push(std::mem::take(&mut row));
-        }
-        if !row.is_empty() {
-            row.push(dim("   "));
-        }
-        row.extend(item);
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    out.extend(rows);
     out
 }
 
-/// The word after a provider's name.
-fn access_word(access: Access) -> &'static str {
-    match access {
-        Access::SignedIn => " signed in",
-        Access::Key => " key",
-        Access::Open => "",
-        Access::Expired => " expired",
-    }
-}
-
-/// `● Anthropic  signed in`, the name padded to `name_w` columns.
-fn name_line(p: &WelcomeProvider, name_w: usize, w: usize) -> Line {
-    let expired = p.access == Access::Expired;
-    let label = trunc(&p.label, if name_w == 0 { w.saturating_sub(2) } else { name_w });
-    let pad = name_w.saturating_sub(label.width());
-    let mark = if expired {
-        seg("○ ", Token::Warning)
-    } else {
-        seg("● ", Token::Success)
+/// `─ Usage ──────── updated 1m ago`: the age at the right end, shortened or left out where it does not fit.
+fn usage_rule(w: usize, fetched_at_ms: Option<u64>, now: u64) -> Line {
+    let plain = rule("Usage", w, None);
+    let Some(at) = fetched_at_ms else { return plain };
+    let when = format!("{} ago", age(at, now)).replace("now ago", "now");
+    let room = w.saturating_sub("─ Usage ─ ".width());
+    let Some(note) = [format!("updated {when}"), when]
+        .into_iter()
+        .find(|note| note.width() <= room)
+    else {
+        return plain;
     };
-    let word = access_word(p.access);
-    let fits = name_w > 0 || 2 + label.width() + word.width() <= w;
-    let mut line = vec![mark, seg(format!("{label}{}", " ".repeat(pad)), Token::Text)];
-    if fits {
-        let word = if name_w > 0 {
-            format!("{word:<12}")
-        } else {
-            word.to_owned()
-        };
-        line.push(seg(word, if expired { Token::Warning } else { Token::Dim }));
-    }
+    let mut line = rule("Usage", w.saturating_sub(note.width() + 1), None);
+    line.push(dim(format!(" {note}")));
     line
 }
 
-/// The quota windows of `p`, or what else is known of it.
-fn windows_line(p: &WelcomeProvider, style: Windows, now: u64) -> Line {
-    if p.access == Access::Expired {
-        return vec![dim(if style.gap == 1 {
-            "sign in: /login"
-        } else {
-            "sign in again with /login"
-        })];
-    }
-    let mut line = Vec::new();
-    for (name, slot) in USAGE_LABELS.iter().zip(&p.slots) {
-        let Some(slot) = slot else { continue };
-        if !line.is_empty() {
+/// The one header row of the table: `5 hours   week   month`, short where a window is narrow.
+fn window_names(style: Windows, name_w: usize, shown: &[usize]) -> Line {
+    let names = if style.cell() >= 7 {
+        ["5 hours", "week", "month"]
+    } else {
+        ["5h", "wk", "mo"]
+    };
+    let before = if style.beside { name_w + NAME_GAP } else { NAME_GAP };
+    let mut line = vec![dim(" ".repeat(before))];
+    for (n, &i) in shown.iter().enumerate() {
+        if n > 0 {
             line.push(dim(" ".repeat(style.gap)));
         }
-        line.push(dim(format!("{name} ")));
-        // A window that has begun anew since it was read: the old share says nothing.
-        if slot.resets_at_ms.is_some_and(|at| at <= now) {
-            line.push(dim("reset"));
-            continue;
-        }
-        let pct = pct_of(slot.pct);
-        let color = if slot.limited || slot.pct >= 90.0 {
-            Token::Error
-        } else if slot.pct >= 70.0 {
-            Token::Warning
-        } else {
-            Token::Accent
-        };
-        if style.bar > 0 {
-            // Neither a used window looks empty nor one with something left looks full.
-            let filled = match pct {
-                0 => 0,
-                100 => style.bar,
-                _ => ((pct as usize * style.bar + 50) / 100).clamp(1, style.bar - 1),
-            };
-            line.push(seg("▄".repeat(filled), color));
-            line.push(Seg {
-                text: "▄".repeat(style.bar - filled),
-                ink: Ink::Level(0),
-                bold: false,
-            });
-            line.push(seg(format!("{pct:>4}%"), color));
-        } else {
-            line.push(seg(format!("{pct}%"), color));
-        }
-        let when = until(slot.resets_at_ms, now, true);
-        if style.reset && !when.is_empty() {
-            line.push(dim(format!(" {when:<3}")));
-        }
-    }
-    if line.is_empty()
-        && let Some(note) = &p.note
-    {
-        line.push(dim(note.clone()));
+        let width = if n + 1 < shown.len() { style.cell() } else { 0 };
+        line.push(dim(format!("{:<width$}", names[i])));
     }
     trim_end(line)
+}
+
+/// The rows of a provider with windows, a balance, or a login that is over.
+fn provider_row(p: &WelcomeProvider, style: Windows, name_w: usize, shown: &[usize], w: usize, now: u64) -> Vec<Line> {
+    let expired = p.access == Access::Expired;
+    let name = |width: usize| seg(format!("{:<width$}", trunc(&p.label, width.max(1))), Token::Text);
+    if in_table(p) {
+        let windows = windows_line(p, style, shown, now);
+        return if style.beside {
+            let mut line = vec![name(name_w), dim(" ".repeat(NAME_GAP))];
+            line.extend(windows);
+            vec![cut(trim_end(line), w)]
+        } else {
+            vec![
+                trim_end(vec![name(p.label.width().min(w))]),
+                cut([vec![dim(" ".repeat(NAME_GAP))], windows].concat(), w),
+            ]
+        };
+    }
+    let (text, token) = if expired {
+        ("signed out: sign in again with /login", Token::Warning)
+    } else {
+        (p.note.as_deref().unwrap_or_default(), Token::Dim)
+    };
+    if name_w + NAME_GAP + text.width() <= w {
+        return vec![vec![name(name_w), dim(" ".repeat(NAME_GAP)), seg(text, token)]];
+    }
+    let mut out = vec![trim_end(vec![name(p.label.width().min(w))])];
+    let room = w.saturating_sub(NAME_GAP);
+    out.extend(
+        wrapped(text, room)
+            .into_iter()
+            .map(|part| vec![dim(" ".repeat(NAME_GAP)), seg(trunc(&part, room), token)]),
+    );
+    out
+}
+
+/// `Also ready: a, b, c` for the providers with no figure, broken between names.
+fn ready_rows(ready: &[&WelcomeProvider], more: bool, w: usize) -> Vec<Line> {
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    let mut row: Line = vec![dim(if more { "Also ready:" } else { "Ready:" })];
+    let mut rows = Vec::new();
+    for (i, p) in ready.iter().enumerate() {
+        let comma = if i + 1 < ready.len() { "," } else { "" };
+        let label = trunc(&p.label, w.saturating_sub(NAME_GAP + comma.len()));
+        let item = format!("{label}{comma}");
+        if line_width(&row) + 1 + item.width() > w {
+            rows.push(std::mem::replace(&mut row, vec![dim(" ")]));
+        }
+        row.push(dim(" "));
+        row.push(seg(item, Token::Muted));
+    }
+    rows.push(row);
+    rows
+}
+
+/// The cells of `p` under the `shown` windows; a window it does not have stays blank.
+fn windows_line(p: &WelcomeProvider, style: Windows, shown: &[usize], now: u64) -> Line {
+    let mut line = Vec::new();
+    for (n, &i) in shown.iter().enumerate() {
+        if n > 0 {
+            line.push(dim(" ".repeat(style.gap)));
+        }
+        let cell = p.slots[i]
+            .as_ref()
+            .map_or_else(Vec::new, |slot| window_cell(slot, style, now));
+        line.extend(fit(&cell, style.cell()));
+    }
+    trim_end(line)
+}
+
+/// One window: its bar, the used share and the time to the reset.
+fn window_cell(slot: &UsageSlot, style: Windows, now: u64) -> Line {
+    // A window that has begun anew since it was read: the old share says nothing.
+    if slot.resets_at_ms.is_some_and(|at| at <= now) {
+        return vec![dim("reset")];
+    }
+    let pct = pct_of(slot.pct);
+    let color = if slot.limited || slot.pct >= 90.0 {
+        Token::Error
+    } else if slot.pct >= 70.0 {
+        Token::Warning
+    } else {
+        Token::Accent
+    };
+    let mut line = Vec::new();
+    if style.bar > 0 {
+        // Neither a used window looks empty nor one with something left looks full.
+        let filled = match pct {
+            0 => 0,
+            100 => style.bar,
+            _ => ((pct as usize * style.bar + 50) / 100).clamp(1, style.bar - 1),
+        };
+        line.push(seg("▄".repeat(filled), color));
+        line.push(Seg {
+            text: "▄".repeat(style.bar - filled),
+            ink: Ink::Level(0),
+            bold: false,
+        });
+        line.push(seg(format!("{pct:>4}%"), color));
+    } else {
+        line.push(seg(format!("{pct:>3}%"), color));
+    }
+    let when = until(slot.resets_at_ms, now, true);
+    if style.reset && !when.is_empty() {
+        line.push(dim(format!(" {when:<3}")));
+    }
+    line
 }
 
 /// `Math.round` of a usage percentage, clamped to 0..=100.
@@ -1654,85 +1702,109 @@ mod tests_mutants {
     }
 
     #[test]
-    fn quotas_fit_only_when_the_longest_window_fits() {
+    fn quotas_fit_only_when_the_stacked_figures_fit() {
         let mut p = provider("P", Access::Key);
         p.slots[0] = Some(slot(42.0, false, None));
         let u = WelcomeUsage {
             fetched_at_ms: None,
             providers: vec![p],
         };
-        assert!(quotas_fit(&u, 200, NOW), "room to spare");
-        assert!(!quotas_fit(&u, 5, NOW), "too narrow for a window");
+        let need = table_width(WINDOWS[5], 0, 1);
+        assert!(quotas_fit(&u, need), "exactly");
+        assert!(!quotas_fit(&u, need - 1), "one column less");
+    }
+
+    /// `Anthropic` with two windows, `OpenCode` Go with three, `Antigravity` with a text, and three without limits.
+    fn table(broken: bool) -> WelcomeUsage {
+        let mut a = provider("Anthropic", Access::SignedIn);
+        a.slots = [
+            Some(slot(7.0, false, Some(NOW + 3 * 3_600_000))),
+            Some(slot(30.0, false, Some(NOW + 5 * 86_400_000))),
+            None,
+        ];
+        if broken {
+            a.access = Access::Expired;
+        }
+        let mut b = provider("OpenCode Go", Access::Key);
+        b.slots = [
+            Some(slot(0.0, false, Some(NOW + 4 * 3_600_000))),
+            Some(slot(85.0, false, Some(NOW + 3 * 86_400_000))),
+            Some(slot(42.0, false, Some(NOW + 28 * 86_400_000))),
+        ];
+        let mut c = provider("Antigravity", Access::SignedIn);
+        c.note = Some("Gemini 0% used, other models 0% used".into());
+        let others = ["Anthropic API", "llama-swap", "opencode"].map(|l| provider(l, Access::Key));
+        WelcomeUsage {
+            fetched_at_ms: Some(NOW - 60_000),
+            providers: [vec![a, b, c], others.to_vec()].concat(),
+        }
     }
 
     #[test]
-    fn the_other_providers_share_a_row_only_while_the_whole_item_fits() {
-        let u = WelcomeUsage {
-            fetched_at_ms: None,
-            providers: vec![provider("Alpha", Access::Key), provider("Bravo", Access::Key)],
-        };
-        let item = 2 + "Alpha".width() + access_word(Access::Key).width();
-        let sum = item + 3 + item;
-        let has_both = |w: usize| {
-            lines_text(&provider_rows(&u, w, NOW))
-                .iter()
-                .any(|l| l.contains("Alpha") && l.contains("Bravo"))
-        };
-        assert!(!has_both(sum - 1), "one column less: a row each");
-        assert!(has_both(sum), "exactly: one row");
-        assert!(has_both(sum + 1), "one more: one row");
+    fn the_usage_table_names_the_windows_once() {
+        let got: Vec<String> = lines_text(&provider_rows(&table(false), 80, NOW))
+            .iter()
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        assert!(
+            got[0].starts_with("─ Usage ─") && got[0].ends_with("─ updated 1m ago"),
+            "{got:?}"
+        );
+        assert_eq!(got[1], "             5 hours             week                month");
+        assert_eq!(got[2], "Anthropic    ▄▄▄▄▄▄▄▄   7% 3h    ▄▄▄▄▄▄▄▄  30% 5d");
+        assert_eq!(
+            got[3],
+            "OpenCode Go  ▄▄▄▄▄▄▄▄   0% 4h    ▄▄▄▄▄▄▄▄  85% 3d    ▄▄▄▄▄▄▄▄  42% 28d"
+        );
+        assert_eq!(got[4], "Antigravity  Gemini 0% used, other models 0% used");
+        assert_eq!(got[5], "Also ready: Anthropic API, llama-swap, opencode");
+        assert_eq!(got[6], "figures: share used and time to the reset");
+        assert_eq!(got.len(), 7);
     }
 
     #[test]
-    fn the_provider_note_fits_the_heading_or_is_left_out() {
-        let mut p = provider("P", Access::Key);
-        p.slots[0] = Some(slot(42.0, false, Some(NOW + 3_600_000)));
-        let u = WelcomeUsage {
-            fetched_at_ms: Some(NOW - 3_600_000),
-            providers: vec![p],
-        };
-        let narrow = lines_text(&provider_rows(&u, 20, NOW)).join("\n");
-        assert!(
-            !narrow.contains("share") && !narrow.contains("quota"),
-            "no note fits a heading of 20 columns: {narrow}"
-        );
-        // 25 columns hold the short age ("1h ago": 13 + 6 + 2) but not the quota note ("quota 1h ago": 13 + 11 + 2).
-        let edge = lines_text(&provider_rows(&u, 25, NOW)).join("\n");
-        assert!(
-            edge.contains("1h ago") && !edge.contains("quota"),
-            "at 25 columns only the age fits: {edge}"
-        );
-        let wide = lines_text(&provider_rows(&u, 80, NOW)).join("\n");
-        assert!(
-            wide.contains("share used and time to the reset, 1h ago"),
-            "the note at 80 columns: {wide}"
-        );
+    fn a_narrow_usage_table_drops_bars_then_stacks_and_keeps_every_figure() {
+        for w in 33..=80 {
+            let got = lines_text(&provider_rows(&table(false), w, NOW));
+            let all = got.join("\n");
+            for figure in ["7% 3h", "30% 5d", "0% 4h", "85% 3d", "42% 28d"] {
+                assert!(all.contains(figure), "{figure} lost at {w}:\n{all}");
+            }
+            let words: Vec<&str> = all.split_whitespace().collect();
+            let words = words.join(" ");
+            assert!(words.contains("other models 0% used"), "text cut at {w}:\n{all}");
+            assert!(
+                words.contains("Anthropic API, llama-swap, opencode"),
+                "names cut at {w}:\n{all}"
+            );
+            assert!(got.iter().all(|line| line.width() <= w), "over {w}:\n{all}");
+        }
     }
 
     #[test]
-    fn a_name_line_marks_an_expired_login_and_keeps_the_state_when_it_fits() {
-        let expired = name_line(&provider("A", Access::Expired), 0, 80);
-        assert_eq!(expired[0].text, "○ ", "an expired login has the open mark");
-        assert!(text(&expired).contains("expired"));
-        let signed = name_line(&provider("A", Access::SignedIn), 0, 80);
-        assert_eq!(signed[0].text, "● ");
-        let p = provider("Alpha", Access::Key);
-        assert!(
-            !text(&name_line(&p, 0, 10)).contains("key"),
-            "2 + 5 + 4 = 11 is over 10"
-        );
-        assert!(text(&name_line(&p, 0, 11)).contains("key"), "exactly 11");
-        assert!(!text(&name_line(&p, 0, 5)).contains("key"), "too narrow");
-        assert!(
-            text(&name_line(&p, 10, 10)).contains("key"),
-            "a named column keeps the state word"
-        );
+    fn a_signed_out_provider_says_so_at_every_width() {
+        for w in 20..=80 {
+            let all = lines_text(&provider_rows(&table(true), w, NOW)).join(" ");
+            let words = all.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                words.contains("Anthropic signed out: sign in again with /login"),
+                "at {w}: {words}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_age_is_shortened_then_left_out() {
+        let at = |w| text(&usage_rule(w, Some(NOW - 3_600_000), NOW));
+        assert!(at(40).ends_with(" updated 1h ago"), "{}", at(40));
+        assert!(at(18).ends_with(" 1h ago") && !at(18).contains("updated"), "{}", at(18));
+        assert!(!at(12).contains("ago"), "{}", at(12));
     }
 
     fn pct_line(pct: f64, limited: bool, style: Windows, resets_at_ms: Option<u64>) -> Line {
         let mut p = provider("P", Access::Key);
         p.slots[0] = Some(slot(pct, limited, resets_at_ms));
-        windows_line(&p, style, NOW)
+        windows_line(&p, style, &[0], NOW)
     }
 
     fn pct_token(pct: f64, limited: bool) -> Token {
@@ -1787,10 +1859,57 @@ mod tests_mutants {
 
     #[test]
     fn a_style_without_the_reset_time_does_not_add_it() {
-        let line = pct_line(42.0, false, WINDOWS[5], Some(NOW + 3_600_000));
+        let line = pct_line(42.0, false, WINDOWS[6], Some(NOW + 3_600_000));
         let got = text(&line);
         assert!(!got.contains("1h"), "no reset time in a style without it: {got:?}");
         let with = pct_line(42.0, false, WINDOWS[0], Some(NOW + 3_600_000));
         assert!(text(&with).contains("1h"), "a style with the time shows it");
+    }
+
+    #[test]
+    fn the_bars_stay_long_while_the_table_fits_in_70_columns() {
+        let row = lines_text(&provider_rows(&table(false), 70, NOW))
+            .into_iter()
+            .find(|l| l.starts_with("OpenCode Go"))
+            .expect("the OpenCode row");
+        assert!(row.contains("▄▄▄▄▄▄▄▄   0% 4h"), "{row:?}");
+    }
+
+    #[test]
+    fn a_note_stays_on_its_provider_line_when_it_fits_in_49_columns() {
+        let got = lines_text(&provider_rows(&table(false), 49, NOW));
+        assert!(
+            got.contains(&"Antigravity  Gemini 0% used, other models 0% used".to_owned()),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn the_windows_stay_beside_the_name_while_they_fit_in_41_columns() {
+        let got = lines_text(&provider_rows(&table(false), 41, NOW));
+        let row = got
+            .iter()
+            .find(|l| l.starts_with("Anthropic"))
+            .expect("the Anthropic row");
+        assert!(row.contains("7% 3h"), "{got:?}");
+    }
+
+    #[test]
+    fn the_also_ready_names_fill_a_line_that_exactly_fits() {
+        let (a, b) = (provider("a", Access::Key), provider("b", Access::Key));
+        let rows = ready_rows(&[&a, &b], true, 16);
+        assert_eq!(lines_text(&rows), vec!["Also ready: a, b".to_owned()]);
+    }
+
+    #[test]
+    fn a_long_also_ready_name_is_cut_to_its_line() {
+        let (a, b) = (
+            provider("Anthropic API key provider", Access::Key),
+            provider("b", Access::Key),
+        );
+        let rows = ready_rows(&[&a, &b], true, 20);
+        for row in &rows {
+            assert!(line_width(row) <= 20, "{:?}", lines_text(&rows));
+        }
     }
 }

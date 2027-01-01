@@ -208,6 +208,11 @@ fn list(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
         ]);
     }
     print_table(&rows);
+    for entry in setup.entries(&config) {
+        if let (ExtState::Disabled, Some(why)) = (entry.state, &entry.message) {
+            println!("{}: {why}", entry.id);
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -234,20 +239,34 @@ fn switch(id: &str, on: bool, user_manifests: &[&'static str]) -> Result<ExitCod
     }
     let setup = Setup::load(user_manifests)?;
     setup.known(id)?;
-    let (config, ()) = setup.change(|config| {
+    let (_, (entries_before, entries)) = setup.change(|config| {
+        let before = setup.entries(config);
         if on {
             config.disabled.retain(|d| d != id);
         } else if !config.disabled.iter().any(|d| d == id) {
             config.disabled.push(id.to_string());
         }
-        Ok(())
+        let entries = setup.entries(config);
+        let held = entries.iter().find(|e| e.id == id && e.state == ExtState::Disabled);
+        if on && let Some(why) = held.and_then(|e| e.message.as_ref()) {
+            return Err(format!("{id} {why}: turn that on first, then run this again"));
+        }
+        Ok((before, entries))
     })?;
-    let state = setup
-        .entries(&config)
-        .into_iter()
+    let state = entries
+        .iter()
         .find(|e| e.id == id)
         .map_or(ExtState::Discovered, |e| e.state);
     println!("{id}: {}", state.as_str());
+    // Whatever this switched off through `requires`.
+    for other in entries.iter().filter(|e| e.id != id && e.state == ExtState::Disabled) {
+        let was_on = entries_before
+            .iter()
+            .any(|e| e.id == other.id && matches!(e.state, ExtState::Active | ExtState::Validated));
+        if let (true, Some(why)) = (was_on, &other.message) {
+            println!("{}: off too, it {why}", other.id);
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 

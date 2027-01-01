@@ -4,62 +4,6 @@
 
 use crate::speech;
 
-/// The destructive guard classes that have a class phrase (design 10.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Destructive {
-    /// `rm.*`, `find.*`, `shred.*` (a folder or files): "confirm delete".
-    Delete,
-    /// `rm.recursive-force-root-or-home` (home or root): "confirm delete everything".
-    DeleteEverything,
-    /// `git.reset-hard`, `git.clean*`: "confirm reset".
-    Reset,
-    /// `git.push*` with force (or mirror): "confirm force push".
-    ForcePush,
-    /// Other `git.*` destructive rules: "confirm git".
-    Git,
-    /// `xargs.*`, `parallel.*`, `dd.*`, `mkfs.*`, `redirect.*`: "confirm command".
-    Command,
-}
-
-impl Destructive {
-    /// The phrase the user says to allow a question of this class.
-    #[must_use]
-    pub fn phrase(self) -> &'static str {
-        match self {
-            Self::Delete => "confirm delete",
-            Self::DeleteEverything => "confirm delete everything",
-            Self::Reset => "confirm reset",
-            Self::ForcePush => "confirm force push",
-            Self::Git => "confirm git",
-            Self::Command => "confirm command",
-        }
-    }
-}
-
-/// The destructive class of a guard rule id, `None` for a rule that is not destructive. Every rule of a destructive
-/// family has a class, so a destructive question never falls back to the approval phrases.
-#[must_use]
-pub fn destructive_class(rule: &str) -> Option<Destructive> {
-    if ["rm.recursive-force-root-or-home", "rm.remote-home-root-or-system"].contains(&rule) {
-        Some(Destructive::DeleteEverything)
-    } else if ["rm.", "find.", "shred."].iter().any(|p| rule.starts_with(p)) {
-        Some(Destructive::Delete)
-    } else if rule == "git.reset-hard" || rule.starts_with("git.clean") {
-        Some(Destructive::Reset)
-    } else if rule.starts_with("git.push") && (rule.contains("force") || rule.contains("mirror")) {
-        Some(Destructive::ForcePush)
-    } else if rule.starts_with("git.") {
-        Some(Destructive::Git)
-    } else if ["xargs.", "parallel.", "dd.", "mkfs.", "redirect."]
-        .iter()
-        .any(|p| rule.starts_with(p))
-    {
-        Some(Destructive::Command)
-    } else {
-        None
-    }
-}
-
 /// Which closed set a question uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
@@ -68,8 +12,9 @@ pub enum Ask {
         /// Whether "allow for this session" is offered and accepted.
         session: bool,
     },
-    /// A destructive guard question of this class.
-    Destructive(Destructive),
+    /// A destructive guard question: it takes two accepts, the second one after the read-back of what will happen
+    /// (VM-74). Every dotted rule that is not a secret is asked this way.
+    Destructive,
     /// The secret rule's third try: "allow once" or "no", no session grant (VM-80).
     SecretThirdTry,
     /// The thinking-level question (switch now, compact then switch, keep the level) (VM-81).
@@ -78,17 +23,15 @@ pub enum Ask {
     Bust,
 }
 
-/// The question a rule id is asked under: a secret rule's third try, a destructive class, or `None` for anything else
-/// (the approval questions). A dotted id that no enumerated family knows is a guard rule this build does not classify:
-/// it is asked as a destructive command (its class phrase only, VM-74), never as an approval (`yes` never allows it).
+/// The question a rule id is asked under: a secret rule's third try, a destructive question for any other dotted rule, or
+/// `None` for anything else (the approval questions). A dotted id this build does not classify is asked as a destructive
+/// command: it takes the two accepts, and `yes` never allows it (VM-74).
 #[must_use]
 pub fn ask_for_rule(rule: &str) -> Option<Ask> {
     if rule.starts_with("secret.") {
         Some(Ask::SecretThirdTry)
-    } else if let Some(class) = destructive_class(rule) {
-        Some(Ask::Destructive(class))
     } else if rule.contains('.') {
-        Some(Ask::Destructive(Destructive::Command))
+        Some(Ask::Destructive)
     } else {
         None
     }
@@ -132,27 +75,34 @@ pub struct ClosedSet {
 pub fn set_for(ask: Ask) -> ClosedSet {
     match ask {
         Ask::Approval { session } => {
-            let mut allow = vec![("yes", Pick::Once), ("allow", Pick::Once), ("allow once", Pick::Once)];
-            let mut say = vec!["yes", "allow once"];
+            let mut allow = vec![
+                ("accept", Pick::Once),
+                ("yes", Pick::Once),
+                ("allow", Pick::Once),
+                ("allow once", Pick::Once),
+            ];
+            let mut say = vec!["accept"];
             if session {
                 allow.push(("allow for this session", Pick::Session));
                 say.push("allow for this session");
             }
             ClosedSet {
                 allow,
-                deny: vec!["no", "deny", "dont", "stop", "cancel", "cancel that"],
+                deny: vec!["reject", "no", "deny", "dont", "stop", "cancel", "cancel that"],
                 say,
             }
         }
-        Ask::Destructive(class) => ClosedSet {
-            allow: vec![(class.phrase(), Pick::Once)],
-            deny: vec!["no", "deny", "stop", "cancel", "cancel that"],
-            say: vec![class.phrase()],
+        // One accept only: `yes`, `allow` and `allow once` never allow a destructive question (VM-74). The question asks for
+        // the second accept itself (`Question`).
+        Ask::Destructive => ClosedSet {
+            allow: vec![("accept", Pick::Once)],
+            deny: vec!["reject", "no", "deny", "dont", "stop", "cancel", "cancel that"],
+            say: vec!["accept"],
         },
         Ask::SecretThirdTry => ClosedSet {
-            allow: vec![("allow once", Pick::Once)],
-            deny: vec!["no", "deny", "stop", "cancel"],
-            say: vec!["allow once"],
+            allow: vec![("accept", Pick::Once), ("allow once", Pick::Once)],
+            deny: vec!["reject", "no", "deny", "stop", "cancel"],
+            say: vec!["accept"],
         },
         Ask::Thinking => ClosedSet {
             allow: vec![
@@ -270,11 +220,14 @@ pub fn judge(set: &ClosedSet, utterance: &str) -> Verdict {
     reask(set, utterance, &normal)
 }
 
-/// The phrases a question names, as read out: "confirm delete, or no", "yes, allow once, or no".
+/// The phrases a question names, as read out: "accept, or reject", "yes, allow once, or no" (the last phrase is `reject` where
+/// the set denies with it, else `no`).
 #[must_use]
 pub fn say_line(set: &ClosedSet) -> String {
     let mut items: Vec<&str> = set.say.clone();
-    if set.deny.contains(&"no") {
+    if set.deny.contains(&"reject") {
+        items.push("reject");
+    } else if set.deny.contains(&"no") {
         items.push("no");
     }
     match items.as_slice() {

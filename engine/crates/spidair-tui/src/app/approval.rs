@@ -15,6 +15,7 @@ use spidair_types::BoxFuture;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use super::dialogs::Reply;
 use super::{App, UiRequest};
 use crate::dialog::{Dialog, DialogOutcome};
 
@@ -50,8 +51,30 @@ struct UiBridge {
     next: AtomicU64,
 }
 
+/// Tells the UI loop that a question was withdrawn when its future is dropped before the answer came in (a voice answer
+/// came first, or the tool call was cancelled). Disarmed once the await is over: an answer, a refusal or an expiry was
+/// already told to the UI.
+struct Withdraw {
+    ui: UnboundedSender<UiRequest>,
+    id: ApprovalId,
+    armed: bool,
+}
+
+impl Drop for Withdraw {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ui.send(UiRequest::ApproveWithdrawn { id: self.id }).ok();
+        }
+    }
+}
+
 impl AskBridge for UiBridge {
     fn ask(&self, request: AskRequest) -> BoxFuture<'_, Answer> {
+        // Nobody watches the front of a question asked without a screen's watch: its sender goes nowhere.
+        self.ask_shown(request, tokio::sync::watch::channel(false).0)
+    }
+
+    fn ask_shown(&self, request: AskRequest, front: tokio::sync::watch::Sender<bool>) -> BoxFuture<'_, Answer> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             let id = ApprovalId(self.next.fetch_add(1, Ordering::Relaxed));
@@ -60,11 +83,19 @@ impl AskBridge for UiBridge {
                 request,
                 until: Instant::now() + APPROVAL_TIMEOUT,
                 reply,
+                front,
             };
             if self.ui.send(asked).is_err() {
                 return Answer::Deny;
             }
-            match tokio::time::timeout(APPROVAL_TIMEOUT, answer).await {
+            let mut withdraw = Withdraw {
+                ui: self.ui.clone(),
+                id,
+                armed: true,
+            };
+            let waited = tokio::time::timeout(APPROVAL_TIMEOUT, answer).await;
+            withdraw.armed = false;
+            match waited {
                 Ok(Ok(given)) => given,
                 // The dialog went away (the app dropped it, or the loop ended): nothing runs unasked.
                 Ok(Err(_)) => Answer::Deny,
@@ -79,6 +110,27 @@ impl AskBridge for UiBridge {
 }
 
 impl App {
+    /// Tells each waiting approval's call whether its dialog is in front on screen: `shown` is whether the frame just drawn
+    /// showed the front dialog, uncovered. The approval in front since `now` keeps its clicks for a short time (see
+    /// `answer_guard`).
+    pub(super) fn sync_front(&mut self, shown: bool, now: Instant) {
+        let front = match self.dialogs.front() {
+            Some((Dialog::Approval(_), Reply::Approve(id, ..))) if shown => Some(*id),
+            _ => None,
+        };
+        for (_, reply) in &self.dialogs {
+            if let Reply::Approve(id, _, _, front_sender) = reply {
+                let on = front == Some(*id);
+                front_sender.send_if_modified(|value| std::mem::replace(value, on) != on);
+            }
+        }
+        match (front, self.front_approval) {
+            (Some(id), Some((was, _))) if was == id => {}
+            (Some(id), _) => self.front_approval = Some((id, now)),
+            (None, _) => self.front_approval = None,
+        }
+    }
+
     /// Moves the countdowns of the waiting approvals to `now`; true when the one on screen changed.
     pub(super) fn count_down(&mut self, now: Instant) -> bool {
         let mut shown = false;
@@ -111,6 +163,7 @@ pub(super) fn answer(outcome: &DialogOutcome, session: bool) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::AppCommand;
     use super::*;
     use crate::theme::Theme;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -127,6 +180,7 @@ mod tests {
             detail: detail.to_owned(),
             offers_session: true,
             deny_focused: false,
+            rule: None,
         }
     }
 
@@ -163,11 +217,18 @@ mod tests {
     /// `request`, refused without an answer at `end`.
     fn ending(request: UiRequest, end: Instant) -> UiRequest {
         match request {
-            UiRequest::Approve { id, request, reply, .. } => UiRequest::Approve {
+            UiRequest::Approve {
+                id,
+                request,
+                reply,
+                front,
+                ..
+            } => UiRequest::Approve {
                 id,
                 request,
                 until: end,
                 reply,
+                front,
             },
             other => other,
         }
@@ -482,5 +543,463 @@ mod tests {
         drop(answer);
         app.tick(now);
         assert_eq!(app.dialogs(), 0);
+    }
+
+    /// The column and row of the first screen text that is `text`, as the app draws it now.
+    fn at(app: &mut App, text: &str) -> (u16, u16) {
+        let shown = screen(app);
+        let (y, line) = shown
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(text))
+            .expect("drawn");
+        let x = line.split(text).next().unwrap_or_default().chars().count();
+        (u16::try_from(x).expect("a column"), u16::try_from(y).expect("a row"))
+    }
+
+    /// A left press at `column`, `row` (no release: the press is what answers).
+    fn click(app: &mut App, (column, row): (u16, u16), now: Instant) -> Option<AppCommand> {
+        let press = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_terminal(Event::Mouse(press), now)
+    }
+
+    /// Two questions queued: a double click answers only the first, the second press being the same press. A press
+    /// after the same-press time answers the second.
+    #[tokio::test]
+    async fn a_double_click_answers_only_the_first_question() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let first = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        let second = ask(&bridge, "rm -rf target");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_secs(1));
+        assert_eq!(first.await.expect("answered"), Answer::AllowOnce);
+        assert_eq!(app.dialogs(), 1);
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_millis(1_050));
+        assert_eq!(app.dialogs(), 1, "the second press answers nothing");
+        assert!(!second.is_finished());
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_secs(2));
+        assert_eq!(second.await.expect("answered"), Answer::AllowOnce);
+        assert_eq!(app.dialogs(), 0);
+    }
+
+    /// A questionnaire answered by a second click takes its dialog away; the approval behind it gets no press from that same
+    /// click (`answer_guard`: any dialog taken away counts, not only an approval).
+    #[tokio::test]
+    async fn a_click_that_answers_a_questionnaire_does_not_answer_the_approval_behind_it() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let args = serde_json::json!({"questions": [{"question": "Which?", "header": "Pick",
+            "options": [{"label": "first-choice", "description": "a"}, {"label": "second-choice", "description": "b"}]}]});
+        let questionnaire = spidair_ask::Questionnaire::from_args(args).expect("valid");
+        let (reply, _answer) = oneshot::channel();
+        app.handle_ui(UiRequest::Ask(spidair_ask::AskRequest { questionnaire, reply }), now);
+        let approval = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        assert_eq!(app.dialogs(), 2);
+
+        // the first option is focused already: the first click moves to the second, the second click selects it, so the
+        // questionnaire is answered and taken away
+        let row = at(&mut app, "second-choice");
+        click(&mut app, row, now + Duration::from_secs(1));
+        let row = at(&mut app, "second-choice");
+        click(&mut app, row, now + Duration::from_millis(1_100));
+        assert_eq!(app.dialogs(), 1, "the questionnaire is gone");
+        // the press right after it answers nothing: the approval is not answered by that click
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_millis(1_150));
+        assert_eq!(
+            app.dialogs(),
+            1,
+            "the approval behind it is not answered by the same click"
+        );
+        assert!(!approval.is_finished());
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_secs(3));
+        assert_eq!(approval.await.expect("answered"), Answer::AllowOnce);
+    }
+
+    /// A press on the dialog's detail or beside its choices answers nothing, and what is behind it gets no press.
+    #[tokio::test]
+    async fn a_press_beside_a_choice_answers_nothing() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let pending = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        let (x, y) = at(&mut app, "Allow once");
+        click(&mut app, (x + 40, y), now);
+        let detail = at(&mut app, "rm -rf build");
+        click(&mut app, detail, now);
+        assert_eq!(app.dialogs(), 1, "neither press answered");
+        assert!(!pending.is_finished());
+    }
+
+    /// A question whose future is dropped (a voice answer came first) takes its own dialog down at once, with no notice,
+    /// and a key pressed just after it answers nothing behind it.
+    #[tokio::test]
+    async fn a_dropped_question_takes_only_its_dialog_and_no_notice() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let withdrawn = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        let behind = ask(&bridge, "rm -rf target");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+
+        withdrawn.abort();
+        assert!(withdrawn.await.expect_err("cancelled").is_cancelled());
+        let withdrawal = asked.recv().await.expect("the withdrawal reached the UI");
+        assert!(matches!(withdrawal, UiRequest::ApproveWithdrawn { .. }), "a withdrawal");
+        app.handle_ui(withdrawal, now + Duration::from_secs(1));
+        assert_eq!(app.dialogs(), 1, "only its dialog went");
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("rm -rf target") && !shown.contains("rm -rf build"),
+            "{shown}"
+        );
+        assert!(!shown.contains("no answer within"), "no notice: {shown}");
+
+        press(KeyCode::Char('y'), &mut app, now + Duration::from_millis(1_100));
+        assert_eq!(
+            app.dialogs(),
+            1,
+            "a key aimed at the withdrawn question answers nothing"
+        );
+        press(KeyCode::Char('y'), &mut app, now + Duration::from_secs(2));
+        assert_eq!(behind.await.expect("answered"), Answer::AllowOnce);
+    }
+
+    /// One tool call's ask with its front sender, as the screen's bridge gets it.
+    fn ask_in_front(
+        bridge: &Arc<dyn AskBridge>,
+        detail: &str,
+        front: tokio::sync::watch::Sender<bool>,
+    ) -> JoinHandle<Answer> {
+        let bridge = Arc::clone(bridge);
+        let request = question(detail);
+        tokio::spawn(async move { bridge.ask_shown(request, front).await })
+    }
+
+    /// The call of a question in front learns that its dialog is in front once it is drawn; a question queued behind it
+    /// learns nothing until the one before it is answered.
+    #[tokio::test]
+    async fn the_front_approval_tells_its_call_it_is_on_screen() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        app.fix_draw_clock(Some(now));
+        let (front_a, a_in_front) = tokio::sync::watch::channel(false);
+        let first = ask_in_front(&bridge, "rm -rf build", front_a);
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        assert!(!*a_in_front.borrow(), "not drawn yet: not in front");
+        screen(&mut app);
+        assert!(*a_in_front.borrow(), "drawn in front: true");
+        let (front_b, b_in_front) = tokio::sync::watch::channel(false);
+        let second = ask_in_front(&bridge, "rm -rf target", front_b);
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        screen(&mut app);
+        assert!(*a_in_front.borrow(), "the first one stays in front");
+        assert!(!*b_in_front.borrow(), "the one behind it is not in front");
+        press(KeyCode::Char('y'), &mut app, now + Duration::from_secs(2));
+        assert_eq!(first.await.expect("answered"), Answer::AllowOnce);
+        screen(&mut app);
+        assert!(
+            *b_in_front.borrow(),
+            "the one behind it is in front once the first is answered"
+        );
+        press(KeyCode::Char('n'), &mut app, now + Duration::from_secs(3));
+        assert_eq!(second.await.expect("answered"), Answer::Deny);
+    }
+
+    /// The approval came to the front as the list before it vanished, under a click and an Enter 50 ms after: neither
+    /// answers it. 400 ms after the last of them, the click does.
+    #[tokio::test]
+    async fn a_click_on_an_approval_that_just_came_to_the_front_answers_nothing() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let asked_at = Instant::now();
+        let now = asked_at + Duration::from_secs(1);
+        app.fix_draw_clock(Some(now));
+        // a list is asked first; the approval waits behind it since `asked_at`
+        let (select, pick) = oneshot::channel();
+        app.handle_ui(
+            UiRequest::Select {
+                title: "Pick".into(),
+                items: vec!["one".into(), "two".into()],
+                reply: select,
+            },
+            asked_at,
+        );
+        let approval = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), asked_at);
+        screen(&mut app);
+        // the list's requester gives up: the approval comes to the front now
+        drop(pick);
+        app.handle_ui(UiRequest::SetWorking(None), now);
+        screen(&mut app);
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_millis(50));
+        assert_eq!(app.dialogs(), 1, "a click 50 ms after it came up answers nothing");
+        press(KeyCode::Enter, &mut app, now + Duration::from_millis(100));
+        assert_eq!(app.dialogs(), 1, "Enter 50 ms after it came up answers nothing");
+        // the Enter started its wait again: the click 400 ms after it answers
+        let once = at(&mut app, "Allow once");
+        click(&mut app, once, now + Duration::from_millis(520));
+        assert_eq!(approval.await.expect("answered"), Answer::AllowOnce);
+        assert_eq!(app.dialogs(), 0);
+    }
+
+    /// Puts a dialog of `kind` in front (a yes/no, a text, a questionnaire, an approval); the returned call gives it up.
+    async fn dialog_in_front(
+        kind: usize,
+        app: &mut App,
+        bridge: &Arc<dyn AskBridge>,
+        asked: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>,
+        now: Instant,
+    ) -> Box<dyn FnOnce()> {
+        let title = "Sure?".to_owned();
+        match kind {
+            0 => {
+                let (reply, answer) = oneshot::channel();
+                let message = String::new();
+                app.handle_ui(UiRequest::Confirm { title, message, reply }, now);
+                Box::new(move || drop(answer))
+            }
+            1 => {
+                let (reply, answer) = oneshot::channel();
+                let (placeholder, masked) = (None, false);
+                let input = UiRequest::Input {
+                    title,
+                    placeholder,
+                    masked,
+                    reply,
+                };
+                app.handle_ui(input, now);
+                Box::new(move || drop(answer))
+            }
+            2 => {
+                let args = serde_json::json!({"questions": [{"question": "Which?", "header": "Pick",
+                    "options": [{"label": "a", "description": "a"}, {"label": "b", "description": "b"}]}]});
+                let questionnaire = spidair_ask::Questionnaire::from_args(args).expect("valid");
+                let (reply, answer) = oneshot::channel();
+                app.handle_ui(UiRequest::Ask(spidair_ask::AskRequest { questionnaire, reply }), now);
+                Box::new(move || drop(answer))
+            }
+            _ => {
+                let first = ask(bridge, "rm -rf build");
+                app.handle_ui(asked.recv().await.expect("asked"), now);
+                Box::new(move || first.abort())
+            }
+        }
+    }
+
+    /// An approval behind the dialog in front, whose asker then goes away: a key aimed at that dialog answers neither.
+    #[tokio::test]
+    async fn a_key_aimed_at_a_dialog_whose_asker_gave_up_answers_nothing_behind_it() {
+        for kind in 0..4 {
+            let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let bridge = approval_bridge(ui);
+            let mut app = App::new(Theme::default());
+            let now = Instant::now();
+            let gone = dialog_in_front(kind, &mut app, &bridge, &mut asked, now).await;
+            let behind = ask(&bridge, "rm -rf target");
+            app.handle_ui(asked.recv().await.expect("asked"), now);
+            gone();
+            tokio::task::yield_now().await;
+            app.tick(now);
+            assert_eq!(app.dialogs(), 1, "{kind}");
+            press(KeyCode::Char('y'), &mut app, now);
+            assert_eq!(app.dialogs(), 1, "{kind}: the key answers nothing");
+            behind.abort();
+        }
+    }
+
+    /// The id of the approval a request carries.
+    fn id_of(request: &UiRequest) -> ApprovalId {
+        match request {
+            UiRequest::Approve { id, .. } => *id,
+            _ => panic!("an approval"),
+        }
+    }
+
+    /// Asks about `detail` and puts the question on `app`'s screen; its id and its call.
+    async fn ask_on_screen(
+        app: &mut App,
+        bridge: &Arc<dyn AskBridge>,
+        asked: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>,
+        detail: &str,
+        now: Instant,
+    ) -> (ApprovalId, JoinHandle<Answer>) {
+        let call = ask(bridge, detail);
+        let request = asked.recv().await.expect("asked");
+        let id = id_of(&request);
+        app.handle_ui(request, now);
+        (id, call)
+    }
+
+    /// A withdrawal that reaches the screen before the call's future is gone takes that dialog, and only the front one's
+    /// holds the keys.
+    #[tokio::test]
+    async fn a_withdrawal_takes_its_own_dialog_and_holds_keys_when_it_was_in_front() {
+        for front in [true, false] {
+            let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let bridge = approval_bridge(ui);
+            let mut app = App::new(Theme::default());
+            let now = Instant::now();
+            let (first, _first) = ask_on_screen(&mut app, &bridge, &mut asked, "rm -rf build", now).await;
+            let (behind, _behind) = ask_on_screen(&mut app, &bridge, &mut asked, "rm -rf target", now).await;
+            let id = [behind, first][usize::from(front)];
+            app.handle_ui(UiRequest::ApproveWithdrawn { id }, now);
+            assert_eq!(app.dialogs(), 1, "front {front}");
+            press(KeyCode::Char('y'), &mut app, now);
+            assert_eq!(app.dialogs(), usize::from(front), "front {front}");
+        }
+    }
+
+    /// The withdrawal of a dialog that the screen already took down holds the keys from when it arrives.
+    #[tokio::test]
+    async fn a_late_withdrawal_of_the_front_dialog_holds_the_keys_again() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let first = ask(&bridge, "rm -rf build");
+        let request = asked.recv().await.expect("asked");
+        let id = id_of(&request);
+        app.handle_ui(request, now);
+        let behind = ask(&bridge, "rm -rf target");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        first.abort();
+        drop(first.await);
+        app.tick(now);
+        let later = now + Duration::from_secs(1);
+        app.handle_ui(UiRequest::ApproveWithdrawn { id }, later);
+        press(KeyCode::Char('y'), &mut app, later);
+        assert_eq!(app.dialogs(), 1, "the key answers nothing");
+        behind.abort();
+    }
+
+    #[tokio::test]
+    async fn a_waiting_approval_names_the_spoken_answers_once_voice_is_on() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        let pending = ask(&bridge, "rm -rf build");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        assert!(!screen(&mut app).contains("Or say"), "voice is off");
+        app.handle_ui(UiRequest::Voice(crate::voice::strip::SpeechEvent::Power(true)), now);
+        app.handle_ui(UiRequest::SetWorking(None), now);
+        let shown = screen(&mut app);
+        assert!(shown.contains("Or say"), "{shown}");
+        pending.abort();
+    }
+
+    /// Answers the approval on screen "Allow once", by its key or by a click.
+    fn allow_once(app: &mut App, by_key: bool, now: Instant) {
+        if by_key {
+            press(KeyCode::Char('y'), app, now);
+        } else {
+            let once = at(app, "Allow once");
+            click(app, once, now);
+        }
+    }
+
+    /// A press that answered nothing holds neither the next key nor the next click; a click at the end of the same-press
+    /// time answers.
+    #[tokio::test]
+    async fn only_a_press_that_answers_holds_what_follows_it() {
+        for by_key in [true, false] {
+            let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let bridge = approval_bridge(ui);
+            let mut app = App::new(Theme::default());
+            let now = Instant::now();
+            app.fix_draw_clock(Some(now));
+            let pending = ask(&bridge, "rm -rf build");
+            app.handle_ui(asked.recv().await.expect("asked"), now);
+            let detail = at(&mut app, "rm -rf build");
+            let later = now + crate::app::answer_guard::SAME_PRESS;
+            click(&mut app, detail, later);
+            allow_once(&mut app, by_key, later);
+            assert_eq!(app.dialogs(), 0, "by key {by_key}");
+            assert_eq!(pending.await.expect("answered"), Answer::AllowOnce);
+        }
+    }
+
+    /// A dialog under an overlay is not in front; its call hears of a change once, not at every frame; and the time it came
+    /// to the front is kept until another one takes its place.
+    #[tokio::test]
+    async fn the_front_is_told_only_for_an_uncovered_dialog_and_only_when_it_changes() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        app.fix_draw_clock(Some(now));
+        let (front, mut in_front) = tokio::sync::watch::channel(false);
+        let first = ask_in_front(&bridge, "rm -rf build", front);
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        app.open_overlay(crate::overlay::Overlay::Resume(
+            crate::overlay::resume::ResumePanel::new(""),
+        ));
+        screen(&mut app);
+        assert!(!*in_front.borrow_and_update(), "under an overlay");
+
+        app.sync_front(false, now);
+        assert!(!in_front.has_changed().expect("asked"), "nothing changed");
+        app.sync_front(true, now);
+        assert!(*in_front.borrow_and_update());
+        app.sync_front(true, now + Duration::from_secs(1));
+        assert!(!in_front.has_changed().expect("asked"), "nothing changed");
+        assert_eq!(app.front_approval.map(|(_, since)| since), Some(now), "kept");
+        app.sync_front(false, now);
+        assert!(!*in_front.borrow_and_update(), "covered again");
+        assert_eq!(app.front_approval, None);
+
+        app.sync_front(true, now);
+        let second = ask(&bridge, "rm -rf target");
+        app.handle_ui(asked.recv().await.expect("asked"), now);
+        app.dialogs.pop_front();
+        app.sync_front(true, now + Duration::from_secs(2));
+        assert_eq!(
+            app.front_approval.map(|(_, since)| since),
+            Some(now + Duration::from_secs(2)),
+            "another dialog in front starts its own time"
+        );
+        first.abort();
+        second.abort();
+    }
+
+    /// A screen too short for the dialog shows none of it, so its call does not hear that it is in front.
+    #[tokio::test]
+    async fn a_screen_with_no_room_for_the_dialog_puts_nothing_in_front() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = approval_bridge(ui);
+        let mut app = App::new(Theme::default());
+        let (front, in_front) = tokio::sync::watch::channel(false);
+        let pending = ask_in_front(&bridge, "rm -rf build", front);
+        app.handle_ui(asked.recv().await.expect("asked"), Instant::now());
+        let mut term = Terminal::new(TestBackend::new(120, 0)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert!(!*in_front.borrow());
+        pending.abort();
     }
 }

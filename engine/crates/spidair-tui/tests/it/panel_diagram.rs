@@ -343,13 +343,13 @@ fn largest_fixture_renders_fast() {
     assert!(median < budget, "median {median:.3} ms exceeds the {budget} ms budget");
 }
 
-// The Diagrams tab: the view through the side panel. Newest first, Left/Right, each diagram's own scroll, the
+// The Canvas tab: the view through the side panel. Newest first, Left/Right, each diagram's own scroll, the
 // header's `n/m`, and the empty state. Sources are the fixtures above.
 
 /// The widest diagram (in columns) `open_newest` accepts here: the fixtures are narrower than this.
 const CAP: u16 = 200;
 
-/// A side panel holding one Diagrams view, focused or not as `focused` says. Low motion: switches are instant.
+/// A side panel holding one Canvas view, focused or not as `focused` says. Low motion: switches are instant.
 fn tab(focused: bool) -> SidePanel {
     let mut p = SidePanel::new(vec![Box::new(DiagramsView::default()) as Box<dyn SideView>], true);
     p.set_focused(focused);
@@ -358,7 +358,7 @@ fn tab(focused: bool) -> SidePanel {
 
 #[expect(
     clippy::expect_used,
-    reason = "a panel built by this file always holds the Diagrams view"
+    reason = "a panel built by this file always holds the Canvas view"
 )]
 fn view(p: &mut SidePanel) -> &mut DiagramsView {
     p.view_mut::<DiagramsView>().expect("the diagrams view")
@@ -426,10 +426,10 @@ fn the_header_is_the_title_and_the_meta_is_the_newest_first_position() {
     open(&mut p, "syn-06-flowchart-td-decision.mmd");
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
     let v = view(&mut p);
-    assert_eq!(v.title(), "Diagrams");
+    assert_eq!(v.title(), "Canvas");
     assert_eq!(v.meta(), "1/2 · 100%", "the newest is shown first");
     let rows = draw(&mut p, 60, 14);
-    assert!(rows.iter().any(|r| r.contains("Diagrams")), "the title row: {rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("Canvas")), "the title row: {rows:#?}");
 }
 
 #[test]

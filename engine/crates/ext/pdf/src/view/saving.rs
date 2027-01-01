@@ -1,7 +1,8 @@
 //! What is drawn goes to the notes file at every change, and into the PDF or a copy of it when asked. A signed PDF is changed only
 //! after a warning.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -77,14 +78,23 @@ impl PdfView {
         self.live_rev += 1;
     }
 
-    /// The name of the exported copy.
-    pub(super) fn copy_name(&self) -> String {
-        let stem = self.path.as_deref().and_then(Path::file_stem);
-        let stem = stem.map_or_else(|| "copy".to_owned(), |s| s.to_string_lossy().into_owned());
-        format!("{stem}.annotated.pdf")
+    /// The file the copy of `path` is written to: `<name>.annotated.pdf` beside it, `<name>.annotated-2.pdf` and so on while
+    /// there is a file of that name, which is never replaced.
+    fn copy_of(path: &Path) -> PathBuf {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let named = |end: String| path.with_file_name(format!("{stem}.annotated{end}.pdf"));
+        let mut out = named(String::new());
+        for n in 2_u32.. {
+            // A link to nothing is a name that is taken too.
+            if fs::symlink_metadata(&out).is_err() {
+                break;
+            }
+            out = named(format!("-{n}"));
+        }
+        out
     }
 
-    /// Exports the open file as `<name>.annotated.pdf` next to it, with the marks and with the highlights as Text
+    /// Exports the open file as `<name>.annotated.pdf` next to it (see [`PdfView::copy_of`]), with the marks and with the highlights as Text
     /// annotations. The PDF itself is not changed. The result comes back as a notice.
     pub(super) fn export(&mut self) {
         let Some(path) = self.path.clone() else {
@@ -93,7 +103,12 @@ impl PdfView {
         if self.not_open_yet() {
             return;
         }
-        let out = path.with_file_name(self.copy_name());
+        if self.copying.is_some() {
+            self.notice = Some("a copy is being written".into());
+            return;
+        }
+        let out = Self::copy_of(&path);
+        self.copying = out.file_name().map(|name| name.to_string_lossy().into_owned());
         let notes: Vec<AnnotNote> = self
             .highlights
             .iter()
@@ -103,6 +118,7 @@ impl PdfView {
                     Some(note) if !note.is_empty() => format!("{}: {note}", h.quote),
                     _ => h.quote.clone(),
                 },
+                author: h.by_agent().then(|| "spidair agent".to_owned()),
             })
             .collect();
         self.notice = None;
@@ -114,6 +130,9 @@ impl PdfView {
             notes,
             seen: None,
         };
+        if self.worker.is_none() {
+            return self.export_done(Err("no PDF is open".into()));
+        }
         self.ask(Tag::Export(self.generation), request);
     }
 

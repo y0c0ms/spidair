@@ -21,6 +21,10 @@ use crate::voice::strip::{SpeechEvent, VoiceStrip};
 
 /// The panel's state inside the app.
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four unrelated facts, each read on its own"
+)]
 pub(super) struct VoiceUi {
     /// The reducer: the call, the live line and the agent's text.
     pub(super) strip: VoiceStrip,
@@ -32,6 +36,8 @@ pub(super) struct VoiceUi {
     pub(super) configured: bool,
     /// The second and the word of the reply the last frame showed.
     shown: Option<(u64, usize)>,
+    /// The terminal was asked to report every move of the pointer.
+    moves: bool,
     /// Hold to speak: the recording and its sign.
     pub(super) hold: crate::voice::hold::Hold,
     /// Hold to speak can work here: its button shows.
@@ -71,6 +77,26 @@ impl App {
     /// The command the last voice key or click asked of the host, if any; the caller sends it on the command channel.
     pub(super) fn take_voice_command(&mut self) -> Option<VoiceCommand> {
         self.voice.outbox.take()
+    }
+
+    /// A speed picked here: the host is told, and the highlight goes at it from now on.
+    fn pick_speed(&mut self, speed: Speed, now: Instant) {
+        self.voice.controls.pick(speed, &mut SpeedSink(&mut self.voice.outbox));
+        self.voice.strip.apply(SpeechEvent::Speed(speed), now);
+    }
+
+    /// The terminal modes to write after a frame: with voice on every move of the pointer is reported, so the panel's
+    /// buttons can show it. `rewritten`: the frame's other bytes turned those reports off.
+    pub(super) fn voice_mouse_modes(&mut self, rewritten: bool) -> &'static [u8] {
+        let on = self.voice.strip.is_on();
+        let was = std::mem::replace(&mut self.voice.moves, on);
+        if on && (!was || rewritten) {
+            b"\x1b[?1003h"
+        } else if !on && was && !self.shows_picture() {
+            b"\x1b[?1003l\x1b[?1002h"
+        } else {
+            b""
+        }
     }
 
     /// A voice event (from the helper, or a test) at `now`.
@@ -197,7 +223,7 @@ impl App {
                 KeyCode::Down | KeyCode::Right => self.voice.controls.move_highlight(1),
                 _ => {
                     let value = self.voice.controls.highlight();
-                    self.voice.controls.pick(value, &mut SpeedSink(&mut self.voice.outbox));
+                    self.pick_speed(value, now);
                 }
             }
             self.dirty = true;
@@ -250,19 +276,31 @@ impl App {
     /// A mouse press on the round button or a control of the panel (from the last frame). `true` when it was one. A
     /// dialog or the overlay in front takes the press first (the same guard as the keys' dialog and overlay).
     pub(super) fn voice_mouse(&mut self, m: MouseEvent, now: Instant) -> bool {
-        if m.kind != MouseEventKind::Down(MouseButton::Left) || !self.dialogs.is_empty() || self.overlay.is_some() {
+        if !self.dialogs.is_empty() || self.overlay.is_some() {
+            self.dirty |= self.voice.controls.point(None, None);
             return false;
         }
-        let Some(hit) = self.voice.controls.hit_at(m.column, m.row) else {
+        let under = self.voice.controls.hit_at(m.column, m.row);
+        match m.kind {
+            // The pointer only changes the look: the event goes on to whatever else wants it.
+            MouseEventKind::Moved | MouseEventKind::Up(MouseButton::Left) => {
+                self.dirty |= self.voice.controls.point(under, None);
+                return false;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return false,
+        }
+        let Some(hit) = under else {
             return false;
         };
+        self.voice.controls.point(under, under);
         match hit {
             Hit::Hold => return false,
             Hit::Round => self.voice_toggle(now),
             Hit::Mute => self.voice_mute(now),
             Hit::Stop => self.voice_stop(now),
             Hit::Speed => self.voice.controls.toggle_picker(),
-            Hit::Pick(speed) => self.voice.controls.pick(speed, &mut SpeedSink(&mut self.voice.outbox)),
+            Hit::Pick(speed) => self.pick_speed(speed, now),
         }
         self.dirty = true;
         true
@@ -276,7 +314,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    use crate::theme::Token;
     use crossterm::event::KeyModifiers;
+    use ratatui::style::{Color, Modifier};
 
     use super::*;
     use crate::app::UiRequest;
@@ -425,7 +465,7 @@ mod tests {
         app.voice_event(SpeechEvent::Power(true), t0);
         app.voice_event(SpeechEvent::Speed(Speed::spoken(115)), t0);
         let screen = screen_text(&mut app, 100, 30);
-        assert!(screen.contains("[1.15x]"), "{screen}");
+        assert!(screen.contains(" 1.15x "), "{screen}");
     }
 
     /// A reply may be read out for minutes (operator, 2026-12-28): one Esc ends that, and the next ones do what they did.
@@ -713,5 +753,199 @@ mod tests {
             Some(AppCommand::Voice(VoiceCommand::On)),
             "a click on the mic starts voice"
         );
+    }
+
+    /// A move of the pointer to `(x, y)` with no button down.
+    fn moved_to(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// A left release at `(x, y)`.
+    fn release_at(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// The colour the cell `(x, y)` is filled with in a fresh draw of the 100 by 30 screen: its background, or its
+    /// foreground where the cell is reversed (a `filled` style).
+    fn bg_at(app: &mut App, (x, y): (u16, u16)) -> Color {
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let cell = &term.backend().buffer()[(x, y)];
+        if cell.modifier.contains(Modifier::REVERSED) {
+            cell.fg
+        } else {
+            cell.bg
+        }
+    }
+
+    #[test]
+    fn a_pointer_over_a_button_fills_it_until_it_leaves() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "mute mic");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "at rest: the dim fill"
+        );
+        assert!(!app.needs_draw(), "the frame is drawn");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().hover(), Some(Hit::Mute));
+        assert!(app.needs_draw(), "a pointer over a button asks for a frame");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "under the pointer: Accent"
+        );
+        app.voice_mouse(moved_to(0, 0), t0);
+        assert_eq!(app.voice_controls().hover(), None, "off the buttons nothing is hovered");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "and the fill goes"
+        );
+    }
+
+    #[test]
+    fn a_press_holds_the_button_down_until_the_release() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "1x");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(bg_at(&mut app, cell), theme.color(Token::Accent), "hovered: Accent");
+        app.voice_mouse(press_at(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().pressed(), Some(Hit::Speed));
+        assert_eq!(bg_at(&mut app, cell), theme.color(Token::Text), "held down: Text");
+        app.voice_mouse(release_at(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().pressed(), None, "the release lets the button up");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "the picker is open: the speed button stays Accent"
+        );
+    }
+
+    #[test]
+    fn the_speed_button_is_filled_while_the_picker_is_open_from_the_keys() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "1x");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "at rest: the dim fill"
+        );
+        alt(&mut app, 's', t0);
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "the open picker: Accent"
+        );
+    }
+
+    #[test]
+    fn the_mute_and_the_stop_controls_show_their_state_and_when_they_work() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let mute = cell_of(&mut app, "mute mic");
+        let speed = cell_of(&mut app, "1x");
+        let stop = cell_of(&mut app, "stop speaking");
+        assert_eq!(
+            bg_at(&mut app, mute),
+            theme.color(Token::SelectedBg),
+            "mute works at rest"
+        );
+        assert_ne!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "stop is dimmed while nothing is said"
+        );
+        app.voice_event(SpeechEvent::Speaking, t0);
+        let stop = cell_of(&mut app, "stop speaking");
+        assert_eq!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "stop works while speech goes on"
+        );
+        alt(&mut app, 'u', t0);
+        let mute = cell_of(&mut app, "unmute mic");
+        assert_eq!(
+            bg_at(&mut app, mute),
+            theme.color(Token::Error),
+            "muted: the mute button is Error"
+        );
+        assert_eq!(
+            bg_at(&mut app, speed),
+            theme.color(Token::SelectedBg),
+            "muting fills nothing else"
+        );
+        assert_eq!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "and not the stop one"
+        );
+    }
+
+    #[test]
+    fn a_dialog_over_a_hovered_button_asks_for_a_frame_when_the_hover_goes() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let cell = cell_of(&mut app, "mute mic");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        let _ = bg_at(&mut app, cell);
+        open_dialog(&mut app, t0);
+        let _ = bg_at(&mut app, cell);
+        assert!(!app.needs_draw(), "the frame with the dialog is drawn");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(
+            app.voice_controls().hover(),
+            None,
+            "a dialog takes the pointer: nothing is hovered"
+        );
+        assert!(app.needs_draw(), "the hover went: a frame is asked for");
+    }
+
+    #[test]
+    fn the_mouse_moves_are_reported_while_voice_is_on() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, false, 100, 30);
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"",
+            "voice off and never on: nothing to write"
+        );
+        assert!(alt(&mut app, 'v', t0));
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"\x1b[?1003h",
+            "voice on: every move is reported"
+        );
+        assert_eq!(app.voice_mouse_modes(false), b"", "reported once, not again each frame");
+        assert_eq!(
+            app.voice_mouse_modes(true),
+            b"\x1b[?1003h",
+            "a frame that turned the moves off turns them on again"
+        );
+        assert!(alt(&mut app, 'v', t0));
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"\x1b[?1003l\x1b[?1002h",
+            "voice off: the moves go off and the drags stay"
+        );
+        assert_eq!(app.voice_mouse_modes(false), b"", "off: nothing more to write");
     }
 }

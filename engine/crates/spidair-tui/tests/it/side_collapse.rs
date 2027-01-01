@@ -201,7 +201,7 @@ fn collapsed_rail_shows_the_run_count_and_the_dot() {
     for (w, h) in SIZES {
         let mut app = with_runs();
         toggle(&mut app);
-        // A diagram arrives while collapsed: the Diagrams icon gets a dot.
+        // A diagram arrives while collapsed: the Canvas icon gets a dot.
         app.handle_ui(diagram_transcript(&format!("rail{w}")), Instant::now());
         buffer(&mut app, w, h);
         app.tick(Instant::now());
@@ -272,7 +272,7 @@ fn the_expand_button_is_the_rails_first_row_at_every_width_and_height() {
         for h in [40u16, 9] {
             let mut app = with_runs();
             buffer(&mut app, w, h);
-            // The rail on the Diagrams tab, so an expand on the current tab is visible in the tab it lands on.
+            // The rail on the Canvas tab, so an expand on the current tab is visible in the tab it lands on.
             leave_welcome(&mut app);
             alt(&mut app, '2');
             assert_eq!(app.side().current_id(), Some("diagrams"));
@@ -360,10 +360,7 @@ fn collapsed_is_sticky_with_an_incoming_diagram() {
     buffer(&mut app, w, h);
     assert!(app.side().collapsed(), "a diagram does not open the panel");
     assert_eq!(app.side().current_id(), Some("agents"));
-    assert!(
-        app.side().is_unseen("diagrams"),
-        "the rail's Diagrams icon gets the dot"
-    );
+    assert!(app.side().is_unseen("diagrams"), "the rail's Canvas icon gets the dot");
     let (x, y) = icon_at(&app, w, 1);
     click(&mut app, x, y);
     assert!(!app.side().collapsed());
@@ -373,7 +370,7 @@ fn collapsed_is_sticky_with_an_incoming_diagram() {
     let header = screen.lines().next().unwrap_or("");
     assert!(
         header.contains("Diagra") || header.contains("100%"),
-        "the Diagrams tab is drawn in the header: {header:?}"
+        "the Canvas tab is drawn in the header: {header:?}"
     );
 }
 
@@ -517,7 +514,7 @@ fn narrow_screens_show_the_rail_the_takeover_and_the_chat_back() {
         alt(&mut app, '2');
         let taken = screen(&mut app, w, h);
         assert!(!taken.contains(CHAT), "{w}x{h} taken over:\n{taken}");
-        assert!(taken.contains("Diagrams"), "{w}x{h} the view is drawn:\n{taken}");
+        assert!(taken.contains("Canvas"), "{w}x{h} the view is drawn:\n{taken}");
         assert_snapshot!(format!("narrow_{w}x{h}_taken"), taken);
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(
@@ -729,7 +726,7 @@ fn the_toggle_says_what_it_did_and_how_to_undo_it() {
     toggle(&mut app);
     let said = screen(&mut app, 120, 30);
     assert!(
-        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Todo · 6 Jobs · 7 Board"),
+        said.contains("tabs: 1 Agents · 2 Canvas · 3 Files · 4 Git · 5 Todo · 6 Jobs · 7 Board"),
         "the tab order is said once: {said}"
     );
     // Said once: a second collapse and expand queues no second copy of it (the first is still on screen).

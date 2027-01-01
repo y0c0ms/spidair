@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use spidair_mcp::auth::{Login, TokenStore};
 use spidair_mcp::client::McpServer;
 use spidair_mcp::config::ServerSpec;
+use spidair_types::{CancelToken, ContentBlock};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -59,6 +60,10 @@ impl Respond for Mcp {
             }),
             Some("notifications/initialized") => return ResponseTemplate::new(202),
             Some("tools/list") => json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+            Some("tools/call") => {
+                let said = body["params"]["arguments"]["text"].as_str().unwrap_or("?");
+                json!({"content": [{"type": "text", "text": format!("echo: {said}")}]})
+            }
             _ => return ResponseTemplate::new(400),
         };
         let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
@@ -312,6 +317,87 @@ async fn expired_token_refreshes_once_and_request_succeeds() {
         text.contains("access-2") && text.contains("refresh-2"),
         "file holds the new tokens"
     );
+}
+
+/// A server that revoked a token answers 401 before the token's own expiry: it is refreshed once, and the call goes on.
+#[tokio::test]
+async fn a_token_rejected_before_its_expiry_is_refreshed_once_and_the_call_succeeds() {
+    let fake = Fake::start(vec!["access-2"]).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    save(dir.path(), "web", creds("access-1", "refresh-1", now(), 3600)).await;
+    let server = web(&fake, dir.path());
+    let result = server
+        .call_tool("echo", json!({"text": "hi"}), &CancelToken::new())
+        .await
+        .expect("the call after the refresh");
+    let [ContentBlock::Text(text)] = &result.content[..] else {
+        panic!("{result:?}")
+    };
+    assert_eq!((text.text.as_str(), result.is_error), ("echo: hi", false));
+    server.list_tools().await.expect("the same session goes on");
+    assert_eq!(
+        fake.issued.lock().expect("lock").refreshes,
+        1,
+        "one refresh for all of it"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_refresh_asks_for_a_login_without_token_text() {
+    let fake = Fake::start(vec!["access-2"]).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    save(dir.path(), "web", creds("access-1", "refresh-9", now(), 3600)).await;
+    let err = web(&fake, dir.path())
+        .list_tools()
+        .await
+        .expect_err("nothing to sign in with");
+    let text = err.to_string();
+    assert!(text.contains("login required"), "{text}");
+    assert!(!holds_token(&text) && !text.contains("refresh-9"), "{text}");
+}
+
+/// A server with an API key header: it is on every request, and a server that redirects gets neither the key nor the
+/// request to where it points.
+#[tokio::test]
+async fn the_configured_headers_are_sent_and_a_redirect_is_not_followed() {
+    let elsewhere = MockServer::start().await;
+    let redirecting = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", format!("{}/mcp", elsewhere.uri()).as_str()))
+        .mount(&redirecting)
+        .await;
+    let spec = ServerSpec::Http {
+        url: format!("{}/mcp", redirecting.uri()),
+        headers: BTreeMap::from([("X-Key".to_owned(), "QZX-HEADER-1".to_owned())]),
+    };
+    let err = McpServer::new("web", spec)
+        .list_tools()
+        .await
+        .expect_err("a redirect is no answer");
+    assert!(!err.to_string().contains("QZX-HEADER-1"), "{err}");
+    let asked = redirecting.received_requests().await.expect("recorded");
+    assert!(!asked.is_empty());
+    for request in &asked {
+        let key = request.headers.get("x-key").and_then(|v| v.to_str().ok());
+        assert_eq!(key, Some("QZX-HEADER-1"));
+    }
+    assert!(elsewhere.received_requests().await.expect("recorded").is_empty());
+}
+
+#[tokio::test]
+async fn a_header_value_that_cannot_be_sent_is_refused_by_name_only() {
+    let spec = ServerSpec::Http {
+        url: "http://127.0.0.1:1/mcp".into(),
+        headers: BTreeMap::from([("X-Key".to_owned(), "QZX-HEADER-2\n".to_owned())]),
+    };
+    let err = McpServer::new("web", spec)
+        .list_tools()
+        .await
+        .expect_err("refused")
+        .to_string();
+    assert!(err.contains("invalid value for header X-Key"), "{err}");
+    assert!(!err.contains("QZX-HEADER-2"), "{err}");
 }
 
 #[tokio::test]

@@ -404,6 +404,10 @@ impl App {
     /// The one stop path: cancels the agent and its jobs, stops every subagent run (and so every child process) of
     /// this process, and shows the events that are left. Every exit goes through it.
     async fn shutdown(&mut self) {
+        // A stop signal, not the operator: a later resume of the session revives the working runs.
+        if self.stopped.is_some() {
+            spidair_subagents::runner::hold_live_for_resume();
+        }
         self.agent.shutdown().await;
         spidair_subagents::runner::stop_live().await;
         self.drain();

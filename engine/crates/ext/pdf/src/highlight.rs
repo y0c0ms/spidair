@@ -32,6 +32,34 @@ pub struct Highlight {
     /// The note, when one was made (empty until the note text is typed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Who made it: [`AGENT`] for the agent's `document` tool, `None` for the operator. The agent lists and removes only its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Its colour, `[r, g, b]`; `None` is the colour of its author (yellow for the operator, [`AGENT_COLOUR`] for the agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+}
+
+/// The author name of the agent's highlights.
+pub const AGENT: &str = "agent";
+/// The colour of the agent's highlights when it names none: a blue, apart from the operator's yellow.
+pub const AGENT_COLOUR: [u8; 3] = [64, 156, 255];
+/// The operator's highlight colour.
+pub const OPERATOR_COLOUR: [u8; 3] = [255, 214, 0];
+
+impl Highlight {
+    /// Whether the agent made it.
+    #[must_use]
+    pub fn by_agent(&self) -> bool {
+        self.by.as_deref() == Some(AGENT)
+    }
+
+    /// The colour it is drawn in.
+    #[must_use]
+    pub fn colour(&self) -> [u8; 3] {
+        self.color
+            .unwrap_or(if self.by_agent() { AGENT_COLOUR } else { OPERATOR_COLOUR })
+    }
 }
 
 /// A highlight as the sidecar wrote it: the keyboard's run as `first` and `last` (before mouse selections), or the `lines`.
@@ -47,6 +75,10 @@ struct HighlightFile {
     quote: String,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    by: Option<String>,
+    #[serde(default)]
+    color: Option<[u8; 3]>,
 }
 
 impl From<HighlightFile> for Highlight {
@@ -63,6 +95,8 @@ impl From<HighlightFile> for Highlight {
             lines,
             quote: file.quote,
             note: file.note,
+            by: file.by,
+            color: file.color,
         }
     }
 }
@@ -134,6 +168,115 @@ pub fn reanchor(lines: &[String], quote: &str, was: usize) -> Option<(usize, usi
         .min_by_key(|(line, _)| line.abs_diff(was))?;
     // The byte after the quote is still on its last line: each line ends with a space.
     Some((first, line_of(at + needle.len())))
+}
+
+/// Finds `text` in a page's `lines` from line `from` on, as the (first, last) lines that hold it. Only letters and digits are
+/// compared, in lower case: spacing, punctuation, line breaks and the hyphen of a word broken at a line's end do not count,
+/// and the ligatures ff, fi, fl, ffi and ffl read as their letters. It is whole words that match: `3` is not in `30`. `None`
+/// when the page does not have it, or the text has no letter or digit.
+#[must_use]
+pub fn find(lines: &[String], text: &str, from: usize) -> Option<(usize, usize)> {
+    let needle = letters(text, &mut Vec::new());
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hay = String::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    // Where a word may start or end: at each line, between words, and between a word and a number set close to it (a
+    // footnote's mark).
+    let mut edges = Vec::new();
+    for line in lines {
+        starts.push(hay.len());
+        let mut within = Vec::new();
+        let line = letters(line, &mut within);
+        edges.push(hay.len());
+        edges.extend(within.into_iter().map(|at| hay.len() + at));
+        hay.push_str(&line);
+    }
+    edges.push(hay.len());
+    let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
+    let edge = |at: usize| edges.binary_search(&at).is_ok();
+    hay.match_indices(&needle)
+        .map(|(at, _)| (at, at + needle.len()))
+        .find(|&(at, end)| edge(at) && edge(end) && line_of(at) >= from)
+        .map(|(at, end)| (line_of(at), line_of(end - 1)))
+}
+
+/// The most lines a text said in other words is looked for in.
+const NEAR_LINES: usize = 3;
+
+/// For a text said in other words: the shortest run of at most three lines of `lines` that holds most of its words, as
+/// (first, last, words found). A word is compared by its stem (lower case, a plain ending such as `-ing`, `-es` or `-s`
+/// taken off, its first five letters). `None` when no run holds at least two of its words and three in five of them.
+#[must_use]
+pub fn find_near(lines: &[String], text: &str) -> Option<(usize, usize, usize)> {
+    let wanted: Vec<String> = stems(text);
+    let line_stems: Vec<Vec<String>> = lines.iter().map(|line| stems(line)).collect();
+    let mut best: Option<(usize, usize, usize)> = None;
+    for first in 0..lines.len() {
+        for last in first..lines.len().min(first + NEAR_LINES) {
+            let here: Vec<&String> = line_stems[first..=last].iter().flatten().collect();
+            let hits = wanted.iter().filter(|w| here.contains(w)).count();
+            // More words win; as many in fewer lines win too: the lines around the sentence are not part of it.
+            let better = best.is_none_or(|(f, l, most)| hits > most || (hits == most && last - first < l - f));
+            if better {
+                best = Some((first, last, hits));
+            }
+        }
+    }
+    best.filter(|&(_, _, hits)| hits >= 2 && hits * 5 >= wanted.len() * 3)
+}
+
+/// Words that say nothing about which sentence is meant.
+const COMMON: [&str; 34] = [
+    "the", "and", "for", "are", "was", "were", "with", "that", "this", "these", "those", "from", "into", "than",
+    "then", "has", "have", "had", "its", "not", "but", "our", "their", "they", "which", "when", "where", "while",
+    "been", "will", "can", "may", "one", "also",
+];
+
+/// The stems of the words of `text` that have three letters or more and are not [`COMMON`].
+fn stems(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= 3 && !COMMON.contains(&word.as_str()))
+        .map(|word| {
+            let cut = ["ing", "ed", "es", "s"]
+                .iter()
+                .find_map(|end| word.strip_suffix(end).filter(|rest| rest.chars().count() >= 3))
+                .unwrap_or(&word);
+            cut.chars().take(5).collect()
+        })
+        .collect()
+}
+
+/// Whether `quote` holds `text`, compared as [`find`] compares.
+#[must_use]
+pub fn holds(quote: &str, text: &str) -> bool {
+    find(&[quote.to_owned()], text, 0).is_some()
+}
+
+/// The letters and digits of `text` in lower case, ligatures spelt out. `edges` gets the places between two words of it, and
+/// between letters and digits.
+fn letters(text: &str, edges: &mut Vec<usize>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut before = None;
+    for c in text.chars() {
+        let kind = c.is_alphanumeric().then_some(c.is_numeric());
+        if kind != before {
+            edges.push(out.len());
+            before = kind;
+        }
+        match c {
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            c if kind.is_some() => out.extend(c.to_lowercase()),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The text the agent gets for a highlight: `[thesis.pdf p2 p2.t14–t16 → main.tex:212–218] "quote"`. `source` is the
@@ -318,6 +461,8 @@ mod tests {
             lines: vec![13, 14, 15],
             quote: "Energy per request falls".into(),
             note: None,
+            by: None,
+            color: None,
         };
         assert_eq!(
             ask_text("thesis.pdf", &h, Some("main.tex:212–218")),
@@ -336,6 +481,8 @@ mod tests {
             lines: vec![0],
             quote: "x".repeat(QUOTE_CHARS + 5),
             note: None,
+            by: None,
+            color: None,
         };
         let text = ask_text("a.pdf", &h, None);
         assert_eq!(text, format!("[a.pdf p1 p1.t1] \"{}…\"", "x".repeat(QUOTE_CHARS)));
@@ -353,6 +500,8 @@ mod tests {
                 lines: vec![2],
                 quote: "q".into(),
                 note: Some(String::new()),
+                by: None,
+                color: None,
             }],
             marks: vec![Annot {
                 id: "spidair-1".into(),
@@ -392,6 +541,8 @@ mod tests {
                 lines: vec![line],
                 quote: format!("page {page} line {line}"),
                 note: None,
+                by: None,
+                color: None,
             };
             let written = change(pdf, |there| {
                 let mut notes = there.unwrap_or_default();
@@ -410,5 +561,14 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(names, 1, "only the notes are beside the PDF");
         }
+    }
+
+    #[test]
+    fn whole_words_match_also_beside_a_footnotes_number() {
+        let lines = ["sentence number 30".to_owned(), "the energy1 falls".to_owned()];
+        assert_eq!(find(&lines, "number 3", 0), None);
+        assert_eq!(find(&lines, "ergy", 0), None);
+        assert_eq!(find(&lines, "number 30", 0), Some((0, 0)));
+        assert_eq!(find(&lines, "energy", 0), Some((1, 1)));
     }
 }

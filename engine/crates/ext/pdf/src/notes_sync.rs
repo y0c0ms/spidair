@@ -73,6 +73,8 @@ mod tests {
             lines: vec![0],
             quote: quote.into(),
             note: None,
+            by: None,
+            color: None,
         }
     }
 

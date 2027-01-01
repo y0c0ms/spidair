@@ -2,12 +2,12 @@
 source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 100, 30)"
 ---
- • job job-1 finished                                                 ░┃  D D…  100%  A  D  F  +5 »
+ • job job-1 finished                                                 ░┃  D C…  100%  A  D  F  +5 »
    Summary: 42 tests run: 42 passed, 0 skipped                        ░┃ ───────────────────────────
-                                                                      ░┃ [image: image/png, 70 B]
- Workspace overview                                                   ░┃ This terminal shows no
-                                                                      ░┃ images.
- The engine is a Cargo workspace with seven crates:                   ░┃
+                                                                      ░┃  open: type or paste a path
+ Workspace overview                                                   ░┃ [image: image/png, 70 B]
+                                                                      ░┃ This terminal shows no
+ The engine is a Cargo workspace with seven crates:                   ░┃ images.
                                                                       ░┃
  - spidair-types: the shared contract (messages, events)              ░┃
  - spidair-tui: this terminal UI                                      ░┃

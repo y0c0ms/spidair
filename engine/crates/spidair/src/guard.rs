@@ -157,6 +157,7 @@ impl GuardHook {
             offers_session,
             // Nothing is known about an unread command, and a whole home folder does not come back: Enter alone must not allow it.
             deny_focused: is(RuleClass::Unread) || rules().any(takes_everything),
+            rule: Some(spoken_rule(rule, also).to_owned()),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -447,6 +448,15 @@ struct BlockedCall<'a> {
 
 /// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <tool> <text>")` in the approver's grants.
 const GRANT_TOOL: &str = "guard";
+
+/// The rule the question carries for voice (the dialog names them all): a secret rule must not hide another one, so the
+/// first rule that is not about a secret is it, and voice asks for two accepts.
+fn spoken_rule(rule: &'static str, also: &[(&'static str, Cow<'_, str>)]) -> &'static str {
+    std::iter::once(rule)
+        .chain(also.iter().map(|(rule, _)| *rule))
+        .find(|rule| rule_class(rule) != RuleClass::Secret)
+        .unwrap_or(rule)
+}
 
 /// The refusal the model gets for a blocked call.
 fn refusal(rule: &str, reason: &str, also: &[(&str, Cow<'_, str>)]) -> String {
@@ -972,6 +982,15 @@ mod tests {
     }
 
     /// After the session moves to another folder, a recursive delete is allowed inside the new one and refused in the old one.
+    /// Second voice review, G: a secret rule does not hide the other rule of the command from voice.
+    #[test]
+    fn a_secret_rule_does_not_hide_another_rule_from_voice() {
+        let also = [("git.push-force", Cow::Borrowed("forced"))];
+        assert_eq!(spoken_rule("secret.read", &also), "git.push-force");
+        assert_eq!(spoken_rule("secret.read", &[]), "secret.read");
+        assert_eq!(spoken_rule("rm.recursive-force", &also), "rm.recursive-force");
+    }
+
     #[test]
     fn the_guard_follows_the_session_to_its_new_folder() {
         let (hook, _questions) = questioned(Answer::Deny, Mode::Yolo, None);

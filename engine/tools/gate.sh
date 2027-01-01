@@ -18,9 +18,11 @@
 set -euo pipefail
 # Tests must never see git's env (incident 2026-11-28 13:04: a hook-inherited GIT_DIR made a test set core.bare=true).
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+# git commit hands its author to the hook; a test that asks git who the author is must get its own repo's answer.
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_CONFIG_PARAMETERS
 # Nor the engine's own runtime env: a worker runs the gate from inside a subagent child, whose depth/run/budget made
 # the setup tests believe they were a child (2026-12-05: 12 false failures on a green main).
-unset SPIDAIR_SUBAGENT_DEPTH SPIDAIR_SUBAGENT_RUN SPIDAIR_SUBAGENT_BUDGET SPIDAIR_RESTARTED SPIDAIR_RESTART_AGENT SPIDAIR_RESTART_REASON SPIDAIR_RESTART_TO SPIDAIR_RESTART_PREFLIGHT SPIDAIR_APPROVAL_MODE SPIDAIR_APPROVAL_GRANTS
+unset SPIDAIR_SUBAGENT_DEPTH SPIDAIR_SUBAGENT_RUN SPIDAIR_SUBAGENT_BUDGET SPIDAIR_RESTARTED SPIDAIR_RESTART_AGENT SPIDAIR_RESTART_REASON SPIDAIR_RESTART_TO SPIDAIR_RESTART_PREFLIGHT SPIDAIR_APPROVAL_MODE SPIDAIR_APPROVAL_GRANTS PI_CACHE_RETENTION
 # GitHub's Linux runners (ci.yml and nightly.yml both run this script there) deny Chrome's sandbox to an unprivileged user
 # (Ubuntu 24.04's AppArmor), so the gemini browser tests need it off. Set here, once, so no workflow can forget it (the
 # nightly gate lacked it and failed 9 browser tests on 2026-12-12, 18:27 UTC). A user's machine keeps the sandbox.

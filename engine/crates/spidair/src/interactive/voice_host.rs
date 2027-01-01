@@ -41,10 +41,13 @@ use self::talk::{Act, Manners, Talk, Voiced, voice_prompt};
 use super::Controls;
 use crate::restart::VoiceBefore;
 
+mod approvals;
 #[cfg(test)]
 mod config_tests;
 mod dictation;
 mod talk;
+
+pub(super) use approvals::with_voice;
 
 /// The helper's file name (the install puts it beside spidair, as `spidair-pdf` is).
 const HELPER: &str = "spidair-voice-io";
@@ -255,6 +258,8 @@ struct Live {
     hold: Arc<Hold>,
     /// The recording of hold to speak on this helper's mic, by the number the screen gave it.
     hold_id: Option<u32>,
+    /// The approval questions read and answered by voice: the utterances that begin in their windows (see `approvals`).
+    questions: approvals::Questions,
 }
 
 /// What tells that the settings file was changed.
@@ -327,6 +332,11 @@ impl Voice {
 
     fn lock(&self) -> MutexGuard<'_, Option<Live>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a voice session runs (its helper is up).
+    fn is_on(&self) -> bool {
+        self.lock().is_some()
     }
 
     /// Makes `live`, whose helper was told `muted`, the session in place, and ends the one before.
@@ -404,7 +414,9 @@ impl Voice {
             looked: Instant::now(),
             hold: Arc::clone(&hold),
             hold_id: None,
+            questions: approvals::Questions::new(approvals::clock_ms()),
         };
+        live.prepare_phrases();
         let acts = live.speak_at(config.speed.get(), false);
         live.run(acts);
         self.put_in_place(live, muted);
@@ -711,31 +723,42 @@ impl Live {
         );
         self.talk.set_manners(manners(config));
         // The speed of the panel is this session's: only a new one in the settings changes it.
-        let sounds_new =
-            (&before.voice, before.speed) != (&config.voice, config.speed) || before.tts_url != config.tts_url;
+        let sounds_new = before.voice != config.voice || before.tts_url != config.tts_url;
         self.voice.clone_from(&config.voice);
         if before.speed != config.speed {
-            self.speed = config.speed.get();
-            self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
+            self.link.show(SpeechEvent::Speed(panel_speed(config.speed.get())));
         }
         let speaks_now = config.acknowledge && !before.acknowledge;
         if open != was {
             self.helper.send(&Command::Configure(open));
         }
-        if sounds_new {
-            let acts = self.speak_at(self.speed, true);
+        if before.speed != config.speed || sounds_new {
+            let speed = if before.speed == config.speed {
+                self.speed
+            } else {
+                config.speed.get()
+            };
+            let acts = self.speak_at(speed, sounds_new);
             self.run(acts);
-        } else if speaks_now {
+        }
+        if speaks_now && !sounds_new {
             self.prepare_phrases();
         }
     }
 
-    /// Speaks at `speed` from the next sentence on, and with `anew` in another voice.
+    /// Plays at `speed` from now on, and with `anew` speaks in another voice from the next sentence on.
     fn speak_at(&mut self, speed: f64, anew: bool) -> Vec<Act> {
-        self.speed = speed;
-        self.prepare_phrases();
+        // A sentence carries the speed it starts at; only a change is told on its own, for what plays.
+        if (speed - self.speed).abs() > f64::EPSILON {
+            self.speed = speed;
+            self.helper.send(&Command::Tempo { speed });
+        }
         let mut acts = Vec::new();
-        self.talk.sounds(speed, anew, Instant::now(), &mut acts);
+        self.talk.tempo(speed, Instant::now(), &mut acts);
+        if anew {
+            self.prepare_phrases();
+            self.talk.voice_changed(Instant::now(), &mut acts);
+        }
         acts
     }
 
@@ -769,18 +792,19 @@ impl Live {
     /// Applies one helper event; true when voice must turn off (the device or the detector is gone).
     #[expect(
         clippy::excessive_nesting,
+        clippy::too_many_lines,
         reason = "a voice worker: the shape follows the protocol steps and the event loop"
     )]
     fn apply(&mut self, event: Event) -> bool {
         match &event {
             Event::Ready { aec, reference_state } => log(&format!("ready: aec {aec}, reference {reference_state}")),
-            Event::SpeechStart { t_ms } => log(&format!("speech start at {t_ms} ms")),
+            Event::SpeechStart { t_ms, .. } => log(&format!("speech start at {t_ms} ms")),
             Event::SpeechEnd {
                 voiced_ms, audio_ms, ..
             } => log(&format!("speech end: {voiced_ms} ms voiced, {audio_ms} ms audio")),
             Event::Error { kind, detail } => log(&format!("helper error: {kind}: {detail}")),
-            Event::Notice { kind, detail } if kind == "stt_fallback" => log(&format!("stt fallback: {detail}")),
-            Event::Notice { kind, detail } => log(&format!("helper notice: {kind}: {detail}")),
+            Event::Notice { kind, detail, .. } if kind == "stt_fallback" => log(&format!("stt fallback: {detail}")),
+            Event::Notice { kind, detail, .. } => log(&format!("helper notice: {kind}: {detail}")),
             Event::Device { event, name } => log(&format!("device {event}: {name}")),
             Event::BargeConfirm { onset_ms, .. } => log(&format!("barge-in confirmed (onset {onset_ms} ms)")),
             _ => {}
@@ -791,7 +815,12 @@ impl Live {
             // A level is a recording's, and comes in its `dictation` event.
             Event::Ready { .. } | Event::ProbeResult { .. } | Event::Level { .. } => {}
             Event::Dictation { event } => self.dictated(*event),
-            Event::SpeechStart { .. } => self.talk.speech_start(now),
+            Event::SpeechStart { t_ms, utt } => {
+                if let Some(utt) = utt {
+                    self.questions.begin(utt, t_ms, self.talk.sounding());
+                }
+                self.talk.speech_start(now);
+            }
             Event::SpeechEnd { voiced_ms, .. } => {
                 self.speech_end = Some(now);
                 self.talk.speech_end(voiced_ms, now, &mut acts);
@@ -805,7 +834,15 @@ impl Live {
                 word_ends_ms,
                 ..
             } => self.talk.speaking(generation, audio_ms, word_ends_ms, now, &mut acts),
-            Event::Played { generation, reason, .. } => self.talk.played(generation, &reason, now, &mut acts),
+            Event::Played {
+                generation,
+                t_ms,
+                reason,
+            } => {
+                self.talk.played(generation, &reason, now, &mut acts);
+                self.questions.rebase(approvals::clock_ms(), t_ms);
+                self.questions.played(generation, reason == "done");
+            }
             Event::Device { event, name } => match event.as_str() {
                 "output_lost" => self.link.show(SpeechEvent::OutputLost(name)),
                 "output_restored" => self.link.show(SpeechEvent::OutputBack),
@@ -818,6 +855,7 @@ impl Live {
                 voiced_ms,
                 alone_ms,
                 faint,
+                utt,
             } => {
                 if kind == "partial" {
                     self.talk.partial(&text, &mut acts);
@@ -830,15 +868,35 @@ impl Live {
                         ));
                     }
                     // Without its length nothing is held against the text.
-                    let voice = Voiced {
-                        ms: voiced_ms.unwrap_or(u64::MAX),
-                        alone_ms,
-                        faint,
-                    };
-                    self.talk.heard(&text, voice, now, &mut acts);
+                    let voiced = voiced_ms.unwrap_or(u64::MAX);
+                    match self.questions.final_of(utt) {
+                        // It began while a question was on screen: the question takes it, the agent does not.
+                        Some(begun) if self.questions.in_window(begun.at) => {
+                            // what began over the reply, or was heard back with its words, is low confidence
+                            let begun = approvals::Begun {
+                                over_speech: begun.over_speech || alone_ms.is_some(),
+                                ..begun
+                            };
+                            self.answer(&text, begun, faint, now, &mut acts);
+                        }
+                        // A final whose start is not known is never an answer, once a question was asked.
+                        None if self.questions.windowed() => {
+                            acts.push(Act::Log("dropped final: no known start, during a question".to_owned()));
+                        }
+                        _ => self.talk.heard(
+                            &text,
+                            Voiced {
+                                ms: voiced,
+                                alone_ms,
+                                faint,
+                            },
+                            now,
+                            &mut acts,
+                        ),
+                    }
                 }
             }
-            Event::Notice { kind, detail } => self.helper_notice(&kind, detail, now, &mut acts),
+            Event::Notice { kind, detail, utt } => self.helper_notice(&kind, detail, utt, now, &mut acts),
             Event::Error { kind, .. } => return self.error(&kind),
         }
         self.run(acts);
@@ -846,11 +904,19 @@ impl Live {
     }
 
     /// What the helper reports besides the words and the playback.
-    fn helper_notice(&mut self, kind: &str, detail: String, now: Instant, acts: &mut Vec<Act>) {
+    fn helper_notice(&mut self, kind: &str, detail: String, utt: Option<u64>, now: Instant, acts: &mut Vec<Act>) {
         match kind {
             "push_to_talk" | "not_spoken" => self.link.notice(&detail),
-            "not_words" => self.talk.not_words(now, acts),
+            "not_words" => {
+                if let Some(utt) = utt {
+                    self.questions.no_words(utt);
+                }
+                self.talk.not_words(now, acts);
+            }
             "other_audio" => {
+                if let Some(utt) = utt {
+                    self.questions.no_words(utt);
+                }
                 self.talk.not_words(now, acts);
                 self.link.notice(OTHER_AUDIO);
             }
@@ -1337,9 +1403,9 @@ mod tests {
         let said = texts(&mut shown);
         assert!(said.contains("Muted(true)") && said.contains(STILL_MUTED), "{said}");
         voice.stop();
-        let sent = commands(&got, 4);
+        let sent = commands(&got, 5);
         assert!(
-            sent.len() == 4 && sent[2].contains("mute") && sent[3].contains("close"),
+            sent.len() == 5 && sent[2].contains("tempo") && sent[3].contains("mute") && sent[4].contains("close"),
             "{sent:?}"
         );
     }
@@ -1443,7 +1509,8 @@ mod tests {
                 "the speed",
                 base.clone(),
                 changed(|c| c.speed = spidair_voice::Speed::new(1.5).unwrap()),
-                2,
+                // The phrases are made at 1 and played faster.
+                1,
             ),
             (
                 "the service",
@@ -1583,6 +1650,7 @@ mod tests {
             voiced_ms: Some(900),
             alone_ms: None,
             faint: false,
+            utt: None,
         };
         voice.hold(Ask::Finish);
         voice.hold(Ask::Start(1));
@@ -1951,7 +2019,7 @@ mod tests {
         names.filter(|name| name != "open" && name != "close").collect()
     }
 
-    /// The panel's speed is used for what waits, too: the sentences are asked for again.
+    /// A speed picked in the panel goes to the helper for what plays: no sentence is asked for again.
     #[tokio::test]
     async fn a_speed_picked_while_a_reply_is_read_is_used_for_what_was_not_heard_yet() {
         let dir = tempfile::tempdir().unwrap();
@@ -1962,7 +2030,7 @@ mod tests {
         voice.command(VoiceCommand::Speed(spidair_tui::voice::Speed::spoken(150)));
         voice.stop();
         closed(&got);
-        let told: Vec<String> = commands(&got, 5)
+        let told: Vec<String> = commands(&got, 4)
             .iter()
             .map(|line| {
                 let line: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -1971,13 +2039,7 @@ mod tests {
             .collect();
         assert_eq!(
             told,
-            [
-                "open null null",
-                "speak 1 1.0",
-                "stop 1 null",
-                "speak 2 1.5",
-                "close null null"
-            ]
+            ["open null null", "speak 1 1.0", "tempo null 1.5", "close null null"]
         );
     }
 

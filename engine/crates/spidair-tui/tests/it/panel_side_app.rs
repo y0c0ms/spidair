@@ -251,8 +251,8 @@ fn a_diagram_rendered_for_the_first_time_opens_the_diagrams_tab() {
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     let header = rows(&draw(&mut app))[0].clone();
     assert!(
-        header.contains("Diagra") || header.contains("D…"),
-        "the Diagrams tab is current in the header: {header:?}"
+        header.contains("Canvas") || header.contains("C…"),
+        "the Canvas tab is current in the header: {header:?}"
     );
 }
 
@@ -347,10 +347,10 @@ fn a_click_on_a_header_icon_selects_its_view() {
     let glyph = icons::glyph(ViewIcon::Diagram, IconMode::Unicode);
     let x = (DIVIDER_X..WIDTH)
         .find(|&x| buf[(x, 0)].symbol() == glyph)
-        .expect("the Diagrams icon is in the header strip");
+        .expect("the Canvas icon is in the header strip");
     press(&mut app, x, 0);
     assert_eq!(app.side().current_id(), Some("diagrams"));
-    assert!(rows(&draw(&mut app))[0].contains("Diagrams"));
+    assert!(rows(&draw(&mut app))[0].contains("Canvas"));
 }
 
 #[test]
@@ -565,7 +565,7 @@ fn low_motion_switches_at_once_with_nothing_left_to_animate() {
     draw(&mut app);
     alt(&mut app, '2');
     let header = rows(&draw(&mut app))[0].clone();
-    assert!(header.contains("Diagra"), "{header:?}");
+    assert!(header.contains("Canvas"), "{header:?}");
     let body: Vec<String> = rows(&draw(&mut app));
     assert!(
         body.iter().any(|r| r.contains("no diagrams yet")),
@@ -593,7 +593,7 @@ fn motion_on_slides_a_switch_and_asks_for_frames_until_it_ends() {
     app.tick(later);
     let rest = draw(&mut app);
     let text_column = |buf: &Buffer| {
-        let y = row_of(buf, "no diag").expect("the empty Diagrams view");
+        let y = row_of(buf, "no diag").expect("the empty Canvas view");
         col_of(buf, y, "no diag")
     };
     assert!(
@@ -826,7 +826,7 @@ fn settings_is_a_column_tab_at_every_width_and_not_an_overlay() {
 
 #[test]
 fn diagrams_images_get_the_terminal_caps_without_a_browser_feed() {
-    // No browser feed is mounted: the Diagrams tab still takes the probed capabilities (a preset here, so no probe).
+    // No browser feed is mounted: the Canvas tab still takes the probed capabilities (a preset here, so no probe).
     let settings = PanelSettings::new(60, ImageMode::Auto, true).expect("settings");
     let mut app = App::new(Theme::default())
         .with_browser_caps(Caps {

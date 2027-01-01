@@ -3,7 +3,7 @@
 //! that crosses the gutter (a heading) is read where it lies. The boxes are in page points from the top-left corner, as
 //! the pen's ink is.
 
-use hayro::hayro_interpret::font::GlyphRun;
+use hayro::hayro_interpret::font::{Glyph as FontGlyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, InterpreterCache, InterpreterSettings, SoftMask,
@@ -86,7 +86,7 @@ impl<'a> Device<'a> for Glyphs {
         if matches!(mode, DrawMode::Stroke(_)) {
             return;
         }
-        let placed: Vec<(Point, f32, String)> = run
+        let placed: Vec<(Point, f32, String, Option<Point>)> = run
             .glyphs()
             .iter()
             .map(|glyph| {
@@ -94,17 +94,20 @@ impl<'a> Device<'a> for Glyphs {
                 let origin = m * Point::ZERO;
                 let em = (m * Point::new(0.0, 1000.0) - origin).hypot();
                 let text = glyph.as_unicode().map(bf_text).unwrap_or_default();
-                (origin, pt(em), text)
+                // The end of its advance, in the thousandths of an em the glyph space counts: a word space inside one run
+                // (TeX sets a whole line in one) is the gap from there to the next glyph.
+                let advance = match &**glyph {
+                    FontGlyph::Outline(outline) => outline.advance_width(),
+                    FontGlyph::Type3(type3) => type3.advance_width(),
+                };
+                let end = advance.map(|a| m * Point::new(f64::from(a), 0.0));
+                (origin, pt(em), text, end)
             })
             .collect();
-        for (i, (origin, em, text)) in placed.iter().enumerate() {
-            // The glyph runs to the next glyph of the run on its baseline; the last one takes half an em.
-            let next = placed.get(i + 1).map(|(p, _, _)| *p);
-            let run_on = next.is_some_and(|p| (p.y - origin.y).abs() <= f64::from(0.5 * em) && p.x > origin.x);
-            let x1 = match next {
-                Some(p) if run_on => pt(p.x),
-                _ => pt(origin.x) + 0.5 * em,
-            };
+        let mut rest = placed.iter();
+        while let Some((origin, em, text, end)) = rest.next() {
+            let next = rest.as_slice().first().map(|(p, _, _, _)| *p);
+            let x1 = glyph_end(*origin, *em, *end, next);
             self.glyphs.push(Glyph {
                 text: text.clone(),
                 x0: pt(origin.x),
@@ -120,6 +123,14 @@ impl<'a> Device<'a> for Glyphs {
     fn pop_clip(&mut self) {}
 
     fn pop_transparency_group(&mut self) {}
+}
+
+/// Where a glyph at `at` ends: at the end of its `advance`; without one at the `next` glyph of the run, when that is on its
+/// baseline; else half an em on.
+fn glyph_end(at: Point, em: f32, advance: Option<Point>, next: Option<Point>) -> f32 {
+    let follows = |p: &Point| (p.y - at.y).abs() <= f64::from(0.5 * em) && p.x > at.x;
+    let end = [advance, next].into_iter().flatten().find(follows);
+    end.map_or(pt(at.x) + 0.5 * em, |p| pt(p.x))
 }
 
 /// A run of glyphs on one baseline with no wide gap in it: the unit a line is made of.
@@ -288,7 +299,7 @@ mod tests {
         assert_eq!(texts(&lines), ["Hello"]);
         let [x0, top, x1, bottom] = lines[0].bbox;
         assert!((x0 - 72.0).abs() < 0.5, "starts at the text origin: {x0}");
-        // Helvetica: H e l l o is 2.28 em; the last glyph is counted at half an em, so the box is about 2.0 em wide.
+        // Helvetica: H e l l o is 2.28 em, so the box is about 55 points wide.
         assert!(
             (45.0..65.0).contains(&(x1 - x0)),
             "a 24 pt Hello is about 50 pt wide: {}",
@@ -299,6 +310,38 @@ mod tests {
             top < 92.0 && bottom > 92.0,
             "the box is around the baseline: {top}..{bottom}"
         );
+    }
+
+    /// TeX sets a line in one run and moves the next word on by a kerning number: the gap is a word space all the same.
+    #[test]
+    fn the_words_of_one_run_are_apart_where_the_run_moves_on() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let pdf = open("BT /F1 12 Tf 72 700 Td [(energy) -333 (per) -333 (re-)] TJ ET", &dir);
+        let lines = page_lines(&pdf, 0).expect("the page reads");
+        assert_eq!(texts(&lines), ["energy per re-"]);
+    }
+
+    #[test]
+    fn a_glyph_ends_at_its_advance_else_at_the_next_one_on_its_baseline_else_half_an_em_on() {
+        let at = Point::new(100.0, 50.0);
+        let end = |advance: Option<(f64, f64)>, next: Option<(f64, f64)>| {
+            glyph_end(at, 12.0, advance.map(Point::from), next.map(Point::from))
+        };
+        for (advance, next, want) in [
+            (Some((108.0, 50.0)), Some((112.0, 50.0)), 108.0),
+            (None, Some((112.0, 50.0)), 112.0),
+            // A glyph with no width, and a run that goes back.
+            (Some((100.0, 50.0)), Some((109.0, 50.0)), 109.0),
+            (None, Some((90.0, 50.0)), 106.0),
+            // Half an em up or down is still the baseline (a superscript); more is another line.
+            (None, Some((112.0, 56.0)), 112.0),
+            (None, Some((112.0, 44.0)), 112.0),
+            (None, Some((112.0, 57.0)), 106.0),
+            (None, None, 106.0),
+        ] {
+            let got = end(advance, next);
+            assert!((got - want).abs() < 0.01, "{advance:?} {next:?}: {got}, not {want}");
+        }
     }
 
     #[test]

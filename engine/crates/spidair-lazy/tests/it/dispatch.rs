@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use crate::support::{Fake, call, names};
-use serde_json::json;
+use serde_json::{Value, json};
 use spidair_lazy::{Bundle, CallGate, Registry};
+use spidair_types::{BoxFuture, Tool, ToolContext, ToolDef, ToolOutcome};
 
 fn registry(gate: Option<Arc<dyn CallGate>>) -> Registry {
     Registry::new(
@@ -137,8 +138,8 @@ impl CallGate for Refuse {
         &'a self,
         _call_id: &'a str,
         name: &'a str,
-        _args: &'a serde_json::Value,
-    ) -> spidair_types::BoxFuture<'a, Result<(), String>> {
+        _args: &'a Value,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move { Err(format!("{name} is refused by the hook")) })
     }
 }
@@ -376,4 +377,37 @@ async fn tool_search_tells_a_native_model_to_call_by_name_and_a_dispatcher_throu
     let dispatcher = registry(None).declared_tools(false);
     let (_, through) = call(&dispatcher, "tool_search", json!({"query": "fetch_content"})).await;
     assert!(through.contains("Call each one through use_tool"), "{through}");
+}
+
+/// A tool whose calls wait in a queue of their own.
+struct Queued;
+
+impl Tool for Queued {
+    fn definition(&self) -> ToolDef {
+        Fake::arc("screen", "Show the screen.").definition()
+    }
+
+    fn queue(&self, _args: &Value) -> Option<&'static str> {
+        Some("screen")
+    }
+
+    fn execute(&self, id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, spidair_types::Result<ToolOutcome>> {
+        Box::pin(async move { Fake::arc("screen", "").execute(id, args, ctx).await })
+    }
+}
+
+/// A call through `use_tool` waits in the queue of the tool it is for, so a message's calls keep their order.
+#[tokio::test]
+async fn use_tool_waits_in_the_queue_of_the_tool_it_runs() {
+    let bundle = Bundle::standard("web", vec![Arc::new(Queued)]).expect("standard");
+    let reg = Registry::new(vec![], vec![bundle], None);
+    reg.on_prompt("search the web");
+    let declared = reg.declared_tools(false);
+    let use_tool = declared
+        .iter()
+        .find(|tool| tool.definition().name == "use_tool")
+        .expect("declared");
+    assert_eq!(use_tool.queue(&json!({"name": "screen"})), Some("screen"));
+    assert_eq!(use_tool.queue(&json!({"name": "nothing"})), None);
+    assert_eq!(use_tool.queue(&json!({})), None);
 }
