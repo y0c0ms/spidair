@@ -1,0 +1,36 @@
+---
+source: crates/spidair-tui/src/panel/side/jobs_tests.rs
+expression: "lines.join(\"\\n\")"
+---
+unicode breath dim
+job-run      • Indexed(12) DIM
+run-live     • Indexed(12) DIM
+run-wait     • Indexed(3) NONE
+job-cancel   • Indexed(8) NONE
+job-fail     • Indexed(1) NONE
+job-done     • Indexed(2) NONE
+run-stop     • Indexed(8) NONE
+unicode breath full
+job-run      • Indexed(12) NONE
+run-live     • Indexed(12) NONE
+run-wait     • Indexed(3) NONE
+job-cancel   • Indexed(8) NONE
+job-fail     • Indexed(1) NONE
+job-done     • Indexed(2) NONE
+run-stop     • Indexed(8) NONE
+ascii breath dim
+job-run      * Indexed(12) DIM
+run-live     * Indexed(12) DIM
+run-wait     * Indexed(3) NONE
+job-cancel   * Indexed(8) NONE
+job-fail     * Indexed(1) NONE
+job-done     * Indexed(2) NONE
+run-stop     * Indexed(8) NONE
+ascii breath full
+job-run      * Indexed(12) NONE
+run-live     * Indexed(12) NONE
+run-wait     * Indexed(3) NONE
+job-cancel   * Indexed(8) NONE
+job-fail     * Indexed(1) NONE
+job-done     * Indexed(2) NONE
+run-stop     * Indexed(8) NONE
