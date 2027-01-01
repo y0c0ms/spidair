@@ -1,0 +1,28 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: "t.frame(30, 12)"
+---
+| Reminders              3 open|
+:aaaaaaaaaattttttttttttttdddddd:
+|  + add a reminder            |
+:ttddddddddddddddddtttttttttttt:
+|  o buy milk                  |
+:ttmttttttttttttttttttttttttttt:
+|▎ o call the bank             |
+:ATMTEEEEEEEEEEEEETTTTTTTTTTTTT:
+|  o water                     |
+:ttmttttttttttttttttttttttttttt:
+|                              |
+:tttttttttttttttttttttttttttttt:
+|─ Agent ──────────────────────|
+:dmmmmmmmdddddddddddddddddddddd:
+|no items                      |
+:mmmmmmmmtttttttttttttttttttttt:
+|the agent keeps its task list |
+:dddddddddddddddddddddddddddddt:
+|here while it works through   |
+:dddddddddddddddddddddddddddttt:
+|several steps                 |
+:dddddddddddddttttttttttttttttt:
+|d delete · esc keep           |
+:dddddddddddddddddddttttttttttt:
