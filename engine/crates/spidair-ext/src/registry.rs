@@ -66,6 +66,13 @@ pub trait Extension: Send {
         let _ = list;
     }
 
+    /// This extension's object under `nativeExtensions.settings` in `settings.json` (`{}` when it has none). The host
+    /// gives it at start, and again before the next thing it asks of the extension after the object changed. Defaults
+    /// of the settings schema are not filled in. The default does nothing.
+    fn set_settings(&mut self, settings: &Value) {
+        let _ = settings;
+    }
+
     /// The session's id and file, the agent's model and its working directory, before an event: `{"id": string|null, "file":
     /// string|null, "model": string|null, "cwd": string|null}`. The host sets it for each
     /// event, since an extension cannot read the session manager. The default does nothing.
@@ -310,6 +317,19 @@ impl Registry {
             }
             let latch = Arc::clone(latch);
             let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_away_latch(latch)));
+            if let Err(payload) = outcome {
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+            }
+        }
+    }
+
+    /// Gives every extension its settings (see [`Extension::set_settings`]).
+    pub fn set_settings(&mut self, settings: &Value) {
+        for slot in &mut self.extensions {
+            if slot.is_quarantined() {
+                continue;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_settings(settings)));
             if let Err(payload) = outcome {
                 self.notices.extend(slot.record_panic(payload.as_ref()));
             }

@@ -110,6 +110,7 @@ mod ext_install;
 )]
 mod ext_port;
 mod ext_screen;
+mod ext_settings;
 mod external_host;
 mod external_trust;
 mod footer_data;

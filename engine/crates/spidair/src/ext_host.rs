@@ -49,6 +49,7 @@ use spidair_types::{
 };
 
 use crate::ext_effects::{Notes, failure_log_line, run_process};
+use crate::ext_settings::SettingsFeed;
 
 /// Where applied effects write: the screen (stderr) and the session. Implemented by the print-mode sink and the TUI.
 pub trait Output {
@@ -93,6 +94,8 @@ pub struct ExtHost {
     /// The session's task list, once the host hands it over (`set_todo_store`): delivered to the extensions before each
     /// event, since an extension cannot read the session branch itself.
     todo: Mutex<Option<TodoStore>>,
+    /// The settings the extensions are handed (`None` for a host built without an agent directory).
+    settings: Mutex<Option<SettingsFeed>>,
     /// The session's id and file as the extensions read them (`Extension::set_session`), delivered before each event.
     session: Mutex<Value>,
     /// Shows the timer's notices on the screen (`set_timer_notices`, the TUI); `None` in print, line and rpc modes.
@@ -182,6 +185,7 @@ impl ExtHost {
             pending: Mutex::new(Vec::new()),
             notes: Mutex::new(Notes::default()),
             todo: Mutex::new(None),
+            settings: Mutex::new(None),
             timer_notices: Mutex::new(None),
             session: Mutex::new(json!({"id": null, "file": null})),
         }
@@ -204,7 +208,7 @@ impl ExtHost {
     /// The extensions for the agent directory `agent_dir`: `nativeExtensions.disabled` and the extensions' saved settings are read from its
     /// `settings.json`.
     pub fn from_settings(guard: Arc<dyn ToolHook>, agent_dir: &Path, extra: Vec<Box<dyn Extension>>) -> Result<Self> {
-        Self::with_saved(guard, agent_dir, extra, Mode::Print)
+        Ok(Self::with_saved(guard, agent_dir, extra, Mode::Print)?.with_settings(agent_dir))
     }
 
     /// [`ExtHost::from_settings`] for the interactive TUI.
@@ -213,7 +217,7 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Self::with_saved(guard, agent_dir, extra, Mode::Tui)
+        Ok(Self::with_saved(guard, agent_dir, extra, Mode::Tui)?.with_settings(agent_dir))
     }
 
     /// [`ExtHost::from_settings`] for the rpc host.
@@ -222,7 +226,28 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Self::with_saved(guard, agent_dir, extra, Mode::Rpc)
+        Ok(Self::with_saved(guard, agent_dir, extra, Mode::Rpc)?.with_settings(agent_dir))
+    }
+
+    /// Hands the extensions their settings from `agent_dir` now, and on each change before the next call into them.
+    fn with_settings(self, agent_dir: &Path) -> Self {
+        *lock(&self.settings) = Some(SettingsFeed::new(agent_dir));
+        self.feed_settings(&mut lock(&self.slots));
+        self
+    }
+
+    fn feed_settings(&self, slots: &mut [Slot]) {
+        let Some(feed) = lock(&self.settings)
+            .as_mut()
+            .map(|feed| feed.changes(slots.iter().map(|s| s.name.as_str())))
+        else {
+            return;
+        };
+        for (name, settings) in feed {
+            if let Some(slot) = slots.iter_mut().find(|s| s.name == name) {
+                slot.registry.set_settings(&settings);
+            }
+        }
     }
 
     /// Delivers `name` with `payload` to every extension that handles it, in load order. Answers are returned
@@ -246,7 +271,9 @@ impl ExtHost {
         let session = lock(&self.session).clone();
         let mut answers = Vec::new();
         let mut fresh = Vec::new();
-        for slot in lock(&self.slots).iter_mut() {
+        let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
+        for slot in slots.iter_mut() {
             if let Some(list) = &todo {
                 slot.registry.set_todo_list(list);
             }
@@ -263,6 +290,7 @@ impl ExtHost {
                     .map(|notice| Queued::Notice(notice.message)),
             );
         }
+        drop(slots);
         lock(&self.pending).extend(fresh);
         answers
     }
@@ -334,7 +362,9 @@ impl ExtHost {
             return;
         };
         let mut fresh = Vec::new();
-        for slot in lock(&self.slots).iter_mut() {
+        let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
+        for slot in slots.iter_mut() {
             let Some(value) = state.get(&slot.name) else {
                 continue;
             };
@@ -351,7 +381,9 @@ impl ExtHost {
     /// agent for a hand-over that failed. What it queued is applied by the next [`ExtHost::apply`].
     pub fn note(&self, kind: &str, text: &str) {
         let mut fresh = Vec::new();
-        for slot in lock(&self.slots).iter_mut() {
+        let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
+        for slot in slots.iter_mut() {
             slot.registry.note(kind, text);
             fresh.extend(slot.registry.take_effects().into_iter().map(|effect| Queued::Effect {
                 extension: slot.name.clone(),
@@ -388,6 +420,7 @@ impl ExtHost {
     /// longer offers that tool.
     fn call_tool(&self, extension: &str, name: &str, args: &Value, cwd: &str) -> Option<ToolOutput> {
         let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
         let slot = slots.iter_mut().find(|slot| slot.name == extension)?;
         let answer = slot.registry.call_tool(name, &ExtToolCall { args, cwd })?;
         let effects = slot.registry.take_effects().into_iter().map(|effect| Queued::Effect {
@@ -407,7 +440,9 @@ impl ExtHost {
     /// it queued is applied by the next [`ExtHost::apply`].
     pub fn command(&self, name: &str, args: &str) {
         let mut fresh = Vec::new();
-        for slot in lock(&self.slots).iter_mut() {
+        let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
+        for slot in slots.iter_mut() {
             // The answers are the extensions' own (`Option<Value>`); an `afk` command answers nothing, it only acts.
             slot.registry.command(name, args);
             fresh.extend(slot.registry.take_effects().into_iter().map(|effect| Queued::Effect {
@@ -438,7 +473,9 @@ impl ExtHost {
     fn set_agent_facts(&self, agent: &Agent) {
         let jobs = running_jobs(agent);
         let waiting = agent.request_wait().is_some() || agent.pending_resume().is_some();
-        for slot in lock(&self.slots).iter_mut() {
+        let mut slots = lock(&self.slots);
+        self.feed_settings(&mut slots);
+        for slot in slots.iter_mut() {
             slot.registry.set_running_jobs(&jobs);
             slot.registry.set_usage_waiting(waiting);
         }
@@ -1108,6 +1145,50 @@ pub(crate) mod tests {
     fn disabled_that_is_not_an_array_is_an_error() {
         let dir = settings(r#"{"nativeExtensions": {"disabled": "loop-guard"}}"#);
         assert!(disabled_from_settings(dir.path()).is_err());
+    }
+
+    /// Records every settings object it is handed.
+    struct KeepsSettings(Arc<Mutex<Vec<Value>>>);
+
+    impl Extension for KeepsSettings {
+        fn name(&self) -> &'static str {
+            "keeps"
+        }
+
+        fn handles(&self, _name: EventName) -> bool {
+            false
+        }
+
+        fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            Value::Null
+        }
+
+        fn set_settings(&mut self, settings: &Value) {
+            lock(&self.0).push(settings.clone());
+        }
+    }
+
+    #[test]
+    fn settings_are_handed_over_at_start_and_on_each_change() {
+        let dir = settings(r#"{"nativeExtensions": {"settings": {"keeps": {"n": 1}}}}"#);
+        let write = |text: &str| std::fs::write(dir.path().join("settings.json"), text).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let extra: Vec<Box<dyn Extension>> = vec![Box::new(KeepsSettings(Arc::clone(&seen)))];
+        let host = ExtHost::from_settings(Arc::new(RefuseAll), dir.path(), extra).unwrap();
+        assert_eq!(*lock(&seen), [json!({"n": 1})], "at start");
+        host.emit(EventName::TurnStart, json!({}));
+        // Another key of the file changes: not a change of this extension's settings.
+        write(r#"{"theme": "x", "nativeExtensions": {"settings": {"keeps": {"n": 1}}}}"#);
+        host.emit(EventName::TurnStart, json!({}));
+        assert_eq!(lock(&seen).len(), 1);
+        write(r#"{"nativeExtensions": {"settings": {"keeps": {"n": 22}}}}"#);
+        host.emit(EventName::TurnStart, json!({}));
+        write("{ half written");
+        host.emit(EventName::TurnStart, json!({}));
+        assert_eq!(lock(&seen).len(), 2, "an unreadable file changes nothing");
+        write("{}");
+        host.command("anything", "");
+        assert_eq!(*lock(&seen), [json!({"n": 1}), json!({"n": 22}), json!({})]);
     }
 
     struct Named(&'static str);

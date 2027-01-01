@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- extensions: an extension is handed its `nativeExtensions.settings` at start and again when they change, without a restart (engine/ext-settings-live)
 - extensions: an extension's manifest can say `requires = [..]`: it loads only while those are on, `ext enable` refuses and says what to turn on first, `ext disable` says what goes off with it, and a cycle is refused (engine/ext-requires)
 
 ## 2026-12-31
