@@ -405,6 +405,7 @@ impl Voice {
             hold: Arc::clone(&hold),
             hold_id: None,
         };
+        live.prepare_phrases();
         let acts = live.speak_at(config.speed.get(), false);
         live.run(acts);
         self.put_in_place(live, muted);
@@ -711,31 +712,42 @@ impl Live {
         );
         self.talk.set_manners(manners(config));
         // The speed of the panel is this session's: only a new one in the settings changes it.
-        let sounds_new =
-            (&before.voice, before.speed) != (&config.voice, config.speed) || before.tts_url != config.tts_url;
+        let sounds_new = before.voice != config.voice || before.tts_url != config.tts_url;
         self.voice.clone_from(&config.voice);
         if before.speed != config.speed {
-            self.speed = config.speed.get();
-            self.link.show(SpeechEvent::Speed(panel_speed(self.speed)));
+            self.link.show(SpeechEvent::Speed(panel_speed(config.speed.get())));
         }
         let speaks_now = config.acknowledge && !before.acknowledge;
         if open != was {
             self.helper.send(&Command::Configure(open));
         }
-        if sounds_new {
-            let acts = self.speak_at(self.speed, true);
+        if before.speed != config.speed || sounds_new {
+            let speed = if before.speed == config.speed {
+                self.speed
+            } else {
+                config.speed.get()
+            };
+            let acts = self.speak_at(speed, sounds_new);
             self.run(acts);
-        } else if speaks_now {
+        }
+        if speaks_now && !sounds_new {
             self.prepare_phrases();
         }
     }
 
-    /// Speaks at `speed` from the next sentence on, and with `anew` in another voice.
+    /// Plays at `speed` from now on, and with `anew` speaks in another voice from the next sentence on.
     fn speak_at(&mut self, speed: f64, anew: bool) -> Vec<Act> {
-        self.speed = speed;
-        self.prepare_phrases();
+        // A sentence carries the speed it starts at; only a change is told on its own, for what plays.
+        if (speed - self.speed).abs() > f64::EPSILON {
+            self.speed = speed;
+            self.helper.send(&Command::Tempo { speed });
+        }
         let mut acts = Vec::new();
-        self.talk.sounds(speed, anew, Instant::now(), &mut acts);
+        self.talk.tempo(speed, Instant::now(), &mut acts);
+        if anew {
+            self.prepare_phrases();
+            self.talk.voice_changed(Instant::now(), &mut acts);
+        }
         acts
     }
 
@@ -1337,9 +1349,9 @@ mod tests {
         let said = texts(&mut shown);
         assert!(said.contains("Muted(true)") && said.contains(STILL_MUTED), "{said}");
         voice.stop();
-        let sent = commands(&got, 4);
+        let sent = commands(&got, 5);
         assert!(
-            sent.len() == 4 && sent[2].contains("mute") && sent[3].contains("close"),
+            sent.len() == 5 && sent[2].contains("tempo") && sent[3].contains("mute") && sent[4].contains("close"),
             "{sent:?}"
         );
     }
@@ -1443,7 +1455,8 @@ mod tests {
                 "the speed",
                 base.clone(),
                 changed(|c| c.speed = spidair_voice::Speed::new(1.5).unwrap()),
-                2,
+                // The phrases are made at 1 and played faster.
+                1,
             ),
             (
                 "the service",
@@ -1951,7 +1964,7 @@ mod tests {
         names.filter(|name| name != "open" && name != "close").collect()
     }
 
-    /// The panel's speed is used for what waits, too: the sentences are asked for again.
+    /// A speed picked in the panel goes to the helper for what plays: no sentence is asked for again.
     #[tokio::test]
     async fn a_speed_picked_while_a_reply_is_read_is_used_for_what_was_not_heard_yet() {
         let dir = tempfile::tempdir().unwrap();
@@ -1962,7 +1975,7 @@ mod tests {
         voice.command(VoiceCommand::Speed(spidair_tui::voice::Speed::spoken(150)));
         voice.stop();
         closed(&got);
-        let told: Vec<String> = commands(&got, 5)
+        let told: Vec<String> = commands(&got, 4)
             .iter()
             .map(|line| {
                 let line: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -1971,13 +1984,7 @@ mod tests {
             .collect();
         assert_eq!(
             told,
-            [
-                "open null null",
-                "speak 1 1.0",
-                "stop 1 null",
-                "speak 2 1.5",
-                "close null null"
-            ]
+            ["open null null", "speak 1 1.0", "tempo null 1.5", "close null null"]
         );
     }
 

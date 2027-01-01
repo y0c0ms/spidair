@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-31
+- voice: a new speed is heard at once, in what is playing too, with the same pitch and without asking the speech service again; the panel names you once; its three buttons look like buttons (hover, pressed, muted, disabled) and fit narrow windows (engine/voice-strip)
 - welcome: the providers are one Usage table with the window names written once; the sign-in words and setup hints are gone, providers without limits share a line, and a signed-out one says so (engine/welcome-usage)
 - pdf: the agent can open a PDF in the Canvas tab, go to a page or a sentence, zoom so it fills the view and mark it in its own colour (the `document` tool, loaded when a prompt speaks of a PDF; one-line answers), without taking the keys from the prompt; the operator's kept highlights show on the page, quotes keep their word spaces, a path line at the top of the Canvas tab opens a typed or pasted path, and a copy with the marks never replaces a file; the Diagrams tab is now called Canvas (saved layouts and "open diagrams" still work) (engine/pdf-agent-spidair)
 - deps: code-block colouring uses tree-sitter 0.27.3, the random source getrandom 0.4.3 and the command splitter shlex 2.0.1 (dependabot PRs 26, 28, 29); no change a user sees (engine/ci-red)

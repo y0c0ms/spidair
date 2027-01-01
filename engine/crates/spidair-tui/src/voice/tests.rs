@@ -7,6 +7,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
 
 use crate::app::App;
 use crate::boot::glyph::GlyphTier;
@@ -256,7 +257,7 @@ fn the_clock_is_shown_whole_or_not_at_all() {
         }
     }
     // "you · mic open", two spaces and the clock, one space, the controls, the edges and the padding.
-    assert_eq!(widths.first(), Some(&(14 + 7 + 1 + 31 + 4)), "as soon as there is room");
+    assert_eq!(widths.first(), Some(&(14 + 7 + 1 + 12 + 4)), "as soon as there is room");
 }
 
 /// The panel said "mic open" and "Listening..." while nothing was heard.
@@ -268,11 +269,11 @@ fn the_panel_says_that_it_does_not_listen_until_what_failed_works_again() {
         assert!(text.len() <= 54, "{text} is whole on a screen of 60 columns");
         s.apply(SpeechEvent::NotHearing(text.into()), t);
         let shown = panel_text(&s, false, t);
-        assert!(shown.contains(text) && shown.contains("you · not heard"), "{shown}");
+        assert!(shown.contains(text) && shown.contains("not heard"), "{shown}");
         assert!(shown.contains("You can type") && !shown.contains("mic open"), "{shown}");
         // The last words may still come: they take the notice's place, and the mic is as it was.
         s.apply(SpeechEvent::Heard("check the pods".into()), t);
-        assert!(panel_text(&s, false, t).contains("you · not heard"));
+        assert!(panel_text(&s, false, t).contains("not heard"));
         s.apply(SpeechEvent::Thinking, t);
         s.apply(SpeechEvent::SpeechDone, t);
         s.apply(SpeechEvent::Speaking, t);
@@ -379,20 +380,31 @@ fn panel_screen(strip: &VoiceStrip, picker: bool, now: Instant) -> (Buffer, Vec<
     if picker {
         controls.open_picker();
     }
+    panel_at(strip, &controls, now, SCREEN_WIDTH, GlyphTier::Nerd)
+}
+
+/// The panel drawn `width` columns wide with `tier`'s glyphs, and its hit areas.
+fn panel_at(
+    strip: &VoiceStrip,
+    controls: &Controls,
+    now: Instant,
+    width: u16,
+    tier: GlyphTier,
+) -> (Buffer, Vec<(Rect, Hit)>) {
     let view = render::View {
         strip,
-        controls: &controls,
-        glyphs: PanelGlyphs::of(GlyphTier::Nerd),
+        controls,
+        glyphs: PanelGlyphs::of(tier),
         now,
     };
     // As tall as its text on a 30-row screen (one row for a notice with voice off).
     let rows = if strip.is_on() {
-        render::panel_rows(view, &Theme::default(), SCREEN_WIDTH, 30)
+        render::panel_rows(view, &Theme::default(), width, 30)
     } else {
         render::NOTICE_ROWS
     };
-    let area = Rect::new(0, 3, SCREEN_WIDTH, rows);
-    let mut buf = Buffer::empty(Rect::new(0, 0, SCREEN_WIDTH, rows + 3));
+    let area = Rect::new(0, 3, width, rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, rows + 3));
     let hits = render::paint(area, &mut buf, &Theme::default(), view);
     (buf, hits)
 }
@@ -547,11 +559,14 @@ fn layout_a_turn_line_names_the_turn_and_its_controls() {
         5,
         SCREEN_WIDTH,
     );
-    assert!(listening.contains("you · mic open"), "{listening:?}");
-    assert!(listening.contains("[mute mic]") && listening.contains("[stop speaking]") && listening.contains("[1x]"));
+    assert!(
+        listening.contains("mic open") && !listening.contains("you · mic"),
+        "{listening:?}"
+    );
+    assert!(listening.contains(" mute mic ") && listening.contains(" stop speaking ") && listening.contains(" 1x "));
     let muted = row_text(&panel_screen(&state_strip("muted", now), false, now).0, 5, SCREEN_WIDTH);
     assert!(
-        muted.contains("you · mic muted") && muted.contains("[unmute mic]"),
+        muted.contains("mic muted") && muted.contains(" unmute mic "),
         "{muted:?}"
     );
     let thinking = row_text(
@@ -559,13 +574,16 @@ fn layout_a_turn_line_names_the_turn_and_its_controls() {
         5,
         SCREEN_WIDTH,
     );
-    assert!(thinking.contains("agent · thinking"), "{thinking:?}");
+    assert!(thinking.contains("thinking"), "{thinking:?}");
     let speaking = row_text(
         &panel_screen(&state_strip("speaking", now), false, now).0,
         5,
         SCREEN_WIDTH,
     );
-    assert!(speaking.contains("agent") && !speaking.contains("you"), "{speaking:?}");
+    assert!(
+        speaking.contains("▁▃▅▇ speaking") && !speaking.contains("you"),
+        "{speaking:?}"
+    );
 }
 
 #[test]
@@ -613,7 +631,7 @@ fn layout_a_the_text_rows_follow_the_word_being_said() {
     let theme = Theme::default();
     let highlighted: Vec<(u16, u16)> = (0..buf.area.height)
         .flat_map(|y| (0..SCREEN_WIDTH).map(move |x| (x, y)))
-        .filter(|&(x, y)| buf[(x, y)].bg == theme.color(Token::SelectedBg))
+        .filter(|&(x, y)| y > 5 && buf[(x, y)].bg == theme.color(Token::SelectedBg))
         .collect();
     let word_at_highlight = highlighted
         .iter()
@@ -747,7 +765,7 @@ fn a_lost_output_device_is_on_the_status_line_until_it_is_back() {
         text.contains("Output device lost, speech paused: USB Headset"),
         "{text}"
     );
-    assert!(text.contains("│ speech paused"), "{text}");
+    assert!(text.contains("│       speech paused"), "{text}");
     s.apply(SpeechEvent::OutputBack, now);
     assert!(!panel_text(&s, false, now).contains("lost"));
 }
@@ -767,7 +785,7 @@ fn a_muted_mic_leaves_the_reply_and_its_stop_control() {
         hits.iter().any(|(_, hit)| *hit == Hit::Stop),
         "the speech can be stopped"
     );
-    assert!(text.contains("● Muted") && text.contains("[unmute mic]"), "{text}");
+    assert!(text.contains("● Muted") && text.contains(" unmute mic "), "{text}");
     assert!(!text.contains("mic muted"), "it is the agent's turn: {text}");
     assert_eq!(s.live_line(now), None, "the user's old words do not cover the reply");
     s.apply(SpeechEvent::SpeechDone, now);
@@ -1205,4 +1223,119 @@ fn words_that_will_not_be_read_out_leave_the_panel() {
     assert_eq!(words, ["one"]);
     s.apply(SpeechEvent::Unsaid(3), t);
     assert_eq!(s.answer(), []);
+}
+
+/// The row of the turn line (row 5 of the panel) at `width` columns with `tier`'s glyphs, for the listening state.
+fn turn_row(width: u16, tier: GlyphTier) -> String {
+    let now = Instant::now();
+    let (buf, _) = panel_at(&state_strip("listening", now), &Controls::new(), now, width, tier);
+    row_text(&buf, 5, width)
+}
+
+#[test]
+fn the_turn_line_buttons_say_more_as_the_width_allows() {
+    // VM-97: the words come before the clock and the icons only where the short words do not fit.
+    let icons = PanelGlyphs::of(GlyphTier::Nerd).icons;
+    let (mic, stop) = (icons[0], icons[2]);
+    // Nerd icons: at 62 columns the short words sit beside the icons; at 63 the full words fit.
+    let short = turn_row(62, GlyphTier::Nerd);
+    assert!(
+        short.contains(&format!(" {mic} mute ")) && short.contains(&format!(" {stop} stop ")),
+        "{short:?}"
+    );
+    assert!(!short.contains("mute mic"), "{short:?}");
+    let full = turn_row(63, GlyphTier::Nerd);
+    assert!(
+        full.contains(&format!(" {mic} mute mic ")) && full.contains(&format!(" {stop} stop speaking ")),
+        "{full:?}"
+    );
+    // Without icons the same boundary is at 56 and 57 columns.
+    let words = turn_row(56, GlyphTier::Unicode);
+    assert!(words.contains(" mute ") && !words.contains("mute mic"), "{words:?}");
+    let full = turn_row(57, GlyphTier::Unicode);
+    assert!(
+        full.contains(" mute mic ") && full.contains(" stop speaking "),
+        "{full:?}"
+    );
+    // The smallest width keeps the words "mic" and "stop" without icons, and the icons alone with them.
+    let narrow = turn_row(30, GlyphTier::Unicode);
+    assert!(narrow.contains("mic   stop   1x"), "{narrow:?}");
+    assert!(
+        !narrow.contains("you"),
+        "the turn is named by the text rows when narrow: {narrow:?}"
+    );
+    let icons_only = turn_row(30, GlyphTier::Nerd);
+    assert!(icons_only.contains(mic) && icons_only.contains(stop), "{icons_only:?}");
+    assert!(!icons_only.contains("mute"), "{icons_only:?}");
+}
+
+#[test]
+fn the_speed_picker_fills_the_value_it_highlights_the_one_in_use_and_the_one_under_the_pointer() {
+    // VM-94: the highlighted value is filled, the speed in use is Accent while another value is highlighted, and a value
+    // under the pointer is filled.
+    let now = Instant::now();
+    let theme = Theme::default();
+    let strip = state_strip("listening", now);
+    let mut controls = Controls::new();
+    controls.open_picker();
+    controls.move_highlight(1);
+    let (normal, next) = (Speed::NORMAL, Speed::PICKER[2]);
+    let fill_of = |controls: &Controls, value: Speed| -> Color {
+        let (buf, hits) = panel_at(&strip, controls, now, SCREEN_WIDTH, GlyphTier::Nerd);
+        let (rect, _) = hits
+            .iter()
+            .find(|(_, hit)| *hit == Hit::Pick(value))
+            .expect("the value is drawn");
+        let cell = &buf[(rect.x, rect.y)];
+        if cell.modifier.contains(Modifier::REVERSED) {
+            cell.fg
+        } else {
+            cell.bg
+        }
+    };
+    assert_eq!(
+        fill_of(&controls, next),
+        theme.color(Token::Text),
+        "the highlighted value is filled"
+    );
+    assert_eq!(
+        fill_of(&controls, normal),
+        theme.color(Token::Accent),
+        "the speed in use is Accent while another value is highlighted"
+    );
+    controls.point(Some(Hit::Pick(normal)), None);
+    assert_eq!(
+        fill_of(&controls, normal),
+        theme.color(Token::Text),
+        "a value under the pointer is filled"
+    );
+    assert_eq!(
+        fill_of(&controls, next),
+        theme.color(Token::Text),
+        "the highlighted value stays filled under the pointer"
+    );
+}
+
+#[test]
+fn the_turn_names_its_speaker_where_the_words_just_fit() {
+    // VM-97: the turn line names the speaker when its words fit beside the buttons, and not one column sooner. The words
+    // fit exactly at 31 columns with the Nerd icons and at 36 without them.
+    assert!(
+        !turn_row(30, GlyphTier::Nerd).contains("you"),
+        "30 columns are one too few"
+    );
+    let fits = turn_row(31, GlyphTier::Nerd);
+    assert!(
+        fits.contains("you · mic open"),
+        "31 columns take the words exactly: {fits:?}"
+    );
+    assert!(
+        !turn_row(35, GlyphTier::Unicode).contains("you"),
+        "35 columns are one too few"
+    );
+    let fits = turn_row(36, GlyphTier::Unicode);
+    assert!(
+        fits.contains("you · mic open"),
+        "36 columns take the words exactly: {fits:?}"
+    );
 }

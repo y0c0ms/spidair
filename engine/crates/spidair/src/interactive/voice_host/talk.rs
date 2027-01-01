@@ -119,7 +119,6 @@ struct Sentence {
     sent: Instant,
     /// How long it lasts, about.
     seconds: f64,
-    speed: f64,
     /// It is being heard.
     started: bool,
 }
@@ -226,6 +225,17 @@ impl Played {
             })
             .map(|(word, _)| word)
     }
+}
+
+/// `ms` of playback, `ratio` times as long.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "milliseconds of one sentence, and a ratio of two speeds"
+)]
+fn scaled(ms: u64, ratio: f64) -> u64 {
+    (ms as f64 * ratio).round() as u64
 }
 
 /// When each word of `text` ends in `ms` of audio, by its length.
@@ -394,13 +404,31 @@ impl Talk {
         given.chain(&self.waiting).any(|line| line.reply.is_some())
     }
 
-    /// The speed, or with `anew` the voice too, is another from now on. What is not being heard yet is made again: the
-    /// next sentence is heard with it (VM-37).
-    pub(super) fn sounds(&mut self, speed: f64, anew: bool, now: Instant, out: &mut Vec<Act>) {
+    /// The speed is another from now on, for what plays too. The audio is stretched at playback, so nothing is made
+    /// again (VM-37): only the times it takes change.
+    pub(super) fn tempo(&mut self, speed: f64, now: Instant, out: &mut Vec<Act>) {
+        let ratio = self.speed / speed;
         self.speed = speed;
-        if anew {
-            self.pace = Pace::default();
+        for sentence in &mut self.pending {
+            let seconds = sentence.seconds * ratio;
+            if sentence.line.reply == Some(self.reading.reply) {
+                self.reading.seconds += seconds - sentence.seconds;
+            }
+            sentence.seconds = seconds;
         }
+        // What is still to sound of the sentence that plays ends sooner, or later.
+        for played in self.played.iter_mut().filter(|played| played.end.is_none()) {
+            let passed = u64::try_from(now.saturating_duration_since(played.start).as_millis()).unwrap_or(u64::MAX);
+            for end in played.ends.iter_mut().filter(|end| **end > passed) {
+                *end = passed + scaled(*end - passed, ratio);
+            }
+        }
+        self.hand_over(now, out);
+    }
+
+    /// The voice is another: what is not being heard yet is made again.
+    pub(super) fn voice_changed(&mut self, now: Instant, out: &mut Vec<Act>) {
+        self.pace = Pace::default();
         // The helper refuses every generation up to the last one stopped, so all of them are taken back.
         let (heard, unheard): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|sentence| sentence.started);
         self.pending = heard;
@@ -911,7 +939,6 @@ impl Talk {
             seconds: self.pace.seconds(line.chars(), self.speed),
             line,
             sent: now,
-            speed: self.speed,
             started: false,
         });
         out.push(Act::Speak {
@@ -942,8 +969,9 @@ impl Talk {
             now.saturating_duration_since(sentence.sent).as_millis()
         )));
         if let Some(ms) = audio_ms {
-            self.pace.heard(sentence.line.chars(), ms, sentence.speed);
-            let seconds = Duration::from_millis(ms).as_secs_f64();
+            // The helper's times are of the audio as it was made, at 1.
+            self.pace.heard(sentence.line.chars(), ms, 1.0);
+            let seconds = Duration::from_millis(ms).as_secs_f64() / self.speed;
             if sentence.line.reply == Some(self.reading.reply) {
                 self.reading.seconds += seconds - sentence.seconds;
             }
@@ -951,8 +979,9 @@ impl Talk {
             let said = words(&sentence.line.text);
             // The service's word ends are for the words as the screen counts them.
             let ends = ends.clone().filter(|ends| ends.len() == said.len());
+            let ends_as_made = ends.unwrap_or_else(|| paced(&said, ms));
             self.played.push(Played {
-                ends: ends.unwrap_or_else(|| paced(&said, ms)),
+                ends: ends_as_made.iter().map(|end| scaled(*end, 1.0 / self.speed)).collect(),
                 words: said,
                 start: now,
                 end: None,

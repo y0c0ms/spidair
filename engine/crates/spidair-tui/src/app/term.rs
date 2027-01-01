@@ -68,7 +68,9 @@ impl<W: Write> Term<W> {
             self.terminal.draw(|frame| app.draw(frame))?;
         }
         // Kitty images go out after the frame, placed at the cells the frame left blank.
+        let mut moves_off = false;
         if let Some(bytes) = app.take_kitty_write() {
+            moves_off = bytes.windows(8).any(|part| part == b"\x1b[?1003l");
             let last = |escape: &[u8]| bytes.windows(escape.len()).rposition(|part| part == escape);
             debug_assert!(
                 app.shows_picture() || last(b"\x1b_Ga=p,") <= last(b"\x1b_Ga=d,"),
@@ -79,6 +81,9 @@ impl<W: Write> Term<W> {
         // Clipboard sequences of a copied selection (OSC 52), queued by the app's mouse handling.
         let copied = app.take_terminal_bytes();
         self.terminal.backend_mut().write_all(&copied)?;
+        self.terminal
+            .backend_mut()
+            .write_all(app.voice_mouse_modes(moves_off))?;
         execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)
     }
 

@@ -38,6 +38,9 @@ pub struct Controls {
     picker: bool,
     /// The picker's highlighted value (an index into [`Speed::PICKER`]).
     highlight: usize,
+    /// The control under the pointer, and the one the button is held down on.
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
     /// The hit areas of the last frame, in drawing order (the last one wins).
     hits: Vec<(Rect, Hit)>,
 }
@@ -56,8 +59,29 @@ impl Controls {
             speed: Speed::NORMAL,
             picker: false,
             highlight: index_of(Speed::NORMAL),
+            hover: None,
+            pressed: None,
             hits: Vec::new(),
         }
+    }
+
+    /// The control under the pointer.
+    #[must_use]
+    pub fn hover(&self) -> Option<Hit> {
+        self.hover
+    }
+
+    /// The control the mouse button is held down on.
+    #[must_use]
+    pub fn pressed(&self) -> Option<Hit> {
+        self.pressed
+    }
+
+    /// The pointer is over `hover`, with the button held down on `pressed`; `true` when that looks different.
+    pub fn point(&mut self, hover: Option<Hit>, pressed: Option<Hit>) -> bool {
+        let changed = (self.hover, self.pressed) != (hover, pressed);
+        (self.hover, self.pressed) = (hover, pressed);
+        changed
     }
 
     /// The current speed.

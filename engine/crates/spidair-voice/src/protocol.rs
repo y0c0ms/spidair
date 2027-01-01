@@ -93,11 +93,16 @@ pub enum Command {
         text: String,
         /// The voice name (`voice.voice`).
         voice: String,
-        /// The speaking speed (`voice.speed`), 0.75 to 2.0.
+        /// The speed it is played at (`voice.speed`), 0.75 to 2.0. It is synthesised at 1 and stretched at playback.
         speed: f64,
         /// It goes ahead of the sentences that still wait for their audio, when its own is ready (an acknowledgement).
         #[serde(default)]
         ahead: bool,
+    },
+    /// The speed of the playback from now on, of what plays now too. Nothing is synthesised again.
+    Tempo {
+        /// 0.75 to 2.0.
+        speed: f64,
     },
     /// Stop the playback where it is (`on`), or go on from there: the user spoke over the reply, and it is not known yet
     /// whether it was meant.

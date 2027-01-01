@@ -32,6 +32,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long after a device event the route is looked at again: a change comes as several events.
+/// Every sentence is synthesised at this speed; the playback queue applies the user's.
+const SYNTH_SPEED: f64 = 1.0;
 const DEVICES_SETTLE: Duration = Duration::from_millis(300);
 /// A playback tool that fails again this soon after it was reopened is a fault to report, not a device that went.
 const OUTPUT_RETRY: Duration = Duration::from_secs(5);
@@ -716,19 +718,23 @@ impl Session {
                 voice,
                 speed,
                 ahead,
-            } => self.speak(Request {
-                generation: Some(generation),
-                text,
-                voice,
-                speed,
-                ahead,
-            }),
+            } => {
+                self.queue.set_speed(speed);
+                self.speak(Request {
+                    generation: Some(generation),
+                    text,
+                    voice,
+                    speed: SYNTH_SPEED,
+                    ahead,
+                });
+            }
+            Command::Tempo { speed } => self.queue.set_speed(speed),
             Command::Probe { tone_ms } => self.start_probe(tone_ms),
             Command::Play { generation, pcm_ref } => self.play(generation, &pcm_ref),
             Command::Stop { generation } => self.stop(generation),
             Command::Hold { on } => self.hold(on),
             Command::Gate { on } => self.switches.gate = on,
-            Command::Prepare { texts, voice, speed } => self.prepare(texts, &voice, speed),
+            Command::Prepare { texts, voice, .. } => self.prepare(texts, &voice, SYNTH_SPEED),
             Command::DistrustCanceller => self.distrust_canceller(),
             Command::Ptt { down } => self.switches.ptt = down,
             Command::Mute { on } => self.switches.mute = on,
