@@ -536,6 +536,7 @@ pub(crate) async fn run(
             controls.ask_start_folder(&folder).await;
         }
         deliver_owed(&controls, owed).await;
+        controls.resume_runs().await;
         apply_commands(controls, cmd_rx).await
     });
     if let Some(start) = restart_start {
@@ -636,6 +637,11 @@ pub(crate) async fn run(
     // The operator quit (a successful restart execs inside `App::run`, so it never reaches this line): herdr releases
     // the pane and its pane file is removed (the herdr port acts on `reason: "quit"` only).
     ext.emit(&agent, EventName::SessionShutdown, json!({"reason": "quit"}));
+    // Ended from outside (a closed terminal, a stop signal), not by the operator's quit: the working runs are revived
+    // with the session. Before the shutdown, whose cancels suspend them.
+    if ended_from_outside(stop_code.load(Ordering::SeqCst), ui.is_err()) {
+        spidair_subagents::runner::hold_live_for_resume();
+    }
     agent.shutdown().await;
     wiring.session_end();
     runner.stop_all().await;
@@ -1763,6 +1769,27 @@ fn told_apart(command: AppCommand) -> AppCommand {
     }
 }
 
+/// Whether the engine ends from outside (a stop signal, a closed terminal) and not by the operator's quit: the working runs
+/// of its session are then held for the next engine, which revives them.
+fn ended_from_outside(stop_code: u8, ui_failed: bool) -> bool {
+    stop_code != 0 || ui_failed
+}
+
+impl Controls {
+    /// Revives the runs that were working when the session's last process ended (see [`crate::subagents::resume_runs`]).
+    async fn resume_runs(&self) {
+        let Some(runner) = &self.runner else {
+            return;
+        };
+        let tool =
+            SubagentTool::new(Arc::clone(runner)).with_model_reader(crate::subagents::model_reader(&self.config));
+        crate::subagents::resume_runs(&tool, self.session.as_ref(), &self.agent, |agent| {
+            predicted_bust::predicted_of(agent).is_some()
+        })
+        .await;
+    }
+}
+
 /// Delivers the results the session is owed: from an earlier engine, or from jobs that ended while another session was open.
 /// They start a run, so the operator is asked first when that re-writes the cached prompt; not now leaves them for the next
 /// message's run.
@@ -2303,6 +2330,34 @@ mod tests {
         working.refresh_models(Refresh::Asked);
         let seen = until_refreshed(&mut ui).await;
         assert_eq!(models_dev_line(&seen), Line::Cleared, "nothing to report");
+    }
+
+    #[test]
+    fn an_exit_by_a_stop_signal_or_a_closed_terminal_holds_the_runs_for_the_next_engine() {
+        assert!(!ended_from_outside(0, false), "the operator's quit");
+        assert!(ended_from_outside(2, false), "a stop signal");
+        assert!(ended_from_outside(0, true), "a closed terminal");
+    }
+
+    /// A session that opens with runs of it working (left by an engine that ended by a restart) revives them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_opened_revives_the_runs_that_were_working() {
+        use crate::subagents::tests::{engine_after_restart, session_and_agent, sh, told};
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::compact_host::tests::config(dir.path()));
+        let (shared, agent) = session_and_agent(dir.path());
+        let session = lock(&shared).id().to_owned();
+        let (next, _id) = engine_after_restart(&config, dir.path(), &session, sh("sleep 60")).await;
+        let (base, _ui) = controls(agent.clone(), Vec::new());
+        let opened = Controls {
+            runner: Some(Arc::clone(&next)),
+            session: Some(shared),
+            ..base
+        };
+        opened.resume_runs().await;
+        assert!(told(&agent).contains("Resumed from their sessions"), "{}", told(&agent));
+        next.stop_all().await;
     }
 
     #[test]

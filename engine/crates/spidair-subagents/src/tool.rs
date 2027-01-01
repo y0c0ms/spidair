@@ -16,13 +16,13 @@ use spidair_types::{
     BoxFuture, CancelToken, Job, Model, Result, SubagentModel as _, ThinkingLevel, Tool, ToolContext, ToolDef,
     ToolOutcome, ToolOutput, ToolUpdates, supported_thinking_levels,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::agents::{self, DEFAULT_AGENT};
 use crate::job_progress::reporting;
 use crate::model::{AgentDef, RunId, RunNode, RunStatus, Segment};
-use crate::runner::{LaunchRequest, Runner, lists_subagent};
+use crate::runner::{EXIT_TEXT, LaunchRequest, Runner, lists_subagent};
 use crate::tree::{Registry, render};
 
 /// Minimum time between two progress updates.
@@ -892,6 +892,101 @@ fn headroom_for(
         }
     }
     Ok(())
+}
+
+/// What a run that is revived by itself is told.
+const RESUME_MESSAGE: &str = "You were interrupted: the spidair engine ended (a restart, a closed terminal or a crash) \
+    while you were working. It is running again. Check your worktree and what your last commands did before you go on, \
+    then finish the task.";
+
+/// A run that was working when its process ended, and what came of reviving it.
+pub struct Resumed {
+    /// The run's id.
+    pub id: RunId,
+    /// Its agent's name.
+    pub agent: String,
+    /// The end of its revived work, for the host to deliver; why it could not be revived, when it could not.
+    pub outcome: std::result::Result<oneshot::Receiver<ToolOutput>, String>,
+}
+
+impl SubagentTool {
+    /// Revives the runs of the open session that were working when their process ended (see
+    /// [`Registry::take_resumable`](crate::tree::Registry::take_resumable)), each as a reply would: the parent's budget,
+    /// the model marks and the run cap apply, so one beyond the cap waits queued. Returns once each is admitted or
+    /// refused. A run's result is owed to the session like any other until the host has delivered it.
+    pub async fn resume_interrupted(&self) -> Vec<Resumed> {
+        let mut resumed = Vec::new();
+        for node in self.runner.registry().take_resumable() {
+            let outcome = self.resume_one(&node).await;
+            if outcome.is_err() {
+                self.runner.registry().give_up_resume(&node.id);
+            }
+            resumed.push(Resumed {
+                id: node.id,
+                agent: node.agent,
+                outcome,
+            });
+        }
+        resumed
+    }
+
+    async fn resume_one(&self, node: &RunNode) -> std::result::Result<oneshot::Receiver<ToolOutput>, String> {
+        let runner = Arc::clone(&self.runner);
+        headroom_to_revive(&runner, self.remaining.as_ref(), &node.id)?;
+        if let Some(model) = node.model.as_deref() {
+            let def = agents::find(runner.agents(), &node.agent).ok();
+            self.check.model(def, model, node.thinking, false).await?;
+        }
+        let (admitted_tx, admitted) = oneshot::channel();
+        let (end_tx, end) = oneshot::channel();
+        let (remaining, id) = (self.remaining.clone(), node.id.clone());
+        let mut changes = runner.registry().subscribe();
+        tokio::spawn(async move {
+            let admit = || headroom_to_revive(&runner, remaining.as_ref(), &id);
+            let mut reply = std::pin::pin!(runner.reply_admitted(&id, RESUME_MESSAGE, &admit));
+            let mut admitted_tx = Some(admitted_tx);
+            // Queued for a place: admitted, and the reply itself returns only once the run has one.
+            let sent = loop {
+                tokio::select! {
+                    biased;
+                    sent = &mut reply => break sent,
+                    Ok(()) = changes.changed(), if admitted_tx.is_some() => {
+                        if runner.registry().get(&id).is_some_and(|n| n.status == RunStatus::Queued)
+                            && let Some(tx) = admitted_tx.take()
+                        {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                }
+            };
+            if let Err(e) = &sent
+                && let Some(tx) = admitted_tx.take()
+            {
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+            if let Some(tx) = admitted_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
+            runner.registry().expect_delivery(std::slice::from_ref(&id), &id);
+            let ended = match sent {
+                Ok(_) => runner.wait(&id).await,
+                Err(e) => Err(e),
+            };
+            let out = match ended {
+                // The engine is ending again: nothing to deliver, the run is revived by the next one.
+                Ok(segment) if segment.text == EXIT_TEXT => return,
+                Ok(segment) => result(&runner, &[segment], ""),
+                Err(e) => ToolOutput::error(format!("Run {id} could not be resumed: {e}")),
+            };
+            let _ = end_tx.send(out);
+        });
+        match admitted.await {
+            Ok(Ok(())) => Ok(end),
+            Ok(Err(why)) => Err(why),
+            Err(_) => Err("its revival ended without an answer".to_owned()),
+        }
+    }
 }
 
 /// A reply that revives a run takes its allocation's rest back from the parent: that must be there.
@@ -3885,6 +3980,77 @@ mod tests {
             assert!(begun.elapsed() < LONG, "the run was not suspended");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// A run of session `s` in `dir` that is working when its engine ends by a restart, which holds it for the next engine.
+    /// Returns the next engine, whose children are the `resumed` scenario, with the run adopted after the restart.
+    async fn held_by_a_restart(dir: &Path, resumed: &str) -> Arc<Runner> {
+        let settings = |scenario: &str| Settings {
+            child_command: fake_program(scenario),
+            ..Settings::default()
+        };
+        let first = Runner::new(settings("deaf"), vec![], dir.join("runs"), dir.into(), 0, None);
+        first.set_session(Some("s"));
+        let tool = SubagentTool::new(Arc::clone(&first)).with_model_reader(fixed(catalogue()));
+        let step = json!({"model": "a/m", "thinking": "off", "task": "slow"});
+        let ToolOutcome::Pending(job) = call(&tool, json!({"tasks": [step]}), ctx(dir)).await else {
+            panic!("expected Pending")
+        };
+        let mut rx = first.registry().subscribe();
+        let working = rx.wait_for(|_| {
+            first
+                .registry()
+                .snapshot()
+                .iter()
+                .any(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, working).await.unwrap().unwrap();
+        crate::runner::hold_live_for_resume();
+        first.stop_all().await;
+        drop(job);
+        let next = Runner::new(settings(resumed), vec![], dir.join("runs"), dir.into(), 0, None);
+        next.set_session(Some("s"));
+        next.registry().adopt_after_restart(crate::tree::Scope {
+            session: Some("s"),
+            top_level: true,
+            cwd: dir,
+        });
+        next
+    }
+
+    /// The run a restart held is revived by the next engine, and its end is the resumed child's answer.
+    #[tokio::test]
+    async fn a_run_held_by_a_restart_is_resumed_by_the_next_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let next = held_by_a_restart(dir.path(), "rpc").await;
+        let tool = SubagentTool::new(Arc::clone(&next)).with_model_reader(fixed(catalogue()));
+        let resumed = tool.resume_interrupted().await;
+        assert_eq!(resumed.len(), 1, "one run was working");
+        let end = resumed.into_iter().next().unwrap().outcome.unwrap();
+        let out = tokio::time::timeout(LONG, end).await.unwrap().unwrap();
+        assert!(!out.is_error && text_of(&out).contains("done"), "{}", text_of(&out));
+    }
+
+    /// An engine exit that ends a resumed run is not its result: nothing is delivered, and the run stays resumable.
+    #[tokio::test]
+    async fn a_resumed_run_ended_by_the_engine_exit_delivers_nothing_and_stays_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let next = held_by_a_restart(dir.path(), "deaf").await;
+        let tool = SubagentTool::new(Arc::clone(&next)).with_model_reader(fixed(catalogue()));
+        let Resumed { id, outcome, .. } = tool.resume_interrupted().await.pop().unwrap();
+        let end = outcome.unwrap();
+        let mut rx = next.registry().subscribe();
+        let working = rx.wait_for(|_| next.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, working).await.unwrap().unwrap();
+        crate::runner::hold_live_for_resume();
+        next.stop_all().await;
+        assert!(
+            tokio::time::timeout(LONG, end).await.unwrap().is_err(),
+            "an engine exit is no result"
+        );
+        let record = std::fs::read_to_string(dir.path().join("runs").join(&id).join("run.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["resume"], true, "{record}");
     }
 
     async fn next(r: &Runner, id: &str) -> ToolOutput {

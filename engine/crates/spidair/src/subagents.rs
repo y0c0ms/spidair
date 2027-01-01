@@ -23,12 +23,14 @@ use spidair_subagents::discovery;
 use spidair_subagents::model::{Report, RunStatus};
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
 use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of};
-use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
+use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, Remaining, SubagentTool};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
+use spidair_types::ids::now_ms;
 use spidair_types::settings_file::{self, FileKind};
-use spidair_types::{BoxFuture, Message, Tool};
+use spidair_types::{BoxFuture, CustomMessage, Extra, Message, Tool, ToolOutput, UserContent};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use crate::app::{CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, tools};
 use crate::approve::INHERITED_MODE_ENV;
@@ -356,6 +358,89 @@ pub(crate) fn model_reader(config: &Arc<Config>) -> ModelReader {
     Arc::new(move || config.reread_models().map_err(|e| e.to_string()))
 }
 
+/// `customType` of the notice that says which runs were revived by themselves.
+const RESUMED_TYPE: &str = "subagent_resume";
+
+/// Brings the end of revived run `id` to `session` (see [`resume_runs`]).
+async fn deliver_resumed(
+    id: String,
+    end: oneshot::Receiver<ToolOutput>,
+    agent: Agent,
+    session: String,
+    held: impl Fn(&Agent) -> bool + Send + 'static,
+) {
+    let Ok(out) = end.await else { return };
+    let result = spidair_agent::recovered_result(&id, SUBAGENT_TOOL, &out);
+    if held(&agent) {
+        agent.notice(result);
+    } else {
+        agent.deliver_to(Some(session), result);
+    }
+}
+
+/// Revives the runs of `session` that were working when their process ended (a restart, a closed terminal, a power cut)
+/// and tells the agent in one notice; each result comes to the session when the run ends. `held` says that a result must
+/// not start a run now (the operator has not yet accepted what the resumed session's first request costs): it then goes
+/// with the next message.
+pub(crate) async fn resume_runs(
+    tool: &SubagentTool,
+    session: Option<&SharedSession>,
+    agent: &Agent,
+    held: impl Fn(&Agent) -> bool + Clone + Send + 'static,
+) {
+    let Some(session) = session.map(|s| lock(s).id().to_owned()) else {
+        return;
+    };
+    let resumed = tool.resume_interrupted().await;
+    if resumed.is_empty() {
+        return;
+    }
+    let (mut going, mut failed) = (Vec::new(), Vec::new());
+    for run in resumed {
+        match run.outcome {
+            Ok(end) => {
+                going.push(format!("{} ({})", run.id, run.agent));
+                let (agent, session, held) = (agent.clone(), session.clone(), held.clone());
+                tokio::spawn(deliver_resumed(run.id, end, agent, session, held));
+            }
+            Err(why) => failed.push(format!("{} ({}): {why}", run.id, run.agent)),
+        }
+    }
+    let mut text = String::from("The spidair engine ended while subagent runs were working.");
+    if !going.is_empty() {
+        text = format!(
+            "{text} Resumed from their sessions, their results arrive by themselves (do not reply to them): {}.",
+            going.join(", ")
+        );
+    }
+    if !failed.is_empty() {
+        text = format!("{text} NOT resumed: {}.", failed.join("; "));
+    }
+    agent.tell(Message::Custom(CustomMessage {
+        custom_type: RESUMED_TYPE.to_owned(),
+        content: UserContent::Text(text),
+        display: true,
+        details: None,
+        extra: Extra::default(),
+        timestamp: now_ms(),
+    }));
+}
+
+/// [`resume_runs`] for a process whose runs are narrowed by its own budget (rpc), with nothing held back.
+pub(crate) async fn resume_owned_runs(
+    runner: Option<&Arc<Runner>>,
+    config: &Arc<Config>,
+    remaining: Remaining,
+    session: Option<&SharedSession>,
+    agent: &Agent,
+) {
+    let Some(runner) = runner else {
+        return;
+    };
+    let tool = SubagentTool::with_budget(Arc::clone(runner), remaining).with_model_reader(model_reader(config));
+    resume_runs(&tool, session, agent, |_| false).await;
+}
+
 /// The subagent tools this process offers at spawn depth `depth`, and the runner they use (`None` when no `subagent` is
 /// offered). The runner (and its agent definitions) is built only when `subagent` is. Its runs go under
 /// `<agent dir>/subagents/runs`. Each child gets a broker over `bundles`.
@@ -537,7 +622,7 @@ impl ChildBroker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use serde_json::json;
@@ -1063,6 +1148,154 @@ mod tests {
             "unmarked by the file: {:?}",
             marked(&read)
         );
+    }
+
+    /// A provider that never answers: these tests start no model turn.
+    #[cfg(unix)]
+    pub(crate) struct Silent;
+
+    #[cfg(unix)]
+    impl spidair_types::Provider for Silent {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            rx
+        }
+    }
+
+    /// `/bin/sh -c script`, as a child command.
+    #[cfg(unix)]
+    pub(crate) fn sh(script: &str) -> Vec<String> {
+        vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]
+    }
+
+    /// A session in `dir`, and the agent that belongs to it.
+    #[cfg(unix)]
+    pub(crate) fn session_and_agent(dir: &Path) -> (SharedSession, Agent) {
+        let session = spidair_session::Session::create(dir, dir).unwrap();
+        let mut cfg = spidair_agent::AgentConfig::new(Arc::new(Silent), spidair_types::Model::default());
+        cfg.session_id = Some(session.id().to_owned());
+        (Arc::new(std::sync::Mutex::new(session)), Agent::new(cfg))
+    }
+
+    /// An engine of `session` over `dir` after a restart that ended its working run `id`: the run was held for the next
+    /// engine, whose children run `child` and which has adopted the run. Returns that engine's runner and the run's id.
+    #[cfg(unix)]
+    pub(crate) async fn engine_after_restart(
+        config: &Config,
+        dir: &Path,
+        session: &str,
+        child: Vec<String>,
+    ) -> (Arc<Runner>, String) {
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
+        let engine = |command: Vec<String>| {
+            let settings = Settings {
+                child_command: command,
+                ..Settings::default()
+            };
+            subagent_runner(config, &env, dir, settings, 0, child_hook(Vec::new(), None)).0
+        };
+        let first = engine(sh("sleep 60"));
+        first.set_session(Some(session));
+        let id = first
+            .launch(runner::LaunchRequest {
+                agent: None,
+                task: "work".to_owned(),
+                cwd: dir.to_path_buf(),
+                worktree: false,
+                model: None,
+                thinking: None,
+                budget: None,
+            })
+            .unwrap();
+        let mut rx = first.registry().subscribe();
+        let working = rx.wait_for(|_| {
+            first
+                .registry()
+                .get(&id)
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), working)
+            .await
+            .expect("the run works")
+            .unwrap();
+        // The run's session file is what a revival resumes from: a run that has not made its first model call has none.
+        std::fs::write(first.registry().session_path(&id), "").unwrap();
+        first.registry().hold_for_resume();
+        first.stop_all().await;
+        let next = engine(child);
+        next.set_session(Some(session));
+        next.registry().adopt_after_restart(spidair_subagents::tree::Scope {
+            session: Some(session),
+            top_level: true,
+            cwd: dir,
+        });
+        (next, id)
+    }
+
+    /// Everything the agent has been given, as text.
+    #[cfg(unix)]
+    pub(crate) fn told(agent: &Agent) -> String {
+        format!("{:?}", agent.messages())
+    }
+
+    /// The parent's budget does not limit a revived run.
+    #[cfg(unix)]
+    fn unlimited() -> Remaining {
+        Arc::new(|| spidair_budget::Limits::NONE)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restarted_engine_revives_the_runs_of_its_session_and_says_which() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::compact_host::tests::config(dir.path()));
+        let (shared, agent) = session_and_agent(dir.path());
+        let session = lock(&shared).id().to_owned();
+        let (next, id) = engine_after_restart(&config, dir.path(), &session, sh("sleep 60")).await;
+        resume_owned_runs(Some(&next), &config, unlimited(), Some(&shared), &agent).await;
+        let told = told(&agent);
+        assert!(
+            told.contains("Resumed from their sessions") && told.contains(&id),
+            "{told}"
+        );
+        assert!(!told.contains("NOT resumed"), "{told}");
+        next.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_that_cannot_be_revived_is_said_to_be_not_resumed_and_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::compact_host::tests::config(dir.path()));
+        let (shared, agent) = session_and_agent(dir.path());
+        let session = lock(&shared).id().to_owned();
+        let missing = vec!["/nonexistent/spidair-child".to_owned()];
+        let (next, id) = engine_after_restart(&config, dir.path(), &session, missing).await;
+        resume_owned_runs(Some(&next), &config, unlimited(), Some(&shared), &agent).await;
+        let told = told(&agent);
+        assert!(told.contains("NOT resumed") && told.contains(&id), "{told}");
+        assert!(!told.contains("Resumed from their sessions"), "{told}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revived_run_that_ends_delivers_its_result_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::compact_host::tests::config(dir.path()));
+        let (shared, agent) = session_and_agent(dir.path());
+        let session = lock(&shared).id().to_owned();
+        // Reads the reply, then ends: the run ends with its child.
+        let (next, id) = engine_after_restart(&config, dir.path(), &session, sh("read line; exit 0")).await;
+        resume_owned_runs(Some(&next), &config, unlimited(), Some(&shared), &agent).await;
+        let delivered = format!("Background job {id}");
+        let arrived = until(|| told(&agent).contains(&delivered));
+        tokio::time::timeout(std::time::Duration::from_secs(20), arrived)
+            .await
+            .expect("the result reaches the session");
     }
 }
 

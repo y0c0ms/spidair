@@ -65,6 +65,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     // `wiring`).
     let mut ext = None;
     let away = approver.away_latch();
+    let remaining = budget.remaining();
     let Built {
         agent,
         session,
@@ -138,6 +139,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     ));
     // Everything that saves or answers the agent's events listens now.
     subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
+    subagents::resume_owned_runs(runner.as_ref(), &config, remaining, session.as_ref(), &agent).await;
     // What `/new` moves to the new session on the screen (`Controls::session_switched`), `new_session` moves here.
     let switched = {
         let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
@@ -188,6 +190,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         ) => served,
         // A stop request ends the process here: the runs (and their children) go first, the saver is cut short.
         Some(code) = stops.recv() => {
+            spidair_subagents::runner::hold_live_for_resume();
             spidair_subagents::runner::stop_live().await;
             return Ok(code);
         }
