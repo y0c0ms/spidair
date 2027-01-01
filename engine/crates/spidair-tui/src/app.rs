@@ -124,7 +124,6 @@ use crate::boot::welcome_data::{self, WelcomeInfo};
 use crate::clipboard_paste::{ClipboardReader, SystemClipboardReader};
 use crate::commands::CommandData;
 use crate::commands::complete::Completion;
-use crate::component::{Component, Handled};
 use crate::dialog::Dialog;
 use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
@@ -194,6 +193,8 @@ pub struct App {
     dialogs: VecDeque<(Dialog, Reply)>,
     /// The approval whose dialog went because its call stopped waiting (see [`App::drop_abandoned`]).
     gone_approval: Option<(ApprovalId, bool)>,
+    /// The approval whose dialog is in front on screen, and since when it was drawn there (see [`App::sync_front`]).
+    front_approval: Option<(ApprovalId, Instant)>,
     /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
@@ -331,6 +332,7 @@ impl App {
             draw_clock: None,
             dialogs: VecDeque::new(),
             gone_approval: None,
+            front_approval: None,
             outbox: Vec::new(),
             overlay: None,
             voice: voice::VoiceUi::default(),
@@ -845,13 +847,8 @@ impl App {
         if self.overlay_open() {
             return self.overlay_mouse(m);
         }
-        if self
-            .dialogs
-            .front_mut()
-            .is_some_and(|(d, _)| d.handle_mouse(m) == Handled::Consumed)
-        {
-            self.dirty = true;
-            return self.finish_dialog(now);
+        if let Ok(command) = self.dialog_mouse(m, now) {
+            return command;
         }
         if self.voice_mouse(m, now) {
             self.dirty = true;
@@ -1009,7 +1006,7 @@ impl App {
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         self.tick_hold(now);
-        let abandoned = self.drop_abandoned();
+        let abandoned = self.drop_abandoned(now);
         let counted = self.count_down(now);
         let found = self.read_for_find(now);
         let mentions = self.mentions.tick(now);

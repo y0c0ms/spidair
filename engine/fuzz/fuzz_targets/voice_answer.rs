@@ -1,17 +1,17 @@
 #![no_main]
 // Voice answer parser: any STT output (bytes, lossy as UTF-8) must judge without a panic, an allow only for an exact member
-// phrase of its closed set, and a question must decide at most once.
+// phrase of its closed set, and a destructive question must not be allowed by one utterance; a question must decide at most
+// once.
 use libfuzzer_sys::fuzz_target;
-use spidair_voice::answer::{Ask, Destructive, Verdict, judge, normalise, set_for};
-use spidair_voice::question::{Heard, Question};
+use spidair_voice::answer::{Ask, Verdict, judge, normalise, set_for};
+use spidair_voice::question::{Heard, Outcome, Question, Step};
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data).into_owned();
     let asks = [
         Ask::Approval { session: false },
         Ask::Approval { session: true },
-        Ask::Destructive(Destructive::Delete),
-        Ask::Destructive(Destructive::Command),
+        Ask::Destructive,
         Ask::SecretThirdTry,
         Ask::Thinking,
         Ask::Bust,
@@ -26,9 +26,9 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let question = Question::new(
-        "Delete build-cache. Say confirm delete to allow it once, or no to refuse.",
+        "Delete build-cache. This is a destructive command. Shall I run it?",
         "delete build-cache",
-        set_for(Ask::Destructive(Destructive::Delete)),
+        Ask::Destructive,
     );
     question.audio_ended(0);
     let heard = Heard {
@@ -37,9 +37,12 @@ fuzz_target!(|data: &[u8]| {
         low_confidence: data.first().is_some_and(|b| b % 5 == 0),
     };
     let first = question.utterance(&heard);
+    assert!(
+        !matches!(first, Step::Decided { outcome: Outcome::Allow(_), .. }),
+        "one utterance allowed a destructive question"
+    );
     let second = question.utterance(&heard);
     if question.is_decided() {
-        assert_eq!(second, spidair_voice::question::Step::Ignored, "a decided question changes no more");
+        assert_eq!(second, Step::Ignored, "a decided question changes no more");
     }
-    let _ = first;
 });

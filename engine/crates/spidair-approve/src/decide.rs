@@ -56,6 +56,8 @@ pub struct AskRequest {
     /// Whether the dialog starts on Deny instead of "Allow once", for a call whose harm a stray Enter must not do. Only
     /// the command guard's question for deleting the home folder or the filesystem root sets it.
     pub deny_focused: bool,
+    /// The command guard's rule that asks (e.g. `secret.read`), set by the guard only; None for every other question.
+    pub rule: Option<String>,
 }
 
 /// What to do with a call.
@@ -116,6 +118,7 @@ pub fn decide(mode: Mode, risk: &Risk, key: &Key, grants: &Grants) -> Decision {
             detail: String::new(),
             offers_session: matches!(mode, Mode::Cached | Mode::Write),
             deny_focused: false,
+            rule: None,
         }),
     }
 }

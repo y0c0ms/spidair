@@ -1514,6 +1514,26 @@ fn an_acknowledgement_heard_back_is_not_a_prompt() {
     }
 }
 
+/// Second review, F: a question whose audio had not begun when the speed changed is not said after it was decided.
+#[test]
+fn a_decided_question_taken_back_by_a_speed_change_is_not_said() {
+    let (mut talk, mut player) = asked(1.0);
+    let mut out = Vec::new();
+    talk.open_question();
+    talk.ask_say("Shall I run it?", player.now, &mut out);
+    player.take(out);
+    at_speed(&mut talk, &mut player, 1.5);
+    let mut out = Vec::new();
+    talk.close_question(player.now, &mut out);
+    player.take(out);
+    player.play(&mut talk, FOR_EVER);
+    assert!(
+        !player.heard.iter().any(|text| text.contains("Shall I run it")),
+        "{:?}",
+        player.heard
+    );
+}
+
 /// A new speed re-times the sentence in the helper's hands and the reading count that holds it.
 #[test]
 fn a_new_speed_re_times_the_sentence_in_the_helpers_hands_and_the_reading_count() {
@@ -1601,5 +1621,22 @@ fn a_sentence_takes_its_audio_over_the_speed_it_plays_at() {
     assert!(
         u128::from(last_word_ends).abs_diff(audio) <= 2,
         "the last word ends with the sentence: {last_word_ends} ms of {audio}"
+    );
+}
+
+/// While a question is on screen the engine says no words of its own, and does not keep them for later.
+#[test]
+fn a_failed_run_is_not_told_while_a_question_is_on_screen() {
+    let (mut talk, mut player) = asked(1.0);
+    let mut out = Vec::new();
+    talk.open_question();
+    talk.agent_end(true, player.now, &mut out);
+    talk.close_question(player.now, &mut out);
+    player.take(out);
+    player.play(&mut talk, FOR_EVER);
+    assert!(
+        !player.heard.iter().any(|text| text.contains(FAILED_PHRASE)),
+        "{:?}",
+        player.heard
     );
 }

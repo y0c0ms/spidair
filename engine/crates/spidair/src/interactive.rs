@@ -192,7 +192,15 @@ pub(crate) async fn run(
     // The approval questions go to the app's dialog (the same UI channel the extensions use, made here). The subagent tool
     // asks on it too, so the channel and the bridge exist before the tools are built.
     let (ui_tx, ui_rx) = unbounded_channel();
-    let approval = waits.approvals(approval_bridge(ui_tx.clone()));
+    // The voice runtime is made here, as the approval bridge takes it: a question is also asked by voice while voice is on
+    // (`voice_host::with_voice`). The same runtime goes to the controls below.
+    let voice_runtime = Arc::<voice_host::Voice>::default();
+    let approval = waits.approvals(voice_host::with_voice(
+        approval_bridge(ui_tx.clone()),
+        &voice_runtime,
+        approver.away_latch(),
+        crate::voice_answer::sink(),
+    ));
     // `--tools` declares its tools with the first request, so it waits for the servers that have them.
     let behind_the_screen = args.tools.is_none();
     let (runner, mut tools, problems, mcp) =
@@ -415,7 +423,7 @@ pub(crate) async fn run(
         .with_plan(wiring.clone(), base_prompt, base)
         .with_skills_host(skills_host);
     let controls = Controls {
-        voice: Arc::default(),
+        voice: Arc::clone(&voice_runtime),
         agent: agent.clone(),
         host: Arc::new(
             RpcHost::new(Arc::clone(&config), Arc::clone(&usage), &env, &cwd).with_cache(cache_options(

@@ -442,6 +442,7 @@ impl ModelApproval for OperatorModels {
                 ),
                 offers_session: true,
                 deny_focused: false,
+                rule: None,
             };
             self.approver.confirm(req, bridge).await
         })

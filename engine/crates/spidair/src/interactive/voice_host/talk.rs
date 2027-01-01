@@ -92,6 +92,8 @@ struct Line {
     text: String,
     /// The reply it is of; `None` for the engine's own words (an acknowledgement).
     reply: Option<u64>,
+    /// A line of the question on screen (see [`Talk::open_question`]): stopped when the question closes.
+    asked: bool,
 }
 
 impl Line {
@@ -99,6 +101,7 @@ impl Line {
         Self {
             text: text.to_owned(),
             reply: None,
+            asked: false,
         }
     }
 
@@ -278,6 +281,10 @@ pub(super) struct Voiced {
 
 /// The conversation as voice mode follows it.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the conversation (the mic, the question, the reply), not a state machine"
+)]
 pub(super) struct Talk {
     manners: Manners,
     /// The last user message of the conversation was spoken: its answers are read aloud.
@@ -319,6 +326,8 @@ pub(super) struct Talk {
     /// The interval of the progress words: `voice.spokenProgressSec`, or what was asked by voice; none after "work
     /// quietly".
     every: Option<Duration>,
+    /// A question is on screen: no more sentences of the reply, and no words of the engine's own, until it closes.
+    question: bool,
 }
 
 impl Talk {
@@ -349,6 +358,7 @@ impl Talk {
             next_generation: 1,
             fillers: 0,
             tool: None,
+            question: false,
         }
     }
 
@@ -446,6 +456,9 @@ impl Talk {
 
     /// Gives the helper what it is to have ahead of the playback.
     fn hand_over(&mut self, now: Instant, out: &mut Vec<Act>) {
+        if self.question {
+            return;
+        }
         while self.pending.len() <= AHEAD_SENTENCES
             || self.pending.iter().map(|sentence| sentence.seconds).sum::<f64>() < AHEAD_SECONDS
         {
@@ -496,7 +509,7 @@ impl Talk {
     }
 
     /// The reply goes on where it was: nobody interrupted it.
-    fn go_on(&mut self, now: Instant, out: &mut Vec<Act>) {
+    pub(super) fn go_on(&mut self, now: Instant, out: &mut Vec<Act>) {
         let Some(since) = self.paused.take() else { return };
         self.waited(now.saturating_duration_since(since));
         out.push(Act::Hold(false));
@@ -537,6 +550,44 @@ impl Talk {
     /// A sentence the voice mode says about itself.
     pub(super) fn say_line(&mut self, line: &str, now: Instant, out: &mut Vec<Act>) {
         self.queue(Line::own(line), false, now, out);
+    }
+
+    /// Question mode from now on: the sentences already handed over play first; no more of the reply is handed over, and
+    /// no words of the engine's own are said, until [`Talk::close_question`].
+    pub(super) fn open_question(&mut self) {
+        self.question = true;
+    }
+
+    /// A line of the question on screen. It queues behind the sentences already handed over.
+    pub(super) fn ask_say(&mut self, line: &str, now: Instant, out: &mut Vec<Act>) {
+        let line = Line {
+            text: line.to_owned(),
+            reply: None,
+            asked: true,
+        };
+        self.queue(line, false, now, out);
+    }
+
+    /// The question is over: its own lines that still wait are dropped, and the reply goes on where it was.
+    pub(super) fn close_question(&mut self, now: Instant, out: &mut Vec<Act>) {
+        self.question = false;
+        self.pending.retain(|sentence| {
+            if sentence.line.asked {
+                out.push(Act::Stop {
+                    generation: sentence.generation,
+                });
+            }
+            !sentence.line.asked
+        });
+        // a line taken back to be made again waits: the question is decided, so it is not said any more
+        self.waiting.retain(|line| !line.asked);
+        self.go_on(now, out);
+        self.hand_over(now, out);
+    }
+
+    /// Whether something is handed over to speech and not yet played out.
+    pub(super) fn sounding(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// Spoken progress every `every` seconds, or none.
@@ -861,7 +912,7 @@ impl Talk {
 
     /// What the user has to know: said in its turn, whatever waits before it.
     fn tell(&mut self, phrase: &str, now: Instant, out: &mut Vec<Act>) {
-        if self.manners.acknowledge {
+        if self.manners.acknowledge && !self.question {
             self.waiting.push_back(Line::own(phrase));
             self.hand_over(now, out);
         }
@@ -870,7 +921,7 @@ impl Talk {
     /// The engine's own words, outside the reply: the phrase of `set` for the `seq`-th time, or the next one after it that
     /// plays without a wait. With none ready it is only said when nothing waits before it.
     fn filler(&mut self, set: &[&'static str], seq: u64, now: Instant, out: &mut Vec<Act>) {
-        if !self.manners.acknowledge {
+        if !self.manners.acknowledge || self.question {
             return;
         }
         let ready = (seq..)
@@ -905,6 +956,7 @@ impl Talk {
             self.waiting.push_back(Line {
                 text: sentence,
                 reply: Some(reply),
+                asked: false,
             });
             self.hand_over(now, out);
         }

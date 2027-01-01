@@ -1,17 +1,17 @@
 //! The race of the question state under loom (`cargo test -p spidair-voice --features loom --test loom_question`):
-//! the timeout and an answer arriving together give exactly one outcome.
+//! the timeout and an answer arriving together give exactly one outcome, and a first accept never allows.
 #![cfg(feature = "loom")]
 
-use spidair_voice::answer::{Ask, Destructive, Pick, set_for};
+use spidair_voice::answer::Ask;
 use spidair_voice::question::{Heard, Outcome, Question, Step};
 
 #[test]
 fn question_timeout_and_answer_one_outcome() {
     loom::model(|| {
         let question = std::sync::Arc::new(Question::new(
-            "Delete build-cache. Say confirm delete to allow it once, or no to refuse.",
+            "Delete build-cache. This is a destructive command. Shall I run it?",
             "delete build-cache",
-            set_for(Ask::Destructive(Destructive::Delete)),
+            Ask::Destructive,
         ));
         question.audio_ended(0);
         let deadline = question.deadline().expect("listening after the audio");
@@ -23,13 +23,14 @@ fn question_timeout_and_answer_one_outcome() {
             let question = std::sync::Arc::clone(&question);
             loom::thread::spawn(move || {
                 question.utterance(&Heard {
-                    text: "confirm delete".into(),
+                    text: "accept".into(),
                     opened_ms: deadline - 1,
                     low_confidence: false,
                 })
             })
         };
         let steps = [timer.join().expect("timer"), answer.join().expect("answer")];
+        // the first accept is a read-back, not a decision: the only decision a race can make is the timeout
         let decided: Vec<&Outcome> = steps
             .iter()
             .filter_map(|step| match step {
@@ -37,9 +38,19 @@ fn question_timeout_and_answer_one_outcome() {
                 _ => None,
             })
             .collect();
-        assert_eq!(decided.len(), 1, "exactly one outcome, got {steps:?}");
+        assert!(decided.len() <= 1, "at most one outcome, got {steps:?}");
         assert!(
-            matches!(decided[0], Outcome::Allow(Pick::Once) | Outcome::Timeout),
+            decided.iter().all(|outcome| **outcome == Outcome::Timeout),
+            "a first accept never allows: {steps:?}"
+        );
+        assert!(
+            steps.iter().all(|step| !matches!(
+                step,
+                Step::Decided {
+                    outcome: Outcome::Allow(_),
+                    ..
+                }
+            )),
             "{steps:?}"
         );
     });

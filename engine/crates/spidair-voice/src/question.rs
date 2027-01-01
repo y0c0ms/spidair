@@ -4,13 +4,13 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use crate::answer::{Ask, ClosedSet, Destructive, Pick, Verdict, judge, normalise, say_line, set_for};
+use crate::answer::{Ask, ClosedSet, Pick, Verdict, judge, normalise, say_line, set_for};
 use crate::sync::Mutex;
 
 /// The time the question's audio must end before listening opens, in ms (VM-71).
 pub const LISTEN_DELAY_MS: u64 = 300;
-/// The time a question waits for an answer once listening opens, in ms (VM-72).
-pub const ANSWER_WINDOW_MS: u64 = 30_000;
+/// The time a question waits for an answer once listening opens, in ms (VM-72): the screen dialog's own wait (28 Dec).
+pub const ANSWER_WINDOW_MS: u64 = 60_000;
 /// After the agent's own speech ends, an utterance that repeats the question's words (at least 60%) is that speech's echo
 /// for this long, in ms, whenever it was captured (VM-82, F20). The echo check covers the whole window: a capture
 /// after the first 500 ms is judged the same way, so a late echo of the phrase cannot allow a command. The cost: an
@@ -22,12 +22,27 @@ pub const RE_ASK_LIMIT: u32 = 2;
 /// The time there is at least for an answer after a re-ask, in ms.
 pub const RE_ASK_WINDOW_MS: u64 = 10_000;
 
-/// The verb of a destructive rule, as the question says what it does.
+/// The verb of a destructive rule, as the question says what it does. Each verb fits the command it is read for: the
+/// words after it are its targets (or "what the command on screen names").
 fn verb_for(rule: &str) -> &'static str {
-    if rule.starts_with("rm.") || rule.starts_with("find.") || rule.starts_with("shred.") {
+    if rule.starts_with("rm.")
+        || rule.starts_with("find.")
+        || rule.starts_with("shred.")
+        || ["git.branch", "git.stash", "git.tag", "git.update-ref"]
+            .iter()
+            .any(|r| rule.starts_with(r))
+    {
         "Delete"
+    } else if rule == "redirect.overwrite" {
+        "Overwrite"
     } else if rule == "git.reset-hard" || rule.starts_with("git.clean") {
         "Reset the repository, discarding changes in"
+    } else if ["git.restore", "git.checkout", "git.switch"].contains(&rule) {
+        "Discard the changes in"
+    } else if rule == "git.worktree" {
+        "Remove"
+    } else if rule == "git.reflog" {
+        "Expire"
     } else if rule == "git.push-delete" {
         "Delete on the remote"
     } else if rule.starts_with("git.push") {
@@ -41,19 +56,53 @@ fn verb_for(rule: &str) -> &'static str {
     }
 }
 
+/// Whether a rule names the targets of its command when it reads. A stash, a switch, a worktree and a reflog have words
+/// after the subcommand that are not targets, and a redirect names its file only when it is certain (`is_plain`).
+fn names_targets(rule: &str) -> bool {
+    !(rule.starts_with("redirect.")
+        || ["git.stash", "git.switch", "git.worktree", "git.reflog"]
+            .iter()
+            .any(|r| rule.starts_with(r)))
+}
+
+/// A question's read-out: the text said and shown, and the subject it names when it is denied or times out or its first
+/// accept is read back ("Delete a. and b"). The subject is never cut from the text: a target may hold a full stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Readout {
+    /// The text read out and shown.
+    pub text: String,
+    /// What the question is about, without a final full stop.
+    pub subject: String,
+}
+
+/// The subject as a sentence: with its full stop, unless it has one.
+fn sentence(subject: &str) -> String {
+    if subject.ends_with('.') {
+        subject.to_owned()
+    } else {
+        format!("{subject}.")
+    }
+}
+
 /// The targets of a parsed command: its words after the program (and after the subcommand of `git`), up to a shell
-/// operator, without flags (VM-70).
+/// operator, without flags; every word after `--` is a target, also one that starts with `-` (VM-70).
 #[must_use]
 pub fn targets_of(command: &str) -> Vec<String> {
     let mut words = command.split_whitespace();
     let program = words.next().unwrap_or_default();
-    let mut words = words.skip_while(|w| w.starts_with('-') && program != "git");
     if program == "git" {
         words.next();
     }
+    let mut operands_only = false;
     words
         .take_while(|w| !w.chars().any(|c| "&|;<>".contains(c)))
-        .filter(|w| !w.starts_with('-'))
+        .filter(|w| {
+            if !operands_only && *w == "--" {
+                operands_only = true;
+                return false;
+            }
+            operands_only || !w.starts_with('-')
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -84,40 +133,57 @@ pub fn names_line(targets: &[String]) -> String {
     }
 }
 
-/// The question text of a destructive guard question, built by code from the rule and the parsed command (VM-70): what
-/// it does, its targets, and the phrase to say. A target that is not certain is not named: who hears "delete build" and
-/// allows it must not lose something else.
+/// The read-out of a destructive guard question, built by code from the rule and the parsed command (VM-70): what it does,
+/// its targets, and that it is destructive. A target that is not certain is not named: who hears "delete build" and allows
+/// it must not lose something else. The text holds no allow or deny phrase (a quick answer would be taken for the
+/// question's echo, VM-82): the phrases are named only by a re-ask.
 #[must_use]
-pub fn destructive_text(class: Destructive, rule: &str, command: &str) -> String {
-    let targets = if is_plain(rule, command) {
+pub fn destructive_text(rule: &str, command: &str) -> Readout {
+    // the guard could not read the call: it says so, and does not claim to know what it does (VM-74)
+    if rule == "shell.unparsed" {
+        return Readout {
+            text: "This command could not be read, so it may be destructive. Shall I run it?".to_owned(),
+            subject: "Run the command that could not be read".to_owned(),
+        };
+    }
+    let targets = if names_targets(rule) && is_plain(rule, command) {
         names_line(&targets_of(command))
     } else {
         String::new()
     };
     let subject = if targets.is_empty() {
-        format!("{} what the command on screen names.", verb_for(rule))
+        format!("{} what the command on screen names", verb_for(rule))
     } else {
-        format!("{} {targets}.", verb_for(rule))
+        format!("{} {targets}", verb_for(rule))
     };
-    format!(
-        "{subject} This is a destructive command. Say {} to allow it once, or no to refuse.",
-        class.phrase()
-    )
+    Readout {
+        text: format!("{} This is a destructive command. Shall I run it?", sentence(&subject)),
+        subject,
+    }
 }
 
-/// The question text of a non-destructive approval: the call's summary, then the phrases.
+/// The line read after the first accept of a destructive question: what will happen, and that it runs on the second (VM-74).
 #[must_use]
-pub fn approval_text(summary: &str, session: bool) -> String {
-    format!("{summary}. Say {}.", say_line(&set_for(Ask::Approval { session })))
+pub fn confirm_line(subject: &str) -> String {
+    format!("This will happen: {} Say it once more and it runs.", sentence(subject))
 }
 
-/// The question text of the secret rule's third try.
+/// The read-out of a non-destructive approval: the call's summary, then the question (no phrase is named here, VM-82).
 #[must_use]
-pub fn secret_text() -> String {
-    format!(
-        "This command reads a file that can hold secrets. Say {}.",
-        say_line(&set_for(Ask::SecretThirdTry))
-    )
+pub fn approval_text(summary: &str) -> Readout {
+    Readout {
+        text: format!("{summary}. Is that all right?"),
+        subject: summary.to_owned(),
+    }
+}
+
+/// The read-out of the secret rule's third try.
+#[must_use]
+pub fn secret_text() -> Readout {
+    Readout {
+        text: "This command reads a file that can hold secrets. Shall I run it?".to_owned(),
+        subject: "This command reads a file that can hold secrets".to_owned(),
+    }
 }
 
 /// The question text of the thinking-level question, with the cost in dollars (VM-81).
@@ -151,13 +217,30 @@ pub fn echoes_question(question: &str, utterance: &str) -> bool {
     matched * 5 >= words.len() * 3
 }
 
-/// The line read after a re-ask: what was heard (when it was a near miss), and the phrase to say (VM-75).
+/// The line read after a re-ask: what was heard (when it was a near miss), and the phrase to say (VM-75). In the second
+/// step of a destructive question it says that the second answer is the one asked for (VM-74).
 #[must_use]
-pub fn reask_line(set: &ClosedSet, heard: Option<&str>) -> String {
+pub fn reask_line(set: &ClosedSet, heard: Option<&str>, second: bool) -> String {
+    let asked = second_clause(second);
     match heard {
-        Some(heard) => format!("I heard {heard}. Say {}.", say_line(set)),
-        None => format!("I did not get that. Say {}.", say_line(set)),
+        Some(heard) => format!("I heard {heard}.{asked} Say {}.", say_line(set)),
+        None => format!("I did not get that.{asked} Say {}.", say_line(set)),
     }
+}
+
+/// The line read after a low-confidence utterance: the same as a re-ask, with the words of the second step too (VM-75).
+#[must_use]
+pub fn low_confidence_line(set: &ClosedSet, second: bool) -> String {
+    format!(
+        "I did not hear that clearly.{} Say {}.",
+        second_clause(second),
+        say_line(set)
+    )
+}
+
+/// The sentence of a re-ask in the second step of a destructive question: the second answer is the one asked for.
+fn second_clause(second: bool) -> &'static str {
+    if second { " The second answer is asked for." } else { "" }
 }
 
 /// One utterance as the helper delivered it.
@@ -192,6 +275,12 @@ pub enum Step {
         /// The line to speak.
         line: String,
     },
+    /// The first accept of a destructive question: speak `line` (what will happen). Listening opens again after it, for the
+    /// second accept, which alone decides (VM-74).
+    Confirm {
+        /// The line to speak.
+        line: String,
+    },
     /// The question is decided; speak `line` (empty: nothing to say).
     Decided {
         /// The outcome.
@@ -215,13 +304,16 @@ enum Phase {
 #[derive(Debug, Default)]
 struct State {
     phase: Phase,
-    /// When the agent's last speech ended (the question's, or a re-ask's).
+    /// When the agent's last speech ended (the question's, or a re-ask's, or the confirm line's).
     spoke_end: u64,
     listen_from: u64,
     deadline: Option<u64>,
     re_asks: u32,
-    /// The last re-ask's line: it may be heard back as the question is.
-    re_ask: String,
+    /// The first accept of a destructive question was heard: the next accept is the second.
+    confirmed: bool,
+    /// The last line said after the question's text (a re-ask or the confirm line): it may be heard back, and it is not an
+    /// answer.
+    spoken: String,
 }
 
 /// One question's state. The first event that decides it wins; every later event is ignored.
@@ -230,17 +322,21 @@ pub struct Question {
     text: String,
     subject: String,
     set: ClosedSet,
+    /// A destructive question takes two accepts (VM-74).
+    two_step: bool,
     state: Mutex<State>,
 }
 
 impl Question {
-    /// A question read as `text`, about `subject` (what a deny names, in words), answered from `set`.
+    /// A question read as `text`, about `subject` (what a deny names, in words), answered from the set of `ask`. A
+    /// destructive `ask` takes two accepts: the second is the one that decides it.
     #[must_use]
-    pub fn new(text: &str, subject: &str, set: ClosedSet) -> Self {
+    pub fn new(text: &str, subject: &str, ask: Ask) -> Self {
         Self {
             text: text.to_owned(),
             subject: subject.to_owned(),
-            set,
+            set: set_for(ask),
+            two_step: ask == Ask::Destructive,
             state: Mutex::new(State::default()),
         }
     }
@@ -300,7 +396,7 @@ impl Question {
             return timeout_step(&self.subject);
         }
         let echo = heard.opened_ms < state.spoke_end + ECHO_WINDOW_MS
-            && (echoes_question(&self.text, &heard.text) || echoes_question(&state.re_ask, &heard.text));
+            && (echoes_question(&self.text, &heard.text) || echoes_question(&state.spoken, &heard.text));
         if echo && judge(&self.set, &heard.text) != Verdict::Deny {
             return Step::Ignored;
         }
@@ -311,6 +407,14 @@ impl Question {
         };
         match verdict {
             Verdict::Ignored => Step::Ignored,
+            Verdict::Allow(_) if self.two_step && !state.confirmed => {
+                // the first accept does not decide: the read-back of what will happen, then the second accept is asked for
+                let line = confirm_line(&self.subject);
+                state.confirmed = true;
+                state.phase = Phase::Reading;
+                state.spoken.clone_from(&line);
+                Step::Confirm { line }
+            }
             Verdict::Allow(pick) => {
                 state.phase = Phase::Decided;
                 Step::Decided {
@@ -322,7 +426,7 @@ impl Question {
                 state.phase = Phase::Decided;
                 Step::Decided {
                     outcome: Outcome::Deny,
-                    line: format!("Denied: {}.", self.subject),
+                    line: format!("Denied: {}", sentence(&self.subject)),
                 }
             }
             Verdict::ReAsk { heard: near } => {
@@ -331,16 +435,17 @@ impl Question {
                     state.phase = Phase::Decided;
                     return Step::Decided {
                         outcome: Outcome::Deny,
-                        line: format!("Denied: {}. Two answers were not understood.", self.subject),
+                        line: format!("Denied: {} Two answers were not understood.", sentence(&self.subject)),
                     };
                 }
                 state.phase = Phase::Reading;
+                let second = state.confirmed;
                 let line = if heard.low_confidence {
-                    format!("I did not hear that clearly. Say {}.", say_line(&self.set))
+                    low_confidence_line(&self.set, second)
                 } else {
-                    reask_line(&self.set, near.as_deref())
+                    reask_line(&self.set, near.as_deref(), second)
                 };
-                state.re_ask.clone_from(&line);
+                state.spoken.clone_from(&line);
                 Step::ReAsk { line }
             }
         }
@@ -364,7 +469,7 @@ impl Question {
 fn timeout_step(subject: &str) -> Step {
     Step::Decided {
         outcome: Outcome::Timeout,
-        line: format!("Denied, no answer within 30 s: {subject}."),
+        line: format!("Denied, no answer within 60 s: {}", sentence(subject)),
     }
 }
 
