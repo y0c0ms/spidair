@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- A session imported from another program (omp, Pi) no longer rewrites its prompt cache on the second request after it is resumed: a thinking level recorded later is not filled in backwards. (engine/effort-marker-resume)
 - extensions: an extension's manifest can say `requires = [..]`: it loads only while those are on, `ext enable` refuses and says what to turn on first, `ext disable` says what goes off with it, and a cycle is refused (engine/ext-requires)
 
 ## 2026-12-31
