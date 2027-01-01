@@ -1,0 +1,46 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"command":"afk","args":"","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"toolCall","id":"id-hand-fl1","name":"bash","arguments":{"command":"x"}}],"stopReason":"toolUse"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"Subagent needs attention"}]}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}
+{"command":"afk","args":"off","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}

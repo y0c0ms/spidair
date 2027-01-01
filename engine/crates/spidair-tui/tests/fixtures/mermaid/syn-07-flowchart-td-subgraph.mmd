@@ -1,0 +1,7 @@
+flowchart TD
+    subgraph Engine
+        types[spidair-types] --> session[spidair-session]
+        session --> tui[spidair-tui]
+    end
+    user([Operator]) -->|prompt| tui
+    session -.->|events| log[(Session JSONL)]
