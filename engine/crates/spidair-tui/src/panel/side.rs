@@ -50,6 +50,7 @@ pub mod icons;
 pub mod jobs;
 mod jobs_usage;
 pub mod live_browser;
+pub mod markdown_page;
 mod mouse;
 mod panel_terminal;
 pub mod path_line;
@@ -221,6 +222,15 @@ pub struct RenderCtx<'a> {
 /// touch the host and never block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewRequest {
+    /// A click on a built PDF's page: the source line `SyncTeX` places there, from 1.
+    ShowSource {
+        /// The PDF's folder.
+        root_dir: PathBuf,
+        /// The source file.
+        file: PathBuf,
+        /// Its line.
+        line: u32,
+    },
     /// Open the edit pane on this file, at this line (1-based) when one is known.
     OpenEditView {
         /// The file to open.
@@ -428,6 +438,16 @@ pub trait SideView: Any {
     }
     /// Opens `path`, which [`SideView::accepts`] said yes to. Does nothing by default.
     fn open_file(&mut self, _path: &Path) {}
+    /// The document the view shows, when it shows one (the PDF view's file).
+    fn open_document(&self) -> Option<&Path> {
+        None
+    }
+    /// Goes to the page that shows line `line` (from 1) of the source `file`, when the view's document has it.
+    fn show_source_line(&mut self, _file: &Path, _line: u32) -> bool {
+        false
+    }
+    /// The agent's open proposals, as (source file, old text): a view that shows that document boxes them.
+    fn show_proposals(&mut self, _proposed: &[(PathBuf, String)]) {}
     /// Whether the tab shows documents: the panel draws the path line at its top ([`path_line`]). `false` by default.
     fn shows_documents(&self) -> bool {
         false

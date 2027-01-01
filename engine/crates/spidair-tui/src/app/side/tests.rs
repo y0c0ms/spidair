@@ -907,3 +907,97 @@ fn the_divider_is_still_dragged_beside_a_board() {
     let _ = draw_screen(&mut app);
     assert!(app.side_area.x < divider, "the column is wider");
 }
+
+/// Card canvas-steals-view: an image the agent read took the place of the PDF the operator had open.
+#[test]
+fn an_image_the_agent_reads_is_listed_behind_the_document_on_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("a.pdf");
+    std::fs::write(&pdf, "%PDF").unwrap();
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(AnswersCalls));
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let open = DocRequest {
+        open: Some(pdf),
+        ..DocRequest::default()
+    };
+    app.document_call(DocCall::new(open, reply));
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([9, 9, 9])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    app.show_images(&[spidair_types::ContentBlock::Image(ImageContent {
+        data: STANDARD.encode(png.into_inner()),
+        mime_type: "image/png".into(),
+    })]);
+    let canvas = app.diagrams().unwrap();
+    assert_eq!((canvas.shown(), canvas.count()), (Some(Shown::Hosted("pdf")), 2));
+    // It is reachable: the Canvas tab's entry keys step to it.
+    app.side.set_focused(true);
+    app.side.handle_key(KeyEvent::from(KeyCode::Right));
+    if app.diagrams().unwrap().shown() == Some(Shown::Hosted("pdf")) {
+        app.side.handle_key(KeyEvent::from(KeyCode::Left));
+    }
+    assert!(matches!(app.diagrams().unwrap().shown(), Some(Shown::Image(_))));
+}
+
+/// A PDF view with `notes.pdf` on show.
+struct ShowsNotes(std::path::PathBuf);
+
+impl SideView for ShowsNotes {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn host(&self) -> Option<&'static str> {
+        Some("diagrams")
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn open_document(&self) -> Option<&std::path::Path> {
+        Some(&self.0)
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Review of 31 Dec: with `notes.pdf` on show, a chapter's `y` built `notes.tex`, which only shares its folder.
+#[test]
+fn the_pdf_on_show_is_a_chapters_root_only_when_its_source_includes_the_chapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("chapters")).unwrap();
+    std::fs::write(at("chapters/ch1.tex"), "a\n").unwrap();
+    std::fs::write(at("notes.tex"), "\\documentclass{article} notes\n").unwrap();
+    std::fs::write(at("thesis.tex"), "\\documentclass{book}\n\\include{chapters/ch1}\n").unwrap();
+    let propose = |pdf: &str| {
+        let mut app = App::new(Theme::default());
+        app.side.register(Box::new(ShowsNotes(at(pdf))));
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let change = crate::panel::side::document::Change {
+            file: at("chapters/ch1.tex"),
+            proposal: crate::panel::edit::Proposal {
+                old: "a".into(),
+                new: "b".into(),
+            },
+            line: 1,
+            whole: false,
+        };
+        let request = DocRequest {
+            propose: Some(change),
+            ..DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    assert!(propose("notes.pdf").contains("will not be built"));
+    assert!(!propose("thesis.pdf").contains("will not be built"));
+}

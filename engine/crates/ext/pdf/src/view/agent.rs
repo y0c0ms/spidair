@@ -99,6 +99,49 @@ impl PdfView {
         }
     }
 
+    /// The changes the agent proposes: boxed in orange on the lines that show them, and the newest gone to.
+    pub(super) fn show_proposed(&mut self, proposed: &[(PathBuf, String)]) {
+        let folder = self.path.as_deref().and_then(std::path::Path::parent);
+        let words: Vec<String> = proposed
+            .iter()
+            .filter(|(file, _)| folder.is_some_and(|dir| file.starts_with(dir)))
+            .map(|(_, old)| page_words(old))
+            .filter(|words| !words.is_empty())
+            .collect();
+        if words == self.proposed {
+            return;
+        }
+        self.live_rev += 1;
+        let newest = words.iter().rfind(|w| !self.proposed.contains(w)).cloned();
+        self.proposed = words;
+        self.notice = (!self.proposed.is_empty()).then(|| "proposed: y accept · n refuse, in the source".to_owned());
+        if let Some(text) = newest {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            self.unread.clear();
+            self.unread.push(answer);
+            let request = DocRequest {
+                at: Some(Target::Text(text)),
+                ..DocRequest::default()
+            };
+            self.take_call(DocCall::new(request, reply));
+        }
+    }
+
+    /// Where the pages read so far show `quote`: the text itself, else the lines holding most of its words.
+    pub(super) fn proposed_spot(&self, quote: &str) -> Option<(usize, usize, usize)> {
+        let pages = || self.lines.keys().copied();
+        pages()
+            .find_map(|page| highlight::find(self.page_lines(page), quote, 0).map(|(f, l)| (page, f, l)))
+            .or_else(|| {
+                pages()
+                    .filter_map(|page| {
+                        highlight::find_near(self.page_lines(page), quote).map(|(f, l, hits)| (hits, page, f, l))
+                    })
+                    .reduce(|best, this| if this.0 > best.0 { this } else { best })
+                    .map(|(_, page, f, l)| (page, f, l))
+            })
+    }
+
     /// Runs the steps of a call in order and returns its answer; `None` while the helper has still to answer.
     fn serve(&mut self, waiting: &mut Waiting) -> Option<String> {
         if let Some(refused) = self.settle_file(waiting) {
@@ -307,7 +350,7 @@ impl PdfView {
     }
 
     /// Goes to `page` at `y` points from its top at the next render.
-    fn go(&mut self, page: usize, y: f32) {
+    pub(super) fn go(&mut self, page: usize, y: f32) {
         self.goto = Some(page);
         self.goto_y = y;
     }
@@ -493,6 +536,34 @@ impl PdfView {
             (_, None) => format!("your marks: {list}"),
         }
     }
+}
+
+/// The rest of a command's name.
+fn skip_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|c| c.is_alphabetic()).is_some() {}
+}
+
+/// LaTeX source as a page shows it, near enough to be found there: no commands, braces or comments.
+fn page_words(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.lines() {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '%' => break,
+                '\\' => match chars.peek() {
+                    Some(next) if next.is_alphabetic() => skip_word(&mut chars),
+                    // `\%` is a percent sign; `\,`, `\;` and `\\` are space.
+                    _ => out.extend(chars.next().filter(|next| !matches!(next, ',' | ';' | '\\'))),
+                },
+                '{' | '}' | '$' | '#' | '*' | '_' | '`' => {}
+                '~' => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out.push(' ');
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The first words of `quote`, with an ellipsis when there are more.

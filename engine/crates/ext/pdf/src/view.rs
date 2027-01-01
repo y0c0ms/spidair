@@ -182,6 +182,10 @@ pub struct PdfView {
     found: Option<agent::Found>,
     /// The file the agent's last answer named.
     agent_saw: Option<PathBuf>,
+    /// The words of the changes the agent proposes to this document's sources, as a page shows them.
+    proposed: Vec<String>,
+    /// The answers of the searches that go to a proposal: nobody reads them, but the search stops without one.
+    unread: Vec<tokio::sync::oneshot::Receiver<String>>,
     /// The name of the copy the helper is writing.
     copying: Option<String>,
     /// What came of the last copy.
@@ -302,6 +306,8 @@ impl PdfView {
             calls: VecDeque::new(),
             found: None,
             agent_saw: None,
+            proposed: Vec::new(),
+            unread: Vec::new(),
             copying: None,
             copied: None,
             count: String::new(),
@@ -1092,6 +1098,14 @@ impl PdfView {
                     .filter_map(move |&line| boxes.get(line).map(|&b| (b, look.0, look.1)))
             })
             .collect();
+        for quote in &self.proposed {
+            if let Some((at, first, last)) = self.proposed_spot(quote)
+                && at == page
+            {
+                let orange = [255, 150, 40];
+                marks.extend((first..=last).filter_map(|line| boxes.get(line).map(|&b| (b, orange, false))));
+            }
+        }
         if let Some((selected, lines)) = self.selection()
             && selected == page
         {
@@ -1516,6 +1530,11 @@ impl PdfView {
         self.boxes.insert(page, lines.iter().map(|(_, bbox)| *bbox).collect());
     }
 
+    /// The page on show, from 0.
+    pub(crate) fn test_page(&self) -> usize {
+        self.current_page
+    }
+
     /// Puts the test picture on the pages the frame shows, for the key the frame draws them at.
     fn install_test_picture(&mut self, visible: &[usize], layout: &Layout) {
         let Some(picture) = self.test_picture.clone() else {
@@ -1626,6 +1645,26 @@ impl SideView for PdfView {
 
     fn open_file(&mut self, path: &Path) {
         self.open_path(path);
+    }
+
+    fn open_document(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn show_source_line(&mut self, file: &Path, line: u32) -> bool {
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::place_of(&gz, dir, file, line));
+        let Some((page, at)) = found else {
+            return false;
+        };
+        self.go(page, at[1] - 10.0);
+        true
+    }
+
+    fn show_proposals(&mut self, proposed: &[(PathBuf, String)]) {
+        self.show_proposed(proposed);
     }
 
     fn agent_call(
@@ -1910,7 +1949,9 @@ impl PdfView {
     /// A press on a page: a text selection in highlight mode, else what [`marking`] makes of it.
     fn press_on_page(&mut self, ev: MouseEvent) -> bool {
         if self.mode != Mode::Highlight {
-            return self.press(ev);
+            let taken = self.press(ev);
+            // A plain click in scroll mode that takes no mark asks for the source of that place.
+            return taken || (self.mode == Mode::Scroll && self.ask_source(ev.column, ev.row));
         }
         let Some((page, point)) = self.doc_point(ev.column, ev.row) else {
             return false;
@@ -1941,6 +1982,23 @@ impl PdfView {
             && self
                 .peek_point(ev.column, ev.row)
                 .is_some_and(|(page, _)| self.boxes.get(&page).is_some_and(|b| !b.is_empty()))
+    }
+
+    /// Asks the app for the source line `SyncTeX` places at the cell; false when the PDF has none there.
+    fn ask_source(&mut self, column: u16, row: u16) -> bool {
+        let Some((page, at)) = self.doc_point(column, row) else {
+            return false;
+        };
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::source_at(&gz, dir, page, at));
+        let Some((file, line)) = found.filter(|(file, _)| file.is_file()) else {
+            return false;
+        };
+        let root_dir = dir.to_path_buf();
+        self.request = Some(ViewRequest::ShowSource { root_dir, file, line });
+        true
     }
 
     /// The key a letter does in the tab (after the count was taken): the modes, zoom, the actions.

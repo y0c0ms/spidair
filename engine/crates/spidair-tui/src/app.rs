@@ -240,6 +240,8 @@ pub struct App {
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
     /// [`panel::edit`](crate::panel::edit)). One pane per open file tab, the one on show current; the transcript keeps its scroll under it.
     edit: EditViews,
+    /// The agent's open proposals as the side views were last told.
+    proposed: Vec<(PathBuf, String)>,
     /// The main area's views and the tab strip above them: the Agent, the edit pane's files and a run's transcript (see
     /// [`panel::tabs`](crate::panel::tabs)). The transcript is the Agent's tab and the default.
     tabs: tabs::Tabs,
@@ -359,6 +361,7 @@ impl App {
             mentions: Mentions::default(),
             side: side::side_panel(keyboard.clone()),
             edit: EditViews::sharing(keyboard),
+            proposed: Vec::new(),
             tabs: tabs::Tabs::new(),
             tabs_area: Rect::default(),
             edit_handoff: None,

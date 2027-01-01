@@ -222,6 +222,7 @@ impl EditView {
                 self.loaded_at = Some(now);
                 self.external = false;
                 self.refresh_dirty();
+                self.build_after_write();
                 true
             }
             Reply::SaveFailed { id, error } if id == self.job => {

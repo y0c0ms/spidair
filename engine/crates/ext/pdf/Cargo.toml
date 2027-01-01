@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { workspace = true, features = ["sync"] }
 spidair-tui.workspace = true
 spidair-types.workspace = true
 spidair-pdf.workspace = true

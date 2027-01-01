@@ -234,6 +234,15 @@ impl DiagramsView {
         self.list_image(image, image_label(image));
     }
 
+    /// [`Self::show_image`], but what is on show stays on show: the image is one more entry to step to.
+    pub fn list_behind(&mut self, image: &ImageContent) {
+        let on_show = self.current;
+        self.show_image(image);
+        if let Some(on_show) = on_show {
+            self.move_to(on_show);
+        }
+    }
+
     /// [`Self::show_image`] with the text `label` for its foot.
     fn list_image(&mut self, image: &ImageContent, label: String) {
         let key = key_of(&image.data);

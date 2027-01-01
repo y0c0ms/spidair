@@ -18,10 +18,11 @@ use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
 use crate::panel::image::{ImageMode, detect};
-use crate::panel::side::document::DocCall;
+use crate::panel::side::document::{self, DocCall, is_source};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
-use crate::panel::side::{ViewRequest, tab_file_type};
+use crate::panel::side::markdown_page::{self, MarkdownPage};
+use crate::panel::side::{SideView, ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
 use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
@@ -319,7 +320,21 @@ impl App {
             return;
         }
         self.dirty = true;
+        let decided = self.edit.take_decisions();
+        if !decided.is_empty() {
+            call.add_aside(decided.join(" · "));
+        }
+        if let Some(change) = call.request.propose.take() {
+            return self.propose(change, call);
+        }
         let opens = call.request.open.clone();
+        if let Some(path) = &opens
+            && is_source(path)
+        {
+            self.show_source(path.clone(), None, false);
+            let name = file_label(path);
+            return call.answer(format!("{name} is beside its page; propose changes it"));
+        }
         if let Some(path) = &opens
             && !self.caps_for(path)
         {
@@ -370,11 +385,124 @@ impl App {
         }
     }
 
-    /// Does what a side view asked for through [`SideView::take_request`](crate::panel::side::SideView::take_request):
+    /// The source of a document in the main area, a Markdown one with its page in Canvas. The keys stay where they
+    /// are, so nothing typed as the source appears is taken for an answer to it. A field of the side column or another
+    /// file the operator types in stays on show, and the source gets a tab behind it; `clicked` is his own click on the
+    /// page, which shows it in any case.
+    fn show_source(&mut self, path: PathBuf, line: Option<u32>, clicked: bool) -> PathBuf {
+        let types_in_column = !clicked && self.side.types_elsewhere();
+        let (side_had, edit_had) = (self.side.focused(), self.edit.is_focused());
+        let other_file = edit_had && self.edit.path() != Some(path.as_path());
+        let typing = self.edit.view_of(&path).is_some_and(|view| view.editing());
+        if let Some(cwd) = &self.session_cwd {
+            self.edit.set_repo(cwd.clone());
+        }
+        let key = if types_in_column || (!clicked && (other_file || typing)) {
+            self.edit.open_behind(path)
+        } else {
+            let key = self.edit.open_kept(path, line);
+            self.show_main(Current::File(key.clone()));
+            if !edit_had {
+                self.edit.blur();
+            }
+            self.reveal_edit_side(false);
+            if side_had {
+                self.side.set_focused(true);
+            }
+            key
+        };
+        let markdown = key.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if markdown {
+            if let Some(page) = self.side.view_mut::<MarkdownPage>() {
+                page.open_file(&key);
+            }
+            // A column that has the keys on another tab keeps that tab.
+            if types_in_column || (side_had && self.side.current_id() != Some("diagrams")) {
+                self.side.show_in_host(markdown_page::ID, &file_label(&key));
+                self.side.mark_unseen("diagrams");
+            } else {
+                self.bring_view(markdown_page::ID, Some("diagrams"), &file_label(&key));
+                self.side.expand_for_view();
+            }
+        }
+        key
+    }
+
+    /// A click on the page of a built PDF: its source moves to the line, when that document's source is open.
+    fn show_clicked_source(&mut self, root_dir: &Path, file: PathBuf, line: u32) {
+        if self.edit.has(&file) || self.edit.has_tex_under(root_dir) {
+            self.show_source(file, Some(line), true);
+        }
+    }
+
+    /// `p` in a `.tex` source: the PDF on show goes to the page of the line, without the keys.
+    fn show_page_of(&mut self, file: &Path, line: u32, now: Instant) {
+        let shown = self.side.views_mut().find_map(|view| {
+            view.show_source_line(file, line)
+                .then(|| (view.id(), view.host(), view.title().to_owned()))
+        });
+        if let Some((id, host, title)) = shown {
+            self.bring_view(id, host, &title);
+            self.side.expand_for_view();
+            self.dirty = true;
+        } else {
+            let notice = "no page for this line: show the built PDF (with its .synctex.gz)";
+            self.widgets.notify(notice, Level::Info, now);
+        }
+    }
+
+    /// The agent's proposal: shown in the source and on the page, written only on the operator's `y`.
+    fn propose(&mut self, change: document::Change, call: DocCall) {
+        let pdf = self
+            .side
+            .views_mut()
+            .find_map(|view| view.open_document().map(Path::to_path_buf));
+        let tex = change.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"));
+        // The PDF on show names the document a chapter belongs to; else a whole document builds itself.
+        let shown = pdf
+            .map(|pdf| pdf.with_extension("tex"))
+            .filter(|root| root.is_file() && crate::panel::edit::includes(root, &change.file));
+        let root = shown
+            .or_else(|| change.whole.then(|| change.file.clone()))
+            .filter(|_| tex);
+        let key = self.show_source(change.file.clone(), Some(change.line), false);
+        let now = Instant::now();
+        let Some(view) = self.edit.view_of(&key) else {
+            return call.answer("the source did not open");
+        };
+        let note = if tex && root.is_none() {
+            " · no PDF of it is open: it will not be built"
+        } else {
+            ""
+        };
+        view.propose(change.proposal, root, now);
+        let open = view.proposals().len();
+        self.sync_proposals();
+        call.answer(format!(
+            "proposed → {}:{} ({open} open), the operator decides{note}",
+            file_label(&key),
+            change.line
+        ));
+    }
+
+    /// Hands the open proposals to the views that draw a page.
+    pub(super) fn sync_proposals(&mut self) {
+        let proposed = self.edit.proposed();
+        if proposed != self.proposed {
+            for view in self.side.views_mut() {
+                view.show_proposals(&proposed);
+            }
+            self.proposed = proposed;
+            self.dirty = true;
+        }
+    }
+
+    /// Does what a side view asked for through [`SideView::take_request`]:
     /// the things a view cannot do itself — open the pane, put text in the prompt, copy.
     pub(super) fn apply_view_request(&mut self, request: ViewRequest, now: Instant) {
         match request {
             ViewRequest::OpenEditView { path, line } => self.open_edit_view(Some(path), line, now),
+            ViewRequest::ShowSource { root_dir, file, line } => self.show_clicked_source(&root_dir, file, line),
             ViewRequest::OpenMarked { path } => self.open_marked(path, now),
             ViewRequest::OpenCompare { repo, branch, current } => self.open_compare(repo, branch, current),
             ViewRequest::OpenCommit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
@@ -496,6 +624,11 @@ impl App {
     /// True when one of them changed the screen.
     pub(super) fn drain_edit(&mut self, now: Instant) -> bool {
         let mut drained = false;
+        self.sync_proposals();
+        if let Some((file, line)) = self.edit.take_page_wanted() {
+            self.show_page_of(&file, line, now);
+            drained = true;
+        }
         if let Some(open) = self.edit.take_compare_open() {
             match open {
                 compare::Open::Commit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
@@ -660,6 +793,77 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("the screen never showed {text:?}:\n{drawn}");
+    }
+
+    /// A proposal opens the source and takes no keys: a `y` being typed in the prompt accepts nothing.
+    #[test]
+    fn a_proposal_shows_the_source_and_leaves_the_keys_with_the_prompt() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("report.tex");
+        fs::write(&file, "one\n").expect("write");
+        let mut app = App::new(Theme::default());
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let change = document::Change {
+            file: file.clone(),
+            proposal: crate::panel::edit::Proposal {
+                old: "one".into(),
+                new: "two".into(),
+            },
+            line: 1,
+            whole: false,
+        };
+        let request = document::DocRequest {
+            propose: Some(change),
+            ..document::DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        let said = answer.try_recv().expect("answered");
+        assert!(said.starts_with("proposed → report.tex:1 (1 open)"), "{said}");
+        assert!(said.contains("will not be built"), "{said}");
+        assert!(app.edit.is_open() && !app.edit.is_focused());
+        assert_eq!(app.edit.proposed(), [(file.clone(), "one".to_owned())]);
+        assert_eq!(fs::read_to_string(file).expect("read"), "one\n");
+    }
+
+    /// The agent proposes `old` -> `new` in `file`, as its tool call reaches the app.
+    fn agent_proposes(app: &mut App, file: &Path, old: &str, new: &str) -> String {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let change = document::Change {
+            file: file.to_path_buf(),
+            proposal: crate::panel::edit::Proposal {
+                old: old.into(),
+                new: new.into(),
+            },
+            line: 1,
+            whole: false,
+        };
+        let request = document::DocRequest {
+            propose: Some(change),
+            ..document::DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    }
+
+    /// Review of 31 Dec, P1.3: a proposal gave the side column's keys to the prompt, so the rest of a command typed
+    /// there went to the agent.
+    #[test]
+    fn a_proposal_leaves_the_side_column_its_keys() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("report.md");
+        fs::write(&file, "one\n").expect("write");
+        let mut app = App::new(Theme::default());
+        app.select_view("files");
+        app.side.set_focused(true);
+        agent_proposes(&mut app, &file, "one", "two");
+        assert!(app.side.focused(), "the column keeps its keys");
+        assert_eq!(app.side.current_id(), Some("files"));
+        app.side
+            .handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.side.modal(), "a field of the column has the keys");
+        agent_proposes(&mut app, &file, "one", "three");
+        assert!(app.side.modal() && app.side.focused() && !app.edit.is_focused());
+        assert_eq!(app.side.current_id(), Some("files"));
     }
 
     /// The bare `OpenEditView` route, as the host sends it for `/edit <path>`.

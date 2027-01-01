@@ -148,6 +148,76 @@ impl EditViews {
         resolved
     }
 
+    /// [`Self::open`] for an open the operator did not ask for: a tab that has the file is shown as it is, not read
+    /// again, at `line` when there is one.
+    pub(crate) fn open_kept(&mut self, path: PathBuf, line: Option<u32>) -> PathBuf {
+        let Some(index) = self.view_index(&path).filter(|&i| self.views[i].path().is_some()) else {
+            return self.open(path, line);
+        };
+        for (i, view) in self.views.iter_mut().enumerate() {
+            if i != index {
+                view.close();
+            }
+        }
+        self.current = index;
+        let view = &mut self.views[index];
+        view.reveal();
+        if let Some(line) = line {
+            view.show_line(line);
+        }
+        let resolved = view.path().map_or(path, Path::to_path_buf);
+        self.last = Some(resolved.clone());
+        resolved
+    }
+
+    /// Whether a tab holds a `.tex` file under `dir`.
+    pub(crate) fn has_tex_under(&self, dir: &Path) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.is_tex() && view.path().is_some_and(|p| p.starts_with(dir)))
+    }
+
+    /// The file and line whose page a pane asked for, once.
+    pub(crate) fn take_page_wanted(&mut self) -> Option<(PathBuf, u32)> {
+        self.views.iter_mut().find_map(EditView::take_page_wanted)
+    }
+
+    /// Every proposal of the agent in an open file, as (file, old text).
+    #[must_use]
+    pub fn proposed(&self) -> Vec<(PathBuf, String)> {
+        let files = self
+            .views
+            .iter()
+            .filter_map(|view| view.path().map(|path| (path, view.proposals())));
+        files
+            .flat_map(|(path, list)| list.iter().map(move |p| (path.to_path_buf(), p.old.clone())))
+            .collect()
+    }
+
+    /// What the operator decided on proposals since the last call, once.
+    pub fn take_decisions(&mut self) -> Vec<String> {
+        self.views
+            .iter_mut()
+            .flat_map(|view| std::mem::take(&mut view.review.decisions))
+            .collect()
+    }
+
+    /// Puts a tab for `path` behind the one on show, which keeps the main area and the keys.
+    pub(crate) fn open_behind(&mut self, path: PathBuf) -> PathBuf {
+        if let Some(index) = self.view_index(&path) {
+            return self.views[index].path().map_or(path, Path::to_path_buf);
+        }
+        let index = self.push_view();
+        let had = self.views[self.current].is_focused();
+        self.views[index].open(path.clone(), None);
+        let resolved = self.views[index].path().map_or(path, Path::to_path_buf);
+        self.views[index].close();
+        if had {
+            self.views[self.current].focus();
+        }
+        resolved
+    }
+
     /// `[`/`]`: the pane on show goes on to `path`. A file with a tab of its own shows that tab instead, so there is
     /// never a second buffer of it. Returns the tab's key.
     pub(crate) fn walk_to(&mut self, path: PathBuf) -> PathBuf {

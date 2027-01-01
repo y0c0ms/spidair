@@ -57,6 +57,7 @@ mod marks;
 #[cfg(test)]
 mod marks_write_tests;
 mod pane;
+mod proposal;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -70,6 +71,8 @@ use ratatui::layout::Rect;
 pub(crate) use self::chrome::fit_left;
 use self::jobs::{DiffRow, Reply, Stamp, Write};
 
+pub(crate) use self::proposal::includes;
+pub use self::proposal::{Proposal, applied, build_latex, occurrences};
 pub use self::views::EditViews;
 use crate::editor::Area;
 use crate::keyboard::{KeyOwner, Keyboard};
@@ -268,6 +271,8 @@ pub struct EditView {
     marks_jump: bool,
     /// Rows the body showed at the last render (at least 1).
     page: usize,
+    /// The file and line `p` asked the page of.
+    page_wanted: Option<(PathBuf, u32)>,
     /// The line the cursor goes to when the read lands (0-based).
     goto: Option<usize>,
     /// Id of the current job: a reply that names another id is stale and dropped.
@@ -305,6 +310,8 @@ pub struct EditView {
     bases: Vec<base::Base>,
     /// The base in use: an index into `bases`, 0 for `HEAD`.
     base_index: usize,
+    /// The agent's proposed changes to the open file.
+    review: proposal::Review,
 }
 
 impl EditView {
@@ -346,6 +353,7 @@ impl EditView {
             marks_jump: false,
             page: 1,
             goto: None,
+            page_wanted: None,
             job: 0,
             next_check: None,
             error: None,
@@ -363,6 +371,7 @@ impl EditView {
             marks_base: None,
             bases: Vec::new(),
             base_index: 0,
+            review: proposal::Review::default(),
         }
     }
 
@@ -415,6 +424,10 @@ impl EditView {
     /// Back to the pane's own keys, with the buffer read-only.
     fn stop_editing(&mut self) {
         self.focus = Focus::Nav;
+        // What arrived while he typed is new to him now: the keys still on their way are not its answers.
+        if std::mem::take(&mut self.review.queued) {
+            self.review.arrived = Some(Instant::now());
+        }
         if let Some(area) = &mut self.area {
             area.set_read_only(true);
         }
@@ -451,6 +464,7 @@ impl EditView {
         self.mode = if self.index.is_some() { Mode::Diff } else { Mode::File };
         self.reset_file();
         self.start_bases();
+        self.load_proposals();
         self.goto = line.map(|line| usize::try_from(line.saturating_sub(1)).unwrap_or(0));
         self.next_check = Some(Instant::now() + POLL);
         self.start_read();
@@ -521,6 +535,7 @@ impl EditView {
     /// different and must be drawn again.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut redraw = self.drain(now);
+        redraw |= self.drain_review();
         redraw |= self.check_stamp(now);
         if self.saved_at.is_some_and(|at| now >= at + SAVED_SHOW) {
             self.saved_at = None;
@@ -532,6 +547,9 @@ impl EditView {
     /// When the pane changes by itself: the next stamp check, the end of `saved`, or — while a job is in flight —
     /// the next look at the channel.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.review_busy() {
+            return Some(now + BUSY_POLL);
+        }
         if !self.open {
             return None;
         }
