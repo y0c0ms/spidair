@@ -99,6 +99,7 @@ impl App {
     )]
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         self.sync_plan();
+        self.place_usage(Instant::now());
         self.dirty = false;
         let (area, width) = (frame.area(), frame.area().width);
         self.sync_prompt_frame(area);

@@ -370,6 +370,7 @@ impl App {
             UiRequest::Select { title, items, reply } => {
                 self.push_dialog(Dialog::Select(Select::new(title, items)), Reply::Select(reply));
             }
+            UiRequest::Usage(providers) => self.set_usage(providers),
             UiRequest::Report { title, lines } => {
                 self.push_dialog(Dialog::Report(Report::new(title, lines)), Reply::Report);
             }
@@ -486,6 +487,7 @@ impl App {
             UiRequest::Handover(handover) => self.handover = Some(handover),
             UiRequest::SetMcp(data) => self.set_mcp(*data),
         }
+        self.place_usage(now);
         self.dirty = true;
     }
 }

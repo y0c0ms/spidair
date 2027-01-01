@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- usage: `/usage` opens a popup over the chat, a section per provider with a row and bar per quota window, balances, notes, errors and cached figures; Esc, Enter or `q` close it, keys and the wheel scroll it on a low screen, and it steps back for a question; the text the agent and rpc get is unchanged (engine/usage-popup)
 - A session imported from another program (omp, Pi) no longer rewrites its prompt cache on the second request after it is resumed: a thinking level recorded later is not filled in backwards. (engine/effort-marker-resume)
 - extensions: an extension is handed its `nativeExtensions.settings` at start and again when they change, without a restart (engine/ext-settings-live)
 - extensions: an extension's manifest can say `requires = [..]`: it loads only while those are on, `ext enable` refuses and says what to turn on first, `ext disable` says what goes off with it, and a cycle is refused (engine/ext-requires)

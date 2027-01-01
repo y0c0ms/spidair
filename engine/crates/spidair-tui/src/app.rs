@@ -72,6 +72,8 @@ mod term;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
+#[cfg(test)]
+mod usage_popup_tests;
 mod user_shell;
 #[cfg(test)]
 mod user_shell_tests;
@@ -199,6 +201,8 @@ pub struct App {
     outbox: Vec<AppCommand>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
+    /// The `/usage` popup while a question or another panel is in front of it (see [`App::place_usage`]).
+    usage_waiting: Option<crate::overlay::UsagePanel>,
     /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
     voice: voice::VoiceUi,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
@@ -335,6 +339,7 @@ impl App {
             front_approval: None,
             outbox: Vec::new(),
             overlay: None,
+            usage_waiting: None,
             voice: voice::VoiceUi::default(),
             overlay_fade: overlay::OverlayFade::default(),
             running: false,

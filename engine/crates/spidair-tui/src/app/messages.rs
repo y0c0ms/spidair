@@ -392,6 +392,8 @@ pub enum UiRequest {
         /// Index into `items`, `None` when cancelled.
         reply: oneshot::Sender<Option<usize>>,
     },
+    /// The answer to `/usage`: a popup over the chat with a section per provider. Nothing is answered.
+    Usage(Vec<crate::overlay::usage::UsageProvider>),
     /// A text to read, not to pick from: its lines are shown as they are (no filter, no highlight), and Esc closes it.
     /// Nothing is answered.
     Report {
