@@ -209,6 +209,22 @@ impl App {
         ui.controls.set_hits(hits);
     }
 
+    /// The open speed picker, painted after the panel and the hold sign so that neither covers it, at the speed button;
+    /// on a panel too short or narrow to show the button, at the right end of the panel's rows.
+    pub(super) fn paint_speed_picker(&mut self, panel: Rect, buf: &mut Buffer) {
+        if !self.voice.strip.is_on() || !self.voice.controls.picker_open() {
+            return;
+        }
+        let button = self.voice.controls.hits().iter().find(|(_, hit)| *hit == Hit::Speed);
+        let bottom = Rect::new(panel.x, panel.bottom().saturating_sub(1), panel.width, 1);
+        let anchor = button.map_or(bottom, |(area, _)| *area);
+        let mut hits = Vec::new();
+        render::paint_picker(anchor, buf, &self.theme, &self.voice.controls, &mut hits);
+        for (area, hit) in hits {
+            self.voice.controls.add_hit(area, hit);
+        }
+    }
+
     /// A key the voice panel takes before the prompt (VM-95): the picker's keys while it is open, then the chords. The
     /// keys wait while another box has them (a dialog, the overlay, the side column, the find bar), the picker and the
     /// chords alike, so Esc, the arrows and Enter go to that box. `true` when the key was used.
@@ -313,6 +329,7 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
 
     use crate::theme::Token;
     use crossterm::event::KeyModifiers;
@@ -394,6 +411,210 @@ mod tests {
                 Some((u16::try_from(row.get(..byte)?.chars().count()).ok()?, y))
             })
             .unwrap_or_else(|| panic!("{needle} is on screen"))
+    }
+
+    /// Every speed is on a `width` by `height` screen, where it says, and a click on it picks it.
+    fn every_speed_can_be_clicked(app: &mut App, width: u16, height: u16, what: &str) {
+        let t0 = Instant::now();
+        let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        for speed in Speed::PICKER {
+            app.voice.controls.open_picker();
+            term.draw(|frame| app.draw(frame)).expect("draw");
+            let cells: Vec<(u16, u16)> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .filter(|&(x, y)| app.voice.controls.hit_at(x, y) == Some(Hit::Pick(speed)))
+                .collect();
+            let buf = term.backend().buffer();
+            let shown: String = cells.iter().map(|&c| buf[c].symbol()).collect();
+            assert_eq!(shown, format!(" {} ", speed.label()), "{what} {width}x{height}");
+            let (x, y) = cells[0];
+            app.voice_mouse(press_at(x, y), t0);
+            assert_eq!(app.voice_controls().speed(), speed, "{what} {width}x{height}");
+            assert!(!app.voice_controls().picker_open(), "{what} {width}x{height}");
+        }
+        // The keys: Alt+S opens at the speed in use (2x, the last one picked), Left and Enter pick the one before it.
+        assert!(app.voice_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), t0));
+        assert!(app.voice_key(KeyEvent::from(KeyCode::Left), t0));
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert!(app.voice_key(KeyEvent::from(KeyCode::Enter), t0));
+        assert_eq!(
+            app.voice_controls().speed(),
+            Speed::PICKER[3],
+            "{what} {width}x{height}"
+        );
+    }
+
+    /// The cells the open picker's values take on screen, as `(x, y)`.
+    fn picker_cells(app: &App, width: u16, height: u16) -> Vec<(u16, u16)> {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|&(x, y)| matches!(app.voice.controls.hit_at(x, y), Some(Hit::Pick(_))))
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_picker_wraps_only_when_its_values_do_not_fit() {
+        let t0 = Instant::now();
+        // The five values take 28 columns in one row ("0.75x", "1x", "1.25x", "1.5x", "2x", each with a space either side):
+        // 29 columns are one too few for them, 30 are exactly enough.
+        for (width, rows) in [(29, 2), (30, 1)] {
+            let mut app = drawn_app(t0, true, width, 30);
+            app.voice.controls.open_picker();
+            let mut term = Terminal::new(TestBackend::new(width, 30)).expect("test terminal");
+            term.draw(|frame| app.draw(frame)).expect("draw");
+            let lines: std::collections::BTreeSet<u16> =
+                picker_cells(&app, width, 30).iter().map(|&(_, y)| y).collect();
+            assert_eq!(lines.len(), rows, "the picker rows on a {width} column screen");
+        }
+    }
+
+    #[test]
+    fn the_speed_picker_sits_over_the_speed_button() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        app.voice.controls.open_picker();
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let button = app
+            .voice
+            .controls
+            .hits()
+            .iter()
+            .find(|(_, hit)| *hit == Hit::Speed)
+            .map(|(area, _)| *area);
+        let button = button.expect("the speed button is on screen");
+        let cells = picker_cells(&app, 100, 30);
+        // One row of values above the button: its border row is the one right above the button, and its right edge
+        // ends where the button ends.
+        assert!(
+            cells.iter().all(|&(_, y)| y == button.y - 2),
+            "the values sit on the row above the button"
+        );
+        assert_eq!(
+            cells.iter().map(|&(x, _)| x).max(),
+            Some(button.right() - 2),
+            "the picker ends at the button"
+        );
+    }
+
+    #[test]
+    fn a_value_wider_than_the_picker_starts_the_first_row_of_values() {
+        let t0 = Instant::now();
+        // Six columns leave four inside the box's edges, and one value takes seven: it is cut, and no row is left empty.
+        let mut app = drawn_app(t0, true, 6, 30);
+        app.voice.controls.open_picker();
+        let mut term = Terminal::new(TestBackend::new(6, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let cells = picker_cells(&app, 6, 30);
+        let top = cells
+            .iter()
+            .map(|&(_, y)| y)
+            .min()
+            .expect("the picker shows on a 6 column screen");
+        let (x, _) = cells[0];
+        let above = term.backend().buffer()[(x, top - 1)].symbol().to_owned();
+        assert_ne!(above, " ", "the row above the first values is the picker's border");
+    }
+
+    #[test]
+    fn the_side_column_keeps_its_height_when_the_voice_panel_is_off() {
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.toggle_side(t0);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert_eq!(
+            app.side_area.bottom(),
+            app.transcript_area.bottom(),
+            "the column reaches the body's bottom row"
+        );
+    }
+
+    #[test]
+    fn nothing_covers_a_speed_of_the_open_picker() {
+        let t0 = Instant::now();
+        for (width, height) in [
+            (200, 60),
+            (100, 30),
+            (60, 16),
+            (40, 10),
+            (30, 8),
+            (22, 7),
+            (80, 4),
+            (80, 2),
+        ] {
+            let mut app = drawn_app(t0, true, width, height);
+            every_speed_can_be_clicked(&mut app, width, height, "the strip alone");
+            app.transcript.push_markdown(&"words under the picker ".repeat(200), t0);
+            app.voice_event(SpeechEvent::OutputLost("the speakers".to_owned()), t0);
+            every_speed_can_be_clicked(&mut app, width, height, "text and a notice");
+            app.voice.hold.press_button(Rect::new(0, 0, 3, 1), t0);
+            app.voice.hold.release_button(t0);
+            assert!(app.voice.hold.shows());
+            every_speed_can_be_clicked(&mut app, width, height, "under the hold sign");
+        }
+    }
+
+    /// The first cell of `symbol` on `buf`, in the column `x` when one is given.
+    fn cell_with(buf: &Buffer, symbol: &str, x: Option<u16>) -> (u16, u16) {
+        buf.area
+            .positions()
+            .find(|at| x.is_none_or(|x| x == at.x) && buf[*at].symbol() == symbol)
+            .map_or_else(|| panic!("{symbol} is on screen"), |at| (at.x, at.y))
+    }
+
+    /// The panel's box on a `width` by 30 screen leaves the scrollbar's column and the side column beside it. Which side
+    /// column was drawn: none (0), the rail (1) or the open one (2); `None` where it took the screen over.
+    fn box_beside_the_side_column(app: &mut App, width: u16) -> Option<usize> {
+        let mut term = Terminal::new(TestBackend::new(width, 30)).expect("test terminal");
+        for _ in 0..2 {
+            term.draw(|frame| app.draw(frame)).expect("draw");
+        }
+        let (buf, side) = (term.backend().buffer(), app.side_area);
+        let (right, top) = cell_with(buf, "╮", None);
+        let bottom = cell_with(buf, "╯", Some(right)).1;
+        if app.side.takes_over() {
+            assert_eq!(right + 1, width, "{width} columns: no chat to stay beside");
+            return None;
+        }
+        let chat_end = if side.width > 0 { side.x } else { width };
+        let end = app.prompt_width(width).min(chat_end - 1);
+        assert_eq!(right + 1, end, "{width} columns: one column is left for the scrollbar");
+        assert!(
+            (top..=bottom).all(|y| buf[(right + 1, y)].symbol() == " "),
+            "{width} columns"
+        );
+        if side.width == 0 {
+            return Some(0);
+        }
+        assert!(
+            side.bottom() > bottom,
+            "{width} columns: the side column goes on beside the panel"
+        );
+        Some(if app.side.shows_rail() { 1 } else { 2 })
+    }
+
+    #[test]
+    fn the_side_column_and_the_scrollbar_column_stay_beside_the_voice_panel() {
+        let t0 = Instant::now();
+        let mut seen = [false; 3];
+        // No column, the rail, the open column.
+        let columns = [None, Some(true), Some(false)];
+        for (width, column) in [40, 50, 60, 100, 160].into_iter().flat_map(|w| columns.map(|c| (w, c))) {
+            let mut app = drawn_app(t0, true, width, 30);
+            if let Some(collapsed) = column {
+                assert!(app.side.select("git"));
+                app.side.set_collapsed(collapsed);
+            }
+            app.transcript.push_markdown(&"a long chat\n\n".repeat(40), t0);
+            if let Some(state) = box_beside_the_side_column(&mut app, width) {
+                seen[state] = true;
+            }
+        }
+        assert_eq!(
+            seen, [true; 3],
+            "no column, the rail and the open column were all drawn"
+        );
     }
 
     /// A left press at `(x, y)`.

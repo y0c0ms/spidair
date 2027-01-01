@@ -405,7 +405,11 @@ fn panel_at(
     };
     let area = Rect::new(0, 3, width, rows);
     let mut buf = Buffer::empty(Rect::new(0, 0, width, rows + 3));
-    let hits = render::paint(area, &mut buf, &Theme::default(), view);
+    let mut hits = render::paint(area, &mut buf, &Theme::default(), view);
+    if controls.picker_open() {
+        let speed = hits.iter().find(|(_, h)| *h == Hit::Speed).expect("the speed button").0;
+        render::paint_picker(speed, &mut buf, &Theme::default(), controls, &mut hits);
+    }
     (buf, hits)
 }
 

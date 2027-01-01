@@ -1,6 +1,6 @@
 //! Painting the voice panel (layout A of the design mock-up, VM-90): the status line over a rounded box, the box's turn
 //! line with its three controls, the text of the call (the agent's last spoken reply above the user's own words, both
-//! wrapped; operator, 2026-12-22), the speed picker over the transcript, and the round button on the prompt line (VM-48).
+//! wrapped; operator, 2026-12-22), the speed picker over everything, and the round button on the prompt line (VM-48).
 //! The box is as tall as its text needs, up to a share of the screen.
 
 use std::time::Instant;
@@ -258,8 +258,7 @@ fn paint_box(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: 
     }
 }
 
-/// The turn line: whose turn it is and the elapsed time on the left, the three controls on the right. The speed picker,
-/// when open, is drawn over the transcript above the box, at the speed control.
+/// The turn line: whose turn it is and the elapsed time on the left, the three controls on the right.
 fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: &mut Vec<(Rect, Hit)>) {
     let (strip, controls, now) = (view.strip, view.controls, view.now);
     let speaking = strip.turn() == VoiceState::Speaking;
@@ -293,9 +292,6 @@ fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, 
         // Only a speech that is going on has a stop control to press (the mock's disabled button).
         if *hit != Hit::Stop || speaking {
             hits.push((Rect::new(x, area.y, w, 1), *hit));
-        }
-        if *hit == Hit::Speed && controls.picker_open() {
-            paint_picker(Rect::new(x, area.y, w, 1), buf, theme, controls, hits);
         }
         x = x.saturating_add(w + 1);
     }
@@ -359,37 +355,66 @@ fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme, labelled:
     }
 }
 
-/// The picker over the transcript, right-aligned to the speed control: one button per value, the speed in use filled
-/// and the highlighted one reversed. Three rows: its border, the values, its border.
-fn paint_picker(speed: Rect, buf: &mut Buffer, theme: &Theme, controls: &Controls, hits: &mut Vec<(Rect, Hit)>) {
-    let values: Vec<String> = Speed::PICKER.iter().map(|s| format!(" {} ", s.label())).collect();
-    let inner_w: u16 = values.iter().map(|v| cols(v)).sum();
-    let width = inner_w + 2;
-    let x = speed.right().saturating_sub(width).max(buf.area.x);
-    let y = speed.y.saturating_sub(3).max(buf.area.y);
-    let rect = Rect::new(x, y, width.min(buf.area.right().saturating_sub(x)), 3);
-    Clear.render(rect, buf);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme.fg(Token::Accent));
-    let inner = block.inner(rect);
-    block.render(rect, buf);
-    let mut vx = inner.x;
-    for (value, text) in Speed::PICKER.iter().zip(&values) {
-        let w = cols(text);
-        let style = if *value == controls.highlight() || controls.hover() == Some(Hit::Pick(*value)) {
-            theme.filled(Token::Text)
-        } else if *value == controls.speed() {
-            theme.filled(Token::Accent)
-        } else {
-            theme.fg(Token::Text)
-        };
-        if vx.saturating_add(w) > inner.right() {
-            break;
+/// The picker, drawn after everything under it (nothing of the panel or of the hold sign may cover a value), right-aligned
+/// to `speed`, the speed control: one button per value, the speed in use filled and the highlighted one reversed. A
+/// bordered box over the control; where the screen has no room above it, the values alone, ending on the control's row.
+/// A screen too narrow for one row of values wraps them.
+pub fn paint_picker(speed: Rect, buf: &mut Buffer, theme: &Theme, controls: &Controls, hits: &mut Vec<(Rect, Hit)>) {
+    let screen = buf.area;
+    // Inside the box's two edges.
+    let room = screen.width.saturating_sub(2);
+    let mut rows: Vec<Vec<(Speed, String)>> = vec![Vec::new()];
+    let (mut used, mut widest) = (0, 0);
+    for value in Speed::PICKER {
+        let text = format!(" {} ", value.label());
+        let w = cols(&text);
+        if used > 0 && used + w > room {
+            rows.push(Vec::new());
+            used = 0;
         }
-        buf.set_stringn(vx, inner.y, text, usize::from(w), style);
-        hits.push((Rect::new(vx, inner.y, w, 1), Hit::Pick(*value)));
-        vx = vx.saturating_add(w);
+        used += w;
+        widest = widest.max(used);
+        if let Some(row) = rows.last_mut() {
+            row.push((value, text));
+        }
+    }
+    let lines = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+    let boxed = speed.y >= screen.y.saturating_add(lines.saturating_add(2));
+    let edge = u16::from(boxed);
+    let width = widest.saturating_add(2 * edge).min(screen.width);
+    let height = lines.saturating_add(2 * edge);
+    let x = speed.right().saturating_sub(width).max(screen.x);
+    let y = if boxed {
+        speed.y - height
+    } else {
+        speed.y.saturating_add(1).saturating_sub(height).max(screen.y)
+    };
+    let rect = Rect::new(x, y, width, height).intersection(screen);
+    Clear.render(rect, buf);
+    if boxed {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme.fg(Token::Accent))
+            .render(rect, buf);
+    }
+    for (line, row) in (rect.y.saturating_add(edge)..rect.bottom()).zip(&rows) {
+        let mut vx = rect.x.saturating_add(edge);
+        for (value, text) in row {
+            let w = cols(text).min(rect.right().saturating_sub(vx));
+            if w == 0 {
+                break;
+            }
+            let style = if *value == controls.highlight() || controls.hover() == Some(Hit::Pick(*value)) {
+                theme.filled(Token::Text)
+            } else if *value == controls.speed() {
+                theme.filled(Token::Accent)
+            } else {
+                theme.fg(Token::Text)
+            };
+            buf.set_stringn(vx, line, text, usize::from(w), style);
+            hits.push((Rect::new(vx, line, w, 1), Hit::Pick(*value)));
+            vx = vx.saturating_add(w);
+        }
     }
 }
 

@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- voice: the speed picker is drawn over everything, so all five speeds show and can be clicked (the sign of hold to speak covered them); with no room above the speed button it shows inside the panel, and a narrow window wraps the values (engine/voice-picker)
+- voice: the panel's text box ends one column before the side panel or its icon rail, which go on beside it, so the chat's scroll bar column and the side icons keep their place (engine/voice-picker)
 - extensions: an extension's manifest can say `requires = [..]`: it loads only while those are on, `ext enable` refuses and says what to turn on first, `ext disable` says what goes off with it, and a cycle is refused (engine/ext-requires)
 
 ## 2026-12-31

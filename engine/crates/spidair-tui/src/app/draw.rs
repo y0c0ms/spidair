@@ -124,7 +124,16 @@ impl App {
             0
         };
         let completion = take(completion_want);
-        let voice = take(self.voice_height(prompt_width, area.height));
+        // The voice panel's box ends where the chat's text does: the scrollbar's column and the side column (or its rail)
+        // stay beside it (operator, 2027-01-01). A takeover has no chat, and without the box (voice off: a notice or the
+        // sign of hold to speak) nothing is beside it: both are as wide as the prompt.
+        let boxed = self.voice.strip.is_on();
+        let voice_width = if !boxed || self.side.takes_over() {
+            prompt_width
+        } else {
+            prompt_width.min(main_width.saturating_sub(1))
+        };
+        let voice = take(self.voice_height(voice_width, area.height));
         let footer = take(self.footer.height(width));
         let above = take(self.widgets.height_above(main_width));
         let below = take(self.widgets.height_below(width));
@@ -135,13 +144,21 @@ impl App {
         let in_main_column = |r: Rect| Rect::new(r.x, r.y, main_width, r.height);
         let above = in_main_column(rows.next(above));
         let completion = rows.next(completion);
-        // As wide as the prompt box under it, side column or not (operator, 2026-12-22).
         let voice_rows = rows.next(voice);
-        let voice_panel = Rect::new(voice_rows.x, voice_rows.y, prompt_width, voice_rows.height);
+        let voice_panel = Rect::new(voice_rows.x, voice_rows.y, voice_width, voice_rows.height);
         let (prompt, below, footer) = (rows.next(input_rows), rows.next(below), rows.next(footer));
         // The editor keeps the columns the round button takes at the prompt line's right end.
         let input = Rect::new(prompt.x, prompt.y, prompt_width, prompt.height);
-        let (main, side_column) = split_side(body, side, self.side.takes_over());
+        let (main, mut side_column) = split_side(body, side, self.side.takes_over());
+        // The side column goes on down beside the panel, unless the command list, which takes the whole width, is between.
+        if let Some(column) = side_column.as_mut()
+            && boxed
+            && voice > 0
+            && completion.height == 0
+            && !self.side.takes_over()
+        {
+            column.height = voice_rows.bottom().saturating_sub(column.y);
+        }
         // The tab strip is the main area's own top row (the side column keeps its full height): it shows once a second
         // main view has ever been opened in the session, and then never hides, so the layout does not jump.
         let strip = u16::from(self.tabs.strip_shown() && main.height > 0 && main.width > 0);
@@ -203,9 +220,10 @@ impl App {
             (round, self.glyph_tier),
         );
         self.paint_hold((voice_panel, input), width, buf);
-        let theme = &self.theme;
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
+        self.paint_speed_picker(voice_panel, buf);
+        let theme = &self.theme;
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's
         // commit box) goes over everything the same way, and only while the column is on screen.
         let overlay_open = Self::paint_overlay(
