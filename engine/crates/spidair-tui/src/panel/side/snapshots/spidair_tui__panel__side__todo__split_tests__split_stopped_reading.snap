@@ -1,0 +1,31 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_split_tests.rs
+expression: "t.frame(30, 16)"
+---
+| Reminders              9 open|
+:aaaaaaaaaattttttttttttttdddddd:
+|<the error>|
+|<the error>|
+|<the error>|
+|<the error>|
+|<the error>|
+|  + add a reminder            |
+:ttddddddddddddddddtttttttttttt:
+|▎ o item 0                    |
+:ATMTTTTTTTTTTTTTTTTTTTTTTTTTTT:
+|  o item 1                    |
+:ttmttttttttttttttttttttttttttt:
+|  o item 2                    |
+:ttmttttttttttttttttttttttttttt:
+|  o item 3                    |
+:ttmttttttttttttttttttttttttttt:
+|─ Agent ──────────────────────|
+:dmmmmmmmdddddddddddddddddddddd:
+|Todo 0/2                      |
+:aaaaammmtttttttttttttttttttttt:
+|  · step 1                    |
+:ddddmmmmmmtttttttttttttttttttt:
+|  · step 2                    |
+:ddddmmmmmmtttttttttttttttttttt:
+|a add · space done · e edit   |
+:dddddddddddddddddddddddddddttt:
