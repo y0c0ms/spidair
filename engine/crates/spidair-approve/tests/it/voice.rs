@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use spidair_approve::voice::{LogSink, VoiceBridge, VoiceLine, VoiceLog, VoiceOutcome, shell_rule};
+use spidair_approve::voice::{
+    HeardAs, LogSink, VoiceBridge, VoiceLine, VoiceLog, VoiceOutcome, VoicePhase, VoiceStatus, shell_rule,
+};
 use spidair_approve::{Answer, AskBridge, AskRequest};
 use spidair_types::BoxFuture;
 use spidair_voice::question::Heard;
@@ -31,6 +33,8 @@ struct Line {
     playing: AtomicBool,
     /// What each spoken line returns, in order; a line past the list is played to its end.
     says: Mutex<VecDeque<bool>>,
+    /// What the bridge told the screen of the question, in order.
+    statuses: Mutex<Vec<VoiceStatus>>,
 }
 
 impl Line {
@@ -105,6 +109,10 @@ impl VoiceLine for Line {
         lock(&self.events).push(format!("tell:{text}"));
         lock(&self.said).push(text.to_owned());
         self.playing.store(true, Ordering::SeqCst);
+    }
+
+    fn status(&self, status: &VoiceStatus) {
+        lock(&self.statuses).push(status.clone());
     }
 
     fn wait_until(&self, at_ms: u64) -> BoxFuture<'_, ()> {
@@ -241,6 +249,8 @@ struct Hanging {
 }
 
 impl VoiceLine for Hanging {
+    fn status(&self, _status: &VoiceStatus) {}
+
     fn now_ms(&self) -> u64 {
         *lock(&self.clock)
     }
@@ -345,6 +355,8 @@ struct Flip {
 }
 
 impl VoiceLine for Flip {
+    fn status(&self, _status: &VoiceStatus) {}
+
     fn now_ms(&self) -> u64 {
         *lock(&self.clock)
     }
@@ -523,7 +535,7 @@ async fn f20_question_echo_is_not_an_answer() {
     assert_eq!(bridge.ask(rm_question()).await, Answer::Deny);
     assert_eq!(
         outcomes_of(&lines),
-        [VoiceOutcome::Deny],
+        [VoiceOutcome::NotTaken(HeardAs::Echo), VoiceOutcome::Deny],
         "the echo is neither an answer nor a re-ask"
     );
 }
@@ -578,6 +590,8 @@ struct Busy {
 }
 
 impl VoiceLine for Busy {
+    fn status(&self, _status: &VoiceStatus) {}
+
     fn now_ms(&self) -> u64 {
         5_000
     }
@@ -601,10 +615,13 @@ impl VoiceLine for Busy {
     }
 
     fn next_utterance(&self, _until_ms: u64) -> BoxFuture<'_, Option<Heard>> {
-        match lock(&self.heard).pop_front() {
-            Some(heard) => Box::pin(async { Some(heard) }),
-            None => Box::pin(std::future::pending()),
-        }
+        Box::pin(async {
+            let heard = lock(&self.heard).pop_front();
+            match heard {
+                Some(heard) => Some(heard),
+                None => std::future::pending().await,
+            }
+        })
     }
 }
 
@@ -626,12 +643,16 @@ async fn a_second_question_is_silent_until_the_first_is_over() {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut first = bridge.ask(request("edit", "src", "edit `src/a.rs`", false));
     assert!(first.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(*lock(&line.waits), [] as [u64; 0], "a free line is taken at once");
+    assert_eq!(
+        *lock(&line.waits),
+        [5_300],
+        "a free line is taken at once: its one wait is for listening to open"
+    );
     let mut second = bridge.ask(request("edit", "src", "edit `src/b.rs`", false));
     assert!(second.as_mut().poll(&mut cx).is_pending());
     let said = lock(&line.said).clone();
     assert!(said.len() == 1 && said[0].contains("src/a.rs"), "{said:?}");
-    assert_eq!(*lock(&line.waits), [5_100]);
+    assert_eq!(*lock(&line.waits), [5_300, 5_100]);
 
     drop(first);
     lock(&line.heard).push_back(Heard {
@@ -1491,4 +1512,40 @@ async fn a_checkout_read_out_names_only_the_paths_of_a_plain_command() {
         let said = line.said();
         assert!(said[0].starts_with(named), "{command}: {said:?}");
     }
+}
+
+#[tokio::test]
+async fn the_screen_is_told_the_step_the_phase_and_why_an_accept_was_not_taken() {
+    // the first accept began while the question was read (0 ms), the next two after each listening opened
+    let line = Line::with(&[("accept", 0), ("accept", 2_000), ("accept", 4_000)]);
+    let (lines, sink) = logs();
+    let bridge = VoiceBridge::new(line.clone(), Arc::new(AtomicBool::new(false)), sink);
+    let answer = bridge
+        .ask(guard_request("git.reset-hard", "git reset --hard", false))
+        .await;
+    assert_eq!(answer, Answer::AllowOnce);
+    let told: Vec<(VoicePhase, bool, Option<HeardAs>)> = lock(&line.statuses)
+        .iter()
+        .map(|s| (s.phase, s.second, s.heard.as_ref().map(|(_, why)| *why)))
+        .collect();
+    assert!(lock(&line.statuses).iter().all(|s| s.two_step));
+    let early = Some(HeardAs::NotListening);
+    assert_eq!(
+        told,
+        [
+            (VoicePhase::Reading, false, None),
+            (VoicePhase::Listening, false, None),
+            (VoicePhase::Listening, false, early),
+            (VoicePhase::ReadingBack, true, Some(HeardAs::FirstAccept)),
+            (VoicePhase::Listening, true, Some(HeardAs::FirstAccept)),
+        ]
+    );
+    assert_eq!(
+        outcomes_of(&lines),
+        [
+            VoiceOutcome::NotTaken(HeardAs::NotListening),
+            VoiceOutcome::Confirm,
+            VoiceOutcome::Allow
+        ]
+    );
 }

@@ -1,10 +1,20 @@
 //! The voice strip's reducer (VM-41, VM-45 to VM-47, VM-23, VM-97, VM-98): the state of the call, the live line and the
 //! agent's text, changed only by [`SpeechEvent`]s and the clock the caller passes. It draws nothing (see [`super::render`]).
 
+use spidair_approve::voice::VoiceStatus;
 use std::time::{Duration, Instant};
 
 use super::VoiceState;
 use super::status::{remote_note_text, status_text};
+
+/// The user's utterance while a question is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hearing {
+    /// Speech started.
+    Talking,
+    /// Speech ended; its words are awaited.
+    Transcribing,
+}
 
 /// What the voice helper and the speech clients tell the strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +43,10 @@ pub enum SpeechEvent {
     OutputLost(String),
     /// The output device is back.
     OutputBack,
+    /// The state of the approval question asked by voice, for its dialog; `None` when the voice is done with it.
+    Question(Option<VoiceStatus>),
+    /// While a question is asked: the user is being heard or transcribed.
+    Hearing(Option<Hearing>),
     /// What was heard was no words (noise, the reply heard back): its live words go.
     NotWords,
     /// The agent's run ended and nothing of it is still to be said.
@@ -254,6 +268,8 @@ impl VoiceStrip {
             }
             SpeechEvent::Dropped => self.held = None,
             SpeechEvent::NotWords => self.partial = None,
+            // The dialog's (see `App::voice_event`).
+            SpeechEvent::Question(_) | SpeechEvent::Hearing(_) => {}
             SpeechEvent::AgentIdle => {
                 if self.phase == Some(VoiceState::Thinking) {
                     self.phase = Some(VoiceState::Listening);

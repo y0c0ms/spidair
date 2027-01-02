@@ -1519,7 +1519,7 @@ fn an_acknowledgement_heard_back_is_not_a_prompt() {
 fn a_decided_question_taken_back_by_a_speed_change_is_not_said() {
     let (mut talk, mut player) = asked(1.0);
     let mut out = Vec::new();
-    talk.open_question();
+    talk.open_question(player.now, &mut out);
     talk.ask_say("Shall I run it?", player.now, &mut out);
     player.take(out);
     at_speed(&mut talk, &mut player, 1.5);
@@ -1629,7 +1629,7 @@ fn a_sentence_takes_its_audio_over_the_speed_it_plays_at() {
 fn a_failed_run_is_not_told_while_a_question_is_on_screen() {
     let (mut talk, mut player) = asked(1.0);
     let mut out = Vec::new();
-    talk.open_question();
+    talk.open_question(player.now, &mut out);
     talk.agent_end(true, player.now, &mut out);
     talk.close_question(player.now, &mut out);
     player.take(out);
@@ -1639,4 +1639,20 @@ fn a_failed_run_is_not_told_while_a_question_is_on_screen() {
         "{:?}",
         player.heard
     );
+}
+
+#[test]
+fn a_question_takes_back_the_unheard_reply_and_is_said_next() {
+    let t = Instant::now();
+    let mut talk = replying("One sentence here. Another sentence follows. A third one too.", t);
+    let mut acts = Vec::new();
+    talk.open_question(t, &mut acts);
+    let stopped = acts.iter().filter(|act| matches!(act, Act::Stop { .. })).count();
+    assert!(stopped > 0, "{acts:?}");
+    talk.ask_say("Delete x. Shall I run it?", t, &mut acts);
+    assert_eq!(said(&acts), ["Delete x. Shall I run it?"]);
+    // the reply is not lost: it is said after the question
+    let mut after = Vec::new();
+    talk.close_question(t, &mut after);
+    assert!(!said(&after).is_empty(), "{after:?}");
 }

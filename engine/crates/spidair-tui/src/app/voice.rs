@@ -104,6 +104,11 @@ impl App {
         if let SpeechEvent::Speed(speed) = event {
             self.voice.controls.show_speed(speed);
         }
+        match &event {
+            SpeechEvent::Question(status) => self.approval_voice(|dialog| dialog.set_voice_status(status.clone())),
+            SpeechEvent::Hearing(hearing) => self.approval_voice(|dialog| dialog.set_hearing(*hearing)),
+            _ => {}
+        }
         self.voice.strip.apply(event, now);
         self.dirty = true;
         if !self.voice.strip.is_on() {

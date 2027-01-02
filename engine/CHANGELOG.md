@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-02
+- approvals with voice on: a popup in the middle of the screen with the two accepts as steps, what to say, whether it listens and what it heard, the command, the time left and clickable Reject / Accept; `a` accepts once in it, `s` allows for the session (engine/voice-approve-ui)
+- voice: an approval dialog answered by voice says the step (1 of 2, 2 of 2), whether it is listening, reading or transcribing, what it last heard and why that was not taken; the question is read right after the sentence being heard instead of after the rest of the reply, so an early "accept" is not lost to it (engine/voice-approve-ui)
 - pictures: a picture or PDF page in the Canvas tab no longer shows through an approval, select or question dialog that takes the whole screen (the command can be read), and the Git tab's graph picture no longer shows through its menu or its commit and push boxes (engine/dialog-hides-pictures)
 - pdf: you can remove a highlight: drag or click the eraser over it, or select its lines in highlight mode and press `d` or Delete; `u` brings it back (engine/canvas-live)
 - zoom: one Ctrl+wheel notch is one step; in Ghostty it jumped three (engine/canvas-live)

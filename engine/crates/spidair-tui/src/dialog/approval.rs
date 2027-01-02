@@ -10,10 +10,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use spidair_approve::AskRequest;
+use spidair_approve::voice::{HeardAs, VoicePhase, VoiceStatus};
 
 use super::{Chrome, DialogOutcome, is_chord, option_row};
 use crate::component::{Component, Handled};
 use crate::theme::{Theme, Token};
+use crate::voice::strip::Hearing;
+
+pub(super) mod popup;
 
 /// The choices in the order the outcome's index names them: [`DialogOutcome::Selected`] with the index of the choice.
 /// "Allow for this session" is listed only when the question offers it; deny is always last.
@@ -36,6 +40,11 @@ pub struct ApprovalDialog {
     wait: Option<(Instant, u64)>,
     /// Whether the voice panel is on: the dialog then names the spoken answers under the choices.
     voice: bool,
+    /// What the voice does with this question, once it asks it.
+    status: Option<VoiceStatus>,
+    hearing: Option<Hearing>,
+    /// The last draw was the popup, whose keys are its buttons' (see `approval_popup`).
+    popped: bool,
     outcome: Option<DialogOutcome>,
     /// Where the last render drew: its area, and the screen cells of each choice's label (row, first and end column,
     /// choice).
@@ -64,6 +73,9 @@ impl ApprovalDialog {
             selected,
             wait: None,
             voice: false,
+            status: None,
+            hearing: None,
+            popped: false,
             outcome: None,
             area: Rect::default(),
             hits: Vec::new(),
@@ -87,6 +99,36 @@ impl ApprovalDialog {
     /// Sets the voice hint (see [`ApprovalDialog::with_voice`]).
     pub(crate) fn set_voice(&mut self, on: bool) {
         self.voice = on;
+    }
+
+    /// The voice's state of this question, shown in place of the hint.
+    pub(crate) fn set_voice_status(&mut self, status: Option<VoiceStatus>) {
+        self.status = status;
+        self.hearing = None;
+    }
+
+    /// The user is being heard or transcribed.
+    pub(crate) fn set_hearing(&mut self, hearing: Option<Hearing>) {
+        self.hearing = hearing;
+    }
+
+    /// The rows under the choices while voice is on: the hint, or the step, the phase and what was last heard.
+    fn voice_rows(&self, width: u16) -> Vec<(String, Token)> {
+        if !self.voice {
+            return Vec::new();
+        }
+        let rows = match &self.status {
+            None => vec![(VOICE_HINT.to_owned(), Token::Muted)],
+            Some(status) => status_rows(status, self.hearing),
+        };
+        rows.into_iter()
+            .flat_map(|(text, token)| {
+                crate::text::wrap(&Line::raw(text), usize::from(width.saturating_sub(2)).max(1))
+                    .iter()
+                    .map(|row| (row.to_string(), token))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// A press of the mouse on the dialog. A left press on a choice's label picks that choice, as its key does; any other
@@ -150,6 +192,44 @@ fn seconds_left(until: Instant, now: Instant) -> u64 {
 /// The line under the choices while the voice panel is on: the words that answer by voice.
 const VOICE_HINT: &str = r#"Or say "accept" or "reject"."#;
 
+/// The state of a question asked by voice, then what was last heard for it.
+fn status_rows(status: &VoiceStatus, hearing: Option<Hearing>) -> Vec<(String, Token)> {
+    let step = match (status.two_step, status.second) {
+        (false, _) => "Voice",
+        (true, false) => "Voice 1 of 2",
+        (true, true) => "Voice 2 of 2",
+    };
+    let (now, token) = match (status.phase, hearing) {
+        (VoicePhase::Reading, _) => ("reading the question. Speech is not heard now.", Token::Warning),
+        (VoicePhase::ReadingBack, _) => ("reading back. Speech is not heard now.", Token::Warning),
+        (VoicePhase::AskingAgain, _) => ("asking again. Speech is not heard now.", Token::Warning),
+        (VoicePhase::GaveUp, _) => ("the question could not be said. Answer on screen.", Token::Warning),
+        (VoicePhase::Listening, Some(Hearing::Talking)) => ("hearing you.", Token::Accent),
+        (VoicePhase::Listening, Some(Hearing::Transcribing)) => ("transcribing.", Token::Accent),
+        (VoicePhase::Listening, None) if status.second => {
+            (r#"LISTENING. Say "accept" again, or "reject"."#, Token::Accent)
+        }
+        (VoicePhase::Listening, None) => (r#"LISTENING. Say "accept" or "reject"."#, Token::Accent),
+    };
+    let mut rows = vec![(format!("{step}: {now}"), token)];
+    if let Some(heard) = &status.heard {
+        rows.push((heard_line(heard), Token::Muted));
+    }
+    rows
+}
+
+/// What was last heard, and what became of it.
+fn heard_line((words, why): &(String, HeardAs)) -> String {
+    let why = match why {
+        HeardAs::FirstAccept => "first accept taken.",
+        HeardAs::NotListening => "not taken, said before it was listening.",
+        HeardAs::Echo => "not taken, it sounded like its own words. Say it again.",
+        HeardAs::NotAnAnswer => r#"not taken, it is not "accept" or "reject"."#,
+        HeardAs::Unclear => "not taken, not heard clearly.",
+    };
+    format!("Heard \"{words}\": {why}")
+}
+
 /// A choice's label in the rows it takes at `width`: a label too long for one row wraps; the rows after the first are
 /// indented under the label.
 fn label_pieces(label: &str, width: u16) -> Vec<String> {
@@ -194,11 +274,12 @@ impl Component for ApprovalDialog {
         // The countdown and the blank row under it, the choices (a label wraps over rows), the voice hint.
         let countdown = if self.wait.is_some() { 2 } else { 0 };
         let choices: usize = self.labels.iter().map(|label| label_pieces(label, width).len()).sum();
-        let rows = countdown + choices + usize::from(self.voice);
+        let rows = countdown + choices + self.voice_rows(width).len();
         self.chrome.height(u16::try_from(rows).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        self.popped = false;
         let mut body: Vec<Line<'static>> = Vec::new();
         // Each body line: the choice it names (`None`: the countdown, the hint) and the cells its text takes.
         let mut names: Vec<(Option<usize>, u16)> = Vec::new();
@@ -212,8 +293,8 @@ impl Component for ApprovalDialog {
                 body.push(line);
             }
         }
-        if self.voice {
-            body.push(Line::styled(VOICE_HINT, theme.fg(Token::Muted)));
+        for (text, token) in self.voice_rows(area.width) {
+            body.push(Line::styled(text, theme.fg(token)));
             names.push((None, 0));
         }
         let top = self.chrome.render(area, buf, theme, Line::default(), body);
@@ -241,11 +322,21 @@ impl Component for ApprovalDialog {
         let count = self.labels.len();
         let choice = match key.code {
             KeyCode::Char('y' | 'Y') => 0,
+            KeyCode::Char('a' | 'A') if self.popped => 0,
+            KeyCode::Char('s' | 'S') if self.popped && self.session => 1,
             KeyCode::Char('a' | 'A') if self.session => 1,
             KeyCode::Char('n' | 'N') => count - 1,
             KeyCode::Enter => self.selected,
             KeyCode::Esc => {
                 self.outcome = Some(DialogOutcome::Cancelled);
+                return Handled::Consumed;
+            }
+            KeyCode::Left if self.popped => {
+                self.selected = (self.selected + count - 1) % count;
+                return Handled::Consumed;
+            }
+            KeyCode::Right if self.popped => {
+                self.selected = (self.selected + 1) % count;
                 return Handled::Consumed;
             }
             KeyCode::Up | KeyCode::BackTab => {
@@ -295,6 +386,57 @@ mod tests {
             deny_focused: false,
             rule: None,
         }
+    }
+
+    #[test]
+    fn the_dialog_says_the_step_the_phase_and_what_was_heard() {
+        let theme = Theme::default();
+        let mut dialog = ApprovalDialog::new(&request()).with_voice(true);
+        let text = |dialog: &mut ApprovalDialog| {
+            let area = Rect::new(0, 0, 100, dialog.height(100));
+            let mut buf = Buffer::empty(area);
+            dialog.render(area, &mut buf, &theme);
+            buf.content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let mut status = VoiceStatus {
+            two_step: true,
+            second: false,
+            phase: VoicePhase::Reading,
+            heard: None,
+            about: String::new(),
+        };
+        dialog.set_voice_status(Some(status.clone()));
+        assert!(text(&mut dialog).contains("Voice 1 of 2: reading the question. Speech is not heard now."));
+        status.phase = VoicePhase::Listening;
+        dialog.set_voice_status(Some(status.clone()));
+        assert!(text(&mut dialog).contains(r#"Voice 1 of 2: LISTENING. Say "accept" or "reject"."#));
+        dialog.set_hearing(Some(Hearing::Transcribing));
+        assert!(text(&mut dialog).contains("Voice 1 of 2: transcribing."));
+        status.second = true;
+        status.phase = VoicePhase::ReadingBack;
+        status.heard = Some(("Accept.".into(), HeardAs::FirstAccept));
+        dialog.set_voice_status(Some(status.clone()));
+        let shown = text(&mut dialog);
+        assert!(
+            shown.contains("Voice 2 of 2: reading back. Speech is not heard now."),
+            "{shown}"
+        );
+        assert!(shown.contains(r#"Heard "Accept.": first accept taken."#), "{shown}");
+        status.phase = VoicePhase::Listening;
+        status.heard = Some(("Accept.".into(), HeardAs::NotListening));
+        dialog.set_voice_status(Some(status));
+        let shown = text(&mut dialog);
+        assert!(
+            shown.contains(r#"Voice 2 of 2: LISTENING. Say "accept" again, or "reject"."#),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(r#"Heard "Accept.": not taken, said before it was listening."#),
+            "{shown}"
+        );
     }
 
     /// A press picks a choice only on its label's own cells.

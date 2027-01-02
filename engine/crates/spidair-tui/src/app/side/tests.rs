@@ -1069,6 +1069,25 @@ fn follow_pictures(on: &mut std::collections::HashMap<u32, (u16, u16)>, write: &
     }
 }
 
+/// An approval asked while voice is on: its popup.
+fn ask_in_a_popup(app: &mut App) {
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let request = spidair_approve::AskRequest {
+        tool: "bash".into(),
+        pattern: String::new(),
+        summary: String::new(),
+        detail: "echo".into(),
+        offers_session: false,
+        deny_focused: false,
+        rule: None,
+    };
+    let question = crate::dialog::ApprovalDialog::new(&request).with_voice(true);
+    app.dialogs.push_back((
+        crate::dialog::Dialog::Approval(question),
+        super::super::Reply::Confirm(reply),
+    ));
+}
+
 /// A picture is not in the cells: one left on the terminal under a dialog shows through the dialog's blank cells.
 #[test]
 fn no_picture_stays_on_the_terminal_under_a_dialog_or_the_key_list() {
@@ -1133,6 +1152,13 @@ fn no_picture_stays_on_the_terminal_under_a_dialog_or_the_key_list() {
         draw(&mut app, &mut on);
         assert!(!on.is_empty(), "the picture is back once the dialog is closed");
     }
+
+    // The popup of a question asked while voice is on hides the column as the panels' popups do.
+    ask_in_a_popup(&mut app);
+    draw(&mut app, &mut on);
+    assert!(on.is_empty(), "the popup covers the picture: {on:?}");
+    app.dialogs.clear();
+    draw(&mut app, &mut on);
 
     // A column that is not on screen at all: the panel still remembers the layout of its last frame.
     let column = app.side_area;

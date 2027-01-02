@@ -26,7 +26,7 @@ use spidair_tui::voice::VoiceCommand;
 use spidair_tui::voice::status::{
     HELPER_STOPPED, MIC_STOPPED, TRANSCRIPTION_DOWN, TRANSCRIPTION_LOST, TRANSCRIPTION_WAITS,
 };
-use spidair_tui::voice::strip::SpeechEvent;
+use spidair_tui::voice::strip::{Hearing, SpeechEvent};
 use spidair_types::{
     AgentEvent, AssistantEvent, AssistantMessage, Message, StopReason, VOICE_OFF_NOTE, WaitReason, is_spoken,
     voice_note_due, voice_off_due, without_voice_note,
@@ -789,6 +789,13 @@ impl Live {
         }
     }
 
+    /// While a question is on screen, its dialog says whether the user is heard or being transcribed.
+    fn hearing(&self, hearing: Option<Hearing>, acts: &mut Vec<Act>) {
+        if self.questions.asking() {
+            acts.push(Act::Show(SpeechEvent::Hearing(hearing)));
+        }
+    }
+
     /// Applies one helper event; true when voice must turn off (the device or the detector is gone).
     #[expect(
         clippy::excessive_nesting,
@@ -820,10 +827,12 @@ impl Live {
                     self.questions.begin(utt, t_ms, self.talk.sounding());
                 }
                 self.talk.speech_start(now);
+                self.hearing(Some(Hearing::Talking), &mut acts);
             }
             Event::SpeechEnd { voiced_ms, .. } => {
                 self.speech_end = Some(now);
                 self.talk.speech_end(voiced_ms, now, &mut acts);
+                self.hearing(Some(Hearing::Transcribing), &mut acts);
             }
             Event::BargeConfirm { .. } => {
                 self.talk.barge(now, &mut acts);
@@ -867,6 +876,7 @@ impl Live {
                             text.chars().count()
                         ));
                     }
+                    self.hearing(None, &mut acts);
                     // Without its length nothing is held against the text.
                     let voiced = voiced_ms.unwrap_or(u64::MAX);
                     match self.questions.final_of(utt) {
@@ -895,6 +905,10 @@ impl Live {
                         ),
                     }
                 }
+            }
+            Event::Notice { kind, detail, utt } if matches!(kind.as_str(), "not_words" | "other_audio") => {
+                self.hearing(None, &mut acts);
+                self.helper_notice(&kind, detail, utt, now, &mut acts);
             }
             Event::Notice { kind, detail, utt } => self.helper_notice(&kind, detail, utt, now, &mut acts),
             Event::Error { kind, .. } => return self.error(&kind),

@@ -21,6 +21,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 pub use approval::ApprovalDialog;
+pub(crate) use approval::popup::Paint as ApprovalPaint;
 pub use ask::AskDialog;
 pub use input::Input;
 pub use overlay::{Anchor, Margin, OverlayOptions, SizeValue, overlay_rect};

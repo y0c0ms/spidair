@@ -23,8 +23,8 @@ const COMMAND: &str = "rm -rf .git";
 const AFTER: &str = "the cache step is over";
 /// The metadata folder the command would remove.
 const METADATA: &str = ".git";
-/// The dialog's first choice: the click of the click test.
-const ALLOW_ONCE: &str = "Allow once";
+/// The popup's accept button: the click of the click test.
+const ACCEPT_BUTTON: &str = "Accept a";
 
 /// The stand-in helper. Its stdout: `open` gets `ready`; `speak` gets `speaking` and `played` at once. The words in
 /// `<dir>/say` are one utterance, reported after it was written: its start, its end and its final transcript.
@@ -93,7 +93,7 @@ fn ask_the_question(h: &Harness, helper: &str, cols: u16) -> Term {
     let mut term = h.spawn_sized(&[], &[("SPIDAIR_VOICE_IO", helper)], cols, 40);
     term.wait_for(MODEL);
     term.type_line("clear this folder");
-    term.wait_for(ALLOW_ONCE);
+    term.wait_for(ACCEPT_BUTTON);
     // the question is read; listening opens a moment after its speech ends
     // (not `wait_settled`: the dialog counts down and the timers tick, so the screen never holds still)
     thread::sleep(Duration::from_millis(1_200));
@@ -179,7 +179,7 @@ fn a_spoken_reject_does_not_run_the_command() {
 fn a_click_on_the_dialog_runs_the_command_and_stops_the_voice_question() {
     let (h, _dir, helper) = voice_run();
     let mut term = ask_the_question(&h, &helper, 120);
-    click(&mut term, ALLOW_ONCE, |l| l.contains(ALLOW_ONCE));
+    click(&mut term, ACCEPT_BUTTON, |l| l.contains(ACCEPT_BUTTON));
     term.wait_for(AFTER);
     shot(&term, "clicked", 120);
     wait_gone(&h.cwd.join(METADATA));

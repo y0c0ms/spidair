@@ -10,12 +10,43 @@ use std::time::Duration;
 use spidair_bash::{Kind, Piece, Redirect, Script, Stage, Target, Word};
 use spidair_types::BoxFuture;
 use spidair_voice::answer::{Ask, Pick, ask_for_rule};
+pub use spidair_voice::question::HeardAs;
 use spidair_voice::question::{
     ANSWER_WINDOW_MS, Heard, Outcome, Question, Readout, Step, Ticket, Turn, approval_text, destructive_text,
     names_line, secret_text,
 };
 
 use crate::{Answer, AskBridge, AskRequest};
+
+/// What the voice is doing with the question on screen. Speech is taken only while it is [`VoicePhase::Listening`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoicePhase {
+    /// The question is being read (or waits behind what is still spoken).
+    Reading,
+    /// The read-back after the first accept is being said.
+    ReadingBack,
+    /// A re-ask is being said.
+    AskingAgain,
+    /// An answer is taken now.
+    Listening,
+    /// The question could not be said: the screen alone answers it.
+    GaveUp,
+}
+
+/// The state of a question asked by voice, as the screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceStatus {
+    /// A destructive question: it takes two accepts.
+    pub two_step: bool,
+    /// The first accept is in: the second is asked for.
+    pub second: bool,
+    /// What the voice does now.
+    pub phase: VoicePhase,
+    /// The last utterance heard for this question, and what was made of it.
+    pub heard: Option<(String, HeardAs)>,
+    /// What the question is about, in words ("Delete build-cache"), as it is read out.
+    pub about: String,
+}
 
 /// The voice channel the bridge speaks and listens on. The helper and the TUI implement it; the bridge only sees these
 /// calls. Times are on the channel's clock, in ms.
@@ -30,6 +61,8 @@ pub trait VoiceLine: Send + Sync {
     fn say(&self, text: &str) -> BoxFuture<'_, bool>;
     /// Speaks `text` without waiting for its audio.
     fn tell(&self, text: &str);
+    /// The question's state changed: shown on the screen.
+    fn status(&self, status: &VoiceStatus);
     /// Resolves at `at_ms` on the channel's clock.
     fn wait_until(&self, at_ms: u64) -> BoxFuture<'_, ()>;
     /// The next utterance captured before `until_ms`, or `None` when that time passes first.
@@ -49,6 +82,8 @@ pub enum VoiceOutcome {
     ReAsk,
     /// No answer within the window.
     Timeout,
+    /// An utterance that was not taken as an answer, and why.
+    NotTaken(HeardAs),
 }
 
 /// One voice answer for `spidair.log`: the rule id, the call's key text (hashed by the writer, never written), the
@@ -104,23 +139,61 @@ impl VoiceBridge {
         });
     }
 
-    /// Reads `text` aloud, then opens listening when its audio has ended. A line that was not played to its end is said once
-    /// more; false when the second try was not played to its end either (the question then gives up, see [`Self::read_line`]).
-    async fn speak(&self, question: &Question, text: &str) -> bool {
-        let played = self.line.say(text).await || self.line.say(text).await;
-        if played {
-            question.audio_ended(self.line.now_ms());
+    /// Says `text` once. An utterance that arrives while it is said began before listening: the screen is told at once.
+    async fn say_once(&self, asked: &mut Asked<'_>, text: &str) -> bool {
+        let mut said = self.line.say(text);
+        loop {
+            tokio::select! {
+                biased;
+                played = &mut said => return played,
+                heard = self.line.next_utterance(self.line.now_ms() + ANSWER_WINDOW_MS) => {
+                    let Some(heard) = heard else { break };
+                    self.not_taken(asked, heard.text, HeardAs::NotListening);
+                }
+            }
         }
-        played
+        said.await
     }
 
-    /// Reads `text` (see [`Self::speak`]). When it is not played to its end, the question gives up its voice: the line is
+    /// Tells why the question ignored `heard`, when it was an utterance.
+    fn ignored(&self, question: &Question, asked: &mut Asked<'_>, heard: Option<Heard>) {
+        if let Some(heard) = heard {
+            let why = question.why_ignored(&heard);
+            self.not_taken(asked, heard.text, why);
+        }
+    }
+
+    fn not_taken(&self, asked: &mut Asked<'_>, text: String, why: HeardAs) {
+        self.record(asked.rule, asked.command, VoiceOutcome::NotTaken(why));
+        asked.status.heard = Some((text, why));
+        self.line.status(&asked.status);
+    }
+
+    /// Reads `text` aloud in `phase`, then opens listening when its audio has ended. A line that was not played to its end is
+    /// said once more. When the second try is not played to its end either, the question gives up its voice: the line is
     /// closed (the user's words go to the agent again), and the question stays pending, so the screen decides alone. It
     /// ends when the screen's answer drops this future.
-    async fn read_line(&self, question: &Question, hold: &Hold<'_>, text: &str) {
-        if self.speak(question, text).await {
+    async fn read_line(
+        &self,
+        question: &Question,
+        hold: &Hold<'_>,
+        asked: &mut Asked<'_>,
+        phase: VoicePhase,
+        text: &str,
+    ) {
+        asked.status.phase = phase;
+        self.line.status(&asked.status);
+        if self.say_once(asked, text).await || self.say_once(asked, text).await {
+            question.audio_ended(self.line.now_ms());
+            if let Some(from) = question.listen_from() {
+                self.line.wait_until(from).await;
+            }
+            asked.status.phase = VoicePhase::Listening;
+            self.line.status(&asked.status);
             return;
         }
+        asked.status.phase = VoicePhase::GaveUp;
+        self.line.status(&asked.status);
         hold.close();
         std::future::pending::<()>().await;
     }
@@ -165,33 +238,52 @@ impl VoiceBridge {
         }
         // declared after the seat, so the line is closed before the place is given back, however this future ends
         let hold = Hold::start(&*self.line);
-        self.converse(&question, &hold, &rule, &req.pattern, &text.text).await
+        let asked = Asked {
+            rule: &rule,
+            command: &req.pattern,
+            status: VoiceStatus {
+                two_step: ask == Ask::Destructive,
+                second: false,
+                phase: VoicePhase::Reading,
+                heard: None,
+                about: text.subject.clone(),
+            },
+        };
+        self.converse(&question, &hold, asked, &text.text).await
     }
 
     /// Reads the question, then judges each utterance until the question is decided.
-    async fn converse(&self, question: &Question, hold: &Hold<'_>, rule: &str, command: &str, text: &str) -> Answer {
-        self.read_line(question, hold, text).await;
+    async fn converse(&self, question: &Question, hold: &Hold<'_>, mut asked: Asked<'_>, text: &str) -> Answer {
+        self.read_line(question, hold, &mut asked, VoicePhase::Reading, text)
+            .await;
         loop {
             let deadline = question
                 .deadline()
                 .unwrap_or_else(|| self.line.now_ms() + ANSWER_WINDOW_MS);
-            let step = match self.line.next_utterance(deadline).await {
+            let (step, heard) = match self.line.next_utterance(deadline).await {
                 // away mode is checked again before an utterance is acted on: nothing is allowed by voice while away (VM-77)
-                Some(_) if self.away.load(Ordering::SeqCst) => Step::Ignored,
-                Some(heard) => question.utterance(&heard),
-                None => question.tick(deadline),
+                Some(_) if self.away.load(Ordering::SeqCst) => (Step::Ignored, None),
+                Some(heard) => (question.utterance(&heard), Some(heard)),
+                None => (question.tick(deadline), None),
             };
             match step {
-                Step::Ignored => {}
+                Step::Ignored => self.ignored(question, &mut asked, heard),
                 Step::ReAsk { line } => {
-                    self.record(rule, command, VoiceOutcome::ReAsk);
-                    self.read_line(question, hold, &line).await;
+                    self.record(asked.rule, asked.command, VoiceOutcome::ReAsk);
+                    asked.status.heard = heard.map(unanswered);
+                    self.read_line(question, hold, &mut asked, VoicePhase::AskingAgain, &line)
+                        .await;
                 }
                 Step::Confirm { line } => {
-                    self.record(rule, command, VoiceOutcome::Confirm);
-                    self.read_line(question, hold, &line).await;
+                    self.record(asked.rule, asked.command, VoiceOutcome::Confirm);
+                    asked.status.second = true;
+                    asked.status.heard = heard.map(|heard| (heard.text, HeardAs::FirstAccept));
+                    self.read_line(question, hold, &mut asked, VoicePhase::ReadingBack, &line)
+                        .await;
                 }
-                Step::Decided { outcome, line } => return self.finish(hold, rule, command, outcome, &line),
+                Step::Decided { outcome, line } => {
+                    return self.finish(hold, asked.rule, asked.command, outcome, &line);
+                }
             }
         }
     }
@@ -219,6 +311,23 @@ impl AskBridge for VoiceBridge {
     fn ask(&self, req: AskRequest) -> BoxFuture<'_, Answer> {
         Box::pin(async move { self.run(req).await })
     }
+}
+
+/// An utterance that got a re-ask, and why it was no answer.
+fn unanswered(heard: Heard) -> (String, HeardAs) {
+    let why = if heard.low_confidence {
+        HeardAs::Unclear
+    } else {
+        HeardAs::NotAnAnswer
+    };
+    (heard.text, why)
+}
+
+/// A question being asked: what its log lines name, and what the screen is told.
+struct Asked<'a> {
+    rule: &'a str,
+    command: &'a str,
+    status: VoiceStatus,
 }
 
 /// A place in the turn's line, held by a question's future. When the future ends, or is dropped part way, the place is

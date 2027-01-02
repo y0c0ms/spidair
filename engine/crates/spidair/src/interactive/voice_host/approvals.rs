@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use spidair_approve::voice::{LogSink, VoiceBridge, VoiceLine};
+use spidair_approve::voice::{LogSink, VoiceBridge, VoiceLine, VoiceStatus};
 use spidair_approve::{Answer, AskBridge, AskRequest};
 use spidair_tui::voice::strip::SpeechEvent;
 use spidair_types::BoxFuture;
@@ -110,6 +110,11 @@ impl Questions {
         self.starts.remove(at).map(|start| start.begun)
     }
 
+    /// Whether a question is on screen.
+    pub(super) fn asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
     /// Whether a question was ever opened in this session (a window exists).
     pub(super) fn windowed(&self) -> bool {
         !self.windows.is_empty()
@@ -133,7 +138,9 @@ impl Questions {
 impl Live {
     /// A question opened at `at`: its utterances go to it from now on, and the reply does not sound until it closes.
     pub(super) fn ask_open(&mut self, at: u64) {
-        self.talk.open_question();
+        let mut acts = Vec::new();
+        self.talk.open_question(Instant::now(), &mut acts);
+        self.run(acts);
         self.questions.windows.push((at, None));
         if self.questions.windows.len() > WINDOWS_KEPT {
             self.questions.windows.remove(0);
@@ -172,6 +179,7 @@ impl Live {
             window.1 = Some(at);
         }
         let mut acts = Vec::new();
+        acts.push(Act::Show(SpeechEvent::Question(None)));
         self.talk.close_question(now, &mut acts);
         self.run(acts);
         if let Some(asking) = self.questions.asking.take() {
@@ -276,6 +284,12 @@ impl VoiceLine for Voice {
     fn tell(&self, text: &str) {
         if let Some(live) = self.lock().as_mut() {
             live.ask_tell(text, Instant::now());
+        }
+    }
+
+    fn status(&self, status: &VoiceStatus) {
+        if let Some(live) = self.lock().as_mut() {
+            live.run(vec![Act::Show(SpeechEvent::Question(Some(status.clone())))]);
         }
     }
 
@@ -1028,7 +1042,7 @@ mod dialog_tests {
             interrupts: true,
         });
         talk.user_message(&voice_prompt(None, "remove the cache"), now);
-        talk.open_question();
+        talk.open_question(now, &mut Vec::new());
         let mut acts = Vec::new();
         talk.reply_start();
         talk.reply_delta("The cache is gone. Shall I go on? ", now, &mut acts);

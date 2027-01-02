@@ -439,6 +439,12 @@ impl Talk {
     /// The voice is another: what is not being heard yet is made again.
     pub(super) fn voice_changed(&mut self, now: Instant, out: &mut Vec<Act>) {
         self.pace = Pace::default();
+        self.take_back_unheard(out);
+        self.hand_over(now, out);
+    }
+
+    /// The sentences handed over and not heard yet are dropped from speech and wait again.
+    fn take_back_unheard(&mut self, out: &mut Vec<Act>) {
         // The helper refuses every generation up to the last one stopped, so all of them are taken back.
         let (heard, unheard): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|sentence| sentence.started);
         self.pending = heard;
@@ -451,7 +457,6 @@ impl Talk {
             }
             self.waiting.push_front(sentence.line);
         }
-        self.hand_over(now, out);
     }
 
     /// Gives the helper what it is to have ahead of the playback.
@@ -552,13 +557,16 @@ impl Talk {
         self.queue(Line::own(line), false, now, out);
     }
 
-    /// Question mode from now on: the sentences already handed over play first; no more of the reply is handed over, and
-    /// no words of the engine's own are said, until [`Talk::close_question`].
-    pub(super) fn open_question(&mut self) {
+    /// Question mode from now on: the sentence being heard ends, the ones behind it wait until [`Talk::close_question`] (so
+    /// the question is read at once, not after seconds of reply in which no answer is taken), and no words of the engine's
+    /// own are said.
+    pub(super) fn open_question(&mut self, now: Instant, out: &mut Vec<Act>) {
         self.question = true;
+        self.take_back_unheard(out);
+        self.go_on(now, out);
     }
 
-    /// A line of the question on screen. It queues behind the sentences already handed over.
+    /// A line of the question on screen. It queues behind the sentence being heard.
     pub(super) fn ask_say(&mut self, line: &str, now: Instant, out: &mut Vec<Act>) {
         let line = Line {
             text: line.to_owned(),

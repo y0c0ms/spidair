@@ -10,8 +10,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{App, Reply};
+use crate::boot::glyph::GlyphTier;
 use crate::commands::shell_line;
 use crate::component::Component;
+use crate::dialog::ApprovalPaint;
 use crate::dialog::Dialog;
 use crate::editor::Editor;
 use crate::panel::side::live_browser::LiveBrowser;
@@ -103,7 +105,8 @@ impl App {
         self.dirty = false;
         let (area, width) = (frame.area(), frame.area().width);
         self.sync_prompt_frame(area);
-        let (side, main_width) = self.layout_columns(width);
+        let popup = self.popup_shown(area);
+        let (side, main_width) = self.layout_columns(width, popup);
         let mut left = area.height;
         let mut take = |want: u16| {
             let got = want.min(left);
@@ -114,7 +117,7 @@ impl App {
         // the transcript gets the rest.
         let prompt_width = self.prompt_width(width);
         let input_rows = take(match self.dialogs.front_mut() {
-            Some((dialog, _)) if !dialog.uses_editor() => dialog.height(width),
+            Some((dialog, _)) if !dialog.uses_editor() && !popup => dialog.height(width),
             _ => self.editor.height(prompt_width),
         });
         // The command list stays out of the way of a dialog. One of the two at most: a `/name` and an `@` token are not
@@ -202,7 +205,13 @@ impl App {
         self.input_area = input;
         let now = self.paint_now();
         let held = self.typing_held_until(now).is_some();
-        let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme, held);
+        // Under the popup (see `paint_popup`) the prompt stays, without its caret.
+        let cursor = if popup {
+            self.editor.render(input, buf, theme);
+            None
+        } else {
+            Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme, held)
+        };
         let round = self.round_button_shown(width);
         // With voice on, the sign of hold to speak covers the panel's status line and has a row of its own over it.
         let signed = u16::from(self.voice.strip.is_on() && self.voice.hold.shows()).min(voice_panel.height);
@@ -224,6 +233,9 @@ impl App {
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
         self.paint_speed_picker(voice_panel, buf);
+        if popup {
+            self.paint_popup(area, buf, held);
+        }
         let theme = &self.theme;
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's
         // commit box) goes over everything the same way, and only while the column is on screen.
@@ -238,13 +250,13 @@ impl App {
         let cx = self.render_ctx(theme);
         let boxed = Self::paint_side_box(&mut self.side, side_column, area, buf, &cx);
         // The front approval is in front only when its dialog was drawn uncovered (an overlay or a side box is over it).
-        self.sync_front(input.height > 0 && !(overlay_open || boxed), now);
+        self.sync_front((popup || input.height > 0) && !(overlay_open || boxed), now);
         // The prompt's cursor is only drawn while the prompt has the keys: a caret blinking in a box that types
         // nothing is the clearest sign of where the next key does *not* go (see `sync_prompt_frame`).
         // While the find bar is open, the caret is in its query field, not in the prompt.
         let keys_elsewhere = find_cursor.is_none() && self.side.focused();
         let cursor = find_cursor.or(cursor);
-        Self::place_cursor(frame, cursor, area, overlay_open || boxed || keys_elsewhere);
+        Self::place_cursor(frame, cursor, area, popup || overlay_open || boxed || keys_elsewhere);
         self.hide_side_images_unless_shown();
     }
 
@@ -255,11 +267,11 @@ impl App {
     /// body over once the operator expanded it (see [`SidePanel::takes_over`]); below `RAIL_MIN_WIDTH` nothing else
     /// does. A centred overlay takes the whole width: the rail steps aside while one is open, so the panel is centred on
     /// the screen and never squeezed by the column behind.
-    fn layout_columns(&mut self, width: u16) -> (Option<u16>, u16) {
+    fn layout_columns(&mut self, width: u16, popup: bool) -> (Option<u16>, u16) {
         self.sync_narrow(width);
         let takeover = self.side.takes_over();
         let fits = width >= RAIL_MIN_WIDTH || takeover;
-        let side = (fits && self.side_wanted() && !self.overlay_open()).then(|| {
+        let side = (fits && self.side_wanted() && !self.overlay_open() && !popup).then(|| {
             if takeover {
                 width
             } else {
@@ -366,6 +378,25 @@ impl App {
     fn place_cursor(frame: &mut Frame<'_>, cursor: Option<Position>, area: Rect, hidden: bool) {
         if let Some(pos) = cursor.filter(|&p| area.contains(p)).filter(|_| !hidden) {
             frame.set_cursor_position(pos);
+        }
+    }
+
+    /// Whether the front question is asked as a popup on a screen of `area` (an approval while voice is on).
+    fn popup_shown(&self, area: Rect) -> bool {
+        matches!(self.dialogs.front(), Some((Dialog::Approval(question), _)) if question.pops_up(area))
+    }
+
+    /// Paints the front question's popup over the screen.
+    fn paint_popup(&mut self, area: Rect, buf: &mut Buffer, held: bool) {
+        let theme = &self.theme;
+        let paint = ApprovalPaint {
+            theme,
+            surface: crate::overlay::surface(&|key: &str| std::env::var(key).ok(), theme.light),
+            ascii: self.glyph_tier == GlyphTier::Ascii,
+            held,
+        };
+        if let Some((Dialog::Approval(question), _)) = self.dialogs.front_mut() {
+            question.render_popup(area, buf, &paint);
         }
     }
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::dialog::ApprovalDialog;
 use spidair_approve::{Answer, AskBridge, AskRequest};
 use spidair_types::BoxFuture;
 use tokio::sync::mpsc::UnboundedSender;
@@ -128,6 +129,13 @@ impl App {
             (Some(id), Some((was, _))) if was == id => {}
             (Some(id), _) => self.front_approval = Some((id, now)),
             (None, _) => self.front_approval = None,
+        }
+    }
+
+    /// Applies the voice's news to the approval in front, the only one voice asks.
+    pub(super) fn approval_voice(&mut self, news: impl FnOnce(&mut ApprovalDialog)) {
+        if let Some((Dialog::Approval(dialog), _)) = self.dialogs.front_mut() {
+            news(dialog);
         }
     }
 
@@ -910,8 +918,12 @@ mod tests {
         app.handle_ui(UiRequest::Voice(crate::voice::strip::SpeechEvent::Power(true)), now);
         app.handle_ui(UiRequest::SetWorking(None), now);
         let shown = screen(&mut app);
-        assert!(shown.contains("Or say"), "{shown}");
-        pending.abort();
+        assert!(shown.contains("Voice approval"), "a popup over the chat: {shown}");
+        // the popup is in the middle, and its button is a click
+        let later = now + Duration::from_secs(1);
+        let accept = at(&mut app, "Accept a");
+        click(&mut app, accept, later);
+        assert_eq!(pending.await.expect("the ask ends"), Answer::AllowOnce);
     }
 
     /// Answers the approval on screen "Allow once", by its key or by a click.

@@ -316,6 +316,21 @@ struct State {
     spoken: String,
 }
 
+/// What the question made of the last utterance, for the screen and the log: why it was taken, or why it was not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeardAs {
+    /// The first accept of a destructive question.
+    FirstAccept,
+    /// It began before listening opened (the reply, the question or a read-back still played).
+    NotListening,
+    /// It repeated the words just said: taken for their echo.
+    Echo,
+    /// None of the answer words.
+    NotAnAnswer,
+    /// The server's confidence was low, or it began over the agent's speech.
+    Unclear,
+}
+
 /// One question's state. The first event that decides it wins; every later event is ignored.
 #[derive(Debug)]
 pub struct Question {
@@ -380,6 +395,20 @@ impl Question {
     #[must_use]
     pub fn is_decided(&self) -> bool {
         self.state().phase == Phase::Decided
+    }
+
+    /// Why [`Self::utterance`] ignored `heard`: it began before listening, it is no answer word, or it is the echo of the
+    /// words just said. Only meaningful right after a [`Step::Ignored`], which changes nothing.
+    #[must_use]
+    pub fn why_ignored(&self, heard: &Heard) -> HeardAs {
+        let state = self.state();
+        if state.phase != Phase::Listening || heard.opened_ms < state.listen_from {
+            HeardAs::NotListening
+        } else if judge(&self.set, &heard.text) == Verdict::Ignored {
+            HeardAs::NotAnAnswer
+        } else {
+            HeardAs::Echo
+        }
     }
 
     /// One utterance, judged (VM-71, VM-72, VM-73 to VM-78, VM-82). Nothing is heard while the question is read or in the

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use spidair_approve::voice::{LogSink, VoiceLog, VoiceOutcome};
+use spidair_approve::voice::{HeardAs, LogSink, VoiceLog, VoiceOutcome};
 
 /// The log line of one voice answer: `voice <rule> call <hash>: <outcome> (at <ms> ms)`.
 #[must_use]
@@ -21,6 +21,11 @@ pub fn line(log: &VoiceLog) -> String {
         VoiceOutcome::ReAsk => "re-ask",
         VoiceOutcome::Confirm => "accept, asked again",
         VoiceOutcome::Timeout => "timeout",
+        VoiceOutcome::NotTaken(HeardAs::NotListening) => "not taken, said before listening",
+        VoiceOutcome::NotTaken(HeardAs::Echo) => "not taken, echo of the question",
+        VoiceOutcome::NotTaken(HeardAs::NotAnAnswer) => "not taken, no answer word",
+        VoiceOutcome::NotTaken(HeardAs::Unclear) => "not taken, not clear",
+        VoiceOutcome::NotTaken(HeardAs::FirstAccept) => "not taken",
     };
     format!("voice {} call {short}: {outcome} (at {} ms)", log.rule, log.at_ms)
 }
