@@ -76,7 +76,7 @@ const FREE_HIDDEN_AFTER: Duration = Duration::from_mins(10);
 /// How often the open file is checked for a change (live reload).
 const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The key line in highlight mode with nothing selected.
-const HINT_HIGHLIGHT: &str = "drag over lines, or V and j/k · then a ask · n note · y copy · s scroll";
+const HINT_HIGHLIGHT: &str = "drag over lines, or V and j/k · then a ask · n note · y copy · d delete · s scroll";
 /// The key line at the foot of the body.
 const HINT: &str = "j/k scroll · g page · +/- zoom · tab or click a mark · t text · o open · enter send page";
 /// The keys the `?` overlay lists.
@@ -223,6 +223,8 @@ pub struct PdfView {
     asked_lines: BTreeSet<usize>,
     /// The highlights of the open file, also kept in its sidecar.
     highlights: Vec<Highlight>,
+    /// The highlights the operator removed with the last change: `u` brings them back.
+    erased: Vec<Highlight>,
     /// The line the highlight cursor is on, on `cursor_page`.
     cursor: usize,
     cursor_page: usize,
@@ -338,6 +340,7 @@ impl PdfView {
             pick_drag: None,
             asked_lines: BTreeSet::new(),
             highlights: Vec::new(),
+            erased: Vec::new(),
             cursor: 0,
             cursor_page: 0,
             anchor: None,
@@ -457,6 +460,7 @@ impl PdfView {
         self.error.clone_from(&self.notes_error);
         let notes = notes.unwrap_or_default();
         self.highlights.clone_from(&notes.highlights);
+        self.erased.clear();
         self.synced.highlights.clone_from(&notes.highlights);
         self.noted = Some(notes);
         self.texts.forget_asked();
@@ -1207,6 +1211,27 @@ impl PdfView {
         self.save_notes();
     }
 
+    /// Delete (`d`): the highlights that hold a selected line go.
+    fn act_remove(&mut self) {
+        let Some((page, lines)) = self.selection() else {
+            return self.no_selection();
+        };
+        self.remove_highlights(|h| h.page == page && h.lines.iter().any(|line| lines.contains(line)));
+        self.anchor = None;
+        self.picked = None;
+    }
+
+    /// Removes the highlights `gone` accepts and keeps them for `u`.
+    fn remove_highlights(&mut self, gone: impl Fn(&Highlight) -> bool) {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.highlights).into_iter().partition(gone);
+        self.highlights = kept;
+        if !removed.is_empty() {
+            self.live_rev += 1;
+            self.save_notes();
+            self.erased = removed;
+        }
+    }
+
     /// Copy (`y`): the selected passage's text goes to the clipboard.
     fn act_copy(&mut self) {
         let Some(h) = self.selected_highlight() else {
@@ -1281,7 +1306,7 @@ impl PdfView {
     fn highlight_hint(&self) -> String {
         match self.selection() {
             Some((page, lines)) => format!(
-                "{} · a ask · n note · y copy · V clear",
+                "{} · a ask · n note · y copy · d delete · V clear",
                 highlight::lines_ref(page, &lines)
             ),
             None => HINT_HIGHLIGHT.to_owned(),
@@ -1739,7 +1764,7 @@ impl SideView for PdfView {
     }
 
     fn shows_picture(&self) -> bool {
-        self.pictures.on_terminal()
+        self.pictures.on_terminal() || self.overlay.on_terminal()
     }
 
     fn take_full_repaint(&mut self) -> bool {
@@ -1867,6 +1892,7 @@ impl SideView for PdfView {
                 self.count.clear();
                 return self.on_char(c);
             }
+            KeyCode::Delete | KeyCode::Backspace if self.mode == Mode::Highlight => self.act_remove(),
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::PageDown => self.scroll_rows(page_rows),
@@ -2073,6 +2099,7 @@ impl PdfView {
             'a' if self.mode == Mode::Highlight => self.act_ask(),
             'n' if self.mode == Mode::Highlight => self.act_note(),
             'y' if self.mode == Mode::Highlight => self.act_copy(),
+            'd' if self.mode == Mode::Highlight => self.act_remove(),
             'G' => self.goto = Some(self.pages.len().saturating_sub(1)),
             't' => self.page_text(),
             'o' => self.open_system(),
@@ -2443,6 +2470,34 @@ mod highlight_tests {
     }
 
     #[test]
+    fn d_removes_the_highlights_of_the_selected_lines_and_u_brings_them_back() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut view = highlighting(dir.path(), &["alpha", "beta", "gamma"]);
+        // A note on the first line and one on the second: only the selected line's goes.
+        assert!(view.on_key(typed('V')) && view.on_key(typed('n')));
+        assert!(view.on_key(typed('j')) && view.on_key(typed('V')) && view.on_key(typed('n')));
+        let first = view.highlights[0].clone();
+        let second = view.highlights[1].clone();
+        assert!(view.on_key(typed('V')));
+        let drawn = view.live_rev;
+        assert!(view.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)));
+        assert_eq!(view.highlights, std::slice::from_ref(&first));
+        assert!(view.live_rev > drawn, "the sheet is drawn again");
+        let pdf = dir.path().join("thesis.pdf");
+        assert_eq!(
+            highlight::load(&pdf).expect("the sidecar").highlights,
+            std::slice::from_ref(&first)
+        );
+        let drawn = view.live_rev;
+        assert!(view.on_key(typed('u')));
+        assert!(view.live_rev > drawn, "and again with it back");
+        assert_eq!(view.highlights, [first, second]);
+        assert_eq!(highlight::load(&pdf).expect("the sidecar").highlights, view.highlights);
+        assert!(view.on_key(typed('V')) && view.on_key(typed('d')));
+        assert_eq!(view.highlights.len(), 1, "`d` is the same key");
+    }
+
+    #[test]
     fn a_page_reply_reanchors_the_highlights_of_that_page_by_their_quote() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let mut view = highlighting(dir.path(), &["Intro"]);
@@ -2630,6 +2685,37 @@ mod coverage_tests {
             "a page at another zoom shows the picture it has until the new one is there: {:?}",
             rows[1]
         );
+    }
+
+    // The sheet with the marks goes up in the first frame, the page's picture when it is decoded. A frame with a sheet
+    // alone said it had no picture, and a debug build stopped on it (live test, 2 January 2027).
+    #[test]
+    fn a_mark_sheet_without_its_page_is_a_picture_on_the_terminal() {
+        let caps = Caps {
+            kitty: true,
+            sixel: false,
+            color: true,
+            truecolor: true,
+        };
+        let mut view = PdfView::new();
+        view.set_image_caps(ImageMode::On, caps);
+        view.open_test_document(Path::new("/t/thesis.pdf"), 1, b"no picture yet".to_vec());
+        view.marks.add(Annot {
+            id: "spidair-1".into(),
+            page: 0,
+            color: [221, 51, 51],
+            width: 4.0,
+            filled: true,
+            shape: spidair_pdf::annot::Shape::Rect {
+                rect: [50.0, 20.0, 400.0, 200.0],
+            },
+        });
+        paint(&mut view, 40, 12);
+        let written = String::from_utf8_lossy(&view.take_kitty_write().unwrap_or_default()).into_owned();
+        assert!(written.contains("a=p,"), "the sheet is placed: {written:?}");
+        assert!(view.shows_picture());
+        view.hide_images();
+        assert!(!view.shows_picture());
     }
 
     #[test]

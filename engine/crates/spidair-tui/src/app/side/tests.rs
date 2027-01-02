@@ -636,6 +636,20 @@ fn ctrl_wheel_zooms_the_diagram_only_while_the_column_has_the_keys() {
     );
 }
 
+// Ghostty sends three wheel events for one notch: the Canvas zoom jumped three levels (live test, 2 January 2027).
+#[test]
+fn one_wheel_notch_of_several_events_zooms_one_step() {
+    let mut app = zoom_app(true);
+    let up = Event::Mouse(ctrl_wheel(&app, MouseEventKind::ScrollUp));
+    let start = Instant::now();
+    for _ in 0..3 {
+        let _ = app.handle_terminal(up.clone(), start);
+    }
+    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    let _ = app.handle_terminal(up, start + Duration::from_millis(100));
+    assert_eq!(diagrams_meta(&app), "1/1 · 150%", "the next notch is a step of its own");
+}
+
 #[test]
 fn the_zoom_keys_do_nothing_with_the_prompt_focused() {
     let mut app = zoom_app(false);

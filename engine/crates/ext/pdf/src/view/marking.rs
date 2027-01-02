@@ -54,7 +54,11 @@ pub(super) enum Drag {
         now: Annot,
     },
     /// Erases the marks it touches: their names.
-    Erase { gone: Vec<String> },
+    Erase {
+        gone: Vec<String>,
+        /// The highlighted lines touched, each with its page.
+        lines: Vec<(usize, usize)>,
+    },
 }
 
 /// Text being typed on the page.
@@ -96,7 +100,7 @@ impl PdfView {
     fn hidden_marks(&self) -> Vec<&str> {
         match (&self.drag, &self.typing) {
             (Some(Drag::Edit { before, .. }), _) => vec![&before.id],
-            (Some(Drag::Erase { gone }), _) => gone.iter().map(String::as_str).collect(),
+            (Some(Drag::Erase { gone, .. }), _) => gone.iter().map(String::as_str).collect(),
             (_, Some(typing)) => vec![&typing.mark.id],
             _ => Vec::new(),
         }
@@ -359,7 +363,10 @@ impl PdfView {
             }
             Mode::Erase => {
                 self.marks.select(None);
-                self.drag = Some(Drag::Erase { gone: Vec::new() });
+                self.drag = Some(Drag::Erase {
+                    gone: Vec::new(),
+                    lines: Vec::new(),
+                });
                 self.erase_at(page, at);
             }
             Mode::Scroll => return self.press_on_mark(page, at),
@@ -449,7 +456,16 @@ impl PdfView {
             Drag::Pen { mark, points, straight } => self.marks.add(pen_mark(&mark, &points, straight)),
             Drag::Shape { page, from, to, now } => return self.place_shape(page, (from, to), now),
             Drag::Edit { now, .. } => self.marks.replace(now),
-            Drag::Erase { gone } => self.marks.delete(&gone),
+            Drag::Erase { gone, lines } => {
+                self.marks.delete(&gone);
+                self.save_notes();
+                self.remove_highlights(|h| {
+                    lines
+                        .iter()
+                        .any(|&(page, line)| h.page == page && h.lines.contains(&line))
+                });
+                return true;
+            }
         }
         self.save_notes();
         true
@@ -509,9 +525,16 @@ impl PdfView {
     /// The eraser is at `at`: the marks it touches go when the button is released.
     fn erase_at(&mut self, page: usize, at: [f32; 2]) {
         let reach = 1.5 * self.reach(page);
-        if let Some(Drag::Erase { gone }) = self.drag.as_mut() {
+        if let Some(Drag::Erase { gone, lines }) = self.drag.as_mut() {
             let touched = self.marks.on_page(page).filter(|m| m.hit(at, reach));
             let new: Vec<String> = touched.map(|m| m.id.clone()).filter(|id| !gone.contains(id)).collect();
+            // A mark lies over the text: the highlight under it stays.
+            if new.is_empty() {
+                let [x, y] = at;
+                let inside = |b: &[f32; 4]| (b[0]..=b[2]).contains(&x) && (b[1]..=b[3]).contains(&y);
+                let boxes = self.boxes.get(&page).into_iter().flatten().enumerate();
+                lines.extend(boxes.filter(|(_, b)| inside(b)).map(|(line, _)| (page, line)));
+            }
             gone.extend(new);
         }
     }
@@ -692,6 +715,13 @@ impl PdfView {
 
     /// `u` and `U`: takes the last change back, or makes it again.
     pub(super) fn undo(&mut self, back: bool) {
+        if back && !self.erased.is_empty() {
+            let back_again = std::mem::take(&mut self.erased);
+            self.highlights.extend(back_again);
+            self.live_rev += 1;
+            self.save_notes();
+            return;
+        }
         let done = if back { self.marks.undo() } else { self.marks.redo() };
         if !done {
             self.notice = Some(if back { "nothing to undo" } else { "nothing to redo" }.into());

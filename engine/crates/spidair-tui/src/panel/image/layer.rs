@@ -136,6 +136,12 @@ impl Layer {
         }
     }
 
+    /// Whether a tile's picture is on the terminal.
+    #[must_use]
+    pub fn on_terminal(&self) -> bool {
+        self.sent.values().any(|sent| sent.id.is_some())
+    }
+
     /// Takes every tile off the terminal; the next [`Layer::show`] sends them again.
     pub fn hide(&mut self) {
         for id in std::mem::take(&mut self.sent).into_values().filter_map(|sent| sent.id) {
@@ -237,6 +243,17 @@ mod tests {
         let (up, down) = layer.take_writes();
         assert_eq!(text(&up).matches("a=p").count(), 1);
         assert_eq!(text(&down).matches("d=i").count(), 2, "the two other pieces go");
+    }
+
+    #[test]
+    fn a_picture_is_on_the_terminal_from_its_sending_until_the_layer_is_hidden() {
+        let mut layer = Layer::default();
+        layer.show(&[tile(0, 1, (10, 5))], CLIP, &[], CELL, |_| None);
+        assert!(!layer.on_terminal(), "an empty tile has no picture");
+        layer.show(&[tile(0, 2, (10, 5))], CLIP, &[], CELL, red);
+        assert!(layer.on_terminal());
+        layer.hide();
+        assert!(!layer.on_terminal());
     }
 
     #[test]

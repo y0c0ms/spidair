@@ -4,6 +4,8 @@
 //! The keys are the same for all of them, while the Canvas tab has the keys: `ctrl+=`/`ctrl++`/`+` zoom in, `ctrl+-`/`-`
 //! zoom out, `ctrl+0` resets to 100 %. Ctrl+wheel up and down zoom the same way. See [`ZoomChange`].
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 /// The zoom levels in percent, smallest first. 100 is the level a new item starts at.
@@ -80,9 +82,45 @@ pub fn from_wheel(ev: MouseEvent) -> Option<ZoomChange> {
     }
 }
 
+/// A terminal may send several events for one wheel notch (Ghostty sends three, together): events closer than this are
+/// one notch.
+const NOTCH: Duration = Duration::from_millis(30);
+
+/// The last Ctrl+wheel event, so that one notch zooms one step.
+#[derive(Debug, Default)]
+pub struct CtrlWheelNotch {
+    last: Option<(MouseEventKind, Instant)>,
+}
+
+impl CtrlWheelNotch {
+    /// Whether `ev` at `now` belongs to the notch of the Ctrl+wheel event before it.
+    pub fn repeats(&mut self, ev: MouseEvent, now: Instant) -> bool {
+        if from_wheel(ev).is_none() {
+            return false;
+        }
+        let last = self.last.replace((ev.kind, now));
+        last.is_some_and(|(kind, at)| kind == ev.kind && now.saturating_duration_since(at) < NOTCH)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_a_whole_notch_time_later_is_a_notch_of_its_own() {
+        let up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        let mut notch = CtrlWheelNotch::default();
+        let start = Instant::now();
+        assert!(!notch.repeats(up, start));
+        assert!(notch.repeats(up, start + Duration::from_millis(29)));
+        assert!(!notch.repeats(up, start + Duration::from_millis(29) + NOTCH));
+    }
 
     #[test]
     fn steps_move_one_level_at_a_time_and_stop_at_the_ends() {

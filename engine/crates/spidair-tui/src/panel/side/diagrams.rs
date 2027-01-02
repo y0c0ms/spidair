@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -38,6 +39,7 @@ use spidair_types::ImageContent;
 use super::{Badge, DIVIDER_COLS, RenderCtx, SideView, ViewIcon};
 use crate::keys::{self, PanelAction, PanelContext};
 use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan, open_in_system_viewer, write_temp_file};
+use crate::panel::motion;
 use crate::panel::viewer::{self, DiagramId, Viewer, ViewerConfig};
 use crate::panel::wheel::Wheel;
 use crate::panel::zoom::{self, ZoomChange};
@@ -380,6 +382,12 @@ impl DiagramsView {
         }
     }
 
+    /// Whether the shown image's picture is still being made. Nothing wakes the screen when it is ready.
+    fn picture_pending(&self) -> bool {
+        let current = self.current.and_then(|i| self.entries.get(i));
+        matches!(current, Some(Entry::Image(image)) if image.view.pending())
+    }
+
     /// The position of `shown` in `entries`.
     fn position(&self, shown: Shown) -> Option<usize> {
         self.entries.iter().position(|e| e.shown() == shown)
@@ -558,6 +566,14 @@ impl SideView for DiagramsView {
 
     fn shows_documents(&self) -> bool {
         true
+    }
+
+    fn tick_shown(&mut self, _now: Instant, shown: bool) -> bool {
+        shown && self.picture_pending()
+    }
+
+    fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
+        (shown && self.picture_pending()).then(|| now + Duration::from_millis(motion::FRAME_MS))
     }
 
     fn accepts(&self, path: &Path) -> bool {
@@ -1321,6 +1337,43 @@ mod tests {
             assert_eq!(opened.extension().and_then(|e| e.to_str()), Some(extension));
             std::fs::remove_file(&opened).expect("cleanup");
         }
+    }
+
+    // The picture is decoded off the screen's thread and nothing wakes the screen for it: without frames of its own an
+    // opened image stayed blank until a key was pressed (live test, 2 January 2027).
+    #[test]
+    fn a_shown_image_asks_for_frames_until_its_picture_is_taken() {
+        let mut p = panel();
+        view(&mut p).set_images(
+            ImageMode::Auto,
+            Caps {
+                kitty: true,
+                sixel: false,
+                color: true,
+                truecolor: true,
+            },
+        );
+        view(&mut p).show_image(&png_image(8));
+        let start = Instant::now();
+        draw_buf(&mut p, 200);
+        assert_eq!(
+            view(&mut p).deadline_shown(start, true),
+            Some(start + Duration::from_millis(motion::FRAME_MS)),
+            "the next frame"
+        );
+        assert_eq!(
+            view(&mut p).deadline_shown(start, false),
+            None,
+            "a hidden tab asks for none"
+        );
+        assert!(!view(&mut p).tick_shown(start, false));
+        while view(&mut p).tick_shown(Instant::now(), true) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the picture arrives");
+            thread::sleep(Duration::from_millis(2));
+            draw_buf(&mut p, 200);
+        }
+        assert_eq!(view(&mut p).deadline_shown(start, true), None);
+        assert!(view(&mut p).shows_picture(), "the picture is on the terminal");
     }
 
     #[test]

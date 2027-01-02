@@ -207,6 +207,7 @@ pub struct App {
     voice: voice::VoiceUi,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
+    ctrl_wheel: crate::panel::zoom::CtrlWheelNotch,
     running: bool,
     working: Option<String>,
     toggles: Toggles,
@@ -344,6 +345,7 @@ impl App {
             usage_waiting: None,
             voice: voice::VoiceUi::default(),
             overlay_fade: overlay::OverlayFade::default(),
+            ctrl_wheel: crate::panel::zoom::CtrlWheelNotch::default(),
             running: false,
             working: None,
             toggles: Toggles {
@@ -842,6 +844,9 @@ impl App {
     /// wheel and its title's chips; otherwise a left click opens a diagram or starts a text selection, and the wheel
     /// scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
+        if self.ctrl_wheel.repeats(m, now) {
+            return None;
+        }
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.bar_grab = None;

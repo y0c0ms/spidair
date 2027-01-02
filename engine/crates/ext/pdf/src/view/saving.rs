@@ -37,6 +37,8 @@ impl PdfView {
     /// Writes what was changed here to the notes file of the open PDF (see [`notes_sync`]). One that does not read is not
     /// written over.
     pub(super) fn save_notes(&mut self) {
+        // What `u` brings back is the last change only.
+        self.erased.clear();
         let Some(path) = self.path.clone() else {
             return;
         };
