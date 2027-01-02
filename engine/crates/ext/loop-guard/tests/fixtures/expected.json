@@ -1,0 +1,4177 @@
+[
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"path\":\"src/parser.rs\"}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"path\":\"src/parser.rs\"}` has returned the same result 5 times in a row. The result will not change; try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"path\":\"src/parser.rs\"}` has returned the same result 6 times in a row. The result will not change; try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"path\":\"src/parser.rs\"}` has returned the same result 7 times in a row. The result will not change; try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: stop. `read {\"path\":\"src/parser.rs\"}` has been refused as a repeat 8 times. Do not call it again. Stop now and end your reply with a report of the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: stop. `read {\"path\":\"src/parser.rs\"}` has been refused as a repeat 8 times. Do not call it again. Stop now and end your reply with a report of the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: stop. `read {\"path\":\"src/parser.rs\"}` has been refused as a repeat 9 times. Do not call it again. Stop now and end your reply with a report of the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: stop. `read {\"path\":\"src/parser.rs\"}` has been refused as a repeat 10 times. Do not call it again. Stop now and end your reply with a report of the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: stop. `read {\"path\":\"src/parser.rs\"}` has been refused as a repeat 10 times. Do not call it again. Stop now and end your reply with a report of the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"path\":\"a.rs\"}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: Your changes did not change the result of `read {\"path\":\"c.rs\"}` (3 times). The fix is not reaching the cause: re-read the error, check that you edit the right file, or ask for help.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `grep {\"pattern\":\"foo(\"}` failed the same way 3 times (regex parse error: unclosed group). Change the arguments or the approach, or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `grep {\"pattern\":\"foo(\"}` has failed the same way 5 times. Change the arguments or the approach, or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"path\":\"\"}` was issued 2 times in a row with empty or broken arguments. Fix the arguments before calling it again.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"path\":\"\"}` was issued 3 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"path\":\"\"}` was issued 4 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: you polled `bash {\"command\":\"sleep 2\"}` 30 times and the output did not change for about 2 min. Check the job is alive (pq status, the log mtime, the process) instead of waiting.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: your last 3 replies say the same thing: \"I will check the config next.\". Say what is different now and act on it, or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. Your last 5 replies said the same thing and no progress followed. Say what is different now and act on it, or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: your last calls repeat a cycle of 2 calls 3 times with no change between the repeats: read {\"path\":\"a.txt\"} -> read {\"path\":\"b.txt\"}. Try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. This call is part of a cycle of 2 calls that has repeated 5 times. Try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. This call is part of a cycle of 2 calls that has repeated 5 times. Try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. This call is part of a cycle of 2 calls that has repeated 6 times. Try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "abort"
+      }
+    ]
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: your reply repeats itself: \"The same check keeps failing on the parser output.\"; stop, state what you know, and take one concrete next step or report the blocker.",
+        "trigger_turn": true
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "abort"
+      }
+    ]
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: your reply repeats itself: \"Retrying the identical parser check returns the same output.\"; stop, state what you know, and take one concrete next step or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "abort"
+      }
+    ]
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: your reply repeats itself: \"Another rerun of the very same parser check fails again.\"; stop, state what you know, and take one concrete next step or report the blocker.",
+        "trigger_turn": true
+      }
+    ]
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"offset\":1,\"path\":\"k.rs\"}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 2 times in a row with empty or broken arguments. Fix the arguments before calling it again.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `ls {\"path\":\"xxxxxxxx\"}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 3 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 3 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 4 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `ls {\"path\":\"xxxxxxxx\"}` has returned the same result 5 times in a row. The result will not change; try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 5 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 5 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 6 times in a row with empty or broken arguments. Fix the arguments before calling it again."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `read {\"limit\":null,\"offset\":null,\"path\":\"xxxxxxxx\"}` was issued 2 times in a row with empty or broken arguments. Fix the arguments before calling it again.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `bash {\"command\":\"xxxxxxxx\",\"timeout\":30}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. `bash {\"command\":\"xxxxxxxx\",\"timeout\":30}` has returned the same result 5 times in a row. The result will not change; try a different approach or report the blocker."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [
+      {
+        "block": true,
+        "reason": "Loop guard: blocked. Your changes did not change the result of `bash {\"command\":\"xxxxxxxx\",\"timeout\":30}` (6 times). The fix is not reaching the cause: re-read the error, check that you edit the right file, or ask for help."
+      }
+    ],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_call",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "tool_result",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_message",
+        "text": "Loop guard: `bash {\"command\":\"xxxxxxxx\",\"timeout\":400}` has returned the same result 3 times in a row. The result will not change; try a different approach or report the blocker.",
+        "trigger_turn": false
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "input",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "turn_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  }
+]
