@@ -1,0 +1,17 @@
+# Weekly dependency updates of spidair (engine/tools/dep-update; docs/engine/design/dep-updates.md). Runs as the user on
+# node00main. Builds wait for the thesis measurement (measure-quiet.lock) and then run on the build node while the
+# operator is on the machine, else here under build.lock (~/works/locks/CI-RULE.md). Nothing is merged except through
+# merge-lead's gate. Its log: ~/works/dep-update/runs/<stamp>/run.log; the last summary: ~/works/dep-update/last-run.txt.
+[Unit]
+Description=spidair dependency updates (dep-update run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/bin/dep-update run
+# a run waits for a measurement and for the build node: it may take the night and the next morning
+TimeoutStartSec=14h
