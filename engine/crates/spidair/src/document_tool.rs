@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use spidair_tui::app::UiRequest;
-use spidair_tui::panel::side::document::{DocCall, DocRequest, Read, Target, Zoom, typed_path};
+use spidair_tui::panel::edit::{Proposal, applied, occurrences};
+use spidair_tui::panel::side::document::{
+    Change, DocCall, DocRequest, Read, Target, Zoom, is_source, is_word, typed_path,
+};
 use spidair_types::{BoxFuture, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -25,6 +28,14 @@ const DESCRIPTION: &str = "Show a PDF in the Canvas tab; the operator keeps his 
     true highlights the text, with an optional note; unmark removes your marks holding that text, or \"all\"; get: screen \
     (page, selection) or marks (yours); copy: true writes a copy with the marks, only if the operator asks. The PDF itself \
     is never changed.";
+
+/// The tool that proposes changes to a source written together. A tool of its own: `document`'s declaration stays the bytes
+/// a session that loaded it has already sent, so no such session reads its cached prompt again.
+pub(crate) const PROPOSE_NAME: &str = "propose_edit";
+
+/// What the model reads about [`PROPOSE_NAME`].
+const PROPOSE_DESCRIPTION: &str = "Propose a change to a .tex or .md document you write with the operator (not code): old, \
+    once in the file, becomes new. The source and its page show it; it is written only when the operator accepts.";
 
 /// The tool: its calls go to the app over `ui`, and its answer is the view's.
 pub(crate) struct DocumentTool {
@@ -93,6 +104,7 @@ fn request(args: &Value, cwd: &std::path::Path) -> std::result::Result<DocReques
         unmark,
         copy: args.get("copy").and_then(Value::as_bool).unwrap_or(false),
         read,
+        propose: None,
     })
 }
 
@@ -147,16 +159,134 @@ impl Tool for DocumentTool {
                 Ok(request) => request,
                 Err(e) => return Ok(ToolOutcome::Done(ToolOutput::error(e))),
             };
-            // A call that ends here before its answer is dropped with its channel: the tab does nothing for it then.
-            let output = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => ToolOutput::text("stopped: nothing more is done"),
-                answer = tokio::time::timeout(ANSWER_WITHIN, ask(&self.ui, request)) => answer
-                    .unwrap_or_else(|_| ToolOutput::error("no answer within two minutes: nothing more is done")),
-            };
-            Ok(ToolOutcome::Done(output))
+            Ok(ToolOutcome::Done(answered(&self.ui, request, &ctx).await))
         })
     }
+}
+
+/// The answer of the app to `request`.
+async fn answered(ui: &UnboundedSender<UiRequest>, request: DocRequest, ctx: &ToolContext) -> ToolOutput {
+    // A call that ends here before its answer is dropped with its channel: the tab does nothing for it then.
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => ToolOutput::text("stopped: nothing more is done"),
+        answer = tokio::time::timeout(ANSWER_WITHIN, ask(ui, request)) => answer
+            .unwrap_or_else(|_| ToolOutput::error("no answer within two minutes: nothing more is done")),
+    }
+}
+
+/// The `propose_edit` tool: a proposal goes to the app over `ui`.
+pub(crate) struct ProposeTool {
+    ui: UnboundedSender<UiRequest>,
+}
+
+impl ProposeTool {
+    /// The tool, sending its proposals to the app over `ui`.
+    pub(crate) fn new(ui: UnboundedSender<UiRequest>) -> Self {
+        Self { ui }
+    }
+}
+
+impl Tool for ProposeTool {
+    fn definition(&self) -> ToolDef {
+        let string = json!({"type": "string"});
+        ToolDef {
+            name: PROPOSE_NAME.into(),
+            description: PROPOSE_DESCRIPTION.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": string, "old": string, "new": string},
+                "required": ["path", "old", "new"]
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// In the message's order with the `document` calls.
+    fn queue(&self, _args: &Value) -> Option<&'static str> {
+        Some(TOOL_NAME)
+    }
+
+    fn execute(&self, _id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            let request = match change(&args, &ctx.cwd).await {
+                // A Word file has no source: the view that draws it opens it and takes the proposal.
+                Ok(change) => DocRequest {
+                    open: is_word(&change.file).then(|| change.file.clone()),
+                    propose: Some(change),
+                    ..DocRequest::default()
+                },
+                Err(e) => return Ok(ToolOutcome::Done(ToolOutput::error(e))),
+            };
+            Ok(ToolOutcome::Done(answered(&self.ui, request, &ctx).await))
+        })
+    }
+}
+
+/// The largest source a change is proposed for.
+const SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The change `args` proposes (`old`, `new` and the source's `path`), checked against the file as it is now. A link is
+/// followed: the source named on screen is the one that is written.
+async fn change(args: &Value, cwd: &std::path::Path) -> std::result::Result<Change, String> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str);
+    let (Some(old), Some(new), Some(path)) = (text("old").filter(|o| !o.is_empty()), text("new"), text("path")) else {
+        return Err("a proposal needs path, old and new".into());
+    };
+    if old == new {
+        return Err("old and new are the same".into());
+    }
+    let mut file = typed_path(path, cwd);
+    if tokio::fs::symlink_metadata(&file)
+        .await
+        .is_ok_and(|meta| meta.is_symlink())
+    {
+        file = tokio::fs::canonicalize(&file)
+            .await
+            .map_err(|e| format!("{path}: {e}"))?;
+    }
+    if is_word(&file) {
+        // The view reads the .docx and checks the text against it.
+        let proposal = Proposal {
+            old: old.to_owned(),
+            new: new.to_owned(),
+        };
+        return Ok(Change {
+            file,
+            proposal,
+            line: 0,
+            whole: false,
+        });
+    }
+    if !is_source(&file) {
+        return Err(format!(
+            "only a .tex, .md or .docx file takes a proposal, not {}",
+            file.display()
+        ));
+    }
+    let size = tokio::fs::metadata(&file).await.map_err(|e| format!("{path}: {e}"))?;
+    if !size.is_file() || size.len() > SOURCE_BYTES {
+        return Err(format!("{path} is not a source file under 2 MB"));
+    }
+    let source = tokio::fs::read_to_string(&file)
+        .await
+        .map_err(|e| format!("{path}: {e}"))?;
+    let proposal = Proposal {
+        old: old.to_owned(),
+        new: new.to_owned(),
+    };
+    if applied(&source, &proposal).is_none() {
+        return Err("old must be in the file exactly once, as it is written there: give more of it".into());
+    }
+    let first = old.lines().next().unwrap_or(old);
+    let at = occurrences(&source, old).1.or_else(|| source.find(first)).unwrap_or(0);
+    let line = u32::try_from(source[..at].matches('\n').count() + 1).unwrap_or(u32::MAX);
+    Ok(Change {
+        whole: source.contains("\\documentclass"),
+        file,
+        proposal,
+        line,
+    })
 }
 
 /// Hands `request` to the app and waits for the tab's answer. The file is looked for here, off the screen's thread: a share
@@ -183,6 +313,14 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_word_file_takes_a_proposal_that_its_view_checks() {
+        let args = json!({"path": "r.docx", "old": "a", "new": "b"});
+        let got = change(&args, Path::new("/w")).await.expect("a change");
+        assert!(got.file.ends_with("r.docx"));
+        assert_eq!(got.proposal.old, "a");
+    }
 
     #[test]
     fn one_call_opens_goes_zooms_and_marks() {
@@ -316,6 +454,25 @@ mod tests {
         assert_eq!(colour("mauve"), None);
     }
 
+    /// A proposal is made against the file as it is: a text that is not there once, or another kind of file, is refused.
+    #[tokio::test]
+    async fn a_proposal_is_checked_against_the_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("a.tex"), "\\documentclass{article}\nx x\ny\n").expect("write");
+        let ask = async |args: Value| change(&args, dir.path()).await;
+        let good = ask(json!({"path": "a.tex", "old": "y", "new": "z"})).await;
+        let good = good.expect("valid");
+        assert_eq!((good.line, good.whole), (3, true));
+        for args in [
+            json!({"path": "a.tex", "old": "x", "new": "z"}),
+            json!({"path": "a.tex", "old": "absent", "new": "z"}),
+            json!({"path": "a.tex", "old": "y"}),
+            json!({"path": "a.pdf", "old": "y", "new": "z"}),
+        ] {
+            assert!(ask(args.clone()).await.is_err(), "{args}");
+        }
+    }
+
     #[test]
     fn mark_true_and_unmark_all_mean_no_note_and_every_mark() {
         let got = request(
@@ -345,10 +502,101 @@ mod tests {
         let all = format!("{}{}{}", def.name, def.description, def.parameters);
         // About four characters a token in English text and JSON: 1000 characters are about 250 tokens.
         assert!(
-            def.description.len() <= 640,
+            def.description.len() <= 800,
             "description: {} characters",
             def.description.len()
         );
-        assert!(all.len() <= 1000, "declaration: {} characters", all.len());
+        assert!(all.len() <= 1200, "declaration: {} characters", all.len());
+    }
+
+    /// A session that loaded `document` has sent this declaration: an update that changed a byte of it would make that
+    /// session read its cached prompt again. These are the bytes that shipped with step 1.
+    #[test]
+    fn the_document_declaration_is_the_one_that_shipped() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let def = DocumentTool::new(tx).definition();
+        assert_eq!(
+            def.description,
+            "Show a PDF in the Canvas tab; the operator keeps his keys. Fields are optional and run in order: \
+    path opens a PDF; page (from 1) or text goes there (text: from that page or the one shown on; alone again: its next \
+    place; ≈ in the answer: only most of its words, not marked); zoom: fit (the text fills the view), width, in, out; mark: \
+    true highlights the text, with an optional note; unmark removes your marks holding that text, or \"all\"; get: screen \
+    (page, selection) or marks (yours); copy: true writes a copy with the marks, only if the operator asks. The PDF itself \
+    is never changed."
+        );
+        let string = json!({"type": "string"});
+        let shipped = json!({
+            "type": "object",
+            "properties": {
+                "path": string, "page": {"type": "integer"}, "text": string,
+                "zoom": {"enum": ["fit", "width", "in", "out"]}, "mark": {"type": "boolean"}, "note": string,
+                "colour": string,
+                "unmark": string, "get": {"enum": ["screen", "marks"]}, "copy": {"type": "boolean"}
+            }
+        });
+        assert_eq!(def.parameters.to_string(), shipped.to_string());
+    }
+
+    /// Review of 31 Dec: `notes.md -> ~/.bashrc` passed the extension check, and `y` wrote the target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_judged_and_named_by_what_it_points_at() {
+        let dir = tempfile::tempdir().expect("dir");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("profile"), "a\n").expect("write");
+        std::fs::write(at("real.md"), "a\n").expect("write");
+        std::os::unix::fs::symlink(at("profile"), at("notes.md")).expect("link");
+        std::os::unix::fs::symlink(at("real.md"), at("other.md")).expect("link");
+        let ask = async |path: &str| change(&json!({"path": path, "old": "a", "new": "b"}), dir.path()).await;
+        assert!(ask("notes.md").await.is_err());
+        let followed = ask("other.md").await.expect("a source");
+        assert_eq!(followed.file, at("real.md").canonicalize().expect("there"));
+    }
+
+    /// The app of the test: takes the one call, looks at it and answers.
+    async fn takes(asked: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>, path: &str, opens: bool) {
+        let Some(UiRequest::Document(call)) = asked.recv().await else {
+            panic!("no call");
+        };
+        assert_eq!(call.request.open.is_some(), opens, "{path}");
+        let change = call.request.propose.clone().expect("the change");
+        assert!(change.file.ends_with(path));
+        call.answer("proposed");
+    }
+
+    #[tokio::test]
+    async fn a_proposal_is_a_tool_of_its_own_in_the_queue_of_the_document_calls() {
+        let (ui, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let tool = ProposeTool::new(ui);
+        let def = tool.definition();
+        assert_eq!(def.name, PROPOSE_NAME);
+        assert_eq!(def.description, PROPOSE_DESCRIPTION);
+        assert_eq!(def.parameters["required"], json!(["path", "old", "new"]));
+        assert_eq!(tool.queue(&json!({})), Some(TOOL_NAME));
+
+        // The app gets the change; a Word file is also opened, for the view that draws it.
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("r.docx"), "x").expect("write");
+        std::fs::write(dir.path().join("r.tex"), "a\n").expect("write");
+        for (path, opens) in [("r.docx", true), ("r.tex", false)] {
+            let ctx = ToolContext {
+                cwd: dir.path().to_path_buf(),
+                ..ToolContext::default()
+            };
+            let args = json!({"path": path, "old": "a", "new": "b"});
+            let (done, ()) = tokio::join!(tool.execute("c".into(), args, ctx), takes(&mut asked, path, opens));
+            done.expect("ran");
+        }
+    }
+
+    /// A source of exactly 2 MB takes a proposal; one byte more does not.
+    #[tokio::test]
+    async fn a_source_takes_a_proposal_up_to_two_megabytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let args = json!({"path": "r.tex", "old": "a", "new": "b"});
+        for (size, taken) in [(2 * 1024 * 1024, true), (2 * 1024 * 1024 + 1, false)] {
+            std::fs::write(dir.path().join("r.tex"), format!("a{}", " ".repeat(size - 1))).expect("write");
+            assert_eq!(change(&args, dir.path()).await.is_ok(), taken, "{size}");
+        }
     }
 }

@@ -964,3 +964,93 @@ fn a_sentence_in_other_words_is_found_where_most_of_its_words_are() {
         "one word is not enough to guess"
     );
 }
+
+/// A proposal is looked for on the page by what its source prints, and the view goes to the newest one.
+#[test]
+fn the_view_goes_to_the_newest_proposal_of_a_source_beside_the_pdf() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper(dir.path());
+    let source = dir.path().join("paper.tex");
+    let change = |old: &str| (source.clone(), old.to_owned());
+    let stranger = (Path::new("/elsewhere/x.tex").to_path_buf(), "Results".to_owned());
+    view.show_proposed(&[stranger, change("\\par")]);
+    assert!(view.proposed.is_empty() && view.notice.is_none() && view.goto.is_none());
+
+    let seen = view.live_rev;
+    view.show_proposed(&[change("\\section{Results}")]);
+    assert_eq!(view.proposed, ["Results"]);
+    assert_eq!(view.goto, Some(1));
+    assert_ne!(view.live_rev, seen, "drawn again");
+    assert!(view.notice.as_deref().is_some_and(|said| said.starts_with("proposed:")));
+
+    // The same ones again move nothing.
+    let (seen, _) = (view.live_rev, view.goto.take());
+    view.show_proposed(&[change("\\section{Results}")]);
+    assert_eq!((view.live_rev, view.goto), (seen, None));
+
+    view.show_proposed(&[change("\\section{Results}"), change("Conclusion")]);
+    assert_eq!(view.goto, Some(2));
+    assert_ne!(view.live_rev, seen);
+
+    view.show_proposed(&[]);
+    assert!(view.proposed.is_empty() && view.notice.is_none());
+}
+
+#[test]
+fn a_proposed_text_is_where_it_stands_else_on_the_first_page_with_most_of_its_words() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper(dir.path());
+    let pages = |view: &mut PdfView, lines: [&str; 3]| {
+        for (page, line) in lines.iter().enumerate() {
+            view.set_test_lines(page, &[(line, [72.0, 72.0, 160.0, 84.0])]);
+        }
+        view.proposed_spot("power is slowly falling as it draws")
+            .map(|(page, ..)| page)
+    };
+    assert_eq!(
+        pages(&mut view, ["power draw falls", "x", "power draw falls slowly"]),
+        Some(2)
+    );
+    assert_eq!(
+        pages(&mut view, ["power draw falls slowly", "x", "power draw falls"]),
+        Some(0)
+    );
+    assert_eq!(pages(&mut view, ["x", "power draw falls", "power draw falls"]), Some(1));
+    assert_eq!(pages(&mut view, ["x", "y", "z"]), None);
+}
+
+#[test]
+fn latex_source_is_read_as_the_page_prints_it() {
+    let source = "\\section{Results} of \\emph{one} run % not this\n50\\% more~nodes\\,here\\\\ $x_2$ `q` #*\nlast\\";
+    assert_eq!(
+        super::agent::page_words(source),
+        "Results of one run 50% more nodeshere x2 q last"
+    );
+    assert_eq!(super::agent::page_words("\\textbf {a}\n\n\\noindent"), "a");
+}
+
+/// A click of `p` in the source goes to the page and place `SyncTeX` recorded; the proposals box their lines.
+#[test]
+fn a_source_line_is_gone_to_and_a_proposal_boxes_its_lines_on_its_page_only() {
+    use std::io::Write as _;
+
+    use spidair_tui::panel::side::SideView as _;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper(dir.path());
+    let pdf = dir.path().join("paper.pdf");
+    assert_eq!(view.open_document(), Some(pdf.as_path()));
+    let source = dir.path().join("paper.tex");
+    assert!(!view.show_source_line(&source, 1), "no SyncTeX file");
+    let file = std::fs::File::create(dir.path().join("paper.synctex.gz")).expect("create");
+    let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let records = format!("Input:1:{}\nUnit:65781.76\n{{3\nx1,7:72,200\n}}3\n", source.display());
+    gz.write_all(records.as_bytes()).expect("write");
+    gz.finish().expect("finish");
+    assert!(view.show_source_line(&source, 7));
+    assert_eq!(view.goto, Some(2));
+    assert!((view.goto_y - 190.0).abs() < 0.1, "{}", view.goto_y);
+
+    view.show_proposals(&[(source, "Conclusion".to_owned())]);
+    let boxed = |view: &PdfView, page| view.page_marks(page).len();
+    assert_eq!((boxed(&view, 0), boxed(&view, 1), boxed(&view, 2)), (0, 0, 1));
+}

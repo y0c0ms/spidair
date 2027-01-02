@@ -22,7 +22,8 @@ fn vm67_the_built_in_view_names_are_the_side_bar_names() {
     );
     let mut app = App::new(Theme::default()).with_panel_settings(PanelSettings::default().with_browser_tab(true));
     let mut shown = 0;
-    for view in app.side.views_mut() {
+    // A hosted view has no tab of its own.
+    for view in app.side.views_mut().filter(|view| view.host().is_none()) {
         assert_eq!(view.title(), display_name(view.id()), "the {} tab's title", view.id());
         shown += 1;
     }

@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 mod app_tests;
+mod docx;
 #[cfg(test)]
 #[cfg(unix)]
 mod fake_helper;
@@ -24,6 +25,7 @@ pub mod synctex;
 pub mod texts;
 pub mod toolbar;
 pub mod view;
+mod word;
 pub mod worker;
 
 pub use view::PdfView;

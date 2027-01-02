@@ -6,6 +6,7 @@
 //! The column is drawn when a view has something to show: runs (even an empty Agents view is not drawn), an opened
 //! diagram, a browser stream that is shown, or changed files (see [`App::side_wanted`]).
 
+use crate::panel::side::markdown_page::MarkdownPage;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::board::BoardView;
-use crate::panel::side::diagrams::DiagramsView;
+use crate::panel::side::diagrams::{DiagramsView, Shown};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
@@ -77,6 +78,8 @@ pub(super) fn side_panel(keys: Keyboard) -> SidePanel {
         Box::new(SettingsSide::new()),
     ];
     let mut panel = SidePanel::new(views, false);
+    // Hosted by Canvas: no tab of its own.
+    panel.register(Box::new(MarkdownPage::default()));
     panel.set_width_pct(PanelSettings::default().width_pct);
     panel.share_keys(keys);
     panel
@@ -620,10 +623,24 @@ impl App {
             return;
         };
         let before = diagrams.shown();
+        // A document on show is the operator's: what the agent reads is listed behind it.
+        let document = matches!(before, Some(Shown::Hosted(_)));
+        let listed = diagrams.count();
+        let add = if document {
+            DiagramsView::list_behind
+        } else {
+            DiagramsView::show_image
+        };
         for block in content {
             if let ContentBlock::Image(image) = block {
-                diagrams.show_image(image);
+                add(diagrams, image);
             }
+        }
+        if document && diagrams.count() > listed {
+            self.side.mark_unseen("diagrams");
+            let notice = "the agent's image is in the Canvas tab, behind the document: ← → there";
+            self.widgets.notify(notice, Level::Info, Instant::now());
+            return;
         }
         if diagrams.shown() != before {
             self.open_tab("diagrams");

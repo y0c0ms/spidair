@@ -107,7 +107,19 @@ impl PdfView {
             self.notice = Some("a copy is being written".into());
             return;
         }
-        let out = Self::copy_of(&path);
+        // The drawing of a Word file holds its open proposals, which a copy would show as text of the file.
+        if self
+            .word
+            .as_ref()
+            .is_some_and(|word| word.marked || word.drawing() || !word.proposals.is_empty())
+        {
+            let why = "no copy: proposed changes are drawn in these pages, decide them first (y, n)";
+            self.notice = Some(why.into());
+            self.copied = Some(why.into());
+            return;
+        }
+        // A Word file's copy goes beside it, not beside the drawing.
+        let out = Self::copy_of(self.shown().unwrap_or(&path));
         self.copying = out.file_name().map(|name| name.to_string_lossy().into_owned());
         let notes: Vec<AnnotNote> = self
             .highlights
@@ -264,8 +276,12 @@ impl PdfView {
                 let count = written.len();
                 self.marks.set_saved(written);
                 self.save_notes();
+                let name = self.file_name();
                 self.notice = Some(match sent - count {
-                    0 => format!("saved in {}: {count} marks", self.file_name()),
+                    0 if self.word.is_some() => {
+                        format!("saved with the drawing of {name}, not in the file: {count} marks")
+                    }
+                    0 => format!("saved in {name}: {count} marks"),
                     left => format!("saved {count} marks · {left} on pages the PDF does not have"),
                 });
             }

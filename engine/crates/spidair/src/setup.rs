@@ -275,28 +275,48 @@ fn bundle_of(name: &str) -> Option<String> {
 /// Tools that get a bundle `enable_tools` does not name, with the phrases of a prompt that load it (`tool_search` finds it
 /// too): adding one changes no declaration a session has already sent, so no session re-reads its cached prompt for it.
 /// `document` (pdf-agent, 2026-12-30): the operator asked for a tool that costs no cache.
-const UNLISTED_TOOLS: &[(&str, &[&str])] = &[(
-    "document",
-    &[
-        "pdf",
-        "canvas",
-        "highlight",
-        "zoom",
-        "my thesis",
-        "the thesis",
-        "open the report",
-        "open my report",
-        "in the report",
-        "in the document",
-        "this sentence",
-        "the sentence",
-        "next sentence",
-        "mark it",
-        "mark this",
-        "mark that",
-        "mark the",
-    ],
-)];
+const UNLISTED_TOOLS: &[(&str, &[&str])] = &[
+    (
+        "document",
+        &[
+            "docx",
+            "pdf",
+            "canvas",
+            "highlight",
+            "zoom",
+            "my thesis",
+            "the thesis",
+            "open the report",
+            "open my report",
+            "in the report",
+            "in the document",
+            "this sentence",
+            "the sentence",
+            "next sentence",
+            "mark it",
+            "mark this",
+            "mark that",
+            "mark the",
+        ],
+    ),
+    (
+        // Proposing changes to a source written together: beside `document`, never in it, whose declaration does not change.
+        "propose_edit",
+        &[
+            "docx",
+            "latex",
+            "my thesis",
+            "the thesis",
+            "open the report",
+            "open my report",
+            "in the report",
+            "in the document",
+            "this sentence",
+            "the sentence",
+            "next sentence",
+        ],
+    ),
+];
 
 /// The tools a mode may not offer. The bundle table (and so the `enable_tools` menu) lists the same bundles in every mode:
 /// a mode that lacks one of these gets a stand-in for it (see [`ModeGated`]).
@@ -1683,6 +1703,22 @@ mod tests {
         assert!(menu.contains("job") && !menu.contains("document"), "{menu}");
         registry.on_prompt("open the PDF of chapter 2").expect("a load");
         assert_eq!(registry.loaded_bundles(), ["document"]);
+    }
+
+    /// `propose_edit` is not on the menu either, and loading it leaves what `document` declares as it was.
+    #[test]
+    fn the_propose_tool_is_on_no_menu_and_a_prompt_about_a_thesis_loads_it_beside_document() {
+        let (eager, bundles) = split_dormant(named(&["read", "job", "document", "propose_edit"]), false);
+        let registry = Registry::new(eager, bundles, None);
+        let menu = registry
+            .declared_tools(false)
+            .iter()
+            .map(|tool| tool.definition())
+            .find(|def| def.name == "enable_tools");
+        let menu = serde_json::to_string(&menu).expect("json");
+        assert!(!menu.contains("propose_edit"), "{menu}");
+        registry.on_prompt("fix this sentence in my thesis").expect("a load");
+        assert_eq!(registry.loaded_bundles(), ["document", "propose_edit"]);
     }
 
     /// Review of 30 Dec, M4: his own words did not load the tool.

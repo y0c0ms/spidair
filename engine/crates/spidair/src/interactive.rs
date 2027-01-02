@@ -215,6 +215,7 @@ pub(crate) async fn run(
     tools.push(Arc::new(crate::navigation_tool::OpenViewTool::new(ui_tx.clone())));
     // The `document` tool (pdf-agent): dormant and unlisted (`setup::UNLISTED_TOOLS`), so no declaration changes for it.
     tools.push(Arc::new(crate::document_tool::DocumentTool::new(ui_tx.clone())));
+    tools.push(Arc::new(crate::document_tool::ProposeTool::new(ui_tx.clone())));
     // The questionnaire tool: this process has a terminal to ask on, so the top level always offers it (`--tools`
     // still filters it).
     let (ask_tx, ask_rx) = unbounded_channel();

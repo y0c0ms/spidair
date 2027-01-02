@@ -94,9 +94,55 @@ impl PdfView {
                 self.calls.push_front(waiting);
                 return;
             };
-            self.agent_saw.clone_from(&self.path);
+            self.agent_saw = self.shown().map(std::path::Path::to_path_buf);
             waiting.call.answer(answer);
         }
+    }
+
+    /// The changes the agent proposes: boxed in orange on the lines that show them, and the newest gone to.
+    pub(super) fn show_proposed(&mut self, proposed: &[(PathBuf, String)]) {
+        if self.word.is_some() {
+            return;
+        }
+        let folder = self.path.as_deref().and_then(std::path::Path::parent);
+        let words: Vec<String> = proposed
+            .iter()
+            .filter(|(file, _)| folder.is_some_and(|dir| file.starts_with(dir)))
+            .map(|(_, old)| page_words(old))
+            .filter(|words| !words.is_empty())
+            .collect();
+        if words == self.proposed {
+            return;
+        }
+        self.live_rev += 1;
+        let newest = words.iter().rfind(|w| !self.proposed.contains(w)).cloned();
+        self.proposed = words;
+        self.notice = (!self.proposed.is_empty()).then(|| "proposed: y accept · n refuse, in the source".to_owned());
+        if let Some(text) = newest {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            self.unread.clear();
+            self.unread.push(answer);
+            let request = DocRequest {
+                at: Some(Target::Text(text)),
+                ..DocRequest::default()
+            };
+            self.take_call(DocCall::new(request, reply));
+        }
+    }
+
+    /// Where the pages read so far show `quote`: the text itself, else the lines holding most of its words.
+    pub(super) fn proposed_spot(&self, quote: &str) -> Option<(usize, usize, usize)> {
+        let pages = || self.lines.keys().copied();
+        pages()
+            .find_map(|page| highlight::find(self.page_lines(page), quote, 0).map(|(f, l)| (page, f, l)))
+            .or_else(|| {
+                pages()
+                    .filter_map(|page| {
+                        highlight::find_near(self.page_lines(page), quote).map(|(f, l, hits)| (hits, page, f, l))
+                    })
+                    .reduce(|best, this| if this.0 > best.0 { this } else { best })
+                    .map(|(_, page, f, l)| (page, f, l))
+            })
     }
 
     /// Runs the steps of a call in order and returns its answer; `None` while the helper has still to answer.
@@ -104,22 +150,39 @@ impl PdfView {
         if let Some(refused) = self.settle_file(waiting) {
             return Some(refused);
         }
+        // A proposal is the whole call, and waits for no page.
+        if let Some(change) = waiting.call.request.propose.take() {
+            if !self.decided.is_empty() {
+                waiting.call.add_aside(std::mem::take(&mut self.decided).join(" · "));
+            }
+            return Some(self.propose_word(change.proposal));
+        }
         if let Some(said) = &waiting.said {
             return self.copy_answer(said);
         }
         if self.pages.is_empty() || self.noted.is_some() {
-            if self.worker.as_ref().is_some_and(Worker::busy) {
+            if self.worker.as_ref().is_some_and(Worker::busy) || self.word.as_ref().is_some_and(|w| w.drawing()) {
                 return None;
             }
             let why = self.error.clone().unwrap_or_else(|| "it has no pages".into());
             return Some(format!("{} did not open: {why}", self.file_name()));
+        }
+        let decided = std::mem::take(&mut self.decided);
+        if !decided.is_empty() {
+            waiting.call.add_aside(decided.join(" · "));
         }
         let request = &waiting.call.request;
         let spot = match &request.at {
             Some(_) => Some(self.locate(request, &mut waiting.search)?),
             None => None,
         };
-        let answer = self.apply(request, spot.as_ref());
+        let mut answer = self.apply(request, spot.as_ref());
+        if request.open.is_some()
+            && request.at.is_none()
+            && let Some(text) = self.word_text()
+        {
+            answer = format!("{answer} · {text}");
+        }
         if !request.copy {
             return Some(answer);
         }
@@ -134,7 +197,7 @@ impl PdfView {
     /// file, or one the agent does not know of.
     fn settle_file(&mut self, waiting: &mut Waiting) -> Option<String> {
         if let Some(file) = &waiting.file {
-            let other = self.path != waiting.file;
+            let other = self.shown() != waiting.file.as_deref();
             return other.then(|| {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 format!(
@@ -145,7 +208,7 @@ impl PdfView {
         }
         let request = &waiting.call.request;
         if let Some(path) = &request.open
-            && self.path.as_deref() != Some(path.as_path())
+            && self.shown() != Some(path.as_path())
         {
             if self.typing.is_some() {
                 return Some(format!(
@@ -158,15 +221,18 @@ impl PdfView {
         }
         // His choice of a file is news to the agent: what it meant to change was in the one it saw last.
         let changes = request.mark.is_some() || request.unmark.is_some() || request.copy;
-        let news = self.agent_saw.is_some() && self.agent_saw != self.path;
+        let news = self.agent_saw.is_some() && self.agent_saw.as_deref() != self.shown();
         if request.open.is_none() && changes && news {
             return Some(format!(
                 "the operator opened {}: nothing done; say it again to work in it",
                 self.file_name()
             ));
         }
-        waiting.file.clone_from(&self.path);
-        self.path.is_none().then(|| "no PDF is open: give its path".to_owned())
+        waiting.file = self.shown().map(std::path::Path::to_path_buf);
+        waiting
+            .file
+            .is_none()
+            .then(|| "no PDF is open: give its path".to_owned())
     }
 
     /// The answer `said` with what came of the copy; `None` while it is written.
@@ -307,13 +373,13 @@ impl PdfView {
     }
 
     /// Goes to `page` at `y` points from its top at the next render.
-    fn go(&mut self, page: usize, y: f32) {
+    pub(super) fn go(&mut self, page: usize, y: f32) {
         self.goto = Some(page);
         self.goto_y = y;
     }
 
     /// The box of line `line` of `page`, when the helper sent boxes.
-    fn line_box(&self, page: usize, line: usize) -> Option<[f32; 4]> {
+    pub(super) fn line_box(&self, page: usize, line: usize) -> Option<[f32; 4]> {
         self.boxes.get(&page)?.get(line).copied()
     }
 
@@ -493,6 +559,34 @@ impl PdfView {
             (_, None) => format!("your marks: {list}"),
         }
     }
+}
+
+/// The rest of a command's name.
+fn skip_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|c| c.is_alphabetic()).is_some() {}
+}
+
+/// LaTeX source as a page shows it, near enough to be found there: no commands, braces or comments.
+pub(super) fn page_words(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.lines() {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '%' => break,
+                '\\' => match chars.peek() {
+                    Some(next) if next.is_alphabetic() => skip_word(&mut chars),
+                    // `\%` is a percent sign; `\,`, `\;` and `\\` are space.
+                    _ => out.extend(chars.next().filter(|next| !matches!(next, ',' | ';' | '\\'))),
+                },
+                '{' | '}' | '$' | '#' | '*' | '_' | '`' => {}
+                '~' => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out.push(' ');
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The first words of `quote`, with an ellipsis when there are more.

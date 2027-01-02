@@ -20,6 +20,7 @@ mod marking_tests;
 #[cfg(test)]
 mod review_tests;
 mod saving;
+mod word_tab;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -182,6 +183,10 @@ pub struct PdfView {
     found: Option<agent::Found>,
     /// The file the agent's last answer named.
     agent_saw: Option<PathBuf>,
+    /// The words of the changes the agent proposes to this document's sources, as a page shows them.
+    proposed: Vec<String>,
+    /// The answers of the searches that go to a proposal: nobody reads them, but the search stops without one.
+    unread: Vec<tokio::sync::oneshot::Receiver<String>>,
     /// The name of the copy the helper is writing.
     copying: Option<String>,
     /// What came of the last copy.
@@ -247,6 +252,9 @@ pub struct PdfView {
     live_rev: u64,
     /// The pages of the last draw.
     shown_pages: Vec<usize>,
+    /// For each page of the last draw whose picture is of this reading: the page, and from which part of its height to
+    /// which was on show.
+    drawn_spans: Vec<(usize, f32, f32)>,
     /// Who signed the PDF, when it is signed.
     signed: Option<Signed>,
     /// When `w` was last pressed while the warning before a signed PDF is changed is up, `None` while it is not.
@@ -263,6 +271,10 @@ pub struct PdfView {
     picker_open: bool,
     /// The hex digits typed for a custom colour, while one is being typed.
     hex_entry: Option<String>,
+    /// The Word file on show, when the pages are a drawing of one.
+    word: Option<Box<crate::word::Word>>,
+    /// What the operator decided on a Word file's proposals, for the agent's next call.
+    decided: Vec<String>,
     /// A line for the hint row that is not an error (the export's result).
     notice: Option<String>,
     /// Where the pen mark of the toolbar was drawn on the last draw (a click there opens the picker).
@@ -287,6 +299,8 @@ impl PdfView {
         Self {
             title: "PDF".into(),
             path: None,
+            word: None,
+            decided: Vec::new(),
             generation: 0,
             pages: Vec::new(),
             worker: None,
@@ -302,6 +316,8 @@ impl PdfView {
             calls: VecDeque::new(),
             found: None,
             agent_saw: None,
+            proposed: Vec::new(),
+            unread: Vec::new(),
             copying: None,
             copied: None,
             count: String::new(),
@@ -337,6 +353,7 @@ impl PdfView {
             texts: Texts::default(),
             live_rev: 0,
             shown_pages: Vec::new(),
+            drawn_spans: Vec::new(),
             signed: None,
             confirm_signed: None,
             synced: highlight::Notes::default(),
@@ -387,6 +404,16 @@ impl PdfView {
 
     /// Makes the document `path` the open one: the helper reads its page sizes, and the view starts at its first page.
     pub fn open_path(&mut self, path: &Path) {
+        if spidair_tui::panel::side::document::is_word(path) {
+            return self.open_word(path);
+        }
+        self.word = None;
+        self.clear_document();
+        self.read_document(path);
+    }
+
+    /// Lets the open document's pages go.
+    fn clear_document(&mut self) {
         // A text being typed on the document that goes is kept with it.
         self.keep_typed();
         self.notice = None;
@@ -398,7 +425,6 @@ impl PdfView {
         self.pictures.clear();
         self.texts.clear();
         self.marks = Marks::default();
-        self.read_document(path);
     }
 
     /// Reads the document at `path` and its notes. The pages on the screen stay until the new ones are rendered, so a file
@@ -406,9 +432,11 @@ impl PdfView {
     fn read_document(&mut self, path: &Path) {
         self.generation += 1;
         self.path = Some(path.to_path_buf());
-        self.title = path
-            .file_name()
-            .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned());
+        if self.word.is_none() {
+            self.title = path
+                .file_name()
+                .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned());
+        }
         self.goto = None;
         self.error = None;
         self.asked.clear();
@@ -416,6 +444,7 @@ impl PdfView {
         self.asked_lines.clear();
         self.lines.clear();
         self.boxes.clear();
+        self.drawn_spans.clear();
         self.picked = None;
         self.pick_drag = None;
         self.cursor = 0;
@@ -725,7 +754,9 @@ impl PdfView {
             }
             _ => self.top,
         };
-        if let Some(page) = self.goto.take()
+        // A place asked for before the document's pages are known waits for them.
+        if !self.pages.is_empty()
+            && let Some(page) = self.goto.take()
             && let Some(slot) = fresh.slots.get(page)
         {
             top = slot.top + self.goto_rows(page, &fresh);
@@ -859,6 +890,7 @@ impl PdfView {
             self.request_lines(page);
         }
         self.draw_pages(page_area, buf, theme, &layout);
+        self.note_change_drawn(Instant::now());
         if self.picker_rect(page_area).is_some() {
             self.draw_picker(page_area, buf, theme, tier);
         }
@@ -882,6 +914,7 @@ impl PdfView {
         self.pictures.keep(&visible, &near);
         self.overlay.keep(&visible);
         self.shown_pages.clone_from(&visible);
+        self.drawn_spans.clear();
         let mut holes: Vec<Rect> = self.picker_rect(page_area).into_iter().collect();
         holes.extend(self.menu_area(page_area));
         holes.extend(self.warning_area(page_area));
@@ -905,6 +938,12 @@ impl PdfView {
                 let width = usize::from(spot.area.width);
                 let why = self.no_picture_text(s.page, &key);
                 buf.set_stringn(spot.area.x, spot.area.y, why, width, theme.fg(Token::Dim));
+            }
+            if self.pictures.shows(&key) {
+                #[expect(clippy::cast_precision_loss, reason = "a page's height in rows is small")]
+                let [rows, top, bottom] =
+                    [layout.slots[s.page].rows.max(1), spot.offset, s.offset + s.rows].map(|row| row as f32);
+                self.drawn_spans.push((s.page, top / rows, bottom / rows));
             }
             if plan == Plan::HalfBlock {
                 self.overlay.blend(s.page, spot, buf, self.caps);
@@ -1092,6 +1131,14 @@ impl PdfView {
                     .filter_map(move |&line| boxes.get(line).map(|&b| (b, look.0, look.1)))
             })
             .collect();
+        for quote in &self.proposed {
+            if let Some((at, first, last)) = self.proposed_spot(quote)
+                && at == page
+            {
+                let orange = [255, 150, 40];
+                marks.extend((first..=last).filter_map(|line| boxes.get(line).map(|&b| (b, orange, false))));
+            }
+        }
         if let Some((selected, lines)) = self.selection()
             && selected == page
         {
@@ -1130,8 +1177,7 @@ impl PdfView {
 
     /// The name of the open file, for the references.
     fn file_name(&self) -> String {
-        self.path
-            .as_deref()
+        self.shown()
             .and_then(Path::file_name)
             .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned())
     }
@@ -1206,6 +1252,9 @@ impl PdfView {
         if let Some(notice) = self.notice.as_deref() {
             return notice.to_owned();
         }
+        if let Some(hint) = self.word_hint() {
+            return hint;
+        }
         if let Some(hint) = self.marking_hint() {
             return hint;
         }
@@ -1246,6 +1295,15 @@ impl PdfView {
             return false;
         }
         self.next_check = Some(now + CHECK_EVERY);
+        // A Word file saved by the operator is drawn again; the drawn copy is not watched.
+        if let Some(word) = &mut self.word {
+            let changed =
+                !word.drawing() && crate::word::stamp_of(&word.file).is_some_and(|new| Some(new) != word.stamp);
+            if changed {
+                word.draw();
+            }
+            return false;
+        }
         let Some(path) = self.path.clone() else {
             return false;
         };
@@ -1516,6 +1574,11 @@ impl PdfView {
         self.boxes.insert(page, lines.iter().map(|(_, bbox)| *bbox).collect());
     }
 
+    /// The page on show, from 0.
+    pub(crate) fn test_page(&self) -> usize {
+        self.current_page
+    }
+
     /// Puts the test picture on the pages the frame shows, for the key the frame draws them at.
     fn install_test_picture(&mut self, visible: &[usize], layout: &Layout) {
         let Some(picture) = self.test_picture.clone() else {
@@ -1621,11 +1684,31 @@ impl SideView for PdfView {
     fn accepts(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf") || e.eq_ignore_ascii_case("docx"))
     }
 
     fn open_file(&mut self, path: &Path) {
         self.open_path(path);
+    }
+
+    fn open_document(&self) -> Option<&Path> {
+        self.shown()
+    }
+
+    fn show_source_line(&mut self, file: &Path, line: u32) -> bool {
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::place_of(&gz, dir, file, line));
+        let Some((page, at)) = found else {
+            return false;
+        };
+        self.go(page, at[1] - 10.0);
+        true
+    }
+
+    fn show_proposals(&mut self, proposed: &[(PathBuf, String)]) {
+        self.show_proposed(proposed);
     }
 
     fn agent_call(
@@ -1703,6 +1786,7 @@ impl SideView for PdfView {
         if !shown {
             self.keep_typed();
         }
+        changed |= self.drain_word();
         changed |= self.check_file(now);
         self.free_when_hidden(now, shown);
         changed || (shown && self.decoding())
@@ -1710,10 +1794,11 @@ impl SideView for PdfView {
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
         // A reply the helper has not sent is polled for too: nothing else wakes the screen for it.
-        let busy = self.worker.as_ref().is_some_and(Worker::busy);
+        let office = self.word.as_ref().is_some_and(|word| word.drawing());
+        let busy = office || self.worker.as_ref().is_some_and(Worker::busy);
         // An agent's call waits for the helper whether the tab is shown or not.
         let waits = busy && !self.calls.is_empty();
-        let decoding = ((shown && (self.decoding() || busy)) || waits).then(|| now + REDRAW);
+        let decoding = ((shown && (self.decoding() || busy)) || waits || office).then(|| now + REDRAW);
         let freed = (!shown && !self.pictures.is_empty())
             .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
         [decoding, freed].into_iter().flatten().min()
@@ -1727,6 +1812,9 @@ impl SideView for PdfView {
         }
         if self.shapes.is_open() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             self.menu_key(key);
+            return true;
+        }
+        if self.word_key(key, Instant::now()) {
             return true;
         }
         if key
@@ -1910,7 +1998,9 @@ impl PdfView {
     /// A press on a page: a text selection in highlight mode, else what [`marking`] makes of it.
     fn press_on_page(&mut self, ev: MouseEvent) -> bool {
         if self.mode != Mode::Highlight {
-            return self.press(ev);
+            let taken = self.press(ev);
+            // A plain click in scroll mode that takes no mark asks for the source of that place.
+            return taken || (self.mode == Mode::Scroll && self.ask_source(ev.column, ev.row));
         }
         let Some((page, point)) = self.doc_point(ev.column, ev.row) else {
             return false;
@@ -1941,6 +2031,23 @@ impl PdfView {
             && self
                 .peek_point(ev.column, ev.row)
                 .is_some_and(|(page, _)| self.boxes.get(&page).is_some_and(|b| !b.is_empty()))
+    }
+
+    /// Asks the app for the source line `SyncTeX` places at the cell; false when the PDF has none there.
+    fn ask_source(&mut self, column: u16, row: u16) -> bool {
+        let Some((page, at)) = self.doc_point(column, row) else {
+            return false;
+        };
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::source_at(&gz, dir, page, at));
+        let Some((file, line)) = found.filter(|(file, _)| file.is_file()) else {
+            return false;
+        };
+        let root_dir = dir.to_path_buf();
+        self.request = Some(ViewRequest::ShowSource { root_dir, file, line });
+        true
     }
 
     /// The key a letter does in the tab (after the count was taken): the modes, zoom, the actions.

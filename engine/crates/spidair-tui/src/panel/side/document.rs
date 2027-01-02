@@ -62,6 +62,21 @@ pub struct DocRequest {
     pub copy: bool,
     /// What to read back.
     pub read: Option<Read>,
+    /// A change to a source file for the operator to accept or refuse; nothing else of the call is done then.
+    pub propose: Option<Change>,
+}
+
+/// A proposed change of a LaTeX or Markdown source, or of a Word file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The source file, absolute.
+    pub file: PathBuf,
+    /// Its old and new text.
+    pub proposal: crate::panel::edit::Proposal,
+    /// The line (from 1) the old text starts on.
+    pub line: u32,
+    /// The file is a whole LaTeX document, not a part of one.
+    pub whole: bool,
 }
 
 impl DocRequest {
@@ -92,7 +107,10 @@ impl DocCall {
 
     /// Adds `aside` to the end of the answer.
     pub fn add_aside(&mut self, aside: String) {
-        self.aside = Some(aside);
+        self.aside = Some(match self.aside.take() {
+            Some(said) => format!("{said} · {aside}"),
+            None => aside,
+        });
     }
 
     /// Whether nobody waits for the answer any more (the operator stopped the call, or its time ran out): it does nothing.
@@ -109,6 +127,20 @@ impl DocCall {
         }
         let _ = self.reply.send(text);
     }
+}
+
+/// Whether `path` is a source written together: LaTeX or Markdown.
+#[must_use]
+pub fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("md"))
+}
+
+/// Whether `path` is a Word file: the PDF view draws it, and a proposal for it is a tracked change.
+#[must_use]
+pub fn is_word(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx"))
 }
 
 /// The file a typed or pasted path names: quotes around it are taken off, the rest is read as a file tool reads its path
@@ -203,6 +235,13 @@ mod tests {
             },
         ] {
             assert!(shown.shows(), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn latex_and_markdown_are_the_sources_written_together() {
+        for (name, source) in [("a.tex", true), ("a.MD", true), ("a.docx", false), ("a", false)] {
+            assert_eq!(is_source(Path::new(name)), source, "{name}");
         }
     }
 }

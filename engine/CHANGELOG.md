@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- Canvas: the agent can propose changes to a LaTeX, Markdown or Word file: you see each change in place and `y` writes it (Word: as a tracked change), `n` refuses. A chapter finds its main file's page; the page and the source jump to each other. (engine/docs-together-word)
 - A session imported from another program (omp, Pi) no longer rewrites its prompt cache on the second request after it is resumed: a thinking level recorded later is not filled in backwards. (engine/effort-marker-resume)
 - extensions: an extension is handed its `nativeExtensions.settings` at start and again when they change, without a restart (engine/ext-settings-live)
 - extensions: an extension's manifest can say `requires = [..]`: it loads only while those are on, `ext enable` refuses and says what to turn on first, `ext disable` says what goes off with it, and a cycle is refused (engine/ext-requires)

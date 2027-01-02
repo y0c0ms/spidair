@@ -1336,6 +1336,8 @@ dependencies = [
  "flate2",
  "image",
  "insta",
+ "nix 0.32.0",
+ "quick-xml",
  "ratatui",
  "serde",
  "serde_json",
@@ -1345,6 +1347,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-width",
+ "zip",
 ]
 
 [[package]]
@@ -3540,6 +3543,15 @@ name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quinn"

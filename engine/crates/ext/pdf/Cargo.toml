@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { workspace = true, features = ["sync"] }
 spidair-tui.workspace = true
 spidair-types.workspace = true
 spidair-pdf.workspace = true
@@ -22,8 +23,13 @@ flate2.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+quick-xml = "0.43"
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 insta.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }
