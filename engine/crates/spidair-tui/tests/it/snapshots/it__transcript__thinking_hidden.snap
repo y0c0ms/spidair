@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/transcript.rs
+expression: hidden
+---
+
+ · thought · Let me think about this carefully. · ctrl+t
+
+ Answer.
