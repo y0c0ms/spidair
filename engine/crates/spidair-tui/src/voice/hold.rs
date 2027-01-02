@@ -95,6 +95,8 @@ pub enum Trouble {
     NotWritten,
     /// The user left the terminal's window.
     Left,
+    /// The session with this name has the microphone (voice on, or it records).
+    MicTaken(String),
     /// Something else, in the host's words.
     Other(String),
 }
@@ -129,6 +131,12 @@ impl Trouble {
                 "See Settings, Voice, then say it again.",
             ),
             Self::Left => ("You left the window", "The words up to there are kept."),
+            Self::MicTaken(session) => {
+                return (
+                    format!("Session {session} is using the microphone"),
+                    "Turn voice off there (Alt+V), then hold again.",
+                );
+            }
             Self::Other(text) => return (text.clone(), ""),
         };
         (title.to_owned(), detail)

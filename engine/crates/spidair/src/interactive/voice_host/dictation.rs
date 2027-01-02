@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use spidair_tui::app::UiRequest;
 use spidair_tui::voice::VoiceCommand;
@@ -22,6 +22,8 @@ const NOT_ON_WINDOWS: &str = "Hold to speak does not work on Windows yet";
 const VOICE_OFF: &str = "Voice mode was turned off while you spoke: hold again";
 const NO_HELPER: &str = "The voice helper spidair-voice-io is not next to spidair";
 const STOPPED: &str = "The voice helper stopped";
+/// The microphone stays taken this long after the key is up: the helper's tail and a little.
+const TAIL: Duration = Duration::from_millis(350);
 
 /// What a recording needs of the session.
 #[derive(Clone)]
@@ -43,8 +45,8 @@ pub(super) struct Dictation {
     id: u32,
     helper: Helper,
     desk: Desk,
-    /// The microphone is this session's until the words are there.
-    hold: Arc<Hold>,
+    /// The microphone is this session's while it records; `None` once the key is up.
+    hold: Option<Arc<Hold>>,
     renewed: Instant,
 }
 
@@ -54,7 +56,7 @@ impl Dictation {
         helper.send(&Command::Close);
         drop(helper.stdin);
         // The hold is released once the helper has exited and given the device back.
-        reap(helper.child, true, Some(hold));
+        reap(helper.child, true, hold);
     }
 }
 
@@ -74,8 +76,9 @@ impl Voice {
                 }
                 let desk = self.desk.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let Some(desk) = desk else { return };
-                if let Err(text) = self.record(id, &desk) {
-                    desk.report(id, News::Nothing(Trouble::Other(text)));
+                if let Err(why) = self.record(id, &desk) {
+                    log(&format!("hold to speak: refused ({why:?})"));
+                    desk.report(id, News::Nothing(why));
                 }
             }
             Ask::Finish => {
@@ -101,6 +104,10 @@ impl Voice {
     pub(super) fn finish_recording(&self) {
         if let Some(recording) = self.dictation().as_mut() {
             recording.helper.send(&Command::Dictate { down: false });
+            // The helper records a short tail; then a session with voice on listens again, before the words are there.
+            if let Some(hold) = recording.hold.take() {
+                release_after_tail(hold);
+            }
         }
     }
 
@@ -109,27 +116,33 @@ impl Voice {
     }
 
     /// Opens the microphone for the recording `id`; `Err` says why not.
-    fn record(self: &Arc<Self>, id: u32, desk: &Desk) -> Result<(), String> {
+    fn record(self: &Arc<Self>, id: u32, desk: &Desk) -> Result<(), Trouble> {
+        let other = |text: &str| Trouble::Other(text.to_owned());
         if cfg!(windows) {
-            return Err(NOT_ON_WINDOWS.to_owned());
+            return Err(other(NOT_ON_WINDOWS));
         }
-        let config = read_config(&desk.agent_dir)?;
-        let stt_url = config.stt_url.clone().ok_or(NO_SERVER)?;
-        let path = self.helper.clone().or_else(helper_path).ok_or(NO_HELPER)?;
+        let config = read_config(&desk.agent_dir).map_err(Trouble::Other)?;
+        let stt_url = config.stt_url.clone().ok_or_else(|| other(NO_SERVER))?;
+        let path = self
+            .helper
+            .clone()
+            .or_else(helper_path)
+            .ok_or_else(|| other(NO_HELPER))?;
         // The recording of before is over: its helper gives the microphone back first.
         let before = self.dictation().take();
         if let Some(before) = before {
             before.close();
         }
-        let hold = Arc::new(Hold::take(&desk.agent_dir, desk.name.clone(), u64::from(id))?);
-        let (mut helper, stdout) = Helper::spawn(&path).ok_or(NO_HELPER)?;
+        let hold = Hold::borrow(&desk.agent_dir, desk.name.clone(), u64::from(id)).map_err(Trouble::MicTaken)?;
+        let hold = Arc::new(hold);
+        let (mut helper, stdout) = Helper::spawn(&path).ok_or_else(|| other(NO_HELPER))?;
         log(&format!("hold to speak: helper started (pid {})", helper.child.id()));
         helper.send(&Command::Open(open_of(&config, stt_url, &desk.agent_dir)));
         *self.dictation() = Some(Dictation {
             id,
             helper,
             desk: desk.clone(),
-            hold,
+            hold: Some(hold),
             renewed: Instant::now(),
         });
         let voice = Arc::clone(self);
@@ -159,11 +172,15 @@ impl Voice {
         if beat_is_due(dictation.renewed, Instant::now()) {
             dictation.renewed = Instant::now();
             // Nobody takes it while it is renewed; after a machine's sleep somebody may have.
-            if dictation.hold.renew().is_err() {
+            if dictation.hold.as_ref().is_some_and(|hold| hold.renew().is_err()) {
                 dictation.helper.send(&Command::Dictate { down: false });
             }
         }
         let over = is_last(&news);
+        // It stopped by itself: nothing is recorded any more.
+        if matches!(news, News::Ended(_)) {
+            dictation.hold = None;
+        }
         if let News::Nothing(why) = &news {
             log(&format!("hold to speak: no words ({why:?})"));
         }
@@ -201,6 +218,14 @@ impl Live {
             self.link.ui.send(UiRequest::Hold(Report { id, news })).ok();
         }
     }
+}
+
+/// Gives the microphone back once the helper's tail is recorded.
+fn release_after_tail(hold: Arc<Hold>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(TAIL);
+        drop(hold);
+    });
 }
 
 /// Whether the hold on the microphone, renewed at `last`, is to be renewed.

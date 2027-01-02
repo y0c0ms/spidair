@@ -147,7 +147,10 @@ fn the_sign_says_let_go_only_where_the_terminal_says_when() {
     let mut t = Test::new();
     t.records();
     let sign = t.screen(100, 30).join("\n");
-    assert!(sign.contains("Press F8 again to finish · esc throws it away"), "{sign}");
+    assert!(
+        sign.contains("Let go of F8 to finish (tapped: press again) · esc drops it"),
+        "{sign}"
+    );
     t.key(KeyCode::Char('x'), KeyEventKind::Release);
     let sign = t.screen(100, 30).join("\n");
     assert!(sign.contains("Let go of F8 to finish · esc throws it away"), "{sign}");
@@ -320,7 +323,7 @@ fn the_key_waits_while_something_else_has_the_keys_and_can_be_another_one() {
     t.app.side.set_focused(false);
     assert_eq!(t.key(KeyCode::F(9), KeyEventKind::Press), Some(Ask::Start(1)));
     t.news(News::Level { level: 1, ms: 32 });
-    assert!(t.screen(100, 30).join("\n").contains("Press F9 again"));
+    assert!(t.screen(100, 30).join("\n").contains("Let go of F9 to finish"));
 }
 
 #[test]

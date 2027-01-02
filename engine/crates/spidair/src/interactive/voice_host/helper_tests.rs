@@ -1,5 +1,6 @@
 //! What the host shows for the helper's events, and which of them turn voice off.
 
+use super::borrow::Borrowed;
 use super::talk::{Manners, Talk};
 use super::*;
 use std::sync::Mutex;
@@ -55,6 +56,7 @@ pub(super) fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
         hold_id: None,
+        borrowed: Borrowed::default(),
         questions: approvals::Questions::new(0),
     };
     (live, shown)

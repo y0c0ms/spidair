@@ -23,6 +23,8 @@ pub struct Owner {
     pub pid: u32,
     /// The time of the last heartbeat, in milliseconds.
     pub heartbeat_ms: u64,
+    /// The session mutes its mic while another one records by hold to speak (VM-04); an earlier build does not say it.
+    pub yields: bool,
 }
 
 /// The result of a claim.
@@ -171,6 +173,10 @@ fn parse_owner(text: &str) -> Option<Owner> {
         name: value.get("name")?.as_str()?.to_owned(),
         pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
         heartbeat_ms: value.get("heartbeat_ms")?.as_u64()?,
+        yields: value
+            .get("yields")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -181,6 +187,7 @@ fn write_owner(path: &Path, owner: &Owner) -> io::Result<()> {
         "name": owner.name,
         "pid": owner.pid,
         "heartbeat_ms": owner.heartbeat_ms,
+        "yields": owner.yields,
     })
     .to_string();
     let mut tmp = path.as_os_str().to_owned();
@@ -231,6 +238,7 @@ mod tests {
             name: name.into(),
             pid: 1,
             heartbeat_ms,
+            yields: false,
         }
     }
 
@@ -387,6 +395,7 @@ mod tests {
             name: name.into(),
             pid: std::process::id(),
             heartbeat_ms: 0,
+            yields: false,
         };
         let now = 1_000;
         let result = OwnerFile::new(path)

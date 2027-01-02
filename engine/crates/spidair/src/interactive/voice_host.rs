@@ -33,7 +33,7 @@ use spidair_types::{
 };
 use spidair_voice::ack::all_phrases;
 use spidair_voice::config::{ModeSetting, VoiceConfig};
-use spidair_voice::owner::{Claim, Owner, OwnerFile, pid_alive};
+use spidair_voice::owner::{Claim, Owner, OwnerFile, is_live, pid_alive};
 use spidair_voice::protocol::{Command, Event, Open, command_line, decode_event};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 
@@ -42,6 +42,7 @@ use super::Controls;
 use crate::restart::VoiceBefore;
 
 mod approvals;
+mod borrow;
 #[cfg(test)]
 mod config_tests;
 mod dictation;
@@ -182,6 +183,14 @@ struct Helper {
     stdin: ChildStdin,
 }
 
+/// The notice of voice mode when the session `owner` has the microphone.
+fn taken_by(owner: &str) -> String {
+    format!("Voice is on in another session ({owner}): turn it off there first")
+}
+
+/// The owner file of the session with voice on, in the agent dir.
+const OWNER_FILE: &str = "voice-owner.json";
+
 /// This session's hold on the microphone, given back when it is dropped.
 struct Hold {
     file: OwnerFile,
@@ -192,16 +201,38 @@ impl Hold {
     /// How often the hold is renewed: well inside the 20 s after which it counts as abandoned.
     const BEAT: Duration = Duration::from_secs(5);
 
-    /// Takes the microphone for the session named `name`; `Err` is the notice that names who has it.
+    /// Takes the microphone for the session named `name`; `Err` is the name of the session that has it.
     fn take(agent_dir: &Path, name: String, id: u64) -> Result<Self, String> {
+        Self::claim(agent_dir.join(OWNER_FILE), true, name, id)
+    }
+
+    /// Takes the microphone for one recording of hold to speak. A session with voice on mutes itself for it; `Err` names
+    /// the session that keeps it: one that does not mute, or one that records.
+    fn borrow(agent_dir: &Path, name: String, id: u64) -> Result<Self, String> {
+        let now = spidair_types::ids::now_ms();
+        let keeps = OwnerFile::new(agent_dir.join(OWNER_FILE))
+            .holder()
+            .ok()
+            .flatten()
+            .filter(|owner| {
+                !owner.yields && owner.pid != std::process::id() && is_live(owner, now, pid_alive(owner.pid))
+            });
+        match keeps {
+            Some(owner) => Err(owner.name),
+            None => Self::claim(agent_dir.join(borrow::BORROW_FILE), false, name, id),
+        }
+    }
+
+    fn claim(path: PathBuf, yields: bool, name: String, id: u64) -> Result<Self, String> {
         let pid = std::process::id();
         let hold = Self {
-            file: OwnerFile::new(agent_dir.join("voice-owner.json")),
+            file: OwnerFile::new(path),
             me: Owner {
                 session_id: format!("{pid}-{id}"),
                 name,
                 pid,
                 heartbeat_ms: 0,
+                yields,
             },
         };
         hold.renew().map(|()| hold)
@@ -217,9 +248,7 @@ impl Hold {
         // A holder with this very pid is this process before a restart (`exec` keeps the pid): it is gone.
         let alive = |owner: &Owner| owner.pid != me.pid && pid_alive(owner.pid);
         match self.file.claim(&me, now, alive) {
-            Ok(Claim::Refused { owner }) => Err(format!(
-                "Voice is on in another session ({owner}): turn it off there first"
-            )),
+            Ok(Claim::Refused { owner }) => Err(owner),
             Ok(Claim::Taken) => Ok(()),
             Err(e) => {
                 log(&format!("the owner file is not usable: {e}"));
@@ -258,6 +287,8 @@ struct Live {
     hold: Arc<Hold>,
     /// The recording of hold to speak on this helper's mic, by the number the screen gave it.
     hold_id: Option<u32>,
+    /// The recordings of other sessions, during which this one hears nothing.
+    borrowed: borrow::Borrowed,
     /// The approval questions read and answered by voice: the utterances that begin in their windows (see `approvals`).
     questions: approvals::Questions,
 }
@@ -315,8 +346,8 @@ impl Voice {
                 hold.upgrade().map(|hold| hold.renew())
             };
             let ended = std::iter::repeat_with(renewed).find(|renewed| !matches!(renewed, Some(Ok(()))));
-            if let (Some(Some(Err(notice))), Some(voice)) = (ended, voice.upgrade()) {
-                voice.end(id, &notice);
+            if let (Some(Some(Err(owner))), Some(voice)) = (ended, voice.upgrade()) {
+                voice.end(id, &taken_by(&owner));
             }
         })
     }
@@ -372,9 +403,9 @@ impl Voice {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let hold = match Hold::take(agent_dir, name, id) {
             Ok(hold) => Arc::new(hold),
-            Err(notice) => {
+            Err(owner) => {
                 link.show(SpeechEvent::Power(false));
-                link.notice(&notice);
+                link.notice(&taken_by(&owner));
                 return;
             }
         };
@@ -414,6 +445,7 @@ impl Voice {
             looked: Instant::now(),
             hold: Arc::clone(&hold),
             hold_id: None,
+            borrowed: borrow::Borrowed::default(),
             questions: approvals::Questions::new(approvals::clock_ms()),
         };
         live.prepare_phrases();
@@ -446,6 +478,7 @@ impl Voice {
         let mut acts = Vec::new();
         live.talk.tick(now, &mut acts);
         live.run(acts);
+        live.follow_borrow(self.muted.load(Ordering::SeqCst));
         if is_due(live.looked, now) {
             live.looked = now;
             self.follow_settings(live);
@@ -559,7 +592,9 @@ impl Voice {
         let Some(live) = guard.as_mut() else { return };
         match command {
             VoiceCommand::On | VoiceCommand::Off | VoiceCommand::Hold(_) => {}
-            VoiceCommand::Mute(on) => live.helper.send(&Command::Mute { on }),
+            VoiceCommand::Mute(on) => live.helper.send(&Command::Mute {
+                on: on || live.borrowed.now,
+            }),
             VoiceCommand::Stop => live.stop_speech(),
             VoiceCommand::Speed(speed) => {
                 let acts = live.speak_at(f64::from(speed.hundredths()) / 100.0, false);
@@ -596,7 +631,8 @@ impl Voice {
         let Some(live) = guard.as_mut().filter(|live| live.id == id) else {
             return;
         };
-        if live.apply(event)
+        if let Some(event) = live.borrowed.pass(event)
+            && live.apply(event)
             && let Some(live) = guard.take()
         {
             live.close();
@@ -692,6 +728,17 @@ impl Helper {
 }
 
 impl Live {
+    /// Mutes the mic and the reply while another session records by hold to speak, and goes on after it.
+    fn follow_borrow(&mut self, muted: bool) {
+        let now = borrow::is_borrowed(&self.agent_dir);
+        if now == self.borrowed.now {
+            return;
+        }
+        self.borrowed.set(now);
+        self.helper.send(&Command::Mute { on: now || muted });
+        self.helper.send(&Command::Hold { on: now });
+    }
+
     /// Has the helper render the engine's own phrases, so they play without a wait.
     fn prepare_phrases(&mut self) {
         self.talk.phrases_gone();
@@ -1717,6 +1764,7 @@ mod tests {
             name: "cluster".into(),
             pid: other.id(),
             heartbeat_ms: now,
+            yields: false,
         };
         assert_eq!(owner.claim(&them, now, |_| true).unwrap(), Claim::Taken);
         let got = dir.path().join("got");
@@ -1760,6 +1808,7 @@ mod tests {
             name: "cluster".into(),
             pid: process.id(),
             heartbeat_ms: spidair_types::ids::now_ms(),
+            yields: false,
         };
         (them, process)
     }

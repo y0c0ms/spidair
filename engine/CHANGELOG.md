@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-02
+- voice: F8 hold to speak works while voice is on in another session, which is muted meanwhile (restart that session once to get it); a refusal names the session and is logged; the sign says "Let go" from the first press (engine/hold-to-speak)
 - pictures: a picture or PDF page in the Canvas tab no longer shows through an approval, select or question dialog that takes the whole screen (the command can be read), and the Git tab's graph picture no longer shows through its menu or its commit and push boxes (engine/dialog-hides-pictures)
 - pdf: you can remove a highlight: drag or click the eraser over it, or select its lines in highlight mode and press `d` or Delete; `u` brings it back (engine/canvas-live)
 - zoom: one Ctrl+wheel notch is one step; in Ghostty it jumped three (engine/canvas-live)

@@ -67,7 +67,7 @@ fn f8_held_puts_the_words_into_the_prompt_and_esc_throws_them_away() {
     term.wait_for("Listening  0:01");
     assert!(dir.path().join("running").exists());
     // Another session that wants the microphone is told who has it: the session's folder.
-    let owner = std::fs::read_to_string(h.agent.join("voice-owner.json")).unwrap();
+    let owner = std::fs::read_to_string(h.agent.join("voice-borrow.json")).unwrap();
     let folder = h.cwd.file_name().unwrap().to_string_lossy();
     assert!(owner.contains(&format!("\"{folder}\"")), "{owner}");
     std::thread::sleep(Duration::from_millis(400));

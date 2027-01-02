@@ -73,10 +73,11 @@ fn how(hold: &Hold, key: &str) -> [String; 2] {
             format!("Let go of {what} to finish · esc throws it away"),
         ]
     } else {
-        // This terminal has not said yet that it reports a release.
+        // Whether the key is held or was tapped is not known before the keyboard's repeat starts (about half a second) in
+        // a terminal that reports no release: the words serve both.
         [
-            format!("{key} again: finish · esc: drop"),
-            format!("Press {key} again to finish · esc throws it away"),
+            "let go, or press again · esc: drop".to_owned(),
+            format!("Let go of {key} to finish (tapped: press again) · esc drops it"),
         ]
     }
 }

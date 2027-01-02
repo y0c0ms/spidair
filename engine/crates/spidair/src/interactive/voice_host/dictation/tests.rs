@@ -158,31 +158,63 @@ async fn why_it_cannot_record_is_said() {
     assert!(!dir.path().join("got").exists(), "the first helper was never started");
 }
 
+/// A live owner file of another session, as a build that mutes for a recording writes it (`yields`) or an earlier one.
+fn other_has_the_microphone(dir: &Path, yields: bool) -> String {
+    let owner = serde_json::json!({
+        "session_id": "them", "name": "my-workspace", "yields": yields,
+        "pid": std::os::unix::process::parent_id(), "heartbeat_ms": spidair_types::ids::now_ms(),
+    })
+    .to_string();
+    std::fs::write(dir.join("voice-owner.json"), &owner).unwrap();
+    owner
+}
+
 #[tokio::test]
-async fn another_session_that_listens_keeps_the_microphone() {
-    use spidair_voice::owner::{Owner, OwnerFile};
+async fn a_session_with_voice_on_that_cannot_mute_keeps_the_microphone_and_the_refusal_names_it() {
     let dir = tempfile::tempdir().unwrap();
     settings(dir.path(), &serde_json::json!({"sttUrl": "http://127.0.0.1:1"}));
-    let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-    let now = spidair_types::ids::now_ms();
-    let them = Owner {
-        session_id: "them".into(),
-        name: "cluster".into(),
-        pid: other.id(),
-        heartbeat_ms: now,
-    };
-    OwnerFile::new(dir.path().join("voice-owner.json"))
-        .claim(&them, now, |_| true)
-        .unwrap();
+    other_has_the_microphone(dir.path(), false);
     let voice = fake(dir.path(), &[]);
     let mut shown = desk(dir.path(), &voice);
+    voice.hold(Ask::Start(3));
+    let why = Trouble::MicTaken("my-workspace".into());
+    assert_eq!(next(&mut shown).await.news, News::Nothing(why.clone()));
+    assert_eq!(
+        why.words(),
+        (
+            "Session my-workspace is using the microphone".to_owned(),
+            "Turn voice off there (Alt+V), then hold again."
+        )
+    );
+    assert!(!dir.path().join("got").exists(), "no helper was started");
+}
+
+#[tokio::test]
+async fn a_session_with_voice_on_lends_the_microphone_until_the_key_is_up() {
+    let dir = tempfile::tempdir().unwrap();
+    settings(dir.path(), &serde_json::json!({"sttUrl": "http://127.0.0.1:1"}));
+    let owner = other_has_the_microphone(dir.path(), true);
+    let voice = fake(
+        dir.path(),
+        &[r#"{"ev":"dictation","event":{"ev":"level","level":1,"ms":32}}"#],
+    );
+    let mut shown = desk(dir.path(), &voice);
     voice.hold(Ask::Start(1));
-    let News::Nothing(Trouble::Other(why)) = next(&mut shown).await.news else {
-        panic!("it recorded");
-    };
-    assert!(why.contains("cluster"), "{why}");
-    other.kill().unwrap();
-    other.wait().unwrap();
+    assert!(matches!(next(&mut shown).await.news, News::Level { .. }));
+    let claim = dir.path().join("voice-borrow.json");
+    assert!(claim.exists(), "the other session is told to mute");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("voice-owner.json")).unwrap(),
+        owner
+    );
+    voice.hold(Ask::Finish);
+    let begun = Instant::now();
+    while claim.exists() {
+        assert!(begun.elapsed() < Duration::from_secs(10), "it listens again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(voice.dictation().is_some(), "the words are still to come");
+    voice.hold(Ask::Cancel);
 }
 
 #[test]
@@ -224,4 +256,14 @@ fn the_hold_on_the_microphone_is_renewed_every_five_seconds() {
     let last = Instant::now();
     assert!(!beat_is_due(last, last + Duration::from_millis(4999)));
     assert!(beat_is_due(last, last + Duration::from_secs(5)));
+}
+
+#[test]
+fn the_owner_file_of_voice_mode_says_that_it_mutes_for_a_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let _hold = Hold::take(dir.path(), "here".into(), 1).unwrap();
+    let owner = spidair_voice::owner::OwnerFile::new(dir.path().join("voice-owner.json"))
+        .holder()
+        .unwrap();
+    assert!(owner.is_some_and(|owner| owner.yields));
 }
