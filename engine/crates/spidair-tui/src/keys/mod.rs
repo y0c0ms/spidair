@@ -8,6 +8,8 @@
 
 mod altgr;
 mod chord;
+#[cfg(test)]
+mod clash_tests;
 
 use std::io;
 use std::path::Path;

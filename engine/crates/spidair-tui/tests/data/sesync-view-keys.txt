@@ -1,0 +1,5 @@
+# Keys `sesync view` takes while a session is focused (default --key). A test holds this to the code.
+# A copy of sesync: sesync/tests/data/view-keys.txt. Copy it again when that file changes.
+ctrl+space	the list
+ctrl+v	pastes this computer's clipboard into the session
+escape	cancels a file on its way or a drag, only then
