@@ -1,0 +1,11 @@
+---
+source: crates/spidair-boot/tests/it/boot_welcome.rs
+expression: "text(&painted_in(100, 30, &placeholder(), GlyphTier::Ascii))"
+---
+s p i d a i r
+-------------
+v0.2.13
+0 extensions
+
+Type a task and press enter to start.
+/ commands  .  /hotkeys  .  ctrl+l model  .  alt+\ panel
