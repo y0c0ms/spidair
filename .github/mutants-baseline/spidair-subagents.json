@@ -1,0 +1,9 @@
+{
+  "crate": "spidair-subagents",
+  "score": 100.0,
+  "caught": 918,
+  "missed": 0,
+  "timeout": 41,
+  "unviable": 114,
+  "run": "51609560415"
+}
