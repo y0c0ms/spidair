@@ -891,7 +891,12 @@ fn window_names(style: Windows, name_w: usize, shown: &[usize]) -> Line {
 /// The rows of a provider with windows, a balance, or a login that is over.
 fn provider_row(p: &WelcomeProvider, style: Windows, name_w: usize, shown: &[usize], w: usize, now: u64) -> Vec<Line> {
     let expired = p.access == Access::Expired;
-    let name = |width: usize| seg(format!("{:<width$}", trunc(&p.label, width.max(1))), Token::Text);
+    // Padded to cells, not characters: `{:<width$}` counts a wide character once.
+    let name = |width: usize| {
+        let mut label = trunc(&p.label, width.max(1));
+        label.push_str(&" ".repeat(width.saturating_sub(label.width())));
+        seg(label, Token::Text)
+    };
     if in_table(p) {
         let windows = windows_line(p, style, shown, now);
         return if style.beside {
@@ -1310,6 +1315,27 @@ mod hostile {
             let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
             render(&mut buf, Rect::new(0, 0, width, height), &d, &|_, _| {});
             let _ = height_for(width, &d);
+        }
+    }
+
+    /// A provider name with wide characters keeps its rows inside the part: the padding counts cells.
+    #[test]
+    fn a_wide_provider_name_keeps_its_rows_inside_the_screen() {
+        let t = "中文wordywordywordywordywordywordywordywordywordyw";
+        for width in usize::from(WELCOME_MIN_COLS)..=200 {
+            for height in [usize::MAX, 20] {
+                let paint = Paint {
+                    depth: None,
+                    light: false,
+                };
+                let laid = layout(width, height, &data(t, 0), GlyphTier::Nerd, paint);
+                let mut rows = laid
+                    .parts
+                    .iter()
+                    .flat_map(|p| p.rows.iter().map(|row| p.x + line_width(row)));
+                let over = rows.find(|end| *end > width);
+                assert_eq!(over, None, "a row ends past the {width} columns");
+            }
         }
     }
 

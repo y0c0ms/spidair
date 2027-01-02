@@ -232,6 +232,8 @@ pub struct App {
     queue: queue::QueueView,
     quit: bool,
     dirty: bool,
+    /// A resize event came since the last frame (see [`App::take_resized`]).
+    resized_to: Option<(u16, u16)>,
     commands: CommandData,
     /// The generation of the model list `commands` and an open `/model` panel hold: an answer from an older refresh
     /// read is dropped, since two of them may land in either order.
@@ -362,6 +364,7 @@ impl App {
             queue: queue::QueueView::default(),
             quit: false,
             dirty: true,
+            resized_to: None,
             commands: CommandData::default(),
             models_generation: 0,
             completion: Completion::default(),
@@ -582,6 +585,12 @@ impl App {
     /// True when something changed since the last [`draw`](Self::draw).
     pub fn needs_draw(&self) -> bool {
         self.dirty
+    }
+
+    /// Whether a resize came since the last frame: the terminal may have cut its picture even when the size is the last
+    /// frame's again (a shrink and a grow that arrive together), so nothing on it can be taken as still there.
+    pub(crate) fn take_resized(&mut self) -> bool {
+        self.resized_to.take().is_some()
     }
 
     /// Dialogs waiting, the shown one included.
@@ -809,7 +818,8 @@ impl App {
                 let m = pixel_mouse_to_cells(m);
                 self.mouse(m, now)
             }
-            Event::Resize(..) => {
+            Event::Resize(cols, rows) => {
+                self.resized_to = Some((cols, rows));
                 self.dirty = true;
                 None
             }

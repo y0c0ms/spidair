@@ -56,6 +56,11 @@ impl<W: Write> Term<W> {
     pub(super) fn draw(&mut self, app: &mut App) -> io::Result<()> {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
         let pictures = self.terminal.backend().pictures();
+        if app.take_resized() {
+            // Not `Terminal::clear`: with a fixed viewport it asks the terminal its size, which a test's buffer has none of.
+            ratatui::backend::Backend::clear_region(self.terminal.backend_mut(), ratatui::backend::ClearType::All)?;
+            self.terminal.swap_buffers();
+        }
         self.terminal.draw(|frame| {
             app.draw(frame);
             pictures.set(app.shows_picture());
@@ -483,6 +488,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use crossterm::event::Event;
     use ratatui::Terminal;
     use ratatui::TerminalOptions;
     use ratatui::Viewport;
@@ -821,6 +827,19 @@ mod tests {
             self.now += Duration::from_millis(16);
             split(&bytes)
         }
+    }
+
+    /// A shrink and a grow that arrive together leave the size as the last frame had it, and the terminal has cut its
+    /// picture meanwhile: the resize event alone must make the next frame paint every cell.
+    #[test]
+    fn a_resize_event_at_an_unchanged_size_paints_the_whole_screen_again() {
+        let mut stream = Stream::new(60, 20, 1);
+        let mut before = Screen::new(60, 20);
+        stream.draw(&mut before);
+        stream.app.handle_terminal(Event::Resize(60, 20), stream.now);
+        let mut cut = Screen::new(60, 20);
+        stream.draw(&mut cut);
+        assert_eq!(cut.rows, before.rows);
     }
 
     #[test]
