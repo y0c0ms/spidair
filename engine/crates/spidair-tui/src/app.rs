@@ -69,6 +69,7 @@ mod settings_tests;
 mod side;
 mod slash;
 mod term;
+mod tex_preview;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
@@ -248,6 +249,8 @@ pub struct App {
     edit: EditViews,
     /// The agent's open proposals as the side views were last told.
     proposed: Vec<(PathBuf, String)>,
+    /// The previews of `.tex` sources.
+    tex: tex_preview::TexPreviews,
     /// The main area's views and the tab strip above them: the Agent, the edit pane's files and a run's transcript (see
     /// [`panel::tabs`](crate::panel::tabs)). The transcript is the Agent's tab and the default.
     tabs: tabs::Tabs,
@@ -371,6 +374,7 @@ impl App {
             side: side::side_panel(keyboard.clone()),
             edit: EditViews::sharing(keyboard),
             proposed: Vec::new(),
+            tex: tex_preview::TexPreviews::default(),
             tabs: tabs::Tabs::new(),
             tabs_area: Rect::default(),
             edit_handoff: None,
@@ -979,6 +983,7 @@ impl App {
             ("run-view", self.run_view_deadline(now)),
             ("widgets", self.widgets.next_deadline(now)),
             ("edit", self.edit.next_deadline(now)),
+            ("tex-preview", self.tex.next_deadline(now)),
             ("prompt", self.prompt.next_deadline(now)),
             ("overlay-fade", self.overlay_fade.next_deadline()),
             ("first-frame", self.first_frame.next_deadline()),
@@ -1001,7 +1006,7 @@ impl App {
         self.sync_plan();
         let transcript = self.transcript.tick(now) | self.tick_run_view(now);
         let edit = self.edit.tick(now);
-        let drained = self.drain_edit(now);
+        let drained = self.drain_edit(now) | self.tick_tex_preview(now);
         let armed = self.prompt.quit_armed();
         let stopping = self.prompt.stop_armed();
         let branch = match self.prompt.tick(now) {

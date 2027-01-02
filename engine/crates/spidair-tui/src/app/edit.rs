@@ -27,10 +27,11 @@ use crate::panel::side::{SideView, ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
 use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
+use crate::tex_build;
 use crate::widgets::Level;
 
 /// The built page of a `.tex` source: the view that draws it, and what is said about it.
-struct TexPage {
+pub(super) struct TexPage {
     id: &'static str,
     host: Option<&'static str>,
     title: String,
@@ -91,6 +92,23 @@ impl App {
             marks_base: None,
         };
         self.open_edit_path(open, true, now);
+        self.preview_opened_tex(now);
+    }
+
+    /// A `.tex` file that was just opened gets its page in Canvas; one with no document around it stays as it is.
+    fn preview_opened_tex(&mut self, now: Instant) {
+        let Current::File(file) = self.main_view().clone() else {
+            return;
+        };
+        if !is_tex(&file) || self.root_of(&file).is_none() {
+            return;
+        }
+        if let Err(why) = self.show_tex_page(&file, 1)
+            && !why.starts_with("building")
+            && !why.contains("LuaLaTeX")
+        {
+            self.widgets.notify(format!("no page: {why}"), Level::Info, now);
+        }
     }
 
     /// Opens `path` in the edit pane's marked view: the whole file with its unstaged changes marked, scrolled to the
@@ -458,7 +476,7 @@ impl App {
     }
 
     /// The main file of `file`: of the PDF on show when that one includes it, else as [`tex_root`] finds it.
-    fn root_of(&mut self, file: &Path) -> Option<PathBuf> {
+    pub(super) fn root_of(&mut self, file: &Path) -> Option<PathBuf> {
         let shown = self
             .side
             .views_mut()
@@ -469,12 +487,23 @@ impl App {
             .or_else(|| tex_root(file))
     }
 
-    /// Opens the built PDF of `file`'s document at line `line`; `Err` says why there is no page.
+    /// Opens the page of `file`'s document at line `line`: the operator's PDF beside the main file when it is newer
+    /// than the sources, else the preview, built in the background when it is old. `Err` says why there is no page (yet).
     fn load_tex_page(&mut self, file: &Path, line: u32) -> Result<TexPage, String> {
         let Some(root) = self.root_of(file) else {
             return Err("no main .tex file in its folder or above includes it".to_owned());
         };
-        let pdf = root.with_extension("pdf");
+        let beside = root.with_extension("pdf");
+        let preview = self.tex.tools.preview(&root);
+        let builds = self.tex.tools.can_build();
+        let own = tex_build::is_newer(&beside, &root);
+        let stale = builds && !own && !tex_build::is_newer(&preview, &root);
+        // Without a program that builds, the PDF beside it is the page, however old.
+        let pdf = if own || (!builds && (beside.is_file() || !preview.is_file())) {
+            beside
+        } else {
+            preview.clone()
+        };
         let shown = self
             .side
             .views_mut()
@@ -484,18 +513,38 @@ impl App {
             .as_deref()
             .filter(|on| *on != pdf && on.parent() == root.parent() && !on.with_extension("synctex.gz").is_file())
             .map(file_label);
-        if !pdf.is_file() {
+        if !pdf.is_file() && !builds {
             let other = other.map_or_else(String::new, |other| {
                 format!("; {other} has no .synctex.gz, so it is not taken for its page")
             });
             return Err(format!(
-                "{} is not built (no {} beside it){other}",
+                "{} is not built (no {} beside it){other}; no LaTeX is installed to preview it",
                 file_label(&root),
                 file_label(&pdf)
             ));
         }
         if !self.caps_for(&pdf) {
             return Err("PDF support is an extension that is off here (`spidair ext install pdf`)".to_owned());
+        }
+        let missing = !pdf.is_file();
+        let held = stale && self.tex.held(&root);
+        self.hold_build(file, held);
+        let stale = stale && !held;
+        if builds {
+            self.tex.watch(&root, file, line, stale, missing);
+        }
+        if stale {
+            self.widgets
+                .notify("building the preview…", Level::Info, Instant::now());
+        }
+        if missing && held {
+            let name = file_label(&root);
+            return Err(format!(
+                "{name} builds with LuaLaTeX, which can write files: the operator presses Build over its source"
+            ));
+        }
+        if missing {
+            return Err(format!("building the preview of {}…", file_label(&root)));
         }
         let Some(view) = self.side.views_mut().find(|view| view.accepts(&pdf)) else {
             return Err("no tab shows documents here".to_owned());
@@ -507,6 +556,9 @@ impl App {
         view.show_source_line(file, line);
         let (id, host, title) = (view.id(), view.host(), view.title().to_owned());
         let mut said = file_label(&pdf);
+        if pdf == preview {
+            said = format!("preview of {}", file_label(&root));
+        }
         if let Some(other) = other {
             said = format!("{said}, in place of {other}, which has no .synctex.gz");
         }
@@ -521,7 +573,7 @@ impl App {
 
     /// [`Self::load_tex_page`] for a source that was opened: the page comes to Canvas, and waits behind a field the
     /// operator types in or a column that has the keys on another tab.
-    fn show_tex_page(&mut self, file: &Path, line: u32) -> Result<TexPage, String> {
+    pub(super) fn show_tex_page(&mut self, file: &Path, line: u32) -> Result<TexPage, String> {
         let waits = self.side.types_elsewhere() || (self.side.focused() && self.side.current_id() != Some("diagrams"));
         let page = self.load_tex_page(file, line)?;
         if waits {
@@ -568,23 +620,16 @@ impl App {
     /// The agent's proposal: shown in the source and on the page, written only on the operator's `y`.
     fn propose(&mut self, change: document::Change, call: DocCall) {
         let tex = is_tex(&change.file);
-        let root = tex
-            .then(|| {
-                self.root_of(&change.file)
-                    .or_else(|| change.whole.then(|| change.file.clone()))
-            })
-            .flatten();
         let key = self.show_source(change.file.clone(), Some(change.line), false);
         let note = match tex.then(|| self.show_tex_page(&key, change.line)) {
-            Some(Err(why)) if root.is_some() => format!(" · no page: {why}; y builds it"),
-            Some(Err(why)) => format!(" · no page: {why}; it will not be built"),
+            Some(Err(why)) => format!(" · no page: {why}"),
             _ => String::new(),
         };
         let now = Instant::now();
         let Some(view) = self.edit.view_of(&key) else {
             return call.answer("the source did not open");
         };
-        view.propose(change.proposal, root, now);
+        view.propose(change.proposal, now);
         let open = view.proposals().len();
         self.sync_proposals();
         call.answer(format!(
@@ -734,6 +779,10 @@ impl App {
     pub(super) fn drain_edit(&mut self, now: Instant) -> bool {
         let mut drained = false;
         self.sync_proposals();
+        if let Some(file) = self.edit.take_build_wanted() {
+            self.approve_build(&file, now);
+            drained = true;
+        }
         if let Some((file, line)) = self.edit.take_page_wanted() {
             self.show_page_of(&file, line, now);
             drained = true;
@@ -787,7 +836,7 @@ pub(super) enum EditSide {
 }
 
 /// The name a host tab lists an opened file by: its file name.
-fn file_label(path: &Path) -> String {
+pub(super) fn file_label(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
@@ -929,7 +978,7 @@ mod tests {
         app.document_call(DocCall::new(request, reply));
         let said = answer.try_recv().expect("answered");
         assert!(said.starts_with("proposed → report.tex:1 (1 open)"), "{said}");
-        assert!(said.contains("will not be built"), "{said}");
+        assert!(said.contains("no page: no main .tex file"), "{said}");
         assert!(app.edit.is_open() && !app.edit.is_focused());
         assert_eq!(app.edit.proposed(), [(file.clone(), "one".to_owned())]);
         assert_eq!(fs::read_to_string(file).expect("read"), "one\n");
@@ -1603,6 +1652,101 @@ mod tests {
             let shown = screen(&mut app, SCREEN.0, SCREEN.1);
             assert_eq!(shown.contains("no page for this line"), told, "{shown}");
         }
+    }
+
+    /// Opening a `.tex` file brings its page to Canvas by itself: built first when there is no PDF of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_tex_file_that_is_opened_gets_a_preview_in_canvas() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, main) = thesis();
+        let latexmk = dir.path().join("latexmk");
+        let body = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -outdir=*) out=${a#-outdir=};; esac; done\n\
+                    echo %PDF >\"$out/main.pdf\"\n";
+        fs::write(&latexmk, body).expect("write");
+        fs::set_permissions(&latexmk, fs::Permissions::from_mode(0o755)).expect("mode");
+        let (mut app, pdfs) = with_pdfs(None, true);
+        app.tex.tools.search = dir.path().into();
+        app.tex.tools.cache = dir.path().join("spidair/tex-preview");
+        app.select_view("files");
+        app.open_edit_view(Some(main.clone()), None, Instant::now());
+        assert!(screen(&mut app, SCREEN.0, SCREEN.1).contains("building the preview"));
+        let limit = Instant::now() + Duration::from_secs(10);
+        while pdfs.opened() == 0 {
+            assert!(Instant::now() < limit, "no preview");
+            std::thread::sleep(Duration::from_millis(5));
+            app.tick(Instant::now());
+        }
+        assert_eq!(app.side.current_id(), Some("diagrams"));
+        assert!(!main.with_extension("pdf").exists(), "nothing beside the source");
+
+        // His own PDF, newer than the sources, is the page; one older than them is not.
+        let own = main.with_extension("pdf");
+        fs::write(&own, "%PDF").expect("write");
+        assert_eq!(
+            app.load_tex_page(&main, 1).expect("a page").said,
+            "main.pdf; no main.synctex.gz, so p and page clicks do not work"
+        );
+        let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = fs::File::options().write(true).open(&own).expect("open");
+        file.set_modified(past).expect("date");
+        let page = app.load_tex_page(&main, 1).expect("a page");
+        assert!(page.said.starts_with("preview of main.tex"), "{}", page.said);
+    }
+
+    /// A `LuaLaTeX` document builds neither by being opened nor by a change, until `Build` was pressed; then by itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_lualatex_document_is_built_only_after_the_operator_says_yes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, main) = thesis();
+        let lua = |text: &str| {
+            let source = format!("% !TeX program = lualatex\n\\documentclass{{article}}\n{text}\n");
+            fs::write(&main, source).expect("write");
+        };
+        lua("x");
+        let latexmk = dir.path().join("latexmk");
+        let body = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -outdir=*) out=${a#-outdir=};; esac; done\n\
+                    /bin/cp main.tex \"$out/main.pdf\"\n";
+        fs::write(&latexmk, body).expect("write");
+        fs::set_permissions(&latexmk, fs::Permissions::from_mode(0o755)).expect("mode");
+        let (mut app, pdfs) = with_pdfs(None, true);
+        app.tex.tools.search = dir.path().into();
+        app.tex.tools.cache = dir.path().join("spidair/tex-preview");
+        let preview = app.tex.tools.preview(&main);
+        let built = |app: &mut App, text: &str| {
+            let limit = Instant::now() + Duration::from_secs(10);
+            let mut now = Instant::now();
+            while !fs::read_to_string(&preview).is_ok_and(|pdf| pdf.contains(text)) {
+                assert!(Instant::now() < limit, "no preview with {text}");
+                now += Duration::from_millis(700);
+                app.tick(now);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Ticks far enough apart for a change to be seen and to settle.
+        let tick = |app: &mut App| {
+            let mut now = Instant::now();
+            for _ in 0..5 {
+                now += Duration::from_millis(700);
+                app.tick(now);
+            }
+        };
+        app.open_edit_view(Some(main.clone()), None, Instant::now());
+        assert!(screen(&mut app, SCREEN.0, SCREEN.1).contains("[b Build]  not built by itself"));
+        lua("changed");
+        tick(&mut app);
+        assert!(!preview.exists() && tex_build::compile(&main, &app.tex.tools).is_err());
+
+        let b = KeyEvent::from(KeyCode::Char('b'));
+        app.edit.on_key(b, Instant::now());
+        app.drain_edit(Instant::now());
+        built(&mut app, "changed");
+        assert!(!screen(&mut app, SCREEN.0, SCREEN.1).contains("[b Build]"));
+        tick(&mut app);
+        assert!(pdfs.opened() > 0, "the page is on show");
+        lua("again");
+        built(&mut app, "again");
     }
 
     /// The `document` tool opening a source: a LaTeX one comes with its page, a Markdown one has none to look for.

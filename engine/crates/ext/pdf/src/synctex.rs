@@ -4,6 +4,7 @@
 //! A quote's reference is matched by text, not by the position `SyncTeX` records: a passage is found where its first and
 //! last words are on a source line. LaTeX macros, hyphenation and ligatures can keep a passage from matching; then no source reference is given.
 
+use spidair_tui::tex_build::source_dir_of;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -97,7 +98,7 @@ pub fn source_lines(source: &str, quote: &str) -> Option<(u32, u32)> {
 pub fn reference_for(pdf: &Path, quote: &str) -> Option<String> {
     let gz = sidecar_path(pdf)?;
     let synctex = read_text(&gz).ok()?;
-    let tex = tex_source(&synctex, pdf.parent()?)?;
+    let tex = tex_source(&synctex, &source_dir_of(pdf)?)?;
     let meta = fs::metadata(&tex).ok()?;
     if meta.len() > MAX_SOURCE_BYTES {
         return None;

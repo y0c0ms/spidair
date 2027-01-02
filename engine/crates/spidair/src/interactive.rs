@@ -753,6 +753,7 @@ fn ui_app(
         .with_restart_draft_file(restart_draft_file);
     let mut app = crate::paste_file_host::apply(app, config, cwd);
     app.set_icon_mode(icons);
+    app.set_tex_tools(spidair_tui::tex_build::TexTools::from_env());
     app.set_keybindings(Keymap::load(keys_file), Instant::now());
     app.set_runs_dir(spidair_subagents::runner::runs_dir(config.dir().path()));
     app

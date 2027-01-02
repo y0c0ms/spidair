@@ -8,14 +8,11 @@
     reason = "every cut is where a match or a newline starts or ends"
 )]
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,8 +27,6 @@ use crate::widgets::Level;
 
 /// A `y`, `n` or `e` this soon after a proposal appeared was typed for something else.
 const TOO_SOON: Duration = Duration::from_millis(500);
-/// How long a LaTeX build may run.
-const BUILD_WITHIN: Duration = Duration::from_mins(3);
 /// The foot while a proposal is on screen.
 pub(super) const KEYS_PROPOSAL: &str =
     "y accept · n refuse · e edit here · ] next · [ previous · i type · esc to prompt";
@@ -45,7 +40,7 @@ pub struct Proposal {
     pub new: String,
 }
 
-/// How an accept or a build ended.
+/// How an accept ended.
 type Outcome = Result<(), String>;
 
 /// What a `y` set out to write, kept until the write answers.
@@ -54,10 +49,9 @@ struct Accepting {
     answer: Receiver<Outcome>,
     path: PathBuf,
     proposal: Proposal,
-    root: Option<PathBuf>,
 }
 
-/// The pane's proposals and the accept or build that runs for them.
+/// The pane's proposals and the accept that runs for them.
 #[derive(Debug, Default)]
 pub(super) struct Review {
     pub(super) list: Vec<Proposal>,
@@ -76,18 +70,14 @@ pub(super) struct Review {
     pub(super) arrived: Option<Instant>,
     /// One arrived while the operator typed: it is new to him when he stops.
     pub(super) queued: bool,
-    /// The `.tex` a LaTeX build starts from, when there is one.
-    pub(super) build_root: Option<PathBuf>,
     /// What the operator decided, for the agent's next call.
     pub(super) decisions: Vec<String>,
     accepting: Option<Accepting>,
-    building: Option<Receiver<Outcome>>,
 }
 
-/// What is kept beside a source: the open proposals and the document to build.
+/// What is kept beside a source: the open proposals.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Kept {
-    root: Option<PathBuf>,
     proposals: Vec<Proposal>,
 }
 
@@ -100,7 +90,7 @@ fn kept(path: &Path) -> Option<Kept> {
 }
 
 /// Keeps `list` beside `path`, or removes what was kept when it is empty.
-fn keep(path: &Path, root: Option<&Path>, list: &[Proposal]) -> Result<(), String> {
+fn keep(path: &Path, list: &[Proposal]) -> Result<(), String> {
     let file = sidecar(path);
     if fs::symlink_metadata(&file).is_ok() && !plain(&file) {
         return Err("its file is not a plain file".into());
@@ -110,7 +100,6 @@ fn keep(path: &Path, root: Option<&Path>, list: &[Proposal]) -> Result<(), Strin
         return Ok(());
     }
     let all = Kept {
-        root: root.map(Path::to_path_buf),
         proposals: list.to_vec(),
     };
     let text = serde_json::to_string(&all).map_err(|e| e.to_string())?;
@@ -118,7 +107,7 @@ fn keep(path: &Path, root: Option<&Path>, list: &[Proposal]) -> Result<(), Strin
 }
 
 /// The files `tex` names with `\input`, `\include`, `\subfile` or `\import`, as written.
-fn inputs(tex: &str) -> Vec<String> {
+pub(crate) fn inputs(tex: &str) -> Vec<String> {
     let mut found = Vec::new();
     for line in tex.lines() {
         // A comment starts at a `%` that no backslash escapes.
@@ -216,42 +205,6 @@ fn starts_a_line(tex: &Path, command: &str) -> bool {
         && fs::read_to_string(tex).is_ok_and(|text| text.lines().any(|line| line.trim_start().starts_with(command)))
 }
 
-/// Who waits for the next build of each root that is being built.
-static BUILDS: Mutex<BTreeMap<PathBuf, Vec<Sender<Outcome>>>> = Mutex::new(BTreeMap::new());
-
-/// Who waits for the build of `root` that starts now; `None`, and the root is free again, when nobody does.
-fn next_in_turn(root: &Path) -> Option<Vec<Sender<Outcome>>> {
-    let mut builds = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
-    let waiting = builds.get_mut(root).map(std::mem::take).unwrap_or_default();
-    if waiting.is_empty() {
-        builds.remove(root);
-        return None;
-    }
-    Some(waiting)
-}
-
-/// Runs `build` on `root`, one at a time for a root across all panes: a call while one runs gets the answer of one more
-/// build after it, shared with every other such call.
-fn build_in_turn(root: PathBuf, build: impl Fn(&Path) -> Outcome + Send + 'static) -> Receiver<Outcome> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut builds = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(waiting) = builds.get_mut(&root) {
-        waiting.push(tx);
-        return rx;
-    }
-    builds.insert(root.clone(), vec![tx]);
-    drop(builds);
-    std::thread::spawn(move || {
-        while let Some(waiting) = next_in_turn(&root) {
-            let outcome = build(&root);
-            for tx in waiting {
-                let _ = tx.send(outcome.clone());
-            }
-        }
-    });
-    rx
-}
-
 /// How many times `old` stands in `text`, and where first.
 #[must_use]
 pub fn occurrences(text: &str, old: &str) -> (usize, Option<usize>) {
@@ -305,81 +258,6 @@ fn accept_on_disk(path: &Path, proposal: &Proposal) -> Result<(), String> {
         return Err("the file changed just now: press y again".into());
     }
     write_atomic(path, &next).map(drop).map_err(|e| e.to_string())
-}
-
-/// The program `name` in an absolute folder of `PATH`, and that `PATH` without its relative folders: a program lying
-/// in the document's folder is never run.
-fn on_path(name: &str, search: &OsStr) -> Option<(PathBuf, OsString)> {
-    let dirs: Vec<PathBuf> = std::env::split_paths(search).filter(|dir| dir.is_absolute()).collect();
-    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let found = dirs.iter().map(|dir| dir.join(&exe)).find(|file| file.is_file())?;
-    Some((found, std::env::join_paths(dirs).ok()?))
-}
-
-/// Builds `root` with `latexmk`, or with two passes of `pdflatex` where there is none. Nothing the document's folder
-/// holds says what runs: no rc file (`-norc`; a `latexmkrc` is Perl code) and no shell escape.
-pub fn build_latex(root: &Path) -> Result<(), String> {
-    build_latex_on(root, &std::env::var_os("PATH").unwrap_or_default(), BUILD_WITHIN)
-}
-
-/// [`build_latex`] with the programs of `search`, a `PATH`, each command for `within` at most.
-fn build_latex_on(root: &Path, search: &OsStr, within: Duration) -> Result<(), String> {
-    let name = root.file_name().and_then(|n| n.to_str()).ok_or("an unreadable name")?;
-    if name.contains(['"', '\'', '`', '$', '\\', '\n']) {
-        return Err(format!("not built: {name} has a character a shell would read"));
-    }
-    let flags = ["-synctex=1", "-interaction=nonstopmode", "-halt-on-error"];
-    let file = format!("./{name}");
-    if let Some((latexmk, path)) = on_path("latexmk", search) {
-        let mut command = Command::new(latexmk);
-        command
-            .args(["-norc", "-pdf"])
-            .args(flags)
-            .arg("-pdflatex=pdflatex -no-shell-escape %O %S")
-            .arg(file);
-        return run(command, path, root, within);
-    }
-    let (pdflatex, path) = on_path("pdflatex", search).ok_or("neither latexmk nor pdflatex is installed")?;
-    // The second pass fills in the references the first one wrote down.
-    for _ in 0..2 {
-        let mut command = Command::new(&pdflatex);
-        command.arg("-no-shell-escape").args(flags).arg(&file);
-        run(command, path.clone(), root, within)?;
-    }
-    Ok(())
-}
-
-/// Runs one build command in the folder of `root`, for `within` at most.
-fn run(mut command: Command, path: OsString, root: &Path, within: Duration) -> Result<(), String> {
-    command
-        .current_dir(root.parent().ok_or("no folder")?)
-        .env("PATH", path)
-        .env("shell_escape", "f")
-        .env("openout_any", "p")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) if status.success() => return Ok(()),
-            Some(_) => return Err(format!("see {}", root.with_extension("log").display())),
-            None if started.elapsed() > within => {
-                // The engines latexmk started go with it.
-                #[cfg(unix)]
-                if let Ok(id) = i32::try_from(child.id()) {
-                    let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(id), nix::sys::signal::Signal::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("stopped after three minutes".into());
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
 }
 
 fn on_thread(work: impl FnOnce() -> Result<(), String> + Send + 'static) -> Receiver<Outcome> {
@@ -488,11 +366,8 @@ impl EditView {
 
     /// Takes a proposal of the agent: it is shown, and kept beside the file until the operator decides. While he types in
     /// the file it waits, and his keys stay text; while the pane has his keys, the one he looks at stays in front.
-    pub fn propose(&mut self, proposal: Proposal, build_root: Option<PathBuf>, now: Instant) {
+    pub fn propose(&mut self, proposal: Proposal, now: Instant) {
         let looked_at = self.is_focused() && !self.review.list.is_empty();
-        if build_root.is_some() {
-            self.review.build_root = build_root;
-        }
         let list = &mut self.review.list;
         let at = if let Some(at) = list.iter().position(|p| p.old == proposal.old) {
             list[at] = proposal;
@@ -528,7 +403,7 @@ impl EditView {
         self.mode == Mode::File && self.focus == Focus::Nav && !self.review.list.is_empty()
     }
 
-    /// The proposals kept beside the file, read when it opens. An accept or a build that runs is kept, and for the file
+    /// The proposals kept beside the file, read when it opens. An accept that runs is kept, and for the file
     /// that was open already so is the place in the list.
     pub(super) fn load_proposals(&mut self) {
         let old = std::mem::take(&mut self.review);
@@ -537,7 +412,6 @@ impl EditView {
             path: self.path.clone(),
             decisions: old.decisions,
             accepting: old.accepting,
-            building: old.building,
             ..Review::default()
         };
         if same {
@@ -547,21 +421,8 @@ impl EditView {
         let Some(path) = self.path.clone() else {
             return;
         };
-        self.review.build_root = Some(path.as_path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")))
-            .and_then(tex_root)
-            .filter(|root| root.with_extension("pdf").is_file());
         if let Some(kept) = kept(&path) {
             self.review.list = kept.proposals;
-            // Only a document in a folder above the file, as the one it was proposed for was.
-            let above = |root: &PathBuf| {
-                root.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"))
-                    && root.parent().is_some_and(|dir| path.starts_with(dir))
-                    && plain(root)
-            };
-            if let Some(root) = kept.root.filter(above) {
-                self.review.build_root = Some(root);
-            }
         }
         self.review.current = self.review.current.min(self.review.list.len().saturating_sub(1));
     }
@@ -570,7 +431,7 @@ impl EditView {
         let Some(path) = &self.path else {
             return;
         };
-        if let Err(e) = keep(path, self.review.build_root.as_deref(), &self.review.list) {
+        if let Err(e) = keep(path, &self.review.list) {
             self.notice = Some((format!("the proposal is not kept: {e}"), Level::Warning));
         }
     }
@@ -670,12 +531,11 @@ impl EditView {
             answer: on_thread(move || accept_on_disk(&file, &change)),
             path,
             proposal,
-            root: self.review.build_root.clone(),
         });
     }
 
-    /// The write of `done` succeeded: its proposal goes, and its document is built.
-    fn accepted(&mut self, done: Accepting) {
+    /// The write of `done` succeeded: its proposal goes. The preview of its document follows the file on disk.
+    fn accepted(&mut self, done: &Accepting) {
         self.record("accepted", &done.path, &done.proposal);
         if self.path.as_deref() == Some(done.path.as_path()) {
             if let Some(at) = self.review.list.iter().position(|p| *p == done.proposal) {
@@ -684,15 +544,9 @@ impl EditView {
             self.start_read();
         } else if let Some(mut other) = kept(&done.path) {
             other.proposals.retain(|p| *p != done.proposal);
-            if let Err(e) = keep(&done.path, other.root.as_deref(), &other.proposals) {
+            if let Err(e) = keep(&done.path, &other.proposals) {
                 self.notice = Some((format!("the proposal is not dropped: {e}"), Level::Warning));
             }
-        }
-        if let Some(root) = done.root {
-            self.build(root);
-        } else if done.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
-            let notice = "written, not built: no PDF of it is known";
-            self.notice = Some((notice.to_owned(), Level::Warning));
         }
     }
 
@@ -722,19 +576,7 @@ impl EditView {
         self.begin_edit();
     }
 
-    /// Starts the LaTeX build of the file's document, after it was written.
-    pub(super) fn build_after_write(&mut self) {
-        if let Some(root) = self.review.build_root.clone() {
-            self.build(root);
-        }
-    }
-
-    fn build(&mut self, root: PathBuf) {
-        self.notice = Some(("building the PDF…".to_owned(), Level::Info));
-        self.review.building = Some(build_in_turn(root, build_latex));
-    }
-
-    /// Takes what the accept and the build have answered; true when the pane looks different.
+    /// Takes what the accept has answered; true when the pane looks different.
     pub(super) fn drain_review(&mut self) -> bool {
         let mut moved = false;
         let answered = self.review.accepting.as_ref().and_then(|a| a.answer.try_recv().ok());
@@ -743,24 +585,16 @@ impl EditView {
         {
             moved = true;
             match result {
-                Ok(()) => self.accepted(done),
+                Ok(()) => self.accepted(&done),
                 Err(e) => self.notice = Some((format!("not applied: {e}"), Level::Warning)),
             }
-        }
-        if let Some(result) = self.review.building.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.review.building = None;
-            moved = true;
-            self.notice = Some(match result {
-                Ok(()) => ("PDF built".to_owned(), Level::Info),
-                Err(e) => (format!("PDF not built: {e}"), Level::Error),
-            });
         }
         moved
     }
 
-    /// Whether an accept or a build runs.
+    /// Whether an accept runs.
     pub(super) fn review_busy(&self) -> bool {
-        self.review.accepting.is_some() || self.review.building.is_some()
+        self.review.accepting.is_some()
     }
 
     /// The file's lines with the proposals drawn in them, the current one near the top.

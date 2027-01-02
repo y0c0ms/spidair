@@ -37,7 +37,7 @@ fn proposed(dir: &Path, text: &str, change: Proposal) -> (EditView, PathBuf) {
     let mut view = EditView::new();
     view.open(file.clone(), None);
     wait(&mut view, EditView::is_loaded);
-    view.propose(change, None, a_while_ago());
+    view.propose(change, a_while_ago());
     screen(&mut view);
     (view, file)
 }
@@ -89,7 +89,7 @@ fn unsaved_typing_wins_over_y_and_e_leaves_the_file_alone() {
     assert_eq!(view.text(), "a B c\n");
     assert_eq!(fs::read_to_string(&file).expect("read"), "a b c\n");
     view.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), Instant::now());
-    view.propose(proposal("c", "C"), None, a_while_ago());
+    view.propose(proposal("c", "C"), a_while_ago());
     press(&mut view, 'y');
     assert!(!view.review_busy());
     assert_eq!(fs::read_to_string(&file).expect("read"), "a b c\n");
@@ -99,37 +99,12 @@ fn unsaved_typing_wins_over_y_and_e_leaves_the_file_alone() {
 fn a_y_typed_as_the_proposal_appears_accepts_nothing_and_a_proposal_outlives_the_pane() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, file) = proposed(dir.path(), "a\n", proposal("a", "b"));
-    view.propose(proposal("a", "b"), None, Instant::now());
+    view.propose(proposal("a", "b"), Instant::now());
     press(&mut view, 'y');
     assert!(!view.review_busy());
     let mut again = EditView::new();
     again.open(file, None);
     assert_eq!(again.proposals(), [proposal("a", "b")]);
-}
-
-/// A folder that tries to run things: a `\write18` in the source and a `latexmkrc`, which is Perl code. Neither runs.
-/// Needs `pdflatex`; without it the build refuses and there is nothing to see.
-#[cfg(unix)]
-#[test]
-fn a_hostile_folder_runs_nothing_when_it_is_built() {
-    let dir = tempfile::tempdir().expect("dir");
-    let tex = dir.path().join("report.tex");
-    let source = "\\documentclass{article}\\begin{document}\\immediate\\write18{touch escaped}Hi\\end{document}\n";
-    fs::write(&tex, source).expect("write");
-    for rc in ["latexmkrc", ".latexmkrc"] {
-        fs::write(
-            dir.path().join(rc),
-            "system('touch from_rc');\n$pdflatex = 'touch from_rc';\n",
-        )
-        .expect("write");
-    }
-    let built = build_latex(&tex);
-    assert!(!dir.path().join("escaped").exists(), "shell escape ran");
-    assert!(!dir.path().join("from_rc").exists(), "a latexmkrc ran");
-    if on_path("pdflatex", &std::env::var_os("PATH").expect("a PATH")).is_some() {
-        built.expect("builds");
-        assert!(dir.path().join("report.pdf").is_file());
-    }
 }
 
 /// A folder may hold a link under the proposals' name: nothing is written through it.
@@ -157,7 +132,7 @@ fn y_writes_the_proposal_that_is_drawn_when_two_stand_on_one_line() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, file) = proposed(dir.path(), "a b c\n", proposal("a", "A"));
     view.blur();
-    view.propose(proposal("c", "C"), None, a_while_ago());
+    view.propose(proposal("c", "C"), a_while_ago());
     let shown = screen(&mut view);
     assert!(shown.contains("+a b C") && !shown.contains("+A b c"), "{shown}");
     press(&mut view, 'y');
@@ -175,7 +150,7 @@ fn a_proposal_arriving_while_he_types_leaves_him_typing() {
     view.open(file.clone(), None);
     wait(&mut view, EditView::is_loaded);
     press(&mut view, 'i');
-    view.propose(proposal("one", "two"), None, a_while_ago());
+    view.propose(proposal("one", "two"), a_while_ago());
     press(&mut view, 'y');
     press(&mut view, 'n');
     assert!(view.text().contains("yn"), "his letters are text: {:?}", view.text());
@@ -187,7 +162,7 @@ fn a_proposal_arriving_while_he_types_leaves_him_typing() {
 fn n_and_e_typed_as_the_proposal_appears_do_nothing() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, _file) = proposed(dir.path(), "a\n", proposal("a", "b"));
-    view.propose(proposal("a", "b"), None, Instant::now());
+    view.propose(proposal("a", "b"), Instant::now());
     press(&mut view, 'n');
     press(&mut view, 'e');
     assert_eq!(view.proposals().len(), 1);
@@ -200,7 +175,7 @@ fn the_proposal_that_was_accepted_is_the_one_removed() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, _file) = proposed(dir.path(), "a\n\nb\n", proposal("a", "A"));
     view.blur();
-    view.propose(proposal("b", "B"), None, a_while_ago());
+    view.propose(proposal("b", "B"), a_while_ago());
     screen(&mut view);
     press(&mut view, 'y');
     press(&mut view, '[');
@@ -217,21 +192,6 @@ fn an_accept_survives_the_file_being_opened_again() {
     view.open(file, None);
     wait(&mut view, |v| !v.review.decisions.is_empty());
     assert_eq!(view.proposals(), []);
-}
-
-#[test]
-fn a_chapter_keeps_its_build_root_after_a_reopen() {
-    let dir = tempfile::tempdir().expect("dir");
-    let root = dir.path().join("main.tex");
-    let chapter = dir.path().join("ch1.tex");
-    fs::write(&root, "\\documentclass{article}\\input{ch1}\n").expect("write");
-    fs::write(&chapter, "a\n").expect("write");
-    let mut view = EditView::new();
-    view.open(chapter.clone(), None);
-    view.propose(proposal("a", "b"), Some(root.clone()), a_while_ago());
-    let mut again = EditView::new();
-    again.open(chapter, None);
-    assert_eq!(again.review.build_root, Some(root));
 }
 
 #[test]
@@ -253,46 +213,10 @@ fn y_does_not_write_through_a_link() {
     let mut view = EditView::new();
     view.open(link, None);
     wait(&mut view, EditView::is_loaded);
-    view.propose(proposal("a", "b"), None, a_while_ago());
+    view.propose(proposal("a", "b"), a_while_ago());
     press(&mut view, 'y');
     wait(&mut view, |v| !v.review_busy());
     assert_eq!(fs::read_to_string(target).expect("read"), "a\n");
-}
-
-/// Review of 31 Dec, P1.4: a second `y` during a build started another one on the same `.aux`.
-#[test]
-fn one_build_of_a_root_runs_at_a_time_and_a_call_during_it_gets_the_next() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let (running, built) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (go, held) = std::sync::mpsc::channel::<()>();
-    let held = Arc::new(Mutex::new(held));
-    let ask = || {
-        let (running, built, held) = (running.clone(), built.clone(), held.clone());
-        build_in_turn(PathBuf::from("/in/turn/main.tex"), move |_| {
-            assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0, "two builds at once");
-            held.lock().expect("lock").recv().expect("let on");
-            running.fetch_sub(1, Ordering::SeqCst);
-            built.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-    };
-    let first = ask();
-    let until = Instant::now() + Duration::from_secs(10);
-    while running.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < until, "the build never started");
-        std::thread::yield_now();
-    }
-    let (second, third) = (ask(), ask());
-    go.send(()).expect("first");
-    go.send(()).expect("second");
-    for answer in [first, second, third] {
-        answer
-            .recv_timeout(Duration::from_secs(10))
-            .expect("answered")
-            .expect("built");
-    }
-    assert_eq!(built.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -353,7 +277,7 @@ fn y_scrolled_away_from_the_current_proposal_comes_back_to_it_before_it_writes()
     let dir = tempfile::tempdir().expect("dir");
     let text = (1..=60).map(|n| format!("line {n}.\n")).collect::<Vec<_>>().concat();
     let (mut view, file) = proposed(dir.path(), &text, proposal("line 2.\n", "second\n"));
-    view.propose(proposal("line 50.\n", "fiftieth\n"), None, a_while_ago());
+    view.propose(proposal("line 50.\n", "fiftieth\n"), a_while_ago());
     screen(&mut view);
     for _ in 0..45 {
         press(&mut view, 'j');
@@ -403,84 +327,6 @@ fn a_chapter_finds_the_main_file_that_includes_it() {
     assert_eq!(tex_root(&main), Some(main.clone()));
     write("a-planning.pdf", "%PDF");
     assert_eq!(tex_root(&chapter), Some(planning), "a built one before one that is not");
-}
-
-fn said(view: &EditView) -> &str {
-    view.notice.as_ref().map_or("", |(text, _)| text)
-}
-
-/// A folder with the shell script `body` as the program `name` in it: the search path of a build under test.
-#[cfg(unix)]
-fn programs(name: &str, body: &str) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().expect("dir");
-    let file = dir.path().join(name);
-    fs::write(&file, format!("#!/bin/sh\n{body}\n")).expect("write");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("mode");
-    dir
-}
-
-#[cfg(unix)]
-#[test]
-fn a_build_runs_latexmk_or_two_passes_of_pdflatex_and_says_how_it_ended() {
-    let dir = tempfile::tempdir().expect("dir");
-    let tex = dir.path().join("report.tex");
-    let ran = || fs::read_to_string(dir.path().join("ran")).unwrap_or_default();
-    let build = |bin: &tempfile::TempDir, ms| build_latex_on(&tex, bin.path().as_os_str(), Duration::from_millis(ms));
-
-    let latexmk = programs("latexmk", "/bin/sleep 0.3; echo \"$@\" >>ran");
-    assert_eq!(build(&latexmk, 20_000), Ok(()));
-    assert!(
-        ran().starts_with("-norc -pdf ") && ran().contains("-no-shell-escape"),
-        "{}",
-        ran()
-    );
-
-    let failing = programs("latexmk", "exit 1");
-    let said = build(&failing, 20_000).expect_err("failed");
-    assert!(said.contains("report.log"), "{said}");
-
-    let slow = programs("latexmk", "exec /bin/sleep 3");
-    assert_eq!(build(&slow, 100), Err("stopped after three minutes".into()));
-
-    fs::remove_file(dir.path().join("ran")).expect("remove");
-    let pdflatex = programs("pdflatex", "echo pass >>ran");
-    assert_eq!(build(&pdflatex, 20_000), Ok(()));
-    assert_eq!(ran(), "pass\npass\n");
-
-    let none = tempfile::tempdir().expect("dir");
-    assert!(build(&none, 20_000).expect_err("no programs").contains("installed"));
-    // A folder of `PATH` that is not absolute is not searched: it could be the document's own.
-    assert!(on_path("sh", OsStr::new("../../../../../../../../../../../../bin")).is_none());
-    assert!(on_path("sh", OsStr::new("/bin")).is_some());
-}
-
-#[test]
-fn a_build_after_a_write_says_so_until_it_has_ended() {
-    let dir = tempfile::tempdir().expect("dir");
-    let (mut view, _) = proposed(dir.path(), "a\n", proposal("a", "b"));
-    view.review.build_root = Some(dir.path().join("no$name.tex"));
-    view.build_after_write();
-    assert!(view.review_busy());
-    assert!(said(&view).starts_with("building the PDF"));
-    let now = Instant::now();
-    assert!(view.next_deadline(now).expect("a look at the build") > now);
-    wait(&mut view, |v| !v.review_busy());
-    assert!(said(&view).starts_with("PDF not built"));
-}
-
-/// The answer of a build is a change to draw, whatever else the tick finds.
-#[test]
-fn a_tick_that_takes_the_answer_of_a_build_asks_for_a_draw() {
-    let dir = tempfile::tempdir().expect("dir");
-    let (mut view, _) = proposed(dir.path(), "a\n", proposal("a", "b"));
-    let now = Instant::now();
-    view.tick(now);
-    let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(Ok(())).expect("send");
-    view.review.building = Some(rx);
-    assert!(view.tick(now));
-    assert_eq!(said(&view), "PDF built");
 }
 
 #[test]
@@ -537,7 +383,7 @@ fn a_line_asked_for_does_not_take_the_keys_from_typing() {
     view.begin_edit();
     view.show_line(1);
     assert!(view.editing());
-    view.propose(proposal("b", "d"), None, a_while_ago());
+    view.propose(proposal("b", "d"), a_while_ago());
     assert!(view.editing() && view.review.queued);
     assert_eq!(fs::read_to_string(file).expect("read"), "a\nb\n");
 }
@@ -582,7 +428,7 @@ fn p_asks_for_the_line_of_the_change_under_review_or_of_the_line_gone_to() {
     let mut view = EditView::new();
     view.open(file, None);
     wait(&mut view, EditView::is_loaded);
-    view.propose(proposal("line 30.\n", "thirtieth\n"), None, a_while_ago());
+    view.propose(proposal("line 30.\n", "thirtieth\n"), a_while_ago());
     screen(&mut view);
     press(&mut view, 'p');
     assert_eq!(view.take_page_wanted().map(|(_, line)| line), Some(30));
@@ -641,8 +487,8 @@ fn a_line_gone_to_stands_a_quarter_down_the_window() {
 fn the_brackets_go_round_the_proposals_both_ways() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, _) = proposed(dir.path(), "a\nb\nc\n", proposal("a", "A"));
-    view.propose(proposal("b", "B"), None, a_while_ago());
-    view.propose(proposal("c", "C"), None, a_while_ago());
+    view.propose(proposal("b", "B"), a_while_ago());
+    view.propose(proposal("c", "C"), a_while_ago());
     view.review.current = 0;
     for (key, at) in [(']', 1), (']', 2), (']', 0), ('[', 2), ('[', 1), ('[', 0)] {
         press(&mut view, key);
@@ -687,8 +533,8 @@ fn an_accept_that_answers_late_leaves_the_proposal_on_show_in_front() {
     for (moves, then) in [(1, "(1 of 2)"), (2, "(2 of 2)")] {
         let dir = tempfile::tempdir().expect("dir");
         let (mut view, _) = proposed(dir.path(), "a\nb\nc\n", proposal("a", "A"));
-        view.propose(proposal("b", "B"), None, a_while_ago());
-        view.propose(proposal("c", "C"), None, a_while_ago());
+        view.propose(proposal("b", "B"), a_while_ago());
+        view.propose(proposal("c", "C"), a_while_ago());
         view.review.current = 0;
         screen(&mut view);
         press(&mut view, 'y');
@@ -705,7 +551,7 @@ fn an_accept_that_answers_late_leaves_the_proposal_on_show_in_front() {
 fn an_accept_that_answers_after_another_file_was_opened_drops_only_its_own() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, file) = proposed(dir.path(), "a\nb\n", proposal("a", "A"));
-    view.propose(proposal("b", "B"), None, a_while_ago());
+    view.propose(proposal("b", "B"), a_while_ago());
     view.review.current = 0;
     screen(&mut view);
     press(&mut view, 'y');
@@ -720,65 +566,25 @@ fn an_accept_that_answers_after_another_file_was_opened_drops_only_its_own() {
 fn reading_the_same_file_again_keeps_the_place_and_what_was_decided() {
     let dir = tempfile::tempdir().expect("dir");
     let (mut view, file) = proposed(dir.path(), "a\nb\nc\n", proposal("a", "A"));
-    view.propose(proposal("b", "B"), None, a_while_ago());
-    view.propose(proposal("c", "C"), None, a_while_ago());
+    view.propose(proposal("b", "B"), a_while_ago());
+    view.propose(proposal("c", "C"), a_while_ago());
     screen(&mut view);
     press(&mut view, 'n');
     view.review.current = 1;
-    let (_tx, rx) = std::sync::mpsc::channel();
-    view.review.building = Some(rx);
     view.load_proposals();
     assert_eq!(view.review.current, 1);
-    assert!(view.review.arrived.is_some() && view.review.building.is_some());
+    assert!(view.review.arrived.is_some());
     assert_eq!(view.review.decisions.len(), 1);
     view.load_proposals();
     assert_eq!(view.review.current, 1);
     // Another file starts at its own first proposal.
     let other = dir.path().join("other.md");
     fs::write(&other, "x\ny\n").expect("write");
-    keep(&other, None, &[proposal("x", "X"), proposal("y", "Y")]).expect("kept");
+    keep(&other, &[proposal("x", "X"), proposal("y", "Y")]).expect("kept");
     view.path = Some(other);
     view.load_proposals();
     assert_eq!((view.review.current, view.review.arrived), (0, None));
     view.path = Some(file);
-}
-
-/// What is kept beside a source may name any file to build: only a LaTeX document in a folder above it is taken.
-#[test]
-fn the_document_to_build_is_a_tex_file_above_the_source() {
-    let dir = tempfile::tempdir().expect("dir");
-    let at = |name: &str| dir.path().join(name);
-    fs::create_dir(at("sub")).expect("dir");
-    for name in ["above.tex", "other.tex", "sub/notes.txt"] {
-        fs::write(at(name), "x\n").expect("write");
-    }
-    let root = |file: &str, kept_root: Option<&str>| {
-        let file = at(file);
-        fs::write(&file, "\\documentclass{article}\n").expect("write");
-        match kept_root {
-            Some(name) => keep(&file, Some(&at(name)), &[proposal("a", "b")]).expect("kept"),
-            None => keep(&file, None, &[]).expect("kept"),
-        }
-        let mut view = EditView::new();
-        view.path = Some(file);
-        view.load_proposals();
-        view.review.build_root
-    };
-    assert_eq!(root("sub/a.tex", None), None, "no PDF of it");
-    assert_eq!(root("sub/a.tex", Some("above.tex")), Some(at("above.tex")));
-    assert_eq!(root("sub/a.tex", Some("sub/notes.txt")), None);
-    assert_eq!(root("sub/a.tex", Some("sub/missing.tex")), None);
-    fs::create_dir(at("side")).expect("dir");
-    fs::write(at("side/b.tex"), "x\n").expect("write");
-    assert_eq!(root("sub/a.tex", Some("side/b.tex")), None, "not above");
-    fs::write(at("sub/a.pdf"), "%PDF").expect("write");
-    assert_eq!(root("sub/a.tex", None), Some(at("sub/a.tex")));
-    fs::write(at("sub/a.pdf"), "%PDF").expect("write");
-    fs::write(at("sub/a.md"), "x\n").expect("write");
-    let mut view = EditView::new();
-    view.path = Some(at("sub/a.md"));
-    view.load_proposals();
-    assert_eq!(view.review.build_root, None);
 }
 
 /// A change of `len` new lines: `len + 2` rows with the old line and the keys.
@@ -889,4 +695,8 @@ fn a_document_is_followed_through_two_hundred_files() {
     }
     assert!(includes(&at(0), &at(200)));
     assert!(!includes(&at(0), &at(201)));
+}
+
+fn said(view: &EditView) -> &str {
+    view.notice.as_ref().map_or("", |(text, _)| text)
 }

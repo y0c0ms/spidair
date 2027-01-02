@@ -71,7 +71,8 @@ use ratatui::layout::Rect;
 pub(crate) use self::chrome::fit_left;
 use self::jobs::{DiffRow, Reply, Stamp, Write};
 
-pub use self::proposal::{Proposal, applied, build_latex, occurrences};
+pub(crate) use self::proposal::inputs;
+pub use self::proposal::{Proposal, applied, occurrences};
 pub(crate) use self::proposal::{includes, tex_root};
 pub use self::views::EditViews;
 use crate::editor::Area;
@@ -273,6 +274,12 @@ pub struct EditView {
     page: usize,
     /// The file and line `p` asked the page of.
     page_wanted: Option<(PathBuf, u32)>,
+    /// The page of this LaTeX source is built only on the operator's yes: a row says so.
+    build_held: bool,
+    /// That row as last drawn, for the mouse.
+    build_row: Option<Rect>,
+    /// `Build` was pressed.
+    build_wanted: bool,
     /// The line the cursor goes to when the read lands (0-based).
     goto: Option<usize>,
     /// Id of the current job: a reply that names another id is stale and dropped.
@@ -354,6 +361,9 @@ impl EditView {
             page: 1,
             goto: None,
             page_wanted: None,
+            build_held: false,
+            build_row: None,
+            build_wanted: false,
             job: 0,
             next_check: None,
             error: None,

@@ -177,6 +177,11 @@ impl EditViews {
             .any(|view| view.is_tex() && view.path().is_some_and(|p| p.starts_with(dir)))
     }
 
+    /// The source whose `Build` was pressed, once.
+    pub(crate) fn take_build_wanted(&mut self) -> Option<PathBuf> {
+        self.views.iter_mut().find_map(EditView::take_build_wanted)
+    }
+
     /// The file and line whose page a pane asked for, once.
     pub(crate) fn take_page_wanted(&mut self) -> Option<(PathBuf, u32)> {
         self.views.iter_mut().find_map(EditView::take_page_wanted)

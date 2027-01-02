@@ -35,6 +35,7 @@ pub mod run_panel;
 pub mod scrollbar;
 pub mod settings;
 pub mod source;
+pub mod tex_build;
 pub mod text;
 pub mod todo_widget;
 pub mod transcript;

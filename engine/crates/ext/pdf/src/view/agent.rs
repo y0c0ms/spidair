@@ -104,10 +104,10 @@ impl PdfView {
         if self.word.is_some() {
             return;
         }
-        let folder = self.path.as_deref().and_then(std::path::Path::parent);
+        let folder = self.path.as_deref().and_then(spidair_tui::tex_build::source_dir_of);
         let words: Vec<String> = proposed
             .iter()
-            .filter(|(file, _)| folder.is_some_and(|dir| file.starts_with(dir)))
+            .filter(|(file, _)| folder.as_ref().is_some_and(|dir| file.starts_with(dir)))
             .map(|(_, old)| page_words(old))
             .filter(|words| !words.is_empty())
             .collect();

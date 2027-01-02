@@ -66,6 +66,7 @@ use crate::synctex;
 use crate::texts::Texts;
 use crate::toolbar::{self, Hit, Mode};
 use crate::worker::{Done, Worker, helper_path};
+use spidair_tui::tex_build::source_dir_of;
 
 /// The width of a sent page, in pixels: enough to read it, small enough for a prompt.
 const SEND_WIDTH_PX: u16 = 1000;
@@ -1803,10 +1804,10 @@ impl SideView for PdfView {
     }
 
     fn show_source_line(&mut self, file: &Path, line: u32) -> bool {
-        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, source_dir_of(pdf)?))) else {
             return false;
         };
-        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::place_of(&gz, dir, file, line));
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::place_of(&gz, &dir, file, line));
         let Some((page, at)) = found else {
             return false;
         };
@@ -2178,14 +2179,14 @@ impl PdfView {
         let Some((page, at)) = self.doc_point(column, row) else {
             return false;
         };
-        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, source_dir_of(pdf)?))) else {
             return false;
         };
-        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::source_at(&gz, dir, page, at));
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::source_at(&gz, &dir, page, at));
         let Some((file, line)) = found.filter(|(file, _)| file.is_file()) else {
             return false;
         };
-        let root_dir = dir.to_path_buf();
+        let root_dir = dir;
         self.request = Some(ViewRequest::ShowSource { root_dir, file, line });
         true
     }

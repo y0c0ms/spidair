@@ -2,7 +2,7 @@
 //! and in Edit, and where a click lands. The state it draws lives in [`super::EditView`]; see the
 //! [module docs of the pane](super) for the focus levels, the threading rule and the save rule.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -103,7 +103,7 @@ impl EditView {
                 self.set_mode(self.mode.other());
                 true
             }
-            KeyCode::Char('b') if plain && matches!(self.mode, Mode::Diff | Mode::Marked) => self.cycle_base(),
+            KeyCode::Char('b') if plain => self.b_key(),
             KeyCode::Char('j') if plain => self.scroll_by(1),
             KeyCode::Char('k') if plain => self.scroll_by(-1),
             KeyCode::Char('g') if plain => self.scroll_to(true),
@@ -313,8 +313,37 @@ impl EditView {
         }
     }
 
+    /// Shows or takes down the row that asks before this source's page is built.
+    pub(crate) fn hold_build(&mut self, held: bool) {
+        self.build_held = held;
+    }
+
+    /// The source whose `Build` was pressed, once.
+    pub(crate) fn take_build_wanted(&mut self) -> Option<PathBuf> {
+        std::mem::take(&mut self.build_wanted)
+            .then(|| self.path.clone())
+            .flatten()
+    }
+
+    /// `b`: `Build` where the row offers it, the next base in the diff and marked views.
+    fn b_key(&mut self) -> bool {
+        match self.mode {
+            Mode::File if self.build_held => self.press_build(),
+            Mode::Diff | Mode::Marked => self.cycle_base(),
+            _ => false,
+        }
+    }
+
+    fn press_build(&mut self) -> bool {
+        self.build_wanted = true;
+        true
+    }
+
     /// One left click: on the title's chips, on the body, or nowhere the pane knows.
     fn click(&mut self, at: Position, area: Rect) -> bool {
+        if self.build_row.is_some_and(|row| row.contains(at)) {
+            return self.press_build();
+        }
         if at.y == area.y {
             let Some((diff, file)) = self.chips else {
                 return false;
@@ -361,6 +390,7 @@ impl EditView {
         } else {
             Rect::new(area.x, area.y + 1, area.width, 0)
         };
+        let body = self.draw_build_row(body, buf, theme);
         self.draw_body(body, buf, theme);
         self.draw_foot(foot, buf, theme);
     }
@@ -509,6 +539,23 @@ impl EditView {
             usize::from(rect.width),
             theme.fg(Token::Dim),
         );
+    }
+
+    /// Over a source that is not built by itself: the button and why. Returns what is left for the body.
+    fn draw_build_row(&mut self, body: Rect, buf: &mut Buffer, theme: &Theme) -> Rect {
+        self.build_row = None;
+        if !self.build_held || self.mode != Mode::File || body.height < 2 {
+            return body;
+        }
+        let row = Rect { height: 1, ..body };
+        let text = "[b Build]  not built by itself: LuaLaTeX can write files";
+        buf.set_stringn(row.x, row.y, text, usize::from(row.width), theme.fg(Token::Warning));
+        self.build_row = Some(row);
+        Rect {
+            y: body.y + 1,
+            height: body.height - 1,
+            ..body
+        }
     }
 
     /// The body: the diff's lines, or the buffer.
