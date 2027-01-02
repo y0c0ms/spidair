@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/tests/it/panel_diagram.rs
+expression: screen(&rows)
+---
+┃  D Canvas  1/2 · 100%        D  »
+┃ ──────────────────────────────────
+┃  open: type or paste a path
+┃     ╭─Engine─────────────────────╮
+┃     │                            │
+┃     │  ┌───────────────┐     ╭───│
+┃     │  │ spidair-types │     (  Op
+┃     │  └───────────────┘     ╰───│
+┃     │          │                 │
+┃     │          │                 │
+┃     │          │                 │
+┃ [-] [+] [fit] ←/→ other diagrams ▸
+┃ ──────────────────────────────────
+┃ alt+0 settings · alt+1-9 tabs · …

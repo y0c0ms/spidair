@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/tests/it/panel_diagram.rs
+expression: "screen(&draw(&mut p, 40, 14))"
+---
+┃  1·D Canvas  1/1 · 100%          D  »
+┃ ──────────────────────────────────────
+┃  open: type or paste a path · ctrl+l
+┃ ────────────┐     ┌───────────────────
+┃  raw events │────▸│ Normalise each rec
+┃ ────────────┘     └───────────────────
+┃
+┃
+┃
+┃
+┃
+┃ [-] [+] [fit] ←/→ other diagrams · …◂▸
+┃ ──────────────────────────────────────
+┃ esc back to prompt · alt+1-9 tabs · …
