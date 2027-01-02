@@ -77,6 +77,11 @@ impl Segmenter {
         self.silence = Self::new(silence_ms).silence;
     }
 
+    /// The silence of the setting, in samples.
+    pub(crate) fn silence(&self) -> u64 {
+        self.silence
+    }
+
     /// How the utterance sounds in the pause under way.
     pub(crate) fn sounds(&mut self, over: Over) {
         self.over = over;

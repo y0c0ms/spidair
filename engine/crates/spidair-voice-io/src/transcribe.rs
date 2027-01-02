@@ -350,6 +350,20 @@ impl Turn {
         self.stt = stt;
     }
 
+    /// Asks whether `window`, which ends at sample `at` of utterance `utt`, is the user. False when nothing was asked:
+    /// no service, or none that has named a speaker.
+    pub(crate) fn ask_speaker(&self, utt: u64, at: u64, window: &[i16]) -> bool {
+        let Some(stt) = self.stt.clone().filter(|stt| stt.scores_speakers()) else {
+            return false;
+        };
+        let (tx, wav) = (self.tx.clone(), wav::encode_mono16(window, RATE));
+        std::thread::spawn(move || {
+            let him = clients::speaker(&stt, &wav).unwrap_or_default();
+            let _ = tx.send(Msg::Speaker(utt, at, him));
+        });
+        true
+    }
+
     /// The utterance is in a pause (called for each of its frames): its words so far are asked for, once.
     pub(crate) fn pause(&mut self) {
         let Some(open) = self.open.as_ref().filter(|open| open.early.is_none() && open.previews) else {
@@ -464,7 +478,7 @@ impl Turn {
     /// The frame joins the open utterance, the pre-roll, and a partial when one is due.
     /// `alone`: nothing of a reply sounds in the room.
     pub(crate) fn push(&mut self, frame: &[f32], start: u64, voiced: bool, alone: bool) {
-        let pcm: Vec<i16> = frame.iter().map(|v| to_pcm(*v)).collect();
+        let pcm = pcm(frame);
         self.alone = alone;
         if voiced {
             self.run.add(frame);
@@ -792,6 +806,11 @@ impl Turn {
             let _ = tx.send(work());
         });
     }
+}
+
+/// A front-end frame as 16-bit samples.
+pub(crate) fn pcm(frame: &[f32]) -> Vec<i16> {
+    frame.iter().map(|v| to_pcm(*v)).collect()
 }
 
 /// A front-end sample (-1..1) as 16-bit PCM for the WAV of a request.

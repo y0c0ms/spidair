@@ -13,6 +13,7 @@ use crate::echo_path::EchoPath;
 use crate::endpoint::{answer_sent_to_stt, sent_to_stt};
 use crate::gate::HalfDuplex;
 use crate::gen_queue::PlayQueue;
+use crate::his_voice::HisVoice;
 use crate::live;
 use crate::mode::{self, Mode, Platform};
 use crate::phrases;
@@ -207,6 +208,10 @@ pub(crate) struct Session {
     echo: EchoPath,
     canceller: SoftNlms,
     segmenter: Segmenter,
+    /// Whether the open utterance is still the user's own voice.
+    his: HisVoice,
+    /// The onset of an utterance begun by somebody who went on after him: its start is told when a window is him.
+    unannounced: Option<u64>,
     /// The capture front end (VM-10): the high-pass and the suppressor, before voice detection.
     front: FrontEnd,
     /// The voice detector (Silero v5, VM-11); None when the model does not load (a fault is reported at open).
@@ -309,6 +314,8 @@ impl Session {
             echo: EchoPath::new(echo_gain_db(), room_seed()),
             canceller: SoftNlms::new(),
             segmenter: Segmenter::new(open.silence_ms),
+            his: HisVoice::default(),
+            unannounced: None,
             front: FrontEnd::new(),
             detector: None,
             ear: Ear::default(),
@@ -845,7 +852,8 @@ impl Session {
         {
             self.last_voiced = voiced;
         }
-        self.barge_frame(start, voiced);
+        // Whoever goes on after his turn does not interrupt the reply.
+        self.barge_frame(start, voiced && !self.his.others());
         self.hear(&fe, start, forwarded, voiced);
         self.timeline = base + FRAME as u64;
         self.finish_probe();
@@ -934,11 +942,50 @@ impl Session {
             self.turn.push(fe, start, voiced, alone);
         } else {
             self.turn.forget();
+            self.his.forget();
         }
         if let Some(decision) = self.segment(start, forwarded, voiced) {
+            if matches!(decision, Decision::End { .. }) {
+                self.his.fell_quiet();
+            }
             self.decided(decision, start + FRAME as u64);
         }
+        if forwarded {
+            self.listen_for_him(fe, voiced, start + FRAME as u64);
+        }
         self.listen_ahead(start + FRAME as u64);
+    }
+
+    /// While an utterance is open, asks whether its last window is the user. Not with push to talk: the key says when.
+    fn listen_for_him(&mut self, fe: &[f32], voiced: bool, now: u64) {
+        let utt = self.turn.open_utt().filter(|_| !self.ptt_mode);
+        self.his.push(&crate::transcribe::pcm(fe), voiced, utt.is_some());
+        let Some(utt) = utt else { return };
+        if let Some(window) = self.his.due(utt, now)
+            && !self.turn.ask_speaker(utt, now, &window)
+        {
+            self.his.not_asked();
+        }
+    }
+
+    /// A verdict on a window: he is heard, or he is done while somebody goes on.
+    pub(crate) fn speaker(&mut self, utt: u64, at: u64, him: Option<bool>) {
+        let open = self.turn.open_utt();
+        if self.his.verdict(utt, at, him, open, self.segmenter.silence()) {
+            if let Some(decision) = self.segmenter.close(self.timeline) {
+                self.decided(decision, self.timeline);
+            }
+        } else if him == Some(true) && open == Some(utt) {
+            self.announce();
+        }
+    }
+
+    /// Tells the start of an utterance that was held back.
+    fn announce(&mut self) {
+        if let Some(onset) = self.unannounced.take() {
+            report_decision(Decision::Start { onset }, self.turn.open_utt());
+            self.wake_speech(Instant::now());
+        }
     }
 
     /// In a pause the words so far are recognised, and how they sound says how long the pause may last.
@@ -1037,10 +1084,17 @@ impl Session {
         match decision {
             Decision::Start { onset } => {
                 let utt = self.turn.start(onset, now);
-                report_decision(decision, Some(utt));
-                self.wake_speech(Instant::now());
+                if self.his.others() {
+                    self.unannounced = Some(onset);
+                } else {
+                    self.unannounced = None;
+                    report_decision(decision, Some(utt));
+                    self.wake_speech(Instant::now());
+                }
             }
             Decision::End { voiced_ms, .. } => {
+                // One held back is told whole: the transcription side says whether he was in it.
+                self.announce();
                 // The end names the utterance the turn has open: the one its start opened.
                 report_decision(decision, self.turn.open_utt());
                 for event in self.turn.end(voiced_ms, self.answers(now)) {
@@ -1489,6 +1543,8 @@ impl Session {
             echo: EchoPath::new(0.0, ROOM_SEED),
             canceller: SoftNlms::new(),
             segmenter: Segmenter::new(1000),
+            his: HisVoice::default(),
+            unannounced: None,
             front: FrontEnd::new(),
             detector: None,
             ear: Ear::default(),

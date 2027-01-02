@@ -13,6 +13,7 @@ mod dictate;
 mod down;
 mod echo_path;
 mod fixtures;
+mod his_voice;
 mod live_route;
 mod measure;
 mod mic_file;

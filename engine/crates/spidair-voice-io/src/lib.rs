@@ -22,6 +22,7 @@ mod dsp;
 mod ear;
 mod echo_path;
 mod gen_queue;
+mod his_voice;
 mod live;
 mod phrases;
 mod route;
