@@ -295,6 +295,7 @@ fn a_long_approval_and_a_long_input_page_their_text() {
         detail: long.clone(),
         offers_session: true,
         deny_focused: false,
+        rule: None,
     }));
     let input = Dialog::Input(Input::new("Name").with_description(long));
     for dialog in [approval, input] {

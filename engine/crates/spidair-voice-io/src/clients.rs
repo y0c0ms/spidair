@@ -205,6 +205,7 @@ pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Resul
             crate::rig::emit(&Event::Notice {
                 kind: "stt_fallback".into(),
                 detail: format!("{error}; retried on the fallback endpoint"),
+                utt: None,
             });
             transcribe_at(fallback, None, wav, prompt, IO)
         }

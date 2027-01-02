@@ -1,6 +1,6 @@
 //! The hosted PDF through the app: mouse events and the frame's kitty writes, as the UI loop delivers them
 //! ([`App::handle_terminal`] and [`App::draw`]). The view is registered with [`App::with_side_views`] and hosted by the
-//! Diagrams tab, selected by the saved layout. Its pages are a PNG the view draws (no helper runs: see
+//! Canvas tab, selected by the saved layout. Its pages are a PNG the view draws (no helper runs: see
 //! `PdfView::open_test_document`), and its images use the kitty plan.
 
 use std::thread;
@@ -56,7 +56,7 @@ fn app_with_pdf_view(dir: &TempDir, prepare: impl FnOnce(&mut PdfView)) -> App {
     let mut app = App::new(Theme::default())
         .with_side_layout(false, Some("pdf".into()), Box::new(|_, _| {}))
         .with_side_views(vec![Box::new(view)]);
-    // The PDF is hosted by the Diagrams tab: its file is the tab's shown entry.
+    // The PDF is hosted by the Canvas tab: its file is the tab's shown entry.
     app.diagrams_mut()
         .expect("the diagrams view")
         .show_hosted("pdf", "thesis.pdf");
@@ -336,4 +336,244 @@ fn a_drag_across_both_columns_selects_both_lines_and_ask_names_them() {
     let saved = highlight::load(&dir.path().join("thesis.pdf")).expect("the sidecar reads");
     assert_eq!(saved.highlights[0].lines, vec![0, 1]);
     assert_eq!(saved.highlights[0].quote, "left line right line");
+}
+
+/// The agent's `document` call (pdf-agent) while the operator types in the prompt and another tab is shown: the PDF tab
+/// comes to the front with the text found and marked, and the next letter he types goes on into the prompt (`h` would
+/// switch the PDF tab to Highlight if the tab had the keys).
+#[test]
+fn an_agent_call_shows_the_pdf_and_the_keys_stay_in_the_prompt() {
+    use spidair_tui::app::UiRequest;
+    use spidair_tui::panel::side::document::{DocCall, DocRequest, Target};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let pdf = dir.path().join("thesis.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7").expect("a file to open");
+    let mut app = app_with_pdf_view(&dir, |view| {
+        view.set_test_lines(0, &[("Introduction", [72.0, 72.0, 200.0, 84.0])]);
+        view.set_test_lines(1, &[("Results", [72.0, 72.0, 140.0, 84.0])]);
+    });
+    let (reply, _) = tokio::sync::oneshot::channel();
+    app.handle_ui(
+        UiRequest::OpenView {
+            name: "git".into(),
+            by_operator: false,
+            reply,
+        },
+        Instant::now(),
+    );
+    assert_eq!(app.side().current_id(), Some("git"));
+    let typed = |app: &mut App, c: char| {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert_eq!(app.handle_terminal(Event::Key(key), Instant::now()), None);
+    };
+    typed(&mut app, 'o');
+    let request = DocRequest {
+        open: Some(pdf),
+        at: Some(Target::Text("results".into())),
+        mark: Some(String::new()),
+        ..DocRequest::default()
+    };
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.handle_ui(UiRequest::Document(DocCall::new(request, reply)), Instant::now());
+    let answer = answer.try_recv().expect("answered");
+    assert_eq!(answer, "thesis.pdf p2/2 100% · found p2.t1 \"Results\" · marked");
+    assert_eq!(
+        app.side().current_id(),
+        Some("diagrams"),
+        "the tab that shows PDFs is in front"
+    );
+    assert!(!app.side().focused(), "the side panel did not take the keys");
+    typed(&mut app, 'h');
+    assert_eq!(mode(&app), Mode::Scroll, "the letter did not reach the PDF tab");
+    assert_eq!(app.editor_mut().text(), "oh", "it went on into the prompt");
+}
+
+/// Review of 30 Dec, B1: the keys are in the Files tab's search while a call comes. The PDF stays behind (its tab gets the
+/// dot and the answer says so), so what is typed on goes into the search: as keys of the PDF tab a `w` writes the PDF.
+#[test]
+fn an_agent_call_leaves_a_side_field_its_keys_and_the_typing_never_reaches_the_pdf() {
+    use spidair_tui::app::UiRequest;
+    use spidair_tui::panel::side::document::{DocCall, DocRequest, Target};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf_view(&dir, |view| {
+        view.set_test_lines(0, &[("Introduction", [72.0, 72.0, 200.0, 84.0])]);
+    });
+    let press = |app: &mut App, code: KeyCode, modifiers: KeyModifiers| {
+        app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
+    };
+    draw(&mut app);
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(app.side().modal(), "the search of the Files tab has the keys");
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    let request = DocRequest {
+        at: Some(Target::Text("introduction".into())),
+        mark: Some(String::new()),
+        ..DocRequest::default()
+    };
+    app.handle_ui(UiRequest::Document(DocCall::new(request, reply)), Instant::now());
+    for c in "hp".chars() {
+        press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    assert_eq!(mode(&app), Mode::Scroll, "the letters did not reach the PDF tab");
+    assert_eq!(app.side().current_id(), Some("files"), "the search stays in front");
+    assert!(app.side().modal(), "with its keys");
+    assert!(app.side().is_unseen("diagrams"), "the Canvas tab has the dot");
+    let answer = answer.try_recv().expect("answered");
+    assert!(answer.contains("marked") && answer.contains("not in front"), "{answer}");
+}
+
+/// The keys on the Files tab's list, no field open: the PDF comes to the front, and the keys go to the prompt, not to it.
+#[test]
+fn an_agent_call_over_a_focused_list_shows_the_pdf_and_gives_the_keys_to_the_prompt() {
+    use spidair_tui::app::UiRequest;
+    use spidair_tui::panel::side::document::{DocCall, DocRequest, Target};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf_view(&dir, |_| {});
+    let press = |app: &mut App, c: char, modifiers: KeyModifiers| {
+        app.handle_terminal(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)), Instant::now());
+    };
+    draw(&mut app);
+    press(&mut app, '3', KeyModifiers::ALT);
+    assert!(app.side().focused());
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let request = DocRequest {
+        at: Some(Target::Page(1)),
+        ..DocRequest::default()
+    };
+    app.handle_ui(UiRequest::Document(DocCall::new(request, reply)), Instant::now());
+    assert_eq!(app.side().current_id(), Some("diagrams"));
+    press(&mut app, 'h', KeyModifiers::NONE);
+    assert_eq!(mode(&app), Mode::Scroll, "the letter did not reach the PDF tab");
+    assert_eq!(app.editor_mut().text(), "h");
+}
+
+/// Writes the `SyncTeX` file of `thesis.pdf` in `dir`: line 40 of `thesis.tex` all down page 1, line 80 on page 2.
+fn write_synctex(dir: &TempDir) -> std::path::PathBuf {
+    let tex = dir.path().join("thesis.tex");
+    let text = (1..=100)
+        .map(|n| format!("SOURCE{n:03}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    std::fs::write(&tex, text).expect("write");
+    let mut synctex = format!("SyncTeX Version:1\nInput:1:{}\nContent:\n{{1\n", tex.display());
+    synctex.extend((0..80_u32).map(|y| format!("x1,40:657817,{}\n", y * 657_817)));
+    synctex.push_str("}1\n{2\nx1,80:657817,6578176\n}2\n");
+    let file = std::fs::File::create(dir.path().join("thesis.synctex.gz")).expect("create");
+    let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, synctex.as_bytes()).expect("write");
+    gz.finish().expect("finish");
+    tex
+}
+
+fn text(rows: &[Vec<String>]) -> String {
+    rows.iter().map(|r| r.concat()).collect::<Vec<_>>().join("\n")
+}
+
+/// Draws until the screen holds `needle`: the source is read on a thread of its own.
+fn draw_until(app: &mut App, needle: &str) -> String {
+    let start = Instant::now();
+    loop {
+        app.tick(Instant::now());
+        let screen = text(&draw(app));
+        if screen.contains(needle) {
+            return screen;
+        }
+        assert!(start.elapsed() < DECODE_WAIT, "no {needle}:\n{screen}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    let _ = app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), Instant::now());
+}
+
+/// A click on the page moves an open source to the line set there; `p` in the source moves the page back. A PDF that is
+/// only read opens nothing.
+#[test]
+fn a_click_on_the_page_moves_the_open_source_and_p_moves_the_page() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tex = write_synctex(&dir);
+    let mut app = app_with_pdf(&dir);
+    let rows = draw(&mut app);
+    let (scroll_x, y) = segment(&rows, "Scroll");
+    let page = (scroll_x + 4, y + 4);
+    click(&mut app, page);
+    assert!(!text(&draw(&mut app)).contains("SOURCE"), "nothing was open to move");
+
+    // The operator opens the source and gives the prompt its keys back; then he clicks the page.
+    key(&mut app, KeyCode::Esc);
+    app.handle_ui(
+        spidair_tui::app::UiRequest::PrefillEditor(format!("/edit {}", tex.display())),
+        Instant::now(),
+    );
+    key(&mut app, KeyCode::Enter);
+    draw_until(&mut app, "SOURCE001");
+    key(&mut app, KeyCode::Esc);
+    let rows = draw(&mut app);
+    let (scroll_x, y) = segment(&rows, "Scroll");
+    click(&mut app, (scroll_x + 4, y + 4));
+    let shown = draw_until(&mut app, "SOURCE040");
+    assert!(!shown.contains("SOURCE001"), "{shown}");
+
+    // The pane takes the keys, goes to the end of the source and asks for that line's page.
+    key(&mut app, KeyCode::F(7));
+    key(&mut app, KeyCode::F(7));
+    key(&mut app, KeyCode::Char('G'));
+    draw_until(&mut app, "SOURCE100");
+    let page = |app: &App| app.side().view::<PdfView>().expect("the PDF tab").test_page();
+    assert_eq!(page(&app), 0);
+    key(&mut app, KeyCode::Char('p'));
+    app.tick(Instant::now());
+    draw(&mut app);
+    assert_eq!(page(&app), 1);
+}
+
+/// A chapter's page is the PDF of the main file that includes it: `document` shows it, and says why when there is none.
+#[test]
+fn an_agent_call_for_a_chapter_shows_the_main_files_pdf_or_says_why_there_is_no_page() {
+    use spidair_tui::app::UiRequest;
+    use spidair_tui::panel::side::document::{DocCall, DocRequest};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir(dir.path().join("chapters")).expect("folder");
+    let chapter = dir.path().join("chapters/intro.tex");
+    let orphan = dir.path().join("chapters/orphan.tex");
+    std::fs::write(&chapter, "Text.\n").expect("write");
+    std::fs::write(&orphan, "Text.\n").expect("write");
+    std::fs::write(
+        dir.path().join("main.tex"),
+        "\\documentclass{report}\n\\input{chapters/intro}\n",
+    )
+    .expect("write");
+    let mut app = app_with_pdf(&dir);
+    let mut open = |path: &std::path::Path| {
+        let request = DocRequest {
+            open: Some(path.to_path_buf()),
+            ..DocRequest::default()
+        };
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        app.handle_ui(UiRequest::Document(DocCall::new(request, reply)), Instant::now());
+        let answer = answer.try_recv().expect("answered");
+        let shown = app.side().view::<PdfView>().expect("the PDF tab").open_document();
+        (answer, shown.map(std::path::Path::to_path_buf))
+    };
+    let (answer, _) = open(&orphan);
+    assert!(answer.contains("no page: no main .tex file"), "{answer}");
+    let (answer, _) = open(&chapter);
+    assert!(
+        answer.contains("no page: main.tex is not built (no main.pdf beside it); thesis.pdf has no .synctex.gz"),
+        "{answer}"
+    );
+    let pdf = dir.path().join("main.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7").expect("write");
+    let (answer, shown) = open(&chapter);
+    assert!(
+        answer.starts_with("intro.tex is beside its page (main.pdf, in place of thesis.pdf"),
+        "{answer}"
+    );
+    assert!(answer.contains("no main.synctex.gz"), "{answer}");
+    assert_eq!(shown, Some(pdf));
 }

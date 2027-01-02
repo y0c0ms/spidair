@@ -14,6 +14,7 @@ mod daemon;
 mod error;
 mod event;
 mod input;
+mod pixels;
 mod platform;
 mod wire;
 

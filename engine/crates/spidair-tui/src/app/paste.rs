@@ -41,7 +41,7 @@ fn paste_block(text: &str) -> Block {
 
 /// The command that sends `text` to the agent: a follow-up when asked for, else a steer while it runs, else a prompt.
 /// Decided when the text is sent (not when it was submitted): the agent may end, or start, while a dialog is open.
-fn prompt_command(text: String, running: bool, follow_up: bool) -> AppCommand {
+pub(super) fn prompt_command(text: String, running: bool, follow_up: bool) -> AppCommand {
     if follow_up {
         AppCommand::FollowUp(text)
     } else if running {

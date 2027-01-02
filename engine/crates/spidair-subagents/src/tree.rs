@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use tokio::sync::watch;
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
 use crate::platform;
 use spidair_budget::Limits;
-use spidair_types::replace_file;
+use spidair_types::{open_shared, replace_file, try_lock_for_write};
 
 /// A local run: its node without children, plus the subtree its child process reported.
 struct Entry {
@@ -34,6 +35,8 @@ struct Entry {
     worktree_requested: bool,
     /// How often its child said it printed something (see [`ChildEvent::Heard`]).
     heard: u64,
+    /// Whether the run is revived by itself if its process goes away now (see [`Registry::hold_for_resume`]).
+    resume: bool,
 }
 
 /// The file of a run's node and owner: `runs_dir/<id>/run.json`. A run whose owner is gone is adopted at startup.
@@ -88,6 +91,10 @@ struct Record {
     /// The runs the run's children started (see [`Entry::remote`]), so their spend and rows survive a restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     remote: Vec<RunNode>,
+    /// The run was working when this was written, or when its engine ended by a restart or a stop signal: the next
+    /// process of its session revives it (see [`Registry::take_resumable`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resume: bool,
 }
 
 /// Which orphans a registry adopts (see [`Registry::adopt_orphans`]): the runs of `session`, which are the runs whose
@@ -150,6 +157,10 @@ pub struct Registry {
     jobs: Mutex<HashMap<String, Vec<RunId>>>,
     /// Held while a record is read for writing and written, so records land on disk in the order they were read.
     record_writes: Mutex<()>,
+    /// Set for good once the engine ends by a restart or a stop signal (see [`Registry::hold_for_resume`]).
+    held: AtomicBool,
+    /// The runs this process adopted that were working when theirs ended, until [`Registry::take_resumable`].
+    resumable: Mutex<Vec<RunId>>,
     changes: watch::Sender<u64>,
 }
 
@@ -162,6 +173,8 @@ impl Registry {
             session: Mutex::new(None),
             jobs: Mutex::new(HashMap::new()),
             record_writes: Mutex::new(()),
+            held: AtomicBool::new(false),
+            resumable: Mutex::new(Vec::new()),
             changes: watch::channel(0).0,
         })
     }
@@ -246,6 +259,7 @@ impl Registry {
             delivered: true,
             worktree_requested: worktree,
             heard: 0,
+            resume: true,
         };
         let order = self.record_writes_lock();
         let record = Record {
@@ -255,6 +269,7 @@ impl Registry {
             delivered: true,
             worktree_requested: worktree,
             remote: Vec::new(),
+            resume: true,
         };
         write_record(&dir, &record)?;
         self.lock().insert(id, entry);
@@ -321,6 +336,7 @@ impl Registry {
                 delivered: e.delivered,
                 worktree_requested: e.worktree_requested,
                 remote: e.remote.clone(),
+                resume: e.resume,
             })
             .ok_or_else(|| Error::UnknownRun(id.into()))
     }
@@ -498,6 +514,7 @@ impl Registry {
                     delivered: false,
                     worktree_requested: record.worktree_requested,
                     heard: 0,
+                    resume: false,
                 },
             );
             self.jobs
@@ -548,6 +565,15 @@ impl Registry {
             if matches!(last, Some(RunStatus::Done | RunStatus::Failed | RunStatus::Stopped)) {
                 continue;
             }
+            // Only a run of this very session is revived by itself, and only by the one process that claims it.
+            let mut record = record;
+            let resume = record.resume && record.parent_session.is_some();
+            if resume {
+                match claim_record(&dir, restarted) {
+                    Some(claimed) => record = claimed,
+                    None => continue,
+                }
+            }
             let reason = if predecessor {
                 "interrupted: the engine restarted while the run was working; reply resumes it from its session"
                     .to_owned()
@@ -578,10 +604,51 @@ impl Registry {
                     delivered: record.delivered,
                     worktree_requested: record.worktree_requested,
                     heard: 0,
+                    resume,
                 },
             );
+            if resume {
+                self.resumable
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned());
+            }
         }
         self.bump();
+    }
+
+    /// The engine is ending by a restart or a stop signal, not because the operator stopped it: from here on a working run
+    /// that ends `interrupted` stays one the next process revives. Called before anything is cancelled for the exit.
+    pub fn hold_for_resume(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    /// The adopted runs of the open session that were working when their process ended, oldest first; each is given once.
+    pub fn take_resumable(&self) -> Vec<RunNode> {
+        let open = self.open_session();
+        let runs = self.lock();
+        let mut taken = Vec::new();
+        self.resumable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id| match runs.get(id) {
+                Some(entry) if entry.parent_session == open => {
+                    if entry.resume && entry.node.status == RunStatus::Interrupted {
+                        taken.push(entry.node.clone());
+                    }
+                    false
+                }
+                _ => true,
+            });
+        taken.sort_by(|a, b| (a.started_ms, &a.id).cmp(&(b.started_ms, &b.id)));
+        taken
+    }
+
+    /// Run `id` is not revived by itself any more: it could not be, and that was said.
+    pub fn give_up_resume(&self, id: &str) {
+        if let Err(e) = self.update(id, |e| e.resume = false).and_then(|()| self.persist(id)) {
+            log_line(&format!("could not record run {id} as not to be resumed: {e}"));
+        }
     }
 
     /// A local run with its remote subtree as children.
@@ -622,7 +689,20 @@ impl Registry {
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut Entry)) -> Result<()> {
-        f(self.lock().get_mut(id).ok_or_else(|| Error::UnknownRun(id.into()))?);
+        {
+            let mut runs = self.lock();
+            let entry = runs.get_mut(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
+            let before = entry.node.status;
+            f(entry);
+            let after = entry.node.status;
+            if after != before {
+                entry.resume = match after {
+                    RunStatus::Queued | RunStatus::Running => true,
+                    RunStatus::Interrupted => entry.resume && self.held.load(Ordering::SeqCst),
+                    _ => false,
+                };
+            }
+        }
         self.bump();
         Ok(())
     }
@@ -677,6 +757,23 @@ fn write_record(dir: &Path, record: &Record) -> Result<()> {
     write_atomic(&dir.join(RECORD_FILE), text.as_bytes())
 }
 
+/// Takes over the run in `dir` whose process is gone: under the write lock of its record (see [`try_lock_for_write`]), its
+/// record is read again and, if nobody else took it meanwhile, written with this process as owner. `None` when another
+/// process has it.
+fn claim_record(dir: &Path, restarted: bool) -> Option<Record> {
+    let Ok(Some(_claim)) = try_lock_for_write(&dir.join(RECORD_FILE)) else {
+        return None;
+    };
+    let mut record = read_record(dir).ok().flatten()?;
+    let predecessor = restarted && record.owner.pid == std::process::id();
+    if !record.resume || (record.owner.alive() && !predecessor) {
+        return None;
+    }
+    record.owner = Owner::current();
+    write_record(dir, &record).ok()?;
+    Some(record)
+}
+
 /// Writes `bytes` to `path` through a temp file renamed over it (see [`replace_file`]): a crash or a power cut leaves
 /// the old file or the new one, never a part of either.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -712,7 +809,7 @@ fn load_records(runs_dir: &Path) -> Vec<(PathBuf, Record)> {
 /// not parse (a torn write from before records were written atomically, or a damaged disk). Such a run is not listed.
 fn read_record(dir: &Path) -> std::result::Result<Option<Record>, String> {
     let path = dir.join(RECORD_FILE);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match open_shared(&path).and_then(std::io::read_to_string) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -919,6 +1016,139 @@ mod tests {
         );
         let output = std::fs::read_to_string(&node.output).unwrap();
         assert!(output.starts_with("## interrupted "), "{output}");
+    }
+
+    /// A registry that serves session `s` over `dir`, and a working run of it whose record says `pid` owns it.
+    #[cfg(unix)]
+    fn working_run(dir: &Path, pid: u32) -> (Arc<Registry>, RunId) {
+        let r = Registry::new(dir.to_owned());
+        r.set_session(Some("s".into()));
+        let id = add(&r, None, "worker").id;
+        r.set_status(&id, RunStatus::Running).unwrap();
+        owned_by(&r, &id, pid);
+        (r, id)
+    }
+
+    /// What the next process of session `s` over `dir` would revive by itself.
+    #[cfg(unix)]
+    fn resumable(dir: &Path, restarted: bool) -> Vec<RunId> {
+        let next = Registry::new(dir.to_owned());
+        next.set_session(Some("s".into()));
+        let scope = Scope {
+            session: Some("s"),
+            ..top_scope()
+        };
+        if restarted {
+            next.adopt_after_restart(scope);
+        } else {
+            next.adopt_orphans(scope);
+        }
+        next.take_resumable().into_iter().map(|n| n.id).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_working_when_its_process_was_killed_is_resumable_once_by_one_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, id) = working_run(dir.path(), dead_pid());
+        assert_eq!(resumable(dir.path(), false), vec![id]);
+        // That process (this one) is alive and has claimed it: no other takes it.
+        assert_eq!(resumable(dir.path(), false), Vec::<RunId>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_of_a_live_process_is_not_resumed_by_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_owner, _) = working_run(dir.path(), std::process::id());
+        assert_eq!(resumable(dir.path(), false), Vec::<RunId>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_suspended_by_an_exit_is_resumed_only_when_it_was_held_for_it() {
+        for held in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, id) = working_run(dir.path(), std::process::id());
+            if held {
+                r.hold_for_resume();
+            }
+            r.set_status(&id, RunStatus::Interrupted).unwrap();
+            let expected = if held { vec![id] } else { Vec::new() };
+            assert_eq!(resumable(dir.path(), true), expected, "held: {held}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_interrupted_waiting_or_finished_run_is_not_resumed() {
+        for status in [
+            RunStatus::Stopped,
+            RunStatus::Interrupted,
+            RunStatus::Waiting,
+            RunStatus::Done,
+            RunStatus::Failed,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, id) = working_run(dir.path(), std::process::id());
+            r.set_status(&id, status).unwrap();
+            assert_eq!(resumable(dir.path(), true), Vec::<RunId>::new(), "{status:?}");
+        }
+    }
+
+    /// A resumable run is taken by its own session only, and only while it is still interrupted.
+    #[cfg(unix)]
+    #[test]
+    fn a_resumable_run_is_taken_only_by_its_session_and_only_while_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, id) = working_run(dir.path(), dead_pid());
+        let next = Registry::new(dir.path().to_owned());
+        next.set_session(Some("s".into()));
+        next.adopt_orphans(Scope {
+            session: Some("s"),
+            ..top_scope()
+        });
+        next.set_session(Some("other".into()));
+        assert!(next.take_resumable().is_empty(), "another session's run");
+        next.set_session(Some("s".into()));
+        next.set_status(&id, RunStatus::Running).unwrap();
+        assert!(next.take_resumable().is_empty(), "a run that works again");
+    }
+
+    /// A run given up is recorded as not to be resumed, so the next process does not take it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_given_up_is_recorded_as_not_to_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, id) = working_run(dir.path(), dead_pid());
+        let next = Registry::new(dir.path().to_owned());
+        next.set_session(Some("s".into()));
+        next.adopt_orphans(Scope {
+            session: Some("s"),
+            ..top_scope()
+        });
+        next.give_up_resume(&id);
+        let record = std::fs::read_to_string(dir.path().join(&id).join(RECORD_FILE)).unwrap();
+        assert!(!record.contains("\"resume\""), "{record}");
+    }
+
+    /// A process takes a run's record only when it is resumable and its owner is gone, or was this process's own
+    /// predecessor (see [`Registry::adopt_after_restart`]).
+    #[cfg(unix)]
+    #[test]
+    fn a_record_is_claimed_only_when_resumable_and_its_owner_is_gone_or_a_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_live, live) = working_run(dir.path(), std::process::id());
+        assert!(claim_record(&dir.path().join(&live), false).is_none(), "a live owner");
+        let (stopped_by, stopped) = working_run(dir.path(), dead_pid());
+        stopped_by.set_status(&stopped, RunStatus::Stopped).unwrap();
+        assert!(
+            claim_record(&dir.path().join(&stopped), false).is_none(),
+            "not resumable"
+        );
+        let (_gone, gone) = working_run(dir.path(), dead_pid());
+        let claimed = claim_record(&dir.path().join(&gone), false).unwrap();
+        assert_eq!(claimed.owner.pid, std::process::id());
     }
 
     #[test]

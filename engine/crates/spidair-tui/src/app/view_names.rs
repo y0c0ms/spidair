@@ -5,7 +5,7 @@
 /// last and resolves only while its tab is on (see [`resolve_view`]).
 pub const VIEW_NAMES: &[(&str, &str)] = &[
     ("Agents", "agents"),
-    ("Diagrams", "diagrams"),
+    ("Canvas", "diagrams"),
     ("Files", "files"),
     ("Git", "git"),
     ("Todo", "todo"),
@@ -16,11 +16,12 @@ pub const VIEW_NAMES: &[(&str, &str)] = &[
 ];
 
 /// Other names of a view. "Notes" is the tab the reminders replaced: the `open_view` tool's description still names it,
-/// and changing that text would re-read the cached prompt of a session that has loaded the tool.
+/// and changing that text would re-read the cached prompt of a session that has loaded the tool. It names "Diagrams" too,
+/// the Canvas tab's name until 30 Dec 2026: that is the view's id, which opens it as well ([`resolve_view`]).
 const ALIASES: &[(&str, &str)] = &[("notes", "todo"), ("reminders", "todo")];
 
 /// The view id that the name `name` opens, among the views on screen (`available`, the side view ids). The name is
-/// matched case-free, with a leading "the" ignored. An unknown name (or a view not on screen) is an error whose text
+/// matched case-free, with a leading "the" ignored; the view's id opens it too. An unknown name (or a view not on screen) is an error whose text
 /// lists the names of the views on screen; nothing else changes.
 pub fn resolve_view(name: &str, available: &[&str]) -> Result<&'static str, String> {
     let lowered = name.trim().to_lowercase();
@@ -31,7 +32,7 @@ pub fn resolve_view(name: &str, available: &[&str]) -> Result<&'static str, Stri
         .map_or(wanted, |(_, id)| id);
     VIEW_NAMES
         .iter()
-        .find(|(display, id)| display.to_lowercase() == wanted && available.contains(id))
+        .find(|(display, id)| (display.to_lowercase() == wanted || *id == wanted) && available.contains(id))
         .map(|(_, id)| *id)
         .ok_or_else(|| {
             let names: Vec<&str> = VIEW_NAMES

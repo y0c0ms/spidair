@@ -359,7 +359,7 @@ fn the_frame_names_each_tabs_pane() {
     leave_welcome(&mut app);
     for (digit, expected) in [
         ('1', "keys: side panel · Agents"),
-        ('2', "keys: side panel · Diagrams"),
+        ('2', "keys: side panel · Canvas"),
         ('3', "keys: side panel · Files · list"),
         ('4', "keys: side panel · Git · changes"),
         ('5', "keys: side panel · Todo"),

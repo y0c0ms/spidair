@@ -49,6 +49,7 @@ fn request() -> AskRequest {
         detail: "rm x".to_owned(),
         offers_session: true,
         deny_focused: false,
+        rule: None,
     }
 }
 

@@ -318,9 +318,9 @@ fn realistic_data_shows_sessions_providers_and_days() {
     );
     assert!(!s.contains("Todo"), "the todo list left the first screen:\n{s}");
     assert!(s.contains("29 active days · 17 in a row"), "the totals:\n{s}");
-    assert!(s.contains("OpenRouter key"), "a provider without a quota:\n{s}");
+    assert!(s.contains("Also ready: OpenRouter"), "a provider without a quota:\n{s}");
     assert!(
-        s.contains("Gemini") && s.contains("expired"),
+        s.contains("Gemini") && s.contains("signed out"),
         "a sign-in that is over:\n{s}"
     );
     assert!(s.contains("40%"), "usage percentage missing:\n{s}");
@@ -363,7 +363,7 @@ fn the_background_read_sets_the_counts_and_the_usage() {
     data.now_ms = NOW;
     let s = text(&painted(120, 40, &data));
     assert!(s.contains("5 extensions  ·  1 context file"), "the read counts:\n{s}");
-    assert!(s.contains("time to the reset, 4m ago"), "the cache age:\n{s}");
+    assert!(s.contains("updated 4m ago"), "the cache age:\n{s}");
     assert!(s.contains("2h"), "the reset countdown:\n{s}");
     assert!(s.contains("Anthropic"), "the cached provider:\n{s}");
     assert!(s.contains("73%"), "the cached window:\n{s}");
@@ -375,7 +375,7 @@ fn a_first_start_says_what_will_stand_where_nothing_is_yet() {
     let mut data = placeholder();
     let s = text(&painted(120, 40, &data));
     assert!(
-        !s.contains("Resume") && !s.contains("Providers") && !s.contains("Activity"),
+        !s.contains("Resume") && !s.contains("Usage") && !s.contains("Activity"),
         "not read yet:\n{s}"
     );
     let recent = |counting| Recent {
@@ -424,7 +424,7 @@ fn the_steps_are_told_apart_in_sixteen_colours_and_in_ascii() {
 fn a_low_screen_has_no_half_graph() {
     let s = text(&painted(120, 24, &realistic()));
     assert!(
-        !s.contains("Activity") && s.contains("Providers") && s.contains("Resume"),
+        !s.contains("Activity") && s.contains("Usage") && s.contains("Resume"),
         "{s}"
     );
 }
@@ -555,11 +555,8 @@ fn a_narrow_screen_shows_every_figure_whole() {
         })
     };
     for (slots, figures) in [
-        ([slot(0.0), slot(17.0), slot(100.0)], ["5h 0%", "wk 17%", "mo 100%"]),
-        (
-            [slot(100.0), slot(100.0), slot(100.0)],
-            ["5h 100%", "wk 100%", "mo 100%"],
-        ),
+        ([slot(0.0), slot(17.0), slot(100.0)], ["0% 1h", "17% 1h", "100% 1h"]),
+        ([slot(100.0), slot(100.0), slot(100.0)], ["100% 1h"; 3]),
     ] {
         if let Some(usage) = &mut data.usage {
             usage.providers[0].slots = slots;
@@ -567,11 +564,7 @@ fn a_narrow_screen_shows_every_figure_whole() {
         for cols in 56..100 {
             let s = text(&painted(cols, 60, &data));
             for figure in figures {
-                let (name, share) = figure.split_once(' ').unwrap_or_default();
-                assert!(
-                    s.contains(figure) || s.contains(name) && s.contains(&format!("{share} 1h")),
-                    "{figure} at {cols}:\n{s}"
-                );
+                assert!(s.contains(figure), "{figure} at {cols}:\n{s}");
             }
         }
     }

@@ -303,7 +303,10 @@ impl Controls {
         let opened = self.put_in_place(shared, session).await;
         self.prefill_editor(None, queued);
         match opened {
-            Ok(owed) => deliver_owed(self, owed).await,
+            Ok(owed) => {
+                deliver_owed(self, owed).await;
+                self.resume_runs().await;
+            }
             Err(why) => self.notify(format!("Session not opened: {why}"), Level::Error),
         }
     }

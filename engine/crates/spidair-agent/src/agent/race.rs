@@ -600,22 +600,26 @@ fn one_step(agent: &Agent, id: &str, messages: Vec<Message>) {
     agent.switch_conversation(Some(id.into()), messages, true);
 }
 
-/// Records the session of each request that carries the job's result. `answer`: answer it at once (a run that takes
+/// The prompt of the run a job's result meets.
+const FIRST_PROMPT: &str = "the first prompt";
+
+/// Records each request that carries the job's result: its session, and whether [`FIRST_PROMPT`] is in it. `answer`: answer it at once (a run that takes
 /// the result ends); else hold every request open until it is cancelled, so a run stays active until the take-over
 /// cancels it.
 struct Requests {
-    told: Mutex<Vec<Option<String>>>,
+    told: Mutex<Vec<(Option<String>, bool)>>,
     held: Mutex<Vec<mpsc::Sender<AssistantEvent>>>,
     answer: bool,
 }
 
 impl Provider for Requests {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
-        if format!("{:?}", req.messages).contains(RESULT) {
+        let sent = format!("{:?}", req.messages);
+        if sent.contains(RESULT) {
             self.told
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(req.session_id.clone());
+                .push((req.session_id.clone(), sent.contains(FIRST_PROMPT)));
             if self.answer {
                 return Answers::done().stream(req, cancel);
             }
@@ -668,7 +672,7 @@ async fn a_job_in_a_same_session_take_over_reaches_the_model(with_compaction: bo
             race::some_time(20).await;
             tool.complete(ToolOutput::text(RESULT));
         }));
-        agent.start(UserMessage::new("first"));
+        agent.start(UserMessage::new(FIRST_PROMPT));
         None
     };
     let taking = agent.clone();
@@ -687,8 +691,24 @@ async fn a_job_in_a_same_session_take_over_reaches_the_model(with_compaction: bo
     race::quiet().await;
     agent.wait_idle().await;
     let told = provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(told.len(), 1, "the result must reach the model once: {told:?}");
-    assert_eq!(told[0].as_deref(), Some("a"));
+    let results = agent
+        .messages()
+        .iter()
+        .filter(|m| jobs::job_result_id(m).is_some())
+        .count();
+    assert_eq!(results, 1, "the conversation holds the result once");
+    // The job may end before the first prompt is started: then its own run carries the result, and the prompt's run,
+    // queued behind it, carries it again as history. Never two requests of the same kind: that is a second delivery.
+    let with_prompt = told.iter().filter(|(_, prompt)| *prompt).count();
+    let without = told.len() - with_prompt;
+    assert!(
+        !told.is_empty() && with_prompt <= 1 && without <= 1,
+        "the result must reach the model once: {told:?}"
+    );
+    assert!(
+        told.iter().all(|(session, _)| session.as_deref() == Some("a")),
+        "{told:?}"
+    );
 }
 
 /// A job result that ends while a take-over of the same conversation holds the agent still starts a run when the
@@ -716,7 +736,8 @@ async fn a_prompt_during_a_take_over(with_switch: bool) -> Vec<Option<String>> {
     drop(held);
     race::quiet().await;
     agent.wait_idle().await;
-    provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    let told = provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    told.into_iter().map(|(session, _)| session).collect()
 }
 
 /// A prompt that comes in while a take-over of the same conversation holds the agent is sent once, after the drop.
@@ -777,7 +798,7 @@ fn a_job_result_during_a_take_over_starts_no_run_in_the_left_session() {
         agent.wait_idle().await;
         let told = provider.told.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert!(
-            told.iter().all(|session| session.as_deref() != Some("a")),
+            told.iter().all(|(session, _)| session.as_deref() != Some("a")),
             "a run started in the session being left"
         );
     });

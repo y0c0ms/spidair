@@ -42,6 +42,11 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    /// Whether a sheet is on the terminal; one can be up before its page's picture.
+    pub fn on_terminal(&self) -> bool {
+        self.layer.on_terminal()
+    }
+
     /// Sets the sheet `level` of `page`: `figures` is asked only when `rev` or the place changed.
     pub fn set(&mut self, page: usize, level: Level, place: Place, rev: u64, figures: impl FnOnce() -> Vec<Figure>) {
         if !self.has(page, level, place, rev) {

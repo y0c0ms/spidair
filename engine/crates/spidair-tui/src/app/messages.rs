@@ -33,6 +33,8 @@ use crate::widgets::{Level, Placement};
 pub enum AppCommand {
     /// The voice panel asks the host for the helper's state change, mute or stop (see [`VoiceCommand`]).
     Voice(VoiceCommand),
+    /// The quote of a page a spoken comment is to carry, `None` for none (see [`UiRequest::QuoteSpoken`]).
+    SpokenQuote(Option<String>),
     /// Enter while idle: start a run with this prompt.
     Prompt(String),
     /// Enter while the agent runs: steer it (delivered after the current tool calls).
@@ -332,6 +334,8 @@ pub enum AppCommand {
 pub enum UiRequest {
     /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
     Voice(SpeechEvent),
+    /// The host sent a spoken comment with this quote before it: the quote leaves the prompt.
+    QuoteSpoken(String),
     /// What a hold-to-speak recording reports (see [`crate::voice::hold`]).
     Hold(crate::voice::hold::Report),
     /// Whether hold to speak can work here (a speech server is set): its button shows by the prompt.
@@ -364,6 +368,13 @@ pub enum UiRequest {
         /// The approval that timed out (see [`ApprovalId`]).
         id: ApprovalId,
     },
+    /// The approval `id`'s future was dropped before its answer came in (a voice answer came first, or the tool call was
+    /// cancelled): its dialog goes at once, and no notice says why. Sent by the bridge's drop guard, so an answer already
+    /// given matches no dialog and shows nothing.
+    ApproveWithdrawn {
+        /// The approval that was withdrawn (see [`ApprovalId`]).
+        id: ApprovalId,
+    },
     /// The `open_view` tool (VM-67): shows the side view `name` names. The reply is the text the model reads.
     OpenView {
         /// The view name the model gave.
@@ -373,6 +384,9 @@ pub enum UiRequest {
         /// The answer: what was opened, or the names of the views when the name is unknown.
         reply: oneshot::Sender<String>,
     },
+    /// The `document` tool (pdf-agent): a call for the view that shows documents. The app opens and shows the tab without
+    /// taking the keys; the view answers the call.
+    Document(crate::panel::side::document::DocCall),
     /// `ui.select(title, items)`: the index of the chosen item.
     Select {
         /// Title line.
@@ -382,6 +396,8 @@ pub enum UiRequest {
         /// Index into `items`, `None` when cancelled.
         reply: oneshot::Sender<Option<usize>>,
     },
+    /// The answer to `/usage`: a popup over the chat with a section per provider. Nothing is answered.
+    Usage(Vec<crate::overlay::usage::UsageProvider>),
     /// A text to read, not to pick from: its lines are shown as they are (no filter, no highlight), and Esc closes it.
     /// Nothing is answered.
     Report {
@@ -446,6 +462,9 @@ pub enum UiRequest {
         until: Instant,
         /// The user's answer. A dropped reply is a Deny.
         reply: oneshot::Sender<spidair_approve::Answer>,
+        /// Sends true while this question's dialog is the one in front on screen, false when it no longer is (see
+        /// [`spidair_approve::AskBridge::ask_shown`]).
+        front: tokio::sync::watch::Sender<bool>,
     },
     /// `ui.setWidget(key, lines, {placement})`; `None` removes the widget.
     SetWidget {

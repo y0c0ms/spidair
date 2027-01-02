@@ -1,10 +1,10 @@
-//! The Diagrams view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
+//! The Canvas view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
 //! it opened and the images the transcript shows (tool results and assistant messages), one shown at a time, each
 //! with its own scroll. The view also hosts the PDF view ([`SideView::host`]): an open PDF is an entry labelled with its
 //! file name, and the panel draws the PDF view in this tab while that entry is shown.
 //!
 //! The view owns a [`Viewer`] for the diagrams and keeps the images itself, in the order they were opened. The view
-//! draws only its body (the rows, no border): the header shows the title `Diagrams` and the meta `n/m`, the position
+//! draws only its body (the rows, no border): the header shows the title `Canvas` and the meta `n/m`, the position
 //! of the shown entry in newest-first order over the count of both kinds. Keys while focused: `→` shows the next older
 //! entry, `←` the next newer one (both wrap), `↑`/`↓` scroll a row, `PgUp`/`PgDn` a page, `Shift+←`/`Shift+→` (or
 //! `h`/`l`) scroll a chart four columns left or right. The wheel scrolls three rows; a horizontal wheel or trackpad
@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -38,6 +39,7 @@ use spidair_types::ImageContent;
 use super::{Badge, DIVIDER_COLS, RenderCtx, SideView, ViewIcon};
 use crate::keys::{self, PanelAction, PanelContext};
 use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan, open_in_system_viewer, write_temp_file};
+use crate::panel::motion;
 use crate::panel::viewer::{self, DiagramId, Viewer, ViewerConfig};
 use crate::panel::wheel::Wheel;
 use crate::panel::zoom::{self, ZoomChange};
@@ -54,17 +56,17 @@ const MORE_RIGHT: &str = "▸";
 const NONE_TEXT: &str =
     "no diagrams yet · a mermaid diagram or an image in an answer opens here: ask the agent to draw one";
 /// The dim line at the foot of the body, under the chart.
-const HINT_PLAIN: &str = "←/→ other diagrams · ctrl+drag pans";
+const HINT_PLAIN: &str = "ctrl+drag pans";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
-const HINT: &str = "←/→ other diagrams · ctrl+drag pans · shift+←/→ h/l scroll";
+const HINT: &str = "ctrl+drag pans · shift+←/→ h/l scroll";
 /// The dim line at the foot of an image's body: the step keys and zoom (an image has no full screen).
-const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · +/- zoom";
+const IMAGE_HINT: &str = "ctrl+drag pans · +/- zoom";
 /// The same line for an image wider than the body: it names the horizontal pan keys too.
-const IMAGE_PAN_HINT: &str = "←/→ other diagrams · shift+←/→ h/l pan · o opens it";
-/// The foot of an image the terminal cannot draw: `o` opens it in the system viewer.
-const TEXT_IMAGE_HINT: &str = "o opens the image · ←/→ other diagrams";
-/// The keys under an image the system viewer cannot open either.
-const OTHERS_HINT: &str = "←/→ other diagrams";
+const IMAGE_PAN_HINT: &str = "ctrl+drag · shift+←/→ h/l pan";
+/// The columns the foot's buttons take, the open button's among them.
+const BUTTONS_COLS: usize = 27;
+/// The button that opens an image in the system viewer, with its keys.
+const OPEN_BUTTON: &str = "[open o]";
 /// What the first row says after the label of a type the tab does not draw.
 const NOT_DRAWN_TEXT: &str = "this type is not drawn here";
 /// What the first row says after an image's label when the terminal cannot draw it.
@@ -136,13 +138,15 @@ impl Entry {
     }
 }
 
-/// The side panel's Diagrams view. See the [module docs](self).
+/// The side panel's Canvas view. Its id stays `diagrams`, the tab's name until 30 Dec 2026: saved layouts hold it. See the [module docs](self).
 pub struct DiagramsView {
     viewer: Viewer,
     /// Where the pointer was at the last move of a ctrl+drag that pans the shown item.
     drag: Option<(u16, u16)>,
     /// The zoom buttons of the last frame's foot row.
     buttons: Vec<(Rect, ZoomChange)>,
+    /// The button that opens the shown image outside, as last drawn.
+    open_button: Option<Rect>,
     /// Every entry, oldest first (the newest is last).
     entries: Vec<Entry>,
     /// Index into `entries` of the shown entry; `None` before anything was opened.
@@ -165,6 +169,7 @@ impl DiagramsView {
             viewer: Viewer::new(config),
             drag: None,
             buttons: Vec::new(),
+            open_button: None,
             entries: Vec::new(),
             current: None,
             images: ImageMode::Auto,
@@ -232,6 +237,15 @@ impl DiagramsView {
     /// listed before (the same data) is selected again, at the scroll it was left at.
     pub fn show_image(&mut self, image: &ImageContent) {
         self.list_image(image, image_label(image));
+    }
+
+    /// [`Self::show_image`], but what is on show stays on show: the image is one more entry to step to.
+    pub fn list_behind(&mut self, image: &ImageContent) {
+        let on_show = self.current;
+        self.show_image(image);
+        if let Some(on_show) = on_show {
+            self.move_to(on_show);
+        }
     }
 
     /// [`Self::show_image`] with the text `label` for its foot.
@@ -361,7 +375,7 @@ impl DiagramsView {
         repaint
     }
 
-    /// The Diagrams tab is not drawn: its kitty images must leave the terminal too (see [`ImageView::hide`]). A no-op
+    /// The Canvas tab is not drawn: its kitty images must leave the terminal too (see [`ImageView::hide`]). A no-op
     /// for an image not on the terminal.
     pub fn hide_images(&mut self) {
         for entry in &mut self.entries {
@@ -369,6 +383,12 @@ impl DiagramsView {
                 image.view.hide();
             }
         }
+    }
+
+    /// Whether the shown image's picture is still being made. Nothing wakes the screen when it is ready.
+    fn picture_pending(&self) -> bool {
+        let current = self.current.and_then(|i| self.entries.get(i));
+        matches!(current, Some(Entry::Image(image)) if image.view.pending())
     }
 
     /// The position of `shown` in `entries`.
@@ -475,7 +495,7 @@ fn key_of(data: &str) -> u64 {
     hasher.finish()
 }
 
-/// The MIME type of an image file the Diagrams view shows (PNG or JPEG, by extension), `None` for any other file.
+/// The MIME type of an image file the Canvas view shows (PNG or JPEG, by extension), `None` for any other file.
 fn image_file_mime(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -484,7 +504,7 @@ fn image_file_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Whether `path` is an image file the Diagrams view shows (PNG or JPEG): the Files tab opens it there.
+/// Whether `path` is an image file the Canvas view shows (PNG or JPEG): the Files tab opens it there.
 #[must_use]
 pub fn is_image_file(path: &Path) -> bool {
     image_file_mime(path).is_some()
@@ -500,7 +520,7 @@ impl Default for DiagramsView {
 const BUTTONS: [(&str, ZoomChange); 3] = [
     ("[-]", ZoomChange::Out),
     ("[+]", ZoomChange::In),
-    ("[fit]", ZoomChange::Reset),
+    ("[fit ^0]", ZoomChange::Reset),
 ];
 /// The narrowest body whose foot holds the buttons beside some of the hint.
 const BUTTONS_MIN_WIDTH: u16 = 24;
@@ -508,6 +528,25 @@ const BUTTONS_MIN_WIDTH: u16 = 24;
 /// The hint line at the foot of a body of `area` (the panel's shared [`super::foot`]).
 fn foot(area: Rect, buf: &mut Buffer, theme: &crate::theme::Theme, text: &str) {
     super::foot(area, buf, theme, &[text]);
+}
+
+/// Draws [`OPEN_BUTTON`] on the last row of `area` from column `x`, and returns its cells.
+fn open_button(area: Rect, x: u16, buf: &mut Buffer, theme: &crate::theme::Theme) -> Option<Rect> {
+    let y = area.bottom().checked_sub(1).filter(|_| area.height > 0)?;
+    let (end, _) = buf.set_stringn(
+        x,
+        y,
+        OPEN_BUTTON,
+        usize::from(area.right().saturating_sub(x)),
+        theme.fg(Token::Accent),
+    );
+    Some(Rect::new(x, y, end - x, 1))
+}
+
+/// What is left of `row` one column past `button`.
+fn right_of(row: Rect, button: Option<Rect>) -> Rect {
+    let x = button.map_or(row.x, |button| (button.right() + 1).min(row.right()));
+    Rect::new(x, row.y, row.right() - x, row.height)
 }
 
 /// The foot row with the hint and, in its last two cells, `◂` when columns are hidden on the left and `▸` when on the
@@ -535,7 +574,7 @@ impl SideView for DiagramsView {
     }
 
     fn title(&self) -> &'static str {
-        "Diagrams"
+        "Canvas"
     }
 
     fn icon(&self) -> ViewIcon {
@@ -545,6 +584,18 @@ impl SideView for DiagramsView {
     fn shows_picture(&self) -> bool {
         let shown = |entry: &Entry| matches!(entry, Entry::Image(image) if image.view.on_terminal());
         self.entries.iter().any(shown)
+    }
+
+    fn shows_documents(&self) -> bool {
+        true
+    }
+
+    fn tick_shown(&mut self, _now: Instant, shown: bool) -> bool {
+        shown && self.picture_pending()
+    }
+
+    fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
+        (shown && self.picture_pending()).then(|| now + Duration::from_millis(motion::FRAME_MS))
     }
 
     fn accepts(&self, path: &Path) -> bool {
@@ -571,20 +622,21 @@ impl SideView for DiagramsView {
     }
 
     fn meta(&self) -> String {
-        match self.current {
-            Some(i) => {
-                let position = format!("{}/{}", self.entries.len() - i, self.entries.len());
-                match self.entries.get(i) {
-                    // The open PDF is named by its file, so the selector says which entry is shown.
-                    Some(Entry::Hosted { label, .. }) => format!("{label} {position}"),
-                    // A diagram or image shows its zoom level (100% or the level it was zoomed to).
-                    Some(Entry::Diagram(_)) => format!("{position} · {}", zoom::label(self.viewer.zoom_step())),
-                    Some(Entry::Image(image)) => format!("{position} · {}", zoom::label(image.zoom)),
-                    _ => position,
-                }
-            }
+        match self.current.and_then(|i| self.entries.get(i)) {
+            // The open PDF is named by its file, so the header says which entry is shown.
+            Some(Entry::Hosted { label, .. }) => label.clone(),
+            // A diagram or image shows its zoom level (100% or the level it was zoomed to).
+            Some(Entry::Diagram(_)) => zoom::label(self.viewer.zoom_step()),
+            Some(Entry::Image(image)) => zoom::label(image.zoom),
             None => String::new(),
         }
+    }
+
+    /// The entries are "items", counted from the newest, as `→` goes; a document counts its own "pages".
+    fn items(&self) -> Option<(usize, usize)> {
+        let count = self.entries.len();
+        let at = self.current.filter(|_| count > 1)?;
+        Some((count - at, count))
     }
 
     /// A dot when a diagram arrived while the tab is not current or the rail shows (the panel shows it only then).
@@ -603,6 +655,7 @@ impl SideView for DiagramsView {
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         self.buttons.clear();
+        self.open_button = None;
         let area = match self.drawing {
             Some(lines) if area.height > 0 => {
                 let progress = Line::styled(drawing_text(lines), cx.theme.fg(Token::Dim));
@@ -681,6 +734,9 @@ impl SideView for DiagramsView {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let at = Position::new(ev.column, ev.row);
+                if self.open_button.is_some_and(|button| button.contains(at)) {
+                    return self.open_image();
+                }
                 if let Some(&(_, change)) = self.buttons.iter().find(|(button, _)| button.contains(at)) {
                     self.zoom(change);
                     return true;
@@ -807,13 +863,15 @@ impl DiagramsView {
             for (y, line) in (body.y..body.bottom()).zip(rows) {
                 buf.set_line(body.x, y, &line, body.width);
             }
-            let hint = if image.source.is_some() {
-                TEXT_IMAGE_HINT
-            } else {
-                OTHERS_HINT
-            };
-            foot(area, buf, cx.theme, hint);
+            if image.source.is_some() {
+                self.open_button = open_button(area, area.x, buf, cx.theme);
+            }
         } else {
+            // A column too narrow for the zoom buttons has none for this one either.
+            let openable = image.source.is_some() && area.width >= BUTTONS_MIN_WIDTH;
+            // A column too narrow for the open button beside the file's name gives the button a row of its own.
+            let above = openable && usize::from(area.width) < BUTTONS_COLS + image.label.chars().count();
+            let body = Rect::new(body.x, body.y, body.width, body.height.saturating_sub(u16::from(above)));
             image.view.render(body, buf);
             let hidden = image.view.hidden_cols();
             let hint = if hidden.0 || hidden.1 {
@@ -822,7 +880,14 @@ impl DiagramsView {
                 IMAGE_HINT
             };
             let text = format!("{} · {hint}", image.label);
-            let rest = self.zoom_buttons(area, buf, cx.theme);
+            let mut rest = self.zoom_buttons(area, buf, cx.theme);
+            if above {
+                let row = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+                self.open_button = open_button(row, area.x, buf, cx.theme);
+            } else if openable {
+                self.open_button = open_button(area, rest.x, buf, cx.theme);
+                rest = right_of(rest, self.open_button);
+            }
             foot_with_markers(rest, buf, cx.theme, &text, hidden);
         }
     }
@@ -919,7 +984,7 @@ mod tests {
                 rows[0].contains("100%"),
                 "{total}: the level stays in the header: {rows:#?}"
             );
-            assert_eq!(view(&mut p).meta(), "1/1 · 100%");
+            assert_eq!((view(&mut p).meta().as_str(), view(&mut p).items()), ("100%", None));
             assert!(rows.iter().any(|r| r.contains("Start")), "{total}: {rows:#?}");
             assert!(!rows.iter().any(|r| r.contains("no diagra")), "{total}: {rows:#?}");
         }
@@ -964,12 +1029,12 @@ mod tests {
             "Right goes to the older one"
         );
         assert_eq!(scroll_of(&mut p), 2, "TALL keeps its scroll");
-        assert_eq!(view(&mut p).meta(), "2/3 · 100%");
+        assert_eq!(view(&mut p).items(), Some((2, 3)));
 
         assert!(view(&mut p).on_key(key(KeyCode::Left)));
         assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
         assert_eq!(scroll_of(&mut p), 0);
-        assert_eq!(view(&mut p).meta(), "1/3 · 100%");
+        assert_eq!(view(&mut p).items(), Some((1, 3)));
     }
 
     #[test]
@@ -1040,7 +1105,7 @@ mod tests {
         v.open(id_of(FLOW));
         assert_eq!(v.viewer_mut().count(), 2, "an opened diagram is not listed twice");
         assert_eq!(v.count(), 2, "nor in the tab's list");
-        assert_eq!(v.meta(), "2/2 · 100%", "the first one is shown again at its place");
+        assert_eq!(v.items(), Some((2, 2)), "the first one is shown again at its place");
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(FLOW)));
         assert!(v.select(id_of(TALL)));
         assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
@@ -1069,7 +1134,7 @@ mod tests {
     /// The flowchart of the panel review example: its `Redirect to sign-in` box is the widest row.
     const REDIRECT: &str = "```mermaid\nflowchart TD\n    A[Client request] --> B{Session valid?}\n    B -->|yes| C[Load session]\n    B -->|no| D[Redirect to sign-in]\n    C --> E[Render page]\n```\n";
 
-    /// Draws the Diagrams tab with `fence` open at `total` columns, `height` rows: the screen as cells.
+    /// Draws the Canvas tab with `fence` open at `total` columns, `height` rows: the screen as cells.
     fn screen_of(fence: &str, total: u16, height: u16) -> (SidePanel, Buffer) {
         let mut p = panel();
         view(&mut p).open_newest(fence, 200);
@@ -1151,7 +1216,7 @@ mod tests {
     fn hint_line_is_the_foot_of_the_body_and_dim() {
         let (_p, buf) = screen_of(REDIRECT, 120, 14);
         let theme = Theme::default();
-        let hint = "←/→ other diagrams";
+        let hint = "ctrl+drag pans";
         let y = (0..14).find(|&y| row_text(&buf, y).contains(hint)).expect("hint row");
         // Rows of a 14-row column: 0 header, 1 rule, 2..=11 body, 12 rule, 13 key hint. The hint is the last body row.
         assert_eq!(
@@ -1160,7 +1225,9 @@ mod tests {
             "the hint sits on the body's last row, above the rule: {}",
             row_text(&buf, y)
         );
-        let x = (0..120).find(|&x| buf[(x, y)].symbol() == "←").expect("the arrow");
+        let text = row_text(&buf, y);
+        let byte = text.find(hint).expect("the hint");
+        let x = u16::try_from(text.get(..byte).expect("a char boundary").chars().count()).expect("a column");
         assert_eq!(buf[(x, y)].fg, theme.color(Token::Dim));
         assert!(
             row_text(&buf, 12).contains("─"),
@@ -1184,9 +1251,9 @@ mod tests {
         v.render(Rect::new(0, 0, 12, 4), &mut buf, &cx);
         let last = row_text(&buf, 3);
         let hint = last.trim_end().trim_end_matches('▸').trim_end_matches('◂').trim_end();
-        assert!(hint.starts_with("←/→ other"), "{last:?}");
+        assert!(hint.starts_with("ctrl+dr"), "{last:?}");
         assert!(hint.ends_with('…'), "{last:?}");
-        assert!(!last.contains("diagrams"), "the cut hint drops its end: {last:?}");
+        assert!(!last.contains("pans"), "the cut hint drops its end: {last:?}");
     }
 
     #[test]
@@ -1310,6 +1377,43 @@ mod tests {
         }
     }
 
+    // The picture is decoded off the screen's thread and nothing wakes the screen for it: without frames of its own an
+    // opened image stayed blank until a key was pressed (live test, 2 January 2027).
+    #[test]
+    fn a_shown_image_asks_for_frames_until_its_picture_is_taken() {
+        let mut p = panel();
+        view(&mut p).set_images(
+            ImageMode::Auto,
+            Caps {
+                kitty: true,
+                sixel: false,
+                color: true,
+                truecolor: true,
+            },
+        );
+        view(&mut p).show_image(&png_image(8));
+        let start = Instant::now();
+        draw_buf(&mut p, 200);
+        assert_eq!(
+            view(&mut p).deadline_shown(start, true),
+            Some(start + Duration::from_millis(motion::FRAME_MS)),
+            "the next frame"
+        );
+        assert_eq!(
+            view(&mut p).deadline_shown(start, false),
+            None,
+            "a hidden tab asks for none"
+        );
+        assert!(!view(&mut p).tick_shown(start, false));
+        while view(&mut p).tick_shown(Instant::now(), true) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the picture arrives");
+            thread::sleep(Duration::from_millis(2));
+            draw_buf(&mut p, 200);
+        }
+        assert_eq!(view(&mut p).deadline_shown(start, true), None);
+        assert!(view(&mut p).shows_picture(), "the picture is on the terminal");
+    }
+
     #[test]
     fn an_image_the_terminal_cannot_draw_says_so_and_o_or_enter_opens_it() {
         let mut p = panel();
@@ -1331,7 +1435,7 @@ mod tests {
                 && rows.iter().any(|r| r.contains("[image: image/png")),
             "{rows:#?}"
         );
-        assert!(rows.iter().any(|r| r.contains("o opens the image")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("[open o]")), "{rows:#?}");
         // A narrow column keeps the reason whole and the key in sight.
         let narrow = draw(&mut p, 100);
         let all: Vec<&str> = narrow
@@ -1341,7 +1445,7 @@ mod tests {
             .collect();
         let all = all.join(" ");
         assert!(
-            all.contains("This terminal shows no images.") && all.contains("o opens the image"),
+            all.contains("This terminal shows no images.") && all.contains("[open o]"),
             "{narrow:#?}"
         );
         view(&mut p).opener = record_open;
@@ -1395,10 +1499,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             buf = draw_buf(&mut p, total);
         }
-        assert!(
-            drawn(&buf),
-            "the Diagrams area is drawn with half blocks, not left empty"
-        );
+        assert!(drawn(&buf), "the Canvas area is drawn with half blocks, not left empty");
 
         view(&mut p).opener = record_open;
         assert!(view(&mut p).on_key(key(KeyCode::Char('o'))));
@@ -1422,6 +1523,24 @@ mod tests {
         let rows = draw(&mut p, 200);
         assert!(!rows.iter().any(|r| r.contains("other diagrams")), "{rows:#?}");
         assert!(!rows.iter().any(|r| r.contains("←/→")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_row_over_the_canvas_counts_its_items_and_its_buttons_step_them() {
+        let mut p = panel();
+        view(&mut p).open(id_of(FLOW));
+        view(&mut p).show_image(&png_image(8));
+        let row_of = |buf: &Buffer| (0..10).find(|&y| row_text(buf, y).contains("item 1 of 2"));
+        let buf = draw_buf(&mut p, 120);
+        let y = row_of(&buf).expect("the newest item is the first of two");
+        let x = (0..120).find(|&x| buf[(x, y)].symbol() == "›").expect("the button on");
+        p.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(view(&mut p).items(), Some((2, 2)));
     }
 }
 

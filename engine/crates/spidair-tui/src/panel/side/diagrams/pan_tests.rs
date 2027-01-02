@@ -71,7 +71,11 @@ fn a_ctrl_drag_moves_the_chart_with_the_pointer_and_back() {
 fn the_buttons_of_the_foot_zoom_out_in_and_back() {
     let mut view = shown();
     let foot = |view: &mut DiagramsView| draw(view, 60)[11].clone();
-    assert!(foot(&mut view).starts_with("[-] [+] [fit] "), "{:?}", foot(&mut view));
+    assert!(
+        foot(&mut view).starts_with("[-] [+] [fit ^0] "),
+        "{:?}",
+        foot(&mut view)
+    );
     let opened = view.meta();
     let press = MouseEventKind::Down(MouseButton::Left);
     assert!(mouse(&mut view, press, 1, 11, KeyModifiers::NONE));

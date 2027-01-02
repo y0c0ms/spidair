@@ -211,6 +211,7 @@ mod tests {
             detail: "rm x".into(),
             offers_session: true,
             deny_focused: false,
+            rule: None,
         }
     }
 

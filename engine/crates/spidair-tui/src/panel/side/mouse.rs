@@ -20,13 +20,7 @@ impl SidePanel {
             return MouseOutcome::Ignored;
         }
         if l.rail {
-            if let Some(i) = self.main_hits.iter().find(|(_, r)| r.contains(pos)).map(|&(i, _)| i) {
-                return match ev.kind {
-                    MouseEventKind::Down(MouseButton::Left) => MouseOutcome::MainView(i),
-                    _ => MouseOutcome::Consumed,
-                };
-            }
-            return self.rail_mouse(ev, l, pos);
+            return self.rail_or_main_mouse(ev, l, pos);
         }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) if l.button.contains(pos) => {
@@ -57,8 +51,15 @@ impl SidePanel {
                 self.header_click(pos);
                 MouseOutcome::Consumed
             }
-            _ if l.body.contains(pos) => {
-                // Ctrl+wheel zooms the Diagrams tab only while the column has the keys. Without them it is still the column's
+            // The app gives the column the keys for a click in its body.
+            MouseEventKind::Down(MouseButton::Left) if self.line_area.contains(pos) => {
+                self.path_line_click(pos.y);
+                MouseOutcome::Consumed
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.press_item_button(pos) => MouseOutcome::Consumed,
+            // The wheel over the path line is the view's, as over the rest of the tab.
+            _ if l.body.contains(pos) || self.line_area.contains(pos) => {
+                // Ctrl+wheel zooms the Canvas tab only while the column has the keys. Without them it is still the column's
                 // (the transcript does not scroll), and it does nothing.
                 let ctrl_wheel = ev.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(ev.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
@@ -75,6 +76,17 @@ impl SidePanel {
             }
             _ => MouseOutcome::Ignored,
         }
+    }
+
+    /// A mouse event while the rail shows: on a main view's icon, or the rail's own.
+    fn rail_or_main_mouse(&mut self, ev: MouseEvent, l: Layout, pos: Position) -> MouseOutcome {
+        if let Some(i) = self.main_hits.iter().find(|(_, r)| r.contains(pos)).map(|&(i, _)| i) {
+            return match ev.kind {
+                MouseEventKind::Down(MouseButton::Left) => MouseOutcome::MainView(i),
+                _ => MouseOutcome::Consumed,
+            };
+        }
+        self.rail_mouse(ev, l, pos)
     }
 
     /// A click on the header strip chooses that tab and hands it the keys, as `alt+1`..`alt+9` does — the tab already

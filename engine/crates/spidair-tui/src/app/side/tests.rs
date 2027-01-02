@@ -19,6 +19,7 @@ use crate::panel::image::{Caps, ImageMode};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::board::{BoardView, CHANGES_DIR};
 use crate::panel::side::diagrams::{DiagramsView, Shown};
+use crate::panel::side::document::{DocCall, DocRequest, Read};
 use crate::panel::side::{RenderCtx, SideView, ViewIcon};
 use crate::panel::zoom;
 use crate::theme::Theme;
@@ -143,13 +144,144 @@ fn a_saved_tab_that_no_view_has_is_not_shown() {
     assert_eq!(app.side.current_id(), Some("agents"));
 }
 
-/// A view the PDF pack's stand-in: hosted by the Diagrams tab, it opens `.pdf` files, keeps a page that `j` moves, and
+/// A view the PDF pack's stand-in: hosted by the Canvas tab, it opens `.pdf` files, keeps a page that `j` moves, and
 /// records the image mode and capabilities it is given.
 struct PdfLike {
     got: std::sync::Arc<std::sync::Mutex<Option<(ImageMode, Caps)>>>,
     page: u32,
     zoom: usize,
     file: Option<String>,
+}
+
+/// A view that opens `.pdf` and `.docx` files and answers the agent's calls with the name of the file it was asked to open.
+struct AnswersCalls;
+
+impl SideView for AnswersCalls {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn host(&self) -> Option<&'static str> {
+        Some("diagrams")
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn accepts(&self, path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|e| e == "pdf" || e == "docx")
+    }
+    fn agent_call(&mut self, call: DocCall) -> Option<DocCall> {
+        let shown = if call.request.open.is_some() { "opened" } else { "read" };
+        call.answer(shown);
+        None
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// The agent's `document` call reaches the view that shows documents, and its tab comes to the front only for a call that
+/// shows something; what cannot be shown is said, and changes nothing.
+#[test]
+fn a_document_call_is_answered_by_its_view_or_says_why_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pdf, text) = (dir.path().join("a.pdf"), dir.path().join("a.txt"));
+    std::fs::write(&pdf, "%PDF").unwrap();
+    std::fs::write(&text, "x").unwrap();
+    let call = |app: &mut App, request: DocRequest| {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    let open = |path: &std::path::Path| DocRequest {
+        open: Some(path.to_path_buf()),
+        ..DocRequest::default()
+    };
+    let read = DocRequest {
+        read: Some(Read::Screen),
+        ..DocRequest::default()
+    };
+
+    let mut app = App::new(Theme::default());
+    assert!(call(&mut app, read.clone()).starts_with("no tab shows documents here"));
+    assert!(call(&mut app, open(&pdf)).contains("`spidair ext install pdf`"));
+
+    app.side.register(Box::new(AnswersCalls));
+    assert_eq!(call(&mut app, open(&text)), "only PDF files open in the tab for now");
+    assert_eq!(call(&mut app, read), "read");
+    assert_eq!(app.side.current_id(), Some("agents"), "reading leaves the tab in front");
+    assert_eq!(call(&mut app, open(&pdf)), "opened");
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+    assert!(!app.side.focused(), "the keys stay in the prompt");
+}
+
+/// Keys that were for another tab must not become the document's: the prompt takes them, and a field he types in keeps them.
+#[test]
+fn a_document_call_never_hands_his_keys_to_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("a.pdf");
+    std::fs::write(&pdf, "%PDF").unwrap();
+    let call = |app: &mut App| {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let request = DocRequest {
+            open: Some(pdf.clone()),
+            ..DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(AnswersCalls));
+    app.select_view("files");
+    app.side.set_focused(true);
+    assert_eq!(call(&mut app), "opened");
+    assert_eq!(app.side.current_id(), Some("diagrams"));
+    assert!(!app.side.focused());
+    // Keys he gave to the document stay there.
+    app.side.set_focused(true);
+    assert_eq!(call(&mut app), "opened");
+    assert!(app.side.focused());
+
+    // A proposal for a Word file waits behind a column that has the keys on another tab.
+    app.select_view("files");
+    app.side.set_focused(true);
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    let docx = dir.path().join("a.docx");
+    let request = DocRequest {
+        open: Some(docx.clone()),
+        propose: Some(crate::panel::side::document::Change {
+            file: docx,
+            proposal: crate::panel::edit::Proposal {
+                old: "a".into(),
+                new: "b".into(),
+            },
+            line: 0,
+            whole: false,
+        }),
+        ..DocRequest::default()
+    };
+    app.document_call(DocCall::new(request, reply));
+    assert_eq!(answer.try_recv().expect("answered"), "opened");
+    assert!(app.side.focused() && app.side.current_id() == Some("files"));
+    assert!(app.side.is_unseen("diagrams"));
+
+    app.select_view("files");
+    app.side.set_focused(true);
+    app.side.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    assert!(app.side.modal(), "the search field has the keys");
+    let answer = call(&mut app);
+    assert!(
+        answer.contains("not in front: the operator types in the Files tab"),
+        "{answer}"
+    );
+    assert_eq!(app.side.current_id(), Some("files"));
+    assert!(app.side.modal() && app.side.is_unseen("diagrams"));
 }
 
 impl SideView for PdfLike {
@@ -241,7 +373,7 @@ fn a_file_opened_in_an_extension_tab_gets_the_terminals_image_caps() {
     assert_eq!(
         app.side.current_id(),
         Some("diagrams"),
-        "the PDF is shown in the Diagrams tab"
+        "the PDF is shown in the Canvas tab"
     );
 }
 
@@ -361,7 +493,7 @@ fn opening_a_pdf_selects_diagrams_and_lists_the_file() {
     assert_eq!(diagrams.shown(), Some(Shown::Hosted("pdf")));
     assert_eq!(
         diagrams.meta(),
-        "report.pdf 1/1",
+        "report.pdf",
         "the PDF is the one entry, named by its file"
     );
     let rows = side_text(&mut app);
@@ -429,7 +561,7 @@ fn a_saved_pdf_tab_opens_diagrams() {
     assert_eq!(app.side.current_id(), Some("diagrams"));
 }
 
-/// A flowchart that renders, as a finished answer's fence opens it in the Diagrams tab.
+/// A flowchart that renders, as a finished answer's fence opens it in the Canvas tab.
 const ZOOM_FLOW: &str =
     "```mermaid\nflowchart TD\n  A[Start] --> B{Choose}\n  B -->|yes| C[Left]\n  B -->|no| D[Right]\n```\n";
 
@@ -444,12 +576,12 @@ fn draw_screen(app: &mut App) -> String {
         .join("\n")
 }
 
-/// The Diagrams tab's header meta (`1/1 · 100%`).
+/// The Canvas tab's header meta (`1/1 · 100%`).
 fn diagrams_meta(app: &App) -> String {
     app.side.view::<DiagramsView>().expect("the diagrams view").meta()
 }
 
-/// An app with one flowchart open in the Diagrams tab, the tab shown and the column focused (`focused`), drawn once.
+/// An app with one flowchart open in the Canvas tab, the tab shown and the column focused (`focused`), drawn once.
 fn zoom_app(focused: bool) -> App {
     let mut app = App::new(Theme::default());
     app.side
@@ -479,13 +611,13 @@ fn ctrl_wheel(app: &App, kind: MouseEventKind) -> MouseEvent {
 #[test]
 fn ctrl_plus_zooms_the_diagram_in_the_diagrams_tab() {
     let mut app = zoom_app(true);
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+    assert_eq!(diagrams_meta(&app), "100%");
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
     let screen = draw_screen(&mut app);
     assert!(screen.contains("125%"), "the header shows the level: {screen}");
     let _ = app.handle_key(ctrl_key('0'), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%", "ctrl+0 resets");
+    assert_eq!(diagrams_meta(&app), "100%", "ctrl+0 resets");
 }
 
 #[test]
@@ -493,22 +625,32 @@ fn ctrl_wheel_zooms_the_diagram_only_while_the_column_has_the_keys() {
     let mut app = zoom_app(true);
     let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
     let _ = app.side_mouse(up, Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%", "ctrl+wheel up zooms in");
+    assert_eq!(diagrams_meta(&app), "125%", "ctrl+wheel up zooms in");
 
     app.side.set_focused(false);
     let _ = app.side_mouse(up, Instant::now());
-    assert_eq!(
-        diagrams_meta(&app),
-        "1/1 · 125%",
-        "with the prompt focused nothing zooms"
-    );
+    assert_eq!(diagrams_meta(&app), "125%", "with the prompt focused nothing zooms");
+}
+
+// Ghostty sends three wheel events for one notch: the Canvas zoom jumped three levels (live test, 2 January 2027).
+#[test]
+fn one_wheel_notch_of_several_events_zooms_one_step() {
+    let mut app = zoom_app(true);
+    let up = Event::Mouse(ctrl_wheel(&app, MouseEventKind::ScrollUp));
+    let start = Instant::now();
+    for _ in 0..3 {
+        let _ = app.handle_terminal(up.clone(), start);
+    }
+    assert_eq!(diagrams_meta(&app), "125%");
+    let _ = app.handle_terminal(up, start + Duration::from_millis(100));
+    assert_eq!(diagrams_meta(&app), "150%", "the next notch is a step of its own");
 }
 
 #[test]
 fn the_zoom_keys_do_nothing_with_the_prompt_focused() {
     let mut app = zoom_app(false);
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+    assert_eq!(diagrams_meta(&app), "100%");
 }
 
 #[test]
@@ -522,7 +664,7 @@ fn the_zoom_keys_do_nothing_on_another_tab() {
         .expect("the diagrams view")
         .viewer()
         .zoom_step();
-    assert_eq!(zoom, zoom::DEFAULT_STEP, "the Diagrams zoom did not change");
+    assert_eq!(zoom, zoom::DEFAULT_STEP, "the Canvas zoom did not change");
 }
 
 /// A half-block colour terminal without graphics.
@@ -568,7 +710,7 @@ fn image_rows(screen: &str) -> usize {
     screen.lines().filter(|l| l.contains('\u{2580}')).count()
 }
 
-/// An app at the default column width with a focused Diagrams tab showing one `64 x 32` striped image.
+/// An app at the default column width with a focused Canvas tab showing one `64 x 32` striped image.
 fn image_app() -> App {
     let settings = PanelSettings {
         images: ImageMode::On,
@@ -600,7 +742,7 @@ fn ctrl_plus_zooms_an_image_wider_and_taller_in_the_diagrams_tab() {
     );
     let rows_100 = image_rows(&at_100);
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
     let at_125 = settle_screen(&mut app, |s| image_rows(s) > rows_100);
     assert!(at_125.contains("125%"), "the header follows the level: {at_125}");
     assert!(
@@ -624,7 +766,7 @@ fn an_image_wider_than_the_body_pans_sideways_with_the_shared_keys() {
         panned.contains('\u{25c2}'),
         "shift+right pans the picture right: {panned}"
     );
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
 }
 
 #[test]
@@ -797,4 +939,205 @@ fn the_divider_is_still_dragged_beside_a_board() {
     assert!(matches!(command, Some(AppCommand::SetPanelWidth(_))), "{command:?}");
     let _ = draw_screen(&mut app);
     assert!(app.side_area.x < divider, "the column is wider");
+}
+
+/// Card canvas-steals-view: an image the agent read took the place of the PDF the operator had open.
+#[test]
+fn an_image_the_agent_reads_is_listed_behind_the_document_on_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("a.pdf");
+    std::fs::write(&pdf, "%PDF").unwrap();
+    let mut app = App::new(Theme::default());
+    app.side.register(Box::new(AnswersCalls));
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let open = DocRequest {
+        open: Some(pdf),
+        ..DocRequest::default()
+    };
+    app.document_call(DocCall::new(open, reply));
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([9, 9, 9])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    app.show_images(&[spidair_types::ContentBlock::Image(ImageContent {
+        data: STANDARD.encode(png.into_inner()),
+        mime_type: "image/png".into(),
+    })]);
+    let canvas = app.diagrams().unwrap();
+    assert_eq!((canvas.shown(), canvas.count()), (Some(Shown::Hosted("pdf")), 2));
+    // It is reachable: the Canvas tab's entry keys step to it.
+    app.side.set_focused(true);
+    app.side.handle_key(KeyEvent::from(KeyCode::Right));
+    if app.diagrams().unwrap().shown() == Some(Shown::Hosted("pdf")) {
+        app.side.handle_key(KeyEvent::from(KeyCode::Left));
+    }
+    assert!(matches!(app.diagrams().unwrap().shown(), Some(Shown::Image(_))));
+}
+
+/// A PDF view with `notes.pdf` on show.
+struct ShowsNotes(std::path::PathBuf);
+
+impl SideView for ShowsNotes {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn host(&self) -> Option<&'static str> {
+        Some("diagrams")
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn open_document(&self) -> Option<&std::path::Path> {
+        Some(&self.0)
+    }
+    fn render(&mut self, _area: Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Review of 31 Dec: with `notes.pdf` on show, a chapter's `y` built `notes.tex`, which only shares its folder.
+#[test]
+fn the_pdf_on_show_is_a_chapters_root_only_when_its_source_includes_the_chapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("chapters")).unwrap();
+    std::fs::write(at("chapters/ch1.tex"), "a\n").unwrap();
+    std::fs::write(at("notes.tex"), "\\documentclass{article} notes\n").unwrap();
+    std::fs::write(at("thesis.tex"), "\\documentclass{book}\n\\include{chapters/ch1}\n").unwrap();
+    let propose = |pdf: &str| {
+        let mut app = App::new(Theme::default());
+        app.side.register(Box::new(ShowsNotes(at(pdf))));
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let change = crate::panel::side::document::Change {
+            file: at("chapters/ch1.tex"),
+            proposal: crate::panel::edit::Proposal {
+                old: "a".into(),
+                new: "b".into(),
+            },
+            line: 1,
+            whole: false,
+        };
+        let request = DocRequest {
+            propose: Some(change),
+            ..DocRequest::default()
+        };
+        app.document_call(DocCall::new(request, reply));
+        answer.try_recv().expect("answered")
+    };
+    let found = propose("notes.pdf");
+    assert!(found.contains("thesis.tex is not built"), "never notes.tex: {found}");
+    assert!(!propose("thesis.pdf").contains("will not be built"));
+}
+
+/// The cell rows `(top, rows)` of each kitty picture on the terminal after `write` (`a=p` places at the cursor, `a=d`
+/// removes), over those already `on` it.
+fn follow_pictures(on: &mut std::collections::HashMap<u32, (u16, u16)>, write: &str) {
+    let mut row = 0;
+    for escape in write.split('\x1b') {
+        if let Some(at) = escape.strip_prefix('[').and_then(|e| e.strip_suffix('H')) {
+            row = at.split_once(';').and_then(|(y, _)| y.parse().ok()).unwrap_or(1) - 1;
+        }
+        let Some(keys) = escape.strip_prefix("_G") else {
+            continue;
+        };
+        let keys = keys.split(';').next().unwrap_or_default();
+        let value = |key: &str| keys.split(',').find_map(|k| k.strip_prefix(key));
+        let Some(id) = value("i=").and_then(|v| v.parse().ok()) else {
+            continue;
+        };
+        match value("a=") {
+            Some("p") => {
+                let rows = value("r=").and_then(|v| v.parse().ok()).unwrap_or(0);
+                on.insert(id, (row, rows));
+            }
+            Some("d") => {
+                on.remove(&id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A picture is not in the cells: one left on the terminal under a dialog shows through the dialog's blank cells.
+#[test]
+fn no_picture_stays_on_the_terminal_under_a_dialog_or_the_key_list() {
+    const ROWS: u16 = 30;
+    let settings = PanelSettings {
+        images: ImageMode::On,
+        ..PanelSettings::default()
+    }
+    .with_low_motion(true);
+    let kitty = Caps {
+        kitty: true,
+        ..HALF_BLOCKS
+    };
+    let mut app = App::new(Theme::default())
+        .with_panel_settings(settings)
+        .with_browser_caps(kitty);
+    app.side
+        .view_mut::<DiagramsView>()
+        .expect("the diagrams view")
+        .show_image(&ImageContent {
+            data: striped_png(64, 320),
+            mime_type: "image/png".into(),
+        });
+    app.select_view("diagrams");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, ROWS)).expect("test terminal");
+    let mut on = std::collections::HashMap::new();
+    let mut draw = |app: &mut App, on: &mut std::collections::HashMap<u32, (u16, u16)>| {
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let write = app.take_kitty_write().unwrap_or_default();
+        follow_pictures(on, &String::from_utf8_lossy(&write));
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while on.is_empty() {
+        assert!(Instant::now() < deadline, "the picture was not placed");
+        draw(&mut app, &mut on);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Approval questions from a few lines to more than the screen holds.
+    for lines in 0..40 {
+        let request = spidair_approve::AskRequest {
+            tool: "bash".into(),
+            pattern: String::new(),
+            summary: String::new(),
+            detail: "echo\n".repeat(lines),
+            offers_session: true,
+            deny_focused: false,
+            rule: None,
+        };
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        app.dialogs.push_back((
+            crate::dialog::Dialog::Approval(crate::dialog::ApprovalDialog::new(&request)),
+            super::super::Reply::Confirm(reply),
+        ));
+        draw(&mut app, &mut on);
+        let above_dialog = app.input_area.y;
+        assert!(
+            on.values().all(|&(top, rows)| top + rows <= above_dialog),
+            "{lines} lines: a picture at {on:?} reaches the dialog at row {above_dialog}"
+        );
+        app.dialogs.clear();
+        draw(&mut app, &mut on);
+        assert!(!on.is_empty(), "the picture is back once the dialog is closed");
+    }
+
+    // A column that is not on screen at all: the panel still remembers the layout of its last frame.
+    let column = app.side_area;
+    app.side_area = Rect::default();
+    assert!(!app.side_body_shown(), "no column, so no body to hold a picture");
+    app.side_area = column;
+
+    app.side.set_focused(true);
+    app.side.handle_key(press(KeyCode::Char('?')));
+    draw(&mut app, &mut on);
+    assert!(on.is_empty(), "the key list covers the body: {on:?}");
 }

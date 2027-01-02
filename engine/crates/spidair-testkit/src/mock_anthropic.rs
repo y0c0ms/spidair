@@ -78,6 +78,27 @@ struct Earlier {
     body: Value,
     /// The busts the engine's log had announced when the request arrived: only a later one is about the next request.
     announced: usize,
+    /// The moves back the log had then, likewise.
+    moved_back: usize,
+}
+
+/// The kept messages of the last move back in the engine's log at `log`.
+fn last_kept(log: Option<&Path>) -> Option<usize> {
+    let text = String::from_utf8_lossy(&std::fs::read(log?).ok()?).into_owned();
+    let (_, line) = text.rsplit_once(MOVED_BACK)?;
+    line.split_once(' ')?.0.parse().ok()
+}
+
+impl Earlier {
+    /// The invariant against request `number`. A move back that kept `moved` messages replaces what comes after them,
+    /// never them or what stands ahead of the messages.
+    fn check(&self, number: usize, body: &Value, moved: Option<usize>) -> Result<(), String> {
+        cache_invariant::check_pair(self.number, &self.body, number, body).or_else(|why| {
+            let settings = cache_invariant::check_settings(self.number, &self.body, number, body);
+            let kept = moved.is_some_and(|kept| cache_invariant::same_head(&self.body, body, kept));
+            if kept && settings.is_ok() { Ok(()) } else { Err(why) }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -118,10 +139,14 @@ fn session_key(headers: &[(String, String)]) -> String {
 /// The text the engine prints for each prompt-cache bust it reports (`spidair-provider`'s cache warning).
 const BUST_WARNING: &str = "Prompt cache will be busted";
 
-/// How many busts the engine announced in its log at `log`; 0 without one.
-fn announced(log: Option<&Path>) -> usize {
+/// The line the engine logs when a request follows a move back to kept messages whose prefix is still cached
+/// (`spidair-provider`'s cache control): the history after them is replaced and that is no bust.
+const MOVED_BACK: &str = "cache: moved back to ";
+
+/// How often `text` stands in the engine's log at `log`; 0 without one.
+fn logged(log: Option<&Path>, text: &str) -> usize {
     log.and_then(|log| std::fs::read(log).ok())
-        .map_or(0, |text| String::from_utf8_lossy(&text).matches(BUST_WARNING).count())
+        .map_or(0, |bytes| String::from_utf8_lossy(&bytes).matches(text).count())
 }
 
 impl State {
@@ -141,14 +166,20 @@ impl State {
         let earlier = self.sessions.get(&key);
         let units = cache_invariant::cache_units(&body);
         let usage = self.prefixes.entry(key.clone()).or_default().request(&units);
-        let announced = announced(self.announced_in.as_deref());
+        let announced = logged(self.announced_in.as_deref(), BUST_WARNING);
+        let moved_back = logged(self.announced_in.as_deref(), MOVED_BACK);
         let verdict = match earlier {
             // A declared bust is consumed by the request it is declared for, whether or not the prefix moved.
             Some(earlier) => {
                 let declared = self.declared.pop_front().is_some();
-                match cache_invariant::check_pair(earlier.number, &earlier.body, number, &body) {
-                    Err(why) if !declared && announced <= earlier.announced => Err(why),
-                    _ => Ok(()),
+                let moved = (moved_back > earlier.moved_back)
+                    .then(|| last_kept(self.announced_in.as_deref()))
+                    .flatten();
+                let excused = declared || announced > earlier.announced;
+                if excused {
+                    Ok(())
+                } else {
+                    earlier.check(number, &body, moved)
                 }
             }
             None => Ok(()),
@@ -160,6 +191,7 @@ impl State {
                 number,
                 body: body.clone(),
                 announced,
+                moved_back,
             },
         );
         self.requests.push(body);
@@ -286,13 +318,16 @@ impl MockAnthropic {
 
     /// Takes each bust the engine announces in its log (`spidair.log`: the "Prompt cache will be busted" warning it prints
     /// before the busted request) as declared, as [`MockAnthropic::expect_bust`] does. Only an announcement written after the
-    /// previous request of the session counts. A bust the log does not announce still fails: the test checks that the engine
+    /// previous request of the session counts. A move back the log records (`/tree`, `/rewind`, a dropped prompt with its
+    /// prefix still cached, which is no bust) is taken the same way for the history only. A bust the log does not announce still fails: the test checks that the engine
     /// reports every bust it causes.
     pub fn accept_announced_busts(&self, log: PathBuf) {
         let mut st = self.lock();
-        let so_far = announced(Some(&log));
+        let so_far = logged(Some(&log), BUST_WARNING);
+        let moves = logged(Some(&log), MOVED_BACK);
         for earlier in st.sessions.values_mut() {
             earlier.announced = so_far;
+            earlier.moved_back = moves;
         }
         st.announced_in = Some(log);
     }

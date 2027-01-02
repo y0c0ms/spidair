@@ -1,19 +1,17 @@
-//! `/usage` in the terminal UI: the host fetches the provider usage report and shows it. Node shows the report as one
-//! notification. A notice here is one line, so a report of several lines is a read-only dialog of its lines (Esc
-//! closes it). With no connected provider the report is one line: a notice.
+//! `/usage` in the terminal UI: the host fetches the provider usage and hands it to the popup over the chat (a section per
+//! provider, see `spidair_tui::overlay::usage`). It says what `format_report` says for the `usage` tool, in the popup's
+//! own shape. With no connected provider the report is one line: a notice.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use spidair_tui::app::UiRequest;
+use spidair_tui::overlay::usage::{UsageProvider, UsageRow};
 use spidair_tui::widgets::Level;
-use spidair_usage::{ProviderUsage, UsageService, format_report};
+use spidair_usage::{ProviderUsage, Status, UsageService, cached_age, format_report, reset_countdown};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// The report's first line (Node's `Provider Usage` header), the dialog's title.
-const TITLE: &str = "Provider Usage";
-
-/// `/usage`: the report of the connected providers, fetched in a task of its own so the command loop keeps reading. A
+/// `/usage`: the usage of the connected providers, fetched in a task of its own so the command loop keeps reading. A
 /// service that could not be built (no HTTP client) is a notice that says why.
 pub(crate) fn spawn(ui: UnboundedSender<UiRequest>, service: Result<Arc<UsageService>, reqwest::Error>) {
     let service = match service {
@@ -33,30 +31,59 @@ pub(crate) fn spawn(ui: UnboundedSender<UiRequest>, service: Result<Arc<UsageSer
     });
 }
 
-/// Shows `results` (the report of `format_report`): a notice when no provider is connected, else a dialog of its lines.
+/// Shows `results`: a notice when no provider is connected, else the popup.
 fn show(ui: &UnboundedSender<UiRequest>, results: &[ProviderUsage], now: SystemTime) {
-    let text = format_report(results, now);
-    if results.is_empty() {
-        ui.send(UiRequest::Notify {
-            text,
+    let request = if results.is_empty() {
+        UiRequest::Notify {
+            text: format_report(results, now),
             level: Level::Info,
-        })
-        .ok();
-        return;
+        }
+    } else {
+        UiRequest::Usage(results.iter().map(|result| provider_view(result, now)).collect())
+    };
+    ui.send(request).ok();
+}
+
+/// One provider as the popup shows it. A failed one has its error and nothing else, as in the report.
+fn provider_view(result: &ProviderUsage, now: SystemTime) -> UsageProvider {
+    let view = UsageProvider {
+        label: result.label.clone(),
+        cached: cached_age(result, now),
+        ..UsageProvider::default()
+    };
+    if result.status == Status::Error {
+        let error = result.error.clone().unwrap_or_else(|| "unavailable".to_owned());
+        return UsageProvider {
+            error: Some(error),
+            ..view
+        };
     }
-    let mut lines = text.lines().map(str::to_owned);
-    let title = lines.next().unwrap_or_else(|| TITLE.to_owned());
-    ui.send(UiRequest::Report {
-        title,
-        lines: lines.collect(),
-    })
-    .ok();
+    let windows = result.windows.iter().map(|window| UsageRow {
+        label: window.label.clone(),
+        percent: window.utilization_pct,
+        reset: window
+            .resets_at
+            .as_deref()
+            .and_then(|at| reset_countdown(at, now))
+            .map(|text| {
+                let text = text.strip_prefix("resets ").unwrap_or(&text);
+                text.strip_prefix("in ").unwrap_or(text).to_owned()
+            }),
+        detail: window.detail.clone(),
+    });
+    UsageProvider {
+        balance: result.balance.clone(),
+        windows: windows.collect(),
+        note: result.note.clone(),
+        refresh_error: result.cached_at_ms.and(result.error.clone()),
+        ..view
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidair_usage::{Status, UsageWindow, progress_bar};
+    use spidair_usage::UsageWindow;
     use tokio::sync::mpsc::unbounded_channel;
 
     /// 2026-11-25T00:00:00Z.
@@ -90,10 +117,10 @@ mod tests {
         out
     }
 
-    fn dialog(results: &[ProviderUsage]) -> (String, Vec<String>) {
+    fn popup(results: &[ProviderUsage]) -> Vec<UsageProvider> {
         match sent(results).as_slice() {
-            [UiRequest::Report { title, lines }] => (title.clone(), lines.clone()),
-            other => panic!("expected one dialog, got {other:?}"),
+            [UiRequest::Usage(providers)] => providers.clone(),
+            other => panic!("expected one popup, got {other:?}"),
         }
     }
 
@@ -112,31 +139,58 @@ mod tests {
         }
     }
 
+    /// Everything the text report says is in the popup: windows in order (Antigravity's per-model rows are windows too),
+    /// their details, the reset times, balance, note and error, and no request but the one report.
     #[test]
-    fn the_report_is_a_dialog_with_its_lines_in_node_order() {
-        let mut anthropic = provider("anthropic", "Anthropic", Status::Ok);
-        anthropic.windows = vec![UsageWindow {
-            label: "5h window".into(),
-            utilization_pct: 42,
-            resets_at: Some("2026-11-25T02:00:00Z".into()),
-            detail: None,
-        }];
-        anthropic.balance = Some("Extra usage: $3.50 / $50.00".into());
+    fn the_popup_has_everything_the_report_says() {
+        let window = |label: &str, pct, resets_at: Option<&str>, detail: Option<&str>| UsageWindow {
+            label: label.into(),
+            utilization_pct: pct,
+            resets_at: resets_at.map(Into::into),
+            detail: detail.map(Into::into),
+        };
+        let mut google = provider("google-antigravity", "Google Antigravity", Status::Ok);
+        google.windows = vec![
+            window("Gemini", 80, Some("2026-11-25T02:00:00Z"), None),
+            window("gemini-3-pro-high", 80, Some("2026-11-27T01:00:00Z"), None),
+            window("gemini-3-flash", 3, Some("2026-11-24T00:00:00Z"), Some("rate-limited")),
+            window("Claude", 0, None, None),
+        ];
+        google.balance = Some("Extra usage: $3.50 / $50.00".into());
+        google.note = Some("connected".into());
         let mut go = provider("opencode-go", "OpenCode Go", Status::Error);
         go.error = Some("HTTP 401 (unauthorized / expired token)".into());
 
-        let (title, items) = dialog(&[anthropic, go]);
-        assert_eq!(title, "Provider Usage");
-        assert_eq!(items[0], "");
-        assert_eq!(items[1], "▸ Anthropic");
-        assert_eq!(items[2], "  Extra usage: $3.50 / $50.00");
+        let shown = popup(&[google.clone(), go]);
+        let row = |label: &str, percent, reset: Option<&str>, detail: Option<&str>| UsageRow {
+            label: label.into(),
+            percent,
+            reset: reset.map(Into::into),
+            detail: detail.map(Into::into),
+        };
         assert_eq!(
-            items[3],
-            format!("  5h window   {} · resets in 2h 0m", progress_bar(42))
+            shown[0].windows,
+            [
+                row("Gemini", 80, Some("2h 0m"), None),
+                row("gemini-3-pro-high", 80, Some("2d 1h"), None),
+                row("gemini-3-flash", 3, Some("<1m"), Some("rate-limited")),
+                row("Claude", 0, None, None),
+            ]
         );
-        assert_eq!(items[4], "");
-        assert_eq!(items[5], "▸ OpenCode Go");
-        assert_eq!(items[6], "  ✕ HTTP 401 (unauthorized / expired token)");
+        assert_eq!(shown[0].balance, google.balance);
+        assert_eq!(shown[0].note, google.note);
+        assert_eq!(
+            (&shown[0].cached, &shown[0].error, &shown[0].refresh_error),
+            (&None, &None, &None)
+        );
+        assert_eq!(
+            shown[1],
+            UsageProvider {
+                label: "OpenCode Go".into(),
+                error: Some("HTTP 401 (unauthorized / expired token)".into()),
+                ..UsageProvider::default()
+            }
+        );
     }
 
     #[test]
@@ -146,9 +200,10 @@ mod tests {
         cached.cached_at_ms = Some(NOW_MS - 5 * 60_000);
         cached.error = Some("HTTP 503".into());
 
-        let (_, items) = dialog(&[cached]);
-        assert_eq!(items[1], "▸ Anthropic API (cached 5m ago)");
-        assert_eq!(items[2], "  connected");
-        assert_eq!(items[3], "  (live refresh failed: HTTP 503)");
+        let shown = popup(&[cached]);
+        assert_eq!(shown[0].cached.as_deref(), Some("5m ago"));
+        assert_eq!(shown[0].note.as_deref(), Some("connected"));
+        assert_eq!(shown[0].refresh_error.as_deref(), Some("HTTP 503"));
+        assert_eq!(shown[0].error, None);
     }
 }

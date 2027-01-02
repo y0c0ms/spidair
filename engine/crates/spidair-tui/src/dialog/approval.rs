@@ -5,10 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use spidair_approve::AskRequest;
 
 use super::{Chrome, DialogOutcome, is_chord, option_row};
@@ -24,7 +24,7 @@ const HINTS_ONCE: &[(&str, &str)] = &[("y", "once"), ("n/esc", "deny"), ("enter"
 const LAST_SECONDS: u64 = 10;
 
 /// The approval question as a dialog. `outcome` is `Selected(i)` for the choice `i` of the list [`ApprovalDialog::new`]
-/// made, `Cancelled` for Esc.
+/// made, `Cancelled` for Esc. A left press on a choice's row picks it (see [`ApprovalDialog::press`]).
 #[derive(Debug, Clone)]
 pub struct ApprovalDialog {
     pub(super) chrome: Chrome,
@@ -34,7 +34,13 @@ pub struct ApprovalDialog {
     selected: usize,
     /// When the question is refused without an answer, and the seconds until then that are shown.
     wait: Option<(Instant, u64)>,
+    /// Whether the voice panel is on: the dialog then names the spoken answers under the choices.
+    voice: bool,
     outcome: Option<DialogOutcome>,
+    /// Where the last render drew: its area, and the screen cells of each choice's label (row, first and end column,
+    /// choice).
+    area: Rect,
+    hits: Vec<(u16, u16, u16, usize)>,
 }
 
 impl ApprovalDialog {
@@ -57,15 +63,49 @@ impl ApprovalDialog {
             session: request.offers_session,
             selected,
             wait: None,
+            voice: false,
             outcome: None,
+            area: Rect::default(),
+            hits: Vec::new(),
         }
     }
 
-    /// Counts down to `until`, when the question is refused without an answer.
+    /// Counts down to `until`, when the question is refused without an answer. `now` is when it is queued.
     #[must_use]
     pub fn with_deadline(mut self, until: Instant, now: Instant) -> Self {
         self.wait = Some((until, seconds_left(until, now)));
         self
+    }
+
+    /// Shows the voice hint while the voice panel is on.
+    #[must_use]
+    pub fn with_voice(mut self, on: bool) -> Self {
+        self.voice = on;
+        self
+    }
+
+    /// Sets the voice hint (see [`ApprovalDialog::with_voice`]).
+    pub(crate) fn set_voice(&mut self, on: bool) {
+        self.voice = on;
+    }
+
+    /// A press of the mouse on the dialog. A left press on a choice's label picks that choice, as its key does; any other
+    /// left press inside the dialog is taken and answers nothing. `held`: the press came too soon after the question
+    /// before it (or the question's own arrival), so it answers nothing either.
+    pub(crate) fn press(&mut self, event: MouseEvent, held: bool) -> Handled {
+        let inside = self.area.contains(Position::new(event.column, event.row));
+        if event.kind != MouseEventKind::Down(MouseButton::Left) || !inside {
+            return Handled::Ignored;
+        }
+        let hit = self
+            .hits
+            .iter()
+            .find(|(y, from, to, _)| *y == event.row && (*from..*to).contains(&event.column))
+            .map(|&(.., choice)| choice);
+        if let (Some(choice), false, None) = (hit, held, &self.outcome) {
+            self.outcome = Some(DialogOutcome::Selected(choice));
+        }
+        Handled::Consumed
     }
 
     /// Moves the countdown to `now`; true when it shows another second.
@@ -107,6 +147,36 @@ fn seconds_left(until: Instant, now: Instant) -> u64 {
     left.as_secs() + u64::from(left.subsec_nanos() > 0)
 }
 
+/// The line under the choices while the voice panel is on: the words that answer by voice.
+const VOICE_HINT: &str = r#"Or say "accept" or "reject"."#;
+
+/// A choice's label in the rows it takes at `width`: a label too long for one row wraps; the rows after the first are
+/// indented under the label.
+fn label_pieces(label: &str, width: u16) -> Vec<String> {
+    let room = usize::from(width.saturating_sub(4)).max(1);
+    let rows: Vec<String> = crate::text::wrap(&Line::raw(label.to_owned()), room)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if rows.is_empty() { vec![label.to_owned()] } else { rows }
+}
+
+/// The rows of a choice's label at `width` (see [`label_pieces`]): the first one as [`option_row`] draws it.
+fn label_lines(label: &str, selected: bool, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    label_pieces(label, width)
+        .iter()
+        .enumerate()
+        .map(|(n, piece)| match (n, selected) {
+            (0, _) => option_row(piece, selected, theme),
+            (_, true) => Line::styled(format!("  {piece}"), theme.fg(Token::Accent)),
+            (_, false) => Line::from(vec![
+                Span::raw("  "),
+                Span::styled(piece.clone(), theme.fg(Token::Text)),
+            ]),
+        })
+        .collect()
+}
+
 /// What "for this session" will cover: for the shell, every command of one program or the one command asked about.
 fn session_label(request: &AskRequest) -> String {
     let pattern = &request.pattern;
@@ -121,19 +191,43 @@ fn session_label(request: &AskRequest) -> String {
 
 impl Component for ApprovalDialog {
     fn height(&mut self, width: u16) -> u16 {
-        // The countdown and the blank row under it.
-        let rows = self.labels.len() + if self.wait.is_some() { 2 } else { 0 };
+        // The countdown and the blank row under it, the choices (a label wraps over rows), the voice hint.
+        let countdown = if self.wait.is_some() { 2 } else { 0 };
+        let choices: usize = self.labels.iter().map(|label| label_pieces(label, width).len()).sum();
+        let rows = countdown + choices + usize::from(self.voice);
         self.chrome.height(u16::try_from(rows).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let mut body: Vec<Line<'static>> = Vec::new();
+        // Each body line: the choice it names (`None`: the countdown, the hint) and the cells its text takes.
+        let mut names: Vec<(Option<usize>, u16)> = Vec::new();
         if let Some(countdown) = self.countdown(theme) {
             body.extend([countdown, Line::default()]);
+            names.extend([(None, 0), (None, 0)]);
         }
-        let choices = self.labels.iter().enumerate();
-        body.extend(choices.map(|(i, label)| option_row(label, i == self.selected, theme)));
-        self.chrome.render(area, buf, theme, Line::default(), body);
+        for (i, label) in self.labels.iter().enumerate() {
+            for line in label_lines(label, i == self.selected, area.width, theme) {
+                names.push((Some(i), u16::try_from(line.width()).unwrap_or(u16::MAX)));
+                body.push(line);
+            }
+        }
+        if self.voice {
+            body.push(Line::styled(VOICE_HINT, theme.fg(Token::Muted)));
+            names.push((None, 0));
+        }
+        let top = self.chrome.render(area, buf, theme, Line::default(), body);
+        self.area = area;
+        // A row past the bottom of the area is not on screen: `press` takes no press outside the area.
+        self.hits = names
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, (choice, cells))| {
+                let at = top.checked_add(u16::try_from(row).ok()?)?;
+                let from = area.x + 1;
+                Some((area.y.saturating_add(at), from, from.saturating_add(cells), choice?))
+            })
+            .collect();
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
@@ -171,6 +265,10 @@ impl Component for ApprovalDialog {
     fn cursor(&self, _area: Rect) -> Option<Position> {
         None
     }
+
+    fn handle_mouse(&mut self, event: MouseEvent) -> Handled {
+        self.press(event, false)
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +293,37 @@ mod tests {
             detail: "rm x".into(),
             offers_session: true,
             deny_focused: false,
+            rule: None,
         }
+    }
+
+    /// A press picks a choice only on its label's own cells.
+    #[test]
+    fn a_press_answers_only_on_the_drawn_label() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let area = Rect::new(5, 0, 60, 20);
+        let mut buf = Buffer::empty(area);
+        let mut dialog = ApprovalDialog::new(&request());
+        dialog.render(area, &mut buf, &Theme::default());
+        let (row, from, to, _) = dialog.hits[0];
+        let text: String = (from..to).map(|x| buf[(x, row)].symbol()).collect();
+        assert!(
+            text.contains("Allow once") && from == area.x + 1,
+            "{from}..{to} {text:?}"
+        );
+        let press = |dialog: &mut ApprovalDialog, column| {
+            let event = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            dialog.press(event, false);
+            dialog.outcome()
+        };
+        assert_eq!(press(&mut dialog, from - 1), None, "on the border");
+        assert_eq!(press(&mut dialog, to), None, "past the label");
+        assert_eq!(press(&mut dialog, to - 1), Some(DialogOutcome::Selected(0)));
     }
 
     #[test]
@@ -375,5 +503,139 @@ mod tests {
             let letters = |text: &str| text.split_whitespace().collect::<String>();
             assert_eq!(letters(&read), letters(&req.detail), "{width}");
         }
+    }
+
+    fn click(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// The dialog drawn in a `width` x `height` area, as the app draws it at the prompt.
+    fn draw(d: &mut ApprovalDialog, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        d.render(area, &mut buf, &Theme::default());
+        buf
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// The first screen row that shows `text`.
+    fn row_with(buf: &Buffer, text: &str) -> u16 {
+        (0..buf.area.height)
+            .find(|&y| row_text(buf, y).contains(text))
+            .unwrap_or_else(|| panic!("{text} is drawn"))
+    }
+
+    /// A click on each choice's row picks it, as its key does, with and without the session choice.
+    #[test]
+    fn a_click_on_a_choice_row_gives_the_answer_of_its_key() {
+        for session in [true, false] {
+            let mut req = request();
+            req.offers_session = session;
+            let labels = ApprovalDialog::new(&req).labels;
+            for (i, label) in labels.iter().enumerate() {
+                let mut clicked = ApprovalDialog::new(&req);
+                let height = clicked.height(80);
+                let buf = draw(&mut clicked, 80, height);
+                let y = row_with(&buf, label);
+                assert_eq!(clicked.press(click(2, y), false), Handled::Consumed, "{label}");
+                let letter = match i {
+                    0 => 'y',
+                    _ if i + 1 == labels.len() => 'n',
+                    _ => 'a',
+                };
+                let mut keyed = ApprovalDialog::new(&req);
+                keyed.handle_key(key(KeyCode::Char(letter)));
+                assert_eq!(clicked.outcome(), keyed.outcome(), "{label}");
+                assert_eq!(clicked.outcome(), Some(DialogOutcome::Selected(i)), "{label}");
+            }
+        }
+    }
+
+    /// A press beside a label, on the countdown or on the detail answers nothing, and is taken by the dialog.
+    #[test]
+    fn a_press_elsewhere_in_the_dialog_answers_nothing() {
+        let now = Instant::now();
+        let mut d = ApprovalDialog::new(&request()).with_deadline(now + Duration::from_secs(30), now);
+        let height = d.height(80);
+        let buf = draw(&mut d, 80, height);
+        let (once, countdown, detail) = (
+            row_with(&buf, "Allow once"),
+            row_with(&buf, "Refused in"),
+            row_with(&buf, "rm x"),
+        );
+        for (column, row) in [(60, once), (2, countdown), (2, detail)] {
+            assert_eq!(d.press(click(column, row), false), Handled::Consumed, "{column},{row}");
+            assert_eq!(d.outcome(), None, "{column},{row}");
+        }
+        // Outside the dialog is not the dialog's press.
+        assert_eq!(d.press(click(2, height + 3), false), Handled::Ignored);
+        // A press that came too soon after the question answers nothing either.
+        assert_eq!(d.press(click(2, once), true), Handled::Consumed);
+        assert_eq!(d.outcome(), None);
+        assert_eq!(d.press(click(2, once), false), Handled::Consumed);
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(0)));
+    }
+
+    /// A label too long for a 40-column screen wraps, and each of its rows picks the choice.
+    #[test]
+    fn a_wrapped_label_picks_its_choice_on_each_row() {
+        let mut req = request();
+        req.pattern = "rm".into();
+        let mut d = ApprovalDialog::new(&req);
+        let height = d.height(40);
+        let buf = draw(&mut d, 40, height);
+        let first = row_with(&buf, "Allow every");
+        let second = row_with(&buf, "session");
+        assert!(second > first, "the label takes two rows");
+        assert_eq!(d.press(click(2, second), false), Handled::Consumed);
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(1)));
+        let mut d = ApprovalDialog::new(&req);
+        draw(&mut d, 40, height);
+        d.press(click(2, first), false);
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(1)));
+    }
+
+    /// A long detail scrolled to a later page: the choices are where that page drew them.
+    #[test]
+    fn a_choice_is_clicked_where_the_scrolled_page_drew_it() {
+        let mut req = request();
+        req.detail = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let mut d = ApprovalDialog::new(&req);
+        draw(&mut d, 44, 20);
+        d.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let buf = draw(&mut d, 44, 20);
+        assert!(row_with(&buf, "PgUp/PgDn") > 0, "the page is cut");
+        let deny = row_with(&buf, "Deny");
+        assert_eq!(d.press(click(2, deny), false), Handled::Consumed);
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(2)));
+    }
+
+    /// The voice hint is one muted row under the choices, and only while the voice panel is on.
+    #[test]
+    fn the_voice_hint_shows_only_with_voice_on() {
+        let theme = Theme::default();
+        let mut off = ApprovalDialog::new(&request());
+        let plain = off.height(80);
+        let buf = draw(&mut off, 80, plain);
+        assert!(
+            (0..plain).all(|y| !row_text(&buf, y).contains("Or say")),
+            "no hint without voice"
+        );
+        let mut on = ApprovalDialog::new(&request()).with_voice(true);
+        assert_eq!(on.height(80), plain + 1);
+        let buf = draw(&mut on, 80, plain + 1);
+        let at = row_with(&buf, r#"Or say "accept" or "reject"."#);
+        assert_eq!(at, row_with(&buf, "Deny") + 1, "under the choices");
+        assert_eq!(buf[(1, at)].fg, theme.color(Token::Muted));
+        on.set_voice(false);
+        assert_eq!(on.height(80), plain);
     }
 }

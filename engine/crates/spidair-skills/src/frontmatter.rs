@@ -60,6 +60,22 @@ pub(crate) fn fields(front: &str) -> Option<Fields> {
     })
 }
 
+/// The `license` string of a frontmatter block, when it has one (skills of a shop source may name it there and carry no
+/// licence file).
+pub(crate) fn licence(front: &str) -> Option<String> {
+    if !bounded(front) {
+        return None;
+    }
+    let docs = YamlLoader::load_from_str(front).ok()?;
+    let Some(Yaml::Hash(map)) = docs.first() else {
+        return None;
+    };
+    match map.get(&Yaml::String("license".to_owned())) {
+        Some(Yaml::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 /// Whether a tree may be built from `front`. A skill comes from a repository: an alias copies what it names (a few
 /// hundred bytes can ask for gigabytes) and every level of nesting is a level of the stack, so neither is taken.
 fn bounded(front: &str) -> bool {

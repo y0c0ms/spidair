@@ -11,15 +11,27 @@
 //! Send page attaches the page to the prompt as a PNG; Page text puts the page's text in the prompt; Open hands the file
 //! to the system viewer. What is drawn on the pages is in [`marking`].
 
+mod agent;
+#[cfg(test)]
+mod agent_tests;
+mod button_bar;
 mod marking;
 #[cfg(test)]
 mod marking_tests;
+mod panning;
+#[cfg(test)]
+mod panning_tests;
 #[cfg(test)]
 mod review_tests;
 mod saving;
+mod scrollbars;
+#[cfg(test)]
+mod scrollbars_tests;
+mod selecting;
+mod word_tab;
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -72,26 +84,46 @@ const FREE_HIDDEN_AFTER: Duration = Duration::from_mins(10);
 /// How often the open file is checked for a change (live reload).
 const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The key line in highlight mode with nothing selected.
-const HINT_HIGHLIGHT: &str = "drag over lines, or V and j/k · then a ask · n note · y copy · s scroll";
+const HINT_HIGHLIGHT: &str = "drag over lines, or V and j/k · then a ask · n note · y copy · d delete · s scroll";
 /// The key line at the foot of the body.
-const HINT: &str = "j/k scroll · g page · +/- zoom · tab or click a mark · t text · o open · enter send page";
+const HINT: &str = "j/k scroll · drag over text to comment on it · drag blank paper to move";
 /// The keys the `?` overlay lists.
 const KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "c",
+        action: "comment on the selected text (drag over it first)",
+    },
+    KeyHelp {
+        key: "y",
+        action: "say OK to the selected text",
+    },
     KeyHelp {
         key: "j k",
         action: "scroll",
     },
     KeyHelp {
         key: "g",
-        action: "go to page (type its number first)",
+        action: "go to page (then type its number, or type it first)",
+    },
+    KeyHelp {
+        key: ", .",
+        action: "previous and next page",
     },
     KeyHelp {
         key: "+ -",
-        action: "zoom",
+        action: "zoom (also ctrl+wheel, at the pointer)",
     },
     KeyHelp {
-        key: "shift+← →",
-        action: "pan when zoomed",
+        key: "drag",
+        action: "move the page (scroll mode; h selects text)",
+    },
+    KeyHelp {
+        key: "shift+wheel ← →",
+        action: "pan sideways when zoomed",
+    },
+    KeyHelp {
+        key: "scroll bars",
+        action: "click to jump, drag the thumb",
     },
     KeyHelp {
         key: "s h p a e",
@@ -163,14 +195,32 @@ pub struct PdfView {
     zoom: u16,
     /// The first document row the page area shows.
     top: u32,
+    /// The zoom, the top row and the part of a row the last zoom rounded away.
+    zoom_rest: Option<(u16, u32, f32)>,
     /// The horizontal offset in pixels, clamped per page.
     pan: u32,
     /// The layout of the last render (its zoom and width decide the rows).
     layout: Option<Layout>,
     /// The page the viewport's first row is on, for the header.
     current_page: usize,
-    /// A page to go to at the next render (`g`).
+    /// A page to go to at the next render (`g`, the agent).
     goto: Option<usize>,
+    /// The point on that page, from its top, the render brings near the top of the view (the agent's text; 0 for `g`).
+    goto_y: f32,
+    /// The agent's calls, the first of which waits for the helper (the page sizes, the text of pages, a copy).
+    calls: VecDeque<agent::Waiting>,
+    /// The text the agent found last and its line, so the same text again goes to its next place.
+    found: Option<agent::Found>,
+    /// The file the agent's last answer named.
+    agent_saw: Option<PathBuf>,
+    /// The words of the changes the agent proposes to this document's sources, as a page shows them.
+    proposed: Vec<String>,
+    /// The answers of the searches that go to a proposal: nobody reads them, but the search stops without one.
+    unread: Vec<tokio::sync::oneshot::Receiver<String>>,
+    /// The name of the copy the helper is writing.
+    copying: Option<String>,
+    /// What came of the last copy.
+    copied: Option<String>,
     /// The digits typed for `g`.
     count: String,
     /// The pictures of the pages near the viewport.
@@ -195,14 +245,27 @@ pub struct PdfView {
     lines: BTreeMap<usize, Vec<String>>,
     /// The box of each line of a page, by page, in the order of `lines` (empty when the helper sent no boxes).
     boxes: BTreeMap<usize, Vec<[f32; 4]>>,
+    /// The left and right edge of each character of each line of a page, in the order of `lines` (empty from a helper that
+    /// sent none): what the agent's mark is cut to.
+    chars: BTreeMap<usize, Vec<Vec<[f32; 2]>>>,
     /// The lines a mouse selection picked, on their page: they are the selection while they are there.
     picked: Option<(usize, Vec<usize>)>,
     /// The page and point where a press starts a mouse selection (until its release).
     pick_drag: Option<(usize, [f32; 2])>,
+    /// The text a mouse drag selected in scroll mode, on its page, marked until the next press.
+    text_selection: Option<(usize, highlight::Span)>,
+    /// The scroll bars of the last draw.
+    bars: Vec<scrollbars::Bar>,
+    /// The scroll bar's thumb held by the mouse, and the cell of it that was pressed (until its release).
+    bar_grab: Option<(scrollbars::Axis, u16)>,
+    /// A press that drags the page, or is a click when it does not move (until its release).
+    page_press: Option<panning::PagePress>,
     /// The pages whose lines were asked for and are not back yet.
     asked_lines: BTreeSet<usize>,
     /// The highlights of the open file, also kept in its sidecar.
     highlights: Vec<Highlight>,
+    /// The highlights the operator removed with the last change: `u` brings them back.
+    erased: Vec<Highlight>,
     /// The line the highlight cursor is on, on `cursor_page`.
     cursor: usize,
     cursor_page: usize,
@@ -232,6 +295,9 @@ pub struct PdfView {
     live_rev: u64,
     /// The pages of the last draw.
     shown_pages: Vec<usize>,
+    /// For each page of the last draw whose picture is of this reading: the page, and from which part of its height to
+    /// which was on show.
+    drawn_spans: Vec<(usize, f32, f32)>,
     /// Who signed the PDF, when it is signed.
     signed: Option<Signed>,
     /// When `w` was last pressed while the warning before a signed PDF is changed is up, `None` while it is not.
@@ -248,12 +314,18 @@ pub struct PdfView {
     picker_open: bool,
     /// The hex digits typed for a custom colour, while one is being typed.
     hex_entry: Option<String>,
+    /// The Word file on show, when the pages are a drawing of one.
+    word: Option<Box<crate::word::Word>>,
+    /// What the operator decided on a Word file's proposals, for the agent's next call.
+    decided: Vec<String>,
     /// A line for the hint row that is not an error (the export's result).
     notice: Option<String>,
     /// Where the pen mark of the toolbar was drawn on the last draw (a click there opens the picker).
     pen_mark: Option<Rect>,
     /// Where `Save` was drawn on it, while there is something to save.
     save_mark: Option<Rect>,
+    /// What is clicked besides the page and the toolbar.
+    clickable: button_bar::Clickable,
     /// The PNG every page draws in the app-level tests, which run no helper (see [`PdfView::open_test_document`]).
     #[cfg(test)]
     test_picture: Option<Vec<u8>>,
@@ -272,6 +344,8 @@ impl PdfView {
         Self {
             title: "PDF".into(),
             path: None,
+            word: None,
+            decided: Vec::new(),
             generation: 0,
             pages: Vec::new(),
             worker: None,
@@ -279,10 +353,19 @@ impl PdfView {
             mode: Mode::Scroll,
             zoom: 100,
             top: 0,
+            zoom_rest: None,
             pan: 0,
             layout: None,
             current_page: 0,
             goto: None,
+            goto_y: 0.0,
+            calls: VecDeque::new(),
+            found: None,
+            agent_saw: None,
+            proposed: Vec::new(),
+            unread: Vec::new(),
+            copying: None,
+            copied: None,
             count: String::new(),
             pictures: Pages::default(),
             overlay: Overlay::default(),
@@ -297,10 +380,16 @@ impl PdfView {
             meta: String::new(),
             lines: BTreeMap::new(),
             boxes: BTreeMap::new(),
+            chars: BTreeMap::new(),
             picked: None,
             pick_drag: None,
+            page_press: None,
+            text_selection: None,
+            bars: Vec::new(),
+            bar_grab: None,
             asked_lines: BTreeSet::new(),
             highlights: Vec::new(),
+            erased: Vec::new(),
             cursor: 0,
             cursor_page: 0,
             anchor: None,
@@ -316,6 +405,7 @@ impl PdfView {
             texts: Texts::default(),
             live_rev: 0,
             shown_pages: Vec::new(),
+            drawn_spans: Vec::new(),
             signed: None,
             confirm_signed: None,
             synced: highlight::Notes::default(),
@@ -327,6 +417,7 @@ impl PdfView {
             notice: None,
             pen_mark: None,
             save_mark: None,
+            clickable: button_bar::Clickable::default(),
             #[cfg(test)]
             test_picture: None,
         }
@@ -366,6 +457,16 @@ impl PdfView {
 
     /// Makes the document `path` the open one: the helper reads its page sizes, and the view starts at its first page.
     pub fn open_path(&mut self, path: &Path) {
+        if spidair_tui::panel::side::document::is_word(path) {
+            return self.open_word(path);
+        }
+        self.word = None;
+        self.clear_document();
+        self.read_document(path);
+    }
+
+    /// Lets the open document's pages go.
+    fn clear_document(&mut self) {
         // A text being typed on the document that goes is kept with it.
         self.keep_typed();
         self.notice = None;
@@ -377,7 +478,6 @@ impl PdfView {
         self.pictures.clear();
         self.texts.clear();
         self.marks = Marks::default();
-        self.read_document(path);
     }
 
     /// Reads the document at `path` and its notes. The pages on the screen stay until the new ones are rendered, so a file
@@ -385,9 +485,11 @@ impl PdfView {
     fn read_document(&mut self, path: &Path) {
         self.generation += 1;
         self.path = Some(path.to_path_buf());
-        self.title = path
-            .file_name()
-            .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned());
+        if self.word.is_none() {
+            self.title = path
+                .file_name()
+                .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned());
+        }
         self.goto = None;
         self.error = None;
         self.asked.clear();
@@ -395,6 +497,9 @@ impl PdfView {
         self.asked_lines.clear();
         self.lines.clear();
         self.boxes.clear();
+        self.text_selection = None;
+        self.chars.clear();
+        self.drawn_spans.clear();
         self.picked = None;
         self.pick_drag = None;
         self.cursor = 0;
@@ -407,6 +512,7 @@ impl PdfView {
         self.error.clone_from(&self.notes_error);
         let notes = notes.unwrap_or_default();
         self.highlights.clone_from(&notes.highlights);
+        self.erased.clear();
         self.synced.highlights.clone_from(&notes.highlights);
         self.noted = Some(notes);
         self.texts.forget_asked();
@@ -414,6 +520,7 @@ impl PdfView {
         self.typing = None;
         self.confirm_signed = None;
         self.saving = None;
+        self.copying = None;
         self.live_rev += 1;
         let Some(helper) = helper_path() else {
             // What to do comes first: the line is cut at the column's end. An update made by 0.2.11 leaves the helper out.
@@ -524,8 +631,15 @@ impl PdfView {
                 ..
             }) => {
                 // The helper's lines with their boxes are the page's lines; an older helper's text is split by its rows.
+                let mut chars = Vec::new();
                 let (lines, boxes): (Vec<String>, Vec<[f32; 4]>) = match geometry {
-                    Some(geometry) if !geometry.is_empty() => geometry.into_iter().map(|l| (l.text, l.bbox)).unzip(),
+                    Some(geometry) if !geometry.is_empty() => geometry
+                        .into_iter()
+                        .map(|l| {
+                            chars.push(l.chars);
+                            (l.text, l.bbox)
+                        })
+                        .unzip(),
                     _ => (
                         text.lines()
                             .map(str::trim)
@@ -538,6 +652,7 @@ impl PdfView {
                 self.reanchor_page(page, &lines);
                 self.lines.insert(page, lines);
                 self.boxes.insert(page, boxes);
+                self.chars.insert(page, chars);
             }
             failed => {
                 self.error = Some(match failed {
@@ -552,15 +667,22 @@ impl PdfView {
 
     /// The export's reply: its count is the notice, a failure is the error.
     fn export_done(&mut self, reply: Result<Reply, String>) {
-        match reply {
+        let name = self.copying.take().unwrap_or_default();
+        let failed = match reply {
             Ok(Reply {
                 ok: true,
                 text: Some(count),
                 ..
-            }) => self.notice = Some(format!("{count} marks and notes in {}", self.copy_name())),
-            Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the export failed".into())),
-            Err(e) => self.error = Some(e),
-        }
+            }) => {
+                self.notice = Some(format!("{count} marks and notes in {name}"));
+                self.copied.clone_from(&self.notice);
+                return;
+            }
+            Ok(reply) => reply.error.unwrap_or_else(|| "the export failed".into()),
+            Err(e) => e,
+        };
+        self.copied = Some(format!("no copy: {failed}"));
+        self.error = Some(failed);
     }
 
     /// Hands a rendered page to the pictures: it is shown when it is decoded, in the place of the one before it.
@@ -597,13 +719,9 @@ impl PdfView {
         self.top = u32::try_from(next).unwrap_or(u32::MAX);
     }
 
-    /// Moves the zoom by `change` in the shared level table; a level change resets the horizontal pan.
+    /// Moves the zoom by `change` in the shared level table, about the middle of the view (see [`Self::zoom_about`]).
     fn change_zoom(&mut self, change: ZoomChange) {
-        let next = zoom::percent(zoom::next(self.zoom_step(), change));
-        if next != self.zoom {
-            self.zoom = next;
-            self.pan = 0;
-        }
+        self.zoom_about(change, None);
     }
 
     /// Pans the page horizontally by one step (negative goes left), only when the page is wider than the column.
@@ -620,6 +738,7 @@ impl PdfView {
     fn take_goto(&mut self) {
         let page = self.count.parse::<usize>().ok().filter(|p| *p >= 1).unwrap_or(1);
         self.count.clear();
+        self.goto_y = 0.0;
         self.goto = Some(page.saturating_sub(1).min(self.pages.len().saturating_sub(1)));
     }
 
@@ -677,13 +796,6 @@ impl PdfView {
     }
 
     /// The page area of the body: the rows between the toolbar and the hint row, one column in on each side.
-    fn page_area(body: Rect) -> Rect {
-        if body.height < 3 || body.width < 3 {
-            return Rect::new(body.x, body.y, body.width, 0);
-        }
-        Rect::new(body.x + 1, body.y + 1, body.width - 2, body.height - 2)
-    }
-
     /// Lays the pages out for this body and keeps the top row in the document.
     fn lay_out(&mut self, area: Rect) -> Layout {
         let cols = area.width.saturating_sub(2).max(1);
@@ -695,15 +807,21 @@ impl PdfView {
             }
             _ => self.top,
         };
-        if let Some(page) = self.goto.take()
+        // A place asked for before the document's pages are known waits for them.
+        if !self.pages.is_empty()
+            && let Some(page) = self.goto.take()
             && let Some(slot) = fresh.slots.get(page)
         {
-            top = slot.top;
+            top = slot.top + self.goto_rows(page, &fresh);
         }
-        let height = u32::from(Self::page_area(area).height);
+        let height = u32::from(self.page_area(area).height);
         self.top = fresh.clamp_top(top, height);
         self.current_page = fresh.page_at(self.top).unwrap_or(0);
         self.sync_cursor();
+        if let Some(page) = self.pages.get(self.current_page) {
+            // Else steps past the page's edge pile up and the same number of steps back does nothing.
+            self.pan = self.pan.min(layout::max_pan(page.w, cols, cell.0, self.zoom));
+        }
         self.meta = match self.pages.len() {
             0 => String::new(),
             n => format!(
@@ -789,6 +907,8 @@ impl PdfView {
     /// Draws the toolbar, the visible pages and the hint row into `area`.
     fn draw(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, tier: IconMode) {
         self.body = area;
+        self.bars.clear();
+        self.clickable.clear_hits();
         let look = toolbar::Look {
             active: self.mode,
             shape: self.shapes.tool,
@@ -819,7 +939,7 @@ impl PdfView {
             }
             return;
         }
-        let page_area = Self::page_area(area);
+        let page_area = self.page_area(area);
         if page_area.height == 0 {
             return;
         }
@@ -829,6 +949,25 @@ impl PdfView {
             self.request_lines(page);
         }
         self.draw_pages(page_area, buf, theme, &layout);
+        // In scroll mode a drag from text selects it: the lines of the pages on show are needed before the press.
+        if self.mode == Mode::Scroll {
+            for page in self.shown_pages.clone() {
+                self.request_lines(page);
+            }
+        }
+        self.draw_bars(buf, theme, tier);
+        self.draw_buttons(area, buf, theme);
+        if let Some(buttons) = self.quote_buttons_area(page_area, &layout) {
+            let sixel = plan(self.images_mode, self.caps) == Plan::Sixel;
+            let buttons = if sixel {
+                buf.set_string(area.x, hint_row, " ".repeat(usize::from(area.width)), Style::default());
+                Rect::new(area.x, hint_row, buttons.width, 1)
+            } else {
+                buttons
+            };
+            self.draw_quote_buttons(buttons, buf, theme);
+        }
+        self.note_change_drawn(Instant::now());
         if self.picker_rect(page_area).is_some() {
             self.draw_picker(page_area, buf, theme, tier);
         }
@@ -852,10 +991,14 @@ impl PdfView {
         self.pictures.keep(&visible, &near);
         self.overlay.keep(&visible);
         self.shown_pages.clone_from(&visible);
+        self.drawn_spans.clear();
         let mut holes: Vec<Rect> = self.picker_rect(page_area).into_iter().collect();
         holes.extend(self.menu_area(page_area));
         holes.extend(self.warning_area(page_area));
         let plan = plan(self.images_mode, self.caps);
+        if plan != Plan::Sixel {
+            holes.extend(self.quote_buttons_area(page_area, layout));
+        }
         let mut spots = Vec::with_capacity(shown.len());
         for s in &shown {
             let spot = spot_of(s, page_area, if plan == Plan::Sixel { &holes } else { &[] });
@@ -875,6 +1018,12 @@ impl PdfView {
                 let width = usize::from(spot.area.width);
                 let why = self.no_picture_text(s.page, &key);
                 buf.set_stringn(spot.area.x, spot.area.y, why, width, theme.fg(Token::Dim));
+            }
+            if self.pictures.shows(&key) {
+                #[expect(clippy::cast_precision_loss, reason = "a page's height in rows is small")]
+                let [rows, top, bottom] =
+                    [layout.slots[s.page].rows.max(1), spot.offset, s.offset + s.rows].map(|row| row as f32);
+                self.drawn_spans.push((s.page, top / rows, bottom / rows));
             }
             if plan == Plan::HalfBlock {
                 self.overlay.blend(s.page, spot, buf, self.caps);
@@ -911,9 +1060,18 @@ impl PdfView {
             rows: layout.slots[page].rows,
             cell: layout.cell,
         };
+        if self.highlights.iter().any(|h| h.page == page) {
+            self.request_lines(page);
+        }
         let marks = self.page_marks(page);
         self.overlay.set(page, Level::Marks, place, marks_revision(&marks), || {
-            marks.iter().filter_map(|bbox| paint::mark(*bbox)).collect()
+            marks
+                .iter()
+                .flat_map(|&(bbox, colour, agent)| {
+                    let line = agent.then(|| paint::underline(bbox, colour)).flatten();
+                    paint::mark_in(bbox, colour).into_iter().chain(line)
+                })
+                .collect()
         });
         let still = self.still_rev();
         if !self.overlay.has(page, Level::Ink, place, still) {
@@ -940,10 +1098,12 @@ impl PdfView {
         self.anchor = None;
         self.picked = None;
         self.pick_drag = None;
+        self.page_press = None;
         self.drag = None;
         self.keep_typed();
         self.shapes.close();
         self.confirm_signed = None;
+        self.text_selection = None;
         if mode != Mode::Scroll {
             self.marks.select(None);
         }
@@ -1023,6 +1183,35 @@ impl PdfView {
         self.lines.get(&page).map_or(&[], Vec::as_slice)
     }
 
+    /// The box `bbox` of `line` of `page` cut to the part of `span` on it; whole where the characters' places are not known.
+    fn cut_to(&self, mut bbox: [f32; 4], page: usize, line: usize, span: highlight::Span) -> [f32; 4] {
+        let chars = self.chars.get(&page).and_then(|lines| lines.get(line));
+        let edge = |at: usize| chars.and_then(|chars| chars.get(at));
+        if line == span.first {
+            bbox[0] = edge(span.start).map_or(bbox[0], |c| c[0]);
+        }
+        if line == span.last {
+            // A span that ends before the line's first character takes none of it.
+            bbox[2] = match span.end.checked_sub(1) {
+                Some(at) => edge(at).map_or(bbox[2], |c| c[1]),
+                None => bbox[0],
+            };
+        }
+        bbox
+    }
+
+    /// Where the quoted words of `h` lie in its lines, `None` when they are not there or the lines have not come.
+    fn words_of(&self, h: &Highlight) -> Option<highlight::Span> {
+        let lines = self.page_lines(h.page).get(*h.lines.first()?..=*h.lines.last()?)?;
+        let span = highlight::find_span(lines, &h.quote, 0)?;
+        let from = h.lines[0];
+        Some(highlight::Span {
+            first: span.first + from,
+            last: span.last + from,
+            ..span
+        })
+    }
+
     /// The highlight the selection makes, `None` with no selection or no lines.
     fn selected_highlight(&self) -> Option<Highlight> {
         let (page, lines) = self.selection()?;
@@ -1035,19 +1224,49 @@ impl PdfView {
             lines,
             quote,
             note: None,
+            by: None,
+            color: None,
         })
     }
 
-    /// The boxes of the selected lines on `page`, which the page's render lays the highlight over.
-    fn page_marks(&self, page: usize) -> Vec<[f32; 4]> {
-        let Some((selected, lines)) = self.selection() else {
-            return Vec::new();
-        };
-        if selected != page {
-            return Vec::new();
-        }
+    /// The boxes of the kept highlights and of the selected lines on `page`, each with its colour and whether the agent
+    /// made it: the sheet over the page's picture draws them.
+    fn page_marks(&self, page: usize) -> Vec<([f32; 4], [u8; 3], bool)> {
         let boxes = self.boxes.get(&page).map_or(&[][..], Vec::as_slice);
-        lines.iter().filter_map(|&line| boxes.get(line).copied()).collect()
+        let kept = self.highlights.iter().filter(|h| h.page == page);
+        let mut marks: Vec<_> = kept
+            .flat_map(|h| {
+                let look = (h.colour(), h.by_agent());
+                // The agent's mark is on its words; the operator's is on the lines he picked.
+                let words = h.by_agent().then(|| self.words_of(h)).flatten();
+                h.lines.iter().filter_map(move |&line| {
+                    let bbox = *boxes.get(line)?;
+                    let bbox = words.map_or(bbox, |span| self.cut_to(bbox, page, line, span));
+                    Some((bbox, look.0, look.1))
+                })
+            })
+            .collect();
+        for quote in &self.proposed {
+            if let Some((at, first, last)) = self.proposed_spot(quote)
+                && at == page
+            {
+                let orange = [255, 150, 40];
+                marks.extend((first..=last).filter_map(|line| boxes.get(line).map(|&b| (b, orange, false))));
+            }
+        }
+        if let Some((selected, lines)) = self.selection()
+            && selected == page
+        {
+            let yellow = highlight::OPERATOR_COLOUR;
+            marks.extend(
+                lines
+                    .iter()
+                    .filter_map(|&line| boxes.get(line).map(|&b| (b, yellow, false))),
+            );
+        }
+        let selected = self.selection_boxes(page).into_iter();
+        marks.extend(selected.map(|b| (b, highlight::OPERATOR_COLOUR, false)));
+        marks
     }
 
     /// A drag of a mouse selection to the cell `column`, `row`: the lines whose boxes the rectangle from `start` to that
@@ -1075,8 +1294,7 @@ impl PdfView {
 
     /// The name of the open file, for the references.
     fn file_name(&self) -> String {
-        self.path
-            .as_deref()
+        self.shown()
             .and_then(Path::file_name)
             .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().into_owned())
     }
@@ -1104,6 +1322,27 @@ impl PdfView {
         self.anchor = None;
         self.picked = None;
         self.save_notes();
+    }
+
+    /// Delete (`d`): the highlights that hold a selected line go.
+    fn act_remove(&mut self) {
+        let Some((page, lines)) = self.selection() else {
+            return self.no_selection();
+        };
+        self.remove_highlights(|h| h.page == page && h.lines.iter().any(|line| lines.contains(line)));
+        self.anchor = None;
+        self.picked = None;
+    }
+
+    /// Removes the highlights `gone` accepts and keeps them for `u`.
+    fn remove_highlights(&mut self, gone: impl Fn(&Highlight) -> bool) {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.highlights).into_iter().partition(gone);
+        self.highlights = kept;
+        if !removed.is_empty() {
+            self.live_rev += 1;
+            self.save_notes();
+            self.erased = removed;
+        }
     }
 
     /// Copy (`y`): the selected passage's text goes to the clipboard.
@@ -1151,6 +1390,9 @@ impl PdfView {
         if let Some(notice) = self.notice.as_deref() {
             return notice.to_owned();
         }
+        if let Some(hint) = self.word_hint() {
+            return hint;
+        }
         if let Some(hint) = self.marking_hint() {
             return hint;
         }
@@ -1177,7 +1419,7 @@ impl PdfView {
     fn highlight_hint(&self) -> String {
         match self.selection() {
             Some((page, lines)) => format!(
-                "{} · a ask · n note · y copy · V clear",
+                "{} · a ask · n note · y copy · d delete · V clear",
                 highlight::lines_ref(page, &lines)
             ),
             None => HINT_HIGHLIGHT.to_owned(),
@@ -1191,6 +1433,15 @@ impl PdfView {
             return false;
         }
         self.next_check = Some(now + CHECK_EVERY);
+        // A Word file saved by the operator is drawn again; the drawn copy is not watched.
+        if let Some(word) = &mut self.word {
+            let changed =
+                !word.drawing() && crate::word::stamp_of(&word.file).is_some_and(|new| Some(new) != word.stamp);
+            if changed {
+                word.draw();
+            }
+            return false;
+        }
         let Some(path) = self.path.clone() else {
             return false;
         };
@@ -1238,7 +1489,7 @@ impl PdfView {
 
     /// [`Self::doc_point`] for the pointer at the fractional cell `at`, inside the cell `column`, `row`.
     fn doc_point_at(&self, (column, row): (u16, u16), at: (f32, f32)) -> Option<(usize, [f32; 2])> {
-        let area = Self::page_area(self.body);
+        let area = self.page_area(self.body);
         if !cell_in(area, column, row) {
             return None;
         }
@@ -1450,6 +1701,8 @@ impl PdfView {
         self.path = Some(path.to_path_buf());
         self.pages = vec![PageSize { w: 612.0, h: 792.0 }; pages];
         self.test_picture = Some(picture);
+        // A file that is there is as it was read: the live reload would read it again with no helper.
+        self.stamp = fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
     }
 
     /// Gives `page` its text lines and their boxes, as a helper's reply would (no helper runs in the app-level tests).
@@ -1457,6 +1710,11 @@ impl PdfView {
         self.lines
             .insert(page, lines.iter().map(|(text, _)| (*text).to_owned()).collect());
         self.boxes.insert(page, lines.iter().map(|(_, bbox)| *bbox).collect());
+    }
+
+    /// The page on show, from 0.
+    pub(crate) fn test_page(&self) -> usize {
+        self.current_page
     }
 
     /// Puts the test picture on the pages the frame shows, for the key the frame draws them at.
@@ -1508,9 +1766,13 @@ fn box_meets(bbox: [f32; 4], a: [f32; 2], b: [f32; 2]) -> bool {
 }
 
 /// A number that changes when the highlighted boxes change.
-fn marks_revision(marks: &[[f32; 4]]) -> u64 {
-    marks.iter().flatten().fold(marks.len() as u64, |hash, v| {
-        hash.wrapping_mul(31).wrapping_add(u64::from(v.to_bits()))
+fn marks_revision(marks: &[([f32; 4], [u8; 3], bool)]) -> u64 {
+    marks.iter().fold(marks.len() as u64, |hash, (bbox, colour, agent)| {
+        let parts = bbox.iter().map(|v| u64::from(v.to_bits()));
+        let look = colour.iter().map(|&c| u64::from(c)).chain([u64::from(*agent)]);
+        parts
+            .chain(look)
+            .fold(hash, |hash, v| hash.wrapping_mul(31).wrapping_add(v))
     })
 }
 
@@ -1560,11 +1822,39 @@ impl SideView for PdfView {
     fn accepts(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf") || e.eq_ignore_ascii_case("docx"))
     }
 
     fn open_file(&mut self, path: &Path) {
         self.open_path(path);
+    }
+
+    fn open_document(&self) -> Option<&Path> {
+        self.shown()
+    }
+
+    fn show_source_line(&mut self, file: &Path, line: u32) -> bool {
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::place_of(&gz, dir, file, line));
+        let Some((page, at)) = found else {
+            return false;
+        };
+        self.go(page, at[1] - 10.0);
+        true
+    }
+
+    fn show_proposals(&mut self, proposed: &[(PathBuf, String)]) {
+        self.show_proposed(proposed);
+    }
+
+    fn agent_call(
+        &mut self,
+        call: spidair_tui::panel::side::document::DocCall,
+    ) -> Option<spidair_tui::panel::side::document::DocCall> {
+        self.take_call(call);
+        None
     }
 
     fn set_image_caps(&mut self, mode: ImageMode, caps: Caps) {
@@ -1587,7 +1877,7 @@ impl SideView for PdfView {
     }
 
     fn shows_picture(&self) -> bool {
-        self.pictures.on_terminal()
+        self.pictures.on_terminal() || self.overlay.on_terminal()
     }
 
     fn take_full_repaint(&mut self) -> bool {
@@ -1604,12 +1894,13 @@ impl SideView for PdfView {
     }
 
     fn modal(&self) -> bool {
-        self.typing.is_some()
+        self.typing.is_some() || self.clickable.page_entry.is_some()
     }
 
     fn lost_focus(&mut self) {
         // The keys are elsewhere now: a menu that waits for one closes, and typed text is kept.
         self.shapes.close();
+        self.clickable.page_entry = None;
         self.keep_typed();
     }
 
@@ -1627,10 +1918,14 @@ impl SideView for PdfView {
             self.finish(done);
             changed = true;
         }
+        if changed {
+            self.serve_calls();
+        }
         // A click on another tab does not take the focus from the view: what was typed is kept all the same.
         if !shown {
             self.keep_typed();
         }
+        changed |= self.drain_word();
         changed |= self.check_file(now);
         self.free_when_hidden(now, shown);
         changed || (shown && self.decoding())
@@ -1638,8 +1933,11 @@ impl SideView for PdfView {
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
         // A reply the helper has not sent is polled for too: nothing else wakes the screen for it.
-        let busy = self.worker.as_ref().is_some_and(Worker::busy);
-        let decoding = (shown && (self.decoding() || busy)).then(|| now + REDRAW);
+        let office = self.word.as_ref().is_some_and(|word| word.drawing());
+        let busy = office || self.worker.as_ref().is_some_and(Worker::busy);
+        // An agent's call waits for the helper whether the tab is shown or not.
+        let waits = busy && !self.calls.is_empty();
+        let decoding = ((shown && (self.decoding() || busy)) || waits || office).then(|| now + REDRAW);
         let freed = (!shown && !self.pictures.is_empty())
             .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
         [decoding, freed].into_iter().flatten().min()
@@ -1647,12 +1945,14 @@ impl SideView for PdfView {
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.forget_messages();
-        if self.typing.is_some() {
-            self.typing_key(key);
+        if self.entry_key(key) {
             return true;
         }
         if self.shapes.is_open() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             self.menu_key(key);
+            return true;
+        }
+        if self.word_key(key, Instant::now()) {
             return true;
         }
         if key
@@ -1671,13 +1971,7 @@ impl SideView for PdfView {
             }
             return true;
         }
-        if key.code == KeyCode::Esc && self.confirm_signed.is_some() {
-            self.confirm_signed = None;
-            return true;
-        }
-        if key.code == KeyCode::Esc && self.picker_open {
-            self.picker_open = false;
-            self.hex_entry = None;
+        if key.code == KeyCode::Esc && self.esc_drops() {
             return true;
         }
         if let Some(taken) = self.selected_key(key) {
@@ -1691,20 +1985,25 @@ impl SideView for PdfView {
             return true;
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let page_rows = i64::from(Self::page_area(self.body).height.saturating_sub(1)).max(1);
+        let page_rows = i64::from(self.page_area(self.body).height.saturating_sub(1)).max(1);
         match key.code {
             KeyCode::Char(c) if c.is_ascii_digit() && self.count.len() < MAX_COUNT_DIGITS => {
                 self.count.push(c);
                 return true;
             }
             KeyCode::Char('g') => {
-                self.take_goto();
+                if self.count.is_empty() {
+                    self.clickable.page_entry = Some(String::new());
+                } else {
+                    self.take_goto();
+                }
                 return true;
             }
             KeyCode::Char(c) => {
                 self.count.clear();
                 return self.on_char(c);
             }
+            KeyCode::Delete | KeyCode::Backspace if self.mode == Mode::Highlight => self.act_remove(),
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::PageDown => self.scroll_rows(page_rows),
@@ -1727,17 +2026,26 @@ impl SideView for PdfView {
         // The toolbar row (its segments, the pen mark and Save), and the page area while a press there draws or takes a mark: a
         // press there is the view's, and its moves and release come to the view too (see `on_mouse`).
         let toolbar = Rect::new(area.x, area.y, area.width, 1.min(area.height));
-        let page_area = Self::page_area(area);
+        let page_area = self.page_area(area);
         cell_in(toolbar, ev.column, ev.row)
+            || self.button_at(ev.column, ev.row).is_some()
+            || self
+                .clickable
+                .quote
+                .is_some_and(|b| b.iter().any(|&b| cell_in(b, ev.column, ev.row)))
+            || self.bar_at(ev.column, ev.row).is_some()
             || self.marking_grabs(ev, page_area)
             || (cell_in(page_area, ev.column, ev.row) && self.page_grabs_press(ev))
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
         if let Some(change) = zoom::from_wheel(ev) {
-            self.change_zoom(change);
+            let middle = (f32::from(ev.column) + 0.5, f32::from(ev.row) + 0.5);
+            self.zoom_about(change, Some(take_mouse_cells(ev.column, ev.row).unwrap_or(middle)));
             return true;
         }
+        // Shift with the wheel goes sideways; some terminals send it as a sideways wheel already.
+        let sideways = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.forget_messages();
@@ -1748,12 +2056,24 @@ impl SideView for PdfView {
                     self.pick_drag_to(page, start, ev.column, ev.row);
                     return true;
                 }
-                self.drag_to(ev)
+                self.drag_bar(ev) || self.drag_page(ev) || self.drag_to(ev)
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.bar_grab.take().is_some() || self.release_page(ev) {
+                    let _ = take_mouse_cells(ev.column, ev.row);
+                    return true;
+                }
                 // The release's pixel position is taken too: the next press in this cell would get it.
                 let _ = take_mouse_cells(ev.column, ev.row);
                 self.pick_drag.take().is_some() || self.release()
+            }
+            MouseEventKind::ScrollUp if sideways => {
+                self.pan_step(true);
+                true
+            }
+            MouseEventKind::ScrollDown if sideways => {
+                self.pan_step(false);
+                true
             }
             MouseEventKind::ScrollUp => {
                 self.scroll_rows(-i64::from(wheel.lines));
@@ -1801,12 +2121,50 @@ impl PdfView {
         }
     }
 
+    /// A key while text or a page number is being typed; false with neither.
+    fn entry_key(&mut self, key: KeyEvent) -> bool {
+        if self.typing.is_some() {
+            self.typing_key(key);
+        } else if self.clickable.page_entry.is_some() {
+            self.page_entry_key(key);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// `esc`: the marked text, the warning of a signed file or the picker goes; false with none of them.
+    fn esc_drops(&mut self) -> bool {
+        if self.text_selection.take().is_some() || self.confirm_signed.take().is_some() {
+            return true;
+        }
+        let picking = std::mem::take(&mut self.picker_open);
+        if picking {
+            self.hex_entry = None;
+        }
+        picking
+    }
+
     /// A press of the left button: the open menu first, then the toolbar, then the page.
     fn left_press(&mut self, ev: MouseEvent) -> bool {
+        // A release that was lost leaves no page and no thumb held.
+        self.page_press = None;
+        self.bar_grab = None;
+        if let Some(key) = self.button_at(ev.column, ev.row) {
+            self.on_key(key);
+            return true;
+        }
+        if self.press_quote_button(ev.column, ev.row) {
+            return true;
+        }
+        self.text_selection = None;
         let at = |rect: Option<Rect>| rect.is_some_and(|rect| cell_in(rect, ev.column, ev.row));
         let segment = self.hits.iter().find(|h| at(Some(h.area))).map(|h| h.mode);
         if self.shapes.is_open() && segment != Some(Mode::Shapes) {
             self.press_with_menu(ev.column, ev.row);
+            return true;
+        }
+        if self.press_bar(ev) {
             return true;
         }
         if at(self.save_mark) {
@@ -1822,7 +2180,7 @@ impl PdfView {
             self.picker_open = !open;
             return true;
         }
-        if at(self.picker_rect(Self::page_area(self.body))) {
+        if at(self.picker_rect(self.page_area(self.body))) {
             return true;
         }
         match segment {
@@ -1836,7 +2194,14 @@ impl PdfView {
     /// A press on a page: a text selection in highlight mode, else what [`marking`] makes of it.
     fn press_on_page(&mut self, ev: MouseEvent) -> bool {
         if self.mode != Mode::Highlight {
-            return self.press(ev);
+            let on_page = self.peek_point(ev.column, ev.row).is_some();
+            let taken = self.press(ev);
+            // In scroll mode a press that takes no mark holds the page: a drag moves it, a click asks for its source.
+            if self.mode == Mode::Scroll && self.drag.is_none() && on_page {
+                self.hold_page(ev, !taken);
+                return true;
+            }
+            return taken;
         }
         let Some((page, point)) = self.doc_point(ev.column, ev.row) else {
             return false;
@@ -1860,13 +2225,34 @@ impl PdfView {
         if wanted { b"\x1b[>1s" } else { b"\x1b[>0s" }
     }
 
-    /// Whether a press on the page area starts a text selection: in highlight mode, when the page has text boxes (the helper
-    /// sent them).
+    /// Whether a press on the page area starts a drag of the view's: in scroll mode the page moves, in highlight mode a
+    /// text selection starts, when the page has text boxes (the helper sent them).
     fn page_grabs_press(&self, ev: MouseEvent) -> bool {
-        self.mode == Mode::Highlight
-            && self
-                .peek_point(ev.column, ev.row)
-                .is_some_and(|(page, _)| self.boxes.get(&page).is_some_and(|b| !b.is_empty()))
+        let Some((page, _)) = self.peek_point(ev.column, ev.row) else {
+            return false;
+        };
+        match self.mode {
+            Mode::Scroll => true,
+            Mode::Highlight => self.boxes.get(&page).is_some_and(|b| !b.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// Asks the app for the source line `SyncTeX` places at the cell; false when the PDF has none there.
+    fn ask_source(&mut self, column: u16, row: u16) -> bool {
+        let Some((page, at)) = self.doc_point(column, row) else {
+            return false;
+        };
+        let Some((pdf, dir)) = self.path.as_deref().and_then(|pdf| Some((pdf, pdf.parent()?))) else {
+            return false;
+        };
+        let found = synctex::sidecar_path(pdf).and_then(|gz| synctex::source_at(&gz, dir, page, at));
+        let Some((file, line)) = found.filter(|(file, _)| file.is_file()) else {
+            return false;
+        };
+        let root_dir = dir.to_path_buf();
+        self.request = Some(ViewRequest::ShowSource { root_dir, file, line });
+        true
     }
 
     /// The key a letter does in the tab (after the count was taken): the modes, zoom, the actions.
@@ -1886,12 +2272,18 @@ impl PdfView {
             None => {}
         }
         match c {
+            'c' | 'y' if self.mode == Mode::Scroll && self.text_selection.is_some() => {
+                return self.quote_selection(c == 'y');
+            }
+            ',' => self.turn_page(false),
+            '.' => self.turn_page(true),
             'j' => self.step(1),
             'k' => self.step(-1),
             'V' if self.mode == Mode::Highlight => self.toggle_anchor(),
             'a' if self.mode == Mode::Highlight => self.act_ask(),
             'n' if self.mode == Mode::Highlight => self.act_note(),
             'y' if self.mode == Mode::Highlight => self.act_copy(),
+            'd' if self.mode == Mode::Highlight => self.act_remove(),
             'G' => self.goto = Some(self.pages.len().saturating_sub(1)),
             't' => self.page_text(),
             'o' => self.open_system(),
@@ -2027,14 +2419,16 @@ mod tests {
     }
 
     #[test]
-    fn g_alone_goes_to_the_first_page() {
+    fn g_alone_takes_a_page_number_and_enter_alone_goes_to_the_first_page() {
         let mut view = with_pages(3);
         assert!(view.on_key(typed('g')));
+        assert_eq!(view.goto, None);
+        assert!(view.on_key(key(KeyCode::Enter)));
         assert_eq!(view.goto, Some(0));
     }
 
     #[test]
-    fn zoom_uses_the_shared_levels_and_a_zoom_change_resets_the_pan() {
+    fn zoom_uses_the_shared_levels_and_before_the_first_draw_starts_at_the_left_edge() {
         let mut view = with_pages(1);
         view.pan = 500;
         assert!(view.on_key(typed('+')));
@@ -2082,8 +2476,8 @@ mod tests {
         let total = Layout::new(&view.pages, 38, cell_px(), 100).total;
         assert_eq!(
             view.top,
-            total - 10,
-            "the last row of the document is at the bottom of a 10-row page area"
+            total - u32::from(view.page_area(view.body).height),
+            "the last row of the document is at the bottom of the page area"
         );
         assert!(
             rows[0].contains("Scroll"),
@@ -2262,6 +2656,34 @@ mod highlight_tests {
     }
 
     #[test]
+    fn d_removes_the_highlights_of_the_selected_lines_and_u_brings_them_back() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut view = highlighting(dir.path(), &["alpha", "beta", "gamma"]);
+        // A note on the first line and one on the second: only the selected line's goes.
+        assert!(view.on_key(typed('V')) && view.on_key(typed('n')));
+        assert!(view.on_key(typed('j')) && view.on_key(typed('V')) && view.on_key(typed('n')));
+        let first = view.highlights[0].clone();
+        let second = view.highlights[1].clone();
+        assert!(view.on_key(typed('V')));
+        let drawn = view.live_rev;
+        assert!(view.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)));
+        assert_eq!(view.highlights, std::slice::from_ref(&first));
+        assert!(view.live_rev > drawn, "the sheet is drawn again");
+        let pdf = dir.path().join("thesis.pdf");
+        assert_eq!(
+            highlight::load(&pdf).expect("the sidecar").highlights,
+            std::slice::from_ref(&first)
+        );
+        let drawn = view.live_rev;
+        assert!(view.on_key(typed('u')));
+        assert!(view.live_rev > drawn, "and again with it back");
+        assert_eq!(view.highlights, [first, second]);
+        assert_eq!(highlight::load(&pdf).expect("the sidecar").highlights, view.highlights);
+        assert!(view.on_key(typed('V')) && view.on_key(typed('d')));
+        assert_eq!(view.highlights.len(), 1, "`d` is the same key");
+    }
+
+    #[test]
     fn a_page_reply_reanchors_the_highlights_of_that_page_by_their_quote() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let mut view = highlighting(dir.path(), &["Intro"]);
@@ -2270,6 +2692,8 @@ mod highlight_tests {
             lines: vec![0],
             quote: "Energy per request falls with batching".into(),
             note: None,
+            by: None,
+            color: None,
         });
         view.generation = 3;
         view.finish(Done {
@@ -2447,6 +2871,37 @@ mod coverage_tests {
             "a page at another zoom shows the picture it has until the new one is there: {:?}",
             rows[1]
         );
+    }
+
+    // The sheet with the marks goes up in the first frame, the page's picture when it is decoded. A frame with a sheet
+    // alone said it had no picture, and a debug build stopped on it (live test, 2 January 2027).
+    #[test]
+    fn a_mark_sheet_without_its_page_is_a_picture_on_the_terminal() {
+        let caps = Caps {
+            kitty: true,
+            sixel: false,
+            color: true,
+            truecolor: true,
+        };
+        let mut view = PdfView::new();
+        view.set_image_caps(ImageMode::On, caps);
+        view.open_test_document(Path::new("/t/thesis.pdf"), 1, b"no picture yet".to_vec());
+        view.marks.add(Annot {
+            id: "spidair-1".into(),
+            page: 0,
+            color: [221, 51, 51],
+            width: 4.0,
+            filled: true,
+            shape: spidair_pdf::annot::Shape::Rect {
+                rect: [50.0, 20.0, 400.0, 200.0],
+            },
+        });
+        paint(&mut view, 40, 12);
+        let written = String::from_utf8_lossy(&view.take_kitty_write().unwrap_or_default()).into_owned();
+        assert!(written.contains("a=p,"), "the sheet is placed: {written:?}");
+        assert!(view.shows_picture());
+        view.hide_images();
+        assert!(!view.shows_picture());
     }
 
     #[test]
@@ -2821,7 +3276,7 @@ mod pen_tests {
     fn the_eraser_removes_the_strokes_it_touches() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let mut view = view_in(&dir);
-        paint(&mut view, 40, 12);
+        paint(&mut view, 40, 18);
         assert!(view.on_key(typed('p')));
         drag_a_stroke(&mut view);
         // A second stroke well below, which the eraser does not touch.

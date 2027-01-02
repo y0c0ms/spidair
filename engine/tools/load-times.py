@@ -55,7 +55,7 @@ LEVEL = re.compile(r"╭─ \S+ \S+ (off|minimal|low|medium|high|xhigh|max)\b") 
 CACHE_QUESTIONS = ("Send now", "Go ahead", "Send as is")  # the first answers of the questions a prompt can meet
 SETTLE = 2.5  # a tab or list is complete when nothing but digits changed for this long
 CLK = os.sysconf("SC_CLK_TCK")
-TABS = {"1": "Agents", "2": "Diagrams", "3": "Files", "4": "Git", "5": "Todo", "6": "Jobs", "7": "Board", "0": "Settings"}
+TABS = {"1": "Agents", "2": "Canvas", "3": "Files", "4": "Git", "5": "Todo", "6": "Jobs", "7": "Board", "0": "Settings"}
 MODEL = {"provider": "anthropic", "id": "claude-opus-5-5", "api": "anthropic-messages"}
 
 

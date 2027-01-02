@@ -33,9 +33,10 @@ pub(crate) fn loop_effort(model: &Model, messages: &[Message], level: ThinkingLe
     (calls && same_model && has_off && spidair_provider::crosses_off(sent, level)).then_some(sent)
 }
 
-/// Gives each assistant message without a recorded level the level of the nearest recorded one before it (the session's
-/// effort at that time), else of the nearest one after it (the first request's effort). A message written before levels
-/// were recorded then replays the markers it was produced with. The messages are the request's copy: nothing is stored.
+/// Gives each assistant message without a recorded level the level of the nearest recorded one before it: the session's
+/// effort at that time. One with none before it (a session imported from another client) stays without a level, so without
+/// a marker: a level recorded later must not put a marker before content a request already sent without one (issue #53).
+/// The messages are the request's copy: nothing is stored.
 pub(crate) fn fill_levels(messages: &mut [Message]) {
     let mut before: Option<String> = None;
     for message in messages.iter_mut() {
@@ -43,15 +44,6 @@ pub(crate) fn fill_levels(messages: &mut [Message]) {
             match &a.thinking_level {
                 Some(level) => before = Some(level.clone()),
                 None => a.thinking_level.clone_from(&before),
-            }
-        }
-    }
-    let mut after: Option<String> = None;
-    for message in messages.iter_mut().rev() {
-        if let Message::Assistant(a) = message {
-            match &a.thinking_level {
-                Some(level) => after = Some(level.clone()),
-                None => a.thinking_level.clone_from(&after),
             }
         }
     }
@@ -99,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_without_a_level_takes_the_nearest_recorded_one_before_it_else_the_first_after() {
+    fn a_message_without_a_level_takes_the_nearest_recorded_one_before_it_and_never_a_later_one() {
         let level = |l: Option<&str>| {
             Message::Assistant(AssistantMessage {
                 thinking_level: l.map(str::to_owned),
@@ -115,13 +107,7 @@ mod tests {
         let levels: Vec<_> = messages.iter().map(level_of).collect();
         assert_eq!(
             levels,
-            [
-                Some("high".to_owned()),
-                None,
-                Some("high".to_owned()),
-                Some("high".to_owned()),
-                Some("high".to_owned()),
-            ]
+            [None, None, None, Some("high".to_owned()), Some("high".to_owned())]
         );
     }
 

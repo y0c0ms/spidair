@@ -53,7 +53,7 @@ struct Known {
 }
 
 /// The folders asked about. See the [module docs](self).
-pub(super) struct Folders {
+pub(crate) struct Folders {
     known: HashMap<PathBuf, Known>,
     look: fn(&Path) -> Option<bool>,
     tx: Sender<(PathBuf, Option<bool>)>,
@@ -86,7 +86,7 @@ impl Folders {
     /// Folders answered at once in `ask`, on the caller's thread; for tests whose roots must not depend on how busy the
     /// machine is.
     #[cfg(test)]
-    pub(super) fn instant(look: fn(&Path) -> Option<bool>) -> Self {
+    pub(crate) fn instant(look: fn(&Path) -> Option<bool>) -> Self {
         let mut folders = Self::asking(look);
         folders.instant = true;
         folders
@@ -163,7 +163,7 @@ impl Folders {
     }
 
     /// Asks about `path` and waits [`GLANCE`] for the answer: what the screen's thread may ask the disk.
-    pub(super) fn look(&mut self, path: &Path) -> There {
+    pub(crate) fn look(&mut self, path: &Path) -> There {
         self.ask([path]);
         // A question still out: what the folder answered before is no word on it now. A share that was there and is
         // gone would read as there, and the caller would read it on the screen's thread.

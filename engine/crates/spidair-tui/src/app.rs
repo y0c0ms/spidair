@@ -14,6 +14,7 @@ mod approval;
 mod bar;
 #[cfg(test)]
 mod browser_tab_tests;
+mod comment_quote;
 mod dialogs;
 #[cfg(test)]
 mod draft_tests;
@@ -72,6 +73,8 @@ mod term;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
+#[cfg(test)]
+mod usage_popup_tests;
 mod user_shell;
 #[cfg(test)]
 mod user_shell_tests;
@@ -124,7 +127,6 @@ use crate::boot::welcome_data::{self, WelcomeInfo};
 use crate::clipboard_paste::{ClipboardReader, SystemClipboardReader};
 use crate::commands::CommandData;
 use crate::commands::complete::Completion;
-use crate::component::{Component, Handled};
 use crate::dialog::Dialog;
 use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
@@ -194,14 +196,20 @@ pub struct App {
     dialogs: VecDeque<(Dialog, Reply)>,
     /// The approval whose dialog went because its call stopped waiting (see [`App::drop_abandoned`]).
     gone_approval: Option<(ApprovalId, bool)>,
+    /// The approval whose dialog is in front on screen, and since when it was drawn there (see [`App::sync_front`]).
+    front_approval: Option<(ApprovalId, Instant)>,
     /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
+    /// The `/usage` popup while a question or another panel is in front of it (see [`App::place_usage`]).
+    usage_waiting: Option<crate::overlay::UsagePanel>,
     /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
     voice: voice::VoiceUi,
+    comment_quote: comment_quote::CommentQuote,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
+    ctrl_wheel: crate::panel::zoom::CtrlWheelNotch,
     running: bool,
     working: Option<String>,
     toggles: Toggles,
@@ -227,6 +235,8 @@ pub struct App {
     queue: queue::QueueView,
     quit: bool,
     dirty: bool,
+    /// A resize event came since the last frame (see [`App::take_resized`]).
+    resized_to: Option<(u16, u16)>,
     commands: CommandData,
     /// The generation of the model list `commands` and an open `/model` panel hold: an answer from an older refresh
     /// read is dropped, since two of them may land in either order.
@@ -240,6 +250,8 @@ pub struct App {
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
     /// [`panel::edit`](crate::panel::edit)). One pane per open file tab, the one on show current; the transcript keeps its scroll under it.
     edit: EditViews,
+    /// The agent's open proposals as the side views were last told.
+    proposed: Vec<(PathBuf, String)>,
     /// The main area's views and the tab strip above them: the Agent, the edit pane's files and a run's transcript (see
     /// [`panel::tabs`](crate::panel::tabs)). The transcript is the Agent's tab and the default.
     tabs: tabs::Tabs,
@@ -331,10 +343,14 @@ impl App {
             draw_clock: None,
             dialogs: VecDeque::new(),
             gone_approval: None,
+            front_approval: None,
             outbox: Vec::new(),
             overlay: None,
+            usage_waiting: None,
             voice: voice::VoiceUi::default(),
+            comment_quote: comment_quote::CommentQuote::default(),
             overlay_fade: overlay::OverlayFade::default(),
+            ctrl_wheel: crate::panel::zoom::CtrlWheelNotch::default(),
             running: false,
             working: None,
             toggles: Toggles {
@@ -353,12 +369,14 @@ impl App {
             queue: queue::QueueView::default(),
             quit: false,
             dirty: true,
+            resized_to: None,
             commands: CommandData::default(),
             models_generation: 0,
             completion: Completion::default(),
             mentions: Mentions::default(),
             side: side::side_panel(keyboard.clone()),
             edit: EditViews::sharing(keyboard),
+            proposed: Vec::new(),
             tabs: tabs::Tabs::new(),
             tabs_area: Rect::default(),
             edit_handoff: None,
@@ -572,6 +590,12 @@ impl App {
     /// True when something changed since the last [`draw`](Self::draw).
     pub fn needs_draw(&self) -> bool {
         self.dirty
+    }
+
+    /// Whether a resize came since the last frame: the terminal may have cut its picture even when the size is the last
+    /// frame's again (a shrink and a grow that arrive together), so nothing on it can be taken as still there.
+    pub(crate) fn take_resized(&mut self) -> bool {
+        self.resized_to.take().is_some()
     }
 
     /// Dialogs waiting, the shown one included.
@@ -799,7 +823,8 @@ impl App {
                 let m = pixel_mouse_to_cells(m);
                 self.mouse(m, now)
             }
-            Event::Resize(..) => {
+            Event::Resize(cols, rows) => {
+                self.resized_to = Some((cols, rows));
                 self.dirty = true;
                 None
             }
@@ -832,6 +857,9 @@ impl App {
     /// wheel and its title's chips; otherwise a left click opens a diagram or starts a text selection, and the wheel
     /// scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
+        if self.ctrl_wheel.repeats(m, now) {
+            return None;
+        }
         // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.bar_grab = None;
@@ -845,13 +873,8 @@ impl App {
         if self.overlay_open() {
             return self.overlay_mouse(m);
         }
-        if self
-            .dialogs
-            .front_mut()
-            .is_some_and(|(d, _)| d.handle_mouse(m) == Handled::Consumed)
-        {
-            self.dirty = true;
-            return self.finish_dialog(now);
+        if let Ok(command) = self.dialog_mouse(m, now) {
+            return command;
         }
         if self.voice_mouse(m, now) {
             self.dirty = true;
@@ -989,6 +1012,7 @@ impl App {
     /// spinner and timer move, so every tick draws; git reads that finished update the branch.
     pub fn tick(&mut self, now: Instant) {
         self.sync_plan();
+        self.sync_spoken_quote();
         let transcript = self.transcript.tick(now) | self.tick_run_view(now);
         let edit = self.edit.tick(now);
         let drained = self.drain_edit(now);
@@ -1009,7 +1033,7 @@ impl App {
         let widgets = self.widgets.tick(now);
         let held = self.end_typing_hold(now);
         self.tick_hold(now);
-        let abandoned = self.drop_abandoned();
+        let abandoned = self.drop_abandoned(now);
         let counted = self.count_down(now);
         let found = self.read_for_find(now);
         let mentions = self.mentions.tick(now);

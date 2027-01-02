@@ -8,6 +8,10 @@ use std::path::Path;
 /// Fonts names, `nf-` added). A new icon adds its row here, with the name read from the font's cmap, not from memory:
 /// `python3 -c "from fontTools.ttLib import TTFont; print(TTFont('<font>.ttf').getBestCmap()[0xF09EE])"`.
 const GLYPHS: &[(char, &str)] = &[
+    ('\u{F036C}', "nf-md-microphone"),
+    ('\u{F036D}', "nf-md-microphone_off"),
+    ('\u{F04C5}', "nf-md-speedometer"),
+    ('\u{F0581}', "nf-md-volume_off"),
     ('\u{E60B}', "nf-seti-less"),
     ('\u{E628}', "nf-seti-typescript"),
     ('\u{E6A8}', "nf-seti-yml"),

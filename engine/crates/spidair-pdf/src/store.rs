@@ -495,7 +495,7 @@ fn set_kind(dict: &mut Dictionary, mark: &Annot, to_page: Affine) {
 fn note_annotation(note: &AnnotNote, nth: u16, to_page: Affine) -> Dictionary {
     let top = 36.0 + 28.0 * f64::from(nth);
     let r = to_page.transform_rect_bbox(Rect::new(36.0, top, 60.0, top + 24.0));
-    dictionary! {
+    let mut annotation = dictionary! {
         "Type" => "Annot",
         "Subtype" => "Text",
         "Rect" => reals([r.x0, r.y0, r.x1, r.y1]),
@@ -503,7 +503,11 @@ fn note_annotation(note: &AnnotNote, nth: u16, to_page: Affine) -> Dictionary {
         "C" => reals([1.0, 0.89, 0.43]),
         "Open" => false,
         "F" => 4,
+    };
+    if let Some(author) = &note.author {
+        annotation.set("T", text_string(author));
     }
+    annotation
 }
 
 fn reals<const N: usize>(numbers: [f64; N]) -> Vec<Object> {

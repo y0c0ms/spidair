@@ -383,7 +383,7 @@ fn with_voice_on_the_words_go_into_the_prompt_too_and_are_not_sent() {
         "{screen}"
     );
     assert!(
-        screen.contains("[mute mic]") && !screen.contains("mic muted"),
+        screen.contains(" mute mic ") && !screen.contains("mic muted"),
         "it is open now: {screen}"
     );
     assert_eq!(t.app.voice_height(100, 30), rows + 1);
@@ -405,7 +405,7 @@ fn with_voice_on_the_words_go_into_the_prompt_too_and_are_not_sent() {
     assert_eq!(t.key(KeyCode::F(8), KeyEventKind::Release), Some(Ask::Finish));
     let after = t.screen(100, 30).join("\n");
     assert!(
-        after.contains("Turning it into text") && after.contains("[unmute mic]"),
+        after.contains("Turning it into text") && after.contains(" unmute mic "),
         "{after}"
     );
     t.news(News::Done("check the pods".into()));

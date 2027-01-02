@@ -32,7 +32,7 @@ pub mod panel;
 pub mod paste_file;
 pub mod prompt_frame;
 pub mod run_panel;
-mod scrollbar;
+pub mod scrollbar;
 pub mod settings;
 pub mod source;
 pub mod text;

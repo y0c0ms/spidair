@@ -199,15 +199,24 @@ fn request_url(url: &str, token: &str) -> Result<String> {
 
 /// The reader task: reads the socket, forwards frames to the latest slot and other events to the queue, and sends
 /// commands. Ends on a clean close, on an error (after reporting it), or when the client is dropped.
+///
+/// An event that does not fit in the full queue is held, and the socket is not read until it fits; commands are sent
+/// all the while. Waiting for the queue inside the socket's arm blocked the commands too, so a caller that sends a
+/// command before it reads events (Stop) waited for good.
 async fn run(
     mut socket: Socket,
     events: mpsc::Sender<Result<ViewEvent>>,
     mut commands: mpsc::Receiver<ViewCommand>,
     latest: Arc<Latest>,
 ) {
+    let mut held: Option<ViewEvent> = None;
     loop {
         tokio::select! {
             () = events.closed() => return,
+            permit = events.reserve(), if held.is_some() => {
+                let (Ok(permit), Some(event)) = (permit, held.take()) else { return };
+                permit.send(Ok(event));
+            }
             command = commands.recv() => {
                 let Some(command) = command else { continue };
                 let sent = match wire::command_text(&command) {
@@ -219,14 +228,10 @@ async fn run(
                     return;
                 }
             }
-            incoming = socket.next() => match incoming {
+            incoming = socket.next(), if held.is_none() => match incoming {
                 Some(Ok(Message::Text(text))) => match wire::parse_server_text(text.as_str()) {
                     Ok(Some(ViewEvent::Frame(frame))) => latest.put(frame),
-                    Ok(Some(event)) => {
-                        if events.send(Ok(event)).await.is_err() {
-                            return;
-                        }
-                    }
+                    Ok(Some(event)) => held = Some(event),
                     Ok(None) => {}
                     Err(err) => {
                         let _ = events.send(Err(err)).await;

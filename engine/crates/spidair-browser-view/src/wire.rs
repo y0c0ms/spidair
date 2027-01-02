@@ -54,9 +54,13 @@ struct FrameWire {
     url: String,
     title: String,
     ts: u64,
+    #[serde(deserialize_with = "crate::pixels::pixels")]
     width: u32,
+    #[serde(deserialize_with = "crate::pixels::pixels")]
     height: u32,
+    #[serde(default, deserialize_with = "crate::pixels::pixels_opt")]
     css_width: Option<u32>,
+    #[serde(default, deserialize_with = "crate::pixels::pixels_opt")]
     css_height: Option<u32>,
     jpeg: String,
 }

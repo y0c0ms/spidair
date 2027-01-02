@@ -33,7 +33,7 @@ pub use antigravity::{AntigravityCredential, AntigravityLogin};
 pub use auth::{AuthStore, Connected, connected, load_auth};
 pub use cache::read_cache;
 pub use fetch::{Endpoints, Usage};
-pub use format::{footer_text, format_report, progress_bar, reset_countdown};
+pub use format::{cached_age, footer_text, format_report, progress_bar, reset_countdown};
 pub use service::UsageService;
 pub use time::latest_exhausted_reset;
 pub use types::{Cache, CacheEntry, ProviderId, ProviderUsage, Status, UsageWindow};

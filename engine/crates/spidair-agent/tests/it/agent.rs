@@ -66,6 +66,31 @@ async fn text_reply_and_event_order() {
     assert_eq!(names, ["echo", "slow", "fail", "bg", JOB_TOOL_NAME]);
 }
 
+/// Calls of one queue run in the message's order, the slow one first; a call of no queue does not wait for them.
+#[tokio::test]
+async fn calls_of_one_queue_run_one_after_another() {
+    let mock = Mock::new(vec![
+        calls(vec![
+            call("c1", "slow", json!({"ms": 200, "queued": true})),
+            call("c2", "slow", json!({"ms": 1, "queued": true})),
+            call("c3", "slow", json!({"ms": 100, "queued": true})),
+            call("c4", "slow", json!({"ms": 1})),
+        ]),
+        text("done"),
+    ]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    let ends: Vec<String> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => Some(tool_call_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, ["c4", "c1", "c2", "c3"]);
+}
+
 #[tokio::test]
 async fn parallel_tool_calls_keep_call_order() {
     let mock = Mock::new(vec![

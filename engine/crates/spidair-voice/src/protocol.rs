@@ -93,11 +93,16 @@ pub enum Command {
         text: String,
         /// The voice name (`voice.voice`).
         voice: String,
-        /// The speaking speed (`voice.speed`), 0.75 to 2.0.
+        /// The speed it is played at (`voice.speed`), 0.75 to 2.0. It is synthesised at 1 and stretched at playback.
         speed: f64,
         /// It goes ahead of the sentences that still wait for their audio, when its own is ready (an acknowledgement).
         #[serde(default)]
         ahead: bool,
+    },
+    /// The speed of the playback from now on, of what plays now too. Nothing is synthesised again.
+    Tempo {
+        /// 0.75 to 2.0.
+        speed: f64,
     },
     /// Stop the playback where it is (`on`), or go on from there: the user spoke over the reply, and it is not known yet
     /// whether it was meant.
@@ -172,6 +177,9 @@ pub enum Event {
     SpeechStart {
         /// Time of the start, in milliseconds from `open`.
         t_ms: u64,
+        /// The utterance's id, given once per utterance (see [`Event::Transcript`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utt: Option<u64>,
     },
     /// End of an utterance; `t_ms` is the decision time.
     SpeechEnd {
@@ -181,6 +189,9 @@ pub enum Event {
         voiced_ms: u64,
         /// Milliseconds of the utterance with its trailing silence removed.
         audio_ms: u64,
+        /// The utterance's id, as its start had it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utt: Option<u64>,
     },
     /// 250 ms of voiced audio that does not match the agent's recent speech.
     BargeConfirm {
@@ -248,6 +259,10 @@ pub enum Event {
         /// Of such a `final`: it was much quieter than the user is when no reply plays, as the rest of an echo is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faint: bool,
+        /// Of a `final`: the utterance it is the words of, as its `speech_start` and `speech_end` had it. A final without
+        /// it, or whose start the host does not know, is never an answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utt: Option<u64>,
     },
     /// What a recording of hold to speak says: a `level`, a `transcript`, a `notice` or an `error`.
     Dictation {
@@ -262,13 +277,17 @@ pub enum Event {
         ms: u64,
     },
     /// A notice that is not a fault (P3, VM-21): `vocab_prompt_inert` when the vocabulary prompt changed no word (the
-    /// detail names the server setting), `not_words` when an utterance has no final, `phrase_ready` when a phrase of
-    /// `prepare` (the detail) plays without a wait. No transcript text.
+    /// detail names the server setting), `not_words` when an utterance has no final, `other_audio` when it had none
+    /// because another program's audio was taken out, `phrase_ready` when a phrase of `prepare` (the detail) plays
+    /// without a wait. No transcript text. `utt` names the utterance of `not_words` and `other_audio`.
     Notice {
         /// The notice class.
         kind: String,
         /// A short detail (no transcript text).
         detail: String,
+        /// The utterance of `not_words` and `other_audio`, as its start had it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utt: Option<u64>,
     },
 }
 
@@ -452,15 +471,39 @@ mod tests {
     #[test]
     fn protocol_speech_and_barge_events_decode() {
         let start = decode_event(r#"{"ev":"speech_start","t_ms":412}"#);
-        assert_eq!(start, Ok(Event::SpeechStart { t_ms: 412 }));
+        assert_eq!(start, Ok(Event::SpeechStart { t_ms: 412, utt: None }));
         let end = decode_event(r#"{"ev":"speech_end","t_ms":2700,"voiced_ms":1200,"audio_ms":1250}"#);
         assert_eq!(
             end,
             Ok(Event::SpeechEnd {
                 t_ms: 2700,
                 voiced_ms: 1200,
-                audio_ms: 1250
+                audio_ms: 1250,
+                utt: None
             })
+        );
+        let numbered = decode_event(r#"{"ev":"speech_start","t_ms":412,"utt":7}"#);
+        assert_eq!(
+            numbered,
+            Ok(Event::SpeechStart {
+                t_ms: 412,
+                utt: Some(7)
+            })
+        );
+        let notice = decode_event(r#"{"ev":"notice","kind":"not_words","detail":"d","utt":9}"#);
+        assert_eq!(
+            notice,
+            Ok(Event::Notice {
+                kind: "not_words".into(),
+                detail: "d".into(),
+                utt: Some(9)
+            })
+        );
+        let wire = event_line(&Event::SpeechStart { t_ms: 1, utt: Some(3) });
+        assert_eq!(parse(&wire)["utt"], json!(3), "the id goes on the wire");
+        assert!(
+            !event_line(&Event::SpeechStart { t_ms: 1, utt: None }).contains("utt"),
+            "no id, no field"
         );
         let barge = decode_event(r#"{"ev":"barge_confirm","t_ms":900,"onset_ms":650,"echo_mode":"aec"}"#);
         assert_eq!(
@@ -506,7 +549,7 @@ mod tests {
     fn protocol_decode_rejects_unknown_event() {
         assert_eq!(
             decode_event(r#"{"ev":"speech_start","t_ms":1}"#),
-            Ok(Event::SpeechStart { t_ms: 1 }),
+            Ok(Event::SpeechStart { t_ms: 1, utt: None }),
             "a known event decodes first"
         );
         assert!(

@@ -19,6 +19,13 @@ use crate::risk::classify;
 pub trait AskBridge: Send + Sync {
     /// Shows `req` and resolves with the user's answer.
     fn ask(&self, req: AskRequest) -> BoxFuture<'_, Answer>;
+
+    /// Shows `req` like [`AskBridge::ask`]. The bridge of a screen sends true on `front` while the question's own dialog
+    /// is the one in front, false when it is not.
+    fn ask_shown(&self, req: AskRequest, front: tokio::sync::watch::Sender<bool>) -> BoxFuture<'_, Answer> {
+        drop(front);
+        self.ask(req)
+    }
 }
 
 #[derive(Debug)]
@@ -186,6 +193,7 @@ impl Approver {
                 detail: String::new(),
                 offers_session: false,
                 deny_focused: false,
+                rule: None,
             };
             return (Decision::Ask(req), true);
         }

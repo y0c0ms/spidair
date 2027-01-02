@@ -3377,3 +3377,17 @@ fn a_name_after_the_root_separator_is_in_the_root_folder() {
     );
     assert_ne!(v.folder_typed(), Some(d.path().to_path_buf()));
 }
+
+#[test]
+fn the_path_field_keeps_what_is_typed_and_lets_other_keys_pass() {
+    let d = tree(&[("one/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)));
+    v.edit = Edit::new("");
+    v.error = Some("old".into());
+    assert!(v.on_key(key(KeyCode::Char('o'))), "the key is the field's");
+    assert_eq!((v.edit.text.as_str(), v.error.as_deref()), ("o", None));
+    v.error = Some("old".into());
+    assert!(!v.on_key(key(KeyCode::F(5))));
+    assert_eq!(v.error.as_deref(), Some("old"));
+}

@@ -1,11 +1,13 @@
 //! The engine's parent process ends while its subagent run works: by a restart (the same pid execs the new engine) or by a
-//! crash (kill -9). The run is then reported interrupted, "reply resumes it", and a reply resumes it from its session.
+//! crash (kill -9). The run is then reported interrupted, "reply resumes it", and a reply resumes it from its session, or
+//! the next engine revives it by itself.
 //! The parent is this test binary re-run as a helper (`parent_process`): a restart keeps the pid and a crash ends the
 //! process, neither of which the test process can do to itself. Unix only.
 
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
+use std::fmt::Write as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,7 +17,9 @@ use std::time::Duration;
 use spidair_subagents::model::RunStatus;
 use spidair_subagents::runner::{LaunchRequest, Runner};
 use spidair_subagents::settings::Settings;
+use spidair_subagents::tool::SubagentTool;
 use spidair_testkit::mock_anthropic::Reply;
+use spidair_types::ToolOutput;
 
 use crate::rpc_subagent_e2e::{Env, TIMEOUT, WRAPPER};
 
@@ -26,6 +30,10 @@ const ROLE: &str = "SPIDAIR_HUNT_PARENT_ROLE";
 const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
 /// The test's root dir (its `agent`, `cwd` and `runs` dirs).
 const ROOT: &str = "SPIDAIR_HUNT_ROOT";
+/// Set when the next engine revives the run by itself instead of with a reply.
+const AUTO_ENV: &str = "SPIDAIR_HUNT_PARENT_AUTO";
+/// The session the parent's runs belong to: only a session's own runs are revived by themselves.
+const SESSION: &str = "hunt-session";
 /// The helper's name, as libtest filters it.
 const HELPER: &str = "subagent_restart_e2e::parent_process";
 /// The run's id, written by the first helper for the test and the next engine.
@@ -52,7 +60,9 @@ fn engine_at(root: &Path) -> Arc<Runner> {
         child_command,
         ..Settings::default()
     };
-    Runner::new(settings, vec![], root.join("runs"), root.join("cwd"), 0, None)
+    let runner = Runner::new(settings, vec![], root.join("runs"), root.join("cwd"), 0, None);
+    runner.set_session(Some(SESSION));
+    runner
 }
 
 fn request(root: &Path) -> LaunchRequest {
@@ -112,6 +122,7 @@ async fn parent_process() {
             wait_until(|| root.join(REQUESTED_FILE).exists()).await;
             std::fs::write(root.join(ID_FILE), &id).unwrap();
             // The restart: the children go first (as the restart does), then the same process becomes the next engine.
+            spidair_subagents::runner::hold_live_for_resume();
             spidair_subagents::runner::kill_children_for_restart();
             let err = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", HELPER, "--nocapture", "--test-threads=1"])
@@ -128,7 +139,11 @@ async fn parent_process() {
         }
         "exec" => {
             let id = std::fs::read_to_string(root.join(ID_FILE)).unwrap();
-            report_and_resume(&runner, &root, &id).await;
+            if std::env::var_os(AUTO_ENV).is_some() {
+                resume_by_itself(&runner, &root).await;
+            } else {
+                report_and_resume(&runner, &root, &id).await;
+            }
         }
         other => panic!("unknown role {other}"),
     }
@@ -151,17 +166,40 @@ async fn report_and_resume(runner: &Arc<Runner>, root: &Path, id: &str) {
     std::fs::write(root.join("resumed.txt"), resumed).unwrap();
 }
 
+/// Revives what the engine finds working and writes what came of it (`resumed.txt`).
+async fn resume_by_itself(runner: &Arc<Runner>, root: &Path) {
+    let mut report = String::new();
+    for run in SubagentTool::new(Arc::clone(runner)).resume_interrupted().await {
+        let end = match run.outcome {
+            Ok(end) => tokio::time::timeout(TIMEOUT, end).await.unwrap().unwrap(),
+            Err(why) => ToolOutput::error(why),
+        };
+        let _ = writeln!(
+            report,
+            "{} {}",
+            run.id,
+            end.content.iter().filter_map(|c| c.as_text()).collect::<String>()
+        );
+    }
+    std::fs::write(root.join("resumed.txt"), report).unwrap();
+}
+
 /// A test root with the mock as its model provider.
 async fn env_with_working_child() -> Env {
     Env::new(vec![long_reply(), Reply::Text("continued".into())]).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_engine_reports_the_working_run_interrupted_and_a_reply_resumes_it() {
+/// Runs the helper through a restart of its engine, `auto` saying whether the next engine revives the run by itself.
+/// Returns what that engine saw of the run (when it did not) and what came of resuming it.
+async fn restart(auto: bool) -> (String, String) {
     let env = env_with_working_child().await;
     let root = env.root.path();
     let exe = std::env::current_exe().unwrap();
-    let helper = tokio::process::Command::new(exe)
+    let mut command = tokio::process::Command::new(exe);
+    if auto {
+        command.env(AUTO_ENV, "1");
+    }
+    let helper = command
         .args(["--exact", HELPER, "--nocapture", "--test-threads=1"])
         .env(ROLE, "start")
         .env(ROOT, root)
@@ -175,11 +213,16 @@ async fn a_restarted_engine_reports_the_working_run_interrupted_and_a_reply_resu
     let out = helper.wait_with_output().await.unwrap();
     assert!(out.status.success(), "helper: {}", String::from_utf8_lossy(&out.stdout));
 
-    let after = std::fs::read_to_string(root.join("after.txt")).unwrap();
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+    (read("after.txt"), read("resumed.txt"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_engine_reports_the_working_run_interrupted_and_a_reply_resumes_it() {
+    let (after, resumed) = restart(false).await;
     println!("after the restart: {after}");
     assert!(after.starts_with("Interrupted"), "the run after the restart: {after}");
     assert!(after.contains("reply resumes it"), "the run says how to go on: {after}");
-    let resumed = std::fs::read_to_string(root.join("resumed.txt")).unwrap();
     assert!(
         resumed.starts_with("Done") && resumed.contains("continued"),
         "resumed: {resumed}"
@@ -187,7 +230,16 @@ async fn a_restarted_engine_reports_the_working_run_interrupted_and_a_reply_resu
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crashed_engine_leaves_the_working_run_interrupted_and_a_reply_resumes_it() {
+async fn a_restarted_engine_revives_the_working_run_by_itself() {
+    let (_, resumed) = restart(true).await;
+    assert!(
+        resumed.contains("done") && resumed.contains("continued"),
+        "resumed: {resumed}"
+    );
+}
+
+/// Kills the helper while its run works and returns the test's root and the run's id.
+async fn killed_while_working() -> (Env, String) {
     let env = env_with_working_child().await;
     let root = env.root.path();
     let exe = std::env::current_exe().unwrap();
@@ -223,6 +275,13 @@ async fn a_crashed_engine_leaves_the_working_run_interrupted_and_a_reply_resumes
     helper.wait().await.unwrap();
 
     let id = std::fs::read_to_string(root.join(ID_FILE)).unwrap();
+    (env, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_engine_leaves_the_working_run_interrupted_and_a_reply_resumes_it() {
+    let (env, id) = killed_while_working().await;
+    let root = env.root.path();
     let next = engine_at(root);
     let node = next.registry().get(&id).unwrap();
     assert_eq!(node.status, RunStatus::Interrupted, "{node:?}");
@@ -231,6 +290,19 @@ async fn a_crashed_engine_leaves_the_working_run_interrupted_and_a_reply_resumes
     let resumed = std::fs::read_to_string(root.join("resumed.txt")).unwrap();
     assert!(
         resumed.starts_with("Done") && resumed.contains("continued"),
+        "resumed: {resumed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_engine_s_working_run_is_revived_by_itself() {
+    let (env, id) = killed_while_working().await;
+    let root = env.root.path();
+    let next = engine_at(root);
+    resume_by_itself(&next, root).await;
+    let resumed = std::fs::read_to_string(root.join("resumed.txt")).unwrap();
+    assert!(
+        resumed.starts_with(&id) && resumed.contains("done") && resumed.contains("continued"),
         "resumed: {resumed}"
     );
 }

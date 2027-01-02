@@ -227,6 +227,8 @@ fn a_highlight_of_a_quote_that_is_twice_on_the_page_stays_on_its_line() {
         lines: vec![2],
         quote: "Results".into(),
         note: None,
+        by: None,
+        color: None,
     }];
     view.lines_done(
         0,
@@ -734,4 +736,41 @@ mod with_a_helper {
         );
         assert_eq!(view.deadline_shown(Instant::now(), true), None);
     }
+}
+
+/// What `y` may answer is what the last draw showed: each page's part on screen, as parts of its height.
+#[test]
+fn a_draw_records_how_much_of_each_page_it_showed() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = sixel_view(&dir, png());
+    assert!(!view.pictures.shows(&view.key_for(0, 40, (8, 16))), "nothing drawn yet");
+    let drawn = |view: &mut PdfView, rows: u16| {
+        let area = Rect::new(0, 0, 40, rows);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            view.draw(area, &mut buf, &spidair_tui::theme::Theme::default(), IconMode::Unicode);
+            view.take_kitty_write();
+            // The pictures are made on a thread: either page's may be there first.
+            if let Some(first) = view.drawn_spans.iter().find(|span| span.0 == 0) {
+                return *first;
+            }
+            assert!(Instant::now() < until, "no picture");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = drawn(&mut view, 200);
+    assert_eq!(first, (0, 0.0, 1.0), "the whole of the first page");
+    let (page, top, bottom) = drawn(&mut view, 12);
+    assert!(
+        page == 0 && top < f32::EPSILON && bottom > 0.1 && bottom < 0.9,
+        "{top} {bottom}"
+    );
+    // Scrolled down, the page's first rows are above the screen.
+    key(&mut view, KeyCode::Char('j'));
+    let (_, scrolled, below) = drawn(&mut view, 12);
+    assert!(
+        scrolled > 0.0 && scrolled < bottom && below > bottom && below <= 1.0,
+        "{scrolled} {below}"
+    );
 }

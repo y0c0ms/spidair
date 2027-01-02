@@ -219,12 +219,16 @@ impl Tool for Echo {
     }
 }
 
-/// `slow`: sleeps `ms`, or returns `Err(Aborted)` when cancelled.
+/// `slow`: sleeps `ms` (after the `queued` ones before it), or returns `Err(Aborted)` when cancelled.
 pub(crate) struct Slow;
 
 impl Tool for Slow {
     fn definition(&self) -> ToolDef {
         def("slow")
+    }
+
+    fn queue(&self, args: &Value) -> Option<&'static str> {
+        args.get("queued").map(|_| "slow")
     }
 
     fn execute(&self, _id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {

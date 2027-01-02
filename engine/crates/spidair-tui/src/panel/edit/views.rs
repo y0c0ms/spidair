@@ -148,6 +148,76 @@ impl EditViews {
         resolved
     }
 
+    /// [`Self::open`] for an open the operator did not ask for: a tab that has the file is shown as it is, not read
+    /// again, at `line` when there is one.
+    pub(crate) fn open_kept(&mut self, path: PathBuf, line: Option<u32>) -> PathBuf {
+        let Some(index) = self.view_index(&path).filter(|&i| self.views[i].path().is_some()) else {
+            return self.open(path, line);
+        };
+        for (i, view) in self.views.iter_mut().enumerate() {
+            if i != index {
+                view.close();
+            }
+        }
+        self.current = index;
+        let view = &mut self.views[index];
+        view.reveal();
+        if let Some(line) = line {
+            view.show_line(line);
+        }
+        let resolved = view.path().map_or(path, Path::to_path_buf);
+        self.last = Some(resolved.clone());
+        resolved
+    }
+
+    /// Whether a tab holds a `.tex` file under `dir`.
+    pub(crate) fn has_tex_under(&self, dir: &Path) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.is_tex() && view.path().is_some_and(|p| p.starts_with(dir)))
+    }
+
+    /// The file and line whose page a pane asked for, once.
+    pub(crate) fn take_page_wanted(&mut self) -> Option<(PathBuf, u32)> {
+        self.views.iter_mut().find_map(EditView::take_page_wanted)
+    }
+
+    /// Every proposal of the agent in an open file, as (file, old text).
+    #[must_use]
+    pub fn proposed(&self) -> Vec<(PathBuf, String)> {
+        let files = self
+            .views
+            .iter()
+            .filter_map(|view| view.path().map(|path| (path, view.proposals())));
+        files
+            .flat_map(|(path, list)| list.iter().map(move |p| (path.to_path_buf(), p.old.clone())))
+            .collect()
+    }
+
+    /// What the operator decided on proposals since the last call, once.
+    pub fn take_decisions(&mut self) -> Vec<String> {
+        self.views
+            .iter_mut()
+            .flat_map(|view| std::mem::take(&mut view.review.decisions))
+            .collect()
+    }
+
+    /// Puts a tab for `path` behind the one on show, which keeps the main area and the keys.
+    pub(crate) fn open_behind(&mut self, path: PathBuf) -> PathBuf {
+        if let Some(index) = self.view_index(&path) {
+            return self.views[index].path().map_or(path, Path::to_path_buf);
+        }
+        let index = self.push_view();
+        let had = self.views[self.current].is_focused();
+        self.views[index].open(path.clone(), None);
+        let resolved = self.views[index].path().map_or(path, Path::to_path_buf);
+        self.views[index].close();
+        if had {
+            self.views[self.current].focus();
+        }
+        resolved
+    }
+
     /// `[`/`]`: the pane on show goes on to `path`. A file with a tab of its own shows that tab instead, so there is
     /// never a second buffer of it. Returns the tab's key.
     pub(crate) fn walk_to(&mut self, path: PathBuf) -> PathBuf {
@@ -289,5 +359,55 @@ impl Deref for EditViews {
 impl DerefMut for EditViews {
     fn deref_mut(&mut self) -> &mut EditView {
         &mut self.views[self.current]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+
+    fn loaded(views: &mut EditViews) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !views.views.iter().all(|view| !view.is_open() || view.is_loaded()) {
+            assert!(Instant::now() < until, "never loaded");
+            views.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_tabs_answer_for_their_documents() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (tex, md) = (dir.path().join("a.tex"), dir.path().join("b.md"));
+        for file in [&tex, &md] {
+            fs::write(file, "one\ntwo\n").expect("write");
+        }
+        let mut views = EditViews::default();
+        assert_eq!(views.open_behind(md.clone()), md);
+        assert!(!views.has_tex_under(dir.path()), "a Markdown file is no LaTeX source");
+        views.open(tex.clone(), None);
+        loaded(&mut views);
+        assert!(views.has_tex_under(dir.path()));
+        assert!(!views.has_tex_under(Path::new("/nowhere")));
+
+        assert_eq!(views.take_page_wanted(), None);
+        views.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), Instant::now());
+        assert_eq!(views.take_page_wanted(), Some((tex.clone(), 1)));
+
+        // A tab that has the file comes to the front, and it alone is on show.
+        assert_eq!(views.open_kept(md.clone(), None), md);
+        assert_eq!(views.open_kept(tex.clone(), Some(2)), tex);
+        let open: Vec<bool> = views.views.iter().map(EditView::is_open).collect();
+        assert_eq!(open.iter().filter(|&&open| open).count(), 1, "{open:?}");
+        assert_eq!(views.path(), Some(tex.as_path()));
+
+        views.views[0].review.decisions.push("accepted".into());
+        assert_eq!(views.take_decisions(), ["accepted"]);
+        assert_eq!(views.take_decisions(), Vec::<String>::new());
     }
 }

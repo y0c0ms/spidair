@@ -32,6 +32,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long after a device event the route is looked at again: a change comes as several events.
+/// Every sentence is synthesised at this speed; the playback queue applies the user's.
+const SYNTH_SPEED: f64 = 1.0;
 const DEVICES_SETTLE: Duration = Duration::from_millis(300);
 /// A playback tool that fails again this soon after it was reopened is a fault to report, not a device that went.
 const OUTPUT_RETRY: Duration = Duration::from_secs(5);
@@ -577,6 +579,7 @@ impl Session {
                     format!("{:?}", next.kind).to_ascii_lowercase(),
                     if cancelled.is_some() { "on" } else { "off" }
                 ),
+                utt: None,
             });
         }
         // After the output's own notice: this one may say that the mic is closed while a reply plays.
@@ -636,6 +639,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "barge_off".into(),
                 detail: BARGE_OFF_DETAIL.into(),
+                utt: None,
             });
         }
         self.apply_mode();
@@ -716,19 +720,23 @@ impl Session {
                 voice,
                 speed,
                 ahead,
-            } => self.speak(Request {
-                generation: Some(generation),
-                text,
-                voice,
-                speed,
-                ahead,
-            }),
+            } => {
+                self.queue.set_speed(speed);
+                self.speak(Request {
+                    generation: Some(generation),
+                    text,
+                    voice,
+                    speed: SYNTH_SPEED,
+                    ahead,
+                });
+            }
+            Command::Tempo { speed } => self.queue.set_speed(speed),
             Command::Probe { tone_ms } => self.start_probe(tone_ms),
             Command::Play { generation, pcm_ref } => self.play(generation, &pcm_ref),
             Command::Stop { generation } => self.stop(generation),
             Command::Hold { on } => self.hold(on),
             Command::Gate { on } => self.switches.gate = on,
-            Command::Prepare { texts, voice, speed } => self.prepare(texts, &voice, speed),
+            Command::Prepare { texts, voice, .. } => self.prepare(texts, &voice, SYNTH_SPEED),
             Command::DistrustCanceller => self.distrust_canceller(),
             Command::Ptt { down } => self.switches.ptt = down,
             Command::Mute { on } => self.switches.mute = on,
@@ -757,6 +765,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "mic_back".into(),
                 detail: "the microphone sends audio again".into(),
+                utt: None,
             });
         }
         self.keep_alive_tick(base);
@@ -824,6 +833,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "gate".into(),
                 detail: if gated { "closed (reply)".into() } else { "open".into() },
+                utt: None,
             });
         }
         let shut = self.shut();
@@ -1024,13 +1034,15 @@ impl Session {
     /// A segmenter decision: the speech event, and the utterance's audio goes to the speech-to-text side. `now` is the end
     /// of the front-end frame the decision was made on (the clock a start's pre-roll is cut from).
     fn decided(&mut self, decision: Decision, now: u64) {
-        report_decision(decision);
         match decision {
             Decision::Start { onset } => {
-                self.turn.start(onset, now);
+                let utt = self.turn.start(onset, now);
+                report_decision(decision, Some(utt));
                 self.wake_speech(Instant::now());
             }
             Decision::End { voiced_ms, .. } => {
+                // The end names the utterance the turn has open: the one its start opened.
+                report_decision(decision, self.turn.open_utt());
                 for event in self.turn.end(voiced_ms, self.answers(now)) {
                     emit(&event);
                 }
@@ -1247,6 +1259,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "tts_synth".into(),
                 detail: format!("{} ms for {chars} chars", elapsed.as_millis()),
+                utt: None,
             });
         }
         let audio = match result {
@@ -1259,6 +1272,7 @@ impl Session {
                     emit(&Event::Notice {
                         kind: "not_spoken".into(),
                         detail: NOT_SPOKEN.into(),
+                        utt: None,
                     });
                 }
                 None
@@ -1367,6 +1381,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "barge_off".into(),
                 detail: BARGE_OFF_DETAIL.into(),
+                utt: None,
             });
         }
         self.report_ready();
@@ -1392,6 +1407,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "half_duplex".into(),
                 detail: HALF_DUPLEX_DETAIL.into(),
+                utt: None,
             });
         }
     }
@@ -1516,6 +1532,7 @@ fn phrase_ready(request: &Request) {
     emit(&Event::Notice {
         kind: "phrase_ready".into(),
         detail: request.text.clone(),
+        utt: None,
     });
 }
 
@@ -1538,10 +1555,13 @@ fn reserved_generation() {
     });
 }
 
-/// The speech event of a segmenter decision.
-fn report_decision(decision: Decision) {
+/// The speech event of a segmenter decision, of the utterance `utt` (its start's id, see [`Event::SpeechStart`]).
+fn report_decision(decision: Decision, utt: Option<u64>) {
     match decision {
-        Decision::Start { onset } => emit(&Event::SpeechStart { t_ms: ms_of(onset) }),
+        Decision::Start { onset } => emit(&Event::SpeechStart {
+            t_ms: ms_of(onset),
+            utt,
+        }),
         Decision::End {
             at,
             voiced_ms,
@@ -1550,6 +1570,7 @@ fn report_decision(decision: Decision) {
             t_ms: ms_of(at),
             voiced_ms,
             audio_ms,
+            utt,
         }),
     }
 }

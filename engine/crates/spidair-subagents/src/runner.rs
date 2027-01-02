@@ -406,7 +406,7 @@ impl Drop for SlotWait<'_> {
 }
 
 /// The segment text of a run that an engine exit (quit, a stop signal) ended: resumable by a reply after the next start.
-const EXIT_TEXT: &str = "interrupted (engine exit): reply resumes it from its session";
+pub(crate) const EXIT_TEXT: &str = "interrupted (engine exit): reply resumes it from its session";
 
 /// Starts subagent runs and drives them through their segments.
 pub struct Runner {
@@ -1607,6 +1607,15 @@ pub fn kill_children_for_restart() -> usize {
         .filter_map(Weak::upgrade)
         .collect();
     runners.iter().map(|runner| runner.kill_children()).sum()
+}
+
+/// Marks the working runs of every runner of this process as ones the next process revives (see
+/// [`Registry::hold_for_resume`]): for an engine that ends by a restart or a stop signal, before anything is cancelled.
+pub fn hold_live_for_resume() {
+    let runners = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    for runner in runners.iter().filter_map(Weak::upgrade) {
+        runner.registry.hold_for_resume();
+    }
 }
 
 /// Stops every run of every runner of this process, the way the top-level process does when it exits: no child

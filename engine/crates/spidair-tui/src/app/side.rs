@@ -6,6 +6,7 @@
 //! The column is drawn when a view has something to show: runs (even an empty Agents view is not drawn), an opened
 //! diagram, a browser stream that is shown, or changed files (see [`App::side_wanted`]).
 
+use crate::panel::side::markdown_page::MarkdownPage;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
 use crate::panel::side::board::BoardView;
-use crate::panel::side::diagrams::DiagramsView;
+use crate::panel::side::diagrams::{DiagramsView, Shown};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
 use crate::panel::side::jobs::JobsView;
@@ -60,7 +61,7 @@ pub(super) enum SideMouse {
     Ended(AppCommand),
 }
 
-/// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Todo, Jobs,
+/// The side panel with its views in the strip's order: Agents (the default), Canvas, Files, Git, Todo, Jobs,
 /// Board, Settings. The Files and Git views have no repository or folder until [`App::with_session_cwd`]. Jobs
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
@@ -77,6 +78,8 @@ pub(super) fn side_panel(keys: Keyboard) -> SidePanel {
         Box::new(SettingsSide::new()),
     ];
     let mut panel = SidePanel::new(views, false);
+    // Hosted by Canvas: no tab of its own.
+    panel.register(Box::new(MarkdownPage::default()));
     panel.set_width_pct(PanelSettings::default().width_pct);
     panel.share_keys(keys);
     panel
@@ -108,7 +111,7 @@ impl SideNotices {
 /// The host's hook for the side panel's layout: called with `(collapsed, tab id)`.
 pub(super) type LayoutHook = Box<dyn Fn(bool, &str)>;
 
-/// Tab ids a saved layout may name that moved: the PDF view is hosted by the Diagrams tab (2026-12-21), and the Board
+/// Tab ids a saved layout may name that moved: the PDF view is hosted by the Canvas tab (2026-12-21), and the Board
 /// replaced the Inbox tab, so a layout that named either opens its new tab.
 const MOVED_TABS: &[(&str, &str)] = &[("pdf", "diagrams"), ("inbox", "board")];
 
@@ -158,7 +161,7 @@ impl App {
     ///
     /// Both directions say what happened, whichever column was on screen: collapsing is the one key that hides a thing
     /// the operator was just using, so it names the way back (`click an icon or alt+\`), and the first expand of a
-    /// session names the tabs (`tabs: 1 Agents · 2 Diagrams · …`) — the header's numbers and the foot's `alt+1-9` mean
+    /// session names the tabs (`tabs: 1 Agents · 2 Canvas · …`) — the header's numbers and the foot's `alt+1-9` mean
     /// nothing until the order has been said once.
     pub(super) fn toggle_side(&mut self, now: Instant) {
         let collapsed = self.side.toggle_collapsed();
@@ -246,6 +249,7 @@ impl App {
             board.set_cwd(cwd.clone());
         }
         self.edit.set_repo(cwd.clone());
+        self.side.path_line_mut().set_folder(cwd.clone());
         self.session_cwd = Some(cwd);
         self.sync_git_sources();
     }
@@ -343,12 +347,12 @@ impl App {
         &self.side
     }
 
-    /// The Diagrams view (the opened diagrams and the shown one), `None` only if the side panel lost it.
+    /// The Canvas view (the opened diagrams and the shown one), `None` only if the side panel lost it.
     pub fn diagrams(&self) -> Option<&DiagramsView> {
         self.side.view::<DiagramsView>()
     }
 
-    /// The Diagrams view, mutably.
+    /// The Canvas view, mutably.
     pub fn diagrams_mut(&mut self) -> Option<&mut DiagramsView> {
         self.side.view_mut::<DiagramsView>()
     }
@@ -405,6 +409,31 @@ impl App {
             }
             Err(message) => message,
         }
+    }
+
+    /// `open_view` for the model: a field the operator types in stays in front (the view gets the dot), and keys meant for the
+    /// view before never become the new one's (a `w` in the PDF view writes the PDF): the prompt takes them.
+    pub(super) fn agent_opens_view(&mut self, name: &str) -> String {
+        let before = self.side.current_id();
+        if self.side.types()
+            && let Ok(id) = super::view_names::resolve_view(name, &self.side.view_ids())
+            && before != Some(id)
+        {
+            self.side.mark_unseen(id);
+            self.dirty = true;
+            let (view, tab) = (
+                super::view_names::display_name(id),
+                before.map_or("side", super::view_names::display_name),
+            );
+            return format!(
+                "{view} is not in front: the operator types in the {tab} tab. {view} has a dot on the side bar."
+            );
+        }
+        let answer = self.open_view_named(name);
+        if self.side.current_id() != before {
+            self.side.set_focused(false);
+        }
+        answer
     }
 
     /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for the reminders).
@@ -555,7 +584,7 @@ impl App {
         self.side.mark_unseen("todo");
     }
 
-    /// A finished assistant message's newest mermaid fence opens in the Diagrams view (when it can be drawn); the tab
+    /// A finished assistant message's newest mermaid fence opens in the Canvas view (when it can be drawn); the tab
     /// is shown when that changed the diagram on show.
     pub(super) fn open_newest_diagram(&mut self, text: &str) {
         let cap = self.transcript.diagram_cap();
@@ -569,7 +598,7 @@ impl App {
         }
     }
 
-    /// The Diagrams view shows the lines received so far of the mermaid fence the streamed answer is drawing. The tab
+    /// The Canvas view shows the lines received so far of the mermaid fence the streamed answer is drawing. The tab
     /// opens when a fence starts, as it does for a finished diagram.
     pub(super) fn show_drawing(&mut self) {
         let lines = self.transcript.drawing_lines();
@@ -583,7 +612,7 @@ impl App {
     }
 
     /// The images of a finished message's `content` (a tool result's or an assistant message's) are listed in the
-    /// Diagrams view; the newest one opens it, as a diagram does. A user prompt's images are not listed.
+    /// Canvas view; the newest one opens it, as a diagram does. A user prompt's images are not listed.
     pub(super) fn show_images(&mut self, content: &[ContentBlock]) {
         if self.panel.images != ImageMode::Off && content.iter().any(|block| matches!(block, ContentBlock::Image(_))) {
             // The first image that needs a drawing plan asks the terminal (once per process, see `detect`).
@@ -594,17 +623,31 @@ impl App {
             return;
         };
         let before = diagrams.shown();
+        // A document on show is the operator's: what the agent reads is listed behind it.
+        let document = matches!(before, Some(Shown::Hosted(_)));
+        let listed = diagrams.count();
+        let add = if document {
+            DiagramsView::list_behind
+        } else {
+            DiagramsView::show_image
+        };
         for block in content {
             if let ContentBlock::Image(image) = block {
-                diagrams.show_image(image);
+                add(diagrams, image);
             }
+        }
+        if document && diagrams.count() > listed {
+            self.side.mark_unseen("diagrams");
+            let notice = "the agent's image is in the Canvas tab, behind the document: ← → there";
+            self.widgets.notify(notice, Level::Info, Instant::now());
+            return;
         }
         if diagrams.shown() != before {
             self.open_tab("diagrams");
         }
     }
 
-    /// Gives the Diagrams view's images the terminal's capabilities and the `panel.images` mode.
+    /// Gives the Canvas view's images the terminal's capabilities and the `panel.images` mode.
     pub(super) fn set_image_caps(&mut self, caps: Caps) {
         let mode = self.panel.images;
         if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
@@ -618,14 +661,14 @@ impl App {
         }
     }
 
-    /// The kitty escapes the Diagrams images queued while drawing (see [`DiagramsView::take_pending_write`]).
+    /// The kitty escapes the Canvas images queued while drawing (see [`DiagramsView::take_pending_write`]).
     pub(super) fn diagram_kitty_write(&mut self) -> Option<Vec<u8>> {
         self.side
             .view_mut::<DiagramsView>()
             .and_then(DiagramsView::take_pending_write)
     }
 
-    /// Whether a Diagrams image's sixel picture moved or was removed since the last call: the screen must be repainted
+    /// Whether a Canvas image's sixel picture moved or was removed since the last call: the screen must be repainted
     /// whole (see [`DiagramsView::take_full_repaint`]).
     pub(super) fn take_full_repaint(&mut self) -> bool {
         let diagrams = self
@@ -650,11 +693,16 @@ impl App {
             .and_then(GitView::take_graph_image_write)
     }
 
-    /// The Diagrams tab and the Git tab are not drawn: their kitty images must leave the terminal too, as the browser's
+    /// The side column is on screen and painted its view's body in this frame (see [`SidePanel::body_painted`]).
+    fn side_body_shown(&self) -> bool {
+        self.side_area.width > 0 && self.side.body_painted()
+    }
+
+    /// The Canvas tab and the Git tab are not drawn: their kitty images must leave the terminal too, as the browser's
     /// do. Called after the frame, so the deletes go out with it.
     pub(super) fn hide_side_images_unless_shown(&mut self) {
-        let shown =
-            |id: &str| self.side_area.width > 0 && !self.side.shows_rail() && self.side.current_id() == Some(id);
+        let body = self.side_body_shown();
+        let shown = |id: &str| body && self.side.current_id() == Some(id);
         let diagrams_drawn = shown("diagrams");
         let git_drawn = shown("git");
         if !diagrams_drawn && let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
@@ -663,7 +711,7 @@ impl App {
         if !git_drawn && let Some(git) = self.side.view_mut::<GitView>() {
             git.hide_graph_image();
         }
-        let current = self.shown_tab().and_then(|_| self.side.active_id());
+        let current = self.side.active_id().filter(|_| body);
         for view in self.side.views_mut() {
             if Some(view.id()) != current {
                 view.hide_images();
@@ -685,7 +733,7 @@ impl App {
         }
     }
 
-    /// A click on a transcript placeholder: shows that diagram in the Diagrams view.
+    /// A click on a transcript placeholder: shows that diagram in the Canvas view.
     pub(super) fn show_diagram(&mut self, id: DiagramId) {
         if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
             diagrams.open(id);
@@ -696,7 +744,7 @@ impl App {
         self.save_side_layout();
     }
 
-    /// Advances the side panel to `now`: a diagram the cache rendered for the first time opens in the Diagrams view,
+    /// Advances the side panel to `now`: a diagram the cache rendered for the first time opens in the Canvas view,
     /// and the Agents, Git and Files views and the panel move on. Each view's name with whether the screen must be
     /// drawn again for it.
     pub(super) fn tick_side(&mut self, now: Instant) -> [(&'static str, bool); 7] {
@@ -998,6 +1046,8 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
                 self.side.drag_view(m);
                 self.side_drag = DividerDrag::Idle;
+                // A view may act on the release (a click that is no drag).
+                self.drain_view_request(now);
             }
             _ => return None,
         }
