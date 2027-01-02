@@ -9,6 +9,9 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-01
+- pdf: scroll bars right of the pages (the whole document) and under a zoomed page; click the track to jump, drag the thumb (engine/pdf-pan)
+- pdf: in scroll mode a left drag from text selects it and copies it on release (words broken by a hyphen are whole); a drag from blank paper moves the page, shift+wheel goes sideways, and zoom keeps the point under the pointer (ctrl+wheel) or the middle of the view (keys) where it is instead of going to the left edge (engine/pdf-pan)
+- pdf: the agent's mark covers the words asked for, from the first character to the last, not the whole lines they are on (engine/pdf-pan)
 - usage: `/usage` opens a popup over the chat, a section per provider with a row and bar per quota window, balances, notes, errors and cached figures; Esc, Enter or `q` close it, keys and the wheel scroll it on a low screen, and it steps back for a question; the text the agent and rpc get is unchanged (engine/usage-popup)
 - Canvas: the agent can propose changes to a LaTeX, Markdown or Word file: you see each change in place and `y` writes it (Word: as a tracked change), `n` refuses. A chapter finds its main file's page; the page and the source jump to each other. (engine/docs-together-word)
 - A session imported from another program (omp, Pi) no longer rewrites its prompt cache on the second request after it is resumed: a thinking level recorded later is not filled in backwards. (engine/effort-marker-resume)

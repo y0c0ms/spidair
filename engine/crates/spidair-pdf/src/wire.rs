@@ -109,6 +109,9 @@ pub struct TextLine {
     pub text: String,
     /// The box: left, top, right and bottom in page points.
     pub bbox: [f32; 4],
+    /// The left and right edge of each character of `text`, in page points. Empty from a helper that predates them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chars: Vec<[f32; 2]>,
 }
 
 /// A page's size in points (1/72 inch).
@@ -231,6 +234,7 @@ mod tests {
         let line = TextLine {
             text: "Hello".into(),
             bbox: [72.0, 80.0, 126.0, 92.0],
+            chars: vec![[72.0, 90.0]],
         };
         let reply = Reply {
             id: 5,

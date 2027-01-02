@@ -1041,6 +1041,8 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
                 self.side.drag_view(m);
                 self.side_drag = DividerDrag::Idle;
+                // A view may act on the release (a click that is no drag).
+                self.drain_view_request(now);
             }
             _ => return None,
         }

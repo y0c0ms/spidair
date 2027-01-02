@@ -138,6 +138,8 @@ fn glyph_end(at: Point, em: f32, advance: Option<Point>, next: Option<Point>) ->
 struct Segment {
     text: String,
     bbox: [f32; 4],
+    /// The left and right edge of each character of `text`.
+    chars: Vec<[f32; 2]>,
 }
 
 /// The lines of the glyphs, in reading order: rows, then the segments of each row, then the columns.
@@ -179,19 +181,42 @@ fn row_segments(mut row: Vec<Glyph>) -> Vec<Segment> {
     out
 }
 
-/// A segment's text (its glyphs, a space where the gap is a word space, whitespace collapsed) and its box.
+/// A segment's text (its glyphs, a space where the gap is a word space, whitespace collapsed), where each of its characters
+/// lies, and its box.
 fn segment_of(glyphs: &[&Glyph]) -> Segment {
-    let mut text = String::new();
+    let mut placed: Vec<(char, [f32; 2])> = Vec::new();
     let mut prev: Option<&Glyph> = None;
     for glyph in glyphs {
         if let Some(p) = prev
             && glyph.x0 - p.x1 > WORD_GAP_EMS * glyph.size.max(p.size)
-            && !text.ends_with(' ')
         {
-            text.push(' ');
+            placed.push((' ', [p.x1, glyph.x0]));
         }
-        text.push_str(&glyph.text);
+        // A glyph that stands for several characters (a ligature) gives each an equal part of its width.
+        #[expect(clippy::cast_precision_loss, reason = "a glyph stands for a few characters")]
+        let width = (glyph.x1 - glyph.x0) / glyph.text.chars().count().max(1) as f32;
+        let mut left = glyph.x0;
+        for c in glyph.text.chars() {
+            placed.push((c, [left, left + width]));
+            left += width;
+        }
         prev = Some(glyph);
+    }
+    // One space between words, none at the ends.
+    let mut text = String::new();
+    let mut chars = Vec::new();
+    let mut space = None;
+    for (c, at) in placed {
+        if c.is_whitespace() {
+            space = space.or(Some(at));
+            continue;
+        }
+        if let Some(gap) = space.take().filter(|_| !text.is_empty()) {
+            text.push(' ');
+            chars.push(gap);
+        }
+        text.push(c);
+        chars.push(at);
     }
     let x0 = glyphs.iter().map(|g| g.x0).fold(f32::INFINITY, f32::min);
     let x1 = glyphs.iter().map(|g| g.x1).fold(f32::NEG_INFINITY, f32::max);
@@ -204,8 +229,9 @@ fn segment_of(glyphs: &[&Glyph]) -> Segment {
         .map(|g| g.baseline + 0.2 * g.size)
         .fold(f32::NEG_INFINITY, f32::max);
     Segment {
-        text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        text,
         bbox: [x0, top, x1, bottom],
+        chars,
     }
 }
 
@@ -272,6 +298,7 @@ fn to_line(s: Segment) -> TextLine {
     TextLine {
         text: s.text,
         bbox: s.bbox,
+        chars: s.chars,
     }
 }
 
@@ -319,6 +346,19 @@ mod tests {
         let pdf = open("BT /F1 12 Tf 72 700 Td [(energy) -333 (per) -333 (re-)] TJ ET", &dir);
         let lines = page_lines(&pdf, 0).expect("the page reads");
         assert_eq!(texts(&lines), ["energy per re-"]);
+    }
+
+    #[test]
+    fn each_character_of_a_line_has_its_place_on_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let pdf = open("BT /F1 12 Tf 72 700 Td [(energy) -333 (per)] TJ ET", &dir);
+        let line = page_lines(&pdf, 0).expect("the page reads").remove(0);
+        assert_eq!(line.chars.len(), line.text.chars().count());
+        assert!((line.chars[0][0] - line.bbox[0]).abs() < 0.01);
+        assert!((line.chars[9][1] - line.bbox[2]).abs() < 0.01);
+        for pair in line.chars.windows(2) {
+            assert!(pair[0][1] <= pair[1][0] + 0.01, "left to right: {pair:?}");
+        }
     }
 
     #[test]
@@ -393,6 +433,28 @@ mod tests {
                 "Right one",
                 "Right two"
             ]
+        );
+    }
+
+    #[test]
+    fn a_space_is_read_in_a_gap_wider_than_a_fifth_of_an_em_and_each_character_has_its_place() {
+        let glyph = |text: &str, x0, x1| Glyph {
+            text: text.into(),
+            x0,
+            x1,
+            baseline: 700.0,
+            size: 10.0,
+        };
+        // A fifth of the em is 2 points: a gap of 2 is no word space, and neither is one of 1.
+        let glyphs = [glyph("a", 0.0, 10.0), glyph("b", 12.0, 20.0), glyph("c", 21.0, 30.0)];
+        assert_eq!(segment_of(&glyphs.iter().collect::<Vec<_>>()).text, "abc");
+        // A ligature shares its width out to its characters.
+        let glyphs = [glyph("ffi", 0.0, 9.0), glyph("t", 12.0, 16.0)];
+        let line = segment_of(&glyphs.iter().collect::<Vec<_>>());
+        assert_eq!(line.text, "ffi t");
+        assert_eq!(
+            line.chars,
+            [[0.0, 3.0], [3.0, 6.0], [6.0, 9.0], [9.0, 12.0], [12.0, 16.0]]
         );
     }
 

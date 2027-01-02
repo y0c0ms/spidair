@@ -106,6 +106,97 @@ fn the_agent_finds_a_sentence_across_a_line_break_a_hyphen_and_a_ligature() {
     assert!(highlight::holds(&ligature("as the efficient nodes"), "efficient"));
 }
 
+/// [`paper`] with each character of page 2 six points wide from its line's left edge, as a helper would place them.
+fn paper_with_characters(dir: &Path) -> PdfView {
+    let mut view = paper(dir);
+    let places = |line: &String| {
+        (0..line.chars().count())
+            .map(|at| {
+                let left = 72.0 + 6.0 * f32::from(u16::try_from(at).expect("a short line"));
+                [left, left + 6.0]
+            })
+            .collect()
+    };
+    view.chars.insert(1, view.lines[&1].iter().map(places).collect());
+    view
+}
+
+/// Marks `words` and gives the left and right edge of each box drawn for the mark, and the words it kept.
+fn marked_edges(view: &mut PdfView, words: &str) -> (Vec<[f32; 2]>, String) {
+    let answer = call(
+        view,
+        DocRequest {
+            at: Some(text(words)),
+            mark: Some(String::new()),
+            ..DocRequest::default()
+        },
+    );
+    assert!(answer.ends_with("marked"), "{answer}");
+    let edges = view.page_marks(1).iter().map(|(b, _, _)| [b[0], b[2]]).collect();
+    (edges, view.highlights.last().expect("the mark").quote.clone())
+}
+
+#[test]
+fn the_agents_mark_starts_and_ends_mid_line_where_the_sentence_does() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper_with_characters(dir.path());
+    // From the "e" of "energy" (character 4 of its line) over two lines to the "s" of "nodes" on the third.
+    let (edges, quote) = marked_edges(
+        &mut view,
+        "energy per request falls with batching, as the efficient nodes",
+    );
+    assert_eq!(
+        edges,
+        [[96.0, 300.0], [72.0, 340.0], [72.0, 102.0]],
+        "the first to its end, the middle line whole"
+    );
+    assert_eq!(
+        quote,
+        ligature("energy per re- quest falls with batching, as the efficient nodes")
+    );
+    // The same words still, after the file is read again.
+    let lines = view.lines[&1].clone();
+    view.reanchor_page(1, &lines);
+    assert_eq!(view.highlights[0].lines, [1, 2, 3]);
+}
+
+#[test]
+fn the_agents_mark_of_a_word_broken_by_a_hyphen_covers_its_two_halves_only() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper_with_characters(dir.path());
+    let (edges, quote) = marked_edges(&mut view, "request falls");
+    // "re-" is characters 15 to 17 of its line, "quest falls" the first eleven of the next.
+    assert_eq!(edges, [[162.0, 300.0], [72.0, 138.0]]);
+    assert_eq!(quote, "re- quest falls");
+}
+
+#[test]
+fn a_second_sentence_of_one_line_is_marked_beside_the_first() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper_with_characters(dir.path());
+    marked_edges(&mut view, "the energy");
+    let (edges, _) = marked_edges(&mut view, "per");
+    assert_eq!(edges, [[72.0, 132.0], [138.0, 156.0]]);
+    let (edges, _) = marked_edges(&mut view, "per");
+    assert_eq!(edges.len(), 2, "the same words again replace their mark");
+}
+
+#[test]
+fn the_operators_mark_is_on_whole_lines() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = paper_with_characters(dir.path());
+    view.highlights.push(Highlight {
+        page: 1,
+        lines: vec![1],
+        quote: "energy".into(),
+        note: None,
+        by: None,
+        color: None,
+    });
+    let edges: Vec<[f32; 2]> = view.page_marks(1).iter().map(|(b, _, _)| [b[0], b[2]]).collect();
+    assert_eq!(edges, [[72.0, 300.0]]);
+}
+
 #[test]
 fn a_search_starts_at_the_page_shown_and_goes_round() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -705,6 +796,7 @@ mod with_a_helper {
                 lines: Some(vec![TextLine {
                     text: "Appendix".into(),
                     bbox: [72.0, 90.0, 150.0, 102.0],
+                    chars: Vec::new(),
                 }]),
                 ..Reply::default()
             }),

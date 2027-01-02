@@ -170,25 +170,64 @@ pub fn reanchor(lines: &[String], quote: &str, was: usize) -> Option<(usize, usi
     Some((first, line_of(at + needle.len())))
 }
 
-/// Finds `text` in a page's `lines` from line `from` on, as the (first, last) lines that hold it. Only letters and digits are
-/// compared, in lower case: spacing, punctuation, line breaks and the hyphen of a word broken at a line's end do not count,
-/// and the ligatures ff, fi, fl, ffi and ffl read as their letters. It is whole words that match: `3` is not in `30`. `None`
-/// when the page does not have it, or the text has no letter or digit.
+/// Finds `text` in a page's `lines` from line `from` on, as the (first, last) lines that hold it: see [`find_span`].
 #[must_use]
 pub fn find(lines: &[String], text: &str, from: usize) -> Option<(usize, usize)> {
-    let needle = letters(text, &mut Vec::new());
+    find_span(lines, text, from).map(|span| (span.first, span.last))
+}
+
+/// The words of a text on a page: from the character `start` of line `first` up to, not with, the character `end` of line
+/// `last`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    /// The first line, from 0.
+    pub first: usize,
+    /// The first character of the text on it, counted in characters.
+    pub start: usize,
+    /// The last line, from 0.
+    pub last: usize,
+    /// The character after the text on it.
+    pub end: usize,
+}
+
+impl Span {
+    /// The text of the span in `lines`, its lines joined by spaces: what is marked when the span is.
+    #[must_use]
+    pub fn quote(&self, lines: &[String]) -> String {
+        (self.first..=self.last)
+            .filter_map(|at| {
+                let line = lines.get(at)?;
+                let start = if at == self.first { self.start } else { 0 };
+                let end = if at == self.last { self.end } else { usize::MAX };
+                Some(line.chars().take(end).skip(start).collect::<String>())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Finds `text` in a page's `lines` from line `from` on. Only letters and digits are compared, in lower case: spacing,
+/// punctuation, line breaks and the hyphen of a word broken at a line's end do not count, and the ligatures ff, fi, fl, ffi
+/// and ffl read as their letters. It is whole words that match: `3` is not in `30`. The punctuation that `text` starts or
+/// ends with is part of the span where the page has some there. `None` when the page does not have it, or the text has no
+/// letter or digit.
+#[must_use]
+pub fn find_span(lines: &[String], text: &str, from: usize) -> Option<Span> {
+    let needle = letters(text, &mut Vec::new(), &mut Vec::new());
     if needle.is_empty() {
         return None;
     }
     let mut hay = String::new();
     let mut starts = Vec::with_capacity(lines.len());
+    // The character of its line that each byte of `hay` is from.
+    let mut chars = Vec::new();
     // Where a word may start or end: at each line, between words, and between a word and a number set close to it (a
     // footnote's mark).
     let mut edges = Vec::new();
     for line in lines {
         starts.push(hay.len());
         let mut within = Vec::new();
-        let line = letters(line, &mut within);
+        let line = letters(line, &mut within, &mut chars);
         edges.push(hay.len());
         edges.extend(within.into_iter().map(|at| hay.len() + at));
         hay.push_str(&line);
@@ -196,10 +235,32 @@ pub fn find(lines: &[String], text: &str, from: usize) -> Option<(usize, usize)>
     edges.push(hay.len());
     let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
     let edge = |at: usize| edges.binary_search(&at).is_ok();
-    hay.match_indices(&needle)
+    let (at, end) = hay
+        .match_indices(&needle)
         .map(|(at, _)| (at, at + needle.len()))
-        .find(|&(at, end)| edge(at) && edge(end) && line_of(at) >= from)
-        .map(|(at, end)| (line_of(at), line_of(end - 1)))
+        .find(|&(at, end)| edge(at) && edge(end) && line_of(at) >= from)?;
+    let (first, last) = (line_of(at), line_of(end - 1));
+    let punctuation = |c: &char| !c.is_alphanumeric() && !c.is_whitespace();
+    let trimmed = text.trim();
+    let before = trimmed.chars().take_while(punctuation).count();
+    let after = trimmed.chars().rev().take_while(punctuation).count();
+    let start = chars[at];
+    let lead: Vec<char> = lines[first].chars().take(start).collect();
+    let start = start - lead.iter().rev().take(before).take_while(|c| punctuation(c)).count();
+    let end = chars[end - 1] + 1;
+    let end = end
+        + lines[last]
+            .chars()
+            .skip(end)
+            .take(after)
+            .take_while(punctuation)
+            .count();
+    Some(Span {
+        first,
+        start,
+        last,
+        end,
+    })
 }
 
 /// The most lines a text said in other words is looked for in.
@@ -257,10 +318,11 @@ pub fn holds(quote: &str, text: &str) -> bool {
 
 /// The letters and digits of `text` in lower case, ligatures spelt out. `edges` gets the places between two words of it, and
 /// between letters and digits.
-fn letters(text: &str, edges: &mut Vec<usize>) -> String {
+fn letters(text: &str, edges: &mut Vec<usize>, chars: &mut Vec<usize>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut before = None;
-    for c in text.chars() {
+    for (index, c) in text.chars().enumerate() {
+        let had = out.len();
         let kind = c.is_alphanumeric().then_some(c.is_numeric());
         if kind != before {
             edges.push(out.len());
@@ -275,6 +337,7 @@ fn letters(text: &str, edges: &mut Vec<usize>) -> String {
             c if kind.is_some() => out.extend(c.to_lowercase()),
             _ => {}
         }
+        chars.extend(std::iter::repeat_n(index, out.len() - had));
     }
     out
 }
@@ -395,6 +458,15 @@ mod tests {
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_punctuation_asked_for_is_part_of_the_words_marked() {
+        let page = lines(&["He said (yes, it is). Then"]);
+        let at = |words| find_span(&page, words, 0).map(|span| (span.start, span.end));
+        assert_eq!(at("(yes, it is)."), Some((8, 21)));
+        assert_eq!(at("yes, it is"), Some((9, 19)), "none where none was asked for");
+        assert_eq!(at("...said"), Some((3, 7)), "none where the page has none");
     }
 
     #[test]

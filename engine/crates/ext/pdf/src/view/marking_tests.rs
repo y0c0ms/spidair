@@ -289,8 +289,12 @@ fn a_pen_stroke_is_selected_by_a_click_in_scroll_mode_and_let_go_beside_it() {
         "a press on the stroke is the view's"
     );
     assert!(
-        !view.grabs_press(press(20, 20), body),
-        "one on the bare page selects text as before"
+        view.grabs_press(press(20, 20), body),
+        "one on the bare page is the view's too: a drag there moves the page"
+    );
+    assert!(
+        !view.grabs_press(press(20, H - 1), body),
+        "the key line selects text as before"
     );
     click(&mut view, (20, 5));
     assert!(view.marks.selected().is_some());

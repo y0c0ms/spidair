@@ -16,7 +16,7 @@ const THUMB: &str = "█";
 /// `cells` cells of track. `total` that fits the track fills it; a thumb never shrinks below one cell and never runs
 /// past the last cell, so the bottom of the list always shows the thumb against the end of the track.
 #[must_use]
-pub(crate) fn thumb(total: usize, visible: usize, offset: usize, cells: usize) -> (usize, usize) {
+pub fn thumb(total: usize, visible: usize, offset: usize, cells: usize) -> (usize, usize) {
     let cells = cells.max(1);
     if total <= cells {
         return (0, cells);

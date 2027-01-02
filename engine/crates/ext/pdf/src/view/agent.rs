@@ -268,8 +268,12 @@ impl PdfView {
             said.push(self.found(*page, picked, *exact));
         }
         if let Some(note) = &request.mark {
+            let asked = match &request.at {
+                Some(Target::Text(text)) => text.as_str(),
+                _ => "",
+            };
             said.push(match &lines {
-                Some((page, picked, true)) => self.mark(*page, picked.clone(), note, request.colour),
+                Some((page, picked, true)) => self.mark(*page, picked.clone(), asked, note, request.colour),
                 // The operator reads a mark as "this is the sentence": a guess is shown to him, and marked once it is sure.
                 Some((_, _, false)) => "not marked: give the words as they are there".into(),
                 None => "nothing marked: mark needs a text that was found".into(),
@@ -430,7 +434,7 @@ impl PdfView {
             || (self.body.width.saturating_sub(2).max(1), cell_px()),
             |l| (l.cols, l.cell),
         );
-        let rows = Self::page_area(self.body).height.saturating_sub(FIT_ROWS).max(1);
+        let rows = self.page_area(self.body).height.saturating_sub(FIT_ROWS).max(1);
         let (left, top, right, bottom) = (bbox[0] - FIT_MARGIN, bbox[1], bbox[2] + FIT_MARGIN, bbox[3]);
         let fits = |percent: u16| {
             let scale = layout::scale(size.w, cols, cell.0, percent);
@@ -468,13 +472,16 @@ impl PdfView {
         }
     }
 
-    /// Keeps the lines `picked` of `page` as the agent's highlight with `note` (empty: none) and `colour`. The same lines
-    /// marked again take the new note and colour.
-    fn mark(&mut self, page: usize, picked: Vec<usize>, note: &str, colour: Option<[u8; 3]>) -> String {
-        let quote = highlight::quote(self.page_lines(page), &picked);
+    /// Keeps the words `asked` for, found in the lines `picked` of `page`, as the agent's highlight with `note` (empty: none)
+    /// and `colour`. The same words take the new note and colour.
+    fn mark(&mut self, page: usize, picked: Vec<usize>, asked: &str, note: &str, colour: Option<[u8; 3]>) -> String {
+        let lines = self.page_lines(page);
+        let from = picked.first().copied().unwrap_or(0);
+        let quote = highlight::find_span(lines, asked, from)
+            .map_or_else(|| highlight::quote(lines, &picked), |span| span.quote(lines));
         let note = (!note.trim().is_empty()).then(|| note.trim().to_owned());
         self.highlights
-            .retain(|h| !(h.by_agent() && h.page == page && h.lines == picked));
+            .retain(|h| !(h.by_agent() && h.page == page && h.lines == picked && h.quote == quote));
         self.highlights.push(Highlight {
             page,
             lines: picked,
