@@ -1,7 +1,7 @@
 //! Keyboard bindings: one table of Pi's app actions (their Node names, default keys and descriptions), the user's
 //! overrides from `keybindings.json` (Node's format), and the lookup the app uses for every key.
 //!
-//! [`TABLE`] is the single source of the app's keys, and [`PANEL`] of the side panel's (the Diagrams, the browser's and
+//! [`TABLE`] is the single source of the app's keys, and [`PANEL`] of the side panel's (the Canvas, the browser's and
 //! the two panel tabs' — Git and Todo — per context): the keys, `/hotkeys` (see `commands::hotkeys`) and the tests all
 //! read them. An action the user binds replaces its default keys; an empty list unbinds it. A file entry that does not
 //! read is ignored and reported in [`Keymap::notices`].
@@ -244,7 +244,7 @@ pub const TABLE: &[Row] = &[
 
 /// Where a panel key is live. [`PanelContext::Column`] while the side panel is drawn (its view switch and width keys);
 /// [`PanelContext::Focused`] while the panel has the keys (Esc gives them back); [`PanelContext::Diagrams`] while the
-/// Diagrams tab is current and focused; [`PanelContext::Git`] while the Git tab is current and focused;
+/// Canvas tab is current and focused; [`PanelContext::Git`] while the Git tab is current and focused;
 /// [`PanelContext::Todo`] while the Todo tab is current and focused; [`PanelContext::Browser`] while the Browser tab is
 /// current and shown. The side panel itself takes its keys (see `panel::side`); this table is what `/hotkeys` lists, and
 /// the app maps the rows it handles itself (Ctrl+X) with [`panel_action`].
@@ -254,7 +254,7 @@ pub enum PanelContext {
     Column,
     /// The side panel has the keys.
     Focused,
-    /// The Diagrams tab is current and the panel is focused.
+    /// The Canvas tab is current and the panel is focused.
     Diagrams,
     /// The Git tab is current and the panel is focused; its view takes nearly every key itself (see `panel/side/git.rs`).
     Git,
@@ -280,21 +280,21 @@ pub enum PanelAction {
     Narrow,
     /// alt+=: widens the panel by 4 percent.
     Widen,
-    /// ← (Diagrams, focused): the next newer diagram.
+    /// ← (Canvas, focused): the next newer diagram.
     PrevDiagram,
-    /// → (Diagrams, focused): the next older diagram.
+    /// → (Canvas, focused): the next older diagram.
     NextDiagram,
-    /// ↑ (Diagrams, focused): scrolls the diagram up a row.
+    /// ↑ (Canvas, focused): scrolls the diagram up a row.
     ScrollUp,
-    /// ↓ (Diagrams, focused): scrolls the diagram down a row.
+    /// ↓ (Canvas, focused): scrolls the diagram down a row.
     ScrollDown,
-    /// Shift+← or h (Diagrams, focused): scrolls the diagram left.
+    /// Shift+← or h (Canvas, focused): scrolls the diagram left.
     ScrollLeft,
-    /// Shift+→ or l (Diagrams, focused): scrolls the diagram right.
+    /// Shift+→ or l (Canvas, focused): scrolls the diagram right.
     ScrollRight,
-    /// Page Up (Diagrams, focused): scrolls the diagram up a page.
+    /// Page Up (Canvas, focused): scrolls the diagram up a page.
     PageUp,
-    /// Page Down (Diagrams, focused): scrolls the diagram down a page.
+    /// Page Down (Canvas, focused): scrolls the diagram down a page.
     PageDown,
     /// Ctrl+X: stop the agent while it drives the browser, resume it while it is paused.
     StopBrowser,
@@ -347,7 +347,7 @@ pub enum PanelAction {
     /// o (Agents tab): open the selected run's transcript in the main area, as one of its tabs (Enter does too). The view
     /// takes it.
     OpenRun,
-    /// o or Enter (Diagrams tab): the shown image in the system viewer. The view takes it; a diagram ignores it.
+    /// o or Enter (Canvas tab): the shown image in the system viewer. The view takes it; a diagram ignores it.
     OpenImage,
 }
 
@@ -365,7 +365,7 @@ pub struct PanelRow {
 }
 
 /// The panel keys. They win over [`TABLE`] in their context: while the panel is focused Esc gives the keys back (it
-/// does not abort the run), and in the Diagrams tab Page Up and Page Down scroll the diagram (the transcript's wait).
+/// does not abort the run), and in the Canvas tab Page Up and Page Down scroll the diagram (the transcript's wait).
 /// `/hotkeys` lists them after [`TABLE`].
 pub const PANEL: &[PanelRow] = &[
     PanelRow {
@@ -380,7 +380,7 @@ pub const PANEL: &[PanelRow] = &[
         keys: &[
             "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
         ],
-        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Todo, Jobs, Board: alt+4 Git, alt+5 Todo, alt+6 Jobs; alt+8 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
+        description: "Show side panel view 1 to 9 (Agents, Canvas, Files, Git, Todo, Jobs, Board: alt+4 Git, alt+5 Todo, alt+6 Jobs; alt+8 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
     },
     PanelRow {
         action: PanelAction::Narrow,
@@ -404,49 +404,49 @@ pub const PANEL: &[PanelRow] = &[
         action: PanelAction::PrevDiagram,
         context: PanelContext::Diagrams,
         keys: &["left"],
-        description: "Diagrams: the next newer diagram (wraps)",
+        description: "Canvas: the next newer diagram (wraps)",
     },
     PanelRow {
         action: PanelAction::NextDiagram,
         context: PanelContext::Diagrams,
         keys: &["right"],
-        description: "Diagrams: the next older diagram (wraps)",
+        description: "Canvas: the next older diagram (wraps)",
     },
     PanelRow {
         action: PanelAction::ScrollUp,
         context: PanelContext::Diagrams,
         keys: &["up"],
-        description: "Diagrams: scroll up one row",
+        description: "Canvas: scroll up one row",
     },
     PanelRow {
         action: PanelAction::ScrollDown,
         context: PanelContext::Diagrams,
         keys: &["down"],
-        description: "Diagrams: scroll down one row",
+        description: "Canvas: scroll down one row",
     },
     PanelRow {
         action: PanelAction::ScrollLeft,
         context: PanelContext::Diagrams,
         keys: &["shift+left", "h"],
-        description: "Diagrams: scroll left 4 columns (a wide diagram)",
+        description: "Canvas: scroll left 4 columns (a wide diagram)",
     },
     PanelRow {
         action: PanelAction::ScrollRight,
         context: PanelContext::Diagrams,
         keys: &["shift+right", "l"],
-        description: "Diagrams: scroll right 4 columns (a wide diagram)",
+        description: "Canvas: scroll right 4 columns (a wide diagram)",
     },
     PanelRow {
         action: PanelAction::PageUp,
         context: PanelContext::Diagrams,
         keys: &["pageUp"],
-        description: "Diagrams: scroll up a page",
+        description: "Canvas: scroll up a page",
     },
     PanelRow {
         action: PanelAction::PageDown,
         context: PanelContext::Diagrams,
         keys: &["pageDown"],
-        description: "Diagrams: scroll down a page",
+        description: "Canvas: scroll down a page",
     },
     PanelRow {
         action: PanelAction::StopBrowser,
@@ -476,7 +476,7 @@ pub const PANEL: &[PanelRow] = &[
         action: PanelAction::OpenImage,
         context: PanelContext::Diagrams,
         keys: &["o", "enter"],
-        description: "Diagrams: the shown image in the system viewer (a diagram ignores it)",
+        description: "Canvas: the shown image in the system viewer (a diagram ignores it)",
     },
     PanelRow {
         action: PanelAction::Move,
@@ -937,7 +937,7 @@ mod tests {
         assert!(!Action::ToggleEditView.is_view());
     }
 
-    /// The tab order is Agents, Diagrams, Files, Git, Todo, Jobs: Git is alt+4, Todo alt+5, Jobs alt+6.
+    /// The tab order is Agents, Canvas, Files, Git, Todo, Jobs: Git is alt+4, Todo alt+5, Jobs alt+6.
     #[test]
     fn the_tab_order_text_names_git_before_todo_before_jobs() {
         let row = PANEL

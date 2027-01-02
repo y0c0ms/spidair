@@ -739,6 +739,95 @@ async fn cache_replay_a_level_change_on_a_mid_convo_model_moves_only_the_markers
     );
 }
 
+/// A request's messages as the cache reads them: without the cache breakpoints, a lone text block as its text.
+fn cached_messages(body: &Value) -> Vec<Value> {
+    let mut messages = body["messages"].as_array().expect("messages").clone();
+    for message in &mut messages {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            for block in blocks.iter_mut() {
+                block.as_object_mut().expect("block").remove("cache_control");
+            }
+            if let [block] = blocks.as_slice()
+                && block["type"] == "text"
+            {
+                message["content"] = block["text"].clone();
+            }
+        }
+    }
+    messages
+}
+
+/// A session imported from another client has replies without a recorded level. Its first request sends them without an
+/// effort marker, so no later request puts one before them, in the same process or after a resume (issue #53: the second
+/// request wrote the whole conversation again).
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_an_imported_session_gets_no_marker_before_content_already_sent() {
+    let mut replay = Replay::start().await;
+    let mut model = replay.agent.config().model;
+    model.reasoning = true;
+    model.compat = Some(json!({
+        "supportsMidConvoEffort": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolChanges": true,
+    }));
+    replay.agent.set_model(model);
+    let imported = |content: Value| -> Message {
+        serde_json::from_value(json!({
+            "role": "assistant", "content": content, "api": "anthropic-messages", "provider": "anthropic",
+            "model": MODEL, "usage": spidair_types::Usage::default(), "stopReason": "stop", "timestamp": 0,
+        }))
+        .expect("an imported reply")
+    };
+    let result = serde_json::from_value(json!({
+        "role": "toolResult", "toolCallId": "toolu_old", "toolName": "echo",
+        "content": [{"type": "text", "text": "a"}], "isError": false, "timestamp": 0,
+    }))
+    .expect("an imported tool result");
+    replay.agent.replace_messages(vec![
+        user("an earlier question"),
+        imported(json!([{"type": "toolCall", "id": "toolu_old", "name": "echo", "arguments": {"text": "a"}}])),
+        result,
+        imported(json!([{"type": "text", "text": "an earlier answer"}])),
+    ]);
+    replay.agent.set_thinking(ThinkingLevel::High);
+    let mut seen = replay
+        .prompt("first request", user("hello"), vec![thinking(1, "hi")], false, 0)
+        .await;
+    seen = replay
+        .prompt("second request", user("and now?"), vec![thinking(2, "ok")], false, seen)
+        .await;
+    // A resume: a new agent over the stored messages.
+    let stored = serde_json::to_value(replay.agent.messages()).expect("stored");
+    let config = replay.agent.config();
+    replay.agent = Agent::new(config);
+    replay
+        .agent
+        .replace_messages(serde_json::from_value(stored).expect("loaded"));
+    replay
+        .prompt(
+            "after a resume",
+            user("still here?"),
+            vec![thinking(3, "yes")],
+            false,
+            seen,
+        )
+        .await;
+    let bodies = replay.mock.requests();
+    assert_eq!(bodies.len(), 3);
+    for (k, pair) in bodies.windows(2).enumerate() {
+        let (earlier, later) = (cached_messages(&pair[0]), cached_messages(&pair[1]));
+        assert_eq!(
+            later[..earlier.len()],
+            earlier[..],
+            "request {} starts with all of request {}",
+            k + 2,
+            k + 1
+        );
+    }
+    let violations = replay.mock.cache_violations();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
 // ---- voice mode (design 19.4; spec VM-06, VM-100, VM-106). Each scenario is one process against the scripted mock. ----
 
 /// One voice-session prompt: a text answer, no bust expected (every voice step is an append or nothing).

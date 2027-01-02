@@ -154,6 +154,7 @@ mod update_cmd;
 mod usage_limit_pty;
 mod usage_pty;
 mod verify_mutants;
+mod voice_approve_pty;
 mod web_tools;
 mod welcome_recent;
 mod windows_conpty;

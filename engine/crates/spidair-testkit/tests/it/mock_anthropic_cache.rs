@@ -179,3 +179,63 @@ async fn an_announced_bust_excuses_only_the_next_request() {
     std::fs::remove_file(&log).unwrap();
     assert!(failure_of_drop(mock).unwrap().contains("2 violation(s)"));
 }
+
+/// Appends to `log` the engine's line for a move back that kept `kept` wire messages.
+fn log_move_back(log: &std::path::Path, kept: usize) {
+    let mut file = std::fs::File::options().create(true).append(true).open(log).unwrap();
+    writeln!(
+        file,
+        "spidair: cache: moved back to {kept} kept wire messages; the cached prefix stays"
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_logged_move_back_excuses_a_shorter_history_but_not_changed_settings() {
+    let log = std::env::temp_dir().join(format!("spidair-testkit-moved-back-{}.log", std::process::id()));
+    log_move_back(&log, 1); // before the mock looks: about nothing it sees
+    let mock = mock().await;
+    let base = mock.base_url();
+    mock.accept_announced_busts(log.clone());
+    assert!(answered(&send(&base, &request("s", &["a", "b"], true)).await));
+    assert!(
+        !answered(&send(&base, &request("s", &["a"], true)).await),
+        "a history cut short with no move back in the log"
+    );
+    log_move_back(&log, 1);
+    assert!(
+        answered(&send(&base, &request("s", &["a", "c"], true)).await),
+        "moved back and prompted again"
+    );
+    log_move_back(&log, 1);
+    assert!(
+        !answered(&send(&base, &request("other", &["a"], true)).await),
+        "a move back keeps the system prompt"
+    );
+    std::fs::remove_file(&log).unwrap();
+    assert!(failure_of_drop(mock).unwrap().contains("2 violation(s)"));
+}
+
+#[tokio::test]
+async fn a_rewritten_kept_message_after_a_move_back_still_fails() {
+    let log = std::env::temp_dir().join(format!("spidair-testkit-rewritten-{}.log", std::process::id()));
+    let mock = mock().await;
+    let base = mock.base_url();
+    mock.accept_announced_busts(log.clone());
+    assert!(answered(&send(&base, &request("s", &["a", "b", "c"], true)).await));
+    log_move_back(&log, 2);
+    assert!(
+        !answered(&send(&base, &request("s", &["rewritten", "b", "d"], true)).await),
+        "the first kept message changed"
+    );
+    assert!(answered(
+        &send(&base, &request("s", &["rewritten", "b", "d"], true)).await
+    ));
+    log_move_back(&log, 2);
+    assert!(
+        !answered(&send(&base, &request("s", &["rewritten"], true)).await),
+        "a kept message is gone"
+    );
+    std::fs::remove_file(&log).unwrap();
+    assert!(failure_of_drop(mock).unwrap().contains("2 violation(s)"));
+}

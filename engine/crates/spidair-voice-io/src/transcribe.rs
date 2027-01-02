@@ -186,6 +186,8 @@ struct Open {
     previews: bool,
     /// What was asked for in the pause under way.
     early: Option<Early>,
+    /// The utterance's id: the number its start opened it with (`epoch`), given on the wire.
+    utt: u64,
     /// A reply sounded during it.
     over_reply: bool,
     /// It began over a reply: the samples of voice since then while nothing of the reply sounded.
@@ -236,6 +238,8 @@ struct Heard {
     voiced_ms: u64,
     alone_ms: Option<u64>,
     faint: bool,
+    /// The utterance it is the words of.
+    utt: Option<u64>,
 }
 
 /// A recording sent for its final and not answered with a text yet.
@@ -245,15 +249,18 @@ struct Sent {
     voiced_ms: u64,
     alone_ms: Option<u64>,
     faint: bool,
+    /// The utterance it is the words of: the one its start opened, so a recording sent again keeps it.
+    utt: u64,
     /// How often it was refused.
     refused: u32,
 }
 
-/// The event of an utterance that has no final.
-fn not_words(detail: &str) -> Event {
+/// The event of an utterance that has no final. `utt` is the utterance's id (see [`Event::Notice`]).
+fn not_words(detail: &str, utt: Option<u64>) -> Event {
     Event::Notice {
         kind: "not_words".into(),
         detail: detail.into(),
+        utt,
     }
 }
 
@@ -297,6 +304,7 @@ pub(crate) struct Turn {
     /// When the service was last asked for something.
     asked: Option<Instant>,
     /// The number of the utterance `start` opened last: a partial carries it, so a partial of an earlier utterance is dropped.
+    /// It is the utterance's id on the wire too (`utt`).
     epoch: u64,
 }
 
@@ -491,8 +499,14 @@ impl Turn {
         }
     }
 
-    /// An utterance starts at `onset`; `now` is the end of the current frame. Its audio starts with the pre-roll.
-    pub(crate) fn start(&mut self, onset: u64, now: u64) {
+    /// The id of the open utterance, if one is open.
+    pub(crate) fn open_utt(&self) -> Option<u64> {
+        self.open.as_ref().map(|open| open.utt)
+    }
+
+    /// An utterance starts at `onset`; `now` is the end of the current frame. Its audio starts with the pre-roll. Returns
+    /// its id.
+    pub(crate) fn start(&mut self, onset: u64, now: u64) -> u64 {
         self.epoch += 1;
         let samples = usize::try_from(now.saturating_sub(onset) + LEAD_IN).unwrap_or(usize::MAX);
         let take = samples.min(self.tail.len());
@@ -505,10 +519,12 @@ impl Turn {
             next_partial: onset + PARTIAL_EVERY,
             previews: true,
             early: None,
+            utt: self.epoch,
             alone: (!self.alone).then_some(0),
             loudness: self.run,
         });
         self.wake(Instant::now());
+        self.epoch
     }
 
     /// An utterance ended with `voiced_ms` of voice: one final goes out when it has at least 500 ms (VM-12), or as much as
@@ -521,7 +537,7 @@ impl Turn {
             return Vec::new();
         }
         if !(sent_to_stt(voiced_ms) || answers && answer_sent_to_stt(voiced_ms)) {
-            return vec![not_words("too short for words")];
+            return vec![not_words("too short for words", Some(open.utt))];
         }
         let faint = self.is_faint(&open);
         let seq = self.next_seq;
@@ -531,6 +547,7 @@ impl Turn {
             voiced_ms,
             alone_ms: open.alone.map(|samples| samples * 1000 / u64::from(RATE)),
             faint,
+            utt: open.utt,
             refused: 0,
         };
         self.sent.insert(seq, recording);
@@ -634,6 +651,7 @@ impl Turn {
                 (Ok(a), Ok(b)) if !a.is_empty() && a == b => vec![Event::Notice {
                     kind: "vocab_prompt_inert".into(),
                     detail: INERT_DETAIL.into(),
+                    utt: None,
                 }],
                 _ => Vec::new(),
             },
@@ -652,6 +670,7 @@ impl Turn {
                 voiced_ms: None,
                 alone_ms: None,
                 faint: false,
+                utt: None,
             }]
         }
     }
@@ -665,6 +684,7 @@ impl Turn {
                 voiced_ms,
                 alone_ms,
                 faint,
+                utt,
             }) = entry
             {
                 events.push(Event::Transcript {
@@ -673,6 +693,7 @@ impl Turn {
                     voiced_ms: Some(voiced_ms),
                     alone_ms,
                     faint,
+                    utt,
                 });
             }
             self.next_emit += 1;
@@ -682,11 +703,11 @@ impl Turn {
 
     /// The service took the recording `seq`: its text is shown, or that it held no words is said.
     fn answered(&mut self, seq: u64, voiced_ms: u64, Words { text, others }: Words) -> Vec<Event> {
+        let (utt, alone_ms, faint) = self
+            .sent
+            .get(&seq)
+            .map_or((None, None, false), |sent| (Some(sent.utt), sent.alone_ms, sent.faint));
         if !text.is_empty() && keep_transcript(&text, voiced_ms) {
-            let (alone_ms, faint) = self
-                .sent
-                .get(&seq)
-                .map_or((None, false), |sent| (sent.alone_ms, sent.faint));
             return self.settle(
                 seq,
                 Some(Heard {
@@ -694,6 +715,7 @@ impl Turn {
                     voiced_ms,
                     alone_ms,
                     faint,
+                    utt,
                 }),
             );
         }
@@ -702,9 +724,10 @@ impl Turn {
             Event::Notice {
                 kind: "other_audio".into(),
                 detail: "another program played it".into(),
+                utt,
             }
         } else {
-            not_words("the recogniser found no words")
+            not_words("the recogniser found no words", utt)
         });
         events
     }
@@ -717,6 +740,7 @@ impl Turn {
             vec![Event::Notice {
                 kind: "stt_up".into(),
                 detail: "the speech service answers again".into(),
+                utt: None,
             }]
         } else {
             Vec::new()
@@ -1039,6 +1063,104 @@ mod tests {
         };
         assert_eq!(done(0, ""), ["other_audio"]);
         assert_eq!(done(1, "Stop the build."), ["Stop the build."]);
+    }
+
+    /// The utterance id each notice and final of `events` names (None for the rest).
+    fn ids(events: &[Event]) -> Vec<Option<u64>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Notice { kind, utt, .. } if kind != "stt_up" => Some(*utt),
+                Event::Transcript { kind, utt, .. } if kind == "final" => Some(*utt),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// F1: a notice names the utterance it is about, at once, and so does its final, which comes after the utterances
+    /// that follow it: the host matches by these ids and by nothing else.
+    #[test]
+    fn an_early_notice_and_a_late_final_name_their_own_utterance() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        assert_eq!(
+            ids(&turn.end(100, false)),
+            [Some(1)],
+            "a cough is said with its id, at once"
+        );
+        turn.start(2000, 2000);
+        assert!(turn.end(1000, false).is_empty(), "its final is asked for");
+        turn.start(4000, 4000);
+        assert_eq!(turn.end(1000, false), Vec::new());
+        // the later final comes first and waits for the earlier one; the finals come in order
+        assert_eq!(
+            ids(&turn.done(Done::Final {
+                seq: 1,
+                voiced_ms: 1000,
+                result: Ok("second".into())
+            })),
+            []
+        );
+        let finals = turn.done(Done::Final {
+            seq: 0,
+            voiced_ms: 1000,
+            result: Ok("first".into()),
+        });
+        assert_eq!(ids(&finals), [Some(2), Some(3)], "{finals:?}");
+    }
+
+    /// The end of speech names the utterance that is open: the one its start opened.
+    #[test]
+    fn the_open_utterance_is_the_one_that_started_until_it_ends() {
+        let mut turn = with_service();
+        assert_eq!(turn.open_utt(), None);
+        for onset in [0, 2000] {
+            let utt = turn.start(onset, onset);
+            assert_eq!(turn.open_utt(), Some(utt));
+            turn.end(100, false);
+            assert_eq!(turn.open_utt(), None);
+        }
+    }
+
+    /// F1: a recording the service refused and took later keeps the id of its own start, though another utterance
+    /// began meanwhile; so does an utterance whose words were asked for in its pause.
+    #[test]
+    fn a_recording_sent_again_and_a_pause_keep_their_own_id() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        turn.end(1000, false);
+        turn.start(2000, 2000);
+        let refused = turn.done(Done::Final {
+            seq: 0,
+            voiced_ms: 1000,
+            result: Err(ClientError::Timeout),
+        });
+        assert_eq!(shown(&refused), ["error stt_down"]);
+        let taken = turn.done(Done::Final {
+            seq: 0,
+            voiced_ms: 1000,
+            result: Ok("the first".into()),
+        });
+        assert_eq!(ids(&taken), [Some(1)], "the id of its start, not of the open utterance");
+        turn.end(1000, false);
+        let second = turn.done(Done::Final {
+            seq: 1,
+            voiced_ms: 1000,
+            result: Ok("second".into()),
+        });
+        assert_eq!(ids(&second), [Some(2)]);
+        turn.start(4000, 4000);
+        turn.pause();
+        turn.done(Done::Early {
+            pause: 1,
+            result: Ok("the third".into()),
+        });
+        let finals = turn.end(1000, false);
+        assert_eq!(
+            ids(&finals),
+            [Some(3)],
+            "the pause's words carry the id of their utterance"
+        );
     }
 
     /// A speech service that is asked nothing: its port is closed, and the answers are fed by hand.

@@ -53,7 +53,8 @@ fn install(target: &str, finish: bool) -> Result<ExitCode, String> {
         .ok_or("the directory name is not UTF-8")?
         .to_string();
     let meta = package_meta(&src, &id)?;
-    let manifest = manifest_toml(&id, &meta);
+    let requires = source_requires(&src)?;
+    let manifest = with_requires(manifest_toml(&id, &meta), &requires);
     Manifest::parse(&manifest, "extension.toml").map_err(|e| {
         format!("cannot use {id} as an extension id: {e}; rename the directory (kebab-case: a-z, 0-9, single dashes)")
     })?;
@@ -76,6 +77,9 @@ fn install(target: &str, finish: bool) -> Result<ExitCode, String> {
     write_file(&out.join("extension.toml"), &manifest)?;
     let summary = summary(&out)?;
     println!("installed {id} into {}", out.display());
+    if let Some(note) = requires_note(&id, &requires) {
+        println!("{note}");
+    }
     print_summary(&summary);
     if finish {
         println!("{}", finish_prompt(&id, &src, &out, summary.lines));
@@ -89,6 +93,35 @@ fn install(target: &str, finish: bool) -> Result<ExitCode, String> {
         println!("  2. spidair ext build   (builds the binary and copies it next to spidair as spidair-ext)");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The manifest with the source's `requires` added, when it has some.
+fn with_requires(manifest: String, requires: &[String]) -> String {
+    if requires.is_empty() {
+        return manifest;
+    }
+    format!("{manifest}requires = {}\n", Value::from(requires.to_vec()))
+}
+
+/// What install says about the `requires` it keeps, or nothing when there are none.
+fn requires_note(id: &str, requires: &[String]) -> Option<String> {
+    (!requires.is_empty()).then(|| {
+        format!(
+            "{id} needs {}: it stays off while one of them is off or missing (`spidair ext list` says which)",
+            requires.join(", ")
+        )
+    })
+}
+
+/// The `requires` of the source directory's own `extension.toml`, when it has one: the converter writes a new
+/// manifest, which keeps them.
+fn source_requires(dir: &Path) -> Result<Vec<String>, String> {
+    let path = dir.join("extension.toml");
+    match fs::read_to_string(&path) {
+        Ok(text) => Manifest::parse(&text, &path.display().to_string()).map(|m| m.requires),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 /// True for a directory or file path; false for an npm package name (`name`, or `@scope/name`).
@@ -261,6 +294,46 @@ fn write_file(path: &Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_source_manifests_requires_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(source_requires(dir.path()).unwrap(), Vec::<String>::new());
+        let manifest = manifest_toml("a", &package_meta(dir.path(), "a").unwrap());
+        fs::write(
+            dir.path().join("extension.toml"),
+            format!("{manifest}requires = [\"voice\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(source_requires(dir.path()).unwrap(), ["voice"]);
+    }
+
+    #[test]
+    fn a_source_manifest_that_cannot_be_read_is_an_error_not_no_requires() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("extension.toml")).unwrap();
+        assert!(source_requires(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_requires_are_written_into_the_manifest_and_named_once() {
+        let base =
+            "id = \"a\"\nname = \"n\"\nversion = \"1.0.0\"\napi = \"^1\"\ndefault_on = false\ndescription = \"d\"\n";
+        assert_eq!(with_requires(base.to_owned(), &[]), base);
+        let requires = ["voice".to_owned(), "tts".to_owned()];
+        let text = with_requires(base.to_owned(), &requires);
+        assert_eq!(
+            Manifest::parse(&text, "extension.toml").unwrap().requires,
+            ["voice", "tts"]
+        );
+        assert_eq!(requires_note("a", &[]), None);
+        assert_eq!(
+            requires_note("a", &requires).as_deref(),
+            Some(
+                "a needs voice, tts: it stays off while one of them is off or missing (`spidair ext list` says which)"
+            )
+        );
+    }
 
     #[test]
     fn a_path_is_not_an_npm_name() {

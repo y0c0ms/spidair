@@ -554,6 +554,38 @@ fn the_task_list_and_a_tick_reach_the_extension() {
     );
 }
 
+/// Records the settings it is handed.
+struct Settings(Arc<Mutex<Vec<Value>>>);
+
+impl Extension for Settings {
+    fn name(&self) -> &'static str {
+        "settings.probe"
+    }
+
+    fn handles(&self, _name: EventName) -> bool {
+        false
+    }
+
+    fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+        Value::Null
+    }
+
+    fn set_settings(&mut self, settings: &Value) {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push(settings.clone());
+        }
+    }
+}
+
+#[test]
+fn set_settings_reaches_every_extension() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = Registry::new();
+    registry.register(Box::new(Settings(Arc::clone(&seen))));
+    registry.set_settings(&json!({"n": 1}));
+    assert_eq!(*seen.lock().unwrap(), [json!({"n": 1})]);
+}
+
 #[test]
 fn the_state_of_a_hand_over_goes_out_by_name_and_comes_back_to_it() {
     // spec: registry.rs Extension::carried_state / restore_carried (the engine restart carries extension state)

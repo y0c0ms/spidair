@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use spidair_mcp::auth::{AUTH_DIR, Login, TokenStore};
 use spidair_mcp::config::{McpConfig, ServerSpec};
 use spidair_types::{CancelToken, Preempt, ToolUpdates, log_line};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::args::McpCommand;
 use crate::mcp_refresh;
@@ -26,6 +27,11 @@ use spidair::mcp_tools::MCP_FILE;
 
 /// How long the operator has to finish the login in the browser.
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How long one connection has to send its request line. Browsers open spare connections and send nothing on them.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest request line read: a redirect with a long code and state is well below it.
+const MAX_REQUEST_LINE: u64 = 8192;
 
 /// What the operator's Esc (the turn's cancel) or a queued message ended the sign-in with.
 const CANCELLED_BY_OPERATOR: &str =
@@ -201,7 +207,6 @@ async fn await_redirect(server: &str, listener: &TcpListener, interrupt: &mut In
                 Err("no redirect within 2 minutes; run it again".to_owned())
             }
             Ok(query) => {
-                let query = query?;
                 log_line(&format!("mcp login {server}: callback received after {}ms", began.elapsed().as_millis()));
                 Ok(query)
             }
@@ -209,31 +214,49 @@ async fn await_redirect(server: &str, listener: &TcpListener, interrupt: &mut In
     }
 }
 
-/// Accepts connections until one asks for `/callback`, and returns its query string. Other requests get the 404 page,
-/// a redirect the authorization server refused the failure page (its query still goes to the login, which reports it).
-async fn wait_for_redirect(listener: &TcpListener) -> Result<String, String> {
+/// Accepts connections until one asks for `/callback`, and returns its query string. Each connection is answered by
+/// itself: one that sends nothing, breaks off or sends no text holds up and ends nothing.
+async fn wait_for_redirect(listener: &TcpListener) -> String {
+    let mut open = JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        BufReader::new(&mut stream)
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
-        let query = callback_query(&line);
-        let (status, page) = match query {
-            Some(query) => match refusal(query) {
-                Some(error) => ("200 OK", oauth_page::failure(&error)),
-                None => ("200 OK", oauth_page::success()),
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    open.spawn(answer(stream));
+                }
+                // The browser broke off before the accept, or no socket is free just now: the next one may be the redirect.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             },
-            None => ("404 Not Found", oauth_page::not_found()),
-        };
-        let reply = oauth_page::response(status, &page);
-        // The browser may already have gone; nothing to do about that.
-        let _ = stream.write_all(reply.as_bytes()).await;
-        if let Some(query) = query {
-            return Ok(query.to_owned());
+            Some(answered) = open.join_next() => {
+                if let Ok(Some(query)) = answered {
+                    return query;
+                }
+            }
         }
     }
+}
+
+/// Reads one request and answers it: the query string when it asked for `/callback`. Other requests get the 404 page, a
+/// redirect the authorization server refused the failure page (its query still goes to the login, which reports it).
+async fn answer(mut stream: TcpStream) -> Option<String> {
+    let mut line = String::new();
+    let mut request = BufReader::new((&mut stream).take(MAX_REQUEST_LINE));
+    tokio::time::timeout(REQUEST_TIMEOUT, request.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    let query = callback_query(&line);
+    let (status, page) = match query {
+        Some(query) => match refusal(query) {
+            Some(error) => ("200 OK", oauth_page::failure(&error)),
+            None => ("200 OK", oauth_page::success()),
+        },
+        None => ("404 Not Found", oauth_page::not_found()),
+    };
+    let reply = oauth_page::response(status, &page);
+    // The browser may already have gone; nothing to do about that.
+    let _ = stream.write_all(reply.as_bytes()).await;
+    query.map(str::to_owned)
 }
 
 /// The query string of an HTTP request line that targets `/callback`.
@@ -416,10 +439,49 @@ mod tests {
             "the spider is on it: {page}"
         );
         assert_eq!(
-            server.await.expect("joined").expect("the query"),
+            server.await.expect("joined"),
             "code=C1&state=S1",
             "the code and state are handed to the login as they came"
         );
+    }
+
+    /// A browser opens spare connections, a port scanner resets them: neither holds up the redirect nor ends the sign-in.
+    #[tokio::test]
+    async fn an_idle_a_reset_and_a_garbled_connection_do_not_hold_up_the_redirect() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { wait_for_redirect(&listener).await });
+        let idle = TcpStream::connect(addr).await.expect("connect");
+        let mut garbled = TcpStream::connect(addr).await.expect("connect");
+        garbled.write_all(b"GET /\xff HTTP/1.1\r\n").await.expect("write");
+        let mut endless = TcpStream::connect(addr).await.expect("connect");
+        endless.write_all(&[b'a'; 9 * 1024]).await.expect("write");
+        // Without a linger the close is a reset.
+        let mut reset = TcpStream::connect(addr).await.expect("connect");
+        reset.write_all(b"GET /half").await.expect("write");
+        reset.set_zero_linger().expect("linger");
+        drop(reset);
+        let callback = tokio::time::timeout(
+            Duration::from_secs(3),
+            exchange(addr, "GET /callback?code=C1&state=S1 HTTP/1.1"),
+        )
+        .await
+        .expect("answered while the idle connection is open");
+        assert_html_response(&callback, "200 OK");
+        assert_eq!(server.await.expect("joined"), "code=C1&state=S1");
+        drop(idle);
+    }
+
+    /// The connection of a browser that never sends its request is let go, so it does not stay open for the whole wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_sends_nothing_is_closed_after_five_seconds() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _idle = TcpStream::connect(addr).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        let began = tokio::time::Instant::now();
+        assert_eq!(super::answer(stream).await, None);
+        assert_eq!(began.elapsed().as_secs(), 5);
     }
 
     #[tokio::test]
@@ -445,7 +507,7 @@ mod tests {
             "{page}"
         );
         assert_eq!(
-            server.await.expect("joined").expect("the query"),
+            server.await.expect("joined"),
             "error=access_denied&error_description=%3Cb%3Eno%3C%2Fb%3E&state=S1",
             "a refusal is the login's to report, not the listener's"
         );

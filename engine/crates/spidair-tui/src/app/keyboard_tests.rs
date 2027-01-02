@@ -103,6 +103,7 @@ fn question() -> Dialog {
         detail: "text".to_owned(),
         offers_session: true,
         deny_focused: false,
+        rule: None,
     }))
 }
 

@@ -2,10 +2,11 @@
 
 use super::talk::{Manners, Talk};
 use super::*;
+use std::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A voice session whose helper takes every command and says nothing; what it shows comes out of the receiver.
-fn session() -> (Live, UnboundedReceiver<UiRequest>) {
+pub(super) fn session() -> (Live, UnboundedReceiver<UiRequest>) {
     struct Never;
     impl spidair_types::Provider for Never {
         fn stream(
@@ -54,6 +55,7 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         looked: Instant::now(),
         hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
         hold_id: None,
+        questions: approvals::Questions::new(0),
     };
     (live, shown)
 }
@@ -82,6 +84,7 @@ async fn the_notices_of_the_helper_reach_the_conversation() {
     let notice = |kind: &str, detail: &str| Event::Notice {
         kind: kind.into(),
         detail: detail.into(),
+        utt: None,
     };
     assert_eq!(live.talk.told(), (false, 0));
     live.apply(notice("output", "Desk: speakers, echo canceller on"));
@@ -121,6 +124,7 @@ async fn a_refused_recording_is_said_as_not_hearing_until_the_service_or_the_mic
         t_ms: 3000,
         voiced_ms: 2000,
         audio_ms: 2500,
+        utt: None,
     });
     shown(&mut ui);
     assert!(!live.apply(fault("stt_down")));
@@ -132,6 +136,7 @@ async fn a_refused_recording_is_said_as_not_hearing_until_the_service_or_the_mic
         let back = Event::Notice {
             kind: kind.into(),
             detail: String::new(),
+            utt: None,
         };
         assert!(!live.apply(back));
         assert_eq!(shown(&mut ui), [SpeechEvent::Recovered], "{kind}");
@@ -160,6 +165,7 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
         t_ms: 5000,
         voiced_ms: 150,
         audio_ms: 160,
+        utt: None,
     });
     assert_eq!(shown(&mut ui), [SpeechEvent::NotWords], "the cough");
     let transcript = |kind: &str, text: &str, voiced_ms| Event::Transcript {
@@ -168,6 +174,7 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
         voiced_ms,
         alone_ms: None,
         faint: false,
+        utt: None,
     };
     live.apply(transcript("final", "Run the tests again.", Some(3000)));
     let heard = SpeechEvent::Heard("Run the tests again.".into());
@@ -185,6 +192,7 @@ async fn a_final_is_judged_by_the_length_that_comes_with_it() {
     live.apply(Event::Notice {
         kind: "not_words".into(),
         detail: String::new(),
+        utt: None,
     });
     assert_eq!(shown(&mut ui), [SpeechEvent::NotWords]);
     live.close();
@@ -199,6 +207,7 @@ async fn the_panel_follows_the_start_and_the_end_of_a_run() {
         voiced_ms: Some(2000),
         alone_ms: None,
         faint: false,
+        utt: None,
     });
     shown(&mut ui);
     live.agent_event(&AgentEvent::AgentStart);
@@ -231,6 +240,7 @@ fn say(live: &mut Live, words: &str) {
         voiced_ms: Some(2000),
         alone_ms: None,
         faint: false,
+        utt: None,
     });
 }
 
@@ -472,9 +482,60 @@ async fn other_audio_is_said_and_never_sent() {
     live.apply(Event::Notice {
         kind: "other_audio".into(),
         detail: "another program played it".into(),
+        utt: None,
     });
     let told = shown(&mut ui);
     assert!(told.contains(&SpeechEvent::NotWords) && told.contains(&SpeechEvent::Notice(OTHER_AUDIO.to_owned())));
     assert!(sent.try_recv().is_err());
+    live.close();
+}
+
+/// What the helper reports is in `spidair.log`, and so is a final that is not taken because a question was asked.
+#[tokio::test]
+async fn the_events_of_the_helper_are_logged() {
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+    let (mut live, _ui) = session();
+    let notice = |kind: &str| Event::Notice {
+        kind: kind.into(),
+        detail: "why".into(),
+        utt: None,
+    };
+    live.apply(Event::Ready {
+        aec: "on".into(),
+        reference_state: "ok".into(),
+    });
+    live.apply(Event::SpeechStart { t_ms: 5, utt: None });
+    live.apply(Event::Error {
+        kind: "stt_down".into(),
+        detail: "refused".into(),
+    });
+    live.apply(notice("stt_fallback"));
+    live.apply(notice("half_duplex"));
+    live.ask_open(0);
+    live.ask_close(1, Instant::now());
+    live.apply(Event::Transcript {
+        kind: "final".into(),
+        text: "accept".into(),
+        voiced_ms: Some(700),
+        alone_ms: None,
+        faint: false,
+        utt: None,
+    });
+    let lines = LINES.lock().unwrap().clone();
+    for line in [
+        "voice: ready: aec on, reference ok",
+        "voice: speech start at 5 ms",
+        "voice: helper error: stt_down: refused",
+        "voice: stt fallback: why",
+        "voice: helper notice: half_duplex: why",
+        "voice: dropped final: no known start, during a question",
+    ] {
+        assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+    }
+    assert!(
+        !lines.iter().any(|l| l == "voice: helper notice: stt_fallback: why"),
+        "{lines:?}"
+    );
     live.close();
 }

@@ -16,13 +16,14 @@ fn vm67_the_built_in_view_names_are_the_side_bar_names() {
     assert_eq!(
         names,
         [
-            "Agents", "Diagrams", "Files", "Git", "Todo", "Jobs", "Board", "Settings", "Browser"
+            "Agents", "Canvas", "Files", "Git", "Todo", "Jobs", "Board", "Settings", "Browser"
         ],
         "Board replaced the Inbox tab"
     );
     let mut app = App::new(Theme::default()).with_panel_settings(PanelSettings::default().with_browser_tab(true));
     let mut shown = 0;
-    for view in app.side.views_mut() {
+    // A hosted view has no tab of its own.
+    for view in app.side.views_mut().filter(|view| view.host().is_none()) {
         assert_eq!(view.title(), display_name(view.id()), "the {} tab's title", view.id());
         shown += 1;
     }
@@ -39,9 +40,7 @@ fn vm67_a_name_resolves_to_its_view_id_case_free() {
 #[test]
 fn vm67_an_unknown_name_gives_the_list_of_names() {
     let message = resolve_view("calendar", &DEFAULT_IDS).unwrap_err();
-    for name in [
-        "Agents", "Diagrams", "Files", "Git", "Todo", "Jobs", "Board", "Settings",
-    ] {
+    for name in ["Agents", "Canvas", "Files", "Git", "Todo", "Jobs", "Board", "Settings"] {
         assert!(message.contains(name), "{message}");
     }
     assert!(
@@ -54,6 +53,21 @@ fn vm67_an_unknown_name_gives_the_list_of_names() {
 fn the_reminders_and_the_old_notes_name_open_the_todo_tab() {
     assert_eq!(resolve_view("reminders", &DEFAULT_IDS), Ok("todo"));
     assert_eq!(resolve_view("Notes", &DEFAULT_IDS), Ok("todo"));
+}
+
+/// The tab was called Diagrams until 30 Dec 2026: the `open_view` description of a running session and the operator's habit
+/// still say it, and a saved layout holds its id.
+#[test]
+fn the_old_diagrams_name_opens_the_canvas_tab_by_name_and_from_a_saved_layout() {
+    for name in ["Canvas", "canvas", "Diagrams", "the diagrams"] {
+        assert_eq!(resolve_view(name, &DEFAULT_IDS), Ok("diagrams"), "{name}");
+        let mut app = App::new(Theme::default());
+        assert_eq!(app.open_view_named(name), "Opened Canvas.", "{name}");
+        assert_eq!(app.side().current_id(), Some("diagrams"), "{name}");
+    }
+    let saved = App::new(Theme::default()).with_side_layout(false, Some("diagrams".into()), Box::new(|_, _| {}));
+    assert_eq!(saved.side().current_id(), Some("diagrams"));
+    assert_eq!(display_name("diagrams"), "Canvas");
 }
 
 #[test]
@@ -164,4 +178,38 @@ fn a_view_the_operator_asked_for_by_voice_shows_in_a_narrow_window() {
         term.draw(|frame| app.draw(frame)).expect("draw");
         assert_eq!(app.side.takes_over(), shown, "by_operator {by_operator}");
     }
+}
+
+/// The model's `open_view` while the operator types in a field of the column: the field stays in front with its keys, and the
+/// view gets the dot. Over a list that has the keys the view shows, and the keys go to the prompt: they were not meant for it.
+#[test]
+fn the_models_open_view_never_hands_the_operators_keys_to_another_view() {
+    let ask = |app: &mut App, name: &str| {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let request = crate::app::UiRequest::OpenView {
+            name: name.into(),
+            by_operator: false,
+            reply,
+        };
+        app.handle_ui(request, std::time::Instant::now());
+        answer.try_recv().expect("answered")
+    };
+    let mut app = App::new(Theme::default());
+    app.select_view("files");
+    app.side.set_focused(true);
+    assert_eq!(ask(&mut app, "git"), "Opened Git.");
+    assert!(!app.side.focused(), "the prompt has the keys");
+
+    app.select_view("files");
+    app.side.set_focused(true);
+    app.side
+        .handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('/')));
+    assert!(app.side.modal(), "the search field has the keys");
+    let answer = ask(&mut app, "canvas");
+    assert!(
+        answer.starts_with("Canvas is not in front: the operator types in the Files tab"),
+        "{answer}"
+    );
+    assert_eq!(app.side.current_id(), Some("files"));
+    assert!(app.side.modal() && app.side.is_unseen("diagrams"));
 }

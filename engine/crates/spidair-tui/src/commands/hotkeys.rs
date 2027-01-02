@@ -59,7 +59,7 @@ fn listing() -> String {
         let scope = match row.context {
             PanelContext::Column => "side panel shown",
             PanelContext::Focused => "side panel focused",
-            PanelContext::Diagrams => "Diagrams tab focused",
+            PanelContext::Diagrams => "Canvas tab focused",
             PanelContext::Git => "Git tab focused",
             PanelContext::Todo => "Todo tab focused",
             PanelContext::Browser => "browser tab shown",

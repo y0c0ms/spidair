@@ -408,7 +408,15 @@ impl Chrome {
         true
     }
 
-    fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, gap: Line<'static>, body: Vec<Line<'static>>) {
+    /// Paints the chrome around `body` and returns the row (from the top of `area`) of the body's first line.
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &Theme,
+        gap: Line<'static>,
+        body: Vec<Line<'static>>,
+    ) -> u16 {
         let rule = Line::styled("─".repeat(usize::from(area.width)), theme.fg(Token::Border));
         let style = theme.fg(Token::Accent).add_modifier(Modifier::BOLD);
         let mut title: Vec<Line<'static>> = self
@@ -455,6 +463,7 @@ impl Chrome {
         lines.extend(body);
         lines.extend([Line::default(), self.hint_line(theme), Line::default(), rule]);
         paint(area, buf, &lines, &flush);
+        self.cut_body_row
     }
 
     fn hint_line(&self, theme: &Theme) -> Line<'static> {
@@ -552,6 +561,7 @@ mod tests {
                 detail: "a.rs:\n@@ -1 +1 @@\n-old\n+new".into(),
                 offers_session: false,
                 deny_focused: false,
+                rule: None,
             });
             let area = Rect::new(0, 0, 40, dialog.height(40));
             let mut buf = Buffer::empty(area);

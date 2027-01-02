@@ -211,6 +211,12 @@ impl Extension for PortedExt {
         "loop-guard"
     }
 
+    fn set_settings(&mut self, settings: &Value) {
+        if let Some(saved) = settings.as_object() {
+            self.cfg = read_config(saved);
+        }
+    }
+
     fn handles(&self, name: EventName) -> bool {
         self.cfg.enabled
             && matches!(
@@ -273,6 +279,17 @@ mod tests {
         let on = with(true);
         assert!(on.handles(EventName::ToolCall));
         assert_eq!((on.cfg.block_at, on.cfg.stop_at), (3, 9));
+    }
+
+    /// Settings handed over mid-session replace the ones the guard runs with.
+    #[test]
+    fn handed_over_settings_replace_the_running_ones() {
+        let mut ext = ext();
+        ext.set_settings(&json!({"enabled": false}));
+        assert!(!ext.handles(EventName::ToolCall));
+        ext.set_settings(&json!({"enabled": true, "blockAt": 3, "stopAt": 9}));
+        assert!(ext.handles(EventName::ToolCall));
+        assert_eq!((ext.cfg.block_at, ext.cfg.stop_at), (3, 9));
     }
 
     /// Dispatches one event and returns (answer, effects).

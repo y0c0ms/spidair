@@ -1,6 +1,8 @@
 //! The closed sets and their judgement (design 10.2, 10.3; VM-73 to VM-76, VM-80, VM-81, VM-104; F18).
 
-use spidair_voice::answer::{Ask, Destructive, Pick, Route, Verdict, judge, route_outside_question, say_line, set_for};
+use spidair_voice::answer::{
+    Ask, Pick, Route, Verdict, ask_for_rule, judge, route_outside_question, say_line, set_for,
+};
 
 fn judged(ask: Ask, text: &str) -> Verdict {
     judge(&set_for(ask), text)
@@ -13,10 +15,19 @@ fn is_reask(verdict: &Verdict) -> bool {
 #[test]
 fn vm73_nondestructive_closed_sets() {
     let approval = Ask::Approval { session: false };
-    for yes in ["yes", "Yes.", "allow", "allow once"] {
+    for yes in ["accept", "Accept.", "yes", "Yes.", "allow", "allow once"] {
         assert_eq!(judged(approval, yes), Verdict::Allow(Pick::Once), "{yes}");
     }
-    for no in ["no", "deny", "don't", "Stop.", "cancel", "cancel that"] {
+    for no in [
+        "reject",
+        "no",
+        "deny",
+        "don't",
+        "dont",
+        "Stop.",
+        "cancel",
+        "cancel that",
+    ] {
         assert_eq!(judged(approval, no), Verdict::Deny, "{no}");
     }
     // "allow for this session" only where the screen offers it
@@ -28,123 +39,60 @@ fn vm73_nondestructive_closed_sets() {
     // any other utterance is a re-ask
     assert!(is_reask(&judged(approval, "ok, not yet")));
     assert!(is_reask(&judged(approval, "maybe")));
+    assert_eq!(say_line(&set_for(approval)), "accept, or reject");
+    assert_eq!(
+        say_line(&set_for(Ask::Approval { session: true })),
+        "accept, allow for this session, or reject"
+    );
 }
 
 #[test]
-fn vm74_destructive_only_class_phrase() {
-    destructive_phrases_allow_only_their_class();
-    guard_rules_map_to_their_class();
-}
-
-fn destructive_phrases_allow_only_their_class() {
-    let classes = [
-        (Destructive::Delete, "confirm delete"),
-        (Destructive::DeleteEverything, "confirm delete everything"),
-        (Destructive::Reset, "confirm reset"),
-        (Destructive::ForcePush, "confirm force push"),
-        (Destructive::Git, "confirm git"),
-        (Destructive::Command, "confirm command"),
-    ];
-    for (class, phrase) in classes {
-        let ask = Ask::Destructive(class);
-        assert_eq!(class.phrase(), phrase);
-        assert_eq!(judged(ask, phrase), Verdict::Allow(Pick::Once), "{phrase}");
-        for never in ["yes", "allow", "allow once"] {
-            assert!(is_reask(&judged(ask, never)), "{never} must not answer {phrase}");
-        }
-        // a phrase of another class does not answer this question
-        for (other, other_phrase) in classes {
-            if other != class {
-                assert!(is_reask(&judged(ask, other_phrase)), "{other_phrase} answered {phrase}");
-            }
-        }
+fn vm74_destructive_takes_accept_and_nothing_else_as_allow() {
+    let ask = Ask::Destructive;
+    assert_eq!(judged(ask, "accept"), Verdict::Allow(Pick::Once));
+    assert_eq!(judged(ask, "Accept!"), Verdict::Allow(Pick::Once));
+    for deny in ["reject", "no", "deny", "dont", "stop", "cancel", "cancel that"] {
+        assert_eq!(judged(ask, deny), Verdict::Deny, "{deny}");
     }
-}
-
-fn guard_rules_map_to_their_class() {
-    assert_eq!(
-        spidair_voice::answer::destructive_class("rm.remote-home-root-or-system"),
-        Some(Destructive::DeleteEverything)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("rm.recursive-force-root-or-home"),
-        Some(Destructive::DeleteEverything)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("rm.recursive-force-cwd-self"),
-        Some(Destructive::Delete)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("find.delete"),
-        Some(Destructive::Delete)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("shred.target"),
-        Some(Destructive::Delete)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("git.reset-hard"),
-        Some(Destructive::Reset)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("git.clean-force"),
-        Some(Destructive::Reset)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("git.push-force"),
-        Some(Destructive::ForcePush)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("git.reset-merge"),
-        Some(Destructive::Git)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("xargs.rm-recursive-force-dynamic"),
-        Some(Destructive::Command)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("dd.device-write"),
-        Some(Destructive::Command)
-    );
-    assert_eq!(
-        spidair_voice::answer::destructive_class("redirect.block-device"),
-        Some(Destructive::Command)
-    );
-    assert_eq!(spidair_voice::answer::destructive_class("secret.file"), None);
-    assert_eq!(spidair_voice::answer::destructive_class("read"), None);
-}
-
-#[test]
-fn vm74_unrecognised_destructive_rule_only_class_phrase() {
-    // a dotted rule id the enumerated prefixes do not know is asked as a destructive command: its class phrase only
-    for rule in ["mv.overwrite", "truncate.file"] {
-        let ask = spidair_voice::answer::ask_for_rule(rule).expect("a dotted rule is asked");
-        assert_eq!(ask, Ask::Destructive(Destructive::Command), "{rule}");
-        assert_eq!(judged(ask, "confirm command"), Verdict::Allow(Pick::Once), "{rule}");
-        for never in ["yes", "allow", "allow once", "allow for this session", "ok"] {
-            assert!(
-                !matches!(judged(ask, never), Verdict::Allow(_)),
-                "{never} must not allow {rule}"
-            );
-        }
+    // never an allow: the old class phrases, the approval words, and a double accept in one utterance
+    for never in [
+        "yes",
+        "allow",
+        "allow once",
+        "allow for this session",
+        "ok",
+        "confirm delete",
+        "confirm command",
+        "accept accept",
+        "accept, no",
+        "don't accept",
+        "dont accept",
+        "yes, accept",
+        "accept, reject",
+    ] {
+        assert!(is_reask(&judged(ask, never)), "{never} must be a re-ask");
     }
-    // a word without a dot is not a rule: no destructive question for it
-    assert_eq!(spidair_voice::answer::ask_for_rule("read"), None);
+    assert_eq!(say_line(&set_for(ask)), "accept, or reject");
 }
 
 #[test]
 fn vm75_near_miss_reask_names_heard() {
-    let set = set_for(Ask::Destructive(Destructive::Delete));
+    let set = set_for(Ask::Destructive);
     // within edit distance 2: a re-ask that names what was heard
     assert_eq!(
-        judge(&set, "confirm deleted"),
+        judge(&set, "accent"),
         Verdict::ReAsk {
-            heard: Some("confirm deleted".into())
+            heard: Some("accent".into())
         }
     );
-    assert_eq!(say_line(&set), "confirm delete, or no");
+    assert_eq!(
+        judge(&set, "except"),
+        Verdict::ReAsk {
+            heard: Some("except".into())
+        }
+    );
     // beyond 2: a plain re-ask
-    assert_eq!(judge(&set, "confirm del"), Verdict::ReAsk { heard: None });
+    assert_eq!(judge(&set, "acc"), Verdict::ReAsk { heard: None });
     assert_eq!(judge(&set, "confirm delay"), Verdict::ReAsk { heard: None });
 }
 
@@ -153,16 +101,14 @@ fn vm76_negation_never_allow() {
     for text in [
         "yes, no",
         "ok, não",
-        "no thanks, confirm delete",
+        "no thanks, accept",
         "yes not",
-        "don't confirm delete",
+        "don't accept",
         "never",
+        "accept, no",
+        "accept, reject",
     ] {
-        for ask in [
-            Ask::Approval { session: true },
-            Ask::Destructive(Destructive::Delete),
-            Ask::SecretThirdTry,
-        ] {
+        for ask in [Ask::Approval { session: true }, Ask::Destructive, Ask::SecretThirdTry] {
             let verdict = judged(ask, text);
             assert!(!matches!(verdict, Verdict::Allow(_)), "{text:?} allowed {ask:?}");
         }
@@ -172,14 +118,62 @@ fn vm76_negation_never_allow() {
 }
 
 #[test]
-fn vm80_secret_third_try_allow_once_only() {
+fn vm74_unrecognised_destructive_rule_takes_accept_only() {
+    // a dotted rule id this build does not know is asked as a destructive question: accept only
+    for rule in ["mv.overwrite", "truncate.file", "shell.unparsed"] {
+        let ask = ask_for_rule(rule).expect("a dotted rule is asked");
+        assert_eq!(ask, Ask::Destructive, "{rule}");
+        assert_eq!(judged(ask, "accept"), Verdict::Allow(Pick::Once), "{rule}");
+        for never in ["yes", "allow", "allow once", "allow for this session", "ok"] {
+            assert!(
+                !matches!(judged(ask, never), Verdict::Allow(_)),
+                "{never} must not allow {rule}"
+            );
+        }
+    }
+    // a word without a dot is not a rule: no destructive question for it
+    assert_eq!(ask_for_rule("read"), None);
+}
+
+#[test]
+fn vm74_rules_map_to_their_question() {
+    for rule in [
+        "rm.remote-home-root-or-system",
+        "rm.recursive-force-root-or-home",
+        "rm.recursive-force-cwd-self",
+        "find.delete",
+        "shred.target",
+        "git.reset-hard",
+        "git.clean-force",
+        "git.push-force",
+        "git.reset-merge",
+        "xargs.rm-recursive-force-dynamic",
+        "dd.device-write",
+        "redirect.block-device",
+        "kill.all-processes",
+    ] {
+        assert_eq!(ask_for_rule(rule), Some(Ask::Destructive), "{rule}");
+    }
+    assert_eq!(ask_for_rule("secret.file"), Some(Ask::SecretThirdTry));
+    assert_eq!(ask_for_rule("secret.dump-environment"), Some(Ask::SecretThirdTry));
+    assert_eq!(ask_for_rule("read"), None);
+}
+
+#[test]
+fn vm80_secret_third_try_allow_once_or_accept_no_session() {
     let secret = Ask::SecretThirdTry;
     assert_eq!(judged(secret, "allow once"), Verdict::Allow(Pick::Once));
+    assert_eq!(judged(secret, "accept"), Verdict::Allow(Pick::Once));
     assert_eq!(judged(secret, "no"), Verdict::Deny);
+    assert_eq!(judged(secret, "reject"), Verdict::Deny);
+    assert_eq!(judged(secret, "stop"), Verdict::Deny);
+    assert_eq!(judged(secret, "cancel"), Verdict::Deny);
     assert!(is_reask(&judged(secret, "allow")));
     assert!(is_reask(&judged(secret, "yes")));
+    assert!(is_reask(&judged(secret, "accept, no")));
     // no session grant, whatever is said
     assert!(is_reask(&judged(secret, "allow for this session")));
+    assert_eq!(say_line(&set_for(secret)), "accept, or reject");
 }
 
 #[test]

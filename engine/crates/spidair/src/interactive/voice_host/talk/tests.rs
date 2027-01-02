@@ -1057,6 +1057,8 @@ fn work_quietly_stops_the_progress_words_and_update_me_brings_them_back() {
 struct Player {
     now: Instant,
     speed: f64,
+    /// How fast the voice itself talks, in the audio it makes.
+    voice: f64,
     queue: Vec<(u64, String, f64)>,
     heard: Vec<String>,
     /// The panel's words of the reply.
@@ -1071,6 +1073,7 @@ impl Player {
         Self {
             now,
             speed,
+            voice: 1.0,
             queue: Vec::new(),
             heard: Vec::new(),
             panel: Vec::new(),
@@ -1084,7 +1087,7 @@ impl Player {
             match act {
                 Act::Speak { generation, text, .. } => {
                     let chars = f64::from(u32::try_from(text.chars().count()).unwrap());
-                    self.queue.push((generation, text, chars / 15.0 / self.speed));
+                    self.queue.push((generation, text, chars / 15.0 / self.voice));
                 }
                 Act::Stop { generation } => self.queue.retain(|(queued, ..)| *queued != generation),
                 Act::Show(SpeechEvent::NewAnswer) => self.panel.clear(),
@@ -1096,18 +1099,22 @@ impl Player {
                 _ => {}
             }
         }
-        self.most = self.most.max(self.queue.iter().map(|(.., seconds)| seconds).sum());
+        self.most = self
+            .most
+            .max(self.queue.iter().map(|(.., seconds)| seconds / self.speed).sum());
     }
 
     /// The next sentence begins: its generation and how long it lasts.
     fn begin(&mut self, talk: &mut Talk) -> Option<(u64, Duration)> {
         let (generation, text, seconds) = self.queue.first()?.clone();
-        let lasts = Duration::from_secs_f64(seconds);
+        // The helper times the audio as it was made; it plays at the speed in use.
+        let made = Duration::from_secs_f64(seconds);
+        let lasts = made.div_f64(self.speed);
         let mut out = Vec::new();
         self.heard.push(text);
         talk.speaking(
             generation,
-            Some(u64::try_from(lasts.as_millis()).unwrap()),
+            Some(u64::try_from(made.as_millis()).unwrap()),
             None,
             self.now,
             &mut out,
@@ -1151,7 +1158,7 @@ fn asked(speed: f64) -> (Talk, Player) {
 fn at_speed(talk: &mut Talk, player: &mut Player, speed: f64) {
     let mut out = Vec::new();
     player.speed = speed;
-    talk.sounds(speed, false, player.now, &mut out);
+    talk.tempo(speed, player.now, &mut out);
     player.take(out);
 }
 
@@ -1278,14 +1285,14 @@ fn ten_minutes_are_ten_minutes_when_the_speed_changes_on_the_way() {
 #[test]
 fn a_slow_voice_is_read_for_ten_minutes_too() {
     let (mut talk, mut player) = asked(1.0);
-    player.speed = 0.5;
+    player.voice = 0.5;
     written(&mut talk, &mut player, &sentences(400).join(" "));
     let from = player.now;
     player.play(&mut talk, FOR_EVER);
     let seconds = (player.now - from).as_secs();
     assert!((590..=640).contains(&seconds), "{seconds} s");
     let mut out = Vec::new();
-    talk.sounds(1.0, true, player.now, &mut out);
+    talk.voice_changed(player.now, &mut out);
     assert_eq!(talk.pace, Pace::default(), "nothing is known of another voice");
 }
 
@@ -1368,22 +1375,26 @@ fn a_stop_in_the_middle_of_a_long_reply_ends_it() {
     }
 }
 
-/// "Faster" said into a long reply is heard at the next sentence, and nothing is said twice or left out.
+/// "Faster" said into a long reply takes no sentence back: what the helper has is played faster.
 #[test]
-fn a_new_speed_is_heard_from_the_next_sentence_on() {
+fn a_new_speed_takes_nothing_back_and_nothing_is_said_twice() {
     let (mut talk, mut player) = asked(1.0);
     let all = sentences(30);
     written(&mut talk, &mut player, &all.join(" "));
     player.play(&mut talk, Duration::from_secs(30));
     let playing = player.begin(&mut talk).unwrap();
-    at_speed(&mut talk, &mut player, 2.0);
-    let kept = player.queue.remove(0);
-    assert_eq!(kept.0, playing.0, "the sentence being heard goes on");
+    let held: Vec<u64> = player.queue.iter().map(|(generation, ..)| *generation).collect();
+    let mut out = Vec::new();
+    player.speed = 2.0;
+    talk.tempo(2.0, player.now, &mut out);
     assert!(
-        player.queue.iter().all(|(.., seconds)| *seconds < 3.0),
-        "{:?}",
-        player.queue
+        !out.iter().any(|act| matches!(act, Act::Stop { .. })),
+        "nothing is made again"
     );
+    player.take(out);
+    let kept: Vec<u64> = player.queue.iter().map(|(generation, ..)| *generation).collect();
+    assert!(kept.starts_with(&held), "{kept:?} after {held:?}");
+    assert_eq!(kept[0], playing.0, "the sentence being heard goes on");
     player.end(&mut talk, playing, "done");
     player.play(&mut talk, FOR_EVER);
     assert_eq!(player.heard, all);
@@ -1501,4 +1512,131 @@ fn an_acknowledgement_heard_back_is_not_a_prompt() {
         talk.heard(heard, voice(544, None), t + ms(3196), &mut out);
         assert_eq!(sent(&out), Vec::<&str>::new(), "{heard} {ends_at:?}");
     }
+}
+
+/// Second review, F: a question whose audio had not begun when the speed changed is not said after it was decided.
+#[test]
+fn a_decided_question_taken_back_by_a_speed_change_is_not_said() {
+    let (mut talk, mut player) = asked(1.0);
+    let mut out = Vec::new();
+    talk.open_question();
+    talk.ask_say("Shall I run it?", player.now, &mut out);
+    player.take(out);
+    at_speed(&mut talk, &mut player, 1.5);
+    let mut out = Vec::new();
+    talk.close_question(player.now, &mut out);
+    player.take(out);
+    player.play(&mut talk, FOR_EVER);
+    assert!(
+        !player.heard.iter().any(|text| text.contains("Shall I run it")),
+        "{:?}",
+        player.heard
+    );
+}
+
+/// A new speed re-times the sentence in the helper's hands and the reading count that holds it.
+#[test]
+fn a_new_speed_re_times_the_sentence_in_the_helpers_hands_and_the_reading_count() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(1).join(" "));
+    let (generation, _) = player.begin(&mut talk).expect("a sentence plays");
+    let before = talk
+        .pending
+        .iter()
+        .find(|s| s.generation == generation)
+        .expect("pending")
+        .seconds;
+    let reading = talk.reading.seconds;
+    let mut out = Vec::new();
+    talk.tempo(2.0, player.now, &mut out);
+
+    let sentence = talk
+        .pending
+        .iter()
+        .find(|s| s.generation == generation)
+        .expect("pending");
+    assert!(
+        (sentence.seconds - before * 0.5).abs() < 1e-9,
+        "{} after {before}",
+        sentence.seconds
+    );
+    assert!(
+        (talk.reading.seconds - (reading - before * 0.5)).abs() < 1e-6,
+        "the reading count moves with it: {} after {reading}",
+        talk.reading.seconds
+    );
+}
+
+/// A new speed ends the words of the sentence playing sooner or later by the ratio of the speeds, from the time passed.
+#[test]
+fn a_new_speed_ends_the_words_left_of_the_sentence_playing_by_the_ratio() {
+    let (mut talk, mut player) = asked(1.0);
+    written(&mut talk, &mut player, &sentences(1).join(" "));
+    player.begin(&mut talk).expect("a sentence plays");
+    let (start, ends) = {
+        let entry = talk.played.last().expect("it is played");
+        (entry.start, entry.ends.clone())
+    };
+    let passed = ends[ends.len() / 2];
+    let mut out = Vec::new();
+    talk.tempo(2.0, start + Duration::from_millis(passed), &mut out);
+    // Half of what is left, rounded up.
+    let want: Vec<u64> = ends
+        .iter()
+        .map(|&word_end| {
+            if word_end > passed {
+                passed + (word_end - passed).div_ceil(2)
+            } else {
+                word_end
+            }
+        })
+        .collect();
+    assert_eq!(
+        talk.played.last().expect("played").ends,
+        want,
+        "the words left end sooner"
+    );
+}
+
+/// A sentence takes the audio it was made with over the speed it plays at.
+#[test]
+fn a_sentence_takes_its_audio_over_the_speed_it_plays_at() {
+    let (mut talk, mut player) = asked(2.0);
+    written(&mut talk, &mut player, &sentences(1).join(" "));
+    let made = player.queue[0].2;
+    let (generation, lasts) = player.begin(&mut talk).expect("a sentence plays");
+    let said = talk
+        .pending
+        .iter()
+        .find(|s| s.generation == generation)
+        .expect("pending")
+        .seconds;
+    assert!((said - made / 2.0).abs() < 2e-3, "{said} s at 2x of {made} s made");
+    assert!(
+        (lasts.as_secs_f64() - made / 2.0).abs() < 2e-3,
+        "{lasts:?} at 2x of {made} s"
+    );
+    let last_word_ends = talk.played.last().expect("played").ends.last().copied().expect("words");
+    let audio = Duration::from_secs_f64(made / 2.0).as_millis();
+    assert!(
+        u128::from(last_word_ends).abs_diff(audio) <= 2,
+        "the last word ends with the sentence: {last_word_ends} ms of {audio}"
+    );
+}
+
+/// While a question is on screen the engine says no words of its own, and does not keep them for later.
+#[test]
+fn a_failed_run_is_not_told_while_a_question_is_on_screen() {
+    let (mut talk, mut player) = asked(1.0);
+    let mut out = Vec::new();
+    talk.open_question();
+    talk.agent_end(true, player.now, &mut out);
+    talk.close_question(player.now, &mut out);
+    player.take(out);
+    player.play(&mut talk, FOR_EVER);
+    assert!(
+        !player.heard.iter().any(|text| text.contains(FAILED_PHRASE)),
+        "{:?}",
+        player.heard
+    );
 }

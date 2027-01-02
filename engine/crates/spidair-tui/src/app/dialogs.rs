@@ -42,9 +42,14 @@ pub(super) enum Reply {
     Pick(Vec<AppCommand>),
     /// The questionnaire's answers, taken from the dialog when it finishes (see [`App::finish_dialog`]).
     Ask(oneshot::Sender<Option<Answers>>),
-    /// A tool call's approval: its id (its expiry looks the dialog up by it), the answer and whether the session
-    /// choice was offered (see [`approval::answer`]).
-    Approve(ApprovalId, oneshot::Sender<spidair_approve::Answer>, bool),
+    /// A tool call's approval: its id (its expiry looks the dialog up by it), the answer, whether the session choice
+    /// was offered (see [`approval::answer`]), and the sender that tells the call whether the dialog is in front.
+    Approve(
+        ApprovalId,
+        oneshot::Sender<spidair_approve::Answer>,
+        bool,
+        tokio::sync::watch::Sender<bool>,
+    ),
     /// A prompt with big pastes: the attach dialog's answer attaches them or sends the prompt inline (see
     /// [`App::answer_attach`]).
     Attach(Offer),
@@ -103,7 +108,7 @@ impl Reply {
                 tx.send(o).ok();
             }
             (Self::Pick(commands), DialogOutcome::Selected(i)) => return commands.into_iter().nth(i),
-            (Self::Approve(_, tx, session), o) => drop(tx.send(approval::answer(&o, session))),
+            (Self::Approve(_, tx, session, _), o) => drop(tx.send(approval::answer(&o, session))),
             // A questionnaire, a prompt offer and the files behind the edit pane's discard confirms are answered by
             // `App::finish_dialog`, which has their data and the clock.
             (
@@ -124,6 +129,20 @@ impl Reply {
             ) => {}
         }
         None
+    }
+}
+
+impl Reply {
+    /// Whether the requester stopped waiting for the answer of this dialog.
+    fn is_gone(&self) -> bool {
+        match self {
+            Self::Input(tx) => tx.is_closed(),
+            Self::Select(tx) => tx.is_closed(),
+            Self::Confirm(tx) => tx.is_closed(),
+            Self::Ask(tx) => tx.is_closed(),
+            Self::Approve(_, tx, ..) => tx.is_closed(),
+            _ => false,
+        }
     }
 }
 
@@ -156,19 +175,23 @@ impl App {
     /// A question whose requester stopped waiting (a login the browser finished, a question the host answered by itself
     /// because nobody was there, a tool call that was cancelled) is not asked any more. True when one went. The id of an
     /// approval that went is kept, so that the notice of its expiry, which may come after, is still said.
-    pub(super) fn drop_abandoned(&mut self) -> bool {
+    pub(super) fn drop_abandoned(&mut self, now: Instant) -> bool {
         let before = self.dialogs.len();
         let front = match self.dialogs.front() {
             Some((_, Reply::Approve(id, ..))) => Some(*id),
             _ => None,
         };
+        // The front dialog's asker gave up: a key or click aimed at it answers nothing, nor the approval behind it.
+        if self.dialogs.front().is_some_and(|(_, reply)| reply.is_gone()) {
+            self.last_answer = Some((None, now));
+        }
         let gone = &mut self.gone_approval;
         self.dialogs.retain(|(_, reply)| match reply {
             Reply::Input(tx) => !tx.is_closed(),
             Reply::Select(tx) => !tx.is_closed(),
             Reply::Confirm(tx) => !tx.is_closed(),
             Reply::Ask(tx) => !tx.is_closed(),
-            Reply::Approve(id, tx, _) => {
+            Reply::Approve(id, tx, ..) => {
                 let closed = tx.is_closed();
                 if closed {
                     *gone = Some((*id, front == Some(*id)));
@@ -264,6 +287,30 @@ impl App {
         }
     }
 
+    /// The approval `id`'s call stopped waiting before its answer came in (its future was dropped: a voice answer came
+    /// first, or the call was cancelled). Its dialog goes at once, and the operator is told nothing: it was not refused.
+    /// Another approval queued behind it keeps its own dialog. A click or key aimed at it answers nothing.
+    fn approve_withdrawn(&mut self, id: ApprovalId, now: Instant) {
+        let gone = self.gone_approval.take_if(|(gone, _)| *gone == id);
+        let front = matches!(self.dialogs.front(), Some((_, Reply::Approve(asked, ..))) if *asked == id);
+        if front || gone.is_some_and(|(_, was_front)| was_front) {
+            self.last_answer = Some((None, now));
+        }
+        self.dialogs.retain(|(dialog, reply)| {
+            !(matches!(dialog, Dialog::Approval(_)) && matches!(reply, Reply::Approve(asked, ..) if *asked == id))
+        });
+    }
+
+    /// Every queued approval shows the voice hint while the voice panel is on.
+    fn sync_approval_voice(&mut self) {
+        let on = self.voice.strip.is_on();
+        for (dialog, _) in &mut self.dialogs {
+            if let Dialog::Approval(question) = dialog {
+                question.set_voice(on);
+            }
+        }
+    }
+
     /// A warning: a toast, and a warning line in the transcript that stays after the toast fades (a prompt-cache bust,
     /// or a notice the host sends once).
     fn warning_notice(&mut self, text: &str, now: Instant) {
@@ -315,13 +362,15 @@ impl App {
     pub fn handle_ui(&mut self, req: UiRequest, now: Instant) {
         // Every request changes what is shown (a notice, a dialog): paint it now, not at the next key.
         self.dirty = true;
-        self.drop_abandoned();
+        self.drop_abandoned(now);
+        self.sync_approval_voice();
         match req {
             UiRequest::Notify { text, level } => self.widgets.notify(text, level, now),
             UiRequest::CacheBust { text } | UiRequest::Notice { text } => self.warning_notice(&text, now),
             UiRequest::Select { title, items, reply } => {
                 self.push_dialog(Dialog::Select(Select::new(title, items)), Reply::Select(reply));
             }
+            UiRequest::Usage(providers) => self.set_usage(providers),
             UiRequest::Report { title, lines } => {
                 self.push_dialog(Dialog::Report(Report::new(title, lines)), Reply::Report);
             }
@@ -352,24 +401,35 @@ impl App {
                 request,
                 until,
                 reply,
+                front,
             } => {
-                let dialog = Dialog::Approval(ApprovalDialog::new(&request).with_deadline(until, now));
-                self.push_approval(dialog, Reply::Approve(id, reply, request.offers_session), now);
+                let dialog = Dialog::Approval(
+                    ApprovalDialog::new(&request)
+                        .with_deadline(until, now)
+                        .with_voice(self.voice.strip.is_on()),
+                );
+                let reply = Reply::Approve(id, reply, request.offers_session, front);
+                self.push_approval(dialog, reply, now);
             }
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
+            UiRequest::ApproveWithdrawn { id } => self.approve_withdrawn(id, now),
             UiRequest::RestartCheck { text } => self.set_restart_check(text),
             UiRequest::OpenView {
                 name,
                 by_operator,
                 reply,
             } => {
-                let answer = self.open_view_named(&name);
-                if by_operator {
+                let answer = if by_operator {
+                    let answer = self.open_view_named(&name);
                     self.side.ask();
-                }
+                    answer
+                } else {
+                    self.agent_opens_view(&name)
+                };
                 let _ = reply.send(answer);
             }
+            UiRequest::Document(call) => self.document_call(call),
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.
             widget @ (UiRequest::SetWidget { .. }
             | UiRequest::SetRuns(_)
@@ -427,6 +487,7 @@ impl App {
             UiRequest::Handover(handover) => self.handover = Some(handover),
             UiRequest::SetMcp(data) => self.set_mcp(*data),
         }
+        self.place_usage(now);
         self.dirty = true;
     }
 }

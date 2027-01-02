@@ -77,7 +77,7 @@ fn said() -> Vec<String> {
         .into_iter()
         .filter_map(|event| match event {
             Event::Level { .. } => None,
-            Event::Notice { kind, detail } => Some(format!("{kind} {detail}")),
+            Event::Notice { kind, detail, .. } => Some(format!("{kind} {detail}")),
             Event::Error { kind, .. } => Some(format!("error {kind}")),
             Event::Transcript { kind, text, .. } => Some(format!("{kind}: {text}")),
             other => Some(format!("{other:?}")),

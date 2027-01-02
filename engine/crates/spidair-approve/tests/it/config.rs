@@ -261,6 +261,7 @@ fn model_question(model: &str, offers_session: bool) -> AskRequest {
         detail: String::new(),
         offers_session,
         deny_focused: false,
+        rule: None,
     }
 }
 
@@ -329,6 +330,7 @@ async fn while_away_a_call_that_would_ask_is_refused_without_a_question() {
         detail: String::new(),
         offers_session: true,
         deny_focused: false,
+        rule: None,
     };
     let refused = app.confirm(question.clone(), fake.as_ref()).await.expect_err("refused");
     assert!(refused.contains("a subagent on m"), "{refused}");

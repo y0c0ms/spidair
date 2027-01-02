@@ -219,6 +219,7 @@ fn guard_question(offers_session: bool) -> AskRequest {
         detail: "git reset --hard".into(),
         offers_session,
         deny_focused: false,
+        rule: None,
     }
 }
 

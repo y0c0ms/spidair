@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -62,6 +63,9 @@ fn select_paint(buf: &mut Buffer, row: Rect, selected: bool, theme: &Theme) -> P
         selected: true,
     }
 }
+
+/// The most characters a paste puts in a field.
+const PASTE: usize = 4096;
 
 /// The text of a bar and its cursor (a byte index, always on a `char` boundary).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +128,29 @@ impl Edit {
             }
             None => false,
         }
+    }
+
+    /// Pasted text goes in at the cursor, in one line: no path or query is longer than [`PASTE`], and the rest of a paste by
+    /// mistake is left out.
+    pub(crate) fn paste(&mut self, text: &str) {
+        for c in text.chars().filter(|c| !c.is_control()).take(PASTE) {
+            self.insert(c);
+        }
+    }
+
+    /// A key of a one-line field: typing, deleting, moving the cursor. False for any other key.
+    pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Backspace => _ = self.backspace(),
+            KeyCode::Delete => _ = self.delete(),
+            KeyCode::Left => _ = self.left(),
+            KeyCode::Right => _ = self.right(),
+            KeyCode::Home => self.at = 0,
+            KeyCode::End => self.at = self.text.len(),
+            KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => self.insert(c),
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -1351,5 +1378,35 @@ mod look {
                 "row {y} keeps a blank column before the scrollbar"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod field_keys {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::Edit;
+
+    #[test]
+    fn a_one_line_field_types_deletes_and_moves_and_leaves_other_keys() {
+        let mut edit = Edit::default();
+        let mut press = |code, modifiers, text: &str, at: usize| {
+            let taken = edit.key(KeyEvent::new(code, modifiers));
+            assert_eq!((edit.text.as_str(), edit.at), (text, at), "{code:?}");
+            taken
+        };
+        let none = KeyModifiers::NONE;
+        assert!(press(KeyCode::Char('a'), none, "a", 1));
+        assert!(press(KeyCode::Char('B'), KeyModifiers::SHIFT, "aB", 2));
+        assert!(press(KeyCode::Char('c'), none, "aBc", 3));
+        assert!(press(KeyCode::Left, none, "aBc", 2));
+        assert!(press(KeyCode::Backspace, none, "ac", 1));
+        assert!(press(KeyCode::Delete, none, "a", 1));
+        assert!(press(KeyCode::Home, none, "a", 0));
+        assert!(press(KeyCode::Right, none, "a", 1));
+        assert!(press(KeyCode::Home, none, "a", 0));
+        assert!(press(KeyCode::End, none, "a", 1));
+        assert!(!press(KeyCode::Char('x'), KeyModifiers::CONTROL, "a", 1));
+        assert!(!press(KeyCode::F(5), none, "a", 1));
     }
 }

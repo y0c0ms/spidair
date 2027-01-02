@@ -97,6 +97,9 @@ pub struct AnnotNote {
     pub page: u32,
     /// The annotation's contents.
     pub text: String,
+    /// Its author (`/T`): `None` writes none, as before the agent had highlights of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// One text line of a page: its text, and its box in page points from the top-left corner (`[x0, top, x1, bottom]`).
@@ -106,6 +109,9 @@ pub struct TextLine {
     pub text: String,
     /// The box: left, top, right and bottom in page points.
     pub bbox: [f32; 4],
+    /// The left and right edge of each character of `text`, in page points. Empty from a helper that predates them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chars: Vec<[f32; 2]>,
 }
 
 /// A page's size in points (1/72 inch).
@@ -228,6 +234,7 @@ mod tests {
         let line = TextLine {
             text: "Hello".into(),
             bbox: [72.0, 80.0, 126.0, 92.0],
+            chars: vec![[72.0, 90.0]],
         };
         let reply = Reply {
             id: 5,

@@ -281,7 +281,7 @@ async fn a_server_that_never_answers_initialize_is_given_up_after_30_seconds() {
 }
 
 #[tokio::test]
-async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
+async fn a_failed_http_connect_keeps_the_query_string_out_of_the_error_and_the_fault() {
     // Nothing listens on port 1: the connect fails, and its error text names the URL, query and all.
     let spec = ServerSpec::Http {
         url: "http://127.0.0.1:1/mcp?key=SECRET-QUERY-7".into(),
@@ -289,10 +289,12 @@ async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
     };
     let server = McpServer::new("web", spec);
     let err = server.list_tools().await.expect_err("nothing listens there");
-    assert!(err.to_string().contains("127.0.0.1:1/mcp"), "{err}");
     let fault = server.fault().expect("the failure is kept for the panel");
-    assert!(!fault.message.contains("SECRET-QUERY-7"), "{}", fault.message);
-    assert!(fault.message.contains("127.0.0.1:1/mcp"), "{}", fault.message);
+    // The returned error goes further than the panel's: a tool call's result, the model and the saved session.
+    for text in [err.to_string(), fault.message] {
+        assert!(!text.contains("SECRET-QUERY-7"), "{text}");
+        assert!(text.contains("127.0.0.1:1/mcp"), "{text}");
+    }
 }
 
 /// A user and password in the URL are credentials too: not in the error, the fault or the config's `Debug`.

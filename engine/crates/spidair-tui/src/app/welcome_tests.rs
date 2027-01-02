@@ -106,7 +106,7 @@ fn after_a_conversation_opens_alt_one_switches_the_side_tab_again() {
     );
     assert!(!app.welcome_shows(), "a conversation leaves the welcome screen");
     press(&mut app, KeyCode::Char('2'), ALT);
-    assert_eq!(app.side.current_id(), Some("diagrams"), "alt+2 is the Diagrams tab");
+    assert_eq!(app.side.current_id(), Some("diagrams"), "alt+2 is the Canvas tab");
     assert_eq!(
         press(&mut app, KeyCode::Char('1'), ALT),
         None,

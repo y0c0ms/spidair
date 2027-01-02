@@ -15,11 +15,33 @@ fn event() -> impl Strategy<Value = Event> {
             erle_db,
             reference_state
         }),
-        any::<u64>().prop_map(|t_ms| Event::SpeechStart { t_ms }),
-        (any::<u64>(), any::<u64>(), any::<u64>()).prop_map(|(t_ms, voiced_ms, audio_ms)| Event::SpeechEnd {
-            t_ms,
-            voiced_ms,
-            audio_ms
+        (any::<u64>(), proptest::option::of(any::<u64>())).prop_map(|(t_ms, utt)| Event::SpeechStart { t_ms, utt }),
+        (
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            proptest::option::of(any::<u64>())
+        )
+            .prop_map(|(t_ms, voiced_ms, audio_ms, utt)| Event::SpeechEnd {
+                t_ms,
+                voiced_ms,
+                audio_ms,
+                utt
+            }),
+        (text(), text(), any::<u64>(), proptest::option::of(any::<u64>())).prop_map(|(kind, text, voiced, utt)| {
+            Event::Transcript {
+                kind,
+                text,
+                voiced_ms: Some(voiced),
+                alone_ms: None,
+                faint: false,
+                utt,
+            }
+        }),
+        (text(), text(), proptest::option::of(any::<u64>())).prop_map(|(kind, detail, utt)| Event::Notice {
+            kind,
+            detail,
+            utt
         }),
         (any::<u64>(), any::<u64>(), text()).prop_map(|(generation, t_ms, reason)| Event::Played {
             generation,

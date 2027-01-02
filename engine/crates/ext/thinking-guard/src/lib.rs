@@ -344,11 +344,16 @@ impl PortedExt {
         );
     }
 
-    // index.ts: pi.on("session_start", () => { ... })
-    fn session_start(&mut self) {
+    /// The settings of the two config files, then the saved ones, which win.
+    fn read_config(&self) -> GuardConfig {
         let mut raw = config::read_namespace("thinking-guard");
         raw.extend(self.saved.clone());
-        self.st.cfg = GuardConfig::from_raw(&raw);
+        GuardConfig::from_raw(&raw)
+    }
+
+    // index.ts: pi.on("session_start", () => { ... })
+    fn session_start(&mut self) {
+        self.st.cfg = self.read_config();
         self.st.resp = self.st.new_response();
         self.st.thinking_active = false;
         self.st.last_tokens = 0;
@@ -495,6 +500,13 @@ impl Extension for PortedExt {
         "thinking-guard"
     }
 
+    fn set_settings(&mut self, settings: &Value) {
+        if let Some(saved) = settings.as_object() {
+            self.saved.clone_from(saved);
+            self.st.cfg = self.read_config();
+        }
+    }
+
     fn handles(&self, name: EventName) -> bool {
         matches!(
             name,
@@ -562,6 +574,21 @@ mod tests {
         let saved = json!({"enabled": true, "maxThinkingTokens": 1, "maxInterventions": 2});
         let mut ext = PortedExt::with_settings(saved.as_object().expect("an object"));
         run(&mut ext, EventName::SessionStart, json!({}));
+        run(
+            &mut ext,
+            EventName::MessageStart,
+            json!({"message": {"role": "assistant"}}),
+        );
+        let asked = run(&mut ext, EventName::MessageUpdate, delta(&"x".repeat(100)));
+        assert!(asked.contains(&Effect::Abort {}), "{asked:?}");
+    }
+
+    /// A budget handed over mid-session is in force for the next response.
+    #[test]
+    fn a_budget_handed_over_mid_session_stops_the_next_response() {
+        let mut ext = PortedExt::new();
+        run(&mut ext, EventName::SessionStart, json!({}));
+        ext.set_settings(&json!({"enabled": true, "maxThinkingTokens": 1, "maxInterventions": 2}));
         run(
             &mut ext,
             EventName::MessageStart,

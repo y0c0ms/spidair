@@ -63,6 +63,12 @@ fn format_age(at_ms: i64, now: i64) -> String {
     }
 }
 
+/// "5m ago" when this result is served from the cache.
+pub fn cached_age(result: &ProviderUsage, now: SystemTime) -> Option<String> {
+    let at = i64::try_from(result.cached_at_ms?).ok()?;
+    Some(format_age(at, epoch_ms(now)))
+}
+
 fn window_line(w: &UsageWindow, now: SystemTime) -> String {
     let detail = w.detail.as_ref().map(|d| format!(" ({d})")).unwrap_or_default();
     let reset = w
@@ -79,14 +85,11 @@ pub fn format_report(results: &[ProviderUsage], now: SystemTime) -> String {
     if results.is_empty() {
         return NO_PROVIDERS.to_owned();
     }
-    let now_ms = epoch_ms(now);
     let mut lines = vec!["Provider Usage".to_owned()];
     for r in results {
         lines.push(String::new());
-        let cached = r
-            .cached_at_ms
-            .and_then(|at| i64::try_from(at).ok())
-            .map(|at| format!(" (cached {})", format_age(at, now_ms)))
+        let cached = cached_age(r, now)
+            .map(|age| format!(" (cached {age})"))
             .unwrap_or_default();
         lines.push(format!("▸ {}{cached}", r.label));
         if r.status == Status::Error {

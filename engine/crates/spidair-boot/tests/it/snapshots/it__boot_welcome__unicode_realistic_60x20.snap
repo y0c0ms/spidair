@@ -10,11 +10,13 @@ v0.1.0  ·  claude-opus-4-1
 Type a task and press enter to start.
 / commands · /hotkeys · ctrl+l model · alt+\ panel
 
-─ Providers  share used and time to the reset, 4m ago ─────
-• Anthropic signed in  5h 40% 4h    wk 12% 6d
-• OpenAI    key        balance $4.20
-! Gemini    expired    sign in again with /login
-• OpenRouter key
+─ Usage ──────────────────────────────────── updated 4m ago
+           5 hours             week
+Anthropic  ▄▄▄▄▄▄▄▄  40% 4h    ▄▄▄▄▄▄▄▄  12% 6d
+OpenAI     balance $4.20
+Gemini     signed out: sign in again with /login
+Also ready: OpenRouter
+figures: share used and time to the reset
 
 ─ Resume ──────────────────────────────────────────────────
 alt+1 fix the boot scene timing

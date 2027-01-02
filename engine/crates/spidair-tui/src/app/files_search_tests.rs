@@ -2,7 +2,7 @@
 //! answers, whether it was pressed after the results were drawn or at once after the query; a key release or a repeat of
 //! `Esc` (the Windows console reports both) leaves the query; `esc` in a search `ctrl+p` opened from the prompt gives the
 //! keys back to the prompt, and one opened on the list gives them back to the list; an image opened from the search
-//! shows in the Diagrams view; and a paste that a Windows console makes of a typed line
+//! shows in the Canvas view; and a paste that a Windows console makes of a typed line
 //! and its Enter fills the query and opens the result.
 
 use std::fs;
@@ -319,7 +319,7 @@ fn esc_from_a_search_opened_on_the_list_gives_the_list_the_keys() {
     assert_eq!(app.editor.text(), "", "the prompt got nothing");
 }
 
-/// Enter on a PNG in the Files search opens it in the Diagrams view, the image view, not in an editor tab.
+/// Enter on a PNG in the Files search opens it in the Canvas view, the image view, not in an editor tab.
 #[test]
 fn enter_on_a_png_in_the_files_search_opens_the_diagrams_image_view() {
     let dir = project();
@@ -335,7 +335,7 @@ fn enter_on_a_png_in_the_files_search_opens_the_diagrams_image_view() {
         }
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "the image did not open in the Diagrams view:\n{}",
+            "the image did not open in the Canvas view:\n{}",
             screen(&mut app, 120, 40)
         );
         std::thread::sleep(Duration::from_millis(5));
@@ -343,7 +343,7 @@ fn enter_on_a_png_in_the_files_search_opens_the_diagrams_image_view() {
     assert_eq!(
         app.diagrams().map(DiagramsView::count),
         Some(1),
-        "the PNG is listed in the Diagrams view"
+        "the PNG is listed in the Canvas view"
     );
     assert!(!app.edit.is_open(), "no editor tab");
     assert!(

@@ -424,6 +424,74 @@ fn installing_the_pdf_pack_turns_it_on_and_names_its_helper() {
     assert_eq!(sb.settings()["packs"], serde_json::json!([]));
 }
 
+#[test]
+fn disable_names_who_needs_it_and_enable_refuses_until_it_is_back() {
+    let sb = Sandbox::new();
+    for (id, extra) in [("base", ""), ("top", "requires = [\"base\"]\n")] {
+        let dir = sb.extensions.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, id, "0.1.0", true);
+        let path = dir.join("extension.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{text}{extra}")).unwrap();
+    }
+    let out = sb.run(&["ext", "disable", "base"]);
+    assert_eq!(
+        stdout(&out).trim(),
+        "base: disabled\ntop: off too, it needs base, which is off"
+    );
+    let text = stdout(&sb.run(&["ext", "list"]));
+    assert_eq!(state_of(&text, "top"), "disabled", "{text}");
+    assert!(text.contains("top: needs base, which is off"), "{text}");
+    // `top` was already off: switching an unrelated extension does not name it again.
+    let out = sb.run(&["ext", "disable", "away"]);
+    assert_eq!(stdout(&out).trim(), "away: disabled");
+    assert!(sb.run(&["ext", "disable", "top"]).status.success());
+    let before = sb.settings();
+    let out = sb.run(&["ext", "enable", "top"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("top needs base, which is off"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(sb.settings(), before, "a refused enable writes nothing");
+    assert!(sb.run(&["ext", "enable", "base"]).status.success());
+    let out = sb.run(&["ext", "enable", "top"]);
+    assert_eq!(stdout(&out).trim(), "top: validated");
+}
+
+#[test]
+fn enabling_an_unrelated_extension_is_not_refused_for_another_one_that_is_held_off() {
+    let sb = Sandbox::new();
+    // `aaa` sorts before every other one and is held off; `zed` needs nothing.
+    for (id, extra) in [("base", ""), ("aaa", "requires = [\"base\"]\n"), ("zed", "")] {
+        let dir = sb.extensions.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, id, "0.1.0", true);
+        let path = dir.join("extension.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{text}{extra}")).unwrap();
+    }
+    assert!(sb.run(&["ext", "disable", "base"]).status.success());
+    assert!(sb.run(&["ext", "disable", "zed"]).status.success());
+    let out = sb.run(&["ext", "enable", "zed"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "zed: validated");
+}
+
+/// A user copy of a built-in is refused, and it is not named as something switching the built-in off also switched off.
+#[test]
+fn disabling_a_builtin_with_a_user_copy_names_nothing_else() {
+    let sb = Sandbox::new();
+    let dir = sb.extensions.join("away");
+    fs::create_dir_all(&dir).unwrap();
+    write_manifest(&dir, "away", "0.1.0", true);
+    let out = sb.run(&["ext", "disable", "away"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "away: disabled");
+}
+
 fn write_manifest(dir: &Path, id: &str, version: &str, default_on: bool) {
     let text = format!(
         "id = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi = \"^1\"\ndefault_on = {default_on}\ndescription = \"d\"\n"

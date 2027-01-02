@@ -19,6 +19,9 @@ pub struct Manifest {
     pub default_on: bool,
     /// One line for `/help`-style listings.
     pub description: String,
+    /// The ids of the extensions it needs: it loads only while each of them is on (see `resolve`).
+    #[serde(default)]
+    pub requires: Vec<String>,
 }
 
 impl Manifest {
@@ -30,6 +33,13 @@ impl Manifest {
                 "{file}: id {:?} must be kebab-case (a-z, 0-9, single dashes)",
                 manifest.id
             ));
+        }
+        for (n, needed) in manifest.requires.iter().enumerate() {
+            if !valid_id(needed) || *needed == manifest.id || manifest.requires[..n].contains(needed) {
+                return Err(format!(
+                    "{file}: requires {needed:?} must be a kebab-case id of another extension, named once"
+                ));
+            }
         }
         Ok(manifest)
     }
@@ -98,6 +108,20 @@ mod tests {
                 .expect_err("unknown key")
                 .contains("colour")
         );
+    }
+
+    #[test]
+    fn requires_is_optional_and_names_other_extensions_once() {
+        assert_eq!(
+            Manifest::parse(GOOD, "f").expect("parses").requires,
+            Vec::<String>::new()
+        );
+        let m = Manifest::parse(&format!("{GOOD}requires = [\"voice\"]\n"), "f").expect("parses");
+        assert_eq!(m.requires, ["voice"]);
+        for bad in ["\"away\"", "\"V x\"", "\"voice\", \"voice\""] {
+            let err = Manifest::parse(&format!("{GOOD}requires = [{bad}]\n"), "f").expect_err(bad);
+            assert!(err.contains("requires"), "{err}");
+        }
     }
 
     #[test]

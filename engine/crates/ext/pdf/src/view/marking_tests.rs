@@ -289,8 +289,12 @@ fn a_pen_stroke_is_selected_by_a_click_in_scroll_mode_and_let_go_beside_it() {
         "a press on the stroke is the view's"
     );
     assert!(
-        !view.grabs_press(press(20, 20), body),
-        "one on the bare page selects text as before"
+        view.grabs_press(press(20, 20), body),
+        "one on the bare page is the view's too: a drag there moves the page"
+    );
+    assert!(
+        !view.grabs_press(press(20, H - 1), body),
+        "the key line selects text as before"
     );
     click(&mut view, (20, 5));
     assert!(view.marks.selected().is_some());
@@ -369,6 +373,51 @@ fn a_long_text_is_broken_between_words_at_the_edge_of_the_page() {
         "inside the page: {:?}",
         only(&view).bounds()
     );
+}
+
+#[test]
+fn the_eraser_takes_a_highlight_and_u_brings_it_back() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = view_in(&dir);
+    view.set_test_lines(
+        0,
+        &[
+            ("energy per request", [40.0, 40.0, 560.0, 200.0]),
+            ("falls with batching", [40.0, 400.0, 560.0, 500.0]),
+        ],
+    );
+    let other = highlight::Highlight {
+        page: 0,
+        lines: vec![1],
+        quote: "falls with batching".into(),
+        note: None,
+        by: None,
+        color: None,
+    };
+    view.highlights.push(highlight::Highlight {
+        page: 0,
+        lines: vec![0],
+        quote: "energy per request".into(),
+        note: None,
+        by: None,
+        color: None,
+    });
+    view.highlights.push(other.clone());
+    paint(&mut view, IconMode::Ascii);
+    keys(&mut view, "e");
+    let on_line = (0..20)
+        .flat_map(|row| (0..60).map(move |column| (column, row)))
+        .find(|&(column, row)| {
+            let inside = |(page, [x, y]): (usize, [f32; 2])| {
+                page == 0 && (60.0..540.0).contains(&x) && (60.0..180.0).contains(&y)
+            };
+            view.doc_point(column, row).is_some_and(inside)
+        })
+        .expect("a cell over the line");
+    click(&mut view, on_line);
+    assert_eq!(view.highlights, [other]);
+    keys(&mut view, "u");
+    assert_eq!(view.highlights.len(), 2);
 }
 
 #[test]
@@ -577,4 +626,62 @@ fn a_file_written_again_waits_until_the_text_being_typed_is_kept() {
     assert!(view.check_file(Instant::now()), "then it is read");
     let kept = highlight::load(&dir.path().join("paper.pdf")).expect("the notes read");
     assert_eq!(kept.marks.len(), 1);
+}
+
+#[test]
+fn d_and_delete_remove_nothing_outside_highlight_mode() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = view_in(&dir);
+    for code in [KeyCode::Char('d'), KeyCode::Delete, KeyCode::Backspace] {
+        assert!(!key(&mut view, code), "{code:?} is not taken");
+        assert_eq!(view.error(), None, "{code:?} asks for no selection");
+    }
+}
+
+#[test]
+fn a_mark_a_drag_changes_or_the_eraser_touched_is_not_on_the_still_sheet() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = view_in(&dir);
+    choose(&mut view, Tool::Line);
+    drag(&mut view, (10, 5), (30, 5));
+    let one = view.still_figures(0).len();
+    drag(&mut view, (10, 9), (30, 9));
+    let both = view.still_figures(0).len();
+    assert!(one > 0 && both == 2 * one);
+    // The second line is selected: a press on it changes it.
+    let none = KeyModifiers::NONE;
+    mouse(&mut view, MouseEventKind::Down(MouseButton::Left), (20, 9), none);
+    mouse(&mut view, MouseEventKind::Drag(MouseButton::Left), (20, 11), none);
+    assert_eq!(view.still_figures(0).len(), one);
+    mouse(&mut view, MouseEventKind::Up(MouseButton::Left), (20, 11), none);
+    assert_eq!(view.still_figures(0).len(), both);
+    keys(&mut view, "e");
+    mouse(&mut view, MouseEventKind::Down(MouseButton::Left), (20, 5), none);
+    assert_eq!(view.still_figures(0).len(), one);
+}
+
+#[test]
+fn the_eraser_reaches_one_and_a_half_times_as_far_as_a_press() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = view_in(&dir);
+    let cell_w = view.layout.as_ref().expect("drawn").cell.0;
+    // How far from a line a press still takes it, in page points.
+    let press = 0.7 * f32::from(cell_w) / view.page_scale(0).expect("drawn");
+    let (_, [x, y]) = view.doc_point(20, 8).expect("on the page");
+    let below = y + 1.4 * press;
+    view.marks.add(Annot {
+        id: "line".into(),
+        page: 0,
+        color: [0, 0, 0],
+        width: 0.0,
+        filled: false,
+        shape: Shape::Line {
+            from: [x - 50.0, below],
+            to: [x + 50.0, below],
+            arrow: false,
+        },
+    });
+    keys(&mut view, "e");
+    click(&mut view, (20, 8));
+    assert_eq!(view.marks.to_vec(), Vec::new());
 }

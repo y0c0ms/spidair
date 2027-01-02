@@ -1,10 +1,10 @@
-//! The Diagrams view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
+//! The Canvas view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
 //! it opened and the images the transcript shows (tool results and assistant messages), one shown at a time, each
 //! with its own scroll. The view also hosts the PDF view ([`SideView::host`]): an open PDF is an entry labelled with its
 //! file name, and the panel draws the PDF view in this tab while that entry is shown.
 //!
 //! The view owns a [`Viewer`] for the diagrams and keeps the images itself, in the order they were opened. The view
-//! draws only its body (the rows, no border): the header shows the title `Diagrams` and the meta `n/m`, the position
+//! draws only its body (the rows, no border): the header shows the title `Canvas` and the meta `n/m`, the position
 //! of the shown entry in newest-first order over the count of both kinds. Keys while focused: `→` shows the next older
 //! entry, `←` the next newer one (both wrap), `↑`/`↓` scroll a row, `PgUp`/`PgDn` a page, `Shift+←`/`Shift+→` (or
 //! `h`/`l`) scroll a chart four columns left or right. The wheel scrolls three rows; a horizontal wheel or trackpad
@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -38,6 +39,7 @@ use spidair_types::ImageContent;
 use super::{Badge, DIVIDER_COLS, RenderCtx, SideView, ViewIcon};
 use crate::keys::{self, PanelAction, PanelContext};
 use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan, open_in_system_viewer, write_temp_file};
+use crate::panel::motion;
 use crate::panel::viewer::{self, DiagramId, Viewer, ViewerConfig};
 use crate::panel::wheel::Wheel;
 use crate::panel::zoom::{self, ZoomChange};
@@ -136,7 +138,7 @@ impl Entry {
     }
 }
 
-/// The side panel's Diagrams view. See the [module docs](self).
+/// The side panel's Canvas view. Its id stays `diagrams`, the tab's name until 30 Dec 2026: saved layouts hold it. See the [module docs](self).
 pub struct DiagramsView {
     viewer: Viewer,
     /// Where the pointer was at the last move of a ctrl+drag that pans the shown item.
@@ -232,6 +234,15 @@ impl DiagramsView {
     /// listed before (the same data) is selected again, at the scroll it was left at.
     pub fn show_image(&mut self, image: &ImageContent) {
         self.list_image(image, image_label(image));
+    }
+
+    /// [`Self::show_image`], but what is on show stays on show: the image is one more entry to step to.
+    pub fn list_behind(&mut self, image: &ImageContent) {
+        let on_show = self.current;
+        self.show_image(image);
+        if let Some(on_show) = on_show {
+            self.move_to(on_show);
+        }
     }
 
     /// [`Self::show_image`] with the text `label` for its foot.
@@ -361,7 +372,7 @@ impl DiagramsView {
         repaint
     }
 
-    /// The Diagrams tab is not drawn: its kitty images must leave the terminal too (see [`ImageView::hide`]). A no-op
+    /// The Canvas tab is not drawn: its kitty images must leave the terminal too (see [`ImageView::hide`]). A no-op
     /// for an image not on the terminal.
     pub fn hide_images(&mut self) {
         for entry in &mut self.entries {
@@ -369,6 +380,12 @@ impl DiagramsView {
                 image.view.hide();
             }
         }
+    }
+
+    /// Whether the shown image's picture is still being made. Nothing wakes the screen when it is ready.
+    fn picture_pending(&self) -> bool {
+        let current = self.current.and_then(|i| self.entries.get(i));
+        matches!(current, Some(Entry::Image(image)) if image.view.pending())
     }
 
     /// The position of `shown` in `entries`.
@@ -475,7 +492,7 @@ fn key_of(data: &str) -> u64 {
     hasher.finish()
 }
 
-/// The MIME type of an image file the Diagrams view shows (PNG or JPEG, by extension), `None` for any other file.
+/// The MIME type of an image file the Canvas view shows (PNG or JPEG, by extension), `None` for any other file.
 fn image_file_mime(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -484,7 +501,7 @@ fn image_file_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Whether `path` is an image file the Diagrams view shows (PNG or JPEG): the Files tab opens it there.
+/// Whether `path` is an image file the Canvas view shows (PNG or JPEG): the Files tab opens it there.
 #[must_use]
 pub fn is_image_file(path: &Path) -> bool {
     image_file_mime(path).is_some()
@@ -535,7 +552,7 @@ impl SideView for DiagramsView {
     }
 
     fn title(&self) -> &'static str {
-        "Diagrams"
+        "Canvas"
     }
 
     fn icon(&self) -> ViewIcon {
@@ -545,6 +562,18 @@ impl SideView for DiagramsView {
     fn shows_picture(&self) -> bool {
         let shown = |entry: &Entry| matches!(entry, Entry::Image(image) if image.view.on_terminal());
         self.entries.iter().any(shown)
+    }
+
+    fn shows_documents(&self) -> bool {
+        true
+    }
+
+    fn tick_shown(&mut self, _now: Instant, shown: bool) -> bool {
+        shown && self.picture_pending()
+    }
+
+    fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
+        (shown && self.picture_pending()).then(|| now + Duration::from_millis(motion::FRAME_MS))
     }
 
     fn accepts(&self, path: &Path) -> bool {
@@ -1069,7 +1098,7 @@ mod tests {
     /// The flowchart of the panel review example: its `Redirect to sign-in` box is the widest row.
     const REDIRECT: &str = "```mermaid\nflowchart TD\n    A[Client request] --> B{Session valid?}\n    B -->|yes| C[Load session]\n    B -->|no| D[Redirect to sign-in]\n    C --> E[Render page]\n```\n";
 
-    /// Draws the Diagrams tab with `fence` open at `total` columns, `height` rows: the screen as cells.
+    /// Draws the Canvas tab with `fence` open at `total` columns, `height` rows: the screen as cells.
     fn screen_of(fence: &str, total: u16, height: u16) -> (SidePanel, Buffer) {
         let mut p = panel();
         view(&mut p).open_newest(fence, 200);
@@ -1310,6 +1339,43 @@ mod tests {
         }
     }
 
+    // The picture is decoded off the screen's thread and nothing wakes the screen for it: without frames of its own an
+    // opened image stayed blank until a key was pressed (live test, 2 January 2027).
+    #[test]
+    fn a_shown_image_asks_for_frames_until_its_picture_is_taken() {
+        let mut p = panel();
+        view(&mut p).set_images(
+            ImageMode::Auto,
+            Caps {
+                kitty: true,
+                sixel: false,
+                color: true,
+                truecolor: true,
+            },
+        );
+        view(&mut p).show_image(&png_image(8));
+        let start = Instant::now();
+        draw_buf(&mut p, 200);
+        assert_eq!(
+            view(&mut p).deadline_shown(start, true),
+            Some(start + Duration::from_millis(motion::FRAME_MS)),
+            "the next frame"
+        );
+        assert_eq!(
+            view(&mut p).deadline_shown(start, false),
+            None,
+            "a hidden tab asks for none"
+        );
+        assert!(!view(&mut p).tick_shown(start, false));
+        while view(&mut p).tick_shown(Instant::now(), true) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the picture arrives");
+            thread::sleep(Duration::from_millis(2));
+            draw_buf(&mut p, 200);
+        }
+        assert_eq!(view(&mut p).deadline_shown(start, true), None);
+        assert!(view(&mut p).shows_picture(), "the picture is on the terminal");
+    }
+
     #[test]
     fn an_image_the_terminal_cannot_draw_says_so_and_o_or_enter_opens_it() {
         let mut p = panel();
@@ -1395,10 +1461,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             buf = draw_buf(&mut p, total);
         }
-        assert!(
-            drawn(&buf),
-            "the Diagrams area is drawn with half blocks, not left empty"
-        );
+        assert!(drawn(&buf), "the Canvas area is drawn with half blocks, not left empty");
 
         view(&mut p).opener = record_open;
         assert!(view(&mut p).on_key(key(KeyCode::Char('o'))));

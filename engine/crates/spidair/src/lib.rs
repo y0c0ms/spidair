@@ -83,6 +83,7 @@ mod cmd_update;
 mod cmd_usage;
 mod compact_headless;
 mod compact_host;
+mod document_tool;
 mod edit_baseline;
 #[expect(
     clippy::print_stderr,
@@ -109,6 +110,7 @@ mod ext_install;
 )]
 mod ext_port;
 mod ext_screen;
+mod ext_settings;
 mod external_host;
 mod external_trust;
 mod footer_data;
@@ -340,6 +342,7 @@ fn skip_incompatible(extra: Vec<Box<dyn Extension>>, manifests: &[&'static str])
             Scanned { dir, file, loaded }
         })
         .collect();
+    ext_host::set_user_manifests(user.clone());
     let entries = resolve(&builtin_manifests(), &user, &ExtConfig::default(), &host, &[]);
     let mut dropped: Vec<String> = Vec::new();
     for entry in entries {

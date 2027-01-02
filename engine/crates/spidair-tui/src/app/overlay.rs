@@ -10,8 +10,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
+use crate::boot::glyph::GlyphTier;
 use crate::component::{Component, Handled};
-use crate::overlay::{Overlay, Panel, PanelOutcome};
+use crate::overlay::{Overlay, Panel, PanelOutcome, UsagePanel};
 use crate::prompt_frame::icons::Glyphs;
 use crate::theme::Theme;
 
@@ -83,6 +84,9 @@ impl App {
         if let Overlay::Skills(panel) = &mut overlay {
             panel.set_wheel(self.panel.wheel);
         }
+        if let Overlay::Usage(panel) = &mut overlay {
+            panel.set_wheel(self.panel.wheel);
+        }
         self.overlay = Some(overlay);
         let low_motion = self.overlay_fade.low_motion;
         self.overlay_fade = if low_motion {
@@ -95,6 +99,35 @@ impl App {
             }
         };
         self.dirty = true;
+    }
+
+    /// The `/usage` answer has arrived: its popup waits until no question and no other panel is in front.
+    pub(super) fn set_usage(&mut self, providers: Vec<crate::overlay::usage::UsageProvider>) {
+        if matches!(self.overlay, Some(Overlay::Usage(_))) {
+            self.overlay = None;
+        }
+        let ascii = self.glyph_tier == GlyphTier::Ascii;
+        self.usage_waiting = Some(UsagePanel::new(providers, ascii));
+    }
+
+    /// Opens the waiting `/usage` popup when the screen is free. A question that comes while it is open goes in front of
+    /// it (the popup would take the question's keys and hide it) and it comes back after the answer; the keys typed just
+    /// then are held as for a question that comes while the user types, so an Enter meant to close the popup answers
+    /// nothing.
+    pub(super) fn place_usage(&mut self, now: Instant) {
+        if self.dialogs.is_empty() {
+            if self.overlay.is_none()
+                && let Some(panel) = self.usage_waiting.take()
+            {
+                self.open_overlay(Overlay::Usage(panel));
+            }
+        } else if matches!(self.overlay, Some(Overlay::Usage(_)))
+            && let Some(Overlay::Usage(panel)) = self.overlay.take()
+        {
+            self.usage_waiting = Some(panel);
+            self.last_typed = Some(now);
+            self.dirty = true;
+        }
     }
 
     /// Low motion on or off (the setting). On, an open panel is drawn at once, with no fade; the default is off.

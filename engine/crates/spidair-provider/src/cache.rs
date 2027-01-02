@@ -213,9 +213,10 @@ impl Control {
         limit_breakpoints(body, self.options.max_breakpoints.min(MAX_BREAKPOINTS));
         order_ttls(body);
         let next = fingerprint(body);
+        let wire_len = body["messages"].as_array().map_or(0, Vec::len);
         self.options
             .stats
-            .remember_header(crate::stats::digest(messages), next.leading_digest());
+            .remember_header(crate::stats::digest(messages), next.leading_digest(), wire_len);
         let (bust, taken) = self.check(session, model, next, messages);
         if let Some(b) = &bust {
             tracing::warn!(
@@ -250,6 +251,11 @@ impl Control {
             && self.rewind_keeps_cache(r, model, messages, leading)
         {
             bust = None;
+            // Not a bust, so no warning: the log says why the history before this request's is not its head.
+            spidair_types::log_line(&format!(
+                "cache: moved back to {} kept wire messages; the cached prefix stays",
+                r.wire_len
+            ));
         }
         let switched = previous.is_some_and(|p| p.model != model.id || p.provider != model.provider);
         self.options.stats.remember_previous(PreviousRequest {
@@ -1237,6 +1243,14 @@ mod tests {
             .apply(&mut wire_body(&second), Some("s1"), &model, &kept)
             .finish(CacheUsage::default());
         (stats, kept)
+    }
+
+    #[test]
+    fn a_move_back_counts_the_kept_messages_as_they_are_on_the_wire() {
+        let (stats, kept) = after_two_prompts(1);
+        stats.rewind_to(&kept);
+        // The marked request sent one message; its answer is the second.
+        assert_eq!(stats.rewind().map(|r| r.wire_len), Some(2));
     }
 
     #[test]

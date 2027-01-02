@@ -238,6 +238,63 @@ async fn stop_and_resume_send_the_exact_wire_text() {
 }
 
 #[tokio::test]
+async fn a_frame_with_a_fractional_size_is_rounded_and_the_view_goes_on() {
+    let server = spawn(
+        TOKEN,
+        vec![
+            Out::Text(frame_json(1, JPEG_B64).replace(
+                r#""width":640,"height":480"#,
+                r#""width":1536.8,"height":864.4,"cssWidth":768.4"#,
+            )),
+            Out::Text(r#"{"v":1,"type":"status","driving":false,"tabId":null}"#.into()),
+        ],
+    )
+    .await;
+    let mut client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");
+    let mut frame = None;
+    let mut status = false;
+    for _ in 0..2 {
+        match next(&mut client).await {
+            ViewEvent::Frame(f) => frame = Some(f),
+            ViewEvent::Status { .. } => status = true,
+            other => panic!("{other:?}"),
+        }
+    }
+    let frame = frame.expect("the frame");
+    assert_eq!((frame.width, frame.height, frame.css_width), (1537, 864, Some(768)));
+    assert!(status, "the view goes on after it");
+}
+
+#[tokio::test]
+async fn commands_go_out_while_nobody_reads_a_full_event_queue() {
+    let captions = (0..100)
+        .map(|n| {
+            Out::Text(format!(
+                r#"{{"v":1,"type":"caption","tabId":7,"phase":"start","text":"step {n}"}}"#
+            ))
+        })
+        .collect();
+    let mut server = spawn(TOKEN, captions).await;
+    let client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");
+    // The captions arrive and fill the event queue; the viewer reads none of them.
+    sleep(Duration::from_millis(300)).await;
+    let stops = async {
+        for _ in 0..10 {
+            client.stop().await.expect("stop");
+        }
+    };
+    timeout(Duration::from_secs(5), stops)
+        .await
+        .expect("the stops are not held up by the events");
+    for _ in 0..10 {
+        let sent = timeout(Duration::from_secs(5), server.commands.recv())
+            .await
+            .expect("sent");
+        assert_eq!(sent.as_deref(), Some(r#"{"v":1,"type":"stop"}"#));
+    }
+}
+
+#[tokio::test]
 async fn a_viewer_of_the_browsers_window_says_so_and_takes_over() {
     let mut server = spawn(TOKEN, vec![]).await;
     let client = ViewClient::connect(&server.url, TOKEN).await.expect("connect");

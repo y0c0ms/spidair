@@ -1,5 +1,6 @@
 //! One run of the agent loop (Pi's `runLoop`): turns, streaming, tool batches.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use spidair_types::{
     Message, RequestWait, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome,
     ToolOutput, ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, log_line, without_nulls,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::agent::{Agent, spawn};
@@ -540,7 +541,8 @@ fn as_the_schemas_read(calls: &[ToolCall], find: impl Fn(&str) -> Option<Arc<dyn
         .collect()
 }
 
-/// Runs the calls of one response in parallel; results come back in call order.
+/// Runs the calls of one response in parallel, those of one queue ([`Tool::queue`]) one after another; results come back in
+/// call order.
 async fn execute_batch(
     agent: &Agent,
     calls: &[ToolCall],
@@ -568,6 +570,7 @@ async fn execute_batch(
     let calls = as_the_schemas_read(calls, find);
     let calls = calls.as_slice();
     let mut slots = Vec::with_capacity(calls.len());
+    let mut queues = HashMap::new();
     for call in calls {
         emit_start(agent, call);
         let tool = find(&call.name);
@@ -583,14 +586,15 @@ async fn execute_batch(
                     updates: ToolUpdates::default(),
                 };
                 let answered = Answered::default();
-                let task = tokio::spawn(run_call(
+                let run = run_call(
                     agent.clone(),
-                    tool,
+                    tool.clone(),
                     call.clone(),
                     ctx,
                     cancel.clone(),
                     answered.clone(),
-                ));
+                );
+                let task = tokio::spawn(in_turn(tool.queue(&call.arguments), &mut queues, run));
                 Slot::Running(task, answered)
             }
             (text, _) => {
@@ -625,6 +629,25 @@ async fn execute_batch(
         results.push(message);
     }
     results
+}
+
+/// `run` once the call before it in `queue` has run, or its task was dropped. `ends` holds the end of each queue's last call:
+/// a channel that closes with it.
+fn in_turn<F: Future>(
+    queue: Option<&'static str>,
+    ends: &mut HashMap<&'static str, oneshot::Receiver<()>>,
+    run: F,
+) -> impl Future<Output = F::Output> + use<F> {
+    let (ran, end) = oneshot::channel();
+    let before = queue.and_then(|queue| ends.insert(queue, end));
+    async move {
+        if let Some(before) = before {
+            before.await.ok();
+        }
+        let out = run.await;
+        drop(ran);
+        out
+    }
 }
 
 /// How long a tool has, once the run is aborted, to return on its own (its partial result is kept) before its task is

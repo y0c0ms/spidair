@@ -66,6 +66,7 @@ mod keys;
 mod mouse;
 mod names;
 mod path;
+pub(crate) use path::fill_from;
 mod query;
 pub mod roots;
 

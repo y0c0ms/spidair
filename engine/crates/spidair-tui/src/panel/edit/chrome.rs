@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::Stage;
 use super::{EditView, Mode, SAVED_SHOW};
 use crate::editor::Area;
 use crate::panel::changes_local::real_path;
@@ -93,7 +94,9 @@ impl EditView {
     /// The foot: the line count, the position in percent, why the file is plain when it is (only a large one says
     /// so) and the keys that apply now.
     pub(super) fn foot(&self) -> String {
-        let keys = self.stage().keys();
+        // A LaTeX source has lines on a page to go to.
+        let page = self.stage() == Stage::View && self.is_tex();
+        let keys = format!("{}{}", if page { "p page · " } else { "" }, self.stage().keys());
         let plain = self.plain_note().map_or(String::new(), |note| format!(" · {note}"));
         format!("{} lines · {}%{plain} · {keys}", self.lines(), self.percent())
     }

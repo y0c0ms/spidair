@@ -9,8 +9,14 @@ use loom::sync::Mutex;
 #[cfg(not(loom))]
 use std::sync::Mutex;
 
+use libsonic::SonicStream;
 use std::collections::VecDeque;
 use std::ops::DerefMut;
+
+/// The rate of the queued samples (the capture clock's).
+const QUEUE_RATE: u32 = 16_000;
+/// The samples given to the time stretcher at a time: little is stretched ahead, so a new speed is heard at once.
+const STRETCH_STEP: usize = 160;
 
 /// Which lane a queued chunk is in: a sentence of a generation, or the probe's tone (which no stop drops).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +25,79 @@ enum Lane {
     Probe,
 }
 
-/// One queued chunk, with the samples already played.
-#[derive(Debug)]
+/// One queued chunk. The samples are kept as they were made; a speed other than 1 stretches them as they are taken,
+/// keeping the pitch (Sonic), so no audio is ever made again for a new speed.
 struct Chunk {
     lane: Lane,
     samples: Vec<f32>,
+    /// The samples played, or given to the stretcher.
     pos: usize,
+    /// Set from the first sample taken at another speed than 1.
+    stretch: Option<SonicStream>,
+    flushed: bool,
+}
+
+impl Chunk {
+    fn new(lane: Lane, samples: Vec<f32>) -> Self {
+        Self {
+            lane,
+            samples,
+            pos: 0,
+            stretch: None,
+            flushed: false,
+        }
+    }
+
+    /// Fills the start of `out` with what comes next at `speed`, and says how many samples that was.
+    fn read(&mut self, out: &mut [f32], speed: f32) -> usize {
+        if self.stretch.is_none() && (speed - 1.0).abs() > f32::EPSILON {
+            // It cannot refuse this rate and one channel; if it did, the chunk would play as it is.
+            self.stretch = SonicStream::new(QUEUE_RATE, 1).ok();
+        }
+        let Some(stretch) = self.stretch.as_mut() else {
+            let take = (self.samples.len() - self.pos).min(out.len());
+            out[..take].copy_from_slice(&self.samples[self.pos..self.pos + take]);
+            self.pos += take;
+            return take;
+        };
+        stretch.set_speed(speed);
+        while stretch.available_frames() < out.len() && !self.flushed {
+            if self.pos < self.samples.len() {
+                let end = (self.pos + STRETCH_STEP).min(self.samples.len());
+                stretch.write_f32(&self.samples[self.pos..end]);
+                self.pos = end;
+            } else {
+                stretch.flush();
+                self.flushed = true;
+            }
+        }
+        let made = stretch.read_f32(out.len());
+        out[..made.len()].copy_from_slice(&made);
+        made.len()
+    }
+
+    fn is_over(&self) -> bool {
+        self.pos == self.samples.len()
+            && self
+                .stretch
+                .as_ref()
+                .is_none_or(|stretch| self.flushed && stretch.available_frames() == 0)
+    }
+}
+
+impl std::fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chunk")
+            .field("lane", &self.lane)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// The speed the sentences play at; `None` is 1.
+    speed: Option<f32>,
     /// The lowest generation still accepted: a stop of `g` raises it to `g + 1`.
     floor: u64,
     /// Set by a stop of `u64::MAX`, which has no next generation: every later sentence is refused.
@@ -83,27 +152,25 @@ impl PlayQueue {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The sentences play at `speed` from the next samples taken on, the one playing now too.
+    #[expect(clippy::cast_possible_truncation, reason = "a speed of 0.75 to 2")]
+    pub(crate) fn set_speed(&self, speed: f64) {
+        self.lock().speed = Some(speed.clamp(0.75, 2.0) as f32);
+    }
+
     /// Queues a sentence of `generation`. Returns false, and queues nothing, when the generation was stopped.
     pub(crate) fn enqueue(&self, generation: u64, samples: Vec<f32>) -> bool {
         let mut inner = self.lock();
         if inner.closed || generation < inner.floor {
             return false;
         }
-        inner.chunks.push_back(Chunk {
-            lane: Lane::Sentence(generation),
-            samples,
-            pos: 0,
-        });
+        inner.chunks.push_back(Chunk::new(Lane::Sentence(generation), samples));
         true
     }
 
     /// Queues the probe's tone behind the sentences already queued. No stop drops it.
     pub(crate) fn enqueue_probe(&self, samples: Vec<f32>) {
-        self.lock().chunks.push_back(Chunk {
-            lane: Lane::Probe,
-            samples,
-            pos: 0,
-        });
+        self.lock().chunks.push_back(Chunk::new(Lane::Probe, samples));
     }
 
     /// Drops generation `generation` and refuses it from now on. Returns whether any of its samples were still queued.
@@ -127,21 +194,22 @@ impl PlayQueue {
         let mut probe_at = None;
         let mut speaking = None;
         let mut filled = 0;
+        let speed = inner.speed.unwrap_or(1.0);
         while filled < n {
             let Some(front) = inner.chunks.front_mut() else { break };
             if front.lane == Lane::Probe && front.pos == 0 && probe_at.is_none() {
                 probe_at = Some(filled);
             }
-            let take = (front.samples.len() - front.pos).min(n - filled);
+            // The probe's tone is measured: it is never stretched.
+            let speed = if front.lane == Lane::Probe { 1.0 } else { speed };
+            let take = front.read(&mut out[filled..], speed);
             if let Lane::Sentence(generation) = front.lane
                 && take > 0
             {
                 speaking.get_or_insert(generation);
             }
-            out[filled..filled + take].copy_from_slice(&front.samples[front.pos..front.pos + take]);
-            front.pos += take;
             filled += take;
-            if front.pos < front.samples.len() {
+            if !front.is_over() {
                 break;
             }
             let lane = front.lane;
@@ -188,6 +256,74 @@ impl PlayQueue {
 #[cfg(test)]
 mod tests {
     use super::PlayQueue;
+
+    /// A new speed holds for the sentence that plays, the pitch stays, and every sample is heard once.
+    #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "small test signals"
+    )]
+    fn a_new_speed_shortens_what_plays_now_and_keeps_its_pitch() {
+        // 200 Hz at 16 kHz, two seconds.
+        let tone: Vec<f32> = (0..32_000)
+            .map(|n| (n as f32 * std::f32::consts::TAU * 200.0 / 16_000.0).sin() * 0.5)
+            .collect();
+        for speed in [0.75, 1.25, 2.0] {
+            let q = PlayQueue::new();
+            assert!(q.enqueue(1, tone.clone()));
+            let heard = q.take(16_000).samples;
+            assert_eq!(heard, tone[..16_000], "at 1 the samples are as they were made");
+            q.set_speed(speed);
+            let (mut rest, mut done) = (Vec::new(), Vec::new());
+            while done != [1] {
+                let taken = q.take(320);
+                rest.extend(taken.samples);
+                done = taken.done;
+                assert!(rest.len() < 40_000, "the sentence ends");
+            }
+            let want = 16_000.0 / speed as f32;
+            assert!(
+                (rest.len() as f32 - want).abs() < 1_000.0,
+                "{speed}: {} samples",
+                rest.len()
+            );
+            let body = &rest[1_000..rest.len() - 2_000];
+            let rises = body.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            let hz = rises as f32 * 16_000.0 / body.len() as f32;
+            assert!((hz - 200.0).abs() < 8.0, "{speed}: {hz} Hz");
+        }
+    }
+
+    /// A chunk is over only when its samples are all given and, at a speed, the stretcher has given back what it held.
+    #[test]
+    fn a_chunk_stays_over_until_the_stretcher_has_given_back_its_last_frames() {
+        let mut chunk = super::Chunk::new(super::Lane::Sentence(1), vec![0.25; 16_000]);
+        // Short reads: the flush comes when fewer frames than one read are held, and the stretcher may still hold more.
+        let mut out = [0.0f32; 8];
+        let mut flushed_with_frames = false;
+        for _ in 0..20_000 {
+            chunk.read(&mut out, 2.0);
+            if chunk.flushed && chunk.stretch.as_ref().is_some_and(|s| s.available_frames() > 0) {
+                flushed_with_frames = true;
+                assert!(!chunk.is_over(), "frames are still held by the stretcher");
+            }
+            if chunk.is_over() {
+                break;
+            }
+        }
+        assert!(
+            flushed_with_frames,
+            "the chunk was flushed while the stretcher held frames"
+        );
+        assert!(chunk.is_over(), "and it is over once they are given back");
+    }
+
+    #[test]
+    fn a_chunk_says_its_lane_and_how_far_it_has_played() {
+        let chunk = super::Chunk::new(super::Lane::Sentence(7), vec![0.0; 10]);
+        assert_eq!(format!("{chunk:?}"), "Chunk { lane: Sentence(7), pos: 0, .. }");
+    }
 
     #[test]
     fn stop_after_play_drops_queue() {

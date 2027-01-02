@@ -395,6 +395,7 @@ impl Dictation {
                 voiced_ms: None,
                 alone_ms: None,
                 faint: false,
+                utt: None,
             });
         }
         if to - self.settled_to >= PIECE {
@@ -419,6 +420,7 @@ impl Dictation {
                     voiced_ms: Some(ms_of(self.voiced)),
                     alone_ms: None,
                     faint: false,
+                    utt: None,
                 });
             }
             Err(error) => {
@@ -473,6 +475,7 @@ fn notice(kind: &str, detail: &str) {
     say(Event::Notice {
         kind: kind.into(),
         detail: detail.into(),
+        utt: None,
     });
 }
 

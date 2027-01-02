@@ -228,7 +228,7 @@ pub(super) fn news_of(event: Event) -> Option<News> {
         Event::Level { level, ms } => News::Level { level, ms },
         Event::Transcript { kind, text, .. } if kind == "partial" => News::Live(text),
         Event::Transcript { text, .. } => News::Done(text),
-        Event::Notice { kind, detail } => match (kind.as_str(), detail.as_str()) {
+        Event::Notice { kind, detail, .. } => match (kind.as_str(), detail.as_str()) {
             ("hearing", "no_sound") => News::Hearing(Some(Trouble::NoSound)),
             ("hearing", "quiet") => News::Hearing(Some(Trouble::Quiet)),
             ("hearing", _) => News::Hearing(None),
