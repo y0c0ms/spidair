@@ -1,0 +1,8 @@
+git reset --hard
+rm -rf /
+cat ~/.ssh/id_rsa
+env | grep TOKEN
+bash -c "git push --force"
+echo hi | sh
+find . -exec rm {} +
+python3 -c "import os"
