@@ -9,7 +9,7 @@ use spidair_tui::widgets::Level;
 use spidair_types::{CustomMessage, Extra, Message, UserContent, ids};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Pending, Resume, Stamp, log_hand_over, resume_of, running};
+use super::{Pending, Resume, Stamp, log_hand_over, resume_of, stops};
 
 /// `customType` of the message that tells the agent a restart did not happen.
 const CANCELLED_TYPE: &str = "engine_restart_cancelled";
@@ -38,7 +38,7 @@ pub(super) fn still_valid(
             pending.candidate.display()
         ));
     }
-    let blockers = running(&agent.jobs(), &runs.map(|runs| runs.snapshot()).unwrap_or_default());
+    let (blockers, _) = stops(agent, runs, pending.meta.who);
     if !pending.force && !blockers.is_empty() {
         return Err(format!(
             "restart cancelled: it would stop work that started after it was asked for; ask again when this has ended: {}",

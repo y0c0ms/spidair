@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::chrome::fit_left;
 use super::jobs::Write;
 use super::marks::{self, Kind};
+use super::proposal;
 use super::{
     CHIP_DIFF, CHIP_FILE, EMPTY_FILE, EditView, Focus, GAP, Instant, Level, MIN_PATH, Mode, NO_CHANGES, NOT_CHANGED,
     Stage, UNSAVED,
@@ -30,6 +31,9 @@ impl EditView {
         }
         if self.focus == Focus::Nav && matches!(self.mode, Mode::Compare | Mode::Patch) {
             return self.tab_key(key);
+        }
+        if let Some(used) = self.review_key(key, now) {
+            return used;
         }
         match self.focus {
             Focus::Edit => self.edit_key(key, now),
@@ -108,7 +112,8 @@ impl EditView {
             KeyCode::Char(']') if plain => self.walk(1),
             KeyCode::Char('e') if plain => self.request_external(),
             KeyCode::Char('y') if plain => self.request_copy(),
-            _ => false,
+            // `p`: the page of the line on show (a LaTeX source).
+            code => plain && code == KeyCode::Char('p') && self.ask_page(),
         }
     }
 
@@ -327,7 +332,8 @@ impl EditView {
         if !area.contains(at) {
             return false;
         }
-        if self.mode == Mode::File {
+        // A click on a proposal only takes the keys: `y` and `n` are next.
+        if self.mode == Mode::File && !self.reviewing() {
             self.focus = Focus::Edit;
             if let Some(buffer) = &mut self.area {
                 buffer.set_read_only(false);
@@ -495,7 +501,11 @@ impl EditView {
         buf.set_stringn(
             rect.x,
             rect.y,
-            self.foot(),
+            if self.reviewing() {
+                proposal::KEYS_PROPOSAL.into()
+            } else {
+                self.foot()
+            },
             usize::from(rect.width),
             theme.fg(Token::Dim),
         );
@@ -510,6 +520,7 @@ impl EditView {
         match self.mode {
             Mode::Diff | Mode::Patch => self.draw_diff(rect, buf, theme),
             Mode::Compare => self.draw_compare(rect, buf, theme),
+            Mode::File if self.reviewing() => self.draw_review(rect, buf, theme),
             Mode::File => self.draw_file(rect, buf, theme),
             Mode::Marked => {
                 self.draw_marked(rect, buf, theme);

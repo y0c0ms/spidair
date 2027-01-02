@@ -17,8 +17,8 @@ use spidair_tui::panel::settings::PanelSettings;
 use spidair_tui::panel::viewer::{self, InvalidWidthPct, Viewer, ViewerConfig, panel_width};
 use spidair_types::{AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message};
 
-/// The Diagrams view's viewer of `app`: the diagrams the session opened and the shown one.
-#[expect(clippy::expect_used, reason = "test helper: the app always has its Diagrams view")]
+/// The Canvas view's viewer of `app`: the diagrams the session opened and the shown one.
+#[expect(clippy::expect_used, reason = "test helper: the app always has its Canvas view")]
 fn viewer(app: &App) -> &Viewer {
     app.diagrams().expect("diagrams view").viewer()
 }
@@ -55,7 +55,7 @@ fn quiet_app() -> App {
 }
 
 /// An app that shows the assistant message `md` in its transcript without opening its diagram (a replayed
-/// transcript does not open the Diagrams view), so a click opens the diagram.
+/// transcript does not open the Canvas view), so a click opens the diagram.
 fn app_with(md: &str) -> App {
     let mut app = quiet_app();
     let msg = AssistantMessage {
@@ -69,7 +69,7 @@ fn app_with(md: &str) -> App {
     app
 }
 
-/// Alt+`key`: a side panel key (alt+2 is the Diagrams tab, which gives it the keys).
+/// Alt+`key`: a side panel key (alt+2 is the Canvas tab, which gives it the keys).
 fn press_alt(app: &mut App, key: char) {
     app.handle_terminal(
         Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)),
@@ -197,12 +197,12 @@ fn click_elsewhere_does_nothing() {
 fn the_column_is_drawn_only_while_a_diagram_is_open() {
     let mut app = app_with(FLOW);
     let rows = placeholder_rows(&draw(&mut app, 100, 30));
-    let diagrams_header = |screen: &[String]| screen.iter().any(|r| r.contains("Diagrams") || r.contains("D…"));
+    let diagrams_header = |screen: &[String]| screen.iter().any(|r| r.contains("Canvas") || r.contains("C…"));
     assert!(!diagrams_header(&draw(&mut app, 100, 30)), "closed: no column");
     click(&mut app, rows[0]);
     assert!(
         diagrams_header(&draw(&mut app, 100, 30)),
-        "opened: the Diagrams tab takes the column"
+        "opened: the Canvas tab takes the column"
     );
 }
 
@@ -599,7 +599,7 @@ fn a_diagram_that_does_not_render_shows_the_error_in_the_panel() {
     assert!(placeholder_rows(&screen).is_empty(), "{screen:#?}");
 }
 
-// ---- Diagrams tab model: new-diagram queue, per-diagram scroll, newest first, body rendering ----
+// ---- Canvas tab model: new-diagram queue, per-diagram scroll, newest first, body rendering ----
 
 /// A closed mermaid body (no fences) with `label` in its first node and enough rows to scroll.
 fn tall_src(label: &str) -> String {

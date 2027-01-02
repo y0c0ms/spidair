@@ -2,12 +2,12 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: "screen(&draw(&mut p, 40, 14))"
 ---
-┃  1·D Diagrams  1/1 · 100%        D  »
+┃  1·D Canvas  1/1 · 100%          D  »
 ┃ ──────────────────────────────────────
+┃  open: type or paste a path · ctrl+l
 ┃ ────────────┐     ┌───────────────────
 ┃  raw events │────▸│ Normalise each rec
 ┃ ────────────┘     └───────────────────
-┃
 ┃
 ┃
 ┃

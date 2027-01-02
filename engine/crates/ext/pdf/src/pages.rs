@@ -82,6 +82,13 @@ impl Pages {
         })
     }
 
+    /// Whether the picture for `key` is the one on the screen.
+    #[must_use]
+    pub fn shows(&self, key: &PageKey) -> bool {
+        let shown = self.slots.get(&key.page).and_then(|slot| slot.shown.as_ref());
+        shown.is_some_and(|picture| picture.key == *key)
+    }
+
     /// Whether a picture waits to be decoded or encoded: the screen must draw again when it is. One that does not decode
     /// is not waited for.
     #[must_use]

@@ -18,7 +18,8 @@ serde_json.workspace = true
 shlex.workspace = true
 similar.workspace = true
 spidair-voice.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile.workspace = true

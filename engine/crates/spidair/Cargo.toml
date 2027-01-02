@@ -88,7 +88,7 @@ base64.workspace = true
 shuttle.workspace = true
 ratatui.workspace = true
 wiremock.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process", "test-util"] }
 spidair-testkit.workspace = true
 image.workspace = true
 proptest.workspace = true

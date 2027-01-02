@@ -142,6 +142,12 @@ fn differs(context: &str, old: &str, new: &str) -> String {
 /// The invariant between the request numbered `earlier` and the one numbered `later` (1-based, in arrival order of their
 /// session). The error names the later request, the message, the block and the first differing bytes.
 pub fn check_pair(earlier: usize, prev: &Value, later: usize, next: &Value) -> Result<(), String> {
+    check_settings(earlier, prev, later, next)?;
+    check_history(earlier, prev, later, next)
+}
+
+/// The part of [`check_pair`] that a move back keeps too: the model and what the request sends ahead of its messages.
+pub fn check_settings(earlier: usize, prev: &Value, later: usize, next: &Value) -> Result<(), String> {
     for field in ["model", "tools", "system", "tool_choice", "thinking", "output_config"] {
         let (old, new) = (content(&prev[field]).to_string(), content(&next[field]).to_string());
         if old != new {
@@ -151,6 +157,21 @@ pub fn check_pair(earlier: usize, prev: &Value, later: usize, next: &Value) -> R
             ));
         }
     }
+    Ok(())
+}
+
+/// Whether the first `count` messages stand in both requests, byte for byte as the cache reads them (`cache_control`
+/// markers aside). False for a count of 0 or one that either request does not reach.
+pub fn same_head(prev: &Value, next: &Value, count: usize) -> bool {
+    let (old, new) = (messages(prev), messages(next));
+    let same = |(a, b): (&WireMessage, &WireMessage)| {
+        a.role == b.role && a.fields == b.fields && a.blocks.iter().map(|x| &x.0).eq(b.blocks.iter().map(|x| &x.0))
+    };
+    count > 0 && old.len() >= count && new.len() >= count && old.iter().zip(&new).take(count).all(same)
+}
+
+/// The part of [`check_pair`] about the messages: the ones of `prev` stand at the head of `next`.
+fn check_history(earlier: usize, prev: &Value, later: usize, next: &Value) -> Result<(), String> {
     let mut old = messages(prev);
     while old.last().is_some_and(WireMessage::is_directive) {
         old.pop();

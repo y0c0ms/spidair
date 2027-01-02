@@ -11,7 +11,7 @@
 //!   parsing, the config and models load, and the same session open an interactive resume does, prints its version and
 //!   commit and exits 0. Non-zero, a timeout or a garbage line refuses the restart and the old engine keeps running;
 //! - a refusal while background jobs or async subagent runs are still going, unless `force`: a restart would kill
-//!   them;
+//!   them. The operator's `/restart` goes ahead over subagent runs, which the new engine resumes (see [`stops`]);
 //! - the hand-over: the request waits for the end of the turn (the tool's result is saved first), then the session is
 //!   flushed and the UI thread restores the terminal and `exec`s the candidate with this session, the same arguments
 //!   and the restart variables ([`restart_env`]). Windows has no `exec`: the engine writes the hand-over to its
@@ -34,7 +34,7 @@ use spidair_approve::Approver;
 use spidair_ext::registry::NOTE_RESTART;
 use spidair_plan::PlanMode;
 use spidair_session::{Entry, Session};
-use spidair_subagents::model::RunNode;
+use spidair_subagents::model::{RunNode, RunStatus};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::{Handover, UiRequest};
 use spidair_tui::widgets::Level;
@@ -310,6 +310,8 @@ pub(crate) struct Accepted {
     candidate: PathBuf,
     resumed: Resumed,
     meta: Meta,
+    /// The working subagent runs the operator's restart goes ahead over: the new engine resumes them.
+    resumes: usize,
 }
 
 impl Handle {
@@ -379,7 +381,7 @@ impl Handle {
             .runs
             .get()
             .ok_or("restart refused: the engine is not ready for a restart")?;
-        let blockers = running(&agent.jobs(), &runs.snapshot());
+        let (blockers, going_on) = stops(agent, Some(runs), who);
         if !force && !blockers.is_empty() {
             return Err(refusal(&blockers));
         }
@@ -432,6 +434,7 @@ impl Handle {
             candidate,
             resumed,
             meta,
+            resumes: going_on,
         })
     }
 
@@ -502,8 +505,13 @@ impl Accepted {
 
     /// The operator's notice: now, or at the end of the run.
     fn operator_text(&self) -> String {
+        let resumes = match self.resumes {
+            0 => String::new(),
+            1 => "; 1 agent will be resumed".to_owned(),
+            n => format!("; {n} agents will be resumed"),
+        };
         format!(
-            "restarting into spidair {} ({} -> {}, preflight {:.1}s)",
+            "restarting into spidair {} ({} -> {}, preflight {:.1}s){resumes}",
             self.meta.to_version,
             self.meta.from_version,
             self.meta.to_version,
@@ -661,7 +669,8 @@ impl Checking {
     }
 }
 
-/// `/restart [path]`: the operator asks for the same checks, without a continuation and with no way to force.
+/// `/restart [path]`: the operator asks for the same checks, without a continuation and with no way to force. Working
+/// subagent runs do not refuse it (see [`stops`]).
 /// Answers whether a restart is now waiting for the end of the turn (or the caller's immediate hand-over).
 pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>, path: String) -> bool {
     let candidate = path.trim().to_owned();
@@ -911,6 +920,8 @@ async fn stop_for_hand_over(agent: &Agent, session: Option<&SharedSession>) {
         running.len(),
         running
     ));
+    // Before the jobs are cancelled: that suspends their runs, which the new build revives.
+    spidair_subagents::runner::hold_live_for_resume();
     agent.halt(HALT_GRACE).await;
     // The exec that follows ends the tasks that would send a cancelled job's group its SIGKILL.
     tokio::task::spawn_blocking(spidair_tools::process::finish_group_kills)
@@ -1069,6 +1080,27 @@ fn carried_queue_of(entries: &[Entry], from: &str) -> CarriedQueues {
         .and_then(|data| data.get("queued"))
         .and_then(|queued| serde_json::from_value(queued.clone()).ok())
         .unwrap_or_default()
+}
+
+/// What a restart asked for by `who` would stop for good, one line each, and how many working subagent runs it stops
+/// that the new engine resumes. The model's restart counts every job and run as lost (it says `force` to stop them);
+/// the operator's `/restart` goes ahead over the runs of the open session and the jobs that wait for runs.
+fn stops(agent: &Agent, runs: Option<&Arc<Registry>>, who: Who) -> (Vec<String>, usize) {
+    let mut jobs = agent.jobs();
+    let mut nodes = runs.map(|runs| runs.snapshot()).unwrap_or_default();
+    let mut resumes = 0;
+    if who == Who::Operator
+        && let Some(runs) = runs
+        && let Some(open) = runs.open_session()
+    {
+        jobs.retain(|job| !agent.is_delegated_job(&job.id));
+        nodes.retain(|run| {
+            let own = runs.run_session(&run.id).flatten().as_ref() == Some(&open);
+            resumes += usize::from(own && matches!(run.status, RunStatus::Queued | RunStatus::Running));
+            !own
+        });
+    }
+    (running(&jobs, &nodes), resumes)
 }
 
 /// Refuses a restart while things run: one line per running job and subagent run.
@@ -2045,13 +2077,18 @@ mod tests {
 
     /// [`attached`] for the session given: the engine that runs it, with its own handle on the session file.
     fn attached_to(session: Session) -> (Arc<Handle>, SharedSession) {
-        // The running binary is the test binary: a candidate script is then another build, as a rebuild would be.
-        remember_exe();
-        let shared: SharedSession = Arc::new(Mutex::new(session));
         let agent = Agent::new(spidair_agent::AgentConfig::new(
             Arc::new(Silent),
             spidair_types::Model::default(),
         ));
+        attached_with(session, agent)
+    }
+
+    /// [`attached_to`] for the agent given.
+    fn attached_with(session: Session, agent: Agent) -> (Arc<Handle>, SharedSession) {
+        // The running binary is the test binary: a candidate script is then another build, as a rebuild would be.
+        remember_exe();
+        let shared: SharedSession = Arc::new(Mutex::new(session));
         let handle = Arc::new(Handle::default());
         handle.attach(
             &args(&[]),
@@ -2268,6 +2305,119 @@ mod tests {
         };
         assert_eq!(level, Level::Error);
         assert!(text.contains("no session file"), "{text}");
+    }
+
+    #[cfg(unix)]
+    /// The working runs of the open session are resumed, so they do not refuse the operator's `/restart`; the model's
+    /// restart still needs `force` for them, and a run of another session would not come back by itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operator_restart_goes_ahead_over_working_agents_and_says_how_many_it_resumes() {
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = script(dir.path(), "op-spidair", "echo 'spidair 0.2.0 (abcd)'; exit 0");
+        let path = candidate.display().to_string();
+        let (handle, _shared) = attached(dir.path());
+        let runs = Arc::clone(handle.runs.get().unwrap());
+        let launch = |session: &str| {
+            runs.set_session(Some(session.to_owned()));
+            let cwd = dir.path().to_path_buf();
+            runs.add(None, "worker", "task", 1, cwd, None, None, false).unwrap().id
+        };
+        let other = launch("another");
+        launch("open");
+        launch("open");
+        // A run of the open session that has ended is no running thing, and is not resumed.
+        let finished = launch("open");
+        runs.set_status(&finished, RunStatus::Done).unwrap();
+        assert!(!command(&ui, Arc::clone(&handle), path.clone()).await);
+        let UiRequest::Notify { text, level, .. } = next_notice(&mut rx).await else {
+            panic!("a notice")
+        };
+        assert_eq!(level, Level::Error);
+        assert!(text.contains("1 thing is") && text.contains(&other), "{text}");
+        runs.set_status(&other, RunStatus::Done).unwrap();
+        let refused = handle.request(Some(&path), None, false, Who::Agent);
+        assert!(refused.is_err_and(|text| text.contains("2 things are")));
+        assert!(command(&ui, Arc::clone(&handle), path).await);
+        let UiRequest::Notify { text, .. } = next_notice(&mut rx).await else {
+            panic!("a notice")
+        };
+        assert!(text.ends_with("; 2 agents will be resumed"), "{text}");
+    }
+
+    /// The tool of the delegated job: its call leaves a job that waits for subagent runs and does not end.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Delegates {
+        kept: Mutex<Vec<spidair_types::JobCompleter>>,
+    }
+
+    #[cfg(unix)]
+    impl Tool for Delegates {
+        fn definition(&self) -> ToolDef {
+            ToolDef {
+                name: "delegate_work".into(),
+                description: "Hands work to subagent runs".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+                ..Default::default()
+            }
+        }
+
+        fn execute(&self, _call_id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+            Box::pin(async move {
+                let (mut job, completer) = spidair_types::Job::new("waiting for its runs");
+                job.delegated = true;
+                self.kept.lock().unwrap().push(completer);
+                Ok(ToolOutcome::Pending(job))
+            })
+        }
+    }
+
+    /// A job that waits for subagent runs (a delegated job) does not stop the operator's restart, as the runs of the open
+    /// session do not: the new engine resumes those runs.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operator_restart_goes_ahead_over_a_job_that_waits_for_its_runs() {
+        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = script(dir.path(), "op-spidair", "echo 'spidair 0.2.0 (abcd)'; exit 0");
+        let path = candidate.display().to_string();
+        let mock = spidair_testkit::mock_anthropic::MockAnthropic::start(vec![
+            spidair_testkit::mock_anthropic::Reply::ToolUse {
+                id: "toolu_1".into(),
+                name: "delegate_work".into(),
+                input: json!({}),
+                then_text: "waiting".into(),
+            },
+        ])
+        .await;
+        let model = spidair_types::Model {
+            id: "claude-test".into(),
+            name: "claude-test".into(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            base_url: mock.base_url(),
+            ..spidair_types::Model::default()
+        };
+        let provider = spidair_provider::provider_for(
+            &model,
+            spidair_provider::Auth::ApiKey(spidair_types::Secret("test-key".into())),
+        )
+        .expect("provider");
+        let mut cfg = spidair_agent::AgentConfig::new(provider, model);
+        cfg.tools = vec![Arc::new(Delegates::default())];
+        let agent = Agent::new(cfg);
+        let (handle, _shared) = attached_with(session_on_disk(dir.path()), agent.clone());
+        handle.runs.get().unwrap().set_session(Some("open".to_owned()));
+        agent.prompt(spidair_types::UserMessage::new("go")).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while agent.jobs().is_empty() {
+            assert!(Instant::now() < deadline, "the delegated job is started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(agent.jobs().iter().any(|job| agent.is_delegated_job(&job.id)));
+        assert!(command(&ui, Arc::clone(&handle), path).await);
     }
 
     #[cfg(unix)]

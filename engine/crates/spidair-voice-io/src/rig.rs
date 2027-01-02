@@ -41,6 +41,8 @@ pub(crate) enum Msg {
     Plain(Vec<i16>),
     /// A speech-to-text request answered (from its own thread).
     Stt(crate::transcribe::Done),
+    /// Whether the window of utterance `.0` that ended at sample `.1` is the user (none: it cannot be told).
+    Speaker(u64, u64, Option<bool>),
     /// A speech-to-text request of a dictation answered (from its own thread).
     Dictated(u64, dictate::Answer),
     /// The mic clip cannot be read (the detail names why).
@@ -247,6 +249,11 @@ impl Helper {
             Msg::Stt(done) => {
                 if let Some(session) = self.session.as_mut() {
                     session.stt_done(done);
+                }
+            }
+            Msg::Speaker(utt, at, him) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.speaker(utt, at, him);
                 }
             }
             Msg::Dictated(id, answer) => {

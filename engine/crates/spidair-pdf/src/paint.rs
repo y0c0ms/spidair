@@ -159,13 +159,34 @@ fn straight(pixel: PremultipliedColorU8) -> Rgba<u8> {
 /// The figure of a highlighted box (left, top, right, bottom): translucent yellow.
 #[must_use]
 pub fn mark(bbox: [f32; 4]) -> Option<Figure> {
+    mark_in(bbox, [255, 214, 0])
+}
+
+/// The figure of a box highlighted in `rgb`, as translucent as [`mark`]'s yellow.
+#[must_use]
+pub fn mark_in(bbox: [f32; 4], [r, g, b]: [u8; 3]) -> Option<Figure> {
     let [left, top, right, bottom] = bbox;
     Rect::from_ltrb(left, top, right, bottom)?;
     Some(Figure {
         points: vec![[left, top], [right, top], [right, bottom], [left, bottom]],
         closed: true,
         line: None,
-        fill: Some([255, 214, 0, 102]),
+        fill: Some([r, g, b, 102]),
+        stamp: None,
+    })
+}
+
+/// The line under a box (left, top, right, bottom) in `rgb`, solid and one point wide: the agent's highlights have it, so
+/// they are told from the operator's by more than their colour.
+#[must_use]
+pub fn underline(bbox: [f32; 4], [r, g, b]: [u8; 3]) -> Option<Figure> {
+    let [left, top, right, bottom] = bbox;
+    Rect::from_ltrb(left, top, right, bottom)?;
+    Some(Figure {
+        points: vec![[left, bottom], [right, bottom]],
+        closed: false,
+        line: Some(([r, g, b, 255], 1.0)),
+        fill: None,
         stamp: None,
     })
 }
@@ -175,6 +196,14 @@ mod tests {
     use super::*;
 
     const RED: [u8; 4] = [221, 51, 51, 255];
+
+    #[test]
+    fn an_underline_runs_along_the_foot_of_its_box_and_an_empty_box_has_none() {
+        let line = underline([10.0, 20.0, 60.0, 32.0], [1, 2, 3]).expect("a line");
+        assert_eq!(line.points, [[10.0, 32.0], [60.0, 32.0]]);
+        assert_eq!(line.line, Some(([1, 2, 3, 255], 1.0)));
+        assert!(underline([60.0, 20.0, 10.0, 32.0], [1, 2, 3]).is_none());
+    }
 
     fn at_scale(scale: [f32; 2], size: (u32, u32)) -> Window {
         Window {

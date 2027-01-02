@@ -98,6 +98,9 @@ pub(crate) struct Rewind {
     pub(crate) marked_at: u64,
     /// SHA-256 of the leading components of the request that wrote the mark, when it is known.
     pub(crate) leading: Option<[u8; 32]>,
+    /// The messages of that request as it was sent and its answer: what the move back kept and the provider has. 0 when
+    /// the request is not known.
+    pub(crate) wire_len: usize,
     /// The model of the request that wrote the mark.
     pub(crate) provider: String,
     pub(crate) model: String,
@@ -115,6 +118,8 @@ struct SentHeader {
     messages: [u8; 32],
     /// SHA-256 of the leading components (settings, tools, system, thinking) of that request.
     leading: [u8; 32],
+    /// The count of messages in the request body.
+    wire_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +221,7 @@ impl CacheStats {
             _ => None,
         });
         let mut log = self.lock();
+        let mut wire_len = 0;
         let born = log.born_ms;
         let leading = mark.and_then(|(i, a)| {
             if a.timestamp < born {
@@ -227,8 +233,9 @@ impl CacheStats {
             // A request can be built and never sent, changing the header under the same messages; only a
             // leading digest shared by every matching header is safe to trust for the mark.
             let mut matching = log.headers.iter().filter(|h| h.messages == written);
-            let first = matching.next()?.leading;
-            matching.all(|h| h.leading == first).then_some(first)
+            let first = matching.next()?;
+            wire_len = first.wire_len + 1;
+            matching.all(|h| h.leading == first.leading).then_some(first.leading)
         });
         log.rewind = mark.map(|(i, a)| Rewind {
             len: messages.len(),
@@ -236,6 +243,7 @@ impl CacheStats {
             after_mark: i,
             marked_at: a.timestamp,
             leading,
+            wire_len,
             provider: a.provider.clone(),
             model: a.model.clone(),
             api: a.api.clone(),
@@ -244,8 +252,12 @@ impl CacheStats {
 
     /// Records the messages digest and the leading components digest of a request about to be sent, so a later move
     /// back can find the settings its cache mark was written under.
-    pub(crate) fn remember_header(&self, messages: [u8; 32], leading: [u8; 32]) {
-        self.lock().headers.push(SentHeader { messages, leading });
+    pub(crate) fn remember_header(&self, messages: [u8; 32], leading: [u8; 32], wire_len: usize) {
+        self.lock().headers.push(SentHeader {
+            messages,
+            leading,
+            wire_len,
+        });
     }
 
     /// The move back recorded by [`CacheStats::rewind_to`]: the request it applies to checks it. It stays until that

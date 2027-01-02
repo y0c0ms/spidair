@@ -272,6 +272,52 @@ fn bundle_of(name: &str) -> Option<String> {
     Some(standard_bundle_of(name).map_or_else(|| name.to_owned(), str::to_owned))
 }
 
+/// Tools that get a bundle `enable_tools` does not name, with the phrases of a prompt that load it (`tool_search` finds it
+/// too): adding one changes no declaration a session has already sent, so no session re-reads its cached prompt for it.
+/// `document` (pdf-agent, 2026-12-30): the operator asked for a tool that costs no cache.
+const UNLISTED_TOOLS: &[(&str, &[&str])] = &[
+    (
+        "document",
+        &[
+            "docx",
+            "pdf",
+            "canvas",
+            "highlight",
+            "zoom",
+            "my thesis",
+            "the thesis",
+            "open the report",
+            "open my report",
+            "in the report",
+            "in the document",
+            "this sentence",
+            "the sentence",
+            "next sentence",
+            "mark it",
+            "mark this",
+            "mark that",
+            "mark the",
+        ],
+    ),
+    (
+        // Proposing changes to a source written together: beside `document`, never in it, whose declaration does not change.
+        "propose_edit",
+        &[
+            "docx",
+            "latex",
+            "my thesis",
+            "the thesis",
+            "open the report",
+            "open my report",
+            "in the report",
+            "in the document",
+            "this sentence",
+            "the sentence",
+            "next sentence",
+        ],
+    ),
+];
+
 /// The tools a mode may not offer. The bundle table (and so the `enable_tools` menu) lists the same bundles in every mode:
 /// a mode that lacks one of these gets a stand-in for it (see [`ModeGated`]).
 const MODE_GATED_TOOLS: &[&str] = &["ask_user_question"];
@@ -362,7 +408,10 @@ fn split_dormant(tools: Vec<Arc<dyn Tool>>, mcp_late: bool) -> (Vec<Arc<dyn Tool
             continue;
         }
         let name = tool.definition().name;
-        bundles.push(Bundle::new(name, &[], vec![tool]));
+        match UNLISTED_TOOLS.iter().find(|(unlisted, _)| *unlisted == name) {
+            Some((_, phrases)) => bundles.push(Bundle::unlisted(name, phrases, vec![tool])),
+            None => bundles.push(Bundle::new(name, &[], vec![tool])),
+        }
     }
     (eager, bundles)
 }
@@ -1635,6 +1684,69 @@ mod tests {
                 .ends_with("Current session swarm mode: Leads ON (4 layers).")
         );
         assert_eq!(swarm_section(&named(&["read", "bash"]), false), None);
+    }
+
+    /// The `document` tool (pdf-agent) costs no cache: it is dormant, `enable_tools` does not name it (so no declaration a
+    /// session sent changes for it), and a prompt that speaks of a PDF loads it.
+    #[test]
+    fn the_document_tool_is_on_no_menu_and_a_prompt_about_a_pdf_loads_it() {
+        let (eager, bundles) = split_dormant(named(&["read", "bash", "job", "document"]), false);
+        assert_eq!(names_of(&eager), ["read", "bash"]);
+        let registry = Registry::new(eager, bundles, None);
+        let menu = registry
+            .declared_tools(false)
+            .iter()
+            .map(|tool| tool.definition())
+            .find(|def| def.name == "enable_tools")
+            .expect("enable_tools");
+        let menu = serde_json::to_string(&menu).expect("json");
+        assert!(menu.contains("job") && !menu.contains("document"), "{menu}");
+        registry.on_prompt("open the PDF of chapter 2").expect("a load");
+        assert_eq!(registry.loaded_bundles(), ["document"]);
+    }
+
+    /// `propose_edit` is not on the menu either, and loading it leaves what `document` declares as it was.
+    #[test]
+    fn the_propose_tool_is_on_no_menu_and_a_prompt_about_a_thesis_loads_it_beside_document() {
+        let (eager, bundles) = split_dormant(named(&["read", "job", "document", "propose_edit"]), false);
+        let registry = Registry::new(eager, bundles, None);
+        let menu = registry
+            .declared_tools(false)
+            .iter()
+            .map(|tool| tool.definition())
+            .find(|def| def.name == "enable_tools");
+        let menu = serde_json::to_string(&menu).expect("json");
+        assert!(!menu.contains("propose_edit"), "{menu}");
+        registry.on_prompt("fix this sentence in my thesis").expect("a load");
+        assert_eq!(registry.loaded_bundles(), ["document", "propose_edit"]);
+    }
+
+    /// Review of 30 Dec, M4: his own words did not load the tool.
+    #[test]
+    fn the_operators_everyday_words_load_the_document_tool_and_talk_of_code_does_not() {
+        let loads = |prompt: &str| {
+            let (eager, bundles) = split_dormant(named(&["read", "document"]), false);
+            Registry::new(eager, bundles, None).on_prompt(prompt).is_some()
+        };
+        for said in [
+            "open the report in the canvas tab",
+            "highlight the sentence about energy in my thesis",
+            "mark this sentence in the report and zoom to it",
+            "Open my thesis and go to page 4",
+            "Can you highlight this sentence?",
+            "mark that in green",
+            "show me the next sentence",
+            "zoom out a bit",
+        ] {
+            assert!(loads(said), "{said}");
+        }
+        for said in [
+            "fix the failing test",
+            "write a report on the build",
+            "rename the function",
+        ] {
+            assert!(!loads(said), "{said}");
+        }
     }
 
     #[test]

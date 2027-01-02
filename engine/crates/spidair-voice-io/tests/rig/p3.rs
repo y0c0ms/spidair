@@ -151,7 +151,12 @@ fn serve(mut stream: TcpStream, policy: &Policy, log: &Mutex<Vec<Seen>>) {
     };
     let reply = policy(&seen, index);
     std::thread::sleep(reply.delay);
-    let payload = json!({ "text": reply.text }).to_string();
+    // A text that is a JSON object is the whole answer.
+    let payload = if reply.text.starts_with('{') {
+        reply.text
+    } else {
+        json!({ "text": reply.text }).to_string()
+    };
     let response = format!(
         "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         reply.status,

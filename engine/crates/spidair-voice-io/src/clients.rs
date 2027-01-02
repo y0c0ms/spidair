@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 const CONNECT: Duration = Duration::from_secs(2);
 const IO: Duration = Duration::from_secs(120);
+/// The longest a verdict on a window is waited for: later it is about audio long gone.
+const SPEAKER_WAIT: Duration = Duration::from_secs(3);
 /// The answer to the first transcription of a session may wait this long: a server may load its model for that call.
 const FIRST_STT: Duration = Duration::from_secs(20);
 /// A main transcription service that did not answer in time is asked after its fallback for this long.
@@ -132,6 +134,10 @@ pub struct Stt {
     started: AtomicBool,
     /// The short wait for an answer.
     short: Duration,
+    /// The service says whose voice it transcribes (its answers carry `speaker`), so it can be asked about a window.
+    scores: AtomicBool,
+    /// It did not know the question about a window: not asked again.
+    deaf: AtomicBool,
     /// Until when the main endpoint counts as hung.
     hung_until: Mutex<Option<Instant>>,
 }
@@ -146,8 +152,15 @@ impl Stt {
             fallback,
             started: AtomicBool::new(false),
             short: FIRST_STT,
+            scores: AtomicBool::new(false),
+            deaf: AtomicBool::new(false),
             hung_until: Mutex::new(None),
         }
+    }
+
+    /// Whether [`speaker`] is worth asking.
+    pub(crate) fn scores_speakers(&self) -> bool {
+        self.scores.load(Ordering::Relaxed) && !self.deaf.load(Ordering::Relaxed)
     }
 
     /// How long the main endpoint may take for `wav`: a long clip takes longer to recognise.
@@ -191,12 +204,19 @@ pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Resul
     if let Some(fallback) = stt.fallback.as_ref()
         && stt.hung(Instant::now())
     {
-        match transcribe_at(fallback, None, wav, prompt, IO) {
+        match transcribe_at(fallback, None, wav, prompt, IO, &stt.scores) {
             Err(error) if error.fails_over() => {}
             answer => return answer,
         }
     }
-    let answer = transcribe_at(&stt.main, stt.model.as_deref(), wav, prompt, stt.main_wait(wav));
+    let answer = transcribe_at(
+        &stt.main,
+        stt.model.as_deref(),
+        wav,
+        prompt,
+        stt.main_wait(wav),
+        &stt.scores,
+    );
     if answer == Err(ClientError::Timeout) {
         stt.mark_hung(Instant::now());
     }
@@ -205,26 +225,24 @@ pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Resul
             crate::rig::emit(&Event::Notice {
                 kind: "stt_fallback".into(),
                 detail: format!("{error}; retried on the fallback endpoint"),
+                utt: None,
             });
-            transcribe_at(fallback, None, wav, prompt, IO)
+            transcribe_at(fallback, None, wav, prompt, IO, &stt.scores)
         }
         (answer, _) => answer,
     }
 }
 
-/// One transcription request to `endpoint`, with `model` as the form field when one is given.
+/// One transcription request to `endpoint`, with `model` as the form field when one is given; an answer that names a
+/// speaker sets `scores`.
 fn transcribe_at(
     endpoint: &Endpoint,
     model: Option<&str>,
     wav: &[u8],
     prompt: Option<&str>,
     wait: Duration,
+    scores: &AtomicBool,
 ) -> Result<String, ClientError> {
-    let boundary = "spidairvoiceboundary";
-    let mut body = Vec::with_capacity(wav.len() + 512);
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
-    body.extend_from_slice(wav);
-    body.extend_from_slice(b"\r\n");
     let mut fields = vec![("language", "en"), ("temperature", "0"), ("response_format", "json")];
     if let Some(model) = model {
         fields.push(("model", model));
@@ -232,6 +250,25 @@ fn transcribe_at(
     if let Some(prompt) = prompt {
         fields.push(("prompt", prompt));
     }
+    let answer = post_audio(endpoint, wav, &fields, wait)?;
+    if speaker_of(&answer).is_some() {
+        scores.store(true, Ordering::Relaxed);
+    }
+    crate::stt::parse_text(&answer)
+}
+
+/// The WAV and `fields` as a transcription form to `endpoint`; the answer's body.
+fn post_audio(
+    endpoint: &Endpoint,
+    wav: &[u8],
+    fields: &[(&str, &str)],
+    wait: Duration,
+) -> Result<Vec<u8>, ClientError> {
+    let boundary = "spidairvoiceboundary";
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(wav);
+    body.extend_from_slice(b"\r\n");
     for (name, value) in fields {
         body.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
@@ -239,8 +276,33 @@ fn transcribe_at(
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let answer = request(endpoint, "/v1/audio/transcriptions", &content_type, &body, wait)?;
-    crate::stt::parse_text(&answer)
+    request(endpoint, "/v1/audio/transcriptions", &content_type, &body, wait)
+}
+
+/// The `speaker` object of an answer.
+fn speaker_of(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get_mut("speaker")
+        .map(serde_json::Value::take)
+}
+
+/// Whether `wav` is the user, asked of the main endpoint only: `Ok(None)` when it cannot tell now. A service that does
+/// not know the question (no `speaker.match` in its answer) is not asked again.
+///
+/// # Errors
+/// As `transcribe`.
+pub(crate) fn speaker(stt: &Stt, wav: &[u8]) -> Result<Option<bool>, ClientError> {
+    let mut fields = vec![("speaker_score", "only"), ("response_format", "json")];
+    if let Some(model) = stt.model.as_deref() {
+        fields.push(("model", model));
+    }
+    let answer = post_audio(&stt.main, wav, &fields, SPEAKER_WAIT)?;
+    let verdict = speaker_of(&answer).and_then(|speaker| speaker.get("match").map(serde_json::Value::as_bool));
+    if verdict.is_none() {
+        stt.deaf.store(true, Ordering::Relaxed);
+    }
+    Ok(verdict.flatten())
 }
 
 /// Text to speech: the PCM (s16, 24 kHz, mono) of `input` in `voice` at `speed`.

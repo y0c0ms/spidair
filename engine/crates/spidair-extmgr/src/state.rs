@@ -6,6 +6,7 @@ use serde_json::Map;
 use crate::config::ExtConfig;
 use crate::discover::Scanned;
 use crate::manifest::{Manifest, check_api};
+use crate::requires::apply_requires;
 use crate::schema::validate_settings;
 
 /// Where an extension came from.
@@ -62,7 +63,8 @@ impl ExtState {
     }
 }
 
-/// One extension and its state. `message` says why it is not usable (`Discovered`, `Incompatible`).
+/// One extension and its state. `message` says why it is not usable (`Discovered`, `Incompatible`, and a `Disabled`
+/// one held off by its `requires`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The extension id (the directory name when the manifest did not parse).
@@ -71,7 +73,7 @@ pub struct Entry {
     pub origin: Origin,
     /// Its state.
     pub state: ExtState,
-    /// The reason, for `Discovered` and `Incompatible`.
+    /// The reason, for `Discovered`, `Incompatible` and a `Disabled` one held off by its `requires`.
     pub message: Option<String>,
 }
 
@@ -113,7 +115,13 @@ pub fn resolve(
         host,
         compiled_in,
     };
-    seq.into_iter().map(|i| ctx.classify(i)).collect()
+    let mut entries: Vec<Entry> = seq.iter().map(|i| ctx.classify(*i)).collect();
+    let manifests: Vec<Option<&Manifest>> = seq
+        .iter()
+        .map(|i| all[*i].1.loaded.as_ref().ok().map(|l| &l.manifest))
+        .collect();
+    apply_requires(&mut entries, &manifests);
+    entries
 }
 
 fn push_unique(seq: &mut Vec<usize>, i: usize) {

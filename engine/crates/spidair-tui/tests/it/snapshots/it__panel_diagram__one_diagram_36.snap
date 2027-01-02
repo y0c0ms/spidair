@@ -2,13 +2,13 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-┃  D Diagrams  1/1 · 100%      D  »
+┃  D Canvas  1/1 · 100%        D  »
 ┃ ──────────────────────────────────
+┃  open: type or paste a path
 ┃                     ╭─────────────
 ┃                     (  Start run
 ┃                     ╰─────────────
 ┃                            └┐
-┃                             │
 ┃                             │
 ┃                             │
 ┃                             │

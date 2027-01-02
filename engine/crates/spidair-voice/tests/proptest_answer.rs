@@ -2,26 +2,27 @@
 //! rule (within 2 names what was heard, beyond 2 is a plain re-ask).
 
 use proptest::prelude::*;
-use spidair_voice::answer::{Ask, Destructive, Verdict, edit_distance, judge, normalise, set_for};
+use spidair_voice::answer::{Ask, Verdict, edit_distance, judge, normalise, set_for};
+use spidair_voice::question::{Heard, LISTEN_DELAY_MS, Outcome, Question, Step};
 
 fn any_ask() -> impl Strategy<Value = Ask> {
     prop_oneof![
         Just(Ask::Approval { session: false }),
         Just(Ask::Approval { session: true }),
-        Just(Ask::Destructive(Destructive::Delete)),
-        Just(Ask::Destructive(Destructive::Command)),
+        Just(Ask::Destructive),
         Just(Ask::SecretThirdTry),
         Just(Ask::Thinking),
         Just(Ask::Bust),
     ]
 }
 
-/// Words that STT output is made of, with the ones the matcher cares about (negations, class phrases, near misses).
+/// Words that STT output is made of, with the ones the matcher cares about (negations, the accept and reject words, near
+/// misses).
 fn utterance() -> impl Strategy<Value = String> {
     let words = prop::sample::select(vec![
-        "confirm", "delete", "deleted", "delay", "yes", "no", "not", "don't", "allow", "once", "cancel", "that",
-        "stop", "ok", "não", "switch", "now", "keep", "the", "level", "go", "ahead", "compact", "first", "yet", "",
-        "uh",
+        "accept", "accent", "except", "reject", "dont", "confirm", "delete", "deleted", "delay", "yes", "no", "not",
+        "don't", "allow", "once", "cancel", "that", "stop", "ok", "não", "switch", "now", "keep", "the", "level", "go",
+        "ahead", "compact", "first", "yet", "", "uh",
     ]);
     let punct = prop::sample::select(vec!["", ",", ".", "!", "?", "'", "-"]);
     prop::collection::vec((words, punct), 0..6).prop_map(|parts| {
@@ -98,5 +99,38 @@ proptest! {
         prop_assert!(edit_distance(&a, &b) >= a.chars().count().abs_diff(b.chars().count()));
         prop_assert_eq!(edit_distance(&a, &b) == 0, a == b);
         prop_assert!(edit_distance(&a, &c) <= edit_distance(&a, &b) + edit_distance(&b, &c));
+    }
+
+    /// A destructive set allows only the exact word `accept`, one accept at a time (VM-74).
+    #[test]
+    fn destructive_set_allows_only_accept(text in utterance()) {
+        if let Verdict::Allow(_) = judge(&set_for(Ask::Destructive), &text) {
+            prop_assert_eq!(normalise(&text), "accept", "{:?} allowed a destructive question", text);
+        }
+    }
+
+    /// No single utterance allows a destructive question, whatever it says, whenever it was captured (VM-74): the
+    /// first accept reads the read-back, and only a second utterance after it can allow.
+    #[test]
+    fn no_single_utterance_allows_a_destructive_question(
+        text in utterance(),
+        opened in 0u64..5_000,
+        low_confidence in any::<bool>(),
+    ) {
+        let question = Question::new(
+            "Delete build-cache. This is a destructive command. Shall I run it?",
+            "delete build-cache",
+            Ask::Destructive,
+        );
+        question.audio_ended(0);
+        let step = question.utterance(&Heard {
+            text,
+            opened_ms: LISTEN_DELAY_MS + opened,
+            low_confidence,
+        });
+        prop_assert!(
+            !matches!(step, Step::Decided { outcome: Outcome::Allow(_), .. }),
+            "one utterance allowed a destructive question: {step:?}"
+        );
     }
 }

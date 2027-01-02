@@ -18,6 +18,7 @@ pub mod resume;
 pub mod resume_preview;
 mod scrolled;
 pub mod skills;
+pub mod usage;
 
 pub(crate) mod git_commit;
 
@@ -28,6 +29,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::UnicodeWidthStr;
@@ -45,6 +47,7 @@ pub use mcp::McpPanel;
 pub use model::ModelPanel;
 pub use resume::ResumePanel;
 pub use skills::SkillsPanel;
+pub use usage::UsagePanel;
 
 /// What a panel wants the app to do after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +105,8 @@ pub enum Overlay {
     Resume(ResumePanel),
     /// `/skills`: the session's active skills, and the skill shop, on tabs.
     Skills(SkillsPanel),
+    /// `/usage`: the quotas and balances of the connected providers.
+    Usage(UsagePanel),
     /// A fixture for tests of the frame and the key routing; not a command's panel.
     #[doc(hidden)]
     Fixture(fixture::FixturePanel),
@@ -117,6 +122,7 @@ macro_rules! each {
             Overlay::Mcp($panel) => $body,
             Overlay::Resume($panel) => $body,
             Overlay::Skills($panel) => $body,
+            Overlay::Usage($panel) => $body,
             Overlay::Fixture($panel) => $body,
         }
     };
@@ -178,6 +184,18 @@ impl Panel for Overlay {
     }
 }
 
+/// The frame of a popup in the ascii glyph set.
+const ASCII_BORDER: border::Set<'static> = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
 /// The columns a panel takes at least, where the screen has them: two panes side by side need them.
 const MIN_WIDTH: i64 = 84;
 
@@ -206,8 +224,12 @@ pub fn surface(env: &dyn Fn(&str) -> Option<String>, light: bool) -> Option<Colo
 }
 
 /// The panel's rectangle inside `area`: 80% of the width, 76% of the height, centred (see [`options`]). The panel does
-/// not change the size: its body fills what the frame leaves (see [`Component::height`] for what it wants).
-pub fn frame_rect(_panel: &Overlay, area: Rect) -> Rect {
+/// not change the size: its body fills what the frame leaves (see [`Component::height`] for what it wants). The `/usage`
+/// popup is the exception: it is as high as its content.
+pub fn frame_rect(panel: &Overlay, area: Rect) -> Rect {
+    if let Overlay::Usage(usage) = panel {
+        return usage.rect(area);
+    }
     overlay_rect(&options(), u16::MAX, area)
 }
 
@@ -222,10 +244,11 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     }
     Clear.render(rect, buf);
     let bg = surface.map_or_else(Style::new, |c| Style::new().bg(c));
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme.fg(Token::BorderAccent).patch(bg))
-        .style(bg);
+    // The `/usage` popup follows the ascii glyph set in its frame too.
+    let ascii = matches!(panel, Overlay::Usage(usage) if usage.is_ascii());
+    let block = Block::bordered().border_type(BorderType::Rounded);
+    let block = if ascii { block.border_set(ASCII_BORDER) } else { block };
+    let block = block.border_style(theme.fg(Token::BorderAccent).patch(bg)).style(bg);
     // One blank column inside the border on each side.
     let inner = block.inner(rect).inner(Margin::new(1, 0));
     block.render(rect, buf);
@@ -235,7 +258,7 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     let text = theme.fg(Token::Text).patch(bg);
     let quiet = theme.fg(Token::Muted).patch(bg);
     let rule = Line::styled(
-        "─".repeat(usize::from(inner.width)),
+        if ascii { "-" } else { "─" }.repeat(usize::from(inner.width)),
         theme.fg(Token::BorderMuted).patch(bg),
     );
 
@@ -252,10 +275,7 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     let title = Line::from(title);
     let title_width = title.width();
     buf.set_line(inner.x, y, &title, inner.width);
-    // The state gets what the title leaves, and is cut there: it was written over the title on a narrow screen.
-    let room = usize::from(inner.width).saturating_sub(title_width + 2);
-    let info = crate::text::truncate(&Line::styled(panel.title_right(), quiet), room, "…");
-    write_right(buf, inner, y, &info);
+    let title_y = y;
     y += 1;
     write_row(buf, inner, y, &rule);
     y += 1;
@@ -278,6 +298,9 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
 
     // Hint row at the bottom, a rule above it; the body takes what is between.
     if inner.bottom().saturating_sub(y) < 2 {
+        let room = usize::from(inner.width).saturating_sub(title_width + 2);
+        let info = crate::text::truncate(&Line::styled(panel.title_right(), quiet), room, "…");
+        write_right(buf, inner, title_y, &info);
         return;
     }
     let rule_y = inner.bottom() - 2;
@@ -289,6 +312,11 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
     if !body.is_empty() {
         panel.render(body, buf, theme);
     }
+    // After the body: what a panel shows (which rows of how many) is known once it has drawn them. The state gets what
+    // the title leaves, and is cut there: it was written over the title on a narrow screen.
+    let room = usize::from(inner.width).saturating_sub(title_width + 2);
+    let info = crate::text::truncate(&Line::styled(panel.title_right(), quiet), room, "…");
+    write_right(buf, inner, title_y, &info);
     // The frame paints its rule and hint last: a body that wants more rows than the frame leaves must not
     // overwrite them.
     buf.set_line(inner.x, rule_y, &rule, inner.width);
@@ -372,6 +400,21 @@ mod tests {
         );
     }
 
+    fn usage_sample() -> Vec<usage::UsageProvider> {
+        vec![usage::UsageProvider {
+            label: "Anthropic".into(),
+            cached: Some("5m ago".into()),
+            windows: vec![usage::UsageRow {
+                label: "claude-opus-4-5-thinking".into(),
+                percent: 100,
+                reset: Some("2d 3h".into()),
+                detail: Some("rate-limited".into()),
+            }],
+            error: Some("HTTP 401".into()),
+            ..usage::UsageProvider::default()
+        }]
+    }
+
     /// A split pane dragged down to a few rows with a panel open: the frame wrote its rule below the screen, which is a
     /// panic, and the session's screen was gone.
     #[test]
@@ -384,6 +427,8 @@ mod tests {
             Overlay::Resume(ResumePanel::new("")),
             Overlay::Resume(ResumePanel::sesync()),
             Overlay::Skills(SkillsPanel::new()),
+            Overlay::Usage(UsagePanel::new(Vec::new(), false)),
+            Overlay::Usage(UsagePanel::new(usage_sample(), true)),
             Overlay::Fixture(fixture::FixturePanel::new()),
         ];
         let sizes = (0..30).flat_map(|height| (0..30).chain([80, 200]).map(move |width| (width, height)));

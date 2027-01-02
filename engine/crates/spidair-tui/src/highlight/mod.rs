@@ -218,7 +218,7 @@ impl Engine {
 
 /// Colours the bytes of the captures of `m` that have a colour (a later capture paints over an earlier one).
 fn paint_match(config: &Config, m: &QueryMatch<'_, '_>, colour: &mut [Option<Color>], start: usize) {
-    for capture in m.captures {
+    for capture in m.captures() {
         if let Some(c) = config.colours[capture.index as usize] {
             paint_node(colour, start, capture.node, c);
         }

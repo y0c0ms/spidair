@@ -357,6 +357,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// The queue a call with `args` waits in: calls of one message that name the same queue run one after another, in the
+    /// message's order (they drive one screen, say). `None`: beside the others, as every call by default.
+    fn queue(&self, _args: &Value) -> Option<&'static str> {
+        None
+    }
+
     /// Runs call `call_id` with `args` (a JSON object, not yet validated against the schema).
     ///
     /// Bad arguments and ordinary failures are `Ok(ToolOutcome::Done(ToolOutput::error(..)))` so the model sees
@@ -565,5 +571,10 @@ mod tests {
             serde_json::to_value(&err).unwrap(),
             json!({"content": [{"type": "text", "text": "bad"}], "isError": true})
         );
+    }
+
+    #[test]
+    fn a_tool_that_names_no_queue_runs_beside_the_others() {
+        assert_eq!(Echo.queue(&json!({})), None);
     }
 }

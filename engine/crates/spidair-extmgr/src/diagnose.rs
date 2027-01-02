@@ -40,6 +40,11 @@ pub fn diagnose(builtin: &[Scanned], user: &[Scanned], config: &ExtConfig, host:
                 extension: Some(entry.id.clone()),
                 message: message.clone(),
             }),
+            (ExtState::Disabled, Some(message)) => Some(Finding {
+                level: Level::Warning,
+                extension: Some(entry.id.clone()),
+                message: message.clone(),
+            }),
             _ => None,
         })
         .collect();
@@ -143,5 +148,31 @@ mod tests {
             .expect("settings error");
         assert_eq!(err.extension.as_deref(), Some("loop-guard"));
         assert!(err.message.starts_with("settings invalid: settings.observeAt"));
+    }
+
+    #[test]
+    fn an_extension_held_off_by_requires_is_a_warning_that_names_what_it_needs() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for (dir, requires) in [("base", ""), ("top", "requires = [\"base\"]\n")] {
+            fs::create_dir_all(root.path().join(dir)).expect("mkdir");
+            let text = format!(
+                "id = \"{dir}\"\nname = \"n\"\nversion = \"1.0.0\"\napi = \"^1\"\ndefault_on = true\ndescription = \"d\"\n{requires}"
+            );
+            fs::write(root.path().join(dir).join(MANIFEST_FILE), text).expect("write");
+        }
+        let user = discover_user(root.path()).expect("scan");
+        let config = ExtConfig {
+            disabled: vec!["base".into()],
+            ..ExtConfig::default()
+        };
+        let findings = diagnose(&builtin_manifests(), &user, &config, &Version::new(1, 0, 0));
+        assert_eq!(
+            findings,
+            [Finding {
+                level: Level::Warning,
+                extension: Some("top".into()),
+                message: "needs base, which is off".into(),
+            }]
+        );
     }
 }

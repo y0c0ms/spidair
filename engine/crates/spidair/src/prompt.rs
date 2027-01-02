@@ -53,10 +53,21 @@ pub(crate) struct ContextFile {
     pub(crate) content: String,
 }
 
+/// The first context file of `dir`. A file that is not UTF-8 is read with replacement characters rather than passed over
+/// for the next name; one that is there but cannot be read is passed over with a startup notice that names it.
 fn context_file_in(dir: &Path) -> Option<ContextFile> {
     CONTEXT_FILES.iter().map(|name| dir.join(name)).find_map(|path| {
-        let content = std::fs::read_to_string(&path).ok()?;
-        let content = content.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(content);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    spidair_types::startup_notice(&format!("context file {} not read: {e}", path.display()));
+                }
+                return None;
+            }
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content).to_owned();
         Some(ContextFile { path, content })
     })
 }
@@ -336,6 +347,30 @@ mod tests {
         assert!(bare.contains("- Use bash for file operations like ls, rg, find"));
         assert!(!bare.contains("project_context"));
         assert!(system_prompt(&[], Path::new("/"), &[], "d").contains("<tools>\n(none)"));
+    }
+
+    #[test]
+    fn an_agents_file_that_is_not_utf8_is_read_and_not_passed_over() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("AGENTS.md"), b"\xe9 rules").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("CLAUDE.md"), "other rules").unwrap_or_else(|e| panic!("{e}"));
+        let found = context_file_in(dir.path()).expect("a context file");
+        assert_eq!(found.path, dir.path().join("AGENTS.md"));
+        assert_eq!(found.content, "\u{fffd} rules");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_context_file_that_cannot_be_read_is_named_in_a_notice() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        // A folder under the file's name: there, but not readable as a file.
+        std::fs::create_dir(dir.path().join("AGENTS.md")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("CLAUDE.md"), "other rules").unwrap_or_else(|e| panic!("{e}"));
+        let found = context_file_in(dir.path()).expect("a context file");
+        assert_eq!(found.content, "other rules");
+        let named = format!("context file {} not read", dir.path().join("AGENTS.md").display());
+        let notices = spidair_types::take_startup_notices();
+        assert!(notices.iter().any(|n| n.starts_with(&named)), "{notices:?}");
     }
 
     #[test]

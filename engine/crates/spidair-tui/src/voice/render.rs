@@ -1,6 +1,6 @@
 //! Painting the voice panel (layout A of the design mock-up, VM-90): the status line over a rounded box, the box's turn
 //! line with its three controls, the text of the call (the agent's last spoken reply above the user's own words, both
-//! wrapped; operator, 2026-12-22), the speed picker over the transcript, and the round button on the prompt line (VM-48).
+//! wrapped; operator, 2026-12-22), the speed picker over everything, and the round button on the prompt line (VM-48).
 //! The box is as tall as its text needs, up to a share of the screen.
 
 use std::time::Instant;
@@ -55,6 +55,8 @@ pub struct PanelGlyphs {
     pub status_dot: &'static str,
     /// The bars of the turn that is the agent's speech.
     pub bars: &'static str,
+    /// The icons of the buttons: mic, muted mic, stop, speed. Empty where the tier has none: the words stand alone.
+    pub icons: [&'static str; 4],
 }
 
 impl PanelGlyphs {
@@ -68,6 +70,7 @@ impl PanelGlyphs {
                 dot: "·",
                 status_dot: "●",
                 bars: "▁▃▅▇",
+                icons: ["\u{f036c}", "\u{f036d}", "\u{f0581}", "\u{f04c5}"],
             },
             GlyphTier::Unicode => Self {
                 round_off: "•",
@@ -75,6 +78,7 @@ impl PanelGlyphs {
                 dot: "·",
                 status_dot: "•",
                 bars: "▄█▄█",
+                icons: [""; 4],
             },
             GlyphTier::Ascii => Self {
                 round_off: "o",
@@ -82,6 +86,7 @@ impl PanelGlyphs {
                 dot: "-",
                 status_dot: "*",
                 bars: "|||",
+                icons: [""; 4],
             },
         }
     }
@@ -93,9 +98,44 @@ pub fn call_controls() -> Vec<Hit> {
     vec![Hit::Mute, Hit::Stop, Hit::Speed]
 }
 
-/// The label of the mute control: it says what a press does (VM-97).
-fn mute_label(muted: bool) -> &'static str {
-    if muted { "unmute mic" } else { "mute mic" }
+/// The labels of the three buttons at one size (0 the longest, 2 the smallest); the mute one says what a press does
+/// (VM-97).
+fn button_labels(size: usize, muted: bool, speed: &str, icons: [&str; 4]) -> [(Hit, String); 3] {
+    let [mic, mic_off, stop, gauge] = icons;
+    let mute_icon = if muted { mic_off } else { mic };
+    let (mute, stop_word) = match size {
+        0 => (if muted { "unmute mic" } else { "mute mic" }, "stop speaking"),
+        1 => (if muted { "unmute" } else { "mute" }, "stop"),
+        // Icons alone; a tier without them keeps the shortest words.
+        _ if !mic.is_empty() => ("", ""),
+        _ => (if muted { "unmute" } else { "mic" }, "stop"),
+    };
+    let chip = |icon: &str, word: &str| {
+        let gap = if icon.is_empty() || word.is_empty() { "" } else { " " };
+        format!(" {icon}{gap}{word} ")
+    };
+    [
+        (Hit::Mute, chip(mute_icon, mute)),
+        (Hit::Stop, chip(stop, stop_word)),
+        (Hit::Speed, chip(if size < 2 { gauge } else { "" }, speed)),
+    ]
+}
+
+/// How a button looks: a filled chip that can be pressed, another fill under the pointer and while held, and dim words
+/// without a fill when there is nothing to press it for.
+fn button_style(hit: Hit, theme: &Theme, view: View<'_>, enabled: bool) -> Style {
+    let controls = view.controls;
+    if !enabled {
+        theme.fg(Token::Dim)
+    } else if controls.pressed() == Some(hit) {
+        theme.filled(Token::Text)
+    } else if controls.hover() == Some(hit) || (hit == Hit::Speed && controls.picker_open()) {
+        theme.filled(Token::Accent)
+    } else if hit == Hit::Mute && view.strip.muted() {
+        theme.filled(Token::Error)
+    } else {
+        theme.fg(Token::Text).bg(theme.color(Token::SelectedBg))
+    }
 }
 
 /// What the panel shows at one instant: the reducer, the controls, the glyphs of the icon tier and the clock.
@@ -218,65 +258,54 @@ fn paint_box(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: 
     }
 }
 
-/// The turn line: whose turn it is and the elapsed time on the left, the three controls on the right. The speed picker,
-/// when open, is drawn over the transcript above the box, at the speed control.
+/// The turn line: whose turn it is and the elapsed time on the left, the three controls on the right.
 fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: &mut Vec<(Rect, Hit)>) {
     let (strip, controls, now) = (view.strip, view.controls, view.now);
     let speaking = strip.turn() == VoiceState::Speaking;
-    let labels: Vec<(Hit, String, Style)> = call_controls()
+    let gutter = gutter(area.width);
+    let turn = turn_pieces(strip, view.glyphs, theme, gutter > 0);
+    // The longest labels that leave the turn its words.
+    let clock_width = cols("  00:00");
+    let turn_width: u16 = turn.iter().map(|(text, _)| cols(text)).sum();
+    let speed = controls.speed().label();
+    let width_of = |labels: &[(Hit, String); 3]| labels.iter().map(|(_, l)| cols(l)).sum::<u16>() + 2;
+    // Words come before the clock: icons alone only where the short words do not fit without it either.
+    let labels = [(0, clock_width), (1, clock_width), (1, 0)]
         .into_iter()
-        .map(|hit| match hit {
-            Hit::Mute => {
-                let style = if strip.muted() {
-                    theme.fg(Token::Error)
-                } else {
-                    theme.fg(Token::Text)
-                };
-                (hit, format!("[{}]", mute_label(strip.muted())), style)
-            }
-            Hit::Stop => {
-                let style = if speaking {
-                    theme.fg(Token::Text)
-                } else {
-                    theme.fg(Token::Dim)
-                };
-                (hit, "[stop speaking]".to_owned(), style)
-            }
-            Hit::Speed => {
-                let style = if controls.picker_open() {
-                    theme.fg(Token::Accent)
-                } else {
-                    theme.fg(Token::Text)
-                };
-                (hit, format!("[{}]", controls.speed().label()), style)
-            }
-            Hit::Round | Hit::Hold | Hit::Pick(_) => (hit, String::new(), theme.fg(Token::Text)),
-        })
-        .collect();
-    let gaps = u16::try_from(labels.len().saturating_sub(1)).unwrap_or(0);
-    let total: u16 = labels.iter().map(|(_, l, _)| cols(l)).sum::<u16>() + gaps;
+        .map(|(size, clock)| (button_labels(size, strip.muted(), &speed, view.glyphs.icons), clock))
+        .find(|(labels, clock)| width_of(labels) + turn_width + clock + gutter < area.width)
+        .map_or_else(
+            || button_labels(2, strip.muted(), &speed, view.glyphs.icons),
+            |(labels, _)| labels,
+        );
+    let total = width_of(&labels);
     let x0 = area.x + area.width.saturating_sub(total);
     let mut x = x0;
-    for (hit, label, style) in &labels {
+    for (hit, label) in &labels {
         // A label the line is too narrow for is cut at its edge, and its hit area with it.
         let w = cols(label).min(area.right().saturating_sub(x));
         if w == 0 {
             break;
         }
-        buf.set_stringn(x, area.y, label, usize::from(w), *style);
+        let style = button_style(*hit, theme, view, *hit != Hit::Stop || speaking);
+        buf.set_stringn(x, area.y, label, usize::from(w), style);
         // Only a speech that is going on has a stop control to press (the mock's disabled button).
         if *hit != Hit::Stop || speaking {
             hits.push((Rect::new(x, area.y, w, 1), *hit));
         }
-        if *hit == Hit::Speed && controls.picker_open() {
-            paint_picker(Rect::new(x, area.y, w, 1), buf, theme, controls, hits);
-        }
         x = x.saturating_add(w + 1);
     }
     let left_room = x0.saturating_sub(area.x).saturating_sub(1);
-    let turn = turn_pieces(strip, view.glyphs, theme);
-    let mut lx = area.x;
-    let mut used = 0u16;
+    // Where "you · mic open" would be cut, the state alone says it.
+    let short = gutter == 0 && turn.iter().map(|(text, _)| cols(text)).sum::<u16>() > left_room;
+    let turn = if short {
+        turn_pieces(strip, view.glyphs, theme, true)
+    } else {
+        turn
+    };
+    // The speaker is named once, by the label of the text rows: the turn's words stand over the text.
+    let mut lx = area.x + gutter.min(left_room);
+    let mut used = gutter.min(left_room);
     for (text, style) in turn {
         let room = left_room.saturating_sub(used);
         if room == 0 {
@@ -300,55 +329,92 @@ fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, 
     }
 }
 
-/// The turn line's left part: "you · mic open" or "you · mic muted" (the mic is the user's turn), "agent · thinking",
-/// or the bars and "agent" while the agent speaks.
-fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme) -> Vec<(String, Style)> {
+/// The turn line's left part: "mic open", "thinking", "speaking". Where the text rows are not `labelled` it names whose
+/// turn it is too: "you · mic open".
+fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme, labelled: bool) -> Vec<(String, Style)> {
     let text = theme.fg(Token::Text);
     let dot = glyphs.dot;
+    let who = |who: &str, state: &str| {
+        let words = if labelled {
+            state.to_owned()
+        } else {
+            format!("{who} {dot} {state}")
+        };
+        vec![(words, text)]
+    };
     match strip.turn() {
         _ if strip.output_lost().is_some() => vec![("speech paused".to_owned(), text)],
         VoiceState::Speaking => vec![
             (glyphs.bars.to_owned(), theme.fg(Token::Accent)),
-            (String::from(" agent"), text),
+            (String::from(if labelled { " speaking" } else { " agent" }), text),
         ],
-        VoiceState::Thinking => vec![(format!("agent {dot} thinking"), text)],
-        _ if strip.deaf() => vec![(format!("you {dot} not heard"), text)],
-        _ if strip.muted() => vec![(format!("you {dot} mic muted"), text)],
-        _ => vec![(format!("you {dot} mic open"), text)],
+        VoiceState::Thinking => who("agent", "thinking"),
+        _ if strip.deaf() => who("you", "not heard"),
+        _ if strip.muted() => who("you", "mic muted"),
+        _ => who("you", "mic open"),
     }
 }
 
-/// The picker over the transcript, right-aligned to the speed control: one button per value, the speed in use filled
-/// and the highlighted one reversed. Three rows: its border, the values, its border.
-fn paint_picker(speed: Rect, buf: &mut Buffer, theme: &Theme, controls: &Controls, hits: &mut Vec<(Rect, Hit)>) {
-    let values: Vec<String> = Speed::PICKER.iter().map(|s| format!(" {} ", s.label())).collect();
-    let inner_w: u16 = values.iter().map(|v| cols(v)).sum();
-    let width = inner_w + 2;
-    let x = speed.right().saturating_sub(width).max(buf.area.x);
-    let y = speed.y.saturating_sub(3).max(buf.area.y);
-    let rect = Rect::new(x, y, width.min(buf.area.right().saturating_sub(x)), 3);
-    Clear.render(rect, buf);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme.fg(Token::Accent));
-    let inner = block.inner(rect);
-    block.render(rect, buf);
-    let mut vx = inner.x;
-    for (value, text) in Speed::PICKER.iter().zip(&values) {
-        let w = cols(text);
-        let style = if *value == controls.highlight() {
-            theme.filled(Token::Text)
-        } else if *value == controls.speed() {
-            theme.filled(Token::Accent)
-        } else {
-            theme.fg(Token::Text)
-        };
-        if vx.saturating_add(w) > inner.right() {
-            break;
+/// The picker, drawn after everything under it (nothing of the panel or of the hold sign may cover a value), right-aligned
+/// to `speed`, the speed control: one button per value, the speed in use filled and the highlighted one reversed. A
+/// bordered box over the control; where the screen has no room above it, the values alone, ending on the control's row.
+/// A screen too narrow for one row of values wraps them.
+pub fn paint_picker(speed: Rect, buf: &mut Buffer, theme: &Theme, controls: &Controls, hits: &mut Vec<(Rect, Hit)>) {
+    let screen = buf.area;
+    // Inside the box's two edges.
+    let room = screen.width.saturating_sub(2);
+    let mut rows: Vec<Vec<(Speed, String)>> = vec![Vec::new()];
+    let (mut used, mut widest) = (0, 0);
+    for value in Speed::PICKER {
+        let text = format!(" {} ", value.label());
+        let w = cols(&text);
+        if used > 0 && used + w > room {
+            rows.push(Vec::new());
+            used = 0;
         }
-        buf.set_stringn(vx, inner.y, text, usize::from(w), style);
-        hits.push((Rect::new(vx, inner.y, w, 1), Hit::Pick(*value)));
-        vx = vx.saturating_add(w);
+        used += w;
+        widest = widest.max(used);
+        if let Some(row) = rows.last_mut() {
+            row.push((value, text));
+        }
+    }
+    let lines = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+    let boxed = speed.y >= screen.y.saturating_add(lines.saturating_add(2));
+    let edge = u16::from(boxed);
+    let width = widest.saturating_add(2 * edge).min(screen.width);
+    let height = lines.saturating_add(2 * edge);
+    let x = speed.right().saturating_sub(width).max(screen.x);
+    let y = if boxed {
+        speed.y - height
+    } else {
+        speed.y.saturating_add(1).saturating_sub(height).max(screen.y)
+    };
+    let rect = Rect::new(x, y, width, height).intersection(screen);
+    Clear.render(rect, buf);
+    if boxed {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme.fg(Token::Accent))
+            .render(rect, buf);
+    }
+    for (line, row) in (rect.y.saturating_add(edge)..rect.bottom()).zip(&rows) {
+        let mut vx = rect.x.saturating_add(edge);
+        for (value, text) in row {
+            let w = cols(text).min(rect.right().saturating_sub(vx));
+            if w == 0 {
+                break;
+            }
+            let style = if *value == controls.highlight() || controls.hover() == Some(Hit::Pick(*value)) {
+                theme.filled(Token::Text)
+            } else if *value == controls.speed() {
+                theme.filled(Token::Accent)
+            } else {
+                theme.fg(Token::Text)
+            };
+            buf.set_stringn(vx, line, text, usize::from(w), style);
+            hits.push((Rect::new(vx, line, w, 1), Hit::Pick(*value)));
+            vx = vx.saturating_add(w);
+        }
     }
 }
 

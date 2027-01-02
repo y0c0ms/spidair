@@ -13,6 +13,7 @@ use crate::echo_path::EchoPath;
 use crate::endpoint::{answer_sent_to_stt, sent_to_stt};
 use crate::gate::HalfDuplex;
 use crate::gen_queue::PlayQueue;
+use crate::his_voice::HisVoice;
 use crate::live;
 use crate::mode::{self, Mode, Platform};
 use crate::phrases;
@@ -32,6 +33,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long after a device event the route is looked at again: a change comes as several events.
+/// Every sentence is synthesised at this speed; the playback queue applies the user's.
+const SYNTH_SPEED: f64 = 1.0;
 const DEVICES_SETTLE: Duration = Duration::from_millis(300);
 /// A playback tool that fails again this soon after it was reopened is a fault to report, not a device that went.
 const OUTPUT_RETRY: Duration = Duration::from_secs(5);
@@ -205,6 +208,10 @@ pub(crate) struct Session {
     echo: EchoPath,
     canceller: SoftNlms,
     segmenter: Segmenter,
+    /// Whether the open utterance is still the user's own voice.
+    his: HisVoice,
+    /// The onset of an utterance begun by somebody who went on after him: its start is told when a window is him.
+    unannounced: Option<u64>,
     /// The capture front end (VM-10): the high-pass and the suppressor, before voice detection.
     front: FrontEnd,
     /// The voice detector (Silero v5, VM-11); None when the model does not load (a fault is reported at open).
@@ -307,6 +314,8 @@ impl Session {
             echo: EchoPath::new(echo_gain_db(), room_seed()),
             canceller: SoftNlms::new(),
             segmenter: Segmenter::new(open.silence_ms),
+            his: HisVoice::default(),
+            unannounced: None,
             front: FrontEnd::new(),
             detector: None,
             ear: Ear::default(),
@@ -577,6 +586,7 @@ impl Session {
                     format!("{:?}", next.kind).to_ascii_lowercase(),
                     if cancelled.is_some() { "on" } else { "off" }
                 ),
+                utt: None,
             });
         }
         // After the output's own notice: this one may say that the mic is closed while a reply plays.
@@ -636,6 +646,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "barge_off".into(),
                 detail: BARGE_OFF_DETAIL.into(),
+                utt: None,
             });
         }
         self.apply_mode();
@@ -716,19 +727,23 @@ impl Session {
                 voice,
                 speed,
                 ahead,
-            } => self.speak(Request {
-                generation: Some(generation),
-                text,
-                voice,
-                speed,
-                ahead,
-            }),
+            } => {
+                self.queue.set_speed(speed);
+                self.speak(Request {
+                    generation: Some(generation),
+                    text,
+                    voice,
+                    speed: SYNTH_SPEED,
+                    ahead,
+                });
+            }
+            Command::Tempo { speed } => self.queue.set_speed(speed),
             Command::Probe { tone_ms } => self.start_probe(tone_ms),
             Command::Play { generation, pcm_ref } => self.play(generation, &pcm_ref),
             Command::Stop { generation } => self.stop(generation),
             Command::Hold { on } => self.hold(on),
             Command::Gate { on } => self.switches.gate = on,
-            Command::Prepare { texts, voice, speed } => self.prepare(texts, &voice, speed),
+            Command::Prepare { texts, voice, .. } => self.prepare(texts, &voice, SYNTH_SPEED),
             Command::DistrustCanceller => self.distrust_canceller(),
             Command::Ptt { down } => self.switches.ptt = down,
             Command::Mute { on } => self.switches.mute = on,
@@ -757,6 +772,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "mic_back".into(),
                 detail: "the microphone sends audio again".into(),
+                utt: None,
             });
         }
         self.keep_alive_tick(base);
@@ -824,6 +840,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "gate".into(),
                 detail: if gated { "closed (reply)".into() } else { "open".into() },
+                utt: None,
             });
         }
         let shut = self.shut();
@@ -835,7 +852,8 @@ impl Session {
         {
             self.last_voiced = voiced;
         }
-        self.barge_frame(start, voiced);
+        // Whoever goes on after his turn does not interrupt the reply.
+        self.barge_frame(start, voiced && !self.his.others());
         self.hear(&fe, start, forwarded, voiced);
         self.timeline = base + FRAME as u64;
         self.finish_probe();
@@ -924,11 +942,50 @@ impl Session {
             self.turn.push(fe, start, voiced, alone);
         } else {
             self.turn.forget();
+            self.his.forget();
         }
         if let Some(decision) = self.segment(start, forwarded, voiced) {
+            if matches!(decision, Decision::End { .. }) {
+                self.his.fell_quiet();
+            }
             self.decided(decision, start + FRAME as u64);
         }
+        if forwarded {
+            self.listen_for_him(fe, voiced, start + FRAME as u64);
+        }
         self.listen_ahead(start + FRAME as u64);
+    }
+
+    /// While an utterance is open, asks whether its last window is the user. Not with push to talk: the key says when.
+    fn listen_for_him(&mut self, fe: &[f32], voiced: bool, now: u64) {
+        let utt = self.turn.open_utt().filter(|_| !self.ptt_mode);
+        self.his.push(&crate::transcribe::pcm(fe), voiced, utt.is_some());
+        let Some(utt) = utt else { return };
+        if let Some(window) = self.his.due(utt, now)
+            && !self.turn.ask_speaker(utt, now, &window)
+        {
+            self.his.not_asked();
+        }
+    }
+
+    /// A verdict on a window: he is heard, or he is done while somebody goes on.
+    pub(crate) fn speaker(&mut self, utt: u64, at: u64, him: Option<bool>) {
+        let open = self.turn.open_utt();
+        if self.his.verdict(utt, at, him, open, self.segmenter.silence()) {
+            if let Some(decision) = self.segmenter.close(self.timeline) {
+                self.decided(decision, self.timeline);
+            }
+        } else if him == Some(true) && open == Some(utt) {
+            self.announce();
+        }
+    }
+
+    /// Tells the start of an utterance that was held back.
+    fn announce(&mut self) {
+        if let Some(onset) = self.unannounced.take() {
+            report_decision(Decision::Start { onset }, self.turn.open_utt());
+            self.wake_speech(Instant::now());
+        }
     }
 
     /// In a pause the words so far are recognised, and how they sound says how long the pause may last.
@@ -1024,13 +1081,22 @@ impl Session {
     /// A segmenter decision: the speech event, and the utterance's audio goes to the speech-to-text side. `now` is the end
     /// of the front-end frame the decision was made on (the clock a start's pre-roll is cut from).
     fn decided(&mut self, decision: Decision, now: u64) {
-        report_decision(decision);
         match decision {
             Decision::Start { onset } => {
-                self.turn.start(onset, now);
-                self.wake_speech(Instant::now());
+                let utt = self.turn.start(onset, now);
+                if self.his.others() {
+                    self.unannounced = Some(onset);
+                } else {
+                    self.unannounced = None;
+                    report_decision(decision, Some(utt));
+                    self.wake_speech(Instant::now());
+                }
             }
             Decision::End { voiced_ms, .. } => {
+                // One held back is told whole: the transcription side says whether he was in it.
+                self.announce();
+                // The end names the utterance the turn has open: the one its start opened.
+                report_decision(decision, self.turn.open_utt());
                 for event in self.turn.end(voiced_ms, self.answers(now)) {
                     emit(&event);
                 }
@@ -1247,6 +1313,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "tts_synth".into(),
                 detail: format!("{} ms for {chars} chars", elapsed.as_millis()),
+                utt: None,
             });
         }
         let audio = match result {
@@ -1259,6 +1326,7 @@ impl Session {
                     emit(&Event::Notice {
                         kind: "not_spoken".into(),
                         detail: NOT_SPOKEN.into(),
+                        utt: None,
                     });
                 }
                 None
@@ -1367,6 +1435,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "barge_off".into(),
                 detail: BARGE_OFF_DETAIL.into(),
+                utt: None,
             });
         }
         self.report_ready();
@@ -1392,6 +1461,7 @@ impl Session {
             emit(&Event::Notice {
                 kind: "half_duplex".into(),
                 detail: HALF_DUPLEX_DETAIL.into(),
+                utt: None,
             });
         }
     }
@@ -1473,6 +1543,8 @@ impl Session {
             echo: EchoPath::new(0.0, ROOM_SEED),
             canceller: SoftNlms::new(),
             segmenter: Segmenter::new(1000),
+            his: HisVoice::default(),
+            unannounced: None,
             front: FrontEnd::new(),
             detector: None,
             ear: Ear::default(),
@@ -1516,6 +1588,7 @@ fn phrase_ready(request: &Request) {
     emit(&Event::Notice {
         kind: "phrase_ready".into(),
         detail: request.text.clone(),
+        utt: None,
     });
 }
 
@@ -1538,10 +1611,13 @@ fn reserved_generation() {
     });
 }
 
-/// The speech event of a segmenter decision.
-fn report_decision(decision: Decision) {
+/// The speech event of a segmenter decision, of the utterance `utt` (its start's id, see [`Event::SpeechStart`]).
+fn report_decision(decision: Decision, utt: Option<u64>) {
     match decision {
-        Decision::Start { onset } => emit(&Event::SpeechStart { t_ms: ms_of(onset) }),
+        Decision::Start { onset } => emit(&Event::SpeechStart {
+            t_ms: ms_of(onset),
+            utt,
+        }),
         Decision::End {
             at,
             voiced_ms,
@@ -1550,6 +1626,7 @@ fn report_decision(decision: Decision) {
             t_ms: ms_of(at),
             voiced_ms,
             audio_ms,
+            utt,
         }),
     }
 }

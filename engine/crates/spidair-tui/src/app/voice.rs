@@ -21,6 +21,10 @@ use crate::voice::strip::{SpeechEvent, VoiceStrip};
 
 /// The panel's state inside the app.
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four unrelated facts, each read on its own"
+)]
 pub(super) struct VoiceUi {
     /// The reducer: the call, the live line and the agent's text.
     pub(super) strip: VoiceStrip,
@@ -32,6 +36,8 @@ pub(super) struct VoiceUi {
     pub(super) configured: bool,
     /// The second and the word of the reply the last frame showed.
     shown: Option<(u64, usize)>,
+    /// The terminal was asked to report every move of the pointer.
+    moves: bool,
     /// Hold to speak: the recording and its sign.
     pub(super) hold: crate::voice::hold::Hold,
     /// Hold to speak can work here: its button shows.
@@ -71,6 +77,26 @@ impl App {
     /// The command the last voice key or click asked of the host, if any; the caller sends it on the command channel.
     pub(super) fn take_voice_command(&mut self) -> Option<VoiceCommand> {
         self.voice.outbox.take()
+    }
+
+    /// A speed picked here: the host is told, and the highlight goes at it from now on.
+    fn pick_speed(&mut self, speed: Speed, now: Instant) {
+        self.voice.controls.pick(speed, &mut SpeedSink(&mut self.voice.outbox));
+        self.voice.strip.apply(SpeechEvent::Speed(speed), now);
+    }
+
+    /// The terminal modes to write after a frame: with voice on every move of the pointer is reported, so the panel's
+    /// buttons can show it. `rewritten`: the frame's other bytes turned those reports off.
+    pub(super) fn voice_mouse_modes(&mut self, rewritten: bool) -> &'static [u8] {
+        let on = self.voice.strip.is_on();
+        let was = std::mem::replace(&mut self.voice.moves, on);
+        if on && (!was || rewritten) {
+            b"\x1b[?1003h"
+        } else if !on && was && !self.shows_picture() {
+            b"\x1b[?1003l\x1b[?1002h"
+        } else {
+            b""
+        }
     }
 
     /// A voice event (from the helper, or a test) at `now`.
@@ -183,6 +209,22 @@ impl App {
         ui.controls.set_hits(hits);
     }
 
+    /// The open speed picker, painted after the panel and the hold sign so that neither covers it, at the speed button;
+    /// on a panel too short or narrow to show the button, at the right end of the panel's rows.
+    pub(super) fn paint_speed_picker(&mut self, panel: Rect, buf: &mut Buffer) {
+        if !self.voice.strip.is_on() || !self.voice.controls.picker_open() {
+            return;
+        }
+        let button = self.voice.controls.hits().iter().find(|(_, hit)| *hit == Hit::Speed);
+        let bottom = Rect::new(panel.x, panel.bottom().saturating_sub(1), panel.width, 1);
+        let anchor = button.map_or(bottom, |(area, _)| *area);
+        let mut hits = Vec::new();
+        render::paint_picker(anchor, buf, &self.theme, &self.voice.controls, &mut hits);
+        for (area, hit) in hits {
+            self.voice.controls.add_hit(area, hit);
+        }
+    }
+
     /// A key the voice panel takes before the prompt (VM-95): the picker's keys while it is open, then the chords. The
     /// keys wait while another box has them (a dialog, the overlay, the side column, the find bar), the picker and the
     /// chords alike, so Esc, the arrows and Enter go to that box. `true` when the key was used.
@@ -197,7 +239,7 @@ impl App {
                 KeyCode::Down | KeyCode::Right => self.voice.controls.move_highlight(1),
                 _ => {
                     let value = self.voice.controls.highlight();
-                    self.voice.controls.pick(value, &mut SpeedSink(&mut self.voice.outbox));
+                    self.pick_speed(value, now);
                 }
             }
             self.dirty = true;
@@ -250,19 +292,31 @@ impl App {
     /// A mouse press on the round button or a control of the panel (from the last frame). `true` when it was one. A
     /// dialog or the overlay in front takes the press first (the same guard as the keys' dialog and overlay).
     pub(super) fn voice_mouse(&mut self, m: MouseEvent, now: Instant) -> bool {
-        if m.kind != MouseEventKind::Down(MouseButton::Left) || !self.dialogs.is_empty() || self.overlay.is_some() {
+        if !self.dialogs.is_empty() || self.overlay.is_some() {
+            self.dirty |= self.voice.controls.point(None, None);
             return false;
         }
-        let Some(hit) = self.voice.controls.hit_at(m.column, m.row) else {
+        let under = self.voice.controls.hit_at(m.column, m.row);
+        match m.kind {
+            // The pointer only changes the look: the event goes on to whatever else wants it.
+            MouseEventKind::Moved | MouseEventKind::Up(MouseButton::Left) => {
+                self.dirty |= self.voice.controls.point(under, None);
+                return false;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return false,
+        }
+        let Some(hit) = under else {
             return false;
         };
+        self.voice.controls.point(under, under);
         match hit {
             Hit::Hold => return false,
             Hit::Round => self.voice_toggle(now),
             Hit::Mute => self.voice_mute(now),
             Hit::Stop => self.voice_stop(now),
             Hit::Speed => self.voice.controls.toggle_picker(),
-            Hit::Pick(speed) => self.voice.controls.pick(speed, &mut SpeedSink(&mut self.voice.outbox)),
+            Hit::Pick(speed) => self.pick_speed(speed, now),
         }
         self.dirty = true;
         true
@@ -275,8 +329,11 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
 
+    use crate::theme::Token;
     use crossterm::event::KeyModifiers;
+    use ratatui::style::{Color, Modifier};
 
     use super::*;
     use crate::app::UiRequest;
@@ -356,6 +413,210 @@ mod tests {
             .unwrap_or_else(|| panic!("{needle} is on screen"))
     }
 
+    /// Every speed is on a `width` by `height` screen, where it says, and a click on it picks it.
+    fn every_speed_can_be_clicked(app: &mut App, width: u16, height: u16, what: &str) {
+        let t0 = Instant::now();
+        let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        for speed in Speed::PICKER {
+            app.voice.controls.open_picker();
+            term.draw(|frame| app.draw(frame)).expect("draw");
+            let cells: Vec<(u16, u16)> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .filter(|&(x, y)| app.voice.controls.hit_at(x, y) == Some(Hit::Pick(speed)))
+                .collect();
+            let buf = term.backend().buffer();
+            let shown: String = cells.iter().map(|&c| buf[c].symbol()).collect();
+            assert_eq!(shown, format!(" {} ", speed.label()), "{what} {width}x{height}");
+            let (x, y) = cells[0];
+            app.voice_mouse(press_at(x, y), t0);
+            assert_eq!(app.voice_controls().speed(), speed, "{what} {width}x{height}");
+            assert!(!app.voice_controls().picker_open(), "{what} {width}x{height}");
+        }
+        // The keys: Alt+S opens at the speed in use (2x, the last one picked), Left and Enter pick the one before it.
+        assert!(app.voice_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), t0));
+        assert!(app.voice_key(KeyEvent::from(KeyCode::Left), t0));
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert!(app.voice_key(KeyEvent::from(KeyCode::Enter), t0));
+        assert_eq!(
+            app.voice_controls().speed(),
+            Speed::PICKER[3],
+            "{what} {width}x{height}"
+        );
+    }
+
+    /// The cells the open picker's values take on screen, as `(x, y)`.
+    fn picker_cells(app: &App, width: u16, height: u16) -> Vec<(u16, u16)> {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|&(x, y)| matches!(app.voice.controls.hit_at(x, y), Some(Hit::Pick(_))))
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_picker_wraps_only_when_its_values_do_not_fit() {
+        let t0 = Instant::now();
+        // The five values take 28 columns in one row ("0.75x", "1x", "1.25x", "1.5x", "2x", each with a space either side):
+        // 29 columns are one too few for them, 30 are exactly enough.
+        for (width, rows) in [(29, 2), (30, 1)] {
+            let mut app = drawn_app(t0, true, width, 30);
+            app.voice.controls.open_picker();
+            let mut term = Terminal::new(TestBackend::new(width, 30)).expect("test terminal");
+            term.draw(|frame| app.draw(frame)).expect("draw");
+            let lines: std::collections::BTreeSet<u16> =
+                picker_cells(&app, width, 30).iter().map(|&(_, y)| y).collect();
+            assert_eq!(lines.len(), rows, "the picker rows on a {width} column screen");
+        }
+    }
+
+    #[test]
+    fn the_speed_picker_sits_over_the_speed_button() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        app.voice.controls.open_picker();
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let button = app
+            .voice
+            .controls
+            .hits()
+            .iter()
+            .find(|(_, hit)| *hit == Hit::Speed)
+            .map(|(area, _)| *area);
+        let button = button.expect("the speed button is on screen");
+        let cells = picker_cells(&app, 100, 30);
+        // One row of values above the button: its border row is the one right above the button, and its right edge
+        // ends where the button ends.
+        assert!(
+            cells.iter().all(|&(_, y)| y == button.y - 2),
+            "the values sit on the row above the button"
+        );
+        assert_eq!(
+            cells.iter().map(|&(x, _)| x).max(),
+            Some(button.right() - 2),
+            "the picker ends at the button"
+        );
+    }
+
+    #[test]
+    fn a_value_wider_than_the_picker_starts_the_first_row_of_values() {
+        let t0 = Instant::now();
+        // Six columns leave four inside the box's edges, and one value takes seven: it is cut, and no row is left empty.
+        let mut app = drawn_app(t0, true, 6, 30);
+        app.voice.controls.open_picker();
+        let mut term = Terminal::new(TestBackend::new(6, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let cells = picker_cells(&app, 6, 30);
+        let top = cells
+            .iter()
+            .map(|&(_, y)| y)
+            .min()
+            .expect("the picker shows on a 6 column screen");
+        let (x, _) = cells[0];
+        let above = term.backend().buffer()[(x, top - 1)].symbol().to_owned();
+        assert_ne!(above, " ", "the row above the first values is the picker's border");
+    }
+
+    #[test]
+    fn the_side_column_keeps_its_height_when_the_voice_panel_is_off() {
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.toggle_side(t0);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        assert_eq!(
+            app.side_area.bottom(),
+            app.transcript_area.bottom(),
+            "the column reaches the body's bottom row"
+        );
+    }
+
+    #[test]
+    fn nothing_covers_a_speed_of_the_open_picker() {
+        let t0 = Instant::now();
+        for (width, height) in [
+            (200, 60),
+            (100, 30),
+            (60, 16),
+            (40, 10),
+            (30, 8),
+            (22, 7),
+            (80, 4),
+            (80, 2),
+        ] {
+            let mut app = drawn_app(t0, true, width, height);
+            every_speed_can_be_clicked(&mut app, width, height, "the strip alone");
+            app.transcript.push_markdown(&"words under the picker ".repeat(200), t0);
+            app.voice_event(SpeechEvent::OutputLost("the speakers".to_owned()), t0);
+            every_speed_can_be_clicked(&mut app, width, height, "text and a notice");
+            app.voice.hold.press_button(Rect::new(0, 0, 3, 1), t0);
+            app.voice.hold.release_button(t0);
+            assert!(app.voice.hold.shows());
+            every_speed_can_be_clicked(&mut app, width, height, "under the hold sign");
+        }
+    }
+
+    /// The first cell of `symbol` on `buf`, in the column `x` when one is given.
+    fn cell_with(buf: &Buffer, symbol: &str, x: Option<u16>) -> (u16, u16) {
+        buf.area
+            .positions()
+            .find(|at| x.is_none_or(|x| x == at.x) && buf[*at].symbol() == symbol)
+            .map_or_else(|| panic!("{symbol} is on screen"), |at| (at.x, at.y))
+    }
+
+    /// The panel's box on a `width` by 30 screen leaves the scrollbar's column and the side column beside it. Which side
+    /// column was drawn: none (0), the rail (1) or the open one (2); `None` where it took the screen over.
+    fn box_beside_the_side_column(app: &mut App, width: u16) -> Option<usize> {
+        let mut term = Terminal::new(TestBackend::new(width, 30)).expect("test terminal");
+        for _ in 0..2 {
+            term.draw(|frame| app.draw(frame)).expect("draw");
+        }
+        let (buf, side) = (term.backend().buffer(), app.side_area);
+        let (right, top) = cell_with(buf, "╮", None);
+        let bottom = cell_with(buf, "╯", Some(right)).1;
+        if app.side.takes_over() {
+            assert_eq!(right + 1, width, "{width} columns: no chat to stay beside");
+            return None;
+        }
+        let chat_end = if side.width > 0 { side.x } else { width };
+        let end = app.prompt_width(width).min(chat_end - 1);
+        assert_eq!(right + 1, end, "{width} columns: one column is left for the scrollbar");
+        assert!(
+            (top..=bottom).all(|y| buf[(right + 1, y)].symbol() == " "),
+            "{width} columns"
+        );
+        if side.width == 0 {
+            return Some(0);
+        }
+        assert!(
+            side.bottom() > bottom,
+            "{width} columns: the side column goes on beside the panel"
+        );
+        Some(if app.side.shows_rail() { 1 } else { 2 })
+    }
+
+    #[test]
+    fn the_side_column_and_the_scrollbar_column_stay_beside_the_voice_panel() {
+        let t0 = Instant::now();
+        let mut seen = [false; 3];
+        // No column, the rail, the open column.
+        let columns = [None, Some(true), Some(false)];
+        for (width, column) in [40, 50, 60, 100, 160].into_iter().flat_map(|w| columns.map(|c| (w, c))) {
+            let mut app = drawn_app(t0, true, width, 30);
+            if let Some(collapsed) = column {
+                assert!(app.side.select("git"));
+                app.side.set_collapsed(collapsed);
+            }
+            app.transcript.push_markdown(&"a long chat\n\n".repeat(40), t0);
+            if let Some(state) = box_beside_the_side_column(&mut app, width) {
+                seen[state] = true;
+            }
+        }
+        assert_eq!(
+            seen, [true; 3],
+            "no column, the rail and the open column were all drawn"
+        );
+    }
+
     /// A left press at `(x, y)`.
     fn press_at(x: u16, y: u16) -> MouseEvent {
         MouseEvent {
@@ -425,7 +686,7 @@ mod tests {
         app.voice_event(SpeechEvent::Power(true), t0);
         app.voice_event(SpeechEvent::Speed(Speed::spoken(115)), t0);
         let screen = screen_text(&mut app, 100, 30);
-        assert!(screen.contains("[1.15x]"), "{screen}");
+        assert!(screen.contains(" 1.15x "), "{screen}");
     }
 
     /// A reply may be read out for minutes (operator, 2026-12-28): one Esc ends that, and the next ones do what they did.
@@ -713,5 +974,199 @@ mod tests {
             Some(AppCommand::Voice(VoiceCommand::On)),
             "a click on the mic starts voice"
         );
+    }
+
+    /// A move of the pointer to `(x, y)` with no button down.
+    fn moved_to(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// A left release at `(x, y)`.
+    fn release_at(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// The colour the cell `(x, y)` is filled with in a fresh draw of the 100 by 30 screen: its background, or its
+    /// foreground where the cell is reversed (a `filled` style).
+    fn bg_at(app: &mut App, (x, y): (u16, u16)) -> Color {
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let cell = &term.backend().buffer()[(x, y)];
+        if cell.modifier.contains(Modifier::REVERSED) {
+            cell.fg
+        } else {
+            cell.bg
+        }
+    }
+
+    #[test]
+    fn a_pointer_over_a_button_fills_it_until_it_leaves() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "mute mic");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "at rest: the dim fill"
+        );
+        assert!(!app.needs_draw(), "the frame is drawn");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().hover(), Some(Hit::Mute));
+        assert!(app.needs_draw(), "a pointer over a button asks for a frame");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "under the pointer: Accent"
+        );
+        app.voice_mouse(moved_to(0, 0), t0);
+        assert_eq!(app.voice_controls().hover(), None, "off the buttons nothing is hovered");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "and the fill goes"
+        );
+    }
+
+    #[test]
+    fn a_press_holds_the_button_down_until_the_release() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "1x");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(bg_at(&mut app, cell), theme.color(Token::Accent), "hovered: Accent");
+        app.voice_mouse(press_at(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().pressed(), Some(Hit::Speed));
+        assert_eq!(bg_at(&mut app, cell), theme.color(Token::Text), "held down: Text");
+        app.voice_mouse(release_at(cell.0, cell.1), t0);
+        assert_eq!(app.voice_controls().pressed(), None, "the release lets the button up");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "the picker is open: the speed button stays Accent"
+        );
+    }
+
+    #[test]
+    fn the_speed_button_is_filled_while_the_picker_is_open_from_the_keys() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let cell = cell_of(&mut app, "1x");
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::SelectedBg),
+            "at rest: the dim fill"
+        );
+        alt(&mut app, 's', t0);
+        assert_eq!(
+            bg_at(&mut app, cell),
+            theme.color(Token::Accent),
+            "the open picker: Accent"
+        );
+    }
+
+    #[test]
+    fn the_mute_and_the_stop_controls_show_their_state_and_when_they_work() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let theme = Theme::default();
+        let mute = cell_of(&mut app, "mute mic");
+        let speed = cell_of(&mut app, "1x");
+        let stop = cell_of(&mut app, "stop speaking");
+        assert_eq!(
+            bg_at(&mut app, mute),
+            theme.color(Token::SelectedBg),
+            "mute works at rest"
+        );
+        assert_ne!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "stop is dimmed while nothing is said"
+        );
+        app.voice_event(SpeechEvent::Speaking, t0);
+        let stop = cell_of(&mut app, "stop speaking");
+        assert_eq!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "stop works while speech goes on"
+        );
+        alt(&mut app, 'u', t0);
+        let mute = cell_of(&mut app, "unmute mic");
+        assert_eq!(
+            bg_at(&mut app, mute),
+            theme.color(Token::Error),
+            "muted: the mute button is Error"
+        );
+        assert_eq!(
+            bg_at(&mut app, speed),
+            theme.color(Token::SelectedBg),
+            "muting fills nothing else"
+        );
+        assert_eq!(
+            bg_at(&mut app, stop),
+            theme.color(Token::SelectedBg),
+            "and not the stop one"
+        );
+    }
+
+    #[test]
+    fn a_dialog_over_a_hovered_button_asks_for_a_frame_when_the_hover_goes() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let cell = cell_of(&mut app, "mute mic");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        let _ = bg_at(&mut app, cell);
+        open_dialog(&mut app, t0);
+        let _ = bg_at(&mut app, cell);
+        assert!(!app.needs_draw(), "the frame with the dialog is drawn");
+        app.voice_mouse(moved_to(cell.0, cell.1), t0);
+        assert_eq!(
+            app.voice_controls().hover(),
+            None,
+            "a dialog takes the pointer: nothing is hovered"
+        );
+        assert!(app.needs_draw(), "the hover went: a frame is asked for");
+    }
+
+    #[test]
+    fn the_mouse_moves_are_reported_while_voice_is_on() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, false, 100, 30);
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"",
+            "voice off and never on: nothing to write"
+        );
+        assert!(alt(&mut app, 'v', t0));
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"\x1b[?1003h",
+            "voice on: every move is reported"
+        );
+        assert_eq!(app.voice_mouse_modes(false), b"", "reported once, not again each frame");
+        assert_eq!(
+            app.voice_mouse_modes(true),
+            b"\x1b[?1003h",
+            "a frame that turned the moves off turns them on again"
+        );
+        assert!(alt(&mut app, 'v', t0));
+        assert_eq!(
+            app.voice_mouse_modes(false),
+            b"\x1b[?1003l\x1b[?1002h",
+            "voice off: the moves go off and the drags stay"
+        );
+        assert_eq!(app.voice_mouse_modes(false), b"", "off: nothing more to write");
     }
 }

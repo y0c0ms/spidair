@@ -278,7 +278,7 @@ pub fn usage(agent_dir: &Path, env: &BTreeMap<String, String>, reached: &[(Strin
             fetched_at_ms = Some(fetched_at_ms.map_or(e.fetched_at, |t| t.max(e.fetched_at)));
         }
         providers.push(WelcomeProvider {
-            label: quota.id.label().to_owned(),
+            label: quota.id.label().trim_start_matches("Google ").to_owned(),
             access: reached
                 .iter()
                 .find(|(of, _)| of == id)
@@ -343,20 +343,16 @@ fn rate_limited(detail: &str) -> bool {
     })
 }
 
-/// The line under a provider without windows: its balance, else its note, else its window percentages.
+/// What stands for a provider without one of the table's windows: its balance, else its window percentages. The
+/// hints of `/usage` (`note`) are not repeated here.
 fn note_of(result: &ProviderUsage) -> Option<String> {
-    let note = result
-        .balance
-        .clone()
-        .or_else(|| result.note.clone())
-        .unwrap_or_else(|| {
-            result
-                .windows
-                .iter()
-                .map(|w| format!("{} {}%", w.label, w.utilization_pct))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        });
+    let note = result.balance.clone().unwrap_or_else(|| {
+        let windows = result.windows.iter();
+        windows
+            .map(|w| format!("{} {}% used", w.label.replacen("Other", "other", 1), w.utilization_pct))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
     (!note.is_empty()).then_some(note)
 }
 
@@ -563,6 +559,56 @@ mod reached_tests {
                 ("google-antigravity".to_owned(), Access::Expired),
                 ("opencode".to_owned(), Access::Key),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    use spidair_usage::{Status, UsageWindow};
+
+    fn result(windows: Vec<UsageWindow>, balance: Option<&str>) -> ProviderUsage {
+        ProviderUsage {
+            id: "google-antigravity".to_owned(),
+            label: "Google Antigravity".to_owned(),
+            status: Status::Ok,
+            windows,
+            balance: balance.map(str::to_owned),
+            note: None,
+            error: None,
+            cached_at_ms: None,
+        }
+    }
+
+    fn window(label: &str, pct: u8) -> UsageWindow {
+        UsageWindow {
+            label: label.to_owned(),
+            utilization_pct: pct,
+            resets_at: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn a_provider_with_neither_windows_nor_balance_has_no_note() {
+        assert_eq!(note_of(&result(Vec::new(), None)), None);
+    }
+
+    #[test]
+    fn a_provider_with_windows_says_each_share_used_with_other_in_lower_case() {
+        let windows = vec![window("Gemini", 0), window("Other models", 0)];
+        assert_eq!(
+            note_of(&result(windows, None)),
+            Some("Gemini 0% used, other models 0% used".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_balance_is_the_note() {
+        assert_eq!(
+            note_of(&result(Vec::new(), Some("Extra usage: $1.20 / $10.00"))),
+            Some("Extra usage: $1.20 / $10.00".to_owned())
         );
     }
 }

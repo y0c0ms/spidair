@@ -95,7 +95,7 @@ fn the_voice_panel_is_drawn_above_the_prompt_with_the_side_panel_open() {
     );
     assert!(shown.contains("Listening..."), "the call row shows the state:\n{shown}");
     assert!(
-        shown.contains("[mute mic]") && shown.contains("[stop speaking]"),
+        shown.contains(" mute mic ") && shown.contains(" stop speaking "),
         "the turn line has its controls:\n{shown}"
     );
     let strip_row = find(&mut app, "Listening...").expect("status on screen").1;

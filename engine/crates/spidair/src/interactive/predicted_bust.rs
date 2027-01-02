@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 use spidair_provider::{format_usd, rewrite_cost};
 use spidair_types::{AssistantMessage, Message, Model, StopReason, ThinkingLevel, ToolDef};
 
+use spidair_agent::Agent;
+
 use super::Controls;
 use super::cache_idle::away_on;
 use super::money_question::{Answer, ask, compact_alone, say};
@@ -202,9 +204,14 @@ pub(super) async fn ask_level(controls: &Controls, effort: ThinkingLevel, level:
 
 /// The model and the tokens that the next request re-writes, when its settings changed since the session's last one.
 fn predicted(controls: &Controls) -> Option<(Model, u64)> {
-    let config = controls.agent.config();
-    let tools = controls.agent.next_request_tools();
-    let messages = controls.agent.messages();
+    predicted_of(&controls.agent)
+}
+
+/// [`predicted`] for what has only the agent.
+pub(super) fn predicted_of(agent: &Agent) -> Option<(Model, u64)> {
+    let config = agent.config();
+    let tools = agent.next_request_tools();
+    let messages = agent.messages();
     let tokens = settings_change(&config.model, &config.system_prompt, &tools, &messages, process_start())?;
     Some((config.model, tokens))
 }

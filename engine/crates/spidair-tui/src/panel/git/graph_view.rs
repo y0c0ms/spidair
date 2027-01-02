@@ -353,7 +353,8 @@ impl GitView {
         let visible = usize::from(area.height - 2);
         self.graph_follow();
         // The image column takes one cell per lane of the whole graph; the text lanes take two (see `draw_node`).
-        let image = self.graph_image.is_some();
+        // While something is open over the graph the lanes are text.
+        let image = self.graph_image.is_some() && !self.graph_covered();
         let lanes = if image {
             graph_image::lane_count(&self.graph).min(MAX_LANES)
         } else {
@@ -374,7 +375,11 @@ impl GitView {
             self.graph_hits.push((y, index));
         }
         let drawn: Vec<usize> = shown.iter().skip(self.graph_scroll).take(visible).copied().collect();
-        self.draw_graph_image(area, &drawn, lanes, cell_px(), canvas.buf);
+        if image {
+            self.draw_graph_image(area, &drawn, lanes, cell_px(), canvas.buf);
+        } else {
+            self.hide_graph_image();
+        }
     }
 
     /// The picture of the graph column over the rows drawn at `area` (`drawn` indexes the loaded commits): encoded again
@@ -438,6 +443,12 @@ impl GitView {
     /// [`ImageView::take_full_repaint`]).
     pub(crate) fn take_graph_full_repaint(&mut self) -> bool {
         self.graph_image.as_mut().is_some_and(ImageView::take_full_repaint)
+    }
+
+    /// The menu or the commit or push box is open. They are drawn in cells, and the graph's picture would show through
+    /// their blank ones.
+    pub(super) fn graph_covered(&self) -> bool {
+        self.menu.is_some() || self.boxed.is_some()
     }
 
     /// The graph's picture leaves the terminal: the Git tab is not drawn, or draws no commit graph (see [`ImageView::hide`]).

@@ -188,7 +188,14 @@ fn a_page_at_rest_asks_for_no_frame() {
 #[test]
 fn a_zoom_shows_the_page_it_has_until_the_new_one_is_up() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let (mut app, mut kitty, _) = page_on_screen(&dir);
+    let (mut app, mut kitty, (x, y)) = page_on_screen(&dir);
+    // Cells about the middle, which a zoom holds: a strip at a side can be outside the picture of the level before, as it is
+    // after a pan, until the new one is there.
+    kitty.page = (0..12).flat_map(|dy| [(x + 20, y + dy), (x + 34, y + dy)]).collect();
+    assert!(
+        kitty.page.iter().all(|cell| kitty.covered(*cell)),
+        "the page covers its cells"
+    );
     for key in ['s', '+', '+', '-'] {
         let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
         app.handle_terminal(Event::Key(key), Instant::now());

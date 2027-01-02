@@ -45,7 +45,7 @@ const TABS: [Tab; 8] = [
     Tab {
         digit: b'2',
         icon: ViewIcon::Diagram,
-        title: "Diagrams",
+        title: "Canvas",
         content: "no diagrams yet",
     },
     Tab {
@@ -313,7 +313,7 @@ fn files_plus_pin_click_pins_the_folder() {
     term.quit();
 }
 
-/// A PDF in the project, opened from the Files tab with the pdf pack on, is drawn in the Diagrams tab.
+/// A PDF in the project, opened from the Files tab with the pdf pack on, is drawn in the Canvas tab.
 #[test]
 fn a_pdf_opened_from_the_files_tab_draws_its_page() {
     // The pages come from the `spidair-pdf` helper beside the engine: a build of the whole workspace makes it, one of this
@@ -346,7 +346,7 @@ fn a_pdf_opened_from_the_files_tab_draws_its_page() {
     term.quit();
 }
 
-/// With the pdf pack on, a PDF opened from the Files tab is shown by the Diagrams tab, which hosts the pack's view. Without the
+/// With the pdf pack on, a PDF opened from the Files tab is shown by the Canvas tab, which hosts the pack's view. Without the
 /// pack the Files tab stays and a notice names the pack. (What the view draws needs the helper program: see the test above.)
 #[test]
 fn a_pdf_opens_in_the_diagrams_tab_when_the_pdf_pack_is_on() {
@@ -360,8 +360,8 @@ fn a_pdf_opens_in_the_diagrams_tab_when_the_pdf_pack_is_on() {
     wait_screen(&term, "Esc gives the list the keys", |screen| {
         screen.contains("Files · list")
     });
-    enter_until(&mut term, "the Diagrams tab shows the PDF", |screen| {
-        shows_tab(screen, ViewIcon::Diagram, "Diagrams")
+    enter_until(&mut term, "the Canvas tab shows the PDF", |screen| {
+        shows_tab(screen, ViewIcon::Diagram, "Canvas")
     });
     term.quit();
 }
