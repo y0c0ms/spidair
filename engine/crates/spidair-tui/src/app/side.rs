@@ -693,11 +693,16 @@ impl App {
             .and_then(GitView::take_graph_image_write)
     }
 
+    /// The side column is on screen and painted its view's body in this frame (see [`SidePanel::body_painted`]).
+    fn side_body_shown(&self) -> bool {
+        self.side_area.width > 0 && self.side.body_painted()
+    }
+
     /// The Canvas tab and the Git tab are not drawn: their kitty images must leave the terminal too, as the browser's
     /// do. Called after the frame, so the deletes go out with it.
     pub(super) fn hide_side_images_unless_shown(&mut self) {
-        let shown =
-            |id: &str| self.side_area.width > 0 && !self.side.shows_rail() && self.side.current_id() == Some(id);
+        let body = self.side_body_shown();
+        let shown = |id: &str| body && self.side.current_id() == Some(id);
         let diagrams_drawn = shown("diagrams");
         let git_drawn = shown("git");
         if !diagrams_drawn && let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
@@ -706,7 +711,7 @@ impl App {
         if !git_drawn && let Some(git) = self.side.view_mut::<GitView>() {
             git.hide_graph_image();
         }
-        let current = self.shown_tab().and_then(|_| self.side.active_id());
+        let current = self.side.active_id().filter(|_| body);
         for view in self.side.views_mut() {
             if Some(view.id()) != current {
                 view.hide_images();

@@ -568,7 +568,10 @@ impl GitView {
     /// Whether the graph is on screen with rows and its picture is still on the way. Without rows no draw takes the
     /// picture, and waiting for it would redraw for ever.
     fn picture_due(&self) -> bool {
-        self.graph_focus && !self.graph_hits.is_empty() && self.graph_image.as_ref().is_some_and(ImageView::pending)
+        self.graph_focus
+            && !self.graph_hits.is_empty()
+            && !self.graph_covered()
+            && self.graph_image.as_ref().is_some_and(ImageView::pending)
     }
 
     /// Starts a read of the folders, if there are any.

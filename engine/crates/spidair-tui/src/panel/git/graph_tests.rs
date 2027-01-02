@@ -935,3 +935,35 @@ fn a_note_is_cleared_when_the_mode_changes() {
     assert!(view.on_key(key(KeyCode::Esc)));
     assert_eq!(view.warning, None, "and not for the changes either");
 }
+
+/// The menu is drawn in cells over the graph: the picture would show through it.
+#[test]
+fn the_commit_menu_takes_the_graph_picture_off_the_terminal() {
+    let mut view = view_with_graph();
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    let theme = Theme::default();
+    let area = Rect::new(0, 0, 60, 20);
+    let frame = |view: &mut GitView| {
+        let mut buf = Buffer::empty(area);
+        view.draw_graph(
+            area,
+            &mut Canvas {
+                buf: &mut buf,
+                theme: &theme,
+            },
+        );
+        String::from_utf8_lossy(&view.take_graph_image_write().unwrap_or_default()).into_owned()
+    };
+    until_transmitted(|| frame(&mut view));
+
+    assert!(
+        view.open_graph_menu(0, ratatui::layout::Position::new(4, 3)),
+        "a commit row is on screen"
+    );
+    let covered = frame(&mut view);
+    assert!(covered.contains("a=d,"), "the picture leaves the terminal: {covered}");
+    assert!(!covered.contains("a=p,"), "and is not placed again: {covered}");
+
+    view.menu = None;
+    until_transmitted(|| frame(&mut view));
+}

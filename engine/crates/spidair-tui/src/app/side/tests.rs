@@ -1025,3 +1025,109 @@ fn the_pdf_on_show_is_a_chapters_root_only_when_its_source_includes_the_chapter(
     assert!(found.contains("thesis.tex is not built"), "never notes.tex: {found}");
     assert!(!propose("thesis.pdf").contains("will not be built"));
 }
+
+/// The cell rows `(top, rows)` of each kitty picture on the terminal after `write` (`a=p` places at the cursor, `a=d`
+/// removes), over those already `on` it.
+fn follow_pictures(on: &mut std::collections::HashMap<u32, (u16, u16)>, write: &str) {
+    let mut row = 0;
+    for escape in write.split('\x1b') {
+        if let Some(at) = escape.strip_prefix('[').and_then(|e| e.strip_suffix('H')) {
+            row = at.split_once(';').and_then(|(y, _)| y.parse().ok()).unwrap_or(1) - 1;
+        }
+        let Some(keys) = escape.strip_prefix("_G") else {
+            continue;
+        };
+        let keys = keys.split(';').next().unwrap_or_default();
+        let value = |key: &str| keys.split(',').find_map(|k| k.strip_prefix(key));
+        let Some(id) = value("i=").and_then(|v| v.parse().ok()) else {
+            continue;
+        };
+        match value("a=") {
+            Some("p") => {
+                let rows = value("r=").and_then(|v| v.parse().ok()).unwrap_or(0);
+                on.insert(id, (row, rows));
+            }
+            Some("d") => {
+                on.remove(&id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A picture is not in the cells: one left on the terminal under a dialog shows through the dialog's blank cells.
+#[test]
+fn no_picture_stays_on_the_terminal_under_a_dialog_or_the_key_list() {
+    const ROWS: u16 = 30;
+    let settings = PanelSettings {
+        images: ImageMode::On,
+        ..PanelSettings::default()
+    }
+    .with_low_motion(true);
+    let kitty = Caps {
+        kitty: true,
+        ..HALF_BLOCKS
+    };
+    let mut app = App::new(Theme::default())
+        .with_panel_settings(settings)
+        .with_browser_caps(kitty);
+    app.side
+        .view_mut::<DiagramsView>()
+        .expect("the diagrams view")
+        .show_image(&ImageContent {
+            data: striped_png(64, 320),
+            mime_type: "image/png".into(),
+        });
+    app.select_view("diagrams");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, ROWS)).expect("test terminal");
+    let mut on = std::collections::HashMap::new();
+    let mut draw = |app: &mut App, on: &mut std::collections::HashMap<u32, (u16, u16)>| {
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let write = app.take_kitty_write().unwrap_or_default();
+        follow_pictures(on, &String::from_utf8_lossy(&write));
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while on.is_empty() {
+        assert!(Instant::now() < deadline, "the picture was not placed");
+        draw(&mut app, &mut on);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Approval questions from a few lines to more than the screen holds.
+    for lines in 0..40 {
+        let request = spidair_approve::AskRequest {
+            tool: "bash".into(),
+            pattern: String::new(),
+            summary: String::new(),
+            detail: "echo\n".repeat(lines),
+            offers_session: true,
+            deny_focused: false,
+            rule: None,
+        };
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        app.dialogs.push_back((
+            crate::dialog::Dialog::Approval(crate::dialog::ApprovalDialog::new(&request)),
+            super::super::Reply::Confirm(reply),
+        ));
+        draw(&mut app, &mut on);
+        let above_dialog = app.input_area.y;
+        assert!(
+            on.values().all(|&(top, rows)| top + rows <= above_dialog),
+            "{lines} lines: a picture at {on:?} reaches the dialog at row {above_dialog}"
+        );
+        app.dialogs.clear();
+        draw(&mut app, &mut on);
+        assert!(!on.is_empty(), "the picture is back once the dialog is closed");
+    }
+
+    // A column that is not on screen at all: the panel still remembers the layout of its last frame.
+    let column = app.side_area;
+    app.side_area = Rect::default();
+    assert!(!app.side_body_shown(), "no column, so no body to hold a picture");
+    app.side_area = column;
+
+    app.side.set_focused(true);
+    app.side.handle_key(press(KeyCode::Char('?')));
+    draw(&mut app, &mut on);
+    assert!(on.is_empty(), "the key list covers the body: {on:?}");
+}

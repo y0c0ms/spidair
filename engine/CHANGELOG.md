@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2027-01-02
+- pictures: a picture or PDF page in the Canvas tab no longer shows through an approval, select or question dialog that takes the whole screen (the command can be read), and the Git tab's graph picture no longer shows through its menu or its commit and push boxes (engine/dialog-hides-pictures)
+
 ## 2027-01-01
 - usage: `/usage` opens a popup over the chat, a section per provider with a row and bar per quota window, balances, notes, errors and cached figures; Esc, Enter or `q` close it, keys and the wheel scroll it on a low screen, and it steps back for a question; the text the agent and rpc get is unchanged (engine/usage-popup)
 - Canvas: the agent can propose changes to a LaTeX, Markdown or Word file: you see each change in place and `y` writes it (Word: as a tracked change), `n` refuses. A chapter finds its main file's page; the page and the source jump to each other. (engine/docs-together-word)

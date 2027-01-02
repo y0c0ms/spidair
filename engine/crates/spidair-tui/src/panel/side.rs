@@ -1620,10 +1620,11 @@ impl SidePanel {
             now,
             icons: self.icons,
         };
-        if self.help_open()
-            && let Some(view) = self.active_mut().filter(|view| view.is_picture())
-        {
-            view.hide_images();
+        // The key list takes the whole body, so the view under it is not painted: it would queue its pictures again.
+        if self.help_open() {
+            if let Some(view) = self.active_mut().filter(|view| view.is_picture()) {
+                view.hide_images();
+            }
             self.draw_help(body, buf, theme);
             return;
         }
@@ -1631,9 +1632,14 @@ impl SidePanel {
             Some(s) if s.from < self.views.len() => self.render_slide(s, body, buf, &cx),
             _ => self.render_active(body, buf, &cx),
         }
-        if self.help_open() {
-            self.draw_help(body, buf, theme);
-        }
+    }
+
+    /// Whether the last render painted the current view's body: not as the rail, not with no rows (a dialog or the
+    /// prompt taking the whole screen), and not under the key list. A view's pictures are not in the cells, so they may
+    /// stay on the terminal only while this holds.
+    #[must_use]
+    pub fn body_painted(&self) -> bool {
+        self.layout.is_some_and(|l| !l.rail && l.body.height > 0) && !self.help_open()
     }
 
     /// Draws the rail into `area` and records its hits.
