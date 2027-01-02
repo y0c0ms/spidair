@@ -126,21 +126,18 @@ fn key(app: &mut App, code: KeyCode) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), Instant::now());
 }
 
-/// The Diagrams header's meta (`n/m · level`), read from the drawn header row.
+/// The counter of the row over the tab (`item 1 of 2`, one item without the row) with the header's zoom level.
 fn meta_of(buf: &Buffer) -> String {
-    let header = rows(buf)[0].clone();
-    let words: Vec<&str> = header.split_whitespace().collect();
-    let Some(i) = words.iter().position(|w| w.contains('/')) else {
+    let screen = rows(buf);
+    let zoom = screen[0].split_whitespace().find(|w| w.ends_with('%'));
+    let Some(zoom) = zoom else {
         return String::new();
     };
-    let mut meta = words[i].to_owned();
-    if words.get(i + 1) == Some(&"·")
-        && let Some(zoom) = words.get(i + 2)
-    {
-        meta.push_str(" · ");
-        meta.push_str(zoom);
-    }
-    meta
+    let counter = screen.iter().find_map(|row| {
+        let words: Vec<&str> = row.split_once("item ")?.1.split_whitespace().collect();
+        Some(format!("{}/{}", words.first()?, words.get(2)?))
+    });
+    format!("{} · {zoom}", counter.unwrap_or_else(|| "1/1".to_owned()))
 }
 
 const FLOW: &str = "```mermaid\nflowchart TD\n  A[Images tab probe 9d1f] --> B[Done]\n```\n";
@@ -275,8 +272,8 @@ fn a_drawn_image_has_its_body_cells_filled_in_half_blocks() {
         .find(|r| r.contains("[image: image/png,"))
         .expect("the label on the foot");
     assert!(
-        footer.contains("←/→ other diagrams"),
-        "the step hint is on the foot too: {footer:?}"
+        footer.contains("[-] [+] [fit ^0]"),
+        "the label is beside the buttons: {footer:?}"
     );
 }
 

@@ -798,10 +798,12 @@ impl PdfView {
     /// Whether `Esc` has something here to close first.
     pub(super) fn esc_closes(&self) -> bool {
         self.typing.is_some()
+            || self.clickable.page_entry.is_some()
             || self.shapes.is_open()
             || self.picker_open
             || self.confirm_signed.is_some()
             || self.marks.selected().is_some()
+            || self.text_selection.is_some()
     }
 
     /// The key line while a mark, the menu or a text has the keys.

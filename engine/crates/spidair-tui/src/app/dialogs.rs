@@ -445,6 +445,7 @@ impl App {
             UiRequest::SetBudget(line) => self.footer.set_budget_line(line),
             UiRequest::Voice(event) => self.voice_event(event, now),
             UiRequest::Hold(report) => self.hold_report(report),
+            UiRequest::QuoteSpoken(quote) => self.quote_was_spoken(&quote),
             UiRequest::HoldReady(ready) => self.set_hold_ready(ready),
             UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),

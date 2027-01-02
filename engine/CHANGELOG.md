@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2027-01-02
+- Canvas: drag over text on a page, then press `c` or click `Comment` to put it in the prompt as a quote the agent can find (file, page, lines, and the `.tex` line), or `y` / `OK` to tell it the text is approved; a comment spoken in voice mode carries the quote (engine/canvas-comment)
+- Canvas: every action of a document is a button under the page with its key; the page counter takes a click and a page number, with previous and next beside it (`,` `.`); a row over the tab steps between the open items and counts them apart from pages. `g` alone now asks for a page number (`g` then Enter is the first page) (engine/canvas-comment)
 - pictures: a picture or PDF page in the Canvas tab no longer shows through an approval, select or question dialog that takes the whole screen (the command can be read), and the Git tab's graph picture no longer shows through its menu or its commit and push boxes (engine/dialog-hides-pictures)
 - pdf: you can remove a highlight: drag or click the eraser over it, or select its lines in highlight mode and press `d` or Delete; `u` brings it back (engine/canvas-live)
 - zoom: one Ctrl+wheel notch is one step; in Ghostty it jumped three (engine/canvas-live)

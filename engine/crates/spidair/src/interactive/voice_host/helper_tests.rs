@@ -46,6 +46,7 @@ pub(super) fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         }),
         speech_end: None,
         note_queued: false,
+        quote: None,
         config: VoiceConfig {
             acknowledge: false,
             ..VoiceConfig::default()
@@ -537,5 +538,21 @@ async fn the_events_of_the_helper_are_logged() {
         !lines.iter().any(|l| l == "voice: helper notice: stt_fallback: why"),
         "{lines:?}"
     );
+    live.close();
+}
+
+#[tokio::test]
+async fn a_spoken_comment_carries_the_quote_waiting_in_the_prompt_once() {
+    let (mut live, mut ui) = session();
+    live.quote = Some("[t.pdf p1 p1.t1] \"one\"".into());
+    live.send_prompt("Say it shorter.");
+    assert!(live.quote.is_none());
+    let mut told = Vec::new();
+    while let Ok(request) = ui.try_recv() {
+        if let UiRequest::QuoteSpoken(quote) = request {
+            told.push(quote);
+        }
+    }
+    assert_eq!(told, ["[t.pdf p1 p1.t1] \"one\""]);
     live.close();
 }

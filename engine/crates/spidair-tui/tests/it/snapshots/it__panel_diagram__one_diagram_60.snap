@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-┃  D Canvas  1/1 · 100%                         Canvas    »
+┃  D Canvas  100%                               Canvas    »
 ┃ ──────────────────────────────────────────────────────────
 ┃  open: type or paste a path · ctrl+l
 ┃                     ╭─────────────╮
@@ -13,6 +13,6 @@ expression: screen(&rows)
 ┃                             │
 ┃                             │
 ┃                             │
-┃ [-] [+] [fit] ←/→ other diagrams · ctrl+drag pans
+┃ [-] [+] [fit ^0] ctrl+drag pans
 ┃ ──────────────────────────────────────────────────────────
 ┃ alt+0 settings · alt+1-9 tabs · alt+\ hide

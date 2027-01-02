@@ -13,7 +13,9 @@ use super::scrollbars::Axis;
 
 /// Where the vertical bar's column is, and the rows the pages have while there is no bar under them.
 const RIGHT: u16 = W - 1;
-const ROWS: u16 = H - 2;
+/// The buttons under the page take these rows.
+const BUTTON_ROWS: u16 = 2;
+const ROWS: u16 = H - 2 - BUTTON_ROWS;
 
 /// A view on three pages, drawn.
 fn three_pages(dir: &TempDir) -> PdfView {
@@ -38,7 +40,7 @@ fn a_document_taller_than_the_view_has_a_bar_in_the_right_margin() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut view = three_pages(&dir);
     let screen = paint(&mut view, IconMode::Unicode);
-    let bar = column(&screen, RIGHT, 1..H - 1);
+    let bar = column(&screen, RIGHT, 1..ROWS + 1);
     let total = view.layout.as_ref().expect("drawn").total;
     let size = usize::try_from(u32::from(ROWS) * u32::from(ROWS) / total).expect("small");
     assert_eq!(
@@ -50,7 +52,7 @@ fn a_document_taller_than_the_view_has_a_bar_in_the_right_margin() {
     assert_eq!(view.bars.len(), 1, "nothing is wider than the view");
     let ascii = paint(&mut view, IconMode::Ascii);
     assert_eq!(
-        column(&ascii, RIGHT, 1..H - 1),
+        column(&ascii, RIGHT, 1..ROWS + 1),
         format!("{}{}", "#".repeat(size), "|".repeat(usize::from(ROWS) - size))
     );
 }
@@ -62,7 +64,7 @@ fn a_document_that_fits_has_no_bar() {
     keys(&mut view, "--");
     let screen = paint(&mut view, IconMode::Unicode);
     assert!(view.bars.is_empty());
-    assert_eq!(column(&screen, RIGHT, 1..H - 1), " ".repeat(usize::from(ROWS)));
+    assert_eq!(column(&screen, RIGHT, 1..ROWS + 1), " ".repeat(usize::from(ROWS)));
 }
 
 #[test]
@@ -72,7 +74,7 @@ fn a_zoomed_page_has_a_bar_under_it_which_takes_no_row_of_the_page() {
     keys(&mut view, "+++");
     let screen = paint(&mut view, IconMode::Ascii);
     let area = view.page_area(view.body);
-    assert_eq!(area.bottom(), H - 2, "the pages end above the bar");
+    assert_eq!(area.bottom(), ROWS, "the pages end above the bar");
     let row = &screen[usize::from(area.bottom())];
     let cells = usize::from(area.width);
     let bar: String = row.chars().skip(1).take(cells).collect();
@@ -84,7 +86,7 @@ fn a_zoomed_page_has_a_bar_under_it_which_takes_no_row_of_the_page() {
     assert_eq!(bar.matches('-').count(), cells - cells / 2, "{bar}");
     keys(&mut view, "---");
     paint(&mut view, IconMode::Ascii);
-    assert_eq!(view.page_area(view.body).bottom(), H - 1, "and gives the row back");
+    assert_eq!(view.page_area(view.body).bottom(), ROWS + 1, "and gives the row back");
 }
 
 #[test]
@@ -159,7 +161,8 @@ fn a_pane_too_small_for_a_page_shows_none_and_a_small_one_keeps_its_row_for_the_
     for (w, h) in [(1, 10), (2, 10), (10, 1), (10, 2)] {
         assert_eq!(rows(&view, w, h), 0, "{w}x{h}");
     }
-    assert_eq!(rows(&view, 3, 10), 8);
+    // A body of eight rows or more gives a third of them at most to the buttons.
+    assert_eq!(rows(&view, 3, 10), 5);
     assert_eq!(rows(&view, 10, 3), 1);
     keys(&mut view, "+++");
     assert_eq!(rows(&view, 10, 3), 1, "no bar takes the only row");

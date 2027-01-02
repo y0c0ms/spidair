@@ -78,7 +78,13 @@ impl PdfView {
             return Rect::new(body.x, body.y, body.width, 0);
         }
         let across = u16::from(self.zoom > 100 && body.height > 3);
-        Rect::new(body.x + 1, body.y + 1, body.width - 2, body.height - 2 - across)
+        let buttons = self.button_rows(body).min(body.height - 2 - across);
+        Rect::new(
+            body.x + 1,
+            body.y + 1,
+            body.width - 2,
+            body.height - 2 - across - buttons,
+        )
     }
 
     /// Paints the bars the document needs beside and under the pages.
@@ -97,7 +103,7 @@ impl PdfView {
         }
         let span = self.max_pan(self.zoom);
         // A row is left under the pages only while one is wider than the view.
-        if page_area.bottom() + 1 < body.bottom() {
+        if self.zoom > 100 && body.height > 3 {
             let track = Rect::new(page_area.x, page_area.bottom(), page_area.width, 1);
             let hidden = span.div_ceil(cell_w);
             let offset = if self.pan >= span { hidden } else { self.pan / cell_w };

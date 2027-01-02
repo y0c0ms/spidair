@@ -249,6 +249,8 @@ struct Live {
     speech_end: Option<Instant>,
     /// A prompt with the voice note was sent and the conversation does not show it yet.
     note_queued: bool,
+    /// The quote of a page waiting in the prompt: the next words sent to the agent carry it.
+    quote: Option<String>,
     /// The settings as they are used, where they are read again, and the state of the file when they last were.
     config: VoiceConfig,
     agent_dir: PathBuf,
@@ -408,6 +410,7 @@ impl Voice {
             talk: Talk::new(manners(config)),
             speech_end: None,
             note_queued: false,
+            quote: None,
             config: config.clone(),
             agent_dir: agent_dir.to_path_buf(),
             settings_seen: settings_stamp(agent_dir),
@@ -569,6 +572,13 @@ impl Voice {
         // The mic key ends a reply that is read out (operator, 2026-12-28), as Esc does.
         if matches!(command, VoiceCommand::Mute(_)) && live.talk.is_reading() {
             live.stop_speech();
+        }
+    }
+
+    /// The quote the next spoken prompt carries.
+    pub(crate) fn set_quote(&self, quote: Option<String>) {
+        if let Some(live) = self.lock().as_mut() {
+            live.quote = quote;
         }
     }
 
@@ -982,7 +992,14 @@ impl Live {
             self.link.agent.read_messages(voice_note_due)
         };
         self.note_queued = true;
-        let prompt = voice_prompt(note, text);
+        let prompt = match self.quote.take() {
+            Some(quote) => {
+                let prompt = voice_prompt(note, &format!("{quote} {text}"));
+                self.link.ui.send(UiRequest::QuoteSpoken(quote)).ok();
+                prompt
+            }
+            None => voice_prompt(note, text),
+        };
         let command = if self.link.agent.is_idle() {
             AppCommand::Prompt(prompt)
         } else {

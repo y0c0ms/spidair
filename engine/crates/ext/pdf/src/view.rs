@@ -14,6 +14,7 @@
 mod agent;
 #[cfg(test)]
 mod agent_tests;
+mod button_bar;
 mod marking;
 #[cfg(test)]
 mod marking_tests;
@@ -85,16 +86,28 @@ const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The key line in highlight mode with nothing selected.
 const HINT_HIGHLIGHT: &str = "drag over lines, or V and j/k · then a ask · n note · y copy · d delete · s scroll";
 /// The key line at the foot of the body.
-const HINT: &str = "j/k scroll · drag selects text or pans · +/- zoom · g page · tab or click a mark · t text · o open · enter send page";
+const HINT: &str = "j/k scroll · drag over text to comment on it · drag blank paper to move";
 /// The keys the `?` overlay lists.
 const KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "c",
+        action: "comment on the selected text (drag over it first)",
+    },
+    KeyHelp {
+        key: "y",
+        action: "say OK to the selected text",
+    },
     KeyHelp {
         key: "j k",
         action: "scroll",
     },
     KeyHelp {
         key: "g",
-        action: "go to page (type its number first)",
+        action: "go to page (then type its number, or type it first)",
+    },
+    KeyHelp {
+        key: ", .",
+        action: "previous and next page",
     },
     KeyHelp {
         key: "+ -",
@@ -311,6 +324,8 @@ pub struct PdfView {
     pen_mark: Option<Rect>,
     /// Where `Save` was drawn on it, while there is something to save.
     save_mark: Option<Rect>,
+    /// What is clicked besides the page and the toolbar.
+    clickable: button_bar::Clickable,
     /// The PNG every page draws in the app-level tests, which run no helper (see [`PdfView::open_test_document`]).
     #[cfg(test)]
     test_picture: Option<Vec<u8>>,
@@ -402,6 +417,7 @@ impl PdfView {
             notice: None,
             pen_mark: None,
             save_mark: None,
+            clickable: button_bar::Clickable::default(),
             #[cfg(test)]
             test_picture: None,
         }
@@ -892,6 +908,7 @@ impl PdfView {
     fn draw(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, tier: IconMode) {
         self.body = area;
         self.bars.clear();
+        self.clickable.clear_hits();
         let look = toolbar::Look {
             active: self.mode,
             shape: self.shapes.tool,
@@ -939,6 +956,17 @@ impl PdfView {
             }
         }
         self.draw_bars(buf, theme, tier);
+        self.draw_buttons(area, buf, theme);
+        if let Some(buttons) = self.quote_buttons_area(page_area, &layout) {
+            let sixel = plan(self.images_mode, self.caps) == Plan::Sixel;
+            let buttons = if sixel {
+                buf.set_string(area.x, hint_row, " ".repeat(usize::from(area.width)), Style::default());
+                Rect::new(area.x, hint_row, buttons.width, 1)
+            } else {
+                buttons
+            };
+            self.draw_quote_buttons(buttons, buf, theme);
+        }
         self.note_change_drawn(Instant::now());
         if self.picker_rect(page_area).is_some() {
             self.draw_picker(page_area, buf, theme, tier);
@@ -968,6 +996,9 @@ impl PdfView {
         holes.extend(self.menu_area(page_area));
         holes.extend(self.warning_area(page_area));
         let plan = plan(self.images_mode, self.caps);
+        if plan != Plan::Sixel {
+            holes.extend(self.quote_buttons_area(page_area, layout));
+        }
         let mut spots = Vec::with_capacity(shown.len());
         for s in &shown {
             let spot = spot_of(s, page_area, if plan == Plan::Sixel { &holes } else { &[] });
@@ -1863,12 +1894,13 @@ impl SideView for PdfView {
     }
 
     fn modal(&self) -> bool {
-        self.typing.is_some()
+        self.typing.is_some() || self.clickable.page_entry.is_some()
     }
 
     fn lost_focus(&mut self) {
         // The keys are elsewhere now: a menu that waits for one closes, and typed text is kept.
         self.shapes.close();
+        self.clickable.page_entry = None;
         self.keep_typed();
     }
 
@@ -1913,8 +1945,7 @@ impl SideView for PdfView {
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.forget_messages();
-        if self.typing.is_some() {
-            self.typing_key(key);
+        if self.entry_key(key) {
             return true;
         }
         if self.shapes.is_open() && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
@@ -1940,13 +1971,7 @@ impl SideView for PdfView {
             }
             return true;
         }
-        if key.code == KeyCode::Esc && self.confirm_signed.is_some() {
-            self.confirm_signed = None;
-            return true;
-        }
-        if key.code == KeyCode::Esc && self.picker_open {
-            self.picker_open = false;
-            self.hex_entry = None;
+        if key.code == KeyCode::Esc && self.esc_drops() {
             return true;
         }
         if let Some(taken) = self.selected_key(key) {
@@ -1967,7 +1992,11 @@ impl SideView for PdfView {
                 return true;
             }
             KeyCode::Char('g') => {
-                self.take_goto();
+                if self.count.is_empty() {
+                    self.clickable.page_entry = Some(String::new());
+                } else {
+                    self.take_goto();
+                }
                 return true;
             }
             KeyCode::Char(c) => {
@@ -1999,6 +2028,11 @@ impl SideView for PdfView {
         let toolbar = Rect::new(area.x, area.y, area.width, 1.min(area.height));
         let page_area = self.page_area(area);
         cell_in(toolbar, ev.column, ev.row)
+            || self.button_at(ev.column, ev.row).is_some()
+            || self
+                .clickable
+                .quote
+                .is_some_and(|b| b.iter().any(|&b| cell_in(b, ev.column, ev.row)))
             || self.bar_at(ev.column, ev.row).is_some()
             || self.marking_grabs(ev, page_area)
             || (cell_in(page_area, ev.column, ev.row) && self.page_grabs_press(ev))
@@ -2087,11 +2121,42 @@ impl PdfView {
         }
     }
 
+    /// A key while text or a page number is being typed; false with neither.
+    fn entry_key(&mut self, key: KeyEvent) -> bool {
+        if self.typing.is_some() {
+            self.typing_key(key);
+        } else if self.clickable.page_entry.is_some() {
+            self.page_entry_key(key);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// `esc`: the marked text, the warning of a signed file or the picker goes; false with none of them.
+    fn esc_drops(&mut self) -> bool {
+        if self.text_selection.take().is_some() || self.confirm_signed.take().is_some() {
+            return true;
+        }
+        let picking = std::mem::take(&mut self.picker_open);
+        if picking {
+            self.hex_entry = None;
+        }
+        picking
+    }
+
     /// A press of the left button: the open menu first, then the toolbar, then the page.
     fn left_press(&mut self, ev: MouseEvent) -> bool {
         // A release that was lost leaves no page and no thumb held.
         self.page_press = None;
         self.bar_grab = None;
+        if let Some(key) = self.button_at(ev.column, ev.row) {
+            self.on_key(key);
+            return true;
+        }
+        if self.press_quote_button(ev.column, ev.row) {
+            return true;
+        }
         self.text_selection = None;
         let at = |rect: Option<Rect>| rect.is_some_and(|rect| cell_in(rect, ev.column, ev.row));
         let segment = self.hits.iter().find(|h| at(Some(h.area))).map(|h| h.mode);
@@ -2207,6 +2272,11 @@ impl PdfView {
             None => {}
         }
         match c {
+            'c' | 'y' if self.mode == Mode::Scroll && self.text_selection.is_some() => {
+                return self.quote_selection(c == 'y');
+            }
+            ',' => self.turn_page(false),
+            '.' => self.turn_page(true),
             'j' => self.step(1),
             'k' => self.step(-1),
             'V' if self.mode == Mode::Highlight => self.toggle_anchor(),
@@ -2349,9 +2419,11 @@ mod tests {
     }
 
     #[test]
-    fn g_alone_goes_to_the_first_page() {
+    fn g_alone_takes_a_page_number_and_enter_alone_goes_to_the_first_page() {
         let mut view = with_pages(3);
         assert!(view.on_key(typed('g')));
+        assert_eq!(view.goto, None);
+        assert!(view.on_key(key(KeyCode::Enter)));
         assert_eq!(view.goto, Some(0));
     }
 
@@ -2404,8 +2476,8 @@ mod tests {
         let total = Layout::new(&view.pages, 38, cell_px(), 100).total;
         assert_eq!(
             view.top,
-            total - 10,
-            "the last row of the document is at the bottom of a 10-row page area"
+            total - u32::from(view.page_area(view.body).height),
+            "the last row of the document is at the bottom of the page area"
         );
         assert!(
             rows[0].contains("Scroll"),
@@ -3204,7 +3276,7 @@ mod pen_tests {
     fn the_eraser_removes_the_strokes_it_touches() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let mut view = view_in(&dir);
-        paint(&mut view, 40, 12);
+        paint(&mut view, 40, 18);
         assert!(view.on_key(typed('p')));
         drag_a_stroke(&mut view);
         // A second stroke well below, which the eraser does not touch.

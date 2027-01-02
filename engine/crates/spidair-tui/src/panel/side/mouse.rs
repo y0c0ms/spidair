@@ -56,6 +56,7 @@ impl SidePanel {
                 self.path_line_click(pos.y);
                 MouseOutcome::Consumed
             }
+            MouseEventKind::Down(MouseButton::Left) if self.press_item_button(pos) => MouseOutcome::Consumed,
             // The wheel over the path line is the view's, as over the rest of the tab.
             _ if l.body.contains(pos) || self.line_area.contains(pos) => {
                 // Ctrl+wheel zooms the Canvas tab only while the column has the keys. Without them it is still the column's

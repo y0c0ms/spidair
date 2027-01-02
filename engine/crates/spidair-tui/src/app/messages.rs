@@ -33,6 +33,8 @@ use crate::widgets::{Level, Placement};
 pub enum AppCommand {
     /// The voice panel asks the host for the helper's state change, mute or stop (see [`VoiceCommand`]).
     Voice(VoiceCommand),
+    /// The quote of a page a spoken comment is to carry, `None` for none (see [`UiRequest::QuoteSpoken`]).
+    SpokenQuote(Option<String>),
     /// Enter while idle: start a run with this prompt.
     Prompt(String),
     /// Enter while the agent runs: steer it (delivered after the current tool calls).
@@ -332,6 +334,8 @@ pub enum AppCommand {
 pub enum UiRequest {
     /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
     Voice(SpeechEvent),
+    /// The host sent a spoken comment with this quote before it: the quote leaves the prompt.
+    QuoteSpoken(String),
     /// What a hold-to-speak recording reports (see [`crate::voice::hold`]).
     Hold(crate::voice::hold::Report),
     /// Whether hold to speak can work here (a speech server is set): its button shows by the prompt.

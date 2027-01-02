@@ -493,7 +493,7 @@ fn opening_a_pdf_selects_diagrams_and_lists_the_file() {
     assert_eq!(diagrams.shown(), Some(Shown::Hosted("pdf")));
     assert_eq!(
         diagrams.meta(),
-        "report.pdf 1/1",
+        "report.pdf",
         "the PDF is the one entry, named by its file"
     );
     let rows = side_text(&mut app);
@@ -611,13 +611,13 @@ fn ctrl_wheel(app: &App, kind: MouseEventKind) -> MouseEvent {
 #[test]
 fn ctrl_plus_zooms_the_diagram_in_the_diagrams_tab() {
     let mut app = zoom_app(true);
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+    assert_eq!(diagrams_meta(&app), "100%");
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
     let screen = draw_screen(&mut app);
     assert!(screen.contains("125%"), "the header shows the level: {screen}");
     let _ = app.handle_key(ctrl_key('0'), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%", "ctrl+0 resets");
+    assert_eq!(diagrams_meta(&app), "100%", "ctrl+0 resets");
 }
 
 #[test]
@@ -625,15 +625,11 @@ fn ctrl_wheel_zooms_the_diagram_only_while_the_column_has_the_keys() {
     let mut app = zoom_app(true);
     let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
     let _ = app.side_mouse(up, Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%", "ctrl+wheel up zooms in");
+    assert_eq!(diagrams_meta(&app), "125%", "ctrl+wheel up zooms in");
 
     app.side.set_focused(false);
     let _ = app.side_mouse(up, Instant::now());
-    assert_eq!(
-        diagrams_meta(&app),
-        "1/1 · 125%",
-        "with the prompt focused nothing zooms"
-    );
+    assert_eq!(diagrams_meta(&app), "125%", "with the prompt focused nothing zooms");
 }
 
 // Ghostty sends three wheel events for one notch: the Canvas zoom jumped three levels (live test, 2 January 2027).
@@ -645,16 +641,16 @@ fn one_wheel_notch_of_several_events_zooms_one_step() {
     for _ in 0..3 {
         let _ = app.handle_terminal(up.clone(), start);
     }
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
     let _ = app.handle_terminal(up, start + Duration::from_millis(100));
-    assert_eq!(diagrams_meta(&app), "1/1 · 150%", "the next notch is a step of its own");
+    assert_eq!(diagrams_meta(&app), "150%", "the next notch is a step of its own");
 }
 
 #[test]
 fn the_zoom_keys_do_nothing_with_the_prompt_focused() {
     let mut app = zoom_app(false);
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 100%");
+    assert_eq!(diagrams_meta(&app), "100%");
 }
 
 #[test]
@@ -746,7 +742,7 @@ fn ctrl_plus_zooms_an_image_wider_and_taller_in_the_diagrams_tab() {
     );
     let rows_100 = image_rows(&at_100);
     let _ = app.handle_key(ctrl_key('='), Instant::now());
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
     let at_125 = settle_screen(&mut app, |s| image_rows(s) > rows_100);
     assert!(at_125.contains("125%"), "the header follows the level: {at_125}");
     assert!(
@@ -770,7 +766,7 @@ fn an_image_wider_than_the_body_pans_sideways_with_the_shared_keys() {
         panned.contains('\u{25c2}'),
         "shift+right pans the picture right: {panned}"
     );
-    assert_eq!(diagrams_meta(&app), "1/1 · 125%");
+    assert_eq!(diagrams_meta(&app), "125%");
 }
 
 #[test]

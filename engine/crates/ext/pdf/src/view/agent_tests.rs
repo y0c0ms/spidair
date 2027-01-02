@@ -414,7 +414,9 @@ fn fit_takes_the_level_at_which_the_text_its_margins_and_its_rows_still_fit() {
     ] {
         let mut view = paper(dir.path());
         view.set_test_lines(0, &[("Introduction", bbox)]);
-        view.body = Rect::new(0, 0, 82, height);
+        // The buttons take their rows beside the ones the case counts.
+        let buttons = view.button_rows(Rect::new(0, 0, 82, height + 4));
+        view.body = Rect::new(0, 0, 82, height + buttons);
         view.layout = Some(Layout::new(&view.pages, 80, (10, 20), 100));
         let request = DocRequest {
             at: Some(text("Introduction")),

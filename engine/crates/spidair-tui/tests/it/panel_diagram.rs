@@ -194,6 +194,16 @@ fn text(d: &Diagram) -> String {
     d.lines.join("\n")
 }
 
+/// The counter of the row over the tab with the header's meta, as one line: `item 1 of 2` and `100%` read `1/2 · 100%`.
+fn counted(view: &DiagramsView) -> String {
+    let meta = view.meta();
+    if meta.is_empty() {
+        return meta;
+    }
+    let (at, count) = view.items().unwrap_or((1, 1));
+    format!("{at}/{count} · {meta}")
+}
+
 #[test]
 fn every_fixture_renders_with_its_kind_and_labels() {
     for (name, kind, labels) in FIXTURES {
@@ -427,7 +437,7 @@ fn the_header_is_the_title_and_the_meta_is_the_newest_first_position() {
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
     let v = view(&mut p);
     assert_eq!(v.title(), "Canvas");
-    assert_eq!(v.meta(), "1/2 · 100%", "the newest is shown first");
+    assert_eq!(counted(v), "1/2 · 100%", "the newest is shown first");
     let rows = draw(&mut p, 60, 14);
     assert!(rows.iter().any(|r| r.contains("Canvas")), "the title row: {rows:#?}");
 }
@@ -441,7 +451,7 @@ fn empty_state_says_no_diagrams_yet_at_36_and_60_columns() {
             rows.iter().any(|r| r.contains("no diagrams yet")),
             "{total}: the empty tab names what opens a diagram: {rows:#?}"
         );
-        assert_eq!(view(&mut p).meta(), "", "no meta without diagrams");
+        assert_eq!(counted(view(&mut p)), "", "no meta without diagrams");
         view(&mut p).on_key(key(KeyCode::Right));
         view(&mut p).on_key(key(KeyCode::Left));
         assert_eq!(view(&mut p).current(), None, "nothing to step to");
@@ -456,14 +466,14 @@ fn left_and_right_step_newest_first_and_wrap_while_focused() {
     let newest = open(&mut p, "syn-08-state-circuit-breaker.mmd");
     draw(&mut p, 60, 14);
     assert_eq!(view(&mut p).current(), Some(newest));
-    assert_eq!(view(&mut p).meta(), "1/3 · 100%");
+    assert_eq!(counted(view(&mut p)), "1/3 · 100%");
 
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(view(&mut p).current(), Some(middle), "Right = next (older)");
-    assert_eq!(view(&mut p).meta(), "2/3 · 100%");
+    assert_eq!(counted(view(&mut p)), "2/3 · 100%");
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(view(&mut p).current(), Some(oldest));
-    assert_eq!(view(&mut p).meta(), "3/3 · 100%");
+    assert_eq!(counted(view(&mut p)), "3/3 · 100%");
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(
         view(&mut p).current(),
@@ -534,7 +544,7 @@ fn a_diagram_opened_before_is_selected_again_at_its_scroll() {
     assert!(view(&mut p).select(a), "an opened diagram can be selected");
     draw(&mut p, 60, 4);
     assert_eq!(view(&mut p).viewer().scroll(), 1);
-    assert_eq!(view(&mut p).meta(), "2/2 · 100%");
+    assert_eq!(counted(view(&mut p)), "2/2 · 100%");
 }
 
 // ---- horizontal scroll (#30) ----
@@ -699,7 +709,7 @@ fn markers_show_only_when_columns_are_hidden() {
     let rows = draw(&mut p, 40, 14);
     let at_zero = hint_row(&rows).to_owned();
     assert!(at_zero.ends_with('▸') && !at_zero.contains('◂'), "{at_zero:?}");
-    assert!(at_zero.contains("other diagrams"), "{at_zero:?}");
+    assert!(at_zero.contains("ctrl+drag"), "{at_zero:?}");
     p.handle_key(shifted(KeyCode::Right));
     let rows = draw(&mut p, 40, 14);
     let mid = hint_row(&rows).to_owned();
@@ -747,14 +757,18 @@ fn zoom_lays_a_flowchart_out_wider_and_each_diagram_keeps_its_level() {
         "zoomed in, the chart is laid out taller: {h_100} -> {h_125} rows"
     );
     assert!(w_125 > w_100, "and wider too: {w_100} -> {w_125} columns");
-    assert_eq!(view(&mut p).meta(), "1/1 · 125%");
+    assert_eq!(counted(view(&mut p)), "1/1 · 125%");
 
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
-    assert_eq!(view(&mut p).meta(), "1/2 · 100%", "a new diagram starts at 100 percent");
+    assert_eq!(
+        counted(view(&mut p)),
+        "1/2 · 100%",
+        "a new diagram starts at 100 percent"
+    );
 
     assert!(view(&mut p).select(a));
     assert_eq!(shown_size(&mut p), (w_125, h_125), "the first diagram keeps its level");
-    assert_eq!(view(&mut p).meta(), "2/2 · 125%");
+    assert_eq!(counted(view(&mut p)), "2/2 · 125%");
 }
 
 #[test]
@@ -764,10 +778,10 @@ fn zoom_out_narrows_a_flowchart_and_reset_returns_to_natural_width() {
     let at_100 = shown_width(&mut p);
     assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)));
     assert!(shown_width(&mut p) < at_100, "zoomed out, the chart is narrower");
-    assert_eq!(view(&mut p).meta(), "1/1 · 75%");
+    assert_eq!(counted(view(&mut p)), "1/1 · 75%");
     assert!(view(&mut p).on_key(ctrl('0')));
     assert_eq!(shown_width(&mut p), at_100, "ctrl+0 is the natural layout again");
-    assert_eq!(view(&mut p).meta(), "1/1 · 100%");
+    assert_eq!(counted(view(&mut p)), "1/1 · 100%");
 }
 
 #[test]
@@ -777,7 +791,7 @@ fn a_sequence_diagram_keeps_its_fixed_layout_at_any_level() {
     let at_100 = shown_width(&mut p);
     assert!(view(&mut p).on_key(ctrl('=')));
     assert_eq!(shown_width(&mut p), at_100, "a sequence diagram has no gaps to scale");
-    assert_eq!(view(&mut p).meta(), "1/1 · 125%", "the level is still shown");
+    assert_eq!(counted(view(&mut p)), "1/1 · 125%", "the level is still shown");
 }
 
 #[test]
@@ -786,11 +800,15 @@ fn zoom_keys_are_not_scrolls_and_arrows_still_step_between_entries() {
     let a = open(&mut p, "syn-06-flowchart-td-decision.mmd");
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
     assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
-    assert_eq!(view(&mut p).meta(), "1/2 · 125%", "plus zooms in");
+    assert_eq!(counted(view(&mut p)), "1/2 · 125%", "plus zooms in");
     assert_eq!(view(&mut p).viewer().scroll(), 0, "plus zooms, it does not scroll");
     assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
     assert_eq!(view(&mut p).current(), Some(a), "right still steps to the older entry");
-    assert_eq!(view(&mut p).meta(), "2/2 · 100%", "the older entry shows its own level");
+    assert_eq!(
+        counted(view(&mut p)),
+        "2/2 · 100%",
+        "the older entry shows its own level"
+    );
 }
 
 #[test]
@@ -799,7 +817,7 @@ fn the_diagram_hint_names_only_keys_the_tab_takes() {
     open(&mut p, "syn-06-flowchart-td-decision.mmd");
     let rows = draw(&mut p, 100, 14);
     let hint = hint_row(&rows);
-    assert!(hint.contains("←/→ other diagrams"), "{hint:?}");
+    assert!(hint.contains("ctrl+drag pans"), "{hint:?}");
     assert!(
         !hint.contains("full screen") && !hint.contains("enter"),
         "the tab has no full screen: {hint:?}"

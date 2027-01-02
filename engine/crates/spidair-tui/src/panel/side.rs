@@ -272,6 +272,11 @@ pub enum ViewRequest {
     },
     /// Put this text in the prompt (the notes tab's `s`). The prompt gains it at the cursor; the view does not send it.
     InsertPrompt(String),
+    /// Put this quote of a page in the prompt and give the prompt the keys, for the operator's comment. A comment spoken
+    /// in voice mode carries the quote while it is in the prompt.
+    CommentQuote(String),
+    /// Send this approval of a quote to the agent now; the prompt's draft stays.
+    ApproveQuote(String),
     /// Save one setting of the Settings tab where `save` names (settings.json, web-search.json, or the session). The
     /// app sends it to the host as [`crate::app::AppCommand::SaveSetting`]; the tab stays open.
     SaveSetting {
@@ -386,6 +391,11 @@ pub trait SideView: Any {
     /// Short text after the name in the header (`"2/3 running"`). Empty by default.
     fn meta(&self) -> String {
         String::new()
+    }
+    /// The entry on show, from 1, and how many the tab holds, when there is another to step to: the column draws a
+    /// row over the body with a button each way, which press the view's `←` and `→`.
+    fn items(&self) -> Option<(usize, usize)> {
+        None
     }
     /// For a hosted view: its zoom level label (`"100%"`), appended to the host tab's meta in the header. `None` by
     /// default.
@@ -628,6 +638,8 @@ pub struct SidePanel {
     path_line: path_line::PathLine,
     /// Where the path line was drawn last; empty while it is not shown.
     line_area: Rect,
+    /// The buttons to the entry before and after, as last drawn (see [`SideView::items`]).
+    item_buttons: Option<[Rect; 2]>,
     /// A request of the panel's own (the path line's file to open), taken before the view's.
     own_request: Option<ViewRequest>,
     /// The views hosted by another tab (see [`SideView::host`]). They have no tab of their own: the host draws them while
@@ -789,6 +801,7 @@ impl SidePanel {
             views,
             path_line: path_line::PathLine::default(),
             line_area: Rect::default(),
+            item_buttons: None,
             own_request: None,
             hosted: Vec::new(),
             current: 0,
@@ -1611,6 +1624,7 @@ impl SidePanel {
             return;
         }
         let body = self.draw_path_line(body, buf, theme);
+        let body = self.draw_items_row(body, buf, theme);
         if let Some(layout) = self.layout.as_mut() {
             layout.body = body;
         }
@@ -1699,6 +1713,52 @@ impl SidePanel {
     }
 
     /// Draws the view on show into `area`: the hosted view its tab shows, else the current view.
+    /// Draws the row that steps between the current view's entries (see [`SideView::items`]) at the top of `body`, and
+    /// returns what is left under it.
+    fn draw_items_row(&mut self, body: Rect, buf: &mut Buffer, theme: &Theme) -> Rect {
+        self.item_buttons = None;
+        let Some((at, count)) = self.views.get(self.current).and_then(|view| view.items()) else {
+            return body;
+        };
+        if body.height < 3 {
+            return body;
+        }
+        let surface = theme.fg(Token::Text).patch(theme.bg(Token::SelectedBg));
+        let (before, after) = (" ‹ ← ", " → › ");
+        let counter = format!(" item {at} of {count} ");
+        let end = body.right();
+        let (x, _) = buf.set_stringn(body.x, body.y, before, usize::from(end - body.x), surface);
+        let previous = Rect::new(body.x, body.y, x - body.x, 1);
+        let (x, _) = buf.set_stringn(
+            x,
+            body.y,
+            &counter,
+            usize::from(end.saturating_sub(x)),
+            theme.fg(Token::Dim),
+        );
+        let (next_end, _) = buf.set_stringn(x, body.y, after, usize::from(end.saturating_sub(x)), surface);
+        self.item_buttons = Some([previous, Rect::new(x, body.y, next_end - x, 1)]);
+        Rect::new(body.x, body.y + 1, body.width, body.height - 1)
+    }
+
+    /// A press on a button of that row steps the entry; false anywhere else.
+    fn press_item_button(&mut self, pos: Position) -> bool {
+        let Some([previous, next]) = self.item_buttons else {
+            return false;
+        };
+        let code = if previous.contains(pos) {
+            KeyCode::Left
+        } else if next.contains(pos) {
+            KeyCode::Right
+        } else {
+            return false;
+        };
+        if let Some(view) = self.views.get_mut(self.current) {
+            view.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        true
+    }
+
     fn render_active(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         if let Some(view) = self.active_mut() {
             view.render(area, buf, cx);

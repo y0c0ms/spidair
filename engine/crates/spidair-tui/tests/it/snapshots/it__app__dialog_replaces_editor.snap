@@ -19,7 +19,7 @@ expression: "screen(&mut app, 100, 30)"
    cargo nextest run                                                  █┃
    # Summary: 42 tests run: 42 passed                                 █┃
  ────────────────────────────────────                                 █┃
-                                                                      █┃ o opens the image · …
+                                                                      █┃ [open o]
  See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █┃ ───────────────────────────
  for the plan.                                                        █┃ alt+0 settings · …
 ────────────────────────────────────────────────────────────────────────────────────────────────────

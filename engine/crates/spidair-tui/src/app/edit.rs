@@ -616,6 +616,8 @@ impl App {
             ViewRequest::OpenCompare { repo, branch, current } => self.open_compare(repo, branch, current),
             ViewRequest::OpenCommit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
             ViewRequest::InsertPrompt(text) => self.insert_picked(&text, now),
+            ViewRequest::CommentQuote(quote) => self.comment_on_quote(quote, now),
+            ViewRequest::ApproveQuote(text) => self.approve_quote(text),
             ViewRequest::CopyText(text) => self.copy_text(&text, now),
             ViewRequest::CopyQuietly(text) => {
                 if let Err(e) = crate::clipboard::copy(&text) {

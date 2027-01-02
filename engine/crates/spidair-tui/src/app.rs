@@ -14,6 +14,7 @@ mod approval;
 mod bar;
 #[cfg(test)]
 mod browser_tab_tests;
+mod comment_quote;
 mod dialogs;
 #[cfg(test)]
 mod draft_tests;
@@ -205,6 +206,7 @@ pub struct App {
     usage_waiting: Option<crate::overlay::UsagePanel>,
     /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
     voice: voice::VoiceUi,
+    comment_quote: comment_quote::CommentQuote,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
     ctrl_wheel: crate::panel::zoom::CtrlWheelNotch,
@@ -346,6 +348,7 @@ impl App {
             overlay: None,
             usage_waiting: None,
             voice: voice::VoiceUi::default(),
+            comment_quote: comment_quote::CommentQuote::default(),
             overlay_fade: overlay::OverlayFade::default(),
             ctrl_wheel: crate::panel::zoom::CtrlWheelNotch::default(),
             running: false,
@@ -1009,6 +1012,7 @@ impl App {
     /// spinner and timer move, so every tick draws; git reads that finished update the branch.
     pub fn tick(&mut self, now: Instant) {
         self.sync_plan();
+        self.sync_spoken_quote();
         let transcript = self.transcript.tick(now) | self.tick_run_view(now);
         let edit = self.edit.tick(now);
         let drained = self.drain_edit(now);

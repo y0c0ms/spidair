@@ -165,7 +165,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         AppCommand::Usage => notify(ui, "the demo has no providers to report usage for"),
         AppCommand::Update(_) => notify(ui, "the demo has no release install to update"),
         // The panel width is the host's to persist: the demo has no settings file.
-        AppCommand::SetPanelWidth(_) => {}
+        AppCommand::SetPanelWidth(_) | AppCommand::SpokenQuote(_) => {}
         AppCommand::Quit => return false,
         AppCommand::Fork
         | AppCommand::Clone

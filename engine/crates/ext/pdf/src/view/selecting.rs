@@ -1,12 +1,26 @@
 //! Selecting the page's own text in scroll mode: a left drag that starts on a line of text marks the characters from the
 //! press to the pointer in reading order, and the release copies them. A drag from blank paper moves the page instead
 //! (see [`super::panning`]). The selection is one page's.
+//!
+//! A marked selection has two buttons beside it: `c` quotes it into the prompt for a comment, `y` tells the agent that
+//! the text is approved.
 
 use crossterm::event::MouseEvent;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use spidair_tui::panel::side::ViewRequest;
+use spidair_tui::theme::{Theme, Token};
 
-use super::PdfView;
-use crate::highlight::Span;
+use super::{Mode, PdfView};
+use crate::highlight::{self, Highlight, Span};
+use crate::layout::{self, Layout};
+use crate::synctex;
+
+/// The two buttons of a marked selection, each with its key; one column apart.
+const COMMENT: &str = " Comment c ";
+const APPROVE: &str = " OK y ";
+const BUTTONS_WIDTH: u16 = 18;
 
 /// The cell of a page a text selection started in: the page, its left and right ends in page points, and its line.
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +143,104 @@ impl PdfView {
         if !text.is_empty() {
             self.request = Some(ViewRequest::CopyText(text));
         }
+    }
+}
+
+impl PdfView {
+    /// Where the buttons of the marked selection go: the row under its last line, else the row over its first, starting
+    /// at the end of that line. `None` with nothing marked, while the drag lasts, or with the selection out of view.
+    pub(super) fn quote_buttons_area(&self, page_area: Rect, layout: &Layout) -> Option<Rect> {
+        let (page, _) = self.text_selection?;
+        if self.mode != Mode::Scroll || self.page_press.is_some() || page_area.width < BUTTONS_WIDTH {
+            return None;
+        }
+        let boxes = self.selection_boxes(page);
+        let (first, last) = (boxes.first()?, boxes.last()?);
+        let scale = self.page_scale(page)?;
+        let slot = layout.slots.get(page)?;
+        let pan = layout::pixels(self.key_for(page, layout.cols, layout.cell).pan);
+        let (cell_w, cell_h) = (f32::from(layout.cell.0), f32::from(layout.cell.1));
+        // The row of the screen, from the page area's top, that holds the height `y` of the page.
+        #[expect(clippy::cast_possible_truncation, reason = "rows of a document are few")]
+        let row = |y: f32| i64::from(slot.top) - i64::from(self.top) + (y * scale / cell_h).floor() as i64;
+        let (under, over) = (row(last[3]) + 1, row(first[1]) - 1);
+        let rows = 0..i64::from(page_area.height);
+        let (at, end) = if rows.contains(&under) {
+            (under, last[2])
+        } else if rows.contains(&over) {
+            (over, first[2])
+        } else {
+            return None;
+        };
+        let column = layout::whole_cell(((end * scale - pan) / cell_w).max(0.0))?;
+        let column = column.min(page_area.width - BUTTONS_WIDTH);
+        let row = u16::try_from(at).ok()?;
+        Some(Rect::new(page_area.x + column, page_area.y + row, BUTTONS_WIDTH, 1))
+    }
+
+    /// Draws the buttons into `area` and keeps their cells for a click.
+    pub(super) fn draw_quote_buttons(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        let surface = theme.bg(Token::SelectedBg);
+        let comment = Rect::new(area.x, area.y, 11, 1);
+        let approve = Rect::new(area.x + 12, area.y, 6, 1);
+        let primary = theme.fg(Token::Accent).patch(surface).add_modifier(Modifier::BOLD);
+        buf.set_string(comment.x, area.y, COMMENT, primary);
+        buf.set_string(area.x + 11, area.y, " ", ratatui::style::Style::reset());
+        buf.set_string(approve.x, area.y, APPROVE, theme.fg(Token::Text).patch(surface));
+        self.clickable.quote = Some([comment, approve]);
+    }
+
+    /// A press at the cell on one of the buttons does its action; false anywhere else.
+    pub(super) fn press_quote_button(&mut self, column: u16, row: u16) -> bool {
+        let Some([comment, approve]) = self.clickable.quote else {
+            return false;
+        };
+        let at = ratatui::layout::Position::new(column, row);
+        if comment.contains(at) {
+            self.quote_selection(false)
+        } else if approve.contains(at) {
+            self.quote_selection(true)
+        } else {
+            false
+        }
+    }
+
+    /// Asks the app to take the marked text as a quote that names its file, page and lines (and the `.tex` source line,
+    /// for a PDF with a `SyncTeX` file): into the prompt for a comment, or to the agent as approved. The mark goes.
+    /// False with nothing marked.
+    pub(super) fn quote_selection(&mut self, approve: bool) -> bool {
+        let Some((page, span)) = self.text_selection.filter(|_| self.mode == Mode::Scroll) else {
+            return false;
+        };
+        let quote = copy_text(self.page_lines(page), span);
+        if quote.is_empty() {
+            return false;
+        }
+        let source = self.path.as_deref().and_then(|pdf| {
+            // By the words first; LaTeX markup can hide them, then by the place on the page.
+            synctex::reference_for(pdf, &quote).or_else(|| {
+                let line = self.boxes.get(&page)?.get(span.first)?;
+                let at = [f32::midpoint(line[0], line[2]), f32::midpoint(line[1], line[3])];
+                let (file, line) = synctex::source_at(&synctex::sidecar_path(pdf)?, pdf.parent()?, page, at)?;
+                Some(format!("{}:{line}", file.file_name()?.to_string_lossy()))
+            })
+        });
+        let passage = Highlight {
+            page,
+            lines: (span.first..=span.last).collect(),
+            quote,
+            note: None,
+            by: None,
+            color: None,
+        };
+        let text = highlight::ask_text(&self.file_name(), &passage, source.as_deref());
+        self.request = Some(if approve {
+            ViewRequest::ApproveQuote(format!("{text} — OK, approved."))
+        } else {
+            ViewRequest::CommentQuote(text)
+        });
+        self.text_selection = None;
+        true
     }
 }
 

@@ -1,11 +1,11 @@
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use spidair_pdf::wire::{Reply, TextLine};
 use spidair_tui::panel::side::{SideView, ViewRequest};
 use spidair_tui::prompt_frame::icons::IconMode;
 
 use super::super::PdfView;
-use super::super::marking_tests::{H, W, drag, keys, paint, view_in};
+use super::super::marking_tests::{H, W, click, drag, key, keys, paint, view_in};
 use super::copy_text;
 use crate::fake_helper;
 use crate::highlight::Span;
@@ -253,4 +253,121 @@ fn highlight_mode_takes_no_press_on_a_page_without_text() {
     assert!(!view.grabs_press(press, area), "the drag is the panel's");
     view.set_test_lines(0, &[("a line", [0.0, 0.0, 100.0, 20.0])]);
     assert!(view.grabs_press(press, area));
+}
+
+/// The drag of [`a_drag_from_text_copies_it_and_leaves_the_page_where_it_was`], its copy taken.
+fn with_selection(dir: &tempfile::TempDir) -> PdfView {
+    let mut view = with_text(dir);
+    let area = view.page_area(view.body);
+    let middle = area.x + area.width / 2;
+    let below = (area.y..area.bottom())
+        .find(|&row| {
+            view.peek_point(middle, row)
+                .is_some_and(|(_, [_, y])| y > view.pages[0].h * 0.3)
+        })
+        .expect("a row of the second line");
+    drag(&mut view, (middle - 8, area.y + 1), (middle + 8, below));
+    view.take_request();
+    view
+}
+
+const QUOTE: &str = "[paper.pdf p1 p1.t1–t2] \"first line second one\"";
+
+#[test]
+fn c_sends_the_selected_text_to_the_prompt_as_a_quote() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = with_selection(&dir);
+    keys(&mut view, "c");
+    assert_eq!(view.take_request(), Some(ViewRequest::CommentQuote(QUOTE.into())));
+    assert_eq!(view.page_marks(0).len(), 0, "the selection is gone with its quote");
+}
+
+#[test]
+fn y_approves_the_selected_text() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = with_selection(&dir);
+    keys(&mut view, "y");
+    let sent = format!("{QUOTE} — OK, approved.");
+    assert_eq!(view.take_request(), Some(ViewRequest::ApproveQuote(sent)));
+}
+
+#[test]
+fn the_buttons_beside_a_selection_show_their_keys_and_take_a_click() {
+    for (label, approves) in [(" Comment c ", false), (" OK y ", true)] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut view = with_selection(&dir);
+        let screen = paint(&mut view, IconMode::Unicode);
+        let (row, byte) = screen
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| Some((row, line.find(label)?)))
+            .unwrap_or_else(|| panic!("no {label:?} in {screen:#?}"));
+        let column = screen[row][..byte].chars().count() + 1;
+        let at = (
+            u16::try_from(column).expect("a column"),
+            u16::try_from(row).expect("a row"),
+        );
+        click(&mut view, at);
+        let request = view.take_request();
+        match request {
+            Some(ViewRequest::ApproveQuote(_)) if approves => {}
+            Some(ViewRequest::CommentQuote(_)) if !approves => {}
+            other => panic!("{label:?} gave {other:?}"),
+        }
+        assert!(!paint(&mut view, IconMode::Unicode).concat().contains(" Comment c "));
+    }
+}
+
+#[test]
+fn without_a_selection_there_are_no_buttons_and_esc_drops_one() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = with_text(&dir);
+    assert!(!paint(&mut view, IconMode::Unicode).concat().contains(" Comment c "));
+    keys(&mut view, "cy");
+    assert_eq!(view.take_request(), None);
+    let mut view = with_selection(&dir);
+    assert!(view.takes_esc());
+    key(&mut view, KeyCode::Esc);
+    assert_eq!(view.page_marks(0).len(), 0);
+    assert!(!view.takes_esc());
+}
+
+#[test]
+fn a_quote_names_the_source_line_synctex_places_there_when_its_words_are_not_in_the_source() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut view = with_selection(&dir);
+    let tex = dir.path().join("paper.tex");
+    std::fs::write(&tex, "\\section{x}\n").expect("written");
+    let (w, h) = (view.pages[0].w, view.pages[0].h);
+    // One position in the first line, in scaled points.
+    let sp = |points: f32| (f64::from(points) * 65_781.76).round();
+    let records = format!(
+        "SyncTeX Version:1\nInput:1:{}\nUnit:1\nMagnification:1000\n{{1\nx1,7:{},{}\n}}1\n",
+        tex.display(),
+        sp(w / 2.0),
+        sp(h / 8.0),
+    );
+    let file = std::fs::File::create(dir.path().join("paper.synctex.gz")).expect("created");
+    let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    gz.write_all(records.as_bytes()).expect("written");
+    gz.finish().expect("finished");
+    // The whole page's height is more than `SyncTeX`'s reach: a line box about the position.
+    view.set_test_lines(0, &[("first line", [0.0, h / 8.0 - 8.0, w, h / 8.0 + 2.0])]);
+    view.text_selection = Some((
+        0,
+        Span {
+            first: 0,
+            start: 0,
+            last: 0,
+            end: 10,
+        },
+    ));
+    keys(&mut view, "c");
+    assert_eq!(
+        view.take_request(),
+        Some(ViewRequest::CommentQuote(
+            "[paper.pdf p1 p1.t1 → paper.tex:7] \"first line\"".into()
+        ))
+    );
 }

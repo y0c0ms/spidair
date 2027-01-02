@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: "screen(&draw(&mut p, 40, 14))"
 ---
-┃  1·D Canvas  1/1 · 100%          D  »
+┃  1·D Canvas  100%                D  »
 ┃ ──────────────────────────────────────
 ┃  open: type or paste a path · ctrl+l
 ┃ ────────────┐     ┌───────────────────
@@ -13,6 +13,6 @@ expression: "screen(&draw(&mut p, 40, 14))"
 ┃
 ┃
 ┃
-┃ [-] [+] [fit] ←/→ other diagrams · …◂▸
+┃ [-] [+] [fit ^0] ctrl+drag pans · … ◂▸
 ┃ ──────────────────────────────────────
 ┃ esc back to prompt · alt+1-9 tabs · …

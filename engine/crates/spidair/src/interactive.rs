@@ -1656,6 +1656,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Dequeue => controls.dequeue(),
         AppCommand::Loop(args) => loop_host::command(controls, &args).await,
         AppCommand::Voice(command) => voice_host::command(controls, command),
+        AppCommand::SpokenQuote(quote) => controls.voice.set_quote(quote),
         AppCommand::SetModel { provider, model_id } => controls.set_model(&provider, &model_id),
         AppCommand::SetSubagentModel { provider, model_id } => controls.set_subagent_model(&provider, &model_id),
         AppCommand::RefreshModels => controls.refresh_models(Refresh::Asked),
