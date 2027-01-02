@@ -1,0 +1,28 @@
+[package]
+name = "ext-voice"
+description = "Voice mode: the voice notices (one hidden notice at voice on, after a compaction and after a resume; VM-06, VM-101, VM-102) and the voice phrases (control, extension and navigation phrases, their registry, and the run state they act on)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spidair-ext.workspace = true
+spidair-tui.workspace = true
+serde_json.workspace = true
+
+# loom models the registry's and the run gate's locks in the loom test binary: cargo test -p ext-voice --features loom
+# --test loom. A feature, not a cfg: RUSTFLAGS="--cfg loom" would also reach tokio and hyper, which compile their own loom.
+[features]
+loom = ["dep:loom"]
+
+[dependencies.loom]
+workspace = true
+optional = true
+
+[dev-dependencies]
+proptest.workspace = true
